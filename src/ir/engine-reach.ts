@@ -1,3 +1,4 @@
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import { resolve as resolvePath } from "node:path";
@@ -66,6 +67,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     demandMeshWalk,
+    isRecursiveImportedMeshWalk,
     recursiveMeshFlattenFill,
     sourceMeshFlattenWalk,
 } from "../compiler/handle-collections.js";
@@ -121,6 +123,7 @@ import type {
 type RenderTargetSignature = NonNullable<Value["renderTargetSignature"]>;
 import {
     engineOperation,
+    ENGINE_OPERATIONS,
     ENVIRONMENT_ROTATION,
     type EngineArgument,
     type EngineOperation,
@@ -311,6 +314,16 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    LOCAL_CUBEMAP,
+    localCubemapMaxCandidates,
+    localCubemapOptions,
+    localCubemapPacket,
+} from "../compiler/intrinsics/local-cubemap.js";
+import type {
+    LocalCubemapJson,
+    LocalCubemapPlan,
+} from "../pinned-local-cubemap.js";
 import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
 import {
     propertyAnimationClip,
@@ -643,6 +656,12 @@ export interface EngineReach {
     /** The calls whose whole spelling the reach prepared (`PreparedCall`). */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
     /**
+     * The engine object a prepared call returns where its row names none
+     * and the program holds this call's result (a `loadEnvironment` a
+     * local cubemap copies from, `holdEnvironment`).
+     */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    /**
      * The meshes constructed out of run order, by call: the runtime
      * profile each draws through (`runtimeMeshCreationCpp`).
      */
@@ -851,6 +870,19 @@ type Reached =
           readonly whole?: true;
       }
     | { readonly kind: "material"; readonly value: Value }
+    /**
+     * A `loadEnvironment` result: its `.env` source, which a local cubemap
+     * packs, and its call and options, whose load holds it where a local
+     * cubemap copies from it (`heldEnvironment`).
+     */
+    | {
+          readonly kind: "environment";
+          readonly source: string;
+          readonly call: IrExpression;
+          readonly initializer: string;
+      }
+    /** A local-cubemap probe set: the plan its creation packed. */
+    | { readonly kind: "pbr-local-probe-set"; readonly plan: LocalCubemapPlan }
     /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
     | {
           readonly kind: "node-block-loader";
@@ -926,6 +958,8 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
+    /** A glTF container's `animationGroups`, and one of them: the engine's glTF groups, never a property group. */
+    | { readonly kind: "gltf-animation-groups" | "gltf-animation-group" }
     /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
     | {
           readonly kind: "asset-entities" | "asset-entity";
@@ -1034,6 +1068,8 @@ export type StoreSpelling =
     | { readonly kind: "asset-entities" }
     /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
     | { readonly kind: "scene-node-name" }
+    /** A material store a recursive walk makes only on a mesh (`recursiveMeshWalkStore`), on that mesh (`scene_node_mesh`). */
+    | { readonly kind: "walked-mesh-material" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** A `Texture2D`'s UV transform property (`TEXTURE_UV_PROPERTIES`): its record field, and its value when generation settles it (`invertY`). */
@@ -1423,6 +1459,7 @@ function reachOnce(
         (spelling) =>
             typeof spelling === "string" ? spelling : spelling("engine"),
     );
+    const heldResults = new Map<IrExpression, EngineObjectKind>();
     const preparedCalls = new PathSpellings<IrExpression, PreparedCall>(
         (each) => each.node,
         probedCall,
@@ -2898,6 +2935,195 @@ function reachOnce(
      * An engine operation, its arguments reached first; `atRunTime` where
      * the reach does not walk it once in run order (`constructAt`).
      */
+    /** `enablePbrLocalCubemap`'s candidate count, once it ran. */
+    let localCubemapCandidates: number | undefined;
+    /**
+     * A local cubemap's options as its plan packs them
+     * (`localCubemapOptions`), each `loadEnvironment` result in them the
+     * index of its environment, which `environments` lists in first-seen
+     * order and `paths` locates among the call's operands.
+     */
+    const localCubemapJson = (
+        value: IrExpression,
+        environments: (Reached & { kind: "environment" })[],
+        paths: (readonly (string | number)[])[],
+        path: readonly (string | number)[],
+    ): LocalCubemapJson => {
+        const bound = boundValue(value);
+        if (bound?.kind === "environment") {
+            const index = environments.indexOf(bound);
+            if (index >= 0) return index;
+            environments.push(bound);
+            paths.push(path);
+            return environments.length - 1;
+        }
+        const fields = objectFields(value);
+        if (fields)
+            return Object.fromEntries(
+                [...fields].map(([key, field]) => [
+                    key,
+                    localCubemapJson(field, environments, paths, [...path, key]),
+                ]),
+            );
+        const read = unview(value);
+        if (read.kind === "array" && read.elements.every((each) => !each.spread))
+            return read.elements.map((element, index) =>
+                localCubemapJson(element.value, environments, paths, [
+                    ...path,
+                    index,
+                ]),
+            );
+        return (
+            generationJson(generationValue(value)) ??
+            refuse(value.node, LOCAL_CUBEMAP.static())
+        );
+    };
+    /**
+     * The local-cubemap family (`LOCAL_CUBEMAP`, the entry compiler's
+     * rules): static calls before registration, each plan packed at
+     * generation into the packet a material record or a probe set holds,
+     * loaded over the states its environments' loads hold
+     * (`bbl::ir::held_environment`).
+     */
+    const localCubemapCall = (
+        name: string,
+        call: IrExpression,
+        args: readonly (Reached | undefined)[],
+        atRunTime: boolean,
+    ): Reached | undefined => {
+        if (atRunTime || registered || started)
+            return refuse(call.node, LOCAL_CUBEMAP.order);
+        const failAt =
+            (node: ts.Node) =>
+            (message: string): never =>
+                refuse(node, message);
+        if (name === "enablePbrLocalCubemap") {
+            const options = argument(call, 0);
+            localCubemapCandidates = localCubemapMaxCandidates(
+                options ? localCubemapJson(options, [], [], []) : {},
+                localCubemapCandidates,
+                failAt(call.node),
+            );
+            return undefined;
+        }
+        const maxCandidates =
+            localCubemapCandidates ?? refuse(call.node, LOCAL_CUBEMAP.enabled);
+        if (name === "setPbrLocalEnvironmentProbeDebug") {
+            const [set] = args;
+            const enabled = argument(call, 1);
+            const known = enabled && generationValue(enabled);
+            if (set?.kind !== "pbr-local-probe-set" || typeof known !== "boolean")
+                return refuse(call.node, LOCAL_CUBEMAP.debug);
+            // The set's packet carries its flag: a change packs it anew over
+            // the set's environments, which this call does not name.
+            if ((set.plan.debug ?? false) !== known)
+                return refuse(
+                    call.node,
+                    "A probe set's debug change re-packs the set over its probes' environments, which the engine reach does not spell at this call.",
+                );
+            return undefined;
+        }
+        if (name === "createPbrLocalEnvironmentProbeSet") {
+            if (args[0]?.kind !== "scene")
+                return refuse(
+                    call.node,
+                    "createPbrLocalEnvironmentProbeSet takes a scene the engine reach knows.",
+                );
+        } else {
+            const index = scenePbrMaterialOf(name, call, args);
+            sceneManifest.recordScenePbrLocalCubemap(
+                index,
+                name === "clearPbrLocalEnvironment" ? undefined : maxCandidates,
+            );
+            if (name === "clearPbrLocalEnvironment") return undefined;
+            if (name === "setPbrLocalEnvironmentProbeSet")
+                return args[1]?.kind === "pbr-local-probe-set"
+                    ? undefined
+                    : refuse(
+                          call.node,
+                          "setPbrLocalEnvironmentProbeSet takes a probe set the engine reach knows.",
+                      );
+        }
+        const environments: (Reached & { kind: "environment" })[] = [];
+        const paths: (readonly (string | number)[])[] = [];
+        if (name !== "createPbrLocalEnvironmentProbeSet") {
+            const environment = args[1];
+            if (environment?.kind !== "environment")
+                return refuse(call.node, LOCAL_CUBEMAP.environment);
+            environments.push(environment);
+            paths.push([1]);
+        }
+        const optionIndex = LOCAL_CUBEMAP.optionArgument(name);
+        const optionArgument =
+            optionIndex === undefined ? undefined : argument(call, optionIndex);
+        const plan: LocalCubemapPlan = {
+            kind: LOCAL_CUBEMAP.planKind(name),
+            maxCandidates,
+            entryFileName: fileName,
+            options:
+                optionArgument && optionIndex !== undefined
+                    ? localCubemapOptions(
+                          name,
+                          localCubemapJson(
+                              optionArgument,
+                              environments,
+                              paths,
+                              [optionIndex],
+                          ),
+                          failAt(optionArgument.node),
+                      )
+                    : {},
+            environments: environments.map((environment) => environment.source),
+        };
+        for (const environment of environments) holdEnvironment(environment);
+        const packet = localCubemapPacket(assetRegistry, plan, failAt(call.node));
+        const spell = engineOperation(name)!.spell;
+        preparedCalls.set(call, (engine, operands) => {
+            const at = spelledOperand(call, name, operands);
+            const states = paths.map(([operand, ...keys]) => {
+                const field = keys.reduce<SpelledField | undefined>(
+                    (current, key) =>
+                        typeof key === "number"
+                            ? current?.elements?.()[key]
+                            : current?.field?.(key),
+                    at(Number(operand)),
+                );
+                return `bbl::ir::held_environment(${
+                    field?.cpp ??
+                    refuse(
+                        call.node,
+                        "A local cubemap's environment is not spelled where its options hold it.",
+                    )
+                })`;
+            });
+            return spell(engine, [at(0).cpp, packet(states)]);
+        });
+        return name === "createPbrLocalEnvironmentProbeSet"
+            ? { kind: "pbr-local-probe-set", plan }
+            : undefined;
+    };
+    /**
+     * The load of an environment a local cubemap copies from, which holds
+     * its result by the scene's environment identity
+     * (`bbl::ir::hold_environment`): the pin's `EnvironmentTextures` is
+     * held as that identity.
+     */
+    const holdEnvironment = (
+        environment: Reached & { kind: "environment" },
+    ): void => {
+        if (preparedCalls.has(environment.call)) return;
+        heldResults.set(environment.call, "gpu-environment");
+        preparedCalls.set(environment.call, (engine, [scene]) => {
+            const load = ENGINE_OPERATIONS.loadEnvironment.spell(engine, [
+                "scene",
+                environment.initializer,
+            ]);
+            return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
+                scene?.cpp ??
+                refuse(environment.call.node, "loadEnvironment takes its scene.")
+            })`;
+        });
+    };
     const operation = (
         name: string,
         call: IrExpression,
@@ -3630,6 +3856,14 @@ function reachOnce(
                 });
                 return undefined;
             }
+            case "enablePbrLocalCubemap":
+            case "createPbrLocalEnvironmentProbeSet":
+            case "setPbrEnvironment":
+            case "setPbrLocalEnvironment":
+            case "setPbrLocalEnvironmentProbeSet":
+            case "setPbrLocalEnvironmentProbeDebug":
+            case "clearPbrLocalEnvironment":
+                return localCubemapCall(name, call, args, atRunTime);
             // The lightmap extension's registration (`setPbrLightmap` reads it).
             case "enablePbrLightmap":
                 pbrLightmapEnabled = true;
@@ -4649,7 +4883,9 @@ function reachOnce(
                               call.node,
                               "goToFrame on a property-animation group takes no engine argument.",
                           );
-                if (propertyGroups)
+                // Beside property groups, only a group the reach knows is
+                // a glTF one: emission spells the glTF row on it.
+                if (propertyGroups && args[0]?.kind !== "gltf-animation-group")
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
@@ -4999,7 +5235,8 @@ function reachOnce(
                     ),
                 };
             }
-            // A mesh's group over a clip generation knows, spelled whole.
+            // A mesh's or a camera's group over a clip generation knows,
+            // spelled whole; a camera it animates replays no build.
             case "createPropertyAnimationGroup": {
                 const [, target, made] = args;
                 if (made?.kind !== "animation-clip")
@@ -5008,8 +5245,10 @@ function reachOnce(
                         "createPropertyAnimationGroup takes a clip generation knows here.",
                     );
                 const { clip } = made;
+                // A plain record's paths, where the target is no engine
+                // object the clip animates (`recordAnimationPaths`).
                 const record =
-                    target?.kind !== "mesh"
+                    target?.kind !== "mesh" && target?.kind !== "camera"
                         ? recordAnimationPaths(
                               checker,
                               argument(call, 1),
@@ -5017,14 +5256,12 @@ function reachOnce(
                               (message) => refuse(call.node, message),
                           )
                         : undefined;
-                if (
-                    !record &&
-                    (target?.kind !== "mesh" || clip.target !== "mesh")
-                )
+                if (!record && target?.kind !== clip.target)
                     return refuse(
                         call.node,
-                        "A property animation group of a target other than a mesh or a plain record is not reached yet.",
+                        "A property animation group of a target other than a mesh or a camera its clip animates, or a plain record, is not reached yet.",
                     );
+                if (target?.kind === "camera") cameraPrograms.set(target, null);
                 const options = argument(call, 3);
                 const spelledOptions = propertyAnimationGroupOptions(
                     options &&
@@ -5063,7 +5300,7 @@ function reachOnce(
                                   )
                                   .join(", ")}}`
                             : propertyAnimationTargetsCpp(
-                                  "mesh",
+                                  clip.target,
                                   spelledTarget.cpp,
                                   clip.paths.length,
                               ),
@@ -5918,6 +6155,20 @@ function reachOnce(
                 );
                 return { kind: "texture", storage: "file" };
             }
+            // The `.basis` file generation transcodes, packaged as the entry
+            // compiler's: `basis-loader.ts` sets the texture object's invertY.
+            case "loadBasisTexture2D": {
+                const { url } = knownString(call, 1, name);
+                const path = assetPathCpp(
+                    assetRegistry.registerAsset(url, "basis").output,
+                );
+                preparedCalls.set(call, (engine) =>
+                    compressedTextureLoadCpp(engine, [path], true),
+                );
+                const loaded: Reached = { kind: "texture", storage: "file" };
+                textureObjectFacts.set(loaded, { invertY: true });
+                return loaded;
+            }
             // A line system of polylines generation knows, drawn by the line
             // variant its flags settle.
             case "createLineSystem": {
@@ -6234,7 +6485,12 @@ function reachOnce(
                         ENVIRONMENT_ROTATION.laterSkyboxRefusal,
                     );
                 prepared.set(value, load.initializer);
-                return undefined;
+                return {
+                    kind: "environment",
+                    source: load.environmentAsset.source,
+                    call,
+                    initializer: load.initializer,
+                };
             }
             // The scene's Y rotation, in run order: refused where a visible
             // textured skybox loaded before it (`ENVIRONMENT_ROTATION`).
@@ -6760,6 +7016,47 @@ function reachOnce(
         Reached,
         { invertY?: boolean; uAng?: number | null }
     >();
+    /**
+     * What a parameter read may hold, out of run order: what the reach
+     * knows of the argument each call of its function passes it
+     * (`callSites`, a function the program takes as a value having none),
+     * through the parameters those arguments read, a recursive call's
+     * passing a parameter on to itself adding nothing; none for another
+     * value.
+     */
+    const passedValues = (
+        value: IrExpression,
+        seen = new Set<IrLocal>(),
+    ): (Reached | undefined)[] => {
+        const read = unview(value);
+        if (read.kind !== "local" || read.local.reassigned) return [];
+        const fn = read.local.function;
+        const index = fn.parameters.findIndex(
+            (parameter) => parameter.local === read.local,
+        );
+        const sites =
+            index < 0 || fn.parameters[index]!.rest || referenced.has(fn)
+                ? undefined
+                : callSites.get(fn);
+        if (!sites) return [];
+        seen.add(read.local);
+        return sites.flatMap((call) => {
+            const argument =
+                call.kind === "call" &&
+                !call.arguments
+                    .slice(0, index + 1)
+                    .some((each) => each.spread)
+                    ? call.arguments[index]?.value
+                    : undefined;
+            if (!argument) return [undefined];
+            const each = unview(argument);
+            if (each.kind === "local" && seen.has(each.local)) return [];
+            const known = runtimeValue(argument);
+            if (known) return [known];
+            const nested = passedValues(argument, seen);
+            return nested.length > 0 ? nested : [undefined];
+        });
+    };
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -7065,16 +7362,24 @@ function reachOnce(
             (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
             name === "material"
         ) {
-            if (value?.kind !== "material")
+            const materials = value ? [value] : passedValues(stored);
+            for (const material of materials) {
+                if (material?.kind !== "material")
+                    return refuse(
+                        node,
+                        "A mesh material the engine reach does not know.",
+                    );
+                recordMeshMaterialStore(
+                    { sceneManifest },
+                    owner.kind === "mesh"
+                        ? { sceneMeshIndex: owner.sceneMeshIndex }
+                        : {},
+                    material.value,
+                    (reason) => refuse(node, reason),
+                );
+            }
+            if (materials.length === 0)
                 refuse(node, "A mesh material the engine reach does not know.");
-            recordMeshMaterialStore(
-                { sceneManifest },
-                owner.kind === "mesh"
-                    ? { sceneMeshIndex: owner.sceneMeshIndex }
-                    : {},
-                value.value,
-                (reason) => refuse(node, reason),
-            );
         } else if (owner?.kind === "runtime-mesh")
             refuse(
                 node,
@@ -7297,6 +7602,32 @@ function reachOnce(
             refuse(store.node, NODE_INPUT_REFUSALS.order);
         reachFeature(NODE_INPUTS_FEATURE, store.node);
     };
+    /**
+     * Whether a store is the material assignment of a recursive walk over a
+     * node's children that reaches it only for a mesh (the entry
+     * compiler's `isRecursiveImportedMeshWalk`): every scene node has
+     * `children` and `rotationQuaternion`, so its arm runs exactly where
+     * the node holds `_gpu`.
+     */
+    const recursiveMeshWalkStore = (node: ts.Node): boolean => {
+        let loop: ts.Node | undefined = node.parent;
+        while (loop && !ts.isForOfStatement(loop) && !ts.isFunctionLike(loop))
+            loop = loop.parent;
+        const binding =
+            loop &&
+            ts.isForOfStatement(loop) &&
+            ts.isVariableDeclarationList(loop.initializer) &&
+            loop.initializer.declarations.length === 1
+                ? loop.initializer.declarations[0]!.name
+                : undefined;
+        return (
+            !!binding &&
+            ts.isIdentifier(binding) &&
+            loop !== undefined &&
+            ts.isForOfStatement(loop) &&
+            isRecursiveImportedMeshWalk(loop, binding) === node
+        );
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -7316,10 +7647,13 @@ function reachOnce(
         // its own (`makesOwnMeshes`): a loaded asset's, which takes its
         // material as a mesh generation does not know.
         const loadedMesh: Reached = { kind: "runtime-mesh" };
+        const walked = name === "material" && recursiveMeshWalkStore(stored.node);
+        if (walked)
+            storeSpellings.set(stored.node, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
             (name === "material" &&
-            engineHandleKind(object) === "mesh" &&
+            (engineHandleKind(object) === "mesh" || walked) &&
             !makesOwnMeshes()
                 ? loadedMesh
                 : undefined);
@@ -7487,7 +7821,9 @@ function reachOnce(
                 ? { kind: "ssao-temporal", manifest: owner.manifest }
                 : owner?.kind === "mesh" && name === "material"
                   ? meshMaterial(owner.sceneMeshIndex)
-                  : owner?.kind === "asset" && name === "entities"
+                  : owner?.kind === "asset" && name === "animationGroups"
+                    ? { kind: "gltf-animation-groups" }
+                    : owner?.kind === "asset" && name === "entities"
                     ? {
                           kind: "asset-entities",
                           ...(owner.asset ? { asset: owner.asset } : {}),
@@ -8500,7 +8836,9 @@ function reachOnce(
               }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
-              : undefined;
+              : owner?.kind === "gltf-animation-groups"
+                ? { kind: "gltf-animation-group" }
+                : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -10228,6 +10566,12 @@ function reachOnce(
                 runtimeValue(read.then),
                 runtimeValue(read.otherwise),
             );
+        // `list ?? []`: the list's elements, or none.
+        if (read.kind === "logical" && read.operator === "??") {
+            const fallback = unview(read.right);
+            if (fallback.kind === "array" && fallback.elements.length === 0)
+                return runtimeValue(read.left);
+        }
         if (mapCall(read, "get")) return mappedValueOf(read);
         const flattened = flattenedMeshes(read, false);
         if (flattened) return flattened;
@@ -10886,7 +11230,8 @@ function reachOnce(
             call.node,
             "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
         );
-    eraseGenerated();
+    // A trial `engineReach` runs again leaves the program as it found it.
+    if (mixed.length === 0) eraseGenerated();
     sceneManifest.settle();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
@@ -10900,6 +11245,7 @@ function reachOnce(
         prepared,
         callbacks,
         preparedCalls,
+        heldResults,
         runtimeMeshes,
         storeSpellings,
         taskTextures,
@@ -13071,6 +13417,27 @@ function animationDocument(
 }
 
 /** An object literal's value generation knows. */
+/** A value generation knows as a local cubemap's plan packs it (finite numbers, strings, booleans, lists and records of them). */
+function generationJson(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): LocalCubemapJson | undefined {
+    if (typeof value === "number")
+        return Number.isFinite(value) ? value : undefined;
+    if (typeof value === "string" || typeof value === "boolean") return value;
+    if (isGenerationList(value)) {
+        const items = value.map(generationJson);
+        return items.every((item) => item !== undefined) ? items : undefined;
+    }
+    if (!isKnownRecord(value)) return undefined;
+    const record: { [key: string]: LocalCubemapJson } = {};
+    for (const [key, member] of Object.entries(value)) {
+        const json = generationJson(member);
+        if (json === undefined) return undefined;
+        record[key] = json;
+    }
+    return record;
+}
+
 function isKnownRecord(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): value is { readonly [key: string]: GenerationValue } {

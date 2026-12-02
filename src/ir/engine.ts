@@ -2705,20 +2705,19 @@ function settledDocument(
  * reads nothing else and writes nothing. Undefined otherwise.
  */
 function builtDocument(fn: IrFunction): GenerationValue | undefined {
-    const statements = fn.body.statements;
-    let returned: IrExpression | undefined;
-    for (const [index, each] of statements.entries()) {
-        if (each.kind === "return" && index === statements.length - 1)
-            returned = each.value;
-        else if (
-            each.kind !== "declare" ||
-            each.local.reassigned ||
-            !each.initializer ||
-            generationValue(each.initializer) === UNKNOWN_AT_GENERATION
+    const shape = returnedLast(fn);
+    if (
+        !shape ||
+        shape.before.some(
+            (each) =>
+                each.kind !== "declare" ||
+                each.local.reassigned ||
+                !each.initializer ||
+                generationValue(each.initializer) === UNKNOWN_AT_GENERATION,
         )
-            return undefined;
-    }
-    if (!returned) return undefined;
+    )
+        return undefined;
+    const returned = shape.returned;
     const value = generationValue(returned);
     if (typeof value !== "object" || value === null) return undefined;
     const holdsDocument = (held: GenerationValue): boolean =>
@@ -2726,6 +2725,22 @@ function builtDocument(fn: IrFunction): GenerationValue | undefined {
         held !== null &&
         (documentObjects.has(held) || Object.values(held).some(holdsDocument));
     return holdsDocument(value) ? value : undefined;
+}
+
+/**
+ * A function body that runs its statements and ends returning a value, no
+ * other statement returning: the statements before, and the value.
+ */
+function returnedLast(
+    fn: IrFunction,
+): { before: readonly IrStatement[]; returned: IrExpression } | undefined {
+    const statements = fn.body.statements;
+    for (const [index, each] of statements.entries())
+        if (each.kind === "return")
+            return index === statements.length - 1 && each.value
+                ? { before: statements.slice(0, index), returned: each.value }
+                : undefined;
+    return undefined;
 }
 
 /** A `JSON.parse` result, as the generation value it is. */
@@ -3119,12 +3134,74 @@ export function settledTest(
     reads: boolean,
 ): boolean | undefined {
     if (hasEffects(test, reads)) return undefined;
-    const value = generationValue(test);
-    return value !== UNKNOWN_AT_GENERATION
-        ? generationTruthy(value)
-        : madeEngineObject(test)
-          ? true
-          : undefined;
+    return settledTruthiness(test);
+}
+
+/**
+ * Whether a value is truthy where generation settles that, though not
+ * always the value itself: an engine object an operation made, an object,
+ * array or function literal whatever its members, a never-reassigned local
+ * through its initializer, and `!`, `&&`, `||`, `??` and a conditional over
+ * such operands.
+ */
+function settledTruthiness(
+    expression: IrExpression,
+    seen: ReadonlySet<IrLocal> = new Set(),
+): boolean | undefined {
+    const value = generationValue(expression);
+    if (value !== UNKNOWN_AT_GENERATION) return generationTruthy(value);
+    if (madeEngineObject(expression)) return true;
+    const read = unview(expression);
+    switch (read.kind) {
+        case "object":
+        case "array":
+        case "closure":
+            return true;
+        case "local": {
+            const initializer = localInitializers.get(read.local);
+            if (read.local.reassigned || seen.has(read.local) || !initializer)
+                return undefined;
+            return settledTruthiness(
+                initializer,
+                new Set([...seen, read.local]),
+            );
+        }
+        case "unary": {
+            const operand =
+                read.operator === "!"
+                    ? settledTruthiness(read.operand, seen)
+                    : undefined;
+            return operand === undefined ? undefined : !operand;
+        }
+        case "conditional": {
+            const test = settledTruthiness(read.test, seen);
+            return test === undefined
+                ? undefined
+                : settledTruthiness(test ? read.then : read.otherwise, seen);
+        }
+        // A program function's result where its body declares and evaluates,
+        // then returns one value: that value's.
+        case "call": {
+            const fn = programCallee(read);
+            const shape = fn && !fn.async && !fn.generator && returnedLast(fn);
+            return shape &&
+                shape.before.every(
+                    (each) => each.kind === "declare" || each.kind === "expression",
+                )
+                ? settledTruthiness(shape.returned, seen)
+                : undefined;
+        }
+        case "logical": {
+            if (read.operator === "??") return undefined;
+            const left = settledTruthiness(read.left, seen);
+            if (left === undefined) return undefined;
+            return left === (read.operator === "||")
+                ? left
+                : settledTruthiness(read.right, seen);
+        }
+        default:
+            return undefined;
+    }
 }
 
 /**
@@ -5209,11 +5286,14 @@ function holdsCanvas(type: ts.Type): boolean {
     );
 }
 
-/** The program's locals holding a canvas (`holdsCanvas`). */
+/** The program's locals holding a canvas (`holdsCanvas`), its parameters included. */
 function canvasLocals(program: IrProgram): Set<IrLocal> {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
-        for (const local of fn.locals)
+        for (const local of [
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ])
             if (holdsCanvas(local.type)) canvases.add(local);
     return canvases;
 }

@@ -359,6 +359,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         callbacks: new Set(),
         functions: [],
         preparedCalls: new Map(),
+        heldResults: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
@@ -1417,6 +1418,145 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "A sprite clear colour generation does not know is not reached yet.",
+    );
+});
+
+test("animates a camera through a property group beside a container's glTF groups", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-camera-group-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "fish.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "fish" }],
+        }),
+    );
+    const source = (groups: string) =>
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const cam = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = cam;
+    const fish = await loadGltf(engine, "fish.glb");
+    addToScene(scene, fish);
+    for (const group of ${groups}) stopAnimation(group);
+    const manager = createAnimationManager({ engine });
+    const clip = createPropertyAnimationClip("orbit", [{ path: "alpha", keys: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }] }], { frameRate: 10 });
+    createPropertyAnimationGroup(manager, cam, clip, { loop: true });
+    onBeforeRender(scene, (deltaMs) => updateAnimationManager(manager, deltaMs));
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (groups: string) =>
+        compileIrSource(source(groups), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp } = compile("fish.animationGroups ?? []");
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationTarget\{bbl::PropertyAnimationTargetKind::camera, \{\}, \w+\.value, \{\}\}/,
+    );
+    assert.match(cpp, /bbl::stop_animation\(\w+, \w+\)/);
+    // The scene's groups may hold a property group: the glTF row may not.
+    assert.throws(
+        () => compile("scene.animationGroups"),
+        /stopAnimation in a program with property animation groups is not reached yet/,
+    );
+});
+
+test("takes the canvas an exported scene function is passed as the engine's surface", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+export async function run(canvas: HTMLCanvasElement): Promise<void> {
+    const start = performance.now();
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.initMs = String(performance.now() - start);
+    canvas.dataset.ready = "true";
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+if (canvas) {
+    void run(canvas);
+}
+`,
+        { fileName: "exported-scene-canvas.ts" },
+    );
+    assert.doesNotMatch(cpp, /initMs|dataset/);
+});
+
+test("runs a recursive material walk over a loaded hierarchy and its clone, storing only on meshes", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-material-walk-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "ball.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "ball", children: [1] }, { name: "shell" }],
+        }),
+    );
+    const source = (test: string) =>
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { TransformNode } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const result = await loadGltf(engine, "ball.glb");
+    addToScene(scene, result);
+    const root = result.entities[0] as TransformNode;
+    const red = createPbrMaterial({ baseColorFactor: [1, 0, 0, 1] });
+    const blue = createPbrMaterial({ baseColorFactor: [0, 0, 1, 1] });
+    function setMaterial(node: TransformNode, mat: typeof red): void {
+        for (const child of node.children) {
+            if (${test}) {
+                setMaterial(child as TransformNode, mat);
+            } else {
+                (child as any).material = mat;
+            }
+        }
+    }
+    setMaterial(root, red);
+    const copy = cloneTransformNode(root);
+    setMaterial(copy, blue);
+    addToScene(scene, copy);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (test: string) =>
+        compileIrSource(source(test), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp } = compile(
+        `"children" in child && "rotationQuaternion" in child && !("_gpu" in child)`,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::scene_node_in\(bbl::SceneNodeHandle\(\w+\), "rotationQuaternion"\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_mesh_material\([^,]+, bbl::ir::scene_node_mesh\(\w+\), \w+\)/,
+    );
+    // Another test proves no mesh: the store's node may be any.
+    assert.throws(
+        () => compile(`"children" in child && !("_gpu" in child)`),
+        /A store the engine reach records/,
     );
 });
 
@@ -3300,6 +3440,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         callbacks: new Set(),
         functions: [],
         preparedCalls: new Map(),
+        heldResults: new Map(),
         runtimeMeshes: new Map(),
         storeSpellings: new Map(),
         taskTextures: new Map(),
@@ -12216,4 +12357,144 @@ await startEngine(engine);
         { fileName: "operand-load.ts" },
     );
     assert.match(cpp, /bbl::load_file_texture\(/);
+});
+
+test("packs local cubemaps over the environments their loads hold; a rerun of the reach keeps generation's steps", (t) => {
+    const source = (debug: string, extra = "") => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await enablePbrLocalCubemap({ maxCandidates: 2 });
+    const options = { brdfUrl: "/brdf-lut.png", skipGround: true, skipSkybox: true };
+    const left = await loadEnvironment(scene, "/textures/scene186/left.env", options);
+    const right = await loadEnvironment(scene, "/textures/scene186/right.env", options);
+    const blended = createPbrMaterial({});
+    const single = createPbrMaterial({});
+    const whole = createPbrMaterial({});
+    const set = createPbrLocalEnvironmentProbeSet(scene, {
+        probes: [
+            { environment: left, capturePosition: [-3, 0, 1], projectionPosition: [-3, 0, 2], projectionSize: [6, 5, 5], influencePosition: [-3, 0, 2], influenceInnerSize: [0.1, 5, 5], influenceOuterPosition: [0, 0, 2], influenceOuterSize: [24, 6, 6] },
+            { environment: right, capturePosition: [3, 0, 1], projectionPosition: [3, 0, 2], projectionSize: [6, 5, 5], influencePosition: [3, 0, 2], influenceInnerSize: [0.1, 5, 5], influenceOuterPosition: [0, 0, 2], influenceOuterSize: [24, 6, 6] },
+        ],
+        voxelGrid: { minimum: [-6, -2.5, -0.5], maximum: [6, 2.5, 4.5], cellSize: 2 },
+    });
+    setPbrLocalEnvironmentProbeDebug(set, ${debug});
+    setPbrLocalEnvironmentProbeSet(blended, set);
+    const pair = blended ? { material: single } : null;
+    if (pair) setPbrLocalEnvironment(pair.material, left, { capturePosition: [0, 0, 1], projectionPosition: [0, 0, 2], projectionSize: [6, 5, 5] });
+    setPbrEnvironment(whole, right);
+    const first = createSphere(engine, {});
+    first.material = blended;
+    addToScene(scene, first);
+    const second = createSphere(engine, {});
+    second.material = single;
+    addToScene(scene, second);
+    const third = createSphere(engine, {});
+    third.material = whole;
+    addToScene(scene, third);
+    ${extra}
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (debug: string, extra?: string) =>
+        compileIrSource(source(debug, extra), {
+            fileName: "local-cubemap.ts",
+            publicUrl: pinnedLabPublicUrl(),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("false");
+    // Each load a cubemap copies from holds its state by the scene's environment identity.
+    assert.equal(cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)?.length, 2);
+    assert.match(cpp, /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/);
+    assert.equal(cpp.match(/\.local_environment = /g)?.length, 3);
+    assert.match(cpp, /#include <bblite\/ir_local_cubemap\.hpp>/);
+    assert.ok(manifest.features.includes("material:local-cubemap"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/local-cubemap");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A debug change packs the set anew over environments the call does not name.
+    assert.throws(
+        () => compile("true"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A probe set's debug change") === true,
+    );
+    // A function followed at one call and walked out of run order at the
+    // other: the reach runs again with it unordered, its first trial
+    // having erased no generation step, so the lightmap's refusal is its
+    // own, not `enablePbrLocalCubemap`'s.
+    assert.throws(
+        () =>
+            compile(
+                "false",
+                `await enablePbrLightmap();
+    const lightmap = await loadTexture2D(engine, "https://example.com/lightmap.png");
+    const bake = (material: PbrMaterialProps): void => setPbrLightmap(material, lightmap);
+    bake(whole);
+    if (canvas.width > 1) bake(whole);`,
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "An engine operation that records per call",
+            ) === true,
+    );
+});
+
+test("loads a .basis texture generation transcodes, its texture object's invertY set", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadBasisTexture2D, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = await loadBasisTexture2D(engine, "https://example.com/plane.basis");
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    setStandardEmissiveTexture(material, texture);
+    const box = createBox(engine, 2);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "basis.ts", readAssetBytes: readAssetBytesSync },
+    );
+    assert.match(
+        cpp,
+        /bbl::StoredTexture \w+ = bbl::load_compressed_texture\(\w+, bbl::asset_path\("[^"]+-plane\.ktx"\), true\);/,
+    );
+    assert.ok(manifest.features.includes("texture:compressed"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/basis");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });

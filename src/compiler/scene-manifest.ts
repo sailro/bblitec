@@ -917,6 +917,13 @@ export class SceneManifestRecorder {
         this.sceneMaterials.recordScenePbrShadowOnly(index, options);
     }
 
+    public recordScenePbrLocalCubemap(
+        index: number,
+        candidates: number | undefined,
+    ): void {
+        this.sceneMaterials.recordScenePbrLocalCubemap(index, candidates);
+    }
+
     public recordScenePbrPlugins(
         plugins: readonly MaterialPluginManifest[],
         index: number,

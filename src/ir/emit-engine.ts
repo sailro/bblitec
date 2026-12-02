@@ -427,6 +427,8 @@ export interface EngineEmissionOptions {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared, by call. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
@@ -536,6 +538,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           `The engine operation ${name} spells nothing: generation consumes it, and the engine reach did not erase this call.`,
                       )
                     : cpp;
+            const held = options.heldResults.get(expression);
+            const result = held ? { handle: held } : engineCallResult(operation);
             const preparedCall =
                 options.preparedCalls.get(expression) ??
                 operation.spellOperands;
@@ -547,7 +551,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             args.map((operand) => spelledField(operand, name)),
                         ),
                     ),
-                    ...engineCallResult(operation),
+                    ...result,
                 };
             // A bag member's function, which the reach walked (`reachBag`).
             const walkedMember = (
@@ -1270,10 +1274,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             "A name not held as a string is not spelled yet.",
                         ),
                 );
-            if (object.handle === "mesh" && name === "material")
+            // A mesh's material, or one a recursive walk stores on a
+            // scene node only where it is a mesh (`walked-mesh-material`).
+            const walked =
+                object.handle === "scene-node" &&
+                options.storeSpellings.get(node)?.kind ===
+                    "walked-mesh-material";
+            if ((object.handle === "mesh" || walked) && name === "material")
                 return meshMaterialAssignmentCpp(
                     options.engine,
-                    object.cpp,
+                    walked
+                        ? `bbl::ir::scene_node_mesh(${object.cpp})`
+                        : object.cpp,
                     spellArgument(
                         { kind: "handle", handle: "material" },
                         value,

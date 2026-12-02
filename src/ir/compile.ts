@@ -1,3 +1,4 @@
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
 import { projectCompileResult } from "../compiler/compile-result.js";
@@ -60,6 +61,7 @@ import {
     type IrEntryOptions,
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
+import { testsSceneNodeKeys } from "./scene-node-reads.js";
 import { walkFunction } from "./walk.js";
 import type {
     IrExpression,
@@ -93,6 +95,8 @@ export interface IrCompilation {
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
     readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
+    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
@@ -265,6 +269,7 @@ function lowerIr(
         prepared: reach.prepared,
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
+        heldResults: reach.heldResults,
         runtimeMeshes: reach.runtimeMeshes,
         storeSpellings: reach.storeSpellings,
         taskTextures: reach.taskTextures,
@@ -507,6 +512,7 @@ function engineProgram(
                     callbacks: lowered.callbacks,
                     functions: lowered.ir.functions,
                     preparedCalls: lowered.preparedCalls,
+                    heldResults: lowered.heldResults,
                     runtimeMeshes: lowered.runtimeMeshes,
                     storeSpellings: lowered.storeSpellings,
                     taskTextures: lowered.taskTextures,
@@ -547,15 +553,23 @@ function engineProgram(
                 meshProfileFallbackCpp(includes),
                 // The engine's reads of the scene nodes a container's
                 // entities lead to (`bbl::ir::asset_entities`), a scene
-                // node's name (`bbl::ir::scene_node_name_value`), and a
-                // texture's UV transform record (`bbl::ir::texture_uv_record`).
+                // node's name (`bbl::ir::scene_node_name_value`), key
+                // tests (`bbl::ir::scene_node_in`) and walked mesh
+                // (`bbl::ir::scene_node_mesh`), and a texture's UV
+                // transform record (`bbl::ir::texture_uv_record`).
                 ...([...lowered.storeSpellings.values()].some(
                     (spelling) =>
                         spelling.kind === "asset-entities" ||
                         spelling.kind === "scene-node-name" ||
+                        spelling.kind === "walked-mesh-material" ||
                         spelling.kind === "texture-uv",
-                )
+                ) || testsSceneNodeKeys(lowered.ir)
                     ? ["#include <bblite/ir_engine.hpp>"]
+                    : []),
+                // The environments local cubemaps copy from
+                // (`bbl::ir::held_environment`).
+                ...(features.includes("material:local-cubemap")
+                    ? ["#include <bblite/ir_local_cubemap.hpp>"]
                     : []),
                 // The timing snapshot as the program's object
                 // (`bbl::ir::render_task_gpu_timings`).

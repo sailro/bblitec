@@ -410,6 +410,16 @@ export class SceneMaterialRecorder {
             options;
     }
 
+    /** A local environment's candidate count on the material, or none once cleared. */
+    public recordScenePbrLocalCubemap(
+        index: number,
+        candidates: number | undefined,
+    ): void {
+        const material = this.sceneMaterialForSetter("setPbrLocalEnvironment", index);
+        if (candidates === undefined) delete material.localCubemapCandidates;
+        else material.localCubemapCandidates = candidates;
+    }
+
     public recordScenePbrSheen(
         sheen: ScenePbrSheenManifest,
         index: number,
