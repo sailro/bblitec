@@ -531,7 +531,7 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
         ],
         [
             'const link = document.createElement("a");\n    link.href = "/next";',
-            "A store to the DOM property href of an element is not spelled yet.",
+            "A link's href, which navigates the window, outside a window application is not reached yet.",
         ],
         [
             'const box = document.createElement("div");\n    box.className += " open";',
