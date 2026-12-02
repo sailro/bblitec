@@ -6735,6 +6735,74 @@ main().catch(console.error);
     assert.ok(!manifest.features.includes("animation:gltf-groups"));
 });
 
+test("holds a record of property groups as property groups, read by name and at a run-time key", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, onBeforeRender, playAnimation, registerScene, setAnimationWeight, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+import type { AnimationGroup, AnimationManager } from "babylon-lite";
+type State = "rest" | "walk";
+class Controller {
+    private readonly manager: AnimationManager;
+    private readonly groups: Record<State, AnimationGroup>;
+    private current: State = "rest";
+    constructor(target: { angle: number }) {
+        this.manager = createAnimationManager();
+        enablePropertyAnimationBlending(this.manager);
+        const clip = createPropertyAnimationClip("swing", [{ path: "angle", frameRate: 30, keys: [{ frame: 0, value: 0 }, { frame: 30, value: 1 }] }]);
+        this.groups = {
+            rest: createPropertyAnimationGroup(this.manager, target, clip, { loop: true }),
+            walk: createPropertyAnimationGroup(this.manager, target, clip, { loop: false }),
+        };
+        stopAnimation(this.groups.walk);
+        setAnimationWeight(this.groups.walk, 0);
+    }
+    fadeTo(state: State): void {
+        if (state === this.current) return;
+        const from = this.groups[this.current];
+        const to = this.groups[state];
+        if (!to.loopAnimation) to.currentTime = 0;
+        playAnimation(to);
+        crossFadeAnimationGroups(this.manager, from, to, { durationMs: 150 });
+        this.current = state;
+    }
+    tick(deltaMs: number): void {
+        updateAnimationManager(this.manager, deltaMs);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    const controller = new Controller({ angle: 0 });
+    let frames = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        frames += 1;
+        controller.fadeTo(frames % 60 < 30 ? "walk" : "rest");
+        controller.tick(deltaMs);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "property-group-record.ts" },
+    );
+    // Each read unboxes the group record its field holds.
+    assert.doesNotMatch(cpp, /AnimationGroupHandle/);
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroup \w+ = bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::element\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::stop_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::get\(/,
+    );
+    assert.match(cpp, /\w+->loop\b/);
+    assert.match(cpp, /\w+->current_time = 0(?:\.0)?;/);
+    buildIrNative(t, "property-group-record", cpp, manifest.features);
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
@@ -11094,12 +11162,17 @@ void run();
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
 });
-/** A realm program's C++ built natively (`/Zs`) with its features' runtime macros, where a native compiler is available. */
-function buildRealmNative(
+/**
+ * A program's C++ built natively (`/Zs`) with its features' runtime macros
+ * and `flags` (a realm's `HEADLESS_REALM_FLAGS`), where a native compiler
+ * is available.
+ */
+function buildIrNative(
     t: TestContext,
     name: string,
     cpp: string,
     features: string[],
+    flags: readonly string[] = [],
 ): void {
     const tools = optionalNativeFixtureTools(false);
     if (!tools) {
@@ -11112,7 +11185,7 @@ function buildRealmNative(
     const file = resolve(directory, "main.cpp");
     writeFileSync(file, cpp);
     runNativeFixtureCompiler(tools, [
-        ...HEADLESS_REALM_FLAGS,
+        ...flags,
         ...irRuntimeMacroFlags(features),
         "/Zs",
         "/I",
@@ -11182,7 +11255,13 @@ void main();
         cpp,
         /bbl_register_scene\(bbl::ir::as_lvalue\(bbl::create_scene_context\(/,
     );
-    buildRealmNative(t, "packaged-fetch-streams", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "packaged-fetch-streams",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
 });
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
@@ -11222,7 +11301,13 @@ void main();
         /bbl::ir::response_text\(/,
     ])
         assert.match(cpp, pattern);
-    buildRealmNative(t, "packaged-fetch-body", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "packaged-fetch-body",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
 });
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(

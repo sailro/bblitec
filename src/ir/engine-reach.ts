@@ -11184,7 +11184,15 @@ function reachOnce(
               ? { ...owner, kind: "asset-entity" }
               : owner?.kind === "gltf-animation-groups"
                 ? { kind: "gltf-animation-group" }
-                : undefined;
+                : // A record of property groups at a run-time key: one of
+                  // them, which their manager drives.
+                  owner?.kind === "record" &&
+                    owner.fields.size > 0 &&
+                    [...owner.fields.values()].every(
+                        (field) => field?.kind === "property-animation-group",
+                    )
+                  ? { kind: "property-animation-group" }
+                  : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -13077,6 +13085,7 @@ function reachOnce(
         const read = unview(value);
         if (read.kind === "property")
             return member(boundValue(read.object), read.name);
+        if (read.kind === "element") return elementOf(boundValue(read.object));
         if (read.kind === "this") return thisInstance(read);
         if (read.kind !== "local") return undefined;
         if (values.has(read.local) || read.local.reassigned)

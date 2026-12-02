@@ -135,6 +135,7 @@ import {
     defaultRenderTaskHandleCpp,
     FRAME_GRAPH_CONTEXT,
     postProcessOutputTargetCpp,
+    propertyGroupReadCpp,
     SCREEN_SPACE_TASK,
     renderTaskTargetsCpp,
     type TypedArrayElement,
@@ -4445,29 +4446,13 @@ export class PropertyAccessLowerer {
             owner.kind === "animation-group" &&
             owner.animationGroupSource === "property"
         ) {
-            if (property === "loopAnimation" || property === "isPlaying") {
+            const field = propertyGroupReadCpp(owner.cpp, property);
+            if (field)
                 return {
-                    kind: "boolean",
-                    cpp:
-                        `${owner.cpp}->` +
-                        (property === "loopAnimation" ? "loop" : "playing"),
-                    dataType: { kind: "boolean" },
+                    kind: field.kind,
+                    cpp: field.cpp,
+                    dataType: { kind: field.kind },
                 };
-            }
-            const field = {
-                currentTime: "current_time",
-                duration: "clip.duration",
-                frameRate: "clip.frame_rate",
-                speedRatio: "speed_ratio",
-                weight: "weight",
-            }[property];
-            if (field) {
-                return {
-                    kind: "number",
-                    cpp: `${owner.cpp}->${field}`,
-                    dataType: { kind: "number" },
-                };
-            }
         }
         const browserFileProperty = compileBrowserFileProperty(
             this.context,

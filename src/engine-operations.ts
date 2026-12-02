@@ -3737,6 +3737,32 @@ export function propertyGroupCurrentTimeCpp(
     return `${group}->current_time = ${time};`;
 }
 
+/** A property group's public fields a read takes: the record's native member and the value's kind. */
+const PROPERTY_GROUP_FIELDS: Readonly<
+    Record<
+        string,
+        { readonly member: string; readonly kind: "boolean" | "number" }
+    >
+> = {
+    loopAnimation: { member: "loop", kind: "boolean" },
+    isPlaying: { member: "playing", kind: "boolean" },
+    currentTime: { member: "current_time", kind: "number" },
+    duration: { member: "clip.duration", kind: "number" },
+    frameRate: { member: "clip.frame_rate", kind: "number" },
+    speedRatio: { member: "speed_ratio", kind: "number" },
+    weight: { member: "weight", kind: "number" },
+};
+
+/** `group.<name>` on a property group, where its record publishes the field. */
+export function propertyGroupReadCpp(
+    group: string,
+    name: string,
+): { readonly cpp: string; readonly kind: "boolean" | "number" } | undefined {
+    if (!Object.hasOwn(PROPERTY_GROUP_FIELDS, name)) return undefined;
+    const field = PROPERTY_GROUP_FIELDS[name]!;
+    return { cpp: `${group}->${field.member}`, kind: field.kind };
+}
+
 /** A cross-fade's group, as the weight fade takes a property or a glTF one. */
 export function animationFadeTargetCpp(
     group: string,

@@ -135,6 +135,7 @@ import {
     lightParentCpp,
     animationGroupMaskCpp,
     propertyGroupCurrentTimeCpp,
+    propertyGroupReadCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
     MORPH_TARGETS,
@@ -853,6 +854,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     value: true,
                 };
+            // A property group's public field, off its record.
+            const groupField =
+                object.handle === "property-animation-group"
+                    ? propertyGroupReadCpp(object.cpp, name)
+                    : undefined;
+            if (groupField)
+                return { cpp: groupField.cpp, primitive: groupField.kind };
             // A media query list's state, as the entry compiler reads it.
             if (
                 object.handle === "worker-media-query" &&
