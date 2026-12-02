@@ -47,7 +47,7 @@ import { unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
-import { holdsOnly } from "../compiler/type-facts.js";
+import { holdsOnly, presentMembers } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
 import {
@@ -4458,13 +4458,23 @@ function deferHostLookups(program: IrProgram, engine: IrLocal): void {
     if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
 }
 
-/** The program's locals holding a canvas. */
+/** Whether a binding of `type` holds a canvas: every present member of it is one (`HTMLCanvasElement | null` of a query). */
+function holdsCanvas(type: ts.Type): boolean {
+    const present = presentMembers(type);
+    return (
+        present.length > 0 &&
+        present.every(
+            (member) => libraryName(member.getSymbol()) === "HTMLCanvasElement",
+        )
+    );
+}
+
+/** The program's locals holding a canvas (`holdsCanvas`). */
 function canvasLocals(program: IrProgram): Set<IrLocal> {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
         for (const local of fn.locals)
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                canvases.add(local);
+            if (holdsCanvas(local.type)) canvases.add(local);
     return canvases;
 }
 
@@ -4533,8 +4543,7 @@ function writesCanvasReady(
     const holders = new Set(canvases);
     for (const fn of program.functions)
         for (const { local } of fn.parameters)
-            if (libraryName(local.type) === "HTMLCanvasElement")
-                holders.add(local);
+            if (holdsCanvas(local.type)) holders.add(local);
     let ready = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
