@@ -26,6 +26,7 @@ import {
     mat4FactoryCpp,
     defaultOptionFields,
     MESH_DATA_CPP,
+    MESH_ATTRIBUTE_UPDATES,
     THIN_INSTANCE_UPDATES,
     TUBE,
     VEC3_MATH,
@@ -1706,15 +1707,18 @@ function compileUpdateMeshAttribute(
         ).cpp;
         return captured + (index === 4 ? ".to_optional()" : ".value_or(0.0)");
     });
-    context.reachFeature("mesh:update-attributes", call);
+    context.reachFeature(MESH_ATTRIBUTE_UPDATES.feature, call);
     return {
         kind: "void",
-        cpp:
-            "bbl::update_mesh_" +
-            attribute +
-            "(" +
-            [engineCpp, meshCpp, values, ...range].join(", ") +
-            ")",
+        cpp: MESH_ATTRIBUTE_UPDATES.cpp(
+            attribute,
+            engineCpp,
+            meshCpp,
+            values,
+            range[0]!,
+            range[1]!,
+            range[2]!,
+        ),
     };
 }
 

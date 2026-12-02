@@ -774,6 +774,48 @@ function discoverPackagedDirectory(
     if (!isStringValue(suffix)) {
         return undefined;
     }
+    const found = packagedDirectory(context, logicalPrefix, accepts);
+    if (!found) return undefined;
+    if ("refusal" in found) return context.fail(prefixNode, found.refusal);
+    const assets = found.files.map(({ key, logicalSource, file }) => ({
+        key,
+        logicalSource,
+        output: register(logicalSource, logicalSource),
+        file,
+    }));
+    return {
+        assets,
+        selected: suffix,
+        // The whole URL: the known prefix, then the selected suffix.
+        url: {
+            ...suffix,
+            cpp: `(std::string(${context.cppString(logicalPrefix)}) + ${suffix.cpp})`,
+        },
+    };
+}
+
+/**
+ * The readable files of the local directory a URL prefix generation knows
+ * names (`fetch(BASE + name)`), limited to what `accepts`, each by its
+ * name under the prefix and the URL a fetch of it requests: the closed set
+ * a run-time name selects among. Undefined for a prefix naming no local
+ * directory (a network one); a refusal for one holding no readable file.
+ * Both pipelines package it.
+ */
+export function packagedDirectory(
+    context: Pick<StaticFetchContext, "options">,
+    logicalPrefix: string,
+    accepts: (source: string) => boolean,
+):
+    | {
+          readonly files: readonly {
+              readonly key: string;
+              readonly logicalSource: string;
+              readonly file: string;
+          }[];
+      }
+    | { readonly refusal: string }
+    | undefined {
     const logicalBase = logicalPrefix.endsWith("/")
         ? logicalPrefix
         : `${logicalPrefix}/`;
@@ -805,37 +847,21 @@ function discoverPackagedDirectory(
             )
             .sort();
     } catch (error: unknown) {
-        context.fail(
-            prefixNode,
-            `Dynamic fetch base '${logicalBase}' is not a readable local asset directory: ${
+        return {
+            refusal: `Dynamic fetch base '${logicalBase}' is not a readable local asset directory: ${
                 error instanceof Error ? error.message : String(error)
             }`,
-        );
-    }
-    if (files.length === 0) {
-        context.fail(
-            prefixNode,
-            `Dynamic fetch base '${logicalBase}' contains no files.`,
-        );
-    }
-    const assets = files.map((file) => {
-        const key = relative(directory, file).split(sep).join("/");
-        const logicalSource = `${logicalBase}${key}`;
-        return {
-            key,
-            logicalSource,
-            output: register(logicalSource, logicalSource),
-            file,
         };
-    });
+    }
+    if (files.length === 0)
+        return {
+            refusal: `Dynamic fetch base '${logicalBase}' contains no files.`,
+        };
     return {
-        assets,
-        selected: suffix,
-        // The whole URL: the known prefix, then the selected suffix.
-        url: {
-            ...suffix,
-            cpp: `(std::string(${context.cppString(logicalPrefix)}) + ${suffix.cpp})`,
-        },
+        files: files.map((file) => {
+            const key = relative(directory, file).split(sep).join("/");
+            return { key, logicalSource: `${logicalBase}${key}`, file };
+        }),
     };
 }
 

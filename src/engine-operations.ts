@@ -10929,9 +10929,66 @@ function operations<
     return table;
 }
 
-const operationsByName: ReadonlyMap<string, EngineOperation> = new Map(
-    Object.entries(ENGINE_OPERATIONS),
-);
+/**
+ * `updateMeshPositions(engine, mesh, values, vertexOffset?, vertexCount?,
+ * sourceVertexOffset?)` and the other attributes' updates: the pin's range
+ * write (`update_mesh_<attribute>`), as both pipelines spell it.
+ */
+export const MESH_ATTRIBUTE_UPDATES = {
+    operations: [
+        ["updateMeshPositions", "positions"],
+        ["updateMeshUvs", "uvs"],
+        ["updateMeshNormals", "normals"],
+        ["updateMeshColors", "colors"],
+        ["updateMeshTangents", "tangents"],
+        ["updateMeshUv2", "uv2"],
+    ] as const,
+    feature: "mesh:update-attributes",
+    cpp: (
+        attribute: string,
+        engine: string,
+        mesh: string,
+        values: string,
+        vertexOffset: string,
+        vertexCount: string,
+        sourceVertexOffset: string,
+    ): string =>
+        `bbl::update_mesh_${attribute}(${[engine, mesh, values, vertexOffset, vertexCount, sourceVertexOffset].join(", ")})`,
+} as const;
+
+const operationsByName: ReadonlyMap<string, EngineOperation> = new Map([
+    ...Object.entries(ENGINE_OPERATIONS),
+    ...MESH_ATTRIBUTE_UPDATES.operations.map(
+        ([name, attribute]): [string, EngineOperation] => [
+            name,
+            {
+                features: [MESH_ATTRIBUTE_UPDATES.feature],
+                parameters: [
+                    handle("engine"),
+                    handle("mesh"),
+                    { kind: "typed-array", element: "f32" },
+                    { kind: "number", precision: "double" },
+                    { kind: "number", precision: "double" },
+                    { kind: "number", precision: "double" },
+                ],
+                required: 3,
+                spell: (engine, [, mesh, values, offset, count, source]) =>
+                    MESH_ATTRIBUTE_UPDATES.cpp(
+                        attribute,
+                        engine,
+                        mesh ?? "",
+                        values ?? "",
+                        offset ?? "0.0",
+                        count === undefined
+                            ? "std::nullopt"
+                            : `std::optional<double>(${count})`,
+                        source ?? "0.0",
+                    ),
+                synchronous: true,
+            },
+        ],
+    ),
+]);
 
 /**
  * `task.updateUniforms()` on a post-process pass or composite: the pin

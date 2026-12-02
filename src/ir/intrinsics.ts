@@ -199,6 +199,10 @@ export interface IntrinsicSpelling {
     engine(): string | undefined;
     /** Whether the program runs as a window application (an application realm). */
     realm(): boolean;
+    /** The C++ naming the engine the program creates, or undefined in a program without one. */
+    programEngine(): string | undefined;
+    /** Whether the call's receiver is the canvas the program's engine was created on (`EngineFacts.engineCanvases`). */
+    engineCanvasReceiver(): boolean;
     /** The DOM library interface the call's receiver is typed as (`HTMLCanvasElement`); undefined for another. */
     receiverInterface(): string | undefined;
     /**
@@ -1636,31 +1640,58 @@ function documentListenerRows(): [string, Speller][] {
         (call, spelling) => {
             const [type, listener] = plainArguments(call, spelling, 2, 2);
             const name = type?.constant?.value;
-            if (name !== "visibilitychange")
-                spelling.refuse(
-                    `A document listener for '${String(name)}' is not spelled yet.`,
-                );
+            // The document's visibility is its own engine's; the pointer
+            // lock the engine the program creates holds.
+            const channel =
+                name === "visibilitychange"
+                    ? { engine: spelling.engine(), name: "visibility_change", callback: "bbl::js::Callback<void(bool)>(bbl::ir::ProgramCallback<bool>{listener})" }
+                    : name === "pointerlockchange"
+                      ? { engine: spelling.programEngine(), name: "pointer_lock_change", callback: "bbl::js::Callback<void()>(bbl::ir::ProgramCallback<>{listener})" }
+                      : spelling.refuse(
+                            `A document listener for '${String(name)}' is not spelled yet.`,
+                        );
             if (listener?.functionParameters !== 0)
                 spelling.refuse(
-                    "A document visibility listener other than a program function declaring no parameter is not spelled yet.",
+                    "A document listener other than a program function declaring no parameter is not spelled yet.",
                 );
             const engine =
-                spelling.engine() ??
+                channel.engine ??
                 spelling.refuse(
                     "A DOM operation in a program without its engine is not spelled yet.",
                 );
             const identity = "bbl::ir::listener_identity(listener)";
             const changed = removing
-                ? `bbl::off_visibility_change(${engine}, ${identity})`
-                : `bbl::on_visibility_change(${engine}, ${identity}, bbl::js::Callback<void(bool)>(bbl::ir::ProgramCallback<bool>{listener}))`;
+                ? `bbl::off_${channel.name}(${engine}, ${identity})`
+                : `bbl::on_${channel.name}(${engine}, ${identity}, ${channel.callback})`;
             return {
                 cpp: `[&](const bbl::ir::Value listener) { ${changed}; }(${spelling.convert(listener!, "value")})`,
+                held: "void",
+            };
+        };
+    // The pointer lock of the engine the program creates, on its canvas.
+    const pointerLock =
+        (operation: "request" | "exit"): Speller =>
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            if (operation === "request" && !spelling.engineCanvasReceiver())
+                spelling.refuse(
+                    "A pointer lock requested on a canvas other than the engine's is not spelled yet.",
+                );
+            const engine =
+                spelling.programEngine() ??
+                spelling.refuse(
+                    "A pointer lock in a program without its engine is not spelled yet.",
+                );
+            return {
+                cpp: `bbl::${operation}_pointer_lock(${engine})`,
                 held: "void",
             };
         };
     return [
         ["document.addEventListener", change(false)],
         ["document.removeEventListener", change(true)],
+        ["Element.prototype.requestPointerLock", pointerLock("request")],
+        ["document.exitPointerLock", pointerLock("exit")],
     ];
 }
 

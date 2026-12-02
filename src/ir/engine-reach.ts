@@ -143,6 +143,7 @@ import { featureRequiresApplicationRealm } from "../feature-activation.js";
 import {
     packagedAssetLookupCpp,
     packagedAssetTableCpp,
+    packagedDirectory,
     packagedFetchCandidate,
     packagedFetchCpp,
     packagedFetchedFile,
@@ -3998,6 +3999,43 @@ function reachOnce(
         // element): the member its field names (`literalRead`).
         const read = member === undefined ? literalRead(value) : undefined;
         return member ?? (read && pinnedEnumArgument(read, enumName));
+    };
+    /**
+     * The URLs a fetch of a known prefix and a run-time name ending it may
+     * request (`fetch(BASE + name)`, `${BASE}/${name}`): each file of the
+     * local directory the prefix names (`packagedDirectory`), as the entry
+     * compiler packages it; undefined for another URL.
+     */
+    const directoryUrls = (
+        url: IrExpression,
+        node: ts.Node,
+    ): readonly string[] | undefined => {
+        const value = unview(url);
+        let prefix: string | undefined;
+        if (value.kind === "binary" && value.operator === "+") {
+            const head = generationValue(value.left);
+            if (typeof head === "string") prefix = head;
+        } else if (value.kind === "template") {
+            let head = value.strings[0] ?? "";
+            for (const [index, substitution] of value.values.entries()) {
+                const known = generationValue(substitution);
+                if (typeof known === "string") {
+                    head += known + (value.strings[index + 1] ?? "");
+                    continue;
+                }
+                if (
+                    index === value.values.length - 1 &&
+                    (value.strings[index + 1] ?? "") === ""
+                )
+                    prefix = head;
+                break;
+            }
+        }
+        if (prefix === undefined) return undefined;
+        const found = packagedDirectory({ options }, prefix, () => true);
+        if (!found) return undefined;
+        if ("refusal" in found) return refuse(node, found.refusal);
+        return found.files.map((file) => file.logicalSource);
     };
     /** The strings an expression may be (`stringAlternatives`), made once. */
     let alternatives: ReturnType<typeof stringAlternatives> | undefined;
@@ -14873,7 +14911,10 @@ function reachOnce(
                         () => {
                             const [url] = expression.arguments;
                             const urls =
-                                url && !url.spread && stringsOf(url.value);
+                                url && !url.spread
+                                    ? (stringsOf(url.value) ??
+                                      directoryUrls(url.value, expression.node))
+                                    : undefined;
                             if (!urls)
                                 return refuse(
                                     expression.node,

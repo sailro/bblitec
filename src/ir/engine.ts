@@ -209,6 +209,12 @@ export interface EngineFacts {
      * a primary canvas's.
      */
     readonly documentCanvases: ReadonlySet<IrLocal>;
+    /**
+     * The locals holding the canvas the program's createEngine takes, and
+     * the parameters every call passes one (`engineCreationCanvases`): what
+     * pointer lock targets.
+     */
+    readonly engineCanvases: ReadonlySet<IrLocal>;
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
@@ -271,6 +277,7 @@ export function engineStage(
             engineLocal: undefined,
             surfaceCanvases: new Set(),
             documentCanvases: new Set(),
+            engineCanvases: new Set(),
         };
     }
     foldPinnedConstants(program, checker);
@@ -419,7 +426,29 @@ export function engineStage(
             realm || presentationHost
                 ? withPassedParameters(program, canvases)
                 : new Set(),
+        engineCanvases: engineCreationCanvases(program),
     };
+}
+
+/**
+ * The locals, never reassigned, createEngine takes as its canvas, and the
+ * parameters every call passes one (`withPassedParameters`).
+ */
+function engineCreationCanvases(program: IrProgram): Set<IrLocal> {
+    const locals = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "createEngine"
+            )
+                return;
+            const [canvas] = expression.arguments;
+            const read = canvas && !canvas.spread && unview(canvas.value);
+            if (read && read.kind === "local" && !read.local.reassigned)
+                locals.add(read.local);
+        });
+    return withPassedParameters(program, locals);
 }
 
 /**

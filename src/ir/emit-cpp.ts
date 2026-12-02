@@ -1718,6 +1718,49 @@ class ProgramEmitter {
     }
 
     /**
+     * `document.pointerLockElement === canvas` (or `!==`), `canvas` the
+     * one the program's engine was created on (`EngineFacts.engineCanvases`):
+     * whether the engine holds the pointer lock, as the entry compiler reads
+     * it; undefined for another expression.
+     */
+    private pointerLockComparison(
+        expression: Extract<IrExpression, { kind: "binary" }>,
+        scope: Scope,
+    ): Spelled | undefined {
+        const facts = this.engineProgram?.facts;
+        if (
+            !facts?.engineLocal ||
+            (expression.operator !== "===" && expression.operator !== "!==")
+        )
+            return undefined;
+        const isLockElement = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return (
+                read.kind === "global" &&
+                read.name === "document.pointerLockElement"
+            );
+        };
+        const isEngineCanvas = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "local" && facts.engineCanvases.has(read.local);
+        };
+        if (
+            !(
+                (isLockElement(expression.left) &&
+                    isEngineCanvas(expression.right)) ||
+                (isEngineCanvas(expression.left) &&
+                    isLockElement(expression.right))
+            )
+        )
+            return undefined;
+        const locked = `${this.hostEngineReference(facts.engineLocal, scope, expression.node)}.pointer_locked`;
+        return {
+            cpp: expression.operator === "===" ? locked : `!(${locked})`,
+            held: "boolean",
+        };
+    }
+
+    /**
      * `owner.link.name` the property table spells through both links
      * (`engine._pbrFallbackTex.texture`, `enginePathRead`), `link` never
      * read on its own; undefined for any other read.
@@ -4045,12 +4088,15 @@ class ProgramEmitter {
                         expression.right,
                         node,
                     );
-                return this.binary(
-                    expression.operator,
-                    this.operand(expression.left, scope),
-                    this.operand(expression.right, scope),
-                    node,
-                    expression,
+                return (
+                    this.pointerLockComparison(expression, scope) ??
+                    this.binary(
+                        expression.operator,
+                        this.operand(expression.left, scope),
+                        this.operand(expression.right, scope),
+                        node,
+                        expression,
+                    )
                 );
             case "logical":
                 return this.logical(
@@ -6169,6 +6215,21 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            programEngine: () =>
+                engine && this.hostEngineReference(engine, scope, node),
+            engineCanvasReceiver: () => {
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver && unview(call.callee.receiver)
+                        : undefined;
+                return (
+                    receiver?.kind === "local" &&
+                    (this.engineProgram?.facts.engineCanvases.has(
+                        receiver.local,
+                    ) ??
+                        false)
+                );
+            },
             receiverInterface: () => {
                 const receiver =
                     call?.kind === "call" && call.callee.kind === "intrinsic"
