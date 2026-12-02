@@ -10062,6 +10062,35 @@ main().catch(console.error);
     );
 });
 
+test("marks an awaited normalized node-particle graph for the bake, which runs the pin's normalizer", () => {
+    const source = (graph: string) => `import { addBillboardSystemToScene, buildNodeParticleSet, createArcRotateCamera, createEngine, createParticleBillboard, createSceneContext, normalizeNodeParticleGraph, parseNodeParticleSource, registerScene, startEngine, startParticleSystem, syncParticleBillboard } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const graph = await normalizeNodeParticleGraph(${graph});
+    const set = await buildNodeParticleSet(engine, scene, graph, { emitter: { x: 0, y: 0, z: 0 } });
+    const system = set.systems[0]!;
+    startParticleSystem(system);
+    const billboard = createParticleBillboard(system);
+    syncParticleBillboard(system, billboard);
+    addBillboardSystemToScene(scene, billboard);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("parseNodeParticleSource(GRAPH)"), { fileName: "node-particles-normalized.ts" });
+    assert.doesNotMatch(cpp, /normalizeNodeParticleGraph|parseNodeParticleSource/);
+    const graph = nodeParticles?.sets[0]?.graph;
+    assert.equal(graph && "normalized" in graph ? graph.normalized : undefined, true);
+    assert.throws(
+        () => compileIrSource(source("GRAPH as never"), { fileName: "node-particles-unparsed.ts" }),
+        /normalizeNodeParticleGraph takes a graph parseNodeParticleSource parsed\./,
+    );
+});
+
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
     const source = (
         after: string,

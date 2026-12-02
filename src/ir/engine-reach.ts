@@ -5126,6 +5126,20 @@ function reachOnce(
                 generated.add(call);
                 return { kind: "particle-graph", graph: particleGraph(source) };
             }
+            // The graph marked for the pin's normalizer, which the bake runs
+            // where the scene ran it (`NodeParticleGraphSource.normalized`).
+            case "normalizeNodeParticleGraph": {
+                const [graph] = args;
+                if (graph?.kind !== "particle-graph")
+                    return refuse(
+                        call.node,
+                        `${name} takes a graph parseNodeParticleSource parsed.`,
+                    );
+                return {
+                    kind: "particle-graph",
+                    graph: { ...graph.graph, normalized: true },
+                };
+            }
             case "buildNodeParticleSet":
             case "buildNodeParticleSetWithBlendModes":
             case "buildNodeParticleSetWithFlowMaps":
