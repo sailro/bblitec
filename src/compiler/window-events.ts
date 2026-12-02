@@ -4,7 +4,8 @@ import type { LoweringServices } from "./lowering-services.js";
 import type { Value } from "./types.js";
 import type { DataLowerer } from "./data-lowering.js";
 import { RuntimeSearchParamsRequired } from "./search-params.js";
-import { deploymentUrl } from "./deployment.js";
+import { deploymentUrl, type DeploymentOptions } from "./deployment.js";
+import { stringLiteral } from "../cpp-literals.js";
 import { libraryStaticMember, isLibraryStatic } from "./symbols.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "./ui-operations.js";
 
@@ -19,18 +20,33 @@ type WindowContext = Pick<
     | "referenceSearch"
 >;
 
+/** What the run-time location reads: the deployment and the page's first search. */
+type RuntimeLocationOptions = Pick<
+    LoweringServices["options"],
+    "initialSearch" | "search"
+> &
+    DeploymentOptions;
+
 /** The live query, read at run time from the realm host's location. */
-function runtimeLocationSearchCpp(
-    context: Pick<LoweringServices, "options" | "cppString">,
+export function runtimeLocationSearchCpp(
+    options: RuntimeLocationOptions,
 ): string {
-    return `bbl::pal::window_location_search(${context.cppString(context.options.initialSearch ?? context.options.search)})`;
+    return `bbl::pal::window_location_search(${stringLiteral(options.initialSearch ?? options.search)})`;
 }
 
 /** The document's href at run time: the deployment URL with the live query. */
-function runtimeLocationHrefCpp(
-    context: Pick<LoweringServices, "options" | "cppString">,
+export function runtimeLocationHrefCpp(
+    options: RuntimeLocationOptions,
 ): string {
-    return `(std::string(${context.cppString(deploymentUrl(context.options).href)}) + ${runtimeLocationSearchCpp(context)})`;
+    return `(std::string(${stringLiteral(deploymentUrl(options).href)}) + ${runtimeLocationSearchCpp(options)})`;
+}
+
+/** The engine's link navigation: an activated link assigns the location (`window_location_assign`). */
+export function linkNavigationInstallCpp(
+    engine: string,
+    options: RuntimeLocationOptions,
+): string {
+    return `bbl::ui_set_link_navigation(${engine}, [](const std::string& url) { bbl::pal::window_location_assign(url, ${runtimeLocationHrefCpp(options)}); })`;
 }
 
 /**
@@ -44,7 +60,7 @@ export function documentUrlCpp(
     >,
 ): string {
     return context.options.runtimeLocationSearch
-        ? runtimeLocationHrefCpp(context)
+        ? runtimeLocationHrefCpp(context.options)
         : context.cppString(
               deploymentUrl(context.options).href + context.referenceSearch(),
           );
@@ -81,7 +97,7 @@ export function emitWindowLocationAssignment(
         code:
             left.name.text === "search"
                 ? `bbl::pal::window_location_set_search(${value});`
-                : `bbl::pal::window_location_assign(${value}, ${runtimeLocationHrefCpp(context)});`,
+                : `bbl::pal::window_location_assign(${value}, ${runtimeLocationHrefCpp(context.options)});`,
     });
     return true;
 }
@@ -102,7 +118,7 @@ export function linkNavigationCpp(
     requireWindowHost(context, site);
     if (!context.options.runtimeLocationSearch)
         throw new RuntimeSearchParamsRequired(true);
-    return `bbl::ui_set_link_navigation(${engine}, [](const std::string& url) { bbl::pal::window_location_assign(url, ${runtimeLocationHrefCpp(context)}); })`;
+    return linkNavigationInstallCpp(engine, context.options);
 }
 
 /** Retained host method aliases use the same operation as a direct call. */
@@ -131,7 +147,7 @@ export function compileWindowServiceCall(
         });
         return {
             kind: "void",
-            cpp: `bbl::pal::window_location_assign(${target}, ${runtimeLocationHrefCpp(context)})`,
+            cpp: `bbl::pal::window_location_assign(${target}, ${runtimeLocationHrefCpp(context.options)})`,
         };
     }
     if (callee?.owner === "location" && callee.name === "reload") {
@@ -258,8 +274,8 @@ export function compileWindowIdentity(
             kind: "string",
             cpp:
                 expression.name.text === "search"
-                    ? runtimeLocationSearchCpp(context)
-                    : runtimeLocationHrefCpp(context),
+                    ? runtimeLocationSearchCpp(context.options)
+                    : runtimeLocationHrefCpp(context.options),
             dataType: { kind: "string" },
         };
     }

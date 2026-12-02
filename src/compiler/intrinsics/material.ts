@@ -806,10 +806,22 @@ function compileSetStandardBumpTexture(
     // Standard composition reads the texture presence from the material.
     if (material.standardMaterialInput && !empty)
         writable(material.standardMaterialInput).bumpTexture = {};
-    context.reachFeature("material:standard-bump", call);
+    const operation = ENGINE_OPERATIONS.setStandardBumpTexture;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::set_standard_bump_texture(${context.requireEngine(material, call)}, ${material.cpp}, ${empty ? "bbl::StoredTexture{}" : storedTextureCpp(context, texture, argumentAt(call, 1), "setStandardBumpTexture")})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            empty
+                ? "bbl::StoredTexture{}"
+                : storedTextureCpp(
+                      context,
+                      texture,
+                      argumentAt(call, 1),
+                      "setStandardBumpTexture",
+                  ),
+        ]),
     };
 }
 

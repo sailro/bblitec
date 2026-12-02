@@ -51,6 +51,7 @@ import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
 import { composeScreenSpaceTask } from "../src/pinned-screen-space.js";
+import { composeSsaoTaskManifest } from "../src/pinned-ssao.js";
 import { hostUiOptions } from "./host-page-fixture.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
@@ -5301,6 +5302,56 @@ main().catch(console.error);
     );
 });
 
+test("runs an async helper awaiting an engine operation from a frame callback and a listener", (t) => {
+    // The run-time proof is artifacts/ir-async-listener's variant of
+    // regression-overlay-gpu-timing, whose capture waits on the helper's
+    // statements after the await.
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, getRenderTaskGpuTimings, onBeforeRender, registerScene, setLightIntensity, createDirectionalLight, addToScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const toggle = document.getElementById("timing") as HTMLInputElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const sun = createDirectionalLight([0, -1, 0], 0);
+    addToScene(scene, sun);
+    await registerScene(scene);
+    const configure = async (): Promise<void> => {
+        await setRenderTaskGpuTimingEnabled(engine, toggle.checked);
+        const timings = getRenderTaskGpuTimings(engine);
+        setLightIntensity(sun, timings.enabled ? 1.2 : 0);
+        canvas.dataset.ready = "true";
+    };
+    let started = false;
+    onBeforeRender(scene, () => {
+        if (started) return;
+        started = true;
+        void configure().catch(console.error);
+    });
+    toggle.addEventListener("change", () => {
+        void configure().catch(console.error);
+    });
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "async-listener.ts" },
+    );
+    assert.match(cpp, /bbl::ir::promise_void\(bbl::set_render_task_gpu_timing_enabled\(/);
+    assert.match(cpp, /bbl::set_light_intensity\(bbl::handle_at\(/);
+    assert.ok(manifest.features.includes("light:parameters"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/async-listener");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
     const source = (
         options: string,
@@ -5824,6 +5875,166 @@ main().catch(console.error);
         () => compile(", temporal: { blend: 1 }"),
         /createSsaoTask temporal\.blend is not a reconstruction option the pin declares/,
     );
+});
+
+const SSAO_PRESENT_PROGRAM = (key: string): string => `import { addTask, buildFrameGraphTask, createArcRotateCamera, createCopyToTextureTask, createEngine, createGeometryRendererTask, createSceneContext, createSsaoTask, getFrameGraph, GeometryTextureType, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const geometry = createGeometryRendererTask({ name: "g", samples: 1, textureDescriptions: [{ type: GeometryTextureType.VIEW_NORMAL }] }, engine, scene);
+    const ao = createSsaoTask({ depthTexture: geometry.geometryDepthTexture, camera, radius: 0.6 }, engine, scene);
+    const visibility = createCopyToTextureTask({ name: "ao-only", sourceTexture: ao.outputTexture, targetTexture: engine.scRT }, engine, scene);
+    visibility.executionEnabled = false;
+    addTask(scene, geometry);
+    addTask(scene, ao);
+    addTask(scene, visibility);
+    for (const name of ${key}) {
+        const input = document.getElementById(name) as HTMLInputElement;
+        input.addEventListener("input", () => {
+            ao[name] = Number(input.value);
+            visibility.executionEnabled = undefined;
+            buildFrameGraphTask(getFrameGraph(scene), ao);
+            buildFrameGraphTask(getFrameGraph(scene), visibility);
+        });
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("presents an SSAO task's output, its settings stored by a key of several names from a listener", async (t) => {
+    const { cpp, manifest } = compileIrSource(SSAO_PRESENT_PROGRAM(`["radius", "intensity"] as const`), {
+        fileName: "ssao-present.ts",
+    });
+    // The SSAO output a copy task samples; the task's gate, set and cleared.
+    assert.match(cpp, /bbl::ssao_output_texture\(/);
+    assert.match(cpp, /\.execution_enabled = std::optional<bool>\(false\);/);
+    assert.match(cpp, /\.execution_enabled = std::nullopt;/);
+    // The key once, each name's setting store selected by it (`SSAO_COMPUTED_KEY_STORE`).
+    assert.match(cpp, /\{ const std::string (\w+) = [^;]*; if \(\1 == "radius"\) \{ [^}]*\.ssao\.radius = [^}]*\} if \(\1 == "intensity"\) \{ [^}]*\.ssao\.intensity = /);
+    assert.match(cpp, /bbl::build_frame_graph_task\(/);
+    assert.ok(manifest.features.includes("frame-graph:task-build"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/ssao-present");
+        mkdirSync(output, { recursive: true });
+        // The task's frame function is composed from its manifest, as the CLI composes it.
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            ssaoTasks: await Promise.all(
+                manifest.ssaoTasks.map(async (task) => ({
+                    manifest: task,
+                    composed: await composeSsaoTaskManifest(task, manifest.features.includes("camera:orthographic")),
+                })),
+            ),
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A key of another type refuses as the entry compiler's.
+    assert.throws(
+        () => compileIrSource(SSAO_PRESENT_PROGRAM(`["radius", "intensity"] as string[]`), { fileName: "ssao-present-string.ts" }),
+        /A member written by a computed key needs a key of string-literal type\./,
+    );
+});
+
+test("records a PBR baseColorFactor store as the composition state the entry compiler records", () => {
+    const source = (store: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = createPbrMaterial();
+    ${store}
+    const box = createBox(engine);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const written = compileIrSource(source("material.baseColorFactor = [0.6, 0.2, 0.05, 1];"), { fileName: "pbr-base-color.ts" }).manifest;
+    assert.equal(written.pbrMaterialStates?.[0]?.baseColorFactor, true);
+    // The same store through the entry compiler records the same state.
+    assert.deepEqual(
+        written.pbrMaterialStates,
+        compileSource(source("material.baseColorFactor = [0.6, 0.2, 0.05, 1];").replaceAll('"babylon-lite"', '"@babylonjs/lite"')).manifest.pbrMaterialStates,
+    );
+    // Without the store, no state composes a written factor.
+    assert.equal(
+        compileIrSource(source(""), { fileName: "pbr-base-color-none.ts" }).manifest.pbrMaterialStates?.some((state) => state.baseColorFactor) ?? false,
+        false,
+    );
+});
+
+test("passes an engine object to a defaulted parameter of a function value, or its default", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const material = (roughness: number): PbrMaterialProps => {
+        const result = createPbrMaterial();
+        result.roughnessFactor = roughness;
+        return result;
+    };
+    const white = material(0.85);
+    const blue = material(0.3);
+    const box = (x: number, mat = white): void => {
+        const mesh = createBox(engine);
+        mesh.position.x = x;
+        mesh.material = mat;
+        addToScene(scene, mesh);
+    };
+    box(-1);
+    box(1, blue);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "defaulted-material.ts" },
+    );
+    // The thunk converts a given argument as an undefaulted one, undefined taking the default.
+    assert.match(cpp, /bbl::ir::present<bbl::MaterialHandle>\(bbl::ir::argument\(arguments, 1\), \[&\]\(const bbl::ir::Value& given\) \{ return bbl::ir::unbox_engine<bbl::MaterialHandle>\(given, /);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/defaulted-material");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+        // `present`'s two forms take disjoint types: a call either form
+        // accepts resolves as it did before the other existed.
+        const forms = resolve(output, "present-forms.cpp");
+        writeFileSync(
+            forms,
+            `#include <bblite/ir_runtime.hpp>
+using bbl::ir::present;
+using bbl::ir::Value;
+struct Handle {};
+template <typename T>
+concept OneArgument = requires(const Value& v) { present<T>(v); };
+template <typename T>
+concept TwoArguments = requires(const Value& v) { present<T>(v, [](const Value&) { return T{}; }); };
+static_assert(OneArgument<double> && OneArgument<bool> && OneArgument<std::string> && OneArgument<bbl::js::BigInt> && OneArgument<Value>);
+static_assert(!OneArgument<Handle>);
+static_assert(TwoArguments<Handle>);
+static_assert(!TwoArguments<double> && !TwoArguments<bool> && !TwoArguments<std::string> && !TwoArguments<bbl::js::BigInt> && !TwoArguments<Value>);
+`,
+        );
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), forms]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("reaches an SSAO task's temporal inputs, its records' settings and a run-time normal choice", () => {
@@ -11975,6 +12186,31 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
 
+test("builds markup of form controls as retained elements, and reads the location at run time where a link navigates", () => {
+    const { cpp } = compileIrSource(
+        STARTUP_ENTRY.replace(
+            'canvas.dataset.ready = "true";',
+            'canvas.dataset.ready = "true";\n    canvas.dataset.search = location.search;',
+        ),
+        startupPageOptions(`(function () {
+  var panel = document.createElement('div');
+  panel.innerHTML = '<form class="controls"><select name="view"><option value="a">A</option><option value="b">B</option></select></form><a href="?view=b">B</a>';
+  document.body.prepend(panel);
+  var form = panel.querySelector('form');
+  form.addEventListener('change', function () {});
+})();`),
+    );
+    // The controls are retained elements, which a run-time query walks.
+    assert.match(cpp, /bbl::ui_set_inner_rml\([^;]*, ""\);/);
+    assert.match(cpp, /bbl::ui_create_element\([^;]*"select"\)/);
+    assert.match(cpp, /bbl::ui_set_attribute\([^;]*"name", "view"\);/);
+    assert.match(cpp, /bbl::ui_query_element\(/);
+    assert.doesNotMatch(cpp, /ui_query_markup/);
+    // A link navigates: the page's search is the run's.
+    assert.match(cpp, /bbl::ui_set_link_navigation\(/);
+    assert.match(cpp, /bbl::pal::window_location_search\(/);
+});
+
 test("runs a host page's startup script at its script element, in a window application", () => {
     const { cpp, manifest } = compileIrSource(
         STARTUP_ENTRY,
@@ -12794,6 +13030,85 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
         /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
     );
     assert.ok(manifest.features.includes("mesh:visible"));
+});
+
+test("binds a Standard bump map and parallax occlusion on both families, and erases resizeEngine", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, resizeEngine, setPbrParallaxOcclusion, setStandardBumpTexture, setStandardParallaxOcclusion, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const height = await loadTexture2D(engine, "textures/height.png", { srgb: false });
+const props = (depth: number) => ({ heightTexture: height, heightChannel: "a" as const, heightScale: depth, minSteps: 8 });
+const standard = createStandardMaterial();
+setStandardBumpTexture(standard, height);
+setStandardParallaxOcclusion(standard, props(0.1));
+const pbr = createPbrMaterial({ metallicFactor: 0 });
+setPbrParallaxOcclusion(pbr, Math.random() > 0.5 ? props(0.2) : null);
+const plane = createPlane(engine, { width: 1, height: 1 });
+plane.material = standard;
+addToScene(scene, plane);
+const other = createPlane(engine, { width: 1, height: 1 });
+other.material = pbr;
+addToScene(scene, other);
+await registerScene(scene);
+await startEngine(engine);
+resizeEngine(engine);
+`,
+        { fileName: "parallax.ts", publicUrl: pinnedLabPublicUrl() },
+    );
+    assert.match(cpp, /bbl::set_standard_bump_texture\(/);
+    // The props a value holds, read member by member; none for null.
+    assert.match(
+        cpp,
+        /bbl::set_parallax_occlusion\([^[]*\[\]\(const bbl::ir::Value& props\) -> std::optional<bbl::ParallaxOcclusionProps> \{ if \(bbl::ir::is_nullish\(props\)\) return std::nullopt;/,
+    );
+    assert.match(
+        cpp,
+        /\.height_texture = bbl::stored_texture_data\(bbl::ir::unbox_engine<bbl::StoredTexture>\(member\("heightTexture"\), "a texture"\)\), \.height_scale = number\("heightScale"\), \.height_center = number\("heightCenter"\), \.height_channel = text\("heightChannel"\), \.min_steps = number\("minSteps"\)/,
+    );
+    assert.doesNotMatch(cpp, /resize_engine/);
+    for (const feature of [
+        "material:standard-bump",
+        "material:parallax-occlusion",
+        "material:standard",
+        "material:pbr",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("folds a comparison of the Window's names, and compares a value with the Window by identity", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+if (window.parent !== window) {
+    window.parent.postMessage({ type: "framed" }, location.origin);
+}
+const source: unknown = Math.random() > 2 ? 1 : null;
+console.log(source !== window.parent);
+`,
+        { fileName: "window-identity.ts" },
+    );
+    // Natively the window is top level: the framed branch is gone.
+    assert.doesNotMatch(cpp, /postMessage|framed/);
+    assert.match(
+        cpp,
+        /inline const bbl::ir::Value global_window\{bbl::ir::make_literal\(\)\};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+console.log(Object.keys(window.parent).length);
+`,
+                { fileName: "window-value.ts" },
+            ),
+        /The Window \(parent\) read as a value other than an identity comparison's operand is not spelled yet/,
+    );
 });
 
 test("reads a pick's mesh and ray, a mesh's world matrix, bounds and positions, and the surface canvas's rect", () => {

@@ -3,6 +3,16 @@ import {
     type HtmlFragmentNode,
 } from "../host-page-parser.js";
 import type { Feature } from "./types.js";
+import { stringLiteral as cppString } from "../cpp-literals.js";
+import { linksThisContext } from "./host-ui.js";
+import {
+    uiAppendChildCpp,
+    uiAppendTextCpp,
+    uiCreateElementCpp,
+    uiSetAttributeCpp,
+    uiSetInnerRmlCpp,
+    uiSetTextCpp,
+} from "./ui-operations.js";
 
 /**
  * An author's `aria-*` or `data-*` attribute: metadata without rendering
@@ -329,4 +339,102 @@ export function parseAuthoredSvgMarkup(
         return result;
     };
     return convert(root.children ?? [], undefined);
+}
+
+/** What spelling an authored element tree reads of its pipeline. */
+export interface AuthoredMarkupSpelling<
+    Element extends { readonly cpp: string },
+> {
+    /** The engine the elements are created on. */
+    readonly engine: string;
+    /** The C++ string of a text or attribute value, its holes the template's operands. */
+    text(value: string): string;
+    /** An attribute's value as `element` takes it (an inline style lowered). */
+    attribute(
+        element: Element,
+        node: Extract<UiAuthoredMarkupNode, { kind: "element" }>,
+        name: string,
+        value: string,
+    ): string;
+    /** `node`'s created element, declared as `initializer` creates it. */
+    create(
+        node: Extract<UiAuthoredMarkupNode, { kind: "element" }>,
+        initializer: string,
+    ): Element;
+    /** The statement installing link navigation, run before the first link of this context. */
+    linkNavigation(): string;
+    /** Runs one statement, in order. */
+    statement(code: string): void;
+    /** `child` (a text node where undefined) appended to `parent`. */
+    appended?(parent: Element, child: Element | undefined): void;
+}
+
+/**
+ * Builds authored markup as the retained elements createElement or
+ * createElementNS would create, so its controls own value, checkedness,
+ * selectedness and listeners: the receiver's children cleared, then each
+ * element complete before it joins its parent, a lone text child its text.
+ */
+export function spellAuthoredMarkup<Element extends { readonly cpp: string }>(
+    receiver: Element,
+    nodes: readonly UiAuthoredMarkupNode[],
+    spelling: AuthoredMarkupSpelling<Element>,
+): void {
+    const { engine } = spelling;
+    let linkNavigation = false;
+    spelling.statement(uiSetInnerRmlCpp(engine, receiver.cpp, '""'));
+    const build = (parent: Element, node: UiAuthoredMarkupNode): void => {
+        if (node.kind === "text") {
+            spelling.appended?.(parent, undefined);
+            spelling.statement(
+                uiAppendTextCpp(engine, parent.cpp, spelling.text(node.text)),
+            );
+            return;
+        }
+        const element = spelling.create(
+            node,
+            uiCreateElementCpp(engine, cppString(node.tag), node.svg === true),
+        );
+        // A link navigates as `location.assign` does (docs/ui.md).
+        if (
+            node.tag === "a" &&
+            !linkNavigation &&
+            node.attributes.some(({ name }) => name === "href") &&
+            linksThisContext(
+                Object.fromEntries(
+                    node.attributes.map(({ name, value }) => [name, value]),
+                ),
+            )
+        ) {
+            linkNavigation = true;
+            spelling.statement(spelling.linkNavigation());
+        }
+        for (const attribute of node.attributes)
+            spelling.statement(
+                uiSetAttributeCpp(
+                    engine,
+                    element.cpp,
+                    cppString(attribute.name),
+                    spelling.text(
+                        spelling.attribute(
+                            element,
+                            node,
+                            attribute.name,
+                            attribute.value,
+                        ),
+                    ),
+                ),
+            );
+        const [text] = node.children;
+        if (node.children.length === 1 && text?.kind === "text")
+            spelling.statement(
+                uiSetTextCpp(engine, element.cpp, spelling.text(text.text)),
+            );
+        else for (const child of node.children) build(element, child);
+        spelling.statement(
+            `static_cast<void>(${uiAppendChildCpp(engine, parent.cpp, element.cpp)})`,
+        );
+        spelling.appended?.(parent, element);
+    };
+    for (const node of nodes) build(receiver, node);
 }

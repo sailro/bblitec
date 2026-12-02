@@ -3947,6 +3947,66 @@ export const FRAME_GRAPH_CONTEXT_UPDATE = {
 } as const satisfies BagCallback;
 
 /**
+ * A task's gate store over the native value it takes: `executionEnabled`,
+ * the Task's optional gate (absent runs it), or a render task's `enabled`,
+ * the app's own gate beside it (absent reads as on). Both pipelines spell
+ * it here.
+ */
+export function taskGateStoreCpp(
+    engine: string,
+    task: string,
+    gate: "execution" | "render",
+    value: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.${gate === "render" ? "render_enabled" : "execution_enabled"} = ${value};`;
+}
+
+/**
+ * `setLightIntensity(light, value)` / `setLightDiffuseColor(light, rgb)`:
+ * the light record's setter; both pipelines spell it here.
+ */
+export function lightParameterSetCpp(
+    engine: string,
+    light: string,
+    color: boolean,
+    value: string,
+): string {
+    return `bbl::${color ? "set_light_diffuse_color" : "set_light_intensity"}(${recordAt(`${engine}.lights`, light)},${value})`;
+}
+
+/** The light setters' rows (`lightParameterSetCpp`). */
+function lightParameterSet(color: boolean): EngineOperation {
+    return {
+        features: ["light:parameters"],
+        parameters: [
+            handle("light"),
+            color
+                ? { kind: "vec3", precision: "double" }
+                : { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [light, value]) =>
+            lightParameterSetCpp(engine, light ?? "", color, value ?? ""),
+        synchronous: true,
+    };
+}
+
+/**
+ * `buildFrameGraphTask(graph, task)`: one task already in a live graph
+ * recorded again, of the kinds its native record lowers; both pipelines
+ * spell and refuse it here.
+ */
+export const FRAME_GRAPH_TASK_BUILD: {
+    readonly feature: Feature;
+    readonly refusal: string;
+    readonly cpp: (graph: string, task: string) => string;
+} = {
+    feature: "frame-graph:task-build",
+    refusal: "buildFrameGraphTask lowers render, effect render, SSAO and copy tasks.",
+    cpp: (graph, task) => `bbl::build_frame_graph_task(${graph}, ${task})`,
+};
+
+/**
  * `createFrameGraphContext(surface, options)`: a scene-less frame graph,
  * its options' `update` registered on it. The pin reads its name and
  * clear colour nowhere else, and its `frameGraph` is natively the context
@@ -5016,6 +5076,45 @@ function optionalPhysicsPointCpp(point: SpelledField): string {
     return `[](const bbl::ir::Value& point) -> std::optional<bbl::Vec3d> { if (bbl::ir::is_nullish(point)) return std::nullopt; bbl::ir::PropertyCache x, y, z; return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(point, "x", x)), bbl::ir::to_number(bbl::ir::get(point, "y", y)), bbl::ir::to_number(bbl::ir::get(point, "z", z))}; }(${boxed})`;
 }
 
+/**
+ * The `ParallaxOcclusionProps` members after `heightTexture`, the native
+ * field each lands in and its kind, as both pipelines read them.
+ */
+export const PARALLAX_OCCLUSION_PROPS = [
+    ["heightScale", "height_scale", "number"],
+    ["heightCenter", "height_center", "number"],
+    ["heightChannel", "height_channel", "string"],
+    ["minSteps", "min_steps", "number"],
+    ["maxSteps", "max_steps", "number"],
+    ["refinementSteps", "refinement_steps", "number"],
+] as const;
+
+/**
+ * Parallax occlusion props a program holds as a value, as the native
+ * `std::optional<bbl::ParallaxOcclusionProps>`: none for null or
+ * undefined; else `heightTexture`'s texture data, then each member
+ * (`PARALLAX_OCCLUSION_PROPS`) read once in that order, a nullish one
+ * none, a number ToNumber, a string ToString.
+ */
+function parallaxOcclusionPropsCpp(props: SpelledField): string {
+    if (props.isNull) return "std::nullopt";
+    const boxed =
+        props.boxed?.() ??
+        props.fail("Parallax occlusion props are held as a value here.");
+    const members = PARALLAX_OCCLUSION_PROPS.map(
+        ([name, field, kind]) =>
+            `.${field} = ${kind === "number" ? "number" : "text"}("${name}")`,
+    );
+    return (
+        `[](const bbl::ir::Value& props) -> std::optional<bbl::ParallaxOcclusionProps> { ` +
+        "if (bbl::ir::is_nullish(props)) return std::nullopt; " +
+        "const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(props, key, cache); }; " +
+        "const auto number = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(value)}; }; " +
+        "const auto text = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<std::string>{} : std::optional<std::string>{bbl::ir::to_string(value)}; }; " +
+        `return std::optional<bbl::ParallaxOcclusionProps>{bbl::ParallaxOcclusionProps{.height_texture = bbl::stored_texture_data(bbl::ir::unbox_engine<bbl::StoredTexture>(member("heightTexture"), "a texture")), ${members.join(", ")}}}; }(${boxed})`
+    );
+}
+
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
 export function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
@@ -5401,7 +5500,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: false,
     },
     setRenderTaskGpuTimingEnabled: {
-        ordered: true,
         features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
         parameters: [
             handle("engine"),
@@ -6558,6 +6656,17 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [scene]) => scene ?? "",
         result: "frame-graph",
+        synchronous: true,
+    },
+    setLightIntensity: lightParameterSet(false),
+    setLightDiffuseColor: lightParameterSet(true),
+    /** A task of the kinds its record lowers (`FRAME_GRAPH_TASK_BUILD`); the engine reach checks the task's kind. */
+    buildFrameGraphTask: {
+        features: [FRAME_GRAPH_TASK_BUILD.feature],
+        parameters: [handle("frame-graph"), handle("task")],
+        required: 2,
+        spell: (_engine, [graph, task]) =>
+            FRAME_GRAPH_TASK_BUILD.cpp(graph ?? "", task ?? ""),
         synchronous: true,
     },
     /**
@@ -9034,6 +9143,47 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [material]) =>
             `bbl::enable_material_uv_transform(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** A Standard material's bump (normal and height) map: a stored texture. */
+    setStandardBumpTexture: {
+        features: ["material:standard-bump"],
+        parameters: [handle("material"), handle("texture")],
+        required: 2,
+        spell: (engine, [material, texture]) =>
+            `bbl::set_standard_bump_texture(${engine}, ${material}, ${texture})`,
+        synchronous: true,
+    },
+    /** A Standard material's parallax occlusion (`parallaxOcclusionPropsCpp`), none to clear it. */
+    setStandardParallaxOcclusion: {
+        features: ["material:parallax-occlusion", "material:standard"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+        ],
+        required: 2,
+        spell: (engine, [material, props]) =>
+            `bbl::set_parallax_occlusion(${engine}, ${material}, ${props})`,
+        synchronous: true,
+    },
+    /** A PBR material's parallax occlusion, as `setStandardParallaxOcclusion`'s. */
+    setPbrParallaxOcclusion: {
+        features: ["material:parallax-occlusion", "material:pbr"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+        ],
+        required: 2,
+        spell: (engine, [material, props]) =>
+            `bbl::set_parallax_occlusion(${engine}, ${material}, ${props})`,
+        synchronous: true,
+    },
+    /** `resizeEngine(engine)`: its native spelling is `resizeEngineCpp`'s, which the engine reach chooses. */
+    resizeEngine: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
         synchronous: true,
     },
     /**

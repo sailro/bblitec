@@ -17,7 +17,7 @@ import {
     textTransformArity,
     textTransformSetCpp,
 } from "../compiler/text-surface.js";
-import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
+import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
     isEngineObjectKind,
@@ -149,6 +149,7 @@ import {
     type BagCallback,
     SURFACE_SCENE_REGISTRATION,
     FRAME_GRAPH_CONTEXT,
+    taskGateStoreCpp,
     SCREEN_SPACE_TASK,
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
@@ -543,7 +544,7 @@ export interface EngineEmissionOptions {
     /** What the engine reach recorded for a store, by the store (`EngineReach.storeSpellings`). */
     readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
     /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    readonly taskTextures: ReadonlyMap<IrExpression, TaskTexture>;
     /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
     readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
@@ -1767,6 +1768,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 ).join(" ");
             }
+            // A task's optional gate (`taskGateStoreCpp`): `undefined`
+            // stored is none.
+            if (object.handle === "task" && name === "executionEnabled")
+                return taskGateStoreCpp(
+                    options.engine,
+                    object.cpp,
+                    "execution",
+                    generationValue(value.expression) === undefined
+                        ? "std::nullopt"
+                        : isNullable(value.expression.type)
+                          ? refuse(
+                                node,
+                                "A task's executionEnabled the run may leave undefined is not spelled yet.",
+                            )
+                          : `std::optional<bool>(${recordBoolean(value, name, node)})`,
+                );
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
