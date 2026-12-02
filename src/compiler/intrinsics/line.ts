@@ -30,7 +30,7 @@ import {
 } from "../option-helpers.js";
 import { knownCondition } from "../values/model.js";
 import {
-    resolvedLineColor,
+    lineMaterialOwnColor,
     type LineMaterialPermutation,
 } from "../line-material.js";
 import { floatLiteral } from "../../cpp-literals.js";
@@ -63,7 +63,7 @@ export interface LineIntrinsicContext
         > {}
 
 /** The options a reached `createLineMaterial` may name. */
-const LINE_MATERIAL_OPTIONS = [
+export const LINE_MATERIAL_OPTIONS = [
     "name",
     "color",
     "useVertexColor",
@@ -75,6 +75,31 @@ const LINE_MATERIAL_OPTIONS = [
 
 /** The `createLineSystem` options that describe geometry rather than material. */
 const GEOMETRY_OPTIONS = ["name", "lines", "colors", "material"] as const;
+
+/** A line material's and a line system's refusals, in either pipeline. */
+export const LINE_MATERIAL_REFUSALS = {
+    options:
+        "Reached line materials support name, color, vertex-colour and vertex-alpha state, thin instances and depthWrite.",
+    material: "A line system's material comes from createLineMaterial.",
+    update: "A line-system update supports lines and colors.",
+} as const;
+
+/** A `createLineSystem` option its material owns, given one: the first the call names too. */
+export function lineSystemOwnedOption(
+    names: readonly string[],
+): string | undefined {
+    return LINE_SYSTEM_OPTIONS.find(
+        (option) =>
+            !GEOMETRY_OPTIONS.includes(
+                option as (typeof GEOMETRY_OPTIONS)[number],
+            ) && names.includes(option),
+    );
+}
+
+/** A line system given a `material` that also names `owned`. */
+export function lineSystemOwnedRefusal(owned: string): string {
+    return `A line system given a \`material\` cannot also set \`${owned}\`; the material owns it.`;
+}
 
 /** The options a reached `createLineSystem` may name. */
 export const LINE_SYSTEM_OPTIONS = [
@@ -106,7 +131,7 @@ export function compileLineIntrinsic(
                     context,
                     options,
                     [...LINE_MATERIAL_OPTIONS],
-                    "Reached line materials support name, color, vertex-colour and vertex-alpha state, thin instances and depthWrite.",
+                    LINE_MATERIAL_REFUSALS.options,
                 );
                 requireStaticName(context, options);
             }
@@ -116,20 +141,14 @@ export function compileLineIntrinsic(
                 flags,
             );
             reachLineFeatures(context, call);
-            const created = `bbl::create_shader_material(${engine}, ${variant.id}u)`;
-            // A permutation's program carries the colour of the material that
-            // registered it; another material of it sets its own, as each
-            // pinned material holds its own `lineColor` uniform.
-            const registered = context.sceneManifest
-                .reachedShaderProgram(variant.name, call)
-                .uniformDefaults.find(({ name }) => name === "lineColor");
-            const color = resolvedLineColor(flags.color);
-            const own =
-                registered !== undefined &&
-                registered.values.some(
-                    (value, index) => value !== color[index],
-                );
-            const slot = own
+            const created = lineMaterialCreationCpp(engine, variant.id);
+            const color = lineMaterialOwnColor(
+                context,
+                variant.name,
+                call,
+                flags.color,
+            );
+            const slot = color
                 ? context.intrinsicOptions.resolveShaderUniform(
                       {
                           kind: "material",
@@ -145,7 +164,7 @@ export function compileLineIntrinsic(
             return {
                 kind: "material",
                 cpp: slot
-                    ? `[&] { const auto material = ${created}; bbl::set_shader_uniform_value(${engine}, material, ${slot.offset}u, ${color.map((component) => `${floatLiteral(component)}`).join(", ")}); return material; }()`
+                    ? `[&] { const auto material = ${created}; bbl::set_shader_uniform_value(${engine}, material, ${slot.offset}u, ${color!.map((component) => `${floatLiteral(component)}`).join(", ")}); return material; }()`
                     : created,
                 engineCpp: engine,
                 shaderVariant: variant.name,
@@ -169,7 +188,7 @@ export function compileLineIntrinsic(
                 context,
                 options,
                 ["lines", "colors"],
-                "A line-system update supports lines and colors.",
+                LINE_MATERIAL_REFUSALS.update,
             );
             const { lines, colors } = compileGeometry(
                 context,
@@ -179,9 +198,12 @@ export function compileLineIntrinsic(
             reachLineFeatures(context, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::update_line_system(${engine.cpp}, ${mesh.cpp}, ` +
-                    `${lines.cpp}, ${colors?.cpp ?? "{}"})`,
+                cpp: lineSystemUpdateCpp(
+                    engine.cpp,
+                    mesh.cpp,
+                    lines.cpp,
+                    colors?.cpp,
+                ),
             };
         }
 
@@ -253,27 +275,16 @@ function compileLineSystem(
     if (supplied) {
         // Everything the material itself settles: the system's own
         // options minus the ones that describe its geometry.
-        for (const owned of LINE_SYSTEM_OPTIONS.filter(
-            (option) =>
-                !GEOMETRY_OPTIONS.includes(
-                    option as (typeof GEOMETRY_OPTIONS)[number],
-                ),
-        )) {
-            if (context.objectProperty(options, owned)) {
-                context.fail(
-                    options,
-                    `A line system given a \`material\` cannot also set \`${owned}\`; the material owns it.`,
-                );
-            }
-        }
+        const owned = lineSystemOwnedOption(
+            LINE_SYSTEM_OPTIONS.filter(
+                (option) => context.objectProperty(options, option) !== undefined,
+            ),
+        );
+        if (owned) context.fail(options, lineSystemOwnedRefusal(owned));
         const material = context.compileValue(supplied);
         context.expectKind(material, "material", supplied);
-        if (!material.shaderVariant) {
-            context.fail(
-                supplied,
-                "A line system's material comes from createLineMaterial.",
-            );
-        }
+        if (!material.shaderVariant)
+            context.fail(supplied, LINE_MATERIAL_REFUSALS.material);
         variantName = material.shaderVariant;
         materialCpp = material.cpp;
     } else {
@@ -288,8 +299,7 @@ function compileLineSystem(
             flags,
         );
         variantName = variant.name;
-        materialCpp =
-            `bbl::create_shader_material(${engine.cpp}, ` + `${variant.id}u)`;
+        materialCpp = lineMaterialCreationCpp(engine.cpp, variant.id);
         context.sceneManifest.recordSceneMaterialSlot();
     }
     const permutation = context.intrinsicOptions.lineMaterialPermutation(
@@ -331,6 +341,21 @@ export function lineSystemCreationCpp(
     return `bbl::create_line_system(${engine}, ${name}, ${lines}, ${colors ?? "{}"}, ${material})`;
 }
 
+/** A line material of a registered permutation (`reachLineMaterialProgram`). */
+export function lineMaterialCreationCpp(engine: string, variant: number): string {
+    return `bbl::create_shader_material(${engine}, ${variant}u)`;
+}
+
+/** A line system's geometry replaced: its rows of points and of colours. */
+export function lineSystemUpdateCpp(
+    engine: string,
+    mesh: string,
+    lines: string,
+    colors: string | undefined,
+): string {
+    return `bbl::update_line_system(${engine}, ${mesh}, ${lines}, ${colors ?? "{}"})`;
+}
+
 /**
  * A line system's material variant checked against the colour layout of its
  * geometry, as the pin checks it at load (the compiler knows both halves,
@@ -342,8 +367,7 @@ export function checkLineSystemPermutation(
     hasColors: boolean,
     fail: (message: string) => never,
 ): void {
-    if (!permutation)
-        fail("A line system's material comes from createLineMaterial.");
+    if (!permutation) fail(LINE_MATERIAL_REFUSALS.material);
     if (permutation.useVertexColor !== hasColors)
         fail(
             "createLineSystem requires material.useVertexColor to match the line color-buffer layout.",
@@ -453,9 +477,8 @@ function reachLineFeatures(
     context: LineIntrinsicContext,
     call: ts.CallExpression,
 ): void {
-    context.reachFeature("mesh:lines", call);
-    context.reachFeature("material:shader", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.createLineMaterial.features)
+        context.reachFeature(feature, call);
 }
 
 /**
