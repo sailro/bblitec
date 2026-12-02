@@ -6851,6 +6851,7 @@ function isInstrumentation(expression: IrExpression): boolean {
             case "constant":
             case "local":
             case "property":
+            case "element":
             case "binary":
             case "unary":
             case "template":
