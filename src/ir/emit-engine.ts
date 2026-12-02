@@ -136,6 +136,7 @@ import {
     MORPH_TARGETS,
     SCENE_SKELETON,
     TYPED_ARRAY_ELEMENTS,
+    GPU_PICKING,
     type TypedArrayElement,
     type EngineArgument,
     type EngineOperation,
@@ -444,6 +445,10 @@ export interface EngineOperand {
     readonly numberFields?: (
         keys: readonly (string | number)[],
     ) => readonly string[] | undefined;
+    /** `SpelledField.orAbsent`: a value its type admits undefined for. */
+    readonly orAbsent?: SpelledField["orAbsent"];
+    /** `SpelledField.readOnce`: a record held as a value. */
+    readonly readOnce?: SpelledField["readOnce"];
     /**
      * The operand as the handle of `kind`, which the place it goes to
      * fixes: a value held dynamically unboxed, checked to be one (a
@@ -834,6 +839,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
                     value: true,
                 };
+            // A pick's node and ray, as the pin's PickingInfo holds them.
+            if (
+                object.handle === "picking-info" &&
+                (name === "pickedMesh" || name === "ray")
+            )
+                return {
+                    cpp:
+                        name === "ray"
+                            ? GPU_PICKING.ray(object.cpp)
+                            : GPU_PICKING.pickedNode(object.cpp),
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -1010,7 +1027,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
-            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`,
+            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`, a mesh's `worldMatrix`,
             // a loaded material's `baseColorFactor`) as the program's value.
             const data =
                 object.handle &&
@@ -2631,6 +2648,8 @@ function spelledField(
         ...(operand.text ? { text: operand.text } : {}),
         ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
+        ...(operand.orAbsent ? { orAbsent: operand.orAbsent } : {}),
+        ...(operand.readOnce ? { readOnce: operand.readOnce } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture
             ? { renderTexture: operand.renderTexture }

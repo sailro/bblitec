@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
 #include <bblite/js_bigint.hpp>
 #include <bblite/js_data.hpp>
@@ -4581,6 +4582,26 @@ inline Value object_freeze(const Value value) {
 // ── JSON.stringify ───────────────────────────────────────────────────
 
 namespace detail {
+#if BBLITE_JSON_TO_JSON
+/**
+ * SerializeJSONProperty's first step: an object whose `toJSON` is a
+ * function is serialized as what it returns for its key (a class's method,
+ * a DOMRect's or a Date's included); another value as it is.
+ */
+[[nodiscard]] inline Value json_to_json(const Value& value, const std::string& key) {
+    const auto* reference = value.get_if<ObjectRef>();
+    if (!reference)
+        return value;
+    if (find_method((*reference)->shape->owner(), "toJSON")) {
+        MethodCache cache;
+        return call_method(value, "toJSON", cache, {Value(key)});
+    }
+    PropertyCache property;
+    const Value method = get(value, "toJSON", property);
+    return method.is<Function>() ? call(method, value, {Value(key)}) : value;
+}
+#endif
+
 inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<const void*>& open) {
     std::visit(
         [&](const auto& held) {
@@ -4610,12 +4631,14 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     throw js::NamedError("TypeError", "Converting circular structure to JSON");
                 open.push_back(identity);
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
+#if !BBLITE_JSON_TO_JSON
                     // A Date's JSON form is its `toJSON`.
                     if (std::holds_alternative<DateState>(held->internal)) {
                         open.pop_back();
                         json_value(writer, date_json_method(value, {}), open);
                         return;
                     }
+#endif
                     writer.begin_object();
                     if (const auto* numbers = detail::typed_numbers_of(held->internal))
                         for (std::size_t index = 0; index < typed_length(*numbers); ++index) {
@@ -4624,7 +4647,11 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                                        open);
                         }
                     for (const auto& [key, slot] : own_keys(*held)) {
+#if BBLITE_JSON_TO_JSON
+                        const Value member = json_to_json(own_value(value, *held, slot), key);
+#else
                         const Value member = own_value(value, *held, slot);
+#endif
                         if (member.is<Undefined>() || member.is<Function>())
                             continue;
                         writer.key(key);
@@ -4633,8 +4660,14 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     writer.end_object();
                 } else {
                     writer.begin_array();
+#if BBLITE_JSON_TO_JSON
+                    std::size_t index = 0;
+                    for (const auto& element : held)
+                        json_value(writer, json_to_json(element, std::to_string(index++)), open);
+#else
                     for (const auto& element : held)
                         json_value(writer, element, open);
+#endif
                     writer.end_array();
                 }
                 open.pop_back();
@@ -4678,8 +4711,14 @@ namespace detail {
     return detail::from_json(js::json_parse(text));
 }
 
+#if BBLITE_JSON_TO_JSON
+namespace detail {
+/** The JSON text of a value its `toJSON` already replaced. */
+[[nodiscard]] inline std::string json_text(const Value& value, double indent) {
+#else
 /** `JSON.stringify(value, null, indent)` of plain data. */
 [[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
+#endif
     if (value.is<Undefined>() || value.is<Function>())
         throw Unsupported(
             "JSON.stringify of undefined or a function returns undefined, which a string "
@@ -4689,6 +4728,14 @@ namespace detail {
     detail::json_value(writer, value, open);
     return writer.take();
 }
+#if BBLITE_JSON_TO_JSON
+} // namespace detail
+
+/** `JSON.stringify(value, null, indent)` of plain data, the value's `toJSON` first. */
+[[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
+    return detail::json_text(detail::json_to_json(value, ""), indent);
+}
+#endif
 
 // ── console.log, as Node's util.inspect formats it ───────────────────
 

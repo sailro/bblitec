@@ -56,6 +56,8 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_WORKERS", anyOf: ["platform:workers"] },
     // The IR runtime's HostObject slot (`ir_runtime.hpp`, `ir_web*.hpp`).
     { macro: "BBLITE_WEB_OBJECTS", anyOf: ["platform:web-objects"] },
+    // The IR runtime's JSON.stringify toJSON step (`ir_runtime.hpp`).
+    { macro: "BBLITE_JSON_TO_JSON", anyOf: ["data:json-to-json"] },
     { macro: "BBLITE_OFFSCREEN_SURFACES", anyOf: ["platform:window"] },
     {
         macro: "BBLITE_MESH_ATTRIBUTE_UPDATE",

@@ -11,8 +11,16 @@
  * emission cannot spell is refused at the source its IR node lowers.
  */
 import ts from "typescript";
-import { presentMembers, undefinedOnly } from "../compiler/type-facts.js";
-import { engineOperation, TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
+import {
+    admitsUndefined,
+    presentMembers,
+    undefinedOnly,
+} from "../compiler/type-facts.js";
+import {
+    engineOperation,
+    type SpelledField,
+    TYPED_ARRAY_ELEMENTS,
+} from "../engine-operations.js";
 import { libraryName } from "../compiler/symbols.js";
 import {
     canvasSizeAxis,
@@ -1390,6 +1398,34 @@ class ProgramEmitter {
                             `bbl::ir::to_number(${typeof key === "number" ? `bbl::ir::element(${object}, ${numberLiteral(key)})` : `bbl::ir::get(${object}, ${stringLiteral(key)}, ${this.cache("PropertyCache")})`})`,
                     );
                 },
+                // A value its type admits undefined for, read once: absent
+                // where it is nullish (the pin's `??`), else its lanes.
+                ...(admitsUndefined(expression.type)
+                    ? {
+                          orAbsent: (present, absent, keys) =>
+                              this.orAbsent(
+                                  this.boxed(spelledValue(), expression.node),
+                                  present,
+                                  absent,
+                                  keys,
+                              ),
+                      }
+                    : {}),
+                // A record held as a value, bound once, its properties read
+                // off it at run time, each absent where it is nullish.
+                readOnce: (spell) => {
+                    const record = this.temporary();
+                    const property = (name: string): SpelledField => {
+                        const read = `bbl::ir::get(${record}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`;
+                        return {
+                            cpp: read,
+                            orAbsent: (present, absent, keys) =>
+                                this.orAbsent(read, present, absent, keys),
+                            fail: (message) => refuse(expression.node, message),
+                        };
+                    };
+                    return `[&](const bbl::ir::Value& ${record}) { return ${spell(property)}; }(${this.boxed(spelledValue(), expression.node)})`;
+                },
                 asBoolean: () => {
                     const spelled = spelledValue();
                     return this.convert(
@@ -2161,6 +2197,27 @@ class ProgramEmitter {
         if (handleOf(operand.held))
             return `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`;
         return `bbl::ir::truthy(${operand.cpp})`;
+    }
+
+    /**
+     * A boxed value read once (`SpelledField.orAbsent`): `absent` where it
+     * is nullish (the pin's `??`), else `present` of its lanes, the value
+     * as a number or its `keys`' ToNumber.
+     */
+    private orAbsent(
+        boxed: string,
+        present: (lanes: readonly string[]) => string,
+        absent: string,
+        keys?: readonly string[],
+    ): string {
+        const value = this.temporary();
+        const lanes = keys
+            ? keys.map(
+                  (key) =>
+                      `bbl::ir::to_number(bbl::ir::get(${value}, ${stringLiteral(key)}, ${this.cache("PropertyCache")}))`,
+              )
+            : [`bbl::ir::to_number(${value})`];
+        return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes)}; }(${boxed})`;
     }
 
     /** Whether the value is null, undefined or either; an unboxed value is neither, still evaluated. */
@@ -5808,6 +5865,33 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            surfaceClientBox: () => {
+                const facts = this.engineProgram?.facts;
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver && unview(call.callee.receiver)
+                        : undefined;
+                if (
+                    !facts?.engineLocal ||
+                    facts.realm ||
+                    this.engineProgram?.pageSurface ||
+                    receiver?.kind !== "local" ||
+                    !facts.surfaceCanvases.has(receiver.local)
+                )
+                    return undefined;
+                const host = this.hostEngineReference(
+                    facts.engineLocal,
+                    scope,
+                    node,
+                );
+                return {
+                    width: canvasSizeCpp(host, { axis: "width", client: true }),
+                    height: canvasSizeCpp(host, {
+                        axis: "height",
+                        client: true,
+                    }),
+                };
+            },
             markupQuery: () =>
                 this.engineProgram &&
                 call &&

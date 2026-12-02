@@ -1,11 +1,15 @@
 import { helperDataRead } from "../compiler/properties.js";
+import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
 
 /**
  * A helper rule's data read of an engine object (`helperDataRead`) as the
  * program's value, over the owner held as `ownerCpp` in the engine
  * `engineCpp`: a buffer, a tuple's lanes, null for a tuple or an engine
- * object the helper may not have, undefined for a list of numbers it may
- * not have (a loaded material's `baseColorFactor`); undefined where
+ * object the helper may not have, undefined for a list of numbers or a
+ * typed array it may not have (a loaded material's `baseColorFactor`, a
+ * mesh's `_cpuPositions`, which shares the engine's array); a list of
+ * numbers as a fresh array, or as a fresh typed array where the pin holds
+ * one (`pinnedTypedArray`: a mesh's `worldMatrix`); undefined where
  * emission spells none. Engine emission reads through it, and the engine
  * stage inlines a view whose reads it answers.
  */
@@ -21,15 +25,18 @@ export function helperDataValue(
     if (type.kind === "arraybuffer")
         return `bbl::ir::array_buffer_value(${data.cpp})`;
     if (type.kind === "tuple") return `bbl::ir::tuple_value(${data.cpp})`;
+    if (type.kind === "vector" && type.element.kind === "number")
+        return data.pinnedTypedArray
+            ? `[](const bbl::js::Array<double>& lanes) { return bbl::ir::typed_copy(std::vector<${TYPED_ARRAY_ELEMENTS[data.pinnedTypedArray].cpp}>(lanes.begin(), lanes.end())); }(${data.cpp})`
+            : `bbl::ir::optional_number_array(${data.cpp})`;
     if (type.kind !== "optional") return undefined;
     if (type.inner.kind === "tuple")
         return `bbl::ir::nullable_tuple(${data.cpp})`;
     if (type.inner.kind === "handle")
         return `bbl::ir::nullable_engine(${data.cpp})`;
-    if (
-        type.inner.kind === "vector" &&
-        type.inner.element.kind === "number"
-    )
+    if (type.inner.kind === "vector" && type.inner.element.kind === "number")
         return `bbl::ir::optional_number_array(${data.cpp})`;
+    if (type.inner.kind === "f32array" || type.inner.kind === "u32array")
+        return `[](const auto& stream) { return stream.has_value() ? bbl::ir::typed_value(*stream) : bbl::ir::Value(); }(${data.cpp})`;
     return undefined;
 }

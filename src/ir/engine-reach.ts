@@ -436,6 +436,7 @@ import {
     engineSampleCount,
     compileRenderTextureValue,
     windowPixelRatioCapCpp,
+    renderTargetDimensionCpp,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import { decideCopyTask } from "../compiler/intrinsics/copy-task-options.js";
@@ -1988,25 +1989,31 @@ function reachOnce(
      * generation runs and bakes, or an image at a URL generation knows.
      */
     const spriteAtlasAsset = (source: IrExpression): CompileAsset => {
+        // The factory call first, as the entry compiler's
+        // `registerSpriteAtlasAsset` takes it: also where generation folded
+        // the call to the data URL it returns (`foldBrowserGeneratedStrings`).
+        const drawn = unview(source);
+        const reference = executedModule(drawn);
+        if (reference) {
+            if (
+                ts.isCallExpression(drawn.node) &&
+                drawn.node.arguments.length !== 0
+            )
+                refuse(
+                    drawn.node,
+                    "A drawn sprite atlas factory takes no arguments.",
+                );
+            return assetRegistry.registerAsset(
+                spriteAtlasAssetSource(reference.module, reference.exportName),
+                "sprite-atlas",
+            );
+        }
         const url = generationValue(source);
         if (typeof url === "string")
             return assetRegistry.registerAsset(url, "texture");
-        const drawn = unview(source);
-        const reference =
-            drawn.kind === "call" ? executedModule(drawn) : undefined;
-        if (drawn.kind !== "call" || !reference)
-            return refuse(
-                source.node,
-                "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
-            );
-        if (drawn.arguments.length !== 0)
-            refuse(
-                drawn.node,
-                "A drawn sprite atlas factory takes no arguments.",
-            );
-        return assetRegistry.registerAsset(
-            spriteAtlasAssetSource(reference.module, reference.exportName),
-            "sprite-atlas",
+        return refuse(
+            source.node,
+            "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
         );
     };
     /**
@@ -2265,10 +2272,16 @@ function reachOnce(
      */
     const renderTargetDescriptor = (
         bag: IrExpression,
+        /**
+         * A `{ width, height }` lane generation does not know, spelled at
+         * run time (`renderTargetDimensionCpp`); refused without it.
+         */
+        runTimeExtent?: (name: "width" | "height") => string,
     ): {
         cpp: string;
         signature: RenderTargetSignature;
         surfaceSized: boolean;
+        runTimeSized: boolean;
     } => {
         const object = unview(bag);
         if (object.kind !== "object")
@@ -2318,10 +2331,20 @@ function reachOnce(
         const surfaceSized =
             sized?.kind === "local" &&
             values.get(sized.local)?.kind === "engine";
+        let runTimeSized = false;
         const extent = (name: "width" | "height"): string => {
             if (surfaceSized) return "0u";
             const lane = fixed && size ? objectField(size, name) : undefined;
             const value = lane && generationValue(lane);
+            if (
+                lane &&
+                value === UNKNOWN_AT_GENERATION &&
+                runTimeExtent &&
+                holdsOnly(lane.type, ["number"])
+            ) {
+                runTimeSized = true;
+                return runTimeExtent(name);
+            }
             if (
                 typeof value !== "number" ||
                 !Number.isInteger(value) ||
@@ -2383,6 +2406,8 @@ function reachOnce(
                 samples: count,
             },
             surfaceSized,
+            // Read after \`cpp\` spelled the extents.
+            runTimeSized,
         };
     };
     /**
@@ -3784,8 +3809,35 @@ function reachOnce(
                         call.node,
                         "createRenderTarget takes its descriptor.",
                     );
-                const descriptor = renderTargetDescriptor(options);
-                prepared.set(options, descriptor.cpp);
+                // An extent the run computes (`{ width: canvas.width * k }`):
+                // the whole call, its size's lanes read at run time, as the
+                // entry compiler's `compileRenderTargetDimension`.
+                const descriptor = renderTargetDescriptor(options, () => "0u");
+                if (!descriptor.runTimeSized)
+                    prepared.set(options, descriptor.cpp);
+                else
+                    preparedCalls.set(call, (engine, operands) => {
+                        const size = spelledOperand(
+                            call,
+                            name,
+                            operands,
+                        )(0).field?.("size");
+                        const runTime = renderTargetDescriptor(
+                            options,
+                            (axis) =>
+                                renderTargetDimensionCpp(
+                                    size?.field?.(axis)?.number?.() ??
+                                        refuse(
+                                            options.node,
+                                            `A render target's ${axis} is a number here.`,
+                                        ),
+                                ),
+                        );
+                        return ENGINE_OPERATIONS.createRenderTarget.spell(
+                            engine,
+                            [runTime.cpp],
+                        );
+                    });
                 return {
                     kind: "render-target",
                     signature: descriptor.signature,
@@ -12212,6 +12264,7 @@ function reachOnce(
                             for (const feature of intrinsicCallFeatures(
                                 name,
                                 expression.arguments,
+                                checker,
                             ))
                                 reachFeature(feature, expression.node);
                     },
@@ -14785,7 +14838,7 @@ function spelledOperand(
 /**
  * `createPhysicsAggregate`'s options, which emission spells at run time
  * (`physicsAggregateOptionsFromBag`): an object literal of the options
- * the entry compiler reads, its mass named; a shape is not reached yet.
+ * the entry compiler reads, its mass named.
  */
 function checkPhysicsAggregateOptions(options: IrExpression): void {
     const object = unview(options);
@@ -14798,21 +14851,24 @@ function checkPhysicsAggregateOptions(options: IrExpression): void {
     for (const field of object.layout.fields)
         if (!names.includes(field.name))
             refuse(options.node, PHYSICS_AGGREGATE_OPTIONS_REFUSAL);
-    if (objectField(options, "shape"))
-        refuse(
-            options.node,
-            "createPhysicsAggregate's shape is not reached yet.",
-        );
     if (!objectField(options, "mass"))
         refuse(options.node, "createPhysicsAggregate's options name its mass.");
     for (const [pinned, , shape] of SHAPE_PARAMETERS)
         if (shape === "vec3") checkVectorLiteral(options, pinned);
 }
 
-/** An options bag's field `name`, where it has one, as an `{ x, y, z }` object literal. */
+/**
+ * An options bag's field `name`, where it is an object literal, as an
+ * `{ x, y, z }` one; another value's lanes are the run's reads of the
+ * object it holds (`nullablePhysicsFieldCpp`).
+ */
 function checkVectorLiteral(options: IrExpression, name: string): void {
     const field = objectField(options, name);
-    if (field && !["x", "y", "z"].every((lane) => objectField(field, lane)))
+    if (
+        field &&
+        unview(field).kind === "object" &&
+        !["x", "y", "z"].every((lane) => objectField(field, lane))
+    )
         refuse(
             field.node,
             `The physics option ${name} is an { x, y, z } object literal here.`,
@@ -14830,12 +14886,18 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
     };
     const mass = bag.field?.("mass");
     const asleep = bag.field?.("startAsleep");
+    // A shape the program built (`createPhysicsShape`), which the
+    // aggregate's body takes instead of one from its geometry.
+    const shape = bag.field?.("shape");
+    if (shape && shape.handle !== "physics-shape")
+        shape.fail("createPhysicsAggregate's shape is a physics shape here.");
     return physicsAggregateOptionsCpp({
         mass: mass
             ? spelledNumber(mass, "mass")
             : bag.fail("createPhysicsAggregate's options name its mass."),
         friction: number("friction"),
         restitution: number("restitution"),
+        ...(shape ? { shape: shape.cpp } : {}),
         geometry: physicsGeometryLanes(bag),
         startAsleep: asleep
             ? (asleep.boolean?.() ??
@@ -14880,6 +14942,25 @@ function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
 }
 
 /**
+ * `createPhysicsShape`'s `parameters` at run time: a literal's geometry
+ * lanes (`physicsGeometryLanes`), else those a record the run holds has,
+ * read once, each absent where it is nullish (the pin's `??`).
+ */
+function physicsShapeParametersFromBag(
+    parameters: SpelledField | undefined,
+): string {
+    return parameters && !parameters.names && parameters.readOnce
+        ? parameters.readOnce((property) =>
+              physicsShapeParametersCpp(
+                  SHAPE_PARAMETERS.map(([pinned, , shape]) =>
+                      nullablePhysicsFieldCpp(property(pinned), shape, pinned),
+                  ),
+              ),
+          )
+        : physicsShapeParametersCpp(physicsGeometryLanes(parameters));
+}
+
+/**
  * A `createPhysicsShape` call by its arm (`physicsShapeArm`), over its
  * world's C++ and its options as emission spells them at run time: a
  * container, a primitive from `parameters` (an object literal of
@@ -14921,15 +15002,14 @@ function physicsShapeCall(
         const pinned: readonly string[] = SHAPE_PARAMETERS.map(
             ([name]) => name,
         );
+        // A literal names only the pinned geometry; another record's is
+        // read at run time (`physicsGeometryLanes`).
         if (
-            parameters &&
-            (geometry?.kind !== "object" ||
-                geometry.layout.fields.some(
-                    (field) => !pinned.includes(field.name),
-                ))
+            geometry?.kind === "object" &&
+            geometry.layout.fields.some((field) => !pinned.includes(field.name))
         )
             refuse(
-                parameters.node,
+                geometry.node,
                 `createPhysicsShape's parameters are an object literal of ${pinned.join(", ")} here.`,
             );
         for (const [name, , shape] of SHAPE_PARAMETERS)
@@ -14939,9 +15019,7 @@ function physicsShapeCall(
             physicsPrimitiveShapeCpp(
                 world,
                 member,
-                physicsShapeParametersCpp(
-                    physicsGeometryLanes(bag.field?.("parameters")),
-                ),
+                physicsShapeParametersFromBag(bag.field?.("parameters")),
             );
     }
     const mesh = objectField(options, "mesh");

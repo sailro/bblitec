@@ -107,6 +107,7 @@ import {
 } from "../compiler/math-intrinsics.js";
 
 import type ts from "typescript";
+import { mayReachToJson } from "../compiler/type-facts.js";
 
 /**
  * How emission holds a value: unboxed, as a `bbl::ir::Value`, or (an
@@ -178,6 +179,13 @@ export interface IntrinsicSpelling {
     engine(): string | undefined;
     /** Whether the program runs as a window application (an application realm). */
     realm(): boolean;
+    /**
+     * The client box of the call's receiver where it is the canvas that is
+     * the engine's surface outside an application realm (`EngineFacts.surfaceCanvases`),
+     * each dimension's C++ (`canvasSizeCpp`); undefined for another receiver.
+     */
+    surfaceClientBox():
+        { readonly width: string; readonly height: string } | undefined;
     /**
      * The elements of known markup the call finds, where it is a query the
      * reach resolved; where a run chooses the markup, every element of its
@@ -424,6 +432,27 @@ function dynamicFunction(
     };
 }
 
+/** The program's engine a DOM operation runs on. */
+function engine(spelling: IntrinsicSpelling): string {
+    return (
+        spelling.engine() ??
+        spelling.refuse(
+            "A DOM operation in a program without its engine is not spelled yet.",
+        )
+    );
+}
+
+/** A DOM element operand: one held boxed in a dynamic place unboxes, checked to be one. */
+function element(
+    operand: IntrinsicOperand | undefined,
+    spelling: IntrinsicSpelling,
+    what: string,
+): string {
+    return operand?.held === "handle:ui-element" || operand?.held === "value"
+        ? spelling.convert(operand, "handle:ui-element")
+        : spelling.refuse(`${what} is not a DOM element the IR holds.`);
+}
+
 /**
  * The retained UI's element operations (`ui-operations.ts`, shared with
  * the entry compiler), on a program's engine: elements created with a tag
@@ -431,20 +460,6 @@ function dynamicFunction(
  * An element is its `handle:ui-element`, a class list its element's.
  */
 function uiRows(): [string, Speller][] {
-    const engine = (spelling: IntrinsicSpelling): string =>
-        spelling.engine() ??
-        spelling.refuse(
-            "A DOM operation in a program without its engine is not spelled yet.",
-        );
-    // An element held boxed in a dynamic place unboxes, checked to be one.
-    const element = (
-        operand: IntrinsicOperand | undefined,
-        spelling: IntrinsicSpelling,
-        what: string,
-    ): string =>
-        operand?.held === "handle:ui-element" || operand?.held === "value"
-            ? spelling.convert(operand, "handle:ui-element")
-            : spelling.refuse(`${what} is not a DOM element the IR holds.`);
     const known = (
         operand: IntrinsicOperand | undefined,
         spelling: IntrinsicSpelling,
@@ -1605,12 +1620,21 @@ function windowObjectRows(): [string, Speller][] {
 /**
  * The features one call of an intrinsic needs beyond its name's
  * (`INTRINSIC_FEATURES`): a created SVG element's, by each tag it may
- * create (`svgCreationFeatures`).
+ * create (`svgCreationFeatures`); a stringified value's `toJSON` step
+ * where its type may reach one (`mayReachToJson`).
  */
 export function intrinsicCallFeatures(
     name: string,
     args: readonly IrArgument[],
+    checker: ts.TypeChecker,
 ): readonly Feature[] {
+    if (name === "JSON.stringify") {
+        const value = args[0];
+        return value &&
+            (value.spread || mayReachToJson(checker, value.value.type))
+            ? ["data:json-to-json"]
+            : [];
+    }
     if (WINDOW_LISTENER_NAMES.has(name)) {
         const type =
             args[0] && !args[0].spread && possibleValues(args[0].value);
@@ -2233,12 +2257,14 @@ function errorConstructor(name: string): Speller {
 }
 
 /**
- * The web data classes (`ir_web.hpp`): a program reaching one of their
- * rows includes the header.
+ * The web data classes (`ir_web.hpp`), and the operations making one: a
+ * program reaching one of their rows includes the header.
  */
 export const IR_WEB_DATA_CLASSES: readonly string[] = [
     "DataView",
     "TextDecoder",
+    "DOMRect",
+    "Element.prototype.getBoundingClientRect",
 ];
 
 /** An optional argument as a value, undefined where it is not passed. */
@@ -2249,7 +2275,11 @@ function optionalValue(
     return argument ? spelling.convert(argument, "value") : "bbl::ir::Value()";
 }
 
-/** `new DataView(...)` and its reads, `new TextDecoder(...)` and its decode (`ir_web.hpp`). */
+/**
+ * `new DataView(...)` and its reads, `new TextDecoder(...)` and its
+ * decode, `new DOMRect(...)` and an element's `getBoundingClientRect()`
+ * (`ir_web.hpp`).
+ */
 function webDataRows(): [string, Speller][] {
     /** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
     const lanes = [
@@ -2286,6 +2316,23 @@ function webDataRows(): [string, Speller][] {
             },
         ]),
         ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
+        ["DOMRect", constructed("DOMRect", "dom_rect_of", 4)],
+        // Measured at the call: the engine's surface canvas at the client
+        // origin (no CSS box around it natively), its size the client box;
+        // a retained UI element its laid-out border box.
+        [
+            "Element.prototype.getBoundingClientRect",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                const surface = spelling.surfaceClientBox();
+                return {
+                    cpp: surface
+                        ? `bbl::ir::make_dom_rect(0.0, 0.0, ${surface.width}, ${surface.height})`
+                        : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.offset_width, box.offset_height); }(bbl::ui_get_client_rect(${engine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
+                    held: "value",
+                };
+            },
+        ],
         [
             "TextDecoder.prototype.decode",
             (call, spelling) => {

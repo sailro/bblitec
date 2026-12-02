@@ -1456,6 +1456,79 @@ try {
     );
 });
 
+test("reads a DOMRect's origin, size and edges through its prototype, and writes its origin", (t) => {
+    const source = `
+const rect = new DOMRect(1, 2, -3, 4);
+console.log(rect.x, rect.left, rect.right, rect.top, rect.bottom, rect.width);
+console.log(JSON.stringify(rect), Object.keys(rect).length);
+rect.x = 5;
+console.log(rect.left, rect.right);
+const empty = new DOMRect();
+console.log(empty.width, empty.bottom);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "web-rect.ts",
+    });
+    assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    // A Node context has no DOMRect: what a browser prints, written out.
+    return t.test(
+        "generated C++ prints what a browser prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/web-rect", cpp, {
+                expectedOutput:
+                    '1 -2 1 2 6 -3\n{"x":1,"y":2,"width":-3,"height":4,"top":2,"right":1,"bottom":6,"left":-2} 0\n2 5\n0 0\n',
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
+test("stringifies an object as its toJSON returns for its key, a member returning undefined skipped", (t) => {
+    const source = `
+class Point {
+    x: number;
+    constructor(x: number) {
+        this.x = x;
+    }
+    toJSON(key: string): { at: string; x: number } {
+        return { at: key, x: this.x };
+    }
+}
+const skip = { toJSON: (): undefined => undefined };
+console.log(JSON.stringify({ p: new Point(1), list: [new Point(2)], skip, d: new Date(0) }));
+console.log(JSON.stringify(new Point(3)));
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "to-json.ts",
+    });
+    assert.ok(manifest.features.includes("data:json-to-json"));
+    // A plain record's stringify reaches no toJSON step.
+    assert.ok(
+        !compileIrSource("console.log(JSON.stringify({ a: [1, 'b'] }));", {
+            fileName: "plain-json.ts",
+        }).manifest.features.includes("data:json-to-json"),
+    );
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/to-json", cpp, {
+                expectedOutput:
+                    '{"p":{"at":"p","x":1},"list":[{"at":"0","x":2}],"d":"1970-01-01T00:00:00.000Z"}\n{"at":"","x":3}\n',
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
 test("a frozen object or array refuses every write path with a TypeError, as the compiled (strict) code runs", (t) => {
     const source = `
 const object = Object.freeze({ a: 1 });
