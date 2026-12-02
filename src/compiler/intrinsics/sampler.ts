@@ -71,6 +71,33 @@ export const SAMPLER_DESCRIPTOR_REFUSAL = {
 } as const;
 
 /**
+ * One present member of a `GPUSamplerDescriptor`, as generation knows it:
+ * a member of the descriptor, of the kind it declares
+ * (`SAMPLER_DESCRIPTOR_REFUSAL` otherwise).
+ */
+export function samplerDescriptorMember(
+    name: string,
+    known: unknown,
+    fail: (message: string) => never,
+): string | number {
+    const member =
+        gpuSamplerDescriptorMembers.get(name) ??
+        fail(SAMPLER_DESCRIPTOR_REFUSAL.member(name));
+    return (member.kind === "string" && typeof known === "string") ||
+        (member.kind !== "string" && typeof known === "number")
+        ? known
+        : fail(SAMPLER_DESCRIPTOR_REFUSAL.kind(name, member.kind));
+}
+
+/** `device.createSampler(descriptor)`: a new sampler of its members (`samplerDescriptorMember`). */
+export function deviceSamplerCpp(
+    device: string,
+    given: ReadonlyMap<string, string | number>,
+): string {
+    return `bbl::create_device_sampler(${device}, ${gpuSamplerDescriptorCpp(given)})`;
+}
+
+/**
  * `device.createSampler(descriptor?)` on the engine's device: a new sampler
  * object each call, its state the descriptor as WebGPU resolves it.
  */
@@ -81,12 +108,12 @@ export function compileDeviceSampler(
     device: Value,
 ): Value {
     context.expectArgumentCount(call, 0, 1);
-    const descriptor = gpuSamplerDescriptorCpp(
-        samplerDescriptor(context, call.arguments[0]),
-    );
     return {
         kind: "gpu-sampler",
-        cpp: `bbl::create_device_sampler(${device.cpp}, ${descriptor})`,
+        cpp: deviceSamplerCpp(
+            device.cpp,
+            samplerDescriptor(context, call.arguments[0]),
+        ),
         engineCpp: context.requireEngine(device, call),
         dataType: { kind: "handle", handle: "gpu-sampler" },
     };
@@ -107,20 +134,15 @@ function samplerDescriptor(
         return context.fail(descriptor, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
     for (const [name, field] of Object.entries(value.recordProperties)) {
         if (absenceOf(field) === "undefined") continue;
-        const member = gpuSamplerDescriptorMembers.get(name);
-        if (!member)
-            return context.fail(
-                descriptor,
-                SAMPLER_DESCRIPTOR_REFUSAL.member(name),
-            );
-        const known =
-            member.kind === "string" ? field.staticString : field.staticNumber;
-        if (known === undefined)
-            return context.fail(
-                descriptor,
-                SAMPLER_DESCRIPTOR_REFUSAL.kind(name, member.kind),
-            );
-        given.set(name, known);
+        const kind = gpuSamplerDescriptorMembers.get(name)?.kind;
+        given.set(
+            name,
+            samplerDescriptorMember(
+                name,
+                kind === "string" ? field.staticString : field.staticNumber,
+                (message) => context.fail(descriptor, message),
+            ),
+        );
     }
     return given;
 }

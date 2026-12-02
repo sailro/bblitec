@@ -460,6 +460,10 @@ function engineOriginated(
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         nativeParticleStore: (site, value) =>
             engine(() => emission.nativeParticleStore(site, value)),
+        valueMethod: (object, method, args, node) =>
+            engine(() => emission.valueMethod(object, method, args, node)),
+        partsTexture: (part, node) =>
+            engine(() => emission.partsTexture(part, node)),
         styleAttribute: (call) => emission.styleAttribute(call),
         markupQuery: (call) => emission.markupQuery(call),
         packagedFetch: (call) => emission.packagedFetch(call),

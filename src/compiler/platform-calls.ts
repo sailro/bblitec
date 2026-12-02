@@ -94,6 +94,7 @@ import {
     type DataType,
 } from "./data-types.js";
 import { compileDeviceSampler } from "./intrinsics/sampler.js";
+import { gpuTextureViewCpp } from "./data-sinks/resources.js";
 import {
     compileBooleanOptions,
     optionalOptionMember,
@@ -640,7 +641,7 @@ export class PlatformCalls {
                 const engine = this.context.requireEngine(texture, call);
                 return {
                     kind: "gpu-texture-view",
-                    cpp: `bbl::create_texture_view(${engine}, ${texture.cpp})`,
+                    cpp: gpuTextureViewCpp(engine, texture.cpp),
                     engineCpp: engine,
                     dataType: { kind: "handle", handle: "gpu-texture-view" },
                 };
