@@ -39,6 +39,7 @@ import {
     isBarrierProperty,
     fieldPrimitive,
     accessNumberRead,
+    helperDataRead,
     helperNumberRead,
     handleCollectionLocation,
     spriteRendererLayersCpp,
@@ -90,6 +91,7 @@ import {
     materialRecordField,
     materialSourceStoreCpp,
     meshRecordField,
+    meshRenderOrderStoreCpp,
     storedDiffuseOperand,
 } from "../compiler/assignments.js";
 import {
@@ -1101,6 +1103,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
+            // A helper's primitive (an audio engine's `state`).
+            const helperPrimitive =
+                object.handle &&
+                helperDataRead(object.handle, name, object.cpp, options.engine);
+            const primitiveKind = helperPrimitive?.dataType.kind;
+            if (
+                helperPrimitive &&
+                (primitiveKind === "string" ||
+                    primitiveKind === "number" ||
+                    primitiveKind === "boolean")
+            )
+                return { cpp: helperPrimitive.cpp, primitive: primitiveKind };
             // A helper's data (`splat.splatsData`, a pick's `pickedPoint`, a mesh's `worldMatrix`,
             // a loaded material's `baseColorFactor`) as the program's value.
             const data =
@@ -1936,6 +1950,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         value,
                         name,
                     ),
+                ).join(" ");
+            }
+            // A mesh's render order (`meshRenderOrderStoreCpp`):
+            // `undefined` stored is none.
+            if (object.handle === "mesh" && name === "renderOrder") {
+                const none = generationValue(value.expression) === undefined;
+                if (!none && isNullable(value.expression.type))
+                    return refuse(
+                        node,
+                        "A mesh's renderOrder the run may leave undefined is not spelled yet.",
+                    );
+                return meshRenderOrderStoreCpp(
+                    recordAt(`${options.engine}.meshes`, object.cpp),
+                    none
+                        ? "0.0"
+                        : spellArgument(
+                              { kind: "number", precision: "double" },
+                              value,
+                              name,
+                          ),
+                    String(!none),
                 ).join(" ");
             }
             // A task's optional gate (`taskGateStoreCpp`): `undefined`

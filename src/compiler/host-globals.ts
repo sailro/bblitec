@@ -78,16 +78,30 @@ export function hostAccessorValue(
           : undefined;
     const row = name === undefined ? undefined : accessorRow(name);
     if (!row || context.libraryGlobal(node) !== name) return undefined;
+    const realm = context.options.workers !== undefined;
+    const cpp = hostAccessorCpp(name!, realm)!;
     return {
         kind: "number",
         dataType: { kind: "number" },
-        ...(context.options.workers
-            ? {
-                  cpp: `static_cast<double>(*${realmHostAccessorCpp(name!)})`,
-                  impure: true as const,
-              }
-            : { cpp: `${row.surface}.0`, staticNumber: row.surface }),
+        cpp,
+        ...(realm ? { impure: true as const } : { staticNumber: row.surface }),
     };
+}
+
+/**
+ * A read of the host accessor `name` as a double: a Window realm's current
+ * value, else the single surface's constant; undefined for another name.
+ * Both pipelines read host accessors through it.
+ */
+export function hostAccessorCpp(
+    name: string,
+    realm: boolean,
+): string | undefined {
+    const row = accessorRow(name);
+    if (!row) return undefined;
+    return realm
+        ? `static_cast<double>(*${realmHostAccessorCpp(name)})`
+        : `${row.surface}.0`;
 }
 
 /** A Window realm's global object, whose host properties are this table's. */

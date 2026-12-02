@@ -4149,27 +4149,39 @@ function emitRenderOrderAssignment(
                     expression.right,
                 )}).to_optional()`,
             });
-            context.emit({
-                kind: "expression",
-                code: `${record}.render_order = ${order}.value_or(0.0);`,
-            });
-            context.emit({
-                kind: "expression",
-                code: `${record}.has_render_order = ${order}.has_value();`,
-            });
+            for (const code of meshRenderOrderStoreCpp(
+                record,
+                `${order}.value_or(0.0)`,
+                `${order}.has_value()`,
+            ))
+                context.emit({ kind: "expression", code });
             return true;
         }
-        context.emit({
-            kind: "expression",
-            code: `${record}.render_order = ${context.compileNumber(expression.right, "double")};`,
-        });
-        context.emit({
-            kind: "expression",
-            code: `${record}.has_render_order = true;`,
-        });
+        for (const code of meshRenderOrderStoreCpp(
+            record,
+            context.compileNumber(expression.right, "double"),
+            "true",
+        ))
+            context.emit({ kind: "expression", code });
         return true;
     }
     return false;
+}
+
+/**
+ * `mesh.renderOrder = order` on the mesh record `record`: the order, and
+ * whether the mesh has one (`hasCpp`; none leaves the renderer's family
+ * default). Both pipelines store it through it.
+ */
+export function meshRenderOrderStoreCpp(
+    record: string,
+    orderCpp: string,
+    hasCpp: string,
+): readonly string[] {
+    return [
+        `${record}.render_order = ${orderCpp};`,
+        `${record}.has_render_order = ${hasCpp};`,
+    ];
 }
 
 /**

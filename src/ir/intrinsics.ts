@@ -2674,6 +2674,35 @@ function webAudioRows(): [string, Speller][] {
                 };
             },
         ]),
+        // A buffer of the context's (`createBuffer(channels, frames, rate)`).
+        [
+            "BaseAudioContext.prototype.createBuffer",
+            (call, spelling) => ({
+                cpp: webAudioMemberCall("AudioContext", "createBuffer")(
+                    context(call, spelling),
+                    plainArguments(call, spelling, 3, 3).map((each) =>
+                        spelling.number(each),
+                    ),
+                ),
+                held: "handle:audio-buffer",
+            }),
+        ],
+        // A channel's samples: a view of the buffer's, which a store writes.
+        [
+            "AudioBuffer.prototype.getChannelData",
+            (call, spelling) => {
+                const [channel] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::typed_value(${webAudioMemberCall(
+                        "AudioBuffer",
+                        "getChannelData",
+                    )(receiver(call, spelling, "handle:audio-buffer"), [
+                        spelling.number(channel!),
+                    ])})`,
+                    held: "value",
+                };
+            },
+        ],
         // A promise of the decoded buffer, which settles on the realm.
         [
             "BaseAudioContext.prototype.decodeAudioData",
@@ -2781,6 +2810,8 @@ function webAudioFeatures(name: string): readonly Feature[] {
     if (factory) return ["audio:engine", ...(factory[2] ? [factory[2]] : [])];
     if (name === "BaseAudioContext.prototype.decodeAudioData")
         return ["audio:engine", "audio:buffer-source", "audio:decoded-buffer"];
+    if (name === "BaseAudioContext.prototype.createBuffer")
+        return ["audio:engine", "audio:buffer-source"];
     return ["audio:engine"];
 }
 

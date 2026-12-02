@@ -357,7 +357,7 @@ export function engineStage(
     engine_ ??= presentationHost;
     const canvases = canvasLocals(program);
     const surfaces = realm
-        ? new Set<IrLocal>()
+        ? engineCanvasLocals(program)
         : surfaceCanvasLocals(program, canvases);
     if (dropSurfaceParameters(program, surfaces))
         recordLocalInitializers(program);
@@ -7042,7 +7042,8 @@ function eraseBrowserHost(
 /**
  * The canvases that are the engine's surface (`EngineFacts.surfaceCanvases`):
  * the canvas locals, never reassigned, an engine operation takes as its
- * surface (`createEngine`'s, `attachControl`'s), and the parameters, never
+ * surface (`createEngine`'s, `attachControl`'s) or that hold the engine's
+ * own (`engineCanvasRead`), and the parameters, never
  * reassigned, of a function the program only calls directly, every call
  * site passing one of them (`directCalls`).
  */
@@ -7075,7 +7076,43 @@ function surfaceCanvasLocals(
             });
         });
     for (const local of additional) surfaces.delete(local);
+    for (const local of engineCanvasLocals(program)) surfaces.add(local);
     return withPassedParameters(program, surfaces);
+}
+
+/**
+ * The locals, never reassigned, holding the engine's own canvas
+ * (`const canvas = engine.canvas`, `engineCanvasRead`): its surface, in a
+ * realm too, where the page's canvases are retained UI canvases.
+ */
+function engineCanvasLocals(program: IrProgram): Set<IrLocal> {
+    const locals = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    statement.initializer &&
+                    engineCanvasRead(statement.initializer)
+                )
+                    locals.add(statement.local);
+            },
+        );
+    return locals;
+}
+
+/** Whether `value` reads the engine's canvas (`engine.canvas`), its surface. */
+export function engineCanvasRead(value: IrExpression): boolean {
+    const read = unview(value);
+    return (
+        read.kind === "property" &&
+        !read.optional &&
+        read.name === "canvas" &&
+        engineHandleKind(read.object.type) === "engine"
+    );
 }
 
 /**

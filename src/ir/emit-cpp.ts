@@ -99,10 +99,12 @@ import {
     copiedObjectFields,
     objectFields,
     unview,
+    engineCanvasRead,
     type EngineFacts,
     type OptionLiteral,
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
+import { hostAccessorCpp } from "../compiler/host-globals.js";
 import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
@@ -1031,8 +1033,21 @@ class ProgramEmitter {
     ): Spelled | undefined {
         const facts = this.engineProgram?.facts;
         const owner = unview(expression.object);
-        if (owner.kind !== "local" || !facts) return undefined;
         const property = canvasSizeAxis(expression.name);
+        // The engine's own canvas (`engine.canvas.height`): its surface.
+        if (facts?.engineLocal && property && engineCanvasRead(owner))
+            return {
+                cpp: canvasSizeCpp(
+                    this.hostEngineReference(
+                        facts.engineLocal,
+                        scope,
+                        expression.node,
+                    ),
+                    property,
+                ),
+                held: "number",
+            };
+        if (owner.kind !== "local" || !facts) return undefined;
         // A realm's or a presentation host's canvas is a retained UI canvas,
         // which owns its backing extent; its client box is the engine
         // surface's.
@@ -4814,6 +4829,12 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // A host accessor (`devicePixelRatio`), the realm's current value.
+        const accessor = hostAccessorCpp(
+            name,
+            this.engineProgram?.facts.realm === true,
+        );
+        if (accessor) return { cpp: accessor, held: "number" };
         // A navigating page's location, read at run time.
         const location = this.engineProgram?.runtimeLocation;
         if (
