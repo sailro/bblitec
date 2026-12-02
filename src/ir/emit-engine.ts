@@ -148,6 +148,7 @@ import {
     VAT_HANDLE,
 } from "../engine-operations.js";
 import { NATIVE_NODE_PARTICLES } from "../compiler/particle-buffer.js";
+import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
 import {
     eventParameterUse,
     eventReaderRefusal,
@@ -889,6 +890,26 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
                     value: true,
+                };
+            // A bake's texture or count (`VAT_BAKE_FIELDS`), off its record.
+            const bakeField =
+                object.handle === "vat-bake" && Object.hasOwn(VAT_BAKE_FIELDS, name)
+                    ? VAT_BAKE_FIELDS[name]
+                    : undefined;
+            if (bakeField?.value === "gpu-texture")
+                return {
+                    cpp: vatBakeFieldCpp(options.engine, object.cpp, bakeField.field),
+                    handle: "gpu-texture",
+                };
+            if (bakeField)
+                return {
+                    cpp: vatBakeFieldCpp(
+                        options.engine,
+                        object.cpp,
+                        bakeField.field,
+                        "number",
+                    ),
+                    primitive: "number",
                 };
             // A frame-graph context's graph: natively the context itself.
             if (
@@ -2358,12 +2379,19 @@ function spellArgument(
         }
         case "color4": {
             const lanes = colorLanes(generationValue(operand.expression));
-            if (!lanes)
+            if (lanes) return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
+            // An `{ r, g, b, a }` literal whose lanes the run computes,
+            // each read once, in its source order.
+            const names = [...(objectFields(operand.expression)?.keys() ?? [])];
+            const fields = names.map((name) => operand.field?.(name));
+            if (names.join() !== "r,g,b,a" || fields.some((field) => !field))
                 return refuse(
                     node,
-                    `${operation} takes an { r, g, b, a } colour generation knows here.`,
+                    `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
                 );
-            return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
+            return `bbl::Color4{${fields
+                .map((field) => `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`)
+                .join(", ")}}`;
         }
         case "vec2":
         case "vec3":

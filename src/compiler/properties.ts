@@ -133,7 +133,11 @@ import {
     SCREEN_SPACE_TASK,
     renderTaskTargetsCpp,
 } from "../engine-operations.js";
-import { VAT_BONE_CAPTURE_FIELDS } from "./intrinsics/vat.js";
+import {
+    VAT_BAKE_FIELDS,
+    VAT_BONE_CAPTURE_FIELDS,
+    vatBakeFieldCpp,
+} from "./intrinsics/vat.js";
 import {
     SSAO_RECORD_FIELDS,
     ssaoRecordCpp,
@@ -4620,29 +4624,24 @@ export class PropertyAccessLowerer {
         // carried, off its native record: the captures are the very typed
         // arrays the payload passed, as the pin's result holds them.
         if (owner.kind === "vat-bake") {
-            const counts: Record<string, string> = {
-                boneCount: "bone_count",
-                frameCount: "frame_count",
-            };
             const engine = this.context.requireEngine(owner, expression);
             const bake = (field: string): string =>
-                nativeLocation(
-                    { record: ["vat_bakes", field] },
-                    owner.cpp,
-                    engine,
-                );
+                vatBakeFieldCpp(engine, owner.cpp, field);
+            const read = Object.hasOwn(VAT_BAKE_FIELDS, property)
+                ? VAT_BAKE_FIELDS[property]
+                : undefined;
             // The bake's rgba32float texture, its texels with it.
-            if (property === "texture")
+            if (read?.value === "gpu-texture")
                 return {
                     kind: "gpu-texture",
-                    cpp: bake("texture"),
+                    cpp: bake(read.field),
                     engineCpp: engine,
                     dataType: { kind: "handle", handle: "gpu-texture" },
                 };
-            if (Object.hasOwn(counts, property))
+            if (read)
                 return {
                     kind: "number",
-                    cpp: `static_cast<double>(${bake(counts[property]!)})`,
+                    cpp: vatBakeFieldCpp(engine, owner.cpp, read.field, "number"),
                 };
             if (Object.hasOwn(VAT_BONE_CAPTURE_FIELDS, property)) {
                 const type = this.context.dataLowerer.dataTypeAt(expression);

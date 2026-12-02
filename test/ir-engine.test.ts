@@ -1840,7 +1840,7 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "clearColor takes an { r, g, b, a } colour generation knows here.",
+                "clearColor takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.",
     );
 });
 
@@ -13525,6 +13525,64 @@ main().catch(console.error);
     assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{\s*bbl::js::set_random_override\(bbl::js::Callback<double\(\)>\{\}\);/);
     assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{ \w+\.run\(\); \}\);/);
     assert.equal(nodeParticles?.sets[0]?.native, true);
+});
+
+const VAT_PREPARED_PROGRAM = (extra: string): string => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createVatBakeResults, registerScene, startEngine } from "babylon-lite";
+import type { PreparedVatBakeResult } from "babylon-lite";
+function payload(): PreparedVatBakeResult {
+    const data = new Float32Array(4 * 4 * 2 * 4);
+    for (let texel = 0; texel < 32; texel++) data[texel * 4 + 3] = 1;
+    return { boneCount: 4, frameCount: 2, data, clips: { idle: { fromRow: 0, frameCount: 2, fps: 30 } }${extra} };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const [first, second] = createVatBakeResults(engine, [payload(), payload()]);
+    if (!first || !second) throw new Error("No bakes.");
+    const shared = first.texture === second.texture ? 1 : 0;
+    scene.clearColor = { r: 0.4 - 0.3 * shared, g: 0.05 + 0.1 * shared, b: first.boneCount / 40, a: 1 };
+    addToScene(scene, createPlane(engine));
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("bakes prepared VAT payloads the run builds, their textures and counts read off their records", (t) => {
+    const { cpp, manifest } = compileIrSource(VAT_PREPARED_PROGRAM(""), {
+        fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "vat-prepared.ts"),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    // Each record copied into the native payload at run time.
+    assert.match(cpp, /#include <bblite\/ir_vat\.hpp>/);
+    assert.match(cpp, /bbl::ir::vat_bakes\(/);
+    // A bake's texture and count, off its record; a colour the run computes, lane by lane.
+    assert.match(cpp, /bbl::handle_at\(\(?\*?\w+\)?\.vat_bakes, [^)]*\)\.texture/);
+    assert.match(cpp, /static_cast<double>\(bbl::handle_at\([^;]*\.vat_bakes, [^;]*\)\.bone_count\)/);
+    assert.match(cpp, /bbl::Color4\{static_cast<float>\(/);
+    assert.ok(manifest.features.includes("mesh:vat-prepared"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/vat-prepared");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a prepared VAT record carrying bone captures", () => {
+    assert.throws(
+        () =>
+            compileIrSource(VAT_PREPARED_PROGRAM(", boneOrigins: new Map<number, Float32Array>()"), {
+                fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "vat-prepared.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A prepared VAT record's boneOrigins is not reached yet\./,
+    );
 });
 
 test("chains screen-space tasks, their gates stored from a callback", async (t) => {
