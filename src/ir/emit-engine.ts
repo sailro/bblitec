@@ -417,6 +417,10 @@ export interface EngineOperand {
     readonly numberFields?: (
         keys: readonly (string | number)[],
     ) => readonly string[] | undefined;
+    /** `SpelledField.orAbsent`: a value its type admits undefined for. */
+    readonly orAbsent?: SpelledField["orAbsent"];
+    /** `SpelledField.readOnce`: a record held as a value. */
+    readonly readOnce?: SpelledField["readOnce"];
     /**
      * The operand as the handle of `kind`, which the place it goes to
      * fixes: a value held dynamically unboxed, checked to be one (a
@@ -2555,6 +2559,8 @@ function spelledField(
         ...(operand.text ? { text: operand.text } : {}),
         ...(operand.typedArray ? { typedArray: operand.typedArray } : {}),
         ...(operand.numberFields ? { numberFields: operand.numberFields } : {}),
+        ...(operand.orAbsent ? { orAbsent: operand.orAbsent } : {}),
+        ...(operand.readOnce ? { readOnce: operand.readOnce } : {}),
         ...(operand.color4 ? { color4: operand.color4 } : {}),
         ...(operand.renderTexture
             ? { renderTexture: operand.renderTexture }

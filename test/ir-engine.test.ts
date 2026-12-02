@@ -7430,6 +7430,67 @@ main().catch(console.error);
     );
 });
 
+test("spells a heightfield, the world's gravity, an aggregate's built shape and geometry a helper's record holds", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createHeightFieldShape, createPhysicsAggregate, createPhysicsBody, createPhysicsShape, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, setPhysicsGravity, startEngine } from "babylon-lite";
+import type { PhysicsShapeParameters } from "babylon-lite";
+const BOX_PARAMS: PhysicsShapeParameters = { center: { x: 0, y: 0, z: 0 }, extents: { x: 2, y: 2, z: 2 } };
+const SPHERE_PARAMS: PhysicsShapeParameters = { center: { x: 0, y: 1, z: 0 }, radius: 1 };
+function params(type: PhysicsShapeType): PhysicsShapeParameters {
+    return type === PhysicsShapeType.BOX ? BOX_PARAMS : SPHERE_PARAMS;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: 0, z: 0 });
+    const ground = createBox(engine, 10);
+    addToScene(scene, ground);
+    const groundShape = createHeightFieldShape(world, { groundMesh: ground });
+    const groundBody = createPhysicsBody(world, ground, PhysicsMotionType.STATIC);
+    setPhysicsBodyShape(world, groundBody, groundShape);
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const geometry = params(PhysicsShapeType.BOX);
+    createPhysicsAggregate(world, box, PhysicsShapeType.BOX, { mass: 1, center: geometry.center, extents: geometry.extents });
+    const ball = createBox(engine, 1);
+    addToScene(scene, ball);
+    const shape = createPhysicsShape(world, { type: PhysicsShapeType.SPHERE, parameters: params(PhysicsShapeType.SPHERE) });
+    createPhysicsAggregate(world, ball, PhysicsShapeType.SPHERE, { mass: 1, shape });
+    await registerScene(scene);
+    await startEngine(engine);
+    setPhysicsGravity(world, { x: 0, y: -9.8, z: 0 });
+}
+main().catch(console.error);
+`,
+        { fileName: "physics-heightfield.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::upstream::create_physics_heightfield_from_ground\(\w+, \w+\)/,
+    );
+    // An omitted world position is the pin's absent one.
+    assert.match(
+        cpp,
+        /bbl::upstream::set_physics_gravity\(\w+, [^;]+, bbl::js::Nullable<[^>]+>\{\}\)/,
+    );
+    // The built shape's handle, in place of one from geometry.
+    assert.match(cpp, /PhysicsAggregateOptions\{[^;]*\w+\.handle, /);
+    // A record the run holds as a shape's parameters, read once, each
+    // lane absent where it is nullish (the pin's `??`).
+    assert.match(
+        cpp,
+        /\[&\]\(const bbl::ir::Value& (\w+)\) \{ return bbl::upstream::PhysicsShapeParameters\{\.\w+ = \[&\]\(const bbl::ir::Value& (\w+)\) \{ return bbl::ir::is_nullish\(\2\)/,
+    );
+    assert.equal(
+        cpp.match(/bbl::upstream::create_physics_aggregate\(/g)?.length,
+        2,
+    );
+});
+
 test("binds bodies and child shapes to scene-node parameters whose calls pass meshes and transform nodes", () => {
     const source = (extra: string) => `import HavokPhysics from "@babylonjs/havok";
 import { addPhysicsShapeChildFromParent, addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createTransformNode, PhysicsMotionType, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";

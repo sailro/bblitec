@@ -193,6 +193,23 @@ export interface SpelledField {
     };
     /** A dictionary's value at a key, read at run time (`EngineOperand.entry`). */
     readonly entry?: (name: string) => SpelledField | undefined;
+    /**
+     * A value its type admits undefined for, bound once: `absent` where
+     * it is nullish (the pin's `??`), else `present` of its lanes (the
+     * value as a number, or its `keys`' ToNumber).
+     */
+    readonly orAbsent?: (
+        present: (lanes: readonly string[]) => string,
+        absent: string,
+        keys?: readonly string[],
+    ) => string;
+    /**
+     * A record held as a value, bound once: `spell` of its properties,
+     * each read at run time (`orAbsent` where it is nullish).
+     */
+    readonly readOnce?: (
+        spell: (property: (name: string) => SpelledField) => string,
+    ) => string;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
     /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */
@@ -5014,6 +5031,19 @@ export function nullablePhysicsFieldCpp(
     shape: "number" | "vec3",
     what: string,
 ): string {
+    // A value that may be absent at run time: the pin's `??` default there.
+    if (field?.orAbsent)
+        return field.orAbsent(
+            (lanes) =>
+                nullablePhysicsLaneCpp(
+                    shape,
+                    shape === "number"
+                        ? lanes[0]
+                        : `bbl::Vec3d{${lanes.join(", ")}}`,
+                ),
+            nullablePhysicsLaneCpp(shape, undefined),
+            shape === "vec3" ? ["x", "y", "z"] : undefined,
+        );
     if (!field || shape === "number")
         return nullablePhysicsLaneCpp(
             shape,
@@ -5029,6 +5059,10 @@ export function nullablePhysicsFieldCpp(
           field.fail(`${what} is an { x, y, z } object here.`));
     return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
 }
+
+/** Why a heightfield whose options name anything but its ground mesh refuses. */
+export const PHYSICS_HEIGHTFIELD_REFUSAL =
+    "Heightfields currently require a groundMesh square grid.";
 
 /**
  * `setPhysicsBodyMassProperties`'s overrides, as the generated setter
@@ -6982,6 +7016,54 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (_engine, [world, body, mass]) =>
             `bbl::upstream::set_physics_body_mass(${world}, ${body}, ${mass})`,
+        synchronous: true,
+    },
+    /** The world's gravity, and the floating origin's world position where it names one. */
+    setPhysicsGravity: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            { kind: "vec3", precision: "double" },
+            {
+                kind: "bag",
+                spell: (position) =>
+                    nullablePhysicsFieldCpp(
+                        position,
+                        "vec3",
+                        "A gravity's world position",
+                    ),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, gravity, position]) =>
+            `bbl::upstream::set_physics_gravity(${world}, ${gravity}, ${position ?? nullablePhysicsLaneCpp("vec3", undefined)})`,
+        synchronous: true,
+    },
+    /** A static heightfield from a ground mesh's square grid (`PHYSICS_HEIGHTFIELD_REFUSAL`). */
+    createHeightFieldShape: {
+        features: ["physics:heightfield"],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "bag",
+                spell: (options) => {
+                    if (
+                        options.names?.some((name) => name !== "groundMesh")
+                    )
+                        options.fail(PHYSICS_HEIGHTFIELD_REFUSAL);
+                    const mesh =
+                        options.field?.("groundMesh") ??
+                        options.fail(PHYSICS_HEIGHTFIELD_REFUSAL);
+                    return mesh.handle === "mesh"
+                        ? mesh.cpp
+                        : mesh.fail("A heightfield's groundMesh is a mesh here.");
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, mesh]) =>
+            `bbl::upstream::create_physics_heightfield_from_ground(${world}, ${mesh})`,
+        result: "physics-shape",
         synchronous: true,
     },
     setPhysicsBodyShape: {
