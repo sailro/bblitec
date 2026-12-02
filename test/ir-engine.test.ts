@@ -1126,7 +1126,7 @@ main().catch(console.error);
     );
 });
 
-test("marks a material's UBO dirty unless a field holds an array the program may change", () => {
+test("marks a material's UBO dirty, storing again first an array the program may change", () => {
     const source = (
         color: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, invalidateRenderBundles, markMaterialUboDirty, registerScene, startEngine } from "babylon-lite";
@@ -1137,6 +1137,7 @@ async function main(): Promise<void> {
     scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const material = createStandardMaterial();
     const tint: [number, number, number] = [0.2, 0.4, 0.6];
+    const made = (): [number, number, number] => tint;
     material.emissiveColor = ${color};
     const sphere = createSphere(engine);
     sphere.material = material;
@@ -1157,15 +1158,25 @@ main().catch(console.error);
             cpp.includes("bbl::invalidate_render_bundles("),
         cpp,
     );
-    // The pin re-reads the held array there: refused, never stale.
+    // The pin re-reads the held array there: the local's lanes stored
+    // again first.
+    const held = compileIrSource(source("tint"), {
+        fileName: "ubo-dirty-held.ts",
+    }).cpp;
+    assert.equal(held.match(/\.emissive_factor = /g)?.length, 2);
+    assert.match(
+        held,
+        /\.emissive_factor = [^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+    );
+    // An array the mark cannot read again refuses, never stale.
     assert.throws(
         () =>
-            compileIrSource(source("tint"), { fileName: "ubo-dirty-held.ts" }),
+            compileIrSource(source("made()"), {
+                fileName: "ubo-dirty-made.ts",
+            }),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail.startsWith(
-                "markMaterialUboDirty where a material field",
-            ),
+            error.detail.startsWith("markMaterialUboDirty where a material"),
     );
 });
 
@@ -6852,6 +6863,77 @@ void main();
     buildIrNative(t, "browser-texture-producers", cpp, manifest.features);
 });
 
+test("stores a material's array again before a mark re-reads it, the array a field of the mark's own this", (t) => {
+    const source = (
+        mark: string,
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, markMaterialUboDirty, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext } from "babylon-lite";
+const BASE: readonly [number, number, number] = [0.4, 0.75, 1.0];
+class Outline {
+    private readonly outline: ReturnType<typeof createStandardMaterial>;
+    private readonly emissive: [number, number, number];
+    // An accessor of another name: the array's lanes are read in place.
+    get tint(): readonly number[] {
+        return this.emissive;
+    }
+    constructor(engine: EngineContext, scene: SceneContext) {
+        const mat = createStandardMaterial();
+        mat.disableLighting = true;
+        this.emissive = [...BASE] as [number, number, number];
+        mat.emissiveColor = this.emissive;
+        this.outline = mat;
+        const box = createBox(engine);
+        box.material = mat;
+        addToScene(scene, box);
+    }
+    setColor(rgb: readonly [number, number, number]): void {
+        this.emissive[0] = rgb[0];
+        this.emissive[1] = rgb[1];
+        this.emissive[2] = rgb[2];
+        ${mark}
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const outline = new Outline(engine, scene);
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        frames += 1;
+        outline.setColor(frames % 60 < 30 ? [1, 0.2, 0.2] : [0.4, 0.75, 1.0]);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("markMaterialUboDirty(this.outline);"),
+        { fileName: "material-array-mark.ts" },
+    );
+    // The colour read again off the array, then the mark.
+    assert.match(
+        cpp,
+        /\.emissive_factor = bbl::Color3\{[^;]*bbl::ir::get\(self, "emissive"[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+    );
+    buildIrNative(t, "material-array-mark", cpp, manifest.features);
+    // A mark the array is not read at refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                source(
+                    "const m = this.outline; void [m].map((each) => markMaterialUboDirty(each));",
+                ),
+                { fileName: "material-array-mark.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            /markMaterialUboDirty/.test(error.detail ?? ""),
+    );
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
@@ -11084,28 +11166,57 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
     const compile = (bind: string) =>
-        compileIrSource(source(bind), { fileName: resolve("test/executed-video-ir.ts") });
-    const { cpp, manifest } = compile(`setShaderExternalTexture(material, "frame", createExternalTexture(fixture.video));`);
+        compileIrSource(source(bind), {
+            fileName: resolve("test/executed-video-ir.ts"),
+        });
+    const { cpp, manifest } = compile(
+        `setShaderExternalTexture(material, "frame", createExternalTexture(fixture.video));`,
+    );
     // The producer's body is its baked video; its method writes the measured readyState.
-    assert.match(cpp, /bbl::create_baked_video\(bbl::asset_path\("[^"]+"\), \d+u, \d+u, \d+\)/);
+    assert.match(
+        cpp,
+        /bbl::create_baked_video\(bbl::asset_path\("[^"]+"\), \d+u, \d+u, \d+\)/,
+    );
     assert.match(cpp, /->ready_state = \d+/);
-    assert.match(cpp, /bbl::set_shader_external_texture\(\S+, [^;]*, 0u, bbl::create_external_texture\(/);
+    assert.match(
+        cpp,
+        /bbl::set_shader_external_texture\(\S+, [^;]*, 0u, bbl::create_external_texture\(/,
+    );
     // A page lifecycle listener on the window is the pointer family's, as the entry compiler's.
     assert.match(cpp, /bbl::on_dom_pointer\([^;]*"beforeunload"/);
     assert.doesNotMatch(cpp, /createElement|captureStream|srcObject/);
     assert.ok(manifest.features.includes("material:shader-external-texture"));
-    assert.ok(manifest.adaptations.some((each) => each.id === "browser-produced-videos"));
+    assert.ok(
+        manifest.adaptations.some(
+            (each) => each.id === "browser-produced-videos",
+        ),
+    );
     // A null texture unbinds; an undeclared name refuses.
-    assert.match(compile(`setShaderExternalTexture(material, "frame", null);`).cpp, /bbl::set_shader_external_texture\([^;]*, 0u, nullptr\)/);
-    assert.throws(() => compile(`setShaderExternalTexture(material, "other", null);`), /declares no external texture 'other'/);
+    assert.match(
+        compile(`setShaderExternalTexture(material, "frame", null);`).cpp,
+        /bbl::set_shader_external_texture\([^;]*, 0u, nullptr\)/,
+    );
+    assert.throws(
+        () => compile(`setShaderExternalTexture(material, "other", null);`),
+        /declares no external texture 'other'/,
+    );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/baked-video");
         mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        emitUpstreamGenerated(
+            output,
+            manifest.features,
+            DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        );
         const file = resolve(output, "main.cpp");
         writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 

@@ -84,6 +84,48 @@ export function definesAccessors(program: IrProgram): boolean {
     );
 }
 
+/** The names the program's accessors run for: its classes' and its object literals'. */
+export function accessorNames(program: IrProgram): ReadonlySet<string> {
+    const names = new Set<string>();
+    for (const cls of program.classes)
+        for (const name of cls.accessors.keys()) names.add(name);
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "object-members")
+                for (const member of expression.members)
+                    if (member.kind === "accessor")
+                        names.add(expression.layout.fields[member.field]!.name);
+        });
+    return names;
+}
+
+/**
+ * Whether evaluating the expression may run an accessor: a read of a name
+ * one of `accessors` (`accessorNames`) runs for, or by a key other than
+ * a constant none runs for.
+ */
+export function readsRunAccessor(
+    expression: IrExpression,
+    accessors: ReadonlySet<string>,
+): boolean {
+    let runs = false;
+    walker((value) => {
+        if (
+            (value.kind === "property" && accessors.has(value.name)) ||
+            value.kind === "super-property" ||
+            (value.kind === "element" &&
+                !(
+                    value.index.kind === "constant" &&
+                    (typeof value.index.value === "number" ||
+                        typeof value.index.value === "string") &&
+                    !accessors.has(String(value.index.value))
+                ))
+        )
+            runs = true;
+    }).expression(expression);
+    return runs;
+}
+
 /**
  * Whether evaluating the expression may write state: a call, an
  * assignment, a construction; and, where `reads` (the program defines
