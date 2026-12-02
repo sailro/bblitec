@@ -886,13 +886,35 @@ function packagedAssetLookup(
         entries.map(({ key, output }) => [key, output] as const),
         node,
     );
+    return packagedAssetLookupCpp(table, keyCpp);
+}
+
+/**
+ * The packaged-asset path the `std::string` `keyCpp` selects among the
+ * `(key, output)` string pairs `tableCpp` holds, an unknown key throwing.
+ * Both pipelines spell it.
+ */
+export function packagedAssetLookupCpp(
+    tableCpp: string,
+    keyCpp: string,
+): string {
     return (
         `([&](const std::string& key) -> std::string { ` +
-        `for (const auto& [source, output] : ${table}) ` +
+        `for (const auto& [source, output] : ${tableCpp}) ` +
         `if (source == key) return bbl::asset_path(std::string(output)); ` +
         `throw std::runtime_error("Unknown packaged asset: " + key); ` +
         `})(${keyCpp})`
     );
+}
+
+/** `entries` as an inline table for `packagedAssetLookupCpp`, where no shared constant holds them. */
+export function packagedAssetTableCpp(
+    entries: readonly { readonly key: string; readonly output: string }[],
+    cppString: (value: string) => string,
+): string {
+    return `std::array<std::pair<std::string_view, std::string_view>, ${entries.length}>{{${entries
+        .map(({ key, output }) => `{${cppString(key)}, ${cppString(output)}}`)
+        .join(", ")}}}`;
 }
 
 function listFiles(directory: string): string[] {
