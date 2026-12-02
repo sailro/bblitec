@@ -115,6 +115,31 @@ export function classMethod(
     return undefined;
 }
 
+/**
+ * The method an instance of `cls` runs for `name` wherever it is called:
+ * its class's (`classMethod`), where no class extending it, nor an
+ * instance's field or accessor, runs another for the name; undefined
+ * otherwise.
+ */
+export function soleClassMethod(
+    cls: IrClass | undefined,
+    name: string,
+    classes: readonly IrClass[],
+): IrFunction | undefined {
+    const method = classMethod(cls, name);
+    if (!method) return undefined;
+    for (const other of classes)
+        for (let up: IrClass | undefined = other; up; up = up.base)
+            if (
+                up === cls &&
+                (classMethod(other, name) !== method ||
+                    other.accessors.has(name) ||
+                    other.layout.fields.some((field) => field.name === name))
+            )
+                return undefined;
+    return method;
+}
+
 /** A method of a key its class's declaration computes. */
 export interface IrKeyedMethod {
     readonly key: IrLocal;

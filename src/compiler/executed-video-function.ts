@@ -422,6 +422,20 @@ export function decodeExecutedVideoBake(
 
 // ── Lowering ─────────────────────────────────────────────────────────────────
 
+/** A baked video's native creation and its method's readyState write, in either pipeline. */
+export const BAKED_VIDEO = {
+    createCpp: (
+        asset: string,
+        video: Pick<ExecutedVideoBake["video"], "width" | "height" | "readyState">,
+    ): string =>
+        `bbl::create_baked_video(${asset}, ${video.width}u, ${video.height}u, ${video.readyState})`,
+    readyStateCpp: (video: string, readyState: number | string): string =>
+        `${video}->ready_state = ${readyState}`,
+    /** The frame's packaged asset source: the RGBA8 texels as WebGPU's import yields them. */
+    frameSource: (frame: Uint8Array): string =>
+        `data:application/octet-stream;base64,${Buffer.from(frame).toString("base64")}`,
+} as const;
+
 interface ExecutedVideoCallContext extends Pick<
     LoweringServices,
     | "checker"
@@ -534,9 +548,7 @@ export function compileExecutedVideoFunctionCall(
     context.executedVideoFunctions.add(shape.name);
     context.reachFeature("material:shader-external-texture", call);
     const frame = context.assetRegistry.registerAsset(
-        `data:application/octet-stream;base64,${Buffer.from(
-            bake.video.frame,
-        ).toString("base64")}`,
+        BAKED_VIDEO.frameSource(bake.video.frame),
         "pixels",
     );
     const cpp = context.allocateTemporaryCppName(`${shape.name}_video`);
@@ -544,7 +556,10 @@ export function compileExecutedVideoFunctionCall(
         kind: "declaration",
         type: "const bbl::VideoHandle",
         name: cpp,
-        initializer: `bbl::create_baked_video(${assetPathCpp(frame.output)}, ${bake.video.width}u, ${bake.video.height}u, ${bake.video.readyState})`,
+        initializer: BAKED_VIDEO.createCpp(
+            assetPathCpp(frame.output),
+            bake.video,
+        ),
     });
     const video: Value = {
         kind: "video",
@@ -564,7 +579,7 @@ export function compileExecutedVideoFunctionCall(
             kind: "declaration",
             type: "const bbl::js::Callback<void()>",
             name: method,
-            initializer: `[${cpp}]() { ${cpp}->ready_state = ${bake.methodReadyState}; }`,
+            initializer: `[${cpp}]() { ${BAKED_VIDEO.readyStateCpp(cpp, bake.methodReadyState!)}; }`,
         });
         recordProperties[shape.method] = {
             kind: "data",

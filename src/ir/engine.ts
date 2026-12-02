@@ -97,6 +97,13 @@ import {
     producedGltfDocument,
 } from "../compiler/executed-gltf-function.js";
 import {
+    bakeExecutedVideoFunction,
+    executedVideoFunctionShape,
+    type ExecutedVideoBake,
+} from "../compiler/executed-video-function.js";
+import { findRepositoryRoot } from "../upstream-source.js";
+import { dirname, resolve } from "node:path";
+import {
     executeApplicationFunction,
     type ExecutedArgument,
 } from "../compiler/executed-application-function.js";
@@ -273,6 +280,7 @@ export function engineStage(
     // nor does a branch generation does not take (a debug import).
     recordLocalInitializers(program);
     foldGltfProducers(program, checker);
+    foldVideoProducers(program, checker);
     foldCompressedJson(program, checker);
     foldPackagedFetches(program);
     foldTopLevelWindowIdentity(program);
@@ -2444,6 +2452,130 @@ function foldGltfProducers(program: IrProgram, checker: ts.TypeChecker): void {
             };
         });
     for (const call of folded) dropUnreachedFunctions(program, call);
+}
+
+/** The videos the producers' folds bake (`foldVideoProducers`), by their `createBakedVideo` call. */
+const bakedVideoCalls = new WeakMap<IrExpression, ExecutedVideoBake["video"]>();
+
+/** The video a `createBakedVideo` call the engine stage made bakes (`foldVideoProducers`); undefined for another call. */
+export function bakedVideoOf(
+    call: IrExpression,
+): ExecutedVideoBake["video"] | undefined {
+    return bakedVideoCalls.get(call);
+}
+
+/**
+ * A bounded video producer (`executedVideoFunctionShape`), run at
+ * generation as the entry compiler's `compileExecutedVideoFunctionCall`
+ * runs it: its body becomes the video it returns, the frame generation
+ * baked (`createBakedVideo`), held by the record it returns, whose method
+ * writes the readyState the bake measured it to leave
+ * (`setBakedVideoReadyState`). Awaiting nothing then, its awaits settle
+ * (`settleAwaitedHelpers`); what only its old body called goes.
+ */
+function foldVideoProducers(program: IrProgram, checker: ts.TypeChecker): void {
+    for (const fn of [...program.functions]) {
+        const shape = executedVideoFunctionShape(checker, fn.declaration);
+        if (!shape) continue;
+        const site =
+            ts.isFunctionDeclaration(fn.declaration) && fn.declaration.name
+                ? fn.declaration.name
+                : fn.declaration;
+        if (shape.refusal) refuse(site, shape.refusal);
+        let bake: ExecutedVideoBake;
+        try {
+            bake = bakeExecutedVideoFunction(
+                shape,
+                findRepositoryRoot(dirname(resolve(shape.sourceFile.fileName))),
+            );
+        } catch (error) {
+            return refuse(
+                site,
+                error instanceof Error ? error.message : String(error),
+            );
+        }
+        const returned = fn.body.statements.at(-1);
+        if (returned?.kind !== "return" || !returned.value)
+            return refuse(site, "A video producer ends with the return of its video here.");
+        const operation = (
+            name: string,
+            args: readonly IrExpression[],
+            type: ts.Type,
+        ): IrExpression & { kind: "call" } => ({
+            kind: "call",
+            node: returned.value!.node,
+            type,
+            callee: {
+                kind: "intrinsic",
+                name: `${PINNED_PACKAGE}#${name}`,
+                optional: false,
+            },
+            arguments: args.map((value) => ({ value, spread: false })),
+            optional: false,
+        });
+        const constant = (value: string | number): IrExpression => ({
+            kind: "constant",
+            node: returned.value!.node,
+            type:
+                typeof value === "string"
+                    ? checker.getStringType()
+                    : checker.getNumberType(),
+            value,
+        });
+        const dropped: IrBlock = { statements: [...fn.body.statements] };
+        const record = unview(returned.value);
+        const field = (name: string): IrExpression | undefined =>
+            record.kind === "object"
+                ? record.fields[
+                      record.layout.fields.findIndex((each) => each.name === name)
+                  ]
+                : undefined;
+        const held = shape.member === undefined ? undefined : field(shape.member);
+        const local = held && unview(held);
+        if (shape.member !== undefined && local?.kind !== "local")
+            return refuse(site, "A video producer's record holds its video in a local here.");
+        const video = operation(
+            "createBakedVideo",
+            [constant(shape.name)],
+            local?.kind === "local" ? local.local.type : returned.value.type,
+        );
+        bakedVideoCalls.set(video, bake.video);
+        if (local?.kind !== "local")
+            fn.body.statements.splice(0, fn.body.statements.length, {
+                kind: "return",
+                value: video,
+            });
+        else {
+            fn.body.statements.splice(
+                0,
+                fn.body.statements.length,
+                { kind: "declare", local: local.local, initializer: video },
+                returned,
+            );
+            fn.locals.splice(0, fn.locals.length, local.local);
+        }
+        if (shape.method !== undefined) {
+            const method = field(shape.method);
+            const closure = method && unview(method);
+            if (closure?.kind !== "closure" || local?.kind !== "local")
+                return refuse(site, "A video producer's record carries its method as a function literal here.");
+            const body = closure.function;
+            body.body.statements.splice(0, body.body.statements.length, {
+                kind: "expression",
+                value: operation(
+                    "setBakedVideoReadyState",
+                    [
+                        { kind: "local", node: returned.value.node, type: local.local.type, local: local.local },
+                        constant(bake.methodReadyState!),
+                    ],
+                    checker.getVoidType(),
+                ),
+            });
+            body.locals.splice(0, body.locals.length);
+            body.captures.splice(0, body.captures.length, local.local);
+        }
+        dropUnreachedFunctions(program, dropped);
+    }
 }
 
 /** The JSON documents awaits of compressed documents fold to (`foldCompressedJson`). */

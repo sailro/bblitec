@@ -79,6 +79,12 @@ import {
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
+import { EXTERNAL_TEXTURE } from "./compiler/intrinsics/external-texture.js";
+import {
+    clearBillboardSpritesCpp,
+    SPRITE_ATLAS_FROM_FRAMES,
+} from "./compiler/intrinsics/sprite.js";
+import { BAKED_VIDEO } from "./compiler/executed-video-function.js";
 import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
 import {
@@ -8811,6 +8817,23 @@ export const ENGINE_OPERATIONS = operations({
         result: "material",
         synchronous: true,
     },
+    /**
+     * Its frame sources read at run time and its pack options, the whole
+     * call the engine reach prepares (`SPRITE_ATLAS_FROM_FRAMES`).
+     */
+    createSpriteAtlasFromFrames: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 2,
+        spell: (_engine, [engine, frames, options]) =>
+            SPRITE_ATLAS_FROM_FRAMES.callCpp(engine ?? "", frames ?? "", options ?? ""),
+        result: "sprite-atlas",
+        synchronous: true,
+    },
     /** The atlas's path and its `spriteAtlasLoadOptionsCpp` options, prepared. */
     loadSpriteAtlas: {
         features: ["sprite:2d"],
@@ -9150,6 +9173,13 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [manager, delta]) =>
             `bbl::upstream::update_sprite_animation_manager(${engine}, ${manager}, ${delta})`,
+        synchronous: true,
+    },
+    clearBillboardSprites: {
+        features: ["sprite:billboard"],
+        parameters: [handle("billboard-system")],
+        required: 1,
+        spell: (engine, [system]) => clearBillboardSpritesCpp(engine, system ?? ""),
         synchronous: true,
     },
     addBillboardSprite: {
@@ -9647,6 +9677,60 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [material, name, texture]) =>
             `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", `bbl::shader_texture_slot_by_name(${engine}, material, ${name}, false)`, texture ?? "")}; }(${material})`,
+        synchronous: true,
+    },
+    /** A `{ video }` record of a video, one identity per call (`EXTERNAL_TEXTURE.createCpp`). */
+    createExternalTexture: {
+        features: [EXTERNAL_TEXTURE.feature],
+        parameters: [handle("video")],
+        required: 1,
+        spell: (_engine, [video]) => EXTERNAL_TEXTURE.createCpp(video ?? ""),
+        result: "external-texture",
+        synchronous: true,
+    },
+    /**
+     * Its slot the engine reach prepares from the material's program
+     * (`shaderExternalTextureSlot`), before the engine starts; `null`
+     * unbinds it.
+     */
+    setShaderExternalTexture: {
+        features: [EXTERNAL_TEXTURE.feature],
+        parameters: [
+            handle("material"),
+            { kind: "prepared" },
+            handle("external-texture"),
+        ],
+        required: 3,
+        spell: (engine, [material, slot, texture]) =>
+            EXTERNAL_TEXTURE.bindCpp(
+                engine,
+                material ?? "",
+                slot ?? "",
+                texture ?? EXTERNAL_TEXTURE.unbound,
+            ),
+        synchronous: true,
+    },
+    /**
+     * A bounded video producer's video, the frame generation baked
+     * (`BAKED_VIDEO.createCpp`), prepared by the engine reach. No export
+     * names it: the engine stage rewrites the producer to it
+     * (`foldVideoProducers`), as the entry compiler bakes the producer.
+     */
+    createBakedVideo: {
+        features: [EXTERNAL_TEXTURE.feature],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: (_engine, [video]) => video ?? "",
+        result: "video",
+        synchronous: true,
+    },
+    /** A baked video producer's method: the readyState the bake measured it to leave (`BAKED_VIDEO.readyStateCpp`). */
+    setBakedVideoReadyState: {
+        features: [EXTERNAL_TEXTURE.feature],
+        parameters: [handle("video"), { kind: "prepared", anywhere: true }],
+        required: 2,
+        spell: (_engine, [video, readyState]) =>
+            BAKED_VIDEO.readyStateCpp(video ?? "", readyState ?? ""),
         synchronous: true,
     },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
