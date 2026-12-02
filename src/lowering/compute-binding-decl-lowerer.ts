@@ -18,9 +18,9 @@ import {
     type PinnedRecordSchema,
 } from "./pinned-record-literal.js";
 
-const optionFields: Record<
-    string,
-    { cpp: string; type: PinnedBinding["type"]; optional?: true }
+/** `ComputeBindingOptions`' fields: each one's native member and form. */
+export const computeBindingOptionFields: Readonly<
+    Record<string, { cpp: string; type: PinnedBinding["type"]; optional?: true }>
 > = {
     group: { cpp: "group", type: "scalar" },
     binding: { cpp: "binding", type: "scalar" },
@@ -36,7 +36,7 @@ const optionFields: Record<
 const optionsSchema = pinnedRecordSchema(
     "ComputeBindingOptions",
     Object.fromEntries(
-        Object.entries(optionFields).map(([name, field]) => [name, field.cpp]),
+        Object.entries(computeBindingOptionFields).map(([name, field]) => [name, field.cpp]),
     ),
 );
 const layoutSchema: PinnedRecordSchema = {
@@ -138,7 +138,7 @@ function factoryScope(context: LoweringContext): PinnedNumericScope {
         ["name", { cpp: "name", type: "opaque" }],
         ["options", { cpp: "options", type: "opaque" }],
     ]);
-    for (const [name, field] of Object.entries(optionFields))
+    for (const [name, field] of Object.entries(computeBindingOptionFields))
         bindings.set(`options.${name}`, {
             cpp: `options.${field.cpp}${field.optional ? (field.type === "bool" ? ".value_or(false)" : ".value()") : ""}`,
             type: field.type,
@@ -175,7 +175,7 @@ function factoryScope(context: LoweringContext): PinnedNumericScope {
                     ts.isPropertyAccessExpression(left) &&
                     context.expressionMatchesShape(left.expression, "options")
                 ) {
-                    const field = optionFields[left.name.text];
+                    const field = computeBindingOptionFields[left.name.text];
                     if (field?.optional) {
                         const cpp = `options.${field.cpp}`;
                         if (
