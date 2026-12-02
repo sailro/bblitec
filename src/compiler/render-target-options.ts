@@ -94,6 +94,19 @@ export interface RenderTargetOptionSpellings {
 }
 
 /** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
+/** A render-target texture's depth sampling (`withSampledDepthTexture`), in either pipeline. */
+export const RENDER_TARGET_DEPTH_SAMPLING = {
+    provider:
+        "Render-target depth sampling requires withSampledDepthTexture or an absent provider.",
+    singleSample:
+        "withSampledDepthTexture requires a single-sample depth attachment.",
+    colorless:
+        "A colorless render-target texture requires withSampledDepthTexture.",
+    /** The options `cpp` spells, their depth attachment sampled. */
+    cpp: (cpp: string): string =>
+        `[&]() { auto options = ${cpp}; options.sampled_depth = true; return options; }()`,
+} as const;
+
 export function renderTargetOptionsCpp(
     parts: RenderTargetOptionSpellings,
 ): string {

@@ -23,7 +23,10 @@ import {
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
-import { emitUpstreamGenerated } from "../src/upstream-lower.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
 import { nodeHierarchyFeatures } from "../src/compiler/output-projection.js";
@@ -12776,6 +12779,99 @@ main().catch(console.error);
         const output = resolve("artifacts/ir-engine-native/configurable-free");
         mkdirSync(output, { recursive: true });
         emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("samples a colorless render target's depth through a no-color view and shows it as an emissive texture", (t) => {
+    const source = (provider: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPbrNoColorMaterialView, createPlane, createRenderTargetTexture, createSceneContext, createStandardMaterial, createStandardNoColorMaterialView, createTorus, registerScene, setStandardEmissiveTexture, startEngine, withSampledDepthTexture } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const { texture } = createRenderTargetTexture(engine, { lbl: "depth", dFormat: "depth24plus-stencil8", samples: 1, size: { width: 256, height: 256 } }${provider});
+    const material = createStandardMaterial();
+    const torus = createTorus(engine, {});
+    torus.material = material;
+    addToScene(scene, torus);
+    createStandardNoColorMaterialView(material);
+    createPbrNoColorMaterialView(createPbrMaterial({}));
+    const display = createPlane(engine, { width: 2, height: 2 });
+    const shown = createStandardMaterial();
+    setStandardEmissiveTexture(shown, texture);
+    display.material = shown;
+    addToScene(scene, display);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(", withSampledDepthTexture"), { fileName: "sampled-depth.ts" });
+    assert.match(cpp, /options\.sampled_depth = true;/);
+    assert.match(cpp, /bbl::create_standard_no_color_material_view\(/);
+    assert.match(cpp, /bbl::create_pbr_no_color_material_view\(/);
+    assert.match(cpp, /bbl::set_standard_emissive_texture\(\w+, \w+, \*bbl::stored_render_texture\(bbl::StoredTexture\{\w+\}\)\)/);
+    assert.ok(manifest.features.includes("material:standard-emissive-render-texture"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/sampled-depth");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "sampled-depth.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A colorless render-target texture requires withSampledDepthTexture.",
+    );
+});
+
+test("renders a uniform effect wrapper through its task, its uniforms written", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTaskAtStart, addToScene, createArcRotateCamera, createEngine, createRenderTargetTexture, createSceneContext, createSphere, createUniformEffectRenderTask, createUniformEffectWrapper, registerScene, setUniformEffectUniforms, startEngine } from "babylon-lite";
+const FRAGMENT = "@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn effectFragment(input: EffectVertexOutput) -> @location(0) vec4<f32> { return u; }";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const { rt } = createRenderTargetTexture(engine, { lbl: "tint", format: "rgba8unorm", samples: 1, size: { width: 64, height: 64 } });
+    const effect = createUniformEffectWrapper(engine, { name: "tint", fragmentWGSL: FRAGMENT, uniformByteLength: 14 });
+    setUniformEffectUniforms(effect, new Float32Array([1, 0, 0, 1]));
+    addTaskAtStart(scene, createUniformEffectRenderTask({ name: "tint", effect, target: rt }, engine, scene));
+    addToScene(scene, createSphere(engine));
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "uniform-effect.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(cpp, /bbl::create_effect_wrapper\(\w+, 0u\)/);
+    assert.match(cpp, /bbl::set_effect_uniforms\(/);
+    assert.match(cpp, /bbl::create_effect_render_task\(/);
+    // One uniform binding of the pin's aligned byte length.
+    assert.deepEqual(manifest.effects[0]?.bindings, [
+        { name: "", binding: 0, kind: "uniform", uniformBytes: 16, texture: -1 },
+    ]);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/uniform-effect");
+        mkdirSync(output, { recursive: true });
+        // The effect variants header is composed from the manifest's effects, as the CLI passes them.
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            effects: manifest.effects,
+        });
         const file = resolve(output, "main.cpp");
         writeFileSync(file, cpp);
         runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);

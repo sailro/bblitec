@@ -692,8 +692,9 @@ function compileCreateNoColorMaterialView(
     const source = context.compileValue(argumentAt(call, 0));
     context.expectKind(source, "material", argumentAt(call, 0));
     const engineCpp = context.requireEngine(source, call);
-    context.reachFeature("material:no-color-view", call);
-    context.reachFeature("renderer:scene", call);
+    for (const feature of ENGINE_OPERATIONS.createPbrNoColorMaterialView
+        .features)
+        context.reachFeature(feature, call);
     if (importedName === "createShaderNoColorMaterialView") {
         context.reachFeature("material:shader", call);
         context.sceneManifest.recordSceneMaterialSlot();
@@ -713,13 +714,18 @@ function compileCreateNoColorMaterialView(
         context.sceneManifest.recordSceneMaterialSlot();
         return {
             kind: "material",
-            cpp: `bbl::create_standard_no_color_material_view(${engineCpp}, ${source.cpp})`,
+            cpp: ENGINE_OPERATIONS.createStandardNoColorMaterialView.spell(
+                engineCpp,
+                [source.cpp],
+            ),
             engineCpp,
         };
     }
     return {
         kind: "material",
-        cpp: `bbl::create_pbr_no_color_material_view(${engineCpp}, ${source.cpp})`,
+        cpp: ENGINE_OPERATIONS.createPbrNoColorMaterialView.spell(engineCpp, [
+            source.cpp,
+        ]),
         engineCpp,
         scenePbrMaterialIndex: context.sceneManifest.recordScenePbrNoColorView(
             scenePbrMaterialAt(context, call, source),
