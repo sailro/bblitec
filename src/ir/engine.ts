@@ -651,9 +651,13 @@ function hostPresentation(
     return local;
 }
 
-/** The options an IR compile resolves: its entry's (`entryOptions`), and its host page. */
+/**
+ * The options an IR compile resolves: its entry's (`entryOptions`), its
+ * host page, and whether the program reads its location at run time
+ * (`runtimeLocationSearch`: it navigates, `withRuntimeLocation`).
+ */
 export type IrEntryOptions = EntryOptions &
-    Pick<ResolvedCompileOptions, "hostPage">;
+    Pick<ResolvedCompileOptions, "hostPage" | "runtimeLocationSearch">;
 
 /** A value generation knows: a constant, or an array or object literal of known values. */
 export type GenerationValue =

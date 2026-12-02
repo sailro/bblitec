@@ -46,7 +46,18 @@ import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
 import { uiTreeReadCpp } from "../compiler/properties.js";
-import type { LoweredAlternative } from "./engine-reach.js";
+import type {
+    AuthoredAlternative,
+    LoweredAlternative,
+    StoreSpelling,
+} from "./engine-reach.js";
+
+/** An `innerHTML` store of form controls, as the reach spelled it. */
+type AuthoredSpelling = Extract<
+    StoreSpelling,
+    { kind: "authored-alternatives" }
+>;
+import { spellAuthoredMarkup } from "../compiler/ui-authored-markup.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import { generationValue, localInitializer, unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
@@ -297,6 +308,56 @@ export interface UiElementStore {
      * generation knows, each it may store and its lowering (the reach's).
      */
     readonly lowered: readonly LoweredAlternative[] | undefined;
+    /**
+     * Where the store is an `innerHTML` of markup creating form controls,
+     * each markup it may store and its element tree (the reach's).
+     */
+    readonly authored: AuthoredSpelling | undefined;
+}
+
+/**
+ * An `innerHTML` store of markup creating form controls: the elements of
+ * the markup the run stores built (`spellAuthoredMarkup`), as the entry
+ * compiler builds them.
+ */
+function authoredMarkupCpp(
+    engine: string,
+    element: string,
+    { alternatives, linkNavigation }: AuthoredSpelling,
+    text: () => string,
+): string {
+    let next = 0;
+    const build = (nodes: AuthoredAlternative["nodes"]): string => {
+        const statements: string[] = [];
+        spellAuthoredMarkup({ cpp: "receiver" }, nodes, {
+            engine,
+            text: stringLiteral,
+            attribute: (_element, _node, _name, value) => value,
+            create: (_node, initializer) => {
+                const cpp = `markup_element_${next++}`;
+                statements.push(`const auto ${cpp} = ${initializer};`);
+                return { cpp };
+            },
+            linkNavigation: () => linkNavigation(engine),
+            statement: (code) => statements.push(`${code};`),
+        });
+        return statements.join(" ");
+    };
+    const [only] = alternatives;
+    const body =
+        only && alternatives.length === 1
+            ? build(only.nodes)
+            : `${alternatives
+                  .map(
+                      ({ source, nodes }) =>
+                          `if (stored == ${stringLiteral(source)}) { ${build(nodes)} return; }`,
+                  )
+                  .join(
+                      " ",
+                  )} throw std::logic_error("A stored markup is outside the alternatives generation found.");`;
+    return only && alternatives.length === 1
+        ? `[&](const bbl::UiElementHandle receiver) { ${body} }(${element});`
+        : `[&](const bbl::UiElementHandle receiver, const std::string& stored) { ${body} }(${element}, ${text()});`;
 }
 
 /**
@@ -456,6 +517,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     )
         };`;
     }
+    if (name === "innerHTML" && store.authored !== undefined)
+        return authoredMarkupCpp(engine, object.cpp, store.authored, text);
     if (name === "innerHTML" && store.lowered !== undefined)
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(store.lowered, text))};`;
     if (name === "textContent" || name === "innerText")

@@ -1,6 +1,6 @@
 import { isUiTreeRead } from "./properties.js";
 import { UiStyleLowering } from "./ui-style-lowering.js";
-import { hostUiCpp, hostUiTags, linksThisContext } from "./host-ui.js";
+import { hostUiCpp, hostUiTags } from "./host-ui.js";
 import {
     DEGRADED_UI_STYLE_PROPERTIES,
     INERT_UI_STYLE_PROPERTIES,
@@ -124,6 +124,7 @@ import {
 import {
     createsFormControls,
     parseAuthoredMarkup,
+    spellAuthoredMarkup,
     parseAuthoredSvgMarkup,
     RETAINED_INPUT_TYPES,
     svgContentDocument,
@@ -2873,94 +2874,61 @@ export class UiProjection {
             );
             return `bbl::js::concat(${parts.join(", ")})`;
         };
-        let linkNavigation = false;
         this.recordUiStaticReplaceChildren(receiver);
-        this.context.emit({
-            kind: "expression",
-            code: `${uiSetInnerRmlCpp(engine, receiver.cpp, '""')};`,
-        });
-        const emit = (code: string): void =>
-            this.context.emit({ kind: "expression", code: `${code};` });
-        const build = (parent: Value, node: UiAuthoredMarkupNode): void => {
-            if (node.kind === "text") {
-                this.recordUiStaticAppend(parent, {
-                    kind: "ui-element",
-                    cpp: "",
-                    uiStaticId: this.createUiStaticElement("#text"),
-                });
-                emit(
-                    `bbl::ui_append_text(${engine}, ${parent.cpp}, ${textCpp(node.text)})`,
-                );
-                return;
-            }
-            const name =
-                this.context.allocateTemporaryCppName("markup_element");
-            this.context.emit({
-                kind: "declaration",
-                type: "const auto",
-                name,
-                initializer: `bbl::ui_create_${node.svg ? "svg_" : ""}element(${engine}, ${this.context.cppString(node.tag)})`,
-            });
-            if (node.svg) this.context.reachFeature("ui:inline-svg", site);
-            if (node.svg && node.tag === "image")
-                this.context.reachFeature("ui:svg-image", site);
-            const element: Value = {
-                kind: "ui-element",
-                cpp: name,
-                engineCpp: engine,
-                uiTag: node.tag,
-                uiStaticId: this.createUiStaticElement(node.tag),
-            };
-            // A link navigates as `location.assign` does (docs/ui.md).
-            if (
-                node.tag === "a" &&
-                !linkNavigation &&
-                node.attributes.some(({ name }) => name === "href") &&
-                linksThisContext(
-                    Object.fromEntries(
-                        node.attributes.map(({ name, value }) => [name, value]),
-                    ),
-                )
-            ) {
-                linkNavigation = true;
-                emit(linkNavigationCpp(this.context, engine, site));
-            }
-            for (const attribute of node.attributes) {
+        spellAuthoredMarkup(receiver, nodes, {
+            engine,
+            text: textCpp,
+            attribute: (element, node, name, literal) => {
                 const value = this.styles.lowerUiAttributeLiteral(
-                    attribute.name,
-                    attribute.value,
+                    name,
+                    literal,
                     site,
                 );
                 if (
                     node.svg &&
                     node.tag === "image" &&
-                    attribute.name === "href" &&
+                    name === "href" &&
                     !value.includes(UI_MARKUP_HOLE_PREFIX)
                 )
                     this.context.assetRegistry.registerImageSource(value);
-                if (attribute.name === "class" || attribute.name === "id")
-                    this.recordUiStaticAttribute(
-                        element,
-                        attribute.name,
-                        site,
-                        value,
-                    );
-                emit(
-                    `bbl::ui_set_attribute(${engine}, ${name}, ${this.context.cppString(attribute.name)}, ${textCpp(value)})`,
-                );
-            }
-            const [text] = node.children;
-            if (node.children.length === 1 && text?.kind === "text")
-                emit(
-                    `bbl::ui_set_text(${engine}, ${name}, ${textCpp(text.text)})`,
-                );
-            else for (const child of node.children) build(element, child);
-            emit(
-                `static_cast<void>(bbl::ui_append_child(${engine}, ${parent.cpp}, ${name}))`,
-            );
-            this.recordUiStaticAppend(parent, element);
-        };
-        for (const node of nodes) build(receiver, node);
+                if (name === "class" || name === "id")
+                    this.recordUiStaticAttribute(element, name, site, value);
+                return value;
+            },
+            create: (node, initializer): Value => {
+                const name =
+                    this.context.allocateTemporaryCppName("markup_element");
+                this.context.emit({
+                    kind: "declaration",
+                    type: "const auto",
+                    name,
+                    initializer,
+                });
+                if (node.svg) this.context.reachFeature("ui:inline-svg", site);
+                if (node.svg && node.tag === "image")
+                    this.context.reachFeature("ui:svg-image", site);
+                return {
+                    kind: "ui-element",
+                    cpp: name,
+                    engineCpp: engine,
+                    uiTag: node.tag,
+                    uiStaticId: this.createUiStaticElement(node.tag),
+                };
+            },
+            linkNavigation: () => linkNavigationCpp(this.context, engine, site),
+            statement: (code) =>
+                this.context.emit({ kind: "expression", code: `${code};` }),
+            appended: (parent, child) =>
+                this.recordUiStaticAppend(
+                    parent,
+                    child ?? {
+                        // A text node, recorded before its append runs.
+                        kind: "ui-element",
+                        cpp: "",
+                        uiStaticId: this.createUiStaticElement("#text"),
+                    },
+                ),
+        });
     }
 
     /**

@@ -148,6 +148,14 @@ export interface EngineProgram {
     readonly engineCreated: readonly string[];
     /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
     readonly pageSurface: boolean;
+    /**
+     * Where the program navigates (`runtimeLocationSearch`), its page's
+     * `location.search` and `location.href` read at run time.
+     */
+    readonly runtimeLocation?: {
+        readonly search: string;
+        readonly href: string;
+    };
     readonly frame: {
         /** What precedes the IR runtime: the includes and the scene registration wrapper. */
         readonly head: string;
@@ -4625,6 +4633,19 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // A navigating page's location, read at run time.
+        const location = this.engineProgram?.runtimeLocation;
+        if (
+            location &&
+            (name === "location.search" || name === "location.href")
+        )
+            return {
+                cpp:
+                    name === "location.search"
+                        ? location.search
+                        : location.href,
+                held: "string",
+            };
         // The Window, a top-level browsing context's every name of it
         // (`isTopLevelWindow`), compared by identity (`event.source !==
         // window.parent`): one object for all of them. Any other use reads

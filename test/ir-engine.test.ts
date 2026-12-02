@@ -11919,6 +11919,31 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
 
+test("builds markup of form controls as retained elements, and reads the location at run time where a link navigates", () => {
+    const { cpp } = compileIrSource(
+        STARTUP_ENTRY.replace(
+            'canvas.dataset.ready = "true";',
+            'canvas.dataset.ready = "true";\n    canvas.dataset.search = location.search;',
+        ),
+        startupPageOptions(`(function () {
+  var panel = document.createElement('div');
+  panel.innerHTML = '<form class="controls"><select name="view"><option value="a">A</option><option value="b">B</option></select></form><a href="?view=b">B</a>';
+  document.body.prepend(panel);
+  var form = panel.querySelector('form');
+  form.addEventListener('change', function () {});
+})();`),
+    );
+    // The controls are retained elements, which a run-time query walks.
+    assert.match(cpp, /bbl::ui_set_inner_rml\([^;]*, ""\);/);
+    assert.match(cpp, /bbl::ui_create_element\([^;]*"select"\)/);
+    assert.match(cpp, /bbl::ui_set_attribute\([^;]*"name", "view"\);/);
+    assert.match(cpp, /bbl::ui_query_element\(/);
+    assert.doesNotMatch(cpp, /ui_query_markup/);
+    // A link navigates: the page's search is the run's.
+    assert.match(cpp, /bbl::ui_set_link_navigation\(/);
+    assert.match(cpp, /bbl::pal::window_location_search\(/);
+});
+
 test("runs a host page's startup script at its script element, in a window application", () => {
     const { cpp, manifest } = compileIrSource(
         STARTUP_ENTRY,
