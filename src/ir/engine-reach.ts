@@ -710,24 +710,24 @@ export interface EngineReach {
      */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     /**
-     * What emission spells a store the reach records from, by the store's
-     * node: the diffuse texture's storage, whether a `receiveShadows`
+     * What emission spells a store the reach records from, by the store:
+     * the diffuse texture's storage, whether a `receiveShadows`
      * mesh has a scene profile. Keyed by the store, not its value: a value
      * stays the program's (`prepared` would take it as generation's).
      */
-    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
+    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
     /**
      * The render textures tasks publish (`geomTask.geometryDepthTexture`),
-     * by the read's node: emission spells one only where a texture slot
+     * by the read: emission spells one only where a texture slot
      * takes it (`EngineOperand.renderTexture`), as no program value holds
      * its native reference.
      */
-    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
+    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
     /**
      * The render targets tasks publish (a pass's `outputTexture`), by the
-     * read's node: their location over the engine and the task's handle.
+     * read: their location over the engine and the task's handle.
      */
-    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
+    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -1238,7 +1238,7 @@ function reachInnerMarkup(
         lowering,
     }: {
         readonly checker: ts.TypeChecker;
-        readonly storeSpellings: PathSpellings<ts.Node, StoreSpelling>;
+        readonly storeSpellings: PathSpellings<IrExpression, StoreSpelling>;
         readonly lowering: (
             store: IrExpression,
             firstId: number,
@@ -1330,7 +1330,7 @@ function reachInnerMarkup(
                         roots,
                         chosen: alternatives.length > 1,
                     });
-                storeSpellings.set(store.node, {
+                storeSpellings.set(store, {
                     kind: "lowered-alternatives",
                     alternatives,
                 });
@@ -1445,7 +1445,7 @@ function reachInnerMarkup(
                             `Retained UI querySelector('${selector}') requires a matching node in a complete static innerHTML subtree.`,
                         );
                     storeSpellings.set(
-                        call.node,
+                        call,
                         markup.chosen
                             ? {
                                   kind: "markup-query",
@@ -1529,8 +1529,8 @@ function reachOnce(
         probedCall,
     );
     const runtimeMeshes = new Map<IrExpression, number>();
-    const storeSpellings = new PathSpellings<ts.Node, StoreSpelling>(
-        (node) => node,
+    const storeSpellings = new PathSpellings<IrExpression, StoreSpelling>(
+        (each) => each.node,
         (spelling) => JSON.stringify(spelling),
     );
     /** The PBR layer setters run on each material, in run order. */
@@ -1540,8 +1540,8 @@ function reachOnce(
         Reached,
         ReadonlySet<PbrLayerSetterName>
     >();
-    const taskTextures = new Map<ts.Node, GeometryTaskTexture>();
-    const taskTargets = new Map<ts.Node, TaskTarget>();
+    const taskTextures = new Map<IrExpression, GeometryTaskTexture>();
+    const taskTargets = new Map<IrExpression, TaskTarget>();
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -2062,7 +2062,7 @@ function reachOnce(
             owner?.kind === "post-process-task" &&
             read.name === "outputTexture"
         )
-            taskTargets.set(read.node, postProcessOutputTargetCpp);
+            taskTargets.set(read, postProcessOutputTargetCpp);
     };
     /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
     const slotTarget = (value: IrExpression): void => {
@@ -2087,7 +2087,7 @@ function reachOnce(
                       refuse(read.node, message),
                   )
                 : undefined;
-        if (texture) taskTextures.set(read.node, texture);
+        if (texture) taskTextures.set(read, texture);
         return texture;
     };
     /**
@@ -7335,7 +7335,7 @@ function reachOnce(
                 if (args[0]?.kind === "scene" && args[0].surface) {
                     for (const feature of SURFACE_SCENE_REGISTRATION.features)
                         reachFeature(feature, call.node);
-                    storeSpellings.set(call.node, {
+                    storeSpellings.set(call, {
                         kind: "surface-scene-registration",
                     });
                 } else sceneRegistrations.push(call.node);
@@ -7407,19 +7407,19 @@ function reachOnce(
      */
     const ssaoRead = (
         owner: Reached | undefined,
-        node: ts.Node,
+        read: IrExpression,
         name: string,
     ): void => {
         const ssao = ssaoReachedRecord(owner);
         const field = ssao && SSAO_RECORD_FIELDS[ssao.record][name];
         if (ssao && field)
-            storeSpellings.set(node, {
+            storeSpellings.set(read, {
                 kind: "ssao-setting",
                 record: ssao.record,
                 field,
             });
         else if (ssao?.record === "task" && name === "normalTexture")
-            storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
+            storeSpellings.set(read, { kind: "ssao-normal", input: "read" });
     };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     /**
@@ -7538,10 +7538,11 @@ function reachOnce(
         owner: Reached | undefined,
         name: string,
         value: Reached | undefined,
-        node: ts.Node,
+        site: IrExpression,
         stored: IrExpression,
         plain: boolean,
     ): void => {
+        const node = site.node;
         // An SSAO record's setting (`writtenSsaoSetting`), or a task's
         // normal input, as the entry compiler's `emitSsaoSettingAssignment`
         // records it: a setting that selects programs makes composition
@@ -7586,7 +7587,7 @@ function reachOnce(
                     );
                 }
                 sceneManifest.recordSsaoLiveSetting("normal", ssao.manifest);
-                storeSpellings.set(node, {
+                storeSpellings.set(site, {
                     kind: "ssao-normal",
                     input: !input
                         ? "none"
@@ -7601,7 +7602,7 @@ function reachOnce(
             );
             if (field.live)
                 sceneManifest.recordSsaoLiveSetting(field.live, ssao.manifest);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "ssao-setting",
                 record: ssao.record,
                 field,
@@ -7624,7 +7625,7 @@ function reachOnce(
                 );
             if (!plain)
                 refuse(node, "A post-process option takes a plain store.");
-            storeSpellings.set(node, { kind: "post-process-param", slot });
+            storeSpellings.set(site, { kind: "post-process-param", slot });
             return;
         }
         // A material's record field store: one family's member
@@ -7694,7 +7695,7 @@ function reachOnce(
                 owner.sceneMeshIndex,
                 typeof known === "boolean" ? known : undefined,
             );
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "receive-shadows",
                 profiled: owner.sceneMeshIndex !== undefined,
             });
@@ -7720,7 +7721,7 @@ function reachOnce(
             if (name === "uAng")
                 facts.uAng = typeof known === "number" ? known : null;
             textureObjectFacts.set(owner, facts);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "texture-uv",
                 record: uv.record,
                 ...(typeof known === "boolean" ? { known } : {}),
@@ -7749,7 +7750,7 @@ function reachOnce(
                 value.storage === "render" ? "stored" : value.storage;
             const { features: reached } = standardDiffuseTexture(storage);
             for (const feature of reached) reachFeature(feature, node);
-            storeSpellings.set(node, { kind: "diffuse-texture", storage });
+            storeSpellings.set(site, { kind: "diffuse-texture", storage });
             return;
         }
         // A PBR texture prop on a loaded material each mesh of a proven
@@ -7772,7 +7773,7 @@ function reachOnce(
                 );
             reachFeature("material:pbr", node);
             boundTextures.add(value);
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "pbr-texture",
                 slot: slotProp.slot,
                 view: true,
@@ -7809,7 +7810,7 @@ function reachOnce(
                 ts.isBinaryExpression(node) &&
                     runsForEveryRenderable(node, walk),
             );
-            storeSpellings.set(node, {
+            storeSpellings.set(site, {
                 kind: "pbr-texture",
                 slot: slotProp.slot,
             });
@@ -8148,7 +8149,7 @@ function reachOnce(
         const loadedMesh: Reached = { kind: "runtime-mesh" };
         const walked = name === "material" && recursiveMeshWalkStore(stored.node);
         if (walked)
-            storeSpellings.set(stored.node, { kind: "walked-mesh-material" });
+            storeSpellings.set(stored, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
             (name === "material" &&
@@ -8268,7 +8269,7 @@ function reachOnce(
             owner,
             name,
             value,
-            stored.node,
+            stored,
             stored.value,
             stored.operator === undefined,
         );
@@ -8536,7 +8537,7 @@ function reachOnce(
                     }
                 },
             );
-        storeSpellings.set(node, {
+        storeSpellings.set(value, {
             kind: "material-plugins",
             signature: recordMaterialPluginList(
                 sceneManifest,
@@ -8569,7 +8570,7 @@ function reachOnce(
                     helperDataRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
-                storeSpellings.set(value.node, { kind: "scene-node-name" });
+                storeSpellings.set(value, { kind: "scene-node-name" });
             if (owner === "material" && value.name === "inputs")
                 reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")
@@ -8698,7 +8699,7 @@ function reachOnce(
                     value.node,
                     "A PBR layer field written on a material without installPbrTracking after its layer's setter, whose UBO the pin re-uploads only at a later dirty mark, is not reached.",
                 );
-            storeSpellings.set(value.node, {
+            storeSpellings.set(value, {
                 kind: "tracked-layer-field",
                 field,
             });
@@ -9203,7 +9204,7 @@ function reachOnce(
                 return refuse(read.node, ENTITIES_LIST_REFUSALS.container);
             const refusal = loaderFlattenedContainerRefusal(owner.asset);
             if (refusal) return refuse(read.node, refusal);
-            storeSpellings.set(read.node, {
+            storeSpellings.set(read, {
                 kind: "mesh-walk-fill",
                 walk: demandMeshWalk(sceneManifest, owner.asset, {
                     kind: "preorder",
@@ -9221,7 +9222,7 @@ function reachOnce(
                 "A container's entities read where the program may ask its scene nodes what the IR runtime does not answer (it answers children, _gpu, material and name) is not reached yet.",
             );
         reachFeature("scene:node-hierarchy", read.node);
-        storeSpellings.set(read.node, { kind: "asset-entities" });
+        storeSpellings.set(read, { kind: "asset-entities" });
     };
     /** Whether this container's `entities` read is the loop of a proven recursive fill (`recursiveMeshFlattenFill`). */
     const fillOfEntities = (read: IrExpression): boolean => {
@@ -9399,7 +9400,7 @@ function reachOnce(
                 return thisInstance(value);
             case "property": {
                 const owner = expression(value.object);
-                ssaoRead(owner, value.node, value.name);
+                ssaoRead(owner, value, value.name);
                 // Only an SSAO task publishes temporal settings, which
                 // emission spells off any task (`ssaoTemporalCpp`).
                 if (
@@ -9907,7 +9908,7 @@ function reachOnce(
                     stored?.kind === "animation-group-mask"
                 ) {
                     reachFeature(ANIMATION_GROUP_MASK_FEATURE, value.node);
-                    storeSpellings.set(value.node, stored);
+                    storeSpellings.set(value, stored);
                 }
                 // A rect area light's emission, a processed image (or a
                 // case split's selection of them, `splitCreationCases`).
@@ -9927,7 +9928,7 @@ function reachOnce(
                         .map((image) => unstoredAreaLightImages.delete(image))
                         .includes(true)
                 )
-                    storeSpellings.set(value.node, {
+                    storeSpellings.set(value, {
                         kind: "area-light-emission",
                     });
                 if (
@@ -9957,7 +9958,7 @@ function reachOnce(
                         owner,
                         value.target.name,
                         stored,
-                        value.node,
+                        value,
                         value.value,
                         value.operator === undefined,
                     );
@@ -11430,7 +11431,7 @@ function reachOnce(
             if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
             // An SSAO record's setting read wherever it runs.
             if (value.kind === "property" && ssaoMember(value))
-                ssaoRead(runtimeValue(value.object), value.node, value.name);
+                ssaoRead(runtimeValue(value.object), value, value.name);
             const name = engineCallName(value);
             const fn = programCallee(value);
             if (name !== undefined) calls.push({ name, call: value });
@@ -11519,7 +11520,7 @@ function reachOnce(
                         owner,
                         stored.target.name,
                         runtimeValue(stored.value),
-                        stored.node,
+                        stored,
                         stored.value,
                         stored.operator === undefined,
                     );
@@ -11831,7 +11832,7 @@ function reachOnce(
                     attribute.toLowerCase() === "style" &&
                     typeof known === "string"
                 )
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "style-attribute",
                         declarations: uiStyles.lowerUiAttributeLiteral(
                             "style",
@@ -11856,7 +11857,7 @@ function reachOnce(
                 const sources = (alternativesOf ??=
                     stringAlternatives(program))(expression.value);
                 if (sources)
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "lowered-alternatives",
                         alternatives: sources.map((source) => ({
                             source,
@@ -11886,7 +11887,7 @@ function reachOnce(
                         `${native}:${known}`,
                         expression.value.node,
                     );
-                    storeSpellings.set(expression.node, {
+                    storeSpellings.set(expression, {
                         kind: "audited-style",
                     });
                 }
@@ -11908,7 +11909,7 @@ function reachOnce(
                     "A <style> element's text is a sheet generation knows here, stored whole.",
                 );
             const lowered = uiStyles.lowerUiStyleSheet(sheet, expression.node);
-            storeSpellings.set(expression.node, {
+            storeSpellings.set(expression, {
                 kind: "style-sheet",
                 statements: (engine, element) =>
                     uiStyles.uiStyleSheetCpp(engine, element, lowered),

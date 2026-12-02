@@ -100,11 +100,11 @@ export interface IrCompilation {
     readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
     /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
-    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
-    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
-    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
-    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
+    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
+    /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation. */
     readonly engineCreation: EngineCreationOptions;
     /** The functions the engine reach walked as callbacks the engine calls. */
@@ -400,27 +400,32 @@ function engineOriginated(
         handleType: (handle) => engine(() => emission.handleType(handle)),
         call: (name, args, node, expression) =>
             engine(() => emission.call(name, args, node, expression)),
-        read: (object, name, node) =>
-            uiElementRead(object, name, documentEngine, options.realm, node) ??
-            engine(() => emission.read(object, name, node)),
+        read: (object, name, site) =>
+            uiElementRead(
+                object,
+                name,
+                documentEngine,
+                options.realm,
+                site.node,
+            ) ?? engine(() => emission.read(object, name, site)),
         remove: (object, name) => uiElementDelete(object, name, documentEngine),
-        write: (object, name, value, node, operator) =>
+        write: (object, name, value, site, operator) =>
             uiElementWrite({
                 object,
                 name,
                 value,
-                styleSheet: styleSheetOf(options.storeSpellings.get(node)),
+                styleSheet: styleSheetOf(options.storeSpellings.get(site)),
                 auditedStyle:
-                    options.storeSpellings.get(node)?.kind === "audited-style",
-                lowered: loweredOf(options.storeSpellings.get(node)),
+                    options.storeSpellings.get(site)?.kind === "audited-style",
+                lowered: loweredOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
                 realm: options.realm,
-                node,
+                node: site.node,
                 compound: operator !== undefined,
             }) ||
-            engine(() => emission.write(object, name, value, node, operator)),
+            engine(() => emission.write(object, name, value, site, operator)),
         vectorComponentRead: (object, vector, component) =>
             engine(() =>
                 emission.vectorComponentRead(object, vector, component),
@@ -430,7 +435,7 @@ function engineOriginated(
             vector,
             component,
             value,
-            node,
+            site,
             operator,
         ) =>
             engine(() =>
@@ -439,7 +444,7 @@ function engineOriginated(
                     vector,
                     component,
                     value,
-                    node,
+                    site,
                     operator,
                 ),
             ),
@@ -447,11 +452,11 @@ function engineOriginated(
             engine(() => emission.vectorSet(object, vector, args, node)),
         colorField: (object, name, kind) =>
             engine(() => emission.colorField(object, name, kind)),
-        taskTexture: (object, node) =>
-            engine(() => emission.taskTexture(object, node)),
+        taskTexture: (object, site) =>
+            engine(() => emission.taskTexture(object, site)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
-        styleAttribute: (node) => emission.styleAttribute(node),
-        markupQuery: (node) => emission.markupQuery(node),
+        styleAttribute: (call) => emission.styleAttribute(call),
+        markupQuery: (call) => emission.markupQuery(call),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>

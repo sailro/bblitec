@@ -300,7 +300,7 @@ function spelledStatements(
                 const read = emission.read(
                     operand(expression.object),
                     expression.name,
-                    expression.node,
+                    expression,
                 );
                 return {
                     cpp: read.cpp,
@@ -343,7 +343,7 @@ function spelledStatements(
                 operand(value.target.object),
                 value.target.name,
                 operand(value.value),
-                value.node,
+                value,
             );
         return `${operand(value).cpp};`;
     };
@@ -3493,7 +3493,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
                 { cpp: "v_box", expression, handle: "mesh" },
                 "material",
                 { cpp: "v_value", expression },
-                expression.node,
+                expression,
             ),
         (error: unknown) =>
             error instanceof CompileError &&
