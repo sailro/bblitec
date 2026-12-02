@@ -17,6 +17,14 @@ import {
     type UiStaticMarkupNode,
 } from "../compiler/ui-static-markup.js";
 import {
+    createsFormControls,
+    parseAuthoredMarkup,
+    type UiAuthoredMarkupNode,
+} from "../compiler/ui-authored-markup.js";
+import { linksThisContext } from "../compiler/host-ui.js";
+import { linkNavigationInstallCpp } from "../compiler/window-events.js";
+import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
+import {
     stringAlternatives,
     STRING_ALTERNATIVE_LIMIT,
 } from "./string-alternatives.js";
@@ -301,6 +309,7 @@ import {
     passedArguments,
 } from "./engine.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
+import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
@@ -1231,6 +1240,17 @@ export type StoreSpelling =
           readonly alternatives: readonly LoweredAlternative[];
       }
     /**
+     * An `innerHTML` store of markup creating form controls, which builds
+     * retained elements (`spellAuthoredMarkup`): each markup it may store
+     * and its element tree.
+     */
+    | {
+          readonly kind: "authored-alternatives";
+          readonly alternatives: readonly AuthoredAlternative[];
+          /** The engine's link navigation, run before the first link (`linkNavigationInstallCpp`). */
+          readonly linkNavigation: (engine: string) => string;
+      }
+    /**
      * A query of an element's known markup: the lowered elements it finds,
      * in document order; where a run chooses the markup, every element of
      * its alternatives, which `query` tests at run time.
@@ -1251,6 +1271,12 @@ export type MarkupQuerySpelling = Extract<
     StoreSpelling,
     { kind: "markup-query" }
 >;
+
+/** A markup an `innerHTML` store may store, and the element tree it creates. */
+export interface AuthoredAlternative {
+    readonly source: string;
+    readonly nodes: readonly UiAuthoredMarkupNode[];
+}
 
 /** A string a store may store, and its lowering. */
 export interface LoweredAlternative {
@@ -1289,6 +1315,49 @@ const ELEMENT_QUERIES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * The element tree an `innerHTML` store of form controls creates
+ * (`parseAuthoredMarkup`, the entry compiler's), each attribute lowered
+ * as the entry compiler lowers it (`lowerUiAttributeLiteral`). A link of
+ * this browsing context navigates, as `location.assign` does: in a window
+ * application, whose page then reads its location at run time
+ * (`RuntimeSearchParamsRequired`, which lowers the program again).
+ */
+function authoredMarkupNodes(
+    html: string,
+    context: UiStaticMarkupContext,
+    location: { readonly realm: boolean; readonly runtime: boolean },
+): UiAuthoredMarkupNode[] {
+    const lower = (node: UiAuthoredMarkupNode): UiAuthoredMarkupNode => {
+        if (node.kind !== "element") return node;
+        const attributes = Object.fromEntries(
+            node.attributes.map(({ name, value }) => [name, value]),
+        );
+        if (
+            node.tag === "a" &&
+            attributes.href !== undefined &&
+            linksThisContext(attributes)
+        ) {
+            if (!location.realm)
+                context.fail(
+                    "with a link, which navigates the window, outside a window application is not reached yet.",
+                );
+            if (!location.runtime) throw new RuntimeSearchParamsRequired(true);
+        }
+        return {
+            ...node,
+            attributes: node.attributes.map(({ name, value }) => ({
+                name,
+                value: context.lowerUiAttributeLiteral(name, value),
+            })),
+            children: node.children.map(lower),
+        };
+    };
+    return parseAuthoredMarkup(html, (message) => context.fail(message)).map(
+        lower,
+    );
+}
+
+/**
  * Each `innerHTML` store of markup generation knows, lowered as the entry
  * compiler lowers it (`lowerUiStaticMarkup`), its elements numbered per
  * owner: the local holding an element from its creation, never
@@ -1304,6 +1373,7 @@ function reachInnerMarkup(
         checker,
         storeSpellings,
         lowering,
+        location,
     }: {
         readonly checker: ts.TypeChecker;
         readonly storeSpellings: PathSpellings<IrExpression, StoreSpelling>;
@@ -1311,6 +1381,15 @@ function reachInnerMarkup(
             store: IrExpression,
             firstId: number,
         ) => UiStaticMarkupContext;
+        /**
+         * Whether the program is a window application, and reads its
+         * location at run time; a link's navigation, where it does.
+         */
+        readonly location: {
+            readonly realm: boolean;
+            readonly runtime: boolean;
+            readonly linkNavigation: (engine: string) => string;
+        };
     },
 ): void {
     // A store to an element that may be absent stores to the element (or throws).
@@ -1356,6 +1435,9 @@ function reachInnerMarkup(
             ? read.local
             : undefined;
     };
+    // The owners whose markup creates form controls: retained elements,
+    // which a run-time query walks.
+    const authored = new Set<IrLocal>();
     const owners = new Map<
         IrLocal,
         {
@@ -1378,6 +1460,22 @@ function reachInnerMarkup(
                         `An innerHTML store of markup generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
                     );
                 const owner = ownerOf(store.target.object);
+                if (markup.some(createsFormControls)) {
+                    storeSpellings.set(store, {
+                        kind: "authored-alternatives",
+                        linkNavigation: location.linkNavigation,
+                        alternatives: markup.map((html) => ({
+                            source: html,
+                            nodes: authoredMarkupNodes(
+                                html,
+                                lowering(store, 0),
+                                location,
+                            ),
+                        })),
+                    });
+                    if (owner) authored.add(owner);
+                    return;
+                }
                 const known = owner && owners.get(owner);
                 // Each alternative's elements numbered after the previous one's.
                 let nextId = known?.nextId ?? 0;
@@ -1473,6 +1571,8 @@ function reachInnerMarkup(
                         expression.callee.receiver
                             ? ownerOf(expression.callee.receiver)
                             : undefined;
+                    // A query of retained elements walks them at run time.
+                    if (owner && authored.has(owner)) return;
                     const markup = owner && owners.get(owner);
                     if (!markup)
                         refuse(
@@ -6409,6 +6509,20 @@ function reachOnce(
                 if (atRunTime || registered || started)
                     return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
                 generated.add(call);
+                return undefined;
+            // A PBR material composes its parallax extension from what it
+            // holds when drawn: a state write of the material the reach
+            // knows, else of every asset's (the entry compiler's rule).
+            case "setPbrParallaxOcclusion":
+                sceneManifest.recordPbrStateWrite(
+                    args[0]?.kind === "material" ? args[0].value : {},
+                    { parallaxOcclusion: true },
+                );
+                return undefined;
+            // Nothing natively (`resizeEngineCpp`, the IR taking no
+            // workers): the call is erased.
+            case "resizeEngine":
+                if (resizeEngineCpp("", false) === "") generated.add(call);
                 return undefined;
             // A Standard lightmap, bound ahead of registration: a texture the
             // reach knows loaded from a file, or null; out of run order, only
@@ -12659,6 +12773,12 @@ function reachOnce(
     reachInnerMarkup(program, {
         checker,
         storeSpellings,
+        location: {
+            realm: facts.realm,
+            runtime: options.runtimeLocationSearch === true,
+            linkNavigation: (engine) =>
+                linkNavigationInstallCpp(engine, options),
+        },
         lowering: (store, firstId) =>
             ({
                 firstId,

@@ -20,8 +20,10 @@ import {
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
+    isEngineObjectKind,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
+import { engineHandleKind } from "./storage.js";
 import {
     cameraRecordField,
     engineCounter,
@@ -193,7 +195,7 @@ import {
     ssaoTemporalCpp,
 } from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable, nullability } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
 
 /**
@@ -1059,6 +1061,24 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `The engine colour ${name} of a ${object.handle} read as a value is not spelled yet.`,
                 );
+            // An engine object the read's type names no kind of
+            // (`Mesh.parent`, an `IWorldMatrixProvider | null`) is held
+            // as a value: boxed, an empty slot (`invalid_handle`) the
+            // absence the type names.
+            if (
+                kind !== undefined &&
+                isEngineObjectKind(kind) &&
+                engineHandleKind(site.type) === undefined
+            ) {
+                const absent = nullability(site.type);
+                return {
+                    cpp:
+                        absent.null && !absent.undefined
+                            ? `[](const auto& handle) { bbl::ir::Value boxed = bbl::ir::box_engine(handle); return boxed.is<bbl::ir::Undefined>() ? bbl::ir::Value(bbl::js::Null{}) : boxed; }(${location})`
+                            : `bbl::ir::box_engine(${location})`,
+                    value: true,
+                };
+            }
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },

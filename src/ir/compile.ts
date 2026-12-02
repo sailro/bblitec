@@ -19,6 +19,11 @@ import type {
     PageLoaderProgram,
 } from "../compiler/types.js";
 import { deploymentLocation } from "../compiler/deployment.js";
+import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
+import {
+    runtimeLocationHrefCpp,
+    runtimeLocationSearchCpp,
+} from "../compiler/window-events.js";
 import { entryOptions } from "../compiler/entry-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 import {
@@ -162,18 +167,36 @@ export function lowerIrSource(
 ): IrCompilation {
     const compiler = irCompilerProgram(source, options);
     refuseUntakenOptions(compiler.sourceFile, options);
-    return lowerIr(
-        compiler,
-        lowerProgram(
-            compiler.program,
-            compiler.checker,
-            compiler.sourceFile,
-            options.hostPage?.hostUi,
-            compiler.startupFiles,
-            pageLoaderOf(compiler, options),
+    return withRuntimeLocation((runtimeLocation) =>
+        lowerIr(
+            compiler,
+            lowerProgram(
+                compiler.program,
+                compiler.checker,
+                compiler.sourceFile,
+                options.hostPage?.hostUi,
+                compiler.startupFiles,
+                pageLoaderOf(compiler, options),
+            ),
+            options,
+            runtimeLocation,
         ),
-        options,
     );
+}
+
+/**
+ * A lowering, its page's location folded at generation, or read at run
+ * time where the program navigates (`RuntimeSearchParamsRequired`, which
+ * the stage meeting a navigation throws): then lowered again from the
+ * start, as the entry compiler compiles again.
+ */
+function withRuntimeLocation<T>(lower: (runtimeLocation: boolean) => T): T {
+    try {
+        return lower(false);
+    } catch (error) {
+        if (!(error instanceof RuntimeSearchParamsRequired)) throw error;
+        return lower(true);
+    }
 }
 
 /** The host page's inline module script, as the program checked it. */
@@ -226,11 +249,13 @@ function lowerIr(
     { program, checker, sourceFile, localFiles }: CompilerProgram,
     ir: IrProgram,
     options: CompileOptions,
+    runtimeLocation: boolean,
 ): IrCompilation {
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
         ...entryOptions(options, fileName),
         ...(options.hostPage ? { hostPage: options.hostPage } : {}),
+        ...(runtimeLocation ? { runtimeLocationSearch: true } : {}),
     };
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
@@ -339,24 +364,28 @@ export function compileIrSource(
         return compileLowered(lowerIrSource(source, options));
     const compiler = irCompilerProgram(source, options);
     const reached: { ir?: IrProgram } = {};
-    const collected = collectRefusals(() => {
-        // The entry's first refusal, its whole file the unit: the stages go
-        // on, the modules they reach counted.
-        refusalUnit(
-            compiler.sourceFile,
-            () => refuseUntakenOptions(compiler.sourceFile, options),
-            () => undefined,
-        );
-        reached.ir = lowerProgram(
-            compiler.program,
-            compiler.checker,
-            compiler.sourceFile,
-            options.hostPage?.hostUi,
-            compiler.startupFiles,
-            pageLoaderOf(compiler, options),
-        );
-        return compileLowered(lowerIr(compiler, reached.ir, options));
-    });
+    const collected = withRuntimeLocation((runtimeLocation) =>
+        collectRefusals(() => {
+            // The entry's first refusal, its whole file the unit: the stages go
+            // on, the modules they reach counted.
+            refusalUnit(
+                compiler.sourceFile,
+                () => refuseUntakenOptions(compiler.sourceFile, options),
+                () => undefined,
+            );
+            reached.ir = lowerProgram(
+                compiler.program,
+                compiler.checker,
+                compiler.sourceFile,
+                options.hostPage?.hostUi,
+                compiler.startupFiles,
+                pageLoaderOf(compiler, options),
+            );
+            return compileLowered(
+                lowerIr(compiler, reached.ir, options, runtimeLocation),
+            );
+        }),
+    );
     if (collected.value && collected.refusals.length === 0)
         return collected.value;
     throw new IrRefusals(collected, compiler.checker, reached.ir?.modules);
@@ -425,6 +454,7 @@ function engineOriginated(
                 auditedStyle:
                     options.storeSpellings.get(site)?.kind === "audited-style",
                 lowered: loweredOf(options.storeSpellings.get(site)),
+                authored: authoredOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -487,6 +517,13 @@ function styleSheetOf(
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
 }
 
+/** The markups an `innerHTML` store of form controls may store, and their element trees. */
+function authoredOf(
+    spelling: StoreSpelling | undefined,
+): UiElementStore["authored"] {
+    return spelling?.kind === "authored-alternatives" ? spelling : undefined;
+}
+
 /** The strings a store may store and their lowerings, where the reach lowered them. */
 function loweredOf(
     spelling: StoreSpelling | undefined,
@@ -527,6 +564,14 @@ function engineProgram(
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.hostUi,
         pageSurface: lowered.pageSurface,
+        ...(window.runtimeLocationSearch
+            ? {
+                  runtimeLocation: {
+                      search: runtimeLocationSearchCpp(window),
+                      href: runtimeLocationHrefCpp(window),
+                  },
+              }
+            : {}),
         emission: (engineCpp) =>
             engineOriginated(
                 {

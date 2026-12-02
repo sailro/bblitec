@@ -9,6 +9,10 @@ import { argumentAt, conditionalExpression, selectionArms } from "../syntax.js";
 import type { Value } from "../types.js";
 import { absenceOf, knownCondition } from "../values/model.js";
 import type { LoweringServices } from "../lowering-services.js";
+import {
+    ENGINE_OPERATIONS,
+    PARALLAX_OCCLUSION_PROPS,
+} from "../../engine-operations.js";
 
 /** What the setters read and emit through. */
 export type ParallaxIntrinsicContext = Pick<
@@ -32,16 +36,6 @@ export type ParallaxIntrinsicContext = Pick<
     | "leaveRuntimeControlFlow"
     | "captureEmittedLines"
 >;
-
-/** The props members, the native field each lands in, and its kind. */
-const PROPS_MEMBERS = [
-    ["heightScale", "height_scale", "number"],
-    ["heightCenter", "height_center", "number"],
-    ["heightChannel", "height_channel", "string"],
-    ["minSteps", "min_steps", "number"],
-    ["maxSteps", "max_steps", "number"],
-    ["refinementSteps", "refinement_steps", "number"],
-] as const;
 
 /** One member read off the props value, or undefined where it is absent. */
 function propsMember(
@@ -145,7 +139,7 @@ function compileProps(
     if (texture.kind === "texture")
         context.expectSameEngine(material, texture, expression);
     const fields = [`.height_texture = ${data}`];
-    for (const [name, field, kind] of PROPS_MEMBERS) {
+    for (const [name, field, kind] of PARALLAX_OCCLUSION_PROPS) {
         const member = propsMember(context, held, expression, name);
         if (!member) continue;
         const value =
@@ -174,11 +168,14 @@ export function compileSetParallaxOcclusion(
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
     const props = compileProps(context, argumentAt(call, 1), material);
-    context.reachFeature("material:parallax-occlusion", call);
-    context.reachFeature(
-        family === "pbr" ? "material:pbr" : "material:standard",
-        call,
-    );
+    const operation =
+        ENGINE_OPERATIONS[
+            family === "pbr"
+                ? "setPbrParallaxOcclusion"
+                : "setStandardParallaxOcclusion"
+        ];
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     // A PBR material composes from what it holds when first drawn, and a
     // write can set or clear it: both states compose.
     if (family === "pbr")
@@ -187,6 +184,9 @@ export function compileSetParallaxOcclusion(
         });
     return {
         kind: "void",
-        cpp: `bbl::set_parallax_occlusion(${context.requireEngine(material, call)}, ${material.cpp}, ${props})`,
+        cpp: operation.spell(context.requireEngine(material, call), [
+            material.cpp,
+            props,
+        ]),
     };
 }
