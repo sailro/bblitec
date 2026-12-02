@@ -6077,6 +6077,67 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     );
 });
 
+const CSG_PROGRAM = (body: string): string =>
+    CSG2_PROGRAM(body)
+        .replace(
+            "createCsg2FromMesh, createEngine, createHemisphericLight, createMeshesFromCsg2,",
+            "createCsgFromMesh, createEngine, createHemisphericLight, createMeshFromCsg,",
+        )
+        .replace("csg2Subtract, disposeCsg2, initializeCsg2Async,", "csgIntersect, csgSubtract, csgUnion,")
+        .replace("    await initializeCsg2Async();\n", "");
+
+test("bakes one CSG solid per row of a loop, the entry compiler's createMeshFromCsg", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        CSG_PROGRAM(`const rows: Array<{ y: number; op: "subtract" | "intersect" | "union"; label: typeof crate }> = [
+        { y: -4, op: "subtract", label: crate },
+        { y: 0, op: "intersect", label: grass },
+        { y: 4, op: "union", label: crate },
+    ];
+    for (const row of rows) {
+        const box = createBox(engine, 2);
+        const sphere = createSphere(engine, { diameter: 2.5, segments: 16 });
+        const boxSolid = createCsgFromMesh(box);
+        const sphereSolid = createCsgFromMesh(sphere);
+        const resultSolid = row.op === "subtract" ? csgSubtract(boxSolid, sphereSolid) : row.op === "intersect" ? csgIntersect(boxSolid, sphereSolid) : csgUnion(boxSolid, sphereSolid);
+        const result = createMeshFromCsg(engine, resultSolid, \`csg-\${row.op}\`);
+        box.material = crate;
+        result.material = row.label;
+        result.position.y = row.y;
+        addToScene(scene, box);
+        addToScene(scene, sphere);
+        addToScene(scene, result);
+    }`),
+        { fileName: "csg-rows.ts" },
+    );
+    // One bake per row, chosen by the row's operation; no solid reaches the run.
+    for (const op of ["subtract", "intersect", "union"])
+        assert.match(cpp, new RegExp(`bbl::create_mesh_from_data\\([^;]*"csg-${op}"`));
+    assert.doesNotMatch(cpp, /resultSolid|boxSolid|createCsgFromMesh/);
+    assert.ok(manifest.features.includes("mesh:csg"));
+    assert.ok(!manifest.features.includes("mesh:csg2"));
+    assert.ok(manifest.sceneMeshes.filter((mesh) => mesh.kind === "from-data").length >= 3);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/csg-rows");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A moved source refuses as the entry compiler's.
+    assert.throws(
+        () =>
+            compileIrSource(
+                CSG_PROGRAM(`const box = createBox(engine, 2);
+    box.position.x = 1;
+    addToScene(scene, createMeshFromCsg(engine, createCsgFromMesh(box)));`),
+                { fileName: "csg-moved.ts" },
+            ),
+        /createCsgFromMesh replays the pinned factory that built the mesh's retained CPU geometry/,
+    );
+});
+
 test("records a PBR baseColorFactor store as the composition state the entry compiler records", () => {
     const source = (store: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

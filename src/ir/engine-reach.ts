@@ -40,6 +40,8 @@ import {
 } from "./scene-node-reads.js";
 import { selectsPerCallSite } from "./case-split.js";
 import {
+    CSG_OUTPUT,
+    CSG_OUTPUT_MESH,
     CSG2_OUTPUT,
     CSG2_READY_REFUSAL,
     CSG2_SOLID_REFUSAL,
@@ -49,6 +51,7 @@ import {
     csgSourceMesh,
 } from "../compiler/csg-sources.js";
 import { bakedGeometryCpp, bakedMeshAsset } from "../compiler/baked-mesh.js";
+import { csgBooleanNames, type CsgSolidPlan } from "../pinned-csg.js";
 import { csg2BooleanNames, type Csg2SolidPlan } from "../pinned-csg2.js";
 import {
     decideSsaoTask,
@@ -1098,7 +1101,8 @@ type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
-    /** A CSG2 solid: generation's plan (`csg-sources.ts`), which an output's bake replays. */
+    /** A CSG solid of either version: generation's plan (`csg-sources.ts`), which an output's bake replays. */
+    | { readonly kind: "csg-solid"; readonly plan: CsgSolidPlan }
     | { readonly kind: "csg2-solid"; readonly plan: Csg2SolidPlan }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
@@ -1773,7 +1777,7 @@ function reachOnce(
      * `csgSourceMesh`): the builder call proved unchanged, its options
      * read as the numbers generation knows.
      */
-    const csg2Source = (mesh: IrExpression) => {
+    const csgSource = (mesh: IrExpression) => {
         const named = unview(mesh);
         if (!ts.isIdentifier(named.node) && !ts.isCallExpression(named.node))
             return undefined;
@@ -1814,17 +1818,31 @@ function reachOnce(
         );
     };
     /**
-     * `createMeshFromCsg2` / `createMeshesFromCsg2` (`CSG2_OUTPUT`): the
-     * solid's plan baked, each output a scene mesh from its packaged
-     * streams with its slot's Standard material, spelled in output order.
+     * A CSG output call of either version (`createMeshFromCsg`:
+     * `CSG_OUTPUT`; `createMeshFromCsg2` / `createMeshesFromCsg2`:
+     * `CSG2_OUTPUT`): the solid's plan baked (`output.bake`), each output
+     * a scene mesh from its packaged streams (`CSG_OUTPUT_MESH`) with its
+     * slot's Standard material, spelled in output order.
      */
-    const csg2Meshes = (
+    const csgMeshes = (
         call: IrExpression,
         partitioned: boolean,
         args: readonly (Reached | undefined)[],
+        output: {
+            readonly defaultName: string;
+            readonly nameRefusal: string;
+            readonly bake: (
+                name: string,
+                materialCount: number | undefined,
+                fail: (message: string) => never,
+            ) => readonly {
+                readonly name: string;
+                readonly materialSlot?: number | undefined;
+                readonly geometry: Parameters<typeof bakedMeshAsset>[1];
+            }[];
+        },
     ): Reached => {
         const fail = (message: string): never => refuse(call.node, message);
-        const solid = liveSolid(args[1], call);
         const list = partitioned ? args[2] : undefined;
         if (partitioned && list?.kind !== "tuple")
             fail(CSG2_OUTPUT.materialListRefusal);
@@ -1835,27 +1853,30 @@ function reachOnce(
                     : fail(CSG2_OUTPUT.standardRefusal),
         );
         const nameArgument = argument(call, partitioned ? 3 : 2);
-        const known = nameArgument ? generationValue(nameArgument) : "csg2";
+        const known = nameArgument
+            ? generationValue(nameArgument)
+            : output.defaultName;
         const name =
-            typeof known === "string" ? known : fail(CSG2_OUTPUT.nameRefusal);
-        const outputs = CSG2_OUTPUT.bake(
-            solid.plan,
-            name,
-            partitioned ? materials.length : undefined,
-            fail,
-        ).map((output) => {
-            const material =
-                output.materialSlot === undefined
-                    ? undefined
-                    : materials[output.materialSlot];
-            if (partitioned && !material) fail(CSG2_OUTPUT.absentSlotRefusal);
-            return {
-                name: output.name,
-                slot: material ? output.materialSlot : undefined,
-                asset: bakedMeshAsset(assetRegistry, output.geometry),
-                sceneMeshIndex: CSG2_OUTPUT.record(sceneManifest, material?.value),
-            };
-        });
+            typeof known === "string" ? known : fail(output.nameRefusal);
+        const outputs = output
+            .bake(name, partitioned ? materials.length : undefined, fail)
+            .map((baked) => {
+                const material =
+                    baked.materialSlot === undefined
+                        ? undefined
+                        : materials[baked.materialSlot];
+                if (partitioned && !material)
+                    fail(CSG2_OUTPUT.absentSlotRefusal);
+                return {
+                    name: baked.name,
+                    slot: material ? baked.materialSlot : undefined,
+                    asset: bakedMeshAsset(assetRegistry, baked.geometry),
+                    sceneMeshIndex: CSG_OUTPUT_MESH.record(
+                        sceneManifest,
+                        material?.value,
+                    ),
+                };
+            });
         preparedCalls.set(call, (engine, operands) => {
             const at = spelledOperand(call, "createMeshesFromCsg2", operands);
             const spelled = partitioned ? at(2).elements?.() : undefined;
@@ -1865,18 +1886,16 @@ function reachOnce(
                         ? undefined
                         : (spelled?.[output.slot]?.cpp ??
                           fail(CSG2_OUTPUT.materialListRefusal));
-                return `[&]() { const auto geometry = ${bakedGeometryCpp(output.asset)}; auto mesh = ${CSG2_OUTPUT.meshCpp(engine, output.name, { positions: "geometry.positions", normals: "geometry.normals", indices: "geometry.indices", uvs: "geometry.uvs" })};${material ? ` ${CSG2_OUTPUT.materialCpp(engine, "mesh", material)}` : ""} return mesh; }()`;
+                return `[&]() { const auto geometry = ${bakedGeometryCpp(output.asset)}; auto mesh = ${CSG_OUTPUT_MESH.meshCpp(engine, output.name, { positions: "geometry.positions", normals: "geometry.normals", indices: "geometry.indices", uvs: "geometry.uvs" })};${material ? ` ${CSG_OUTPUT_MESH.materialCpp(engine, "mesh", material)}` : ""} return mesh; }()`;
             });
             return partitioned
                 ? `bbl::ir::engine_array(bbl::js::Array<bbl::MeshHandle>{${meshes.join(", ")}})`
                 : meshes[0]!;
         });
-        const meshes = outputs.map(
-            (output): Reached => ({
-                kind: "mesh",
-                sceneMeshIndex: output.sceneMeshIndex,
-            }),
-        );
+        const meshes = outputs.map((output): Reached => ({
+            kind: "mesh",
+            sceneMeshIndex: output.sceneMeshIndex,
+        }));
         return partitioned ? { kind: "tuple", values: meshes } : meshes[0]!;
     };
     /**
@@ -5023,9 +5042,53 @@ function reachOnce(
             // the reach erases (`generated`).
             // Prepared VAT payloads the run builds: each record's own
             // fields, its bone captures none (`bbl::ir::vat_bakes`).
-            // CSG2 (`csg-sources.ts`): each solid is generation's plan,
-            // which an output's bake replays; the run spells only the
-            // output meshes.
+            // CSG and CSG2 (`csg-sources.ts`): each solid is generation's
+            // plan, which an output's bake replays; the run spells only
+            // the output meshes.
+            case "createCsgFromMesh": {
+                const mesh = argument(call, 0);
+                const source =
+                    (mesh && csgSource(mesh)) ??
+                    refuse(mesh?.node ?? call.node, CSG_OUTPUT.sourceRefusal);
+                const slot = argument(call, 1);
+                const materialSlot = slot ? generationValue(slot) : 0;
+                return typeof materialSlot === "number"
+                    ? {
+                          kind: "csg-solid",
+                          plan: { op: "from-mesh", source, materialSlot },
+                      }
+                    : refuse(
+                          slot?.node ?? call.node,
+                          CSG_OUTPUT.materialSlotRefusal,
+                      );
+            }
+            case "csgUnion":
+            case "csgSubtract":
+            case "csgIntersect": {
+                const op =
+                    csgBooleanNames.find((each) => each === name) ??
+                    refuse(call.node, `${name} is no CSG boolean.`);
+                const [left, right] = [args[0], args[1]].map((each) =>
+                    each?.kind === "csg-solid"
+                        ? each.plan
+                        : refuse(call.node, CSG_OUTPUT.solidRefusal),
+                );
+                return {
+                    kind: "csg-solid",
+                    plan: { op, left: left!, right: right! },
+                };
+            }
+            case "createMeshFromCsg": {
+                const solid =
+                    args[1]?.kind === "csg-solid"
+                        ? args[1]
+                        : refuse(call.node, CSG_OUTPUT.solidRefusal);
+                return csgMeshes(call, false, args, {
+                    defaultName: CSG_OUTPUT.defaultName,
+                    nameRefusal: CSG_OUTPUT.nameRefusal,
+                    bake: (output) => CSG_OUTPUT.bake(solid.plan, output),
+                });
+            }
             case "initializeCsg2Async":
                 csg2Ready = true;
                 return undefined;
@@ -5033,7 +5096,7 @@ function reachOnce(
                 if (!csg2Ready) return refuse(call.node, CSG2_READY_REFUSAL);
                 const mesh = argument(call, 0);
                 const source =
-                    (mesh && csg2Source(mesh)) ??
+                    (mesh && csgSource(mesh)) ??
                     refuse(mesh?.node ?? call.node, CSG2_SOURCE_REFUSAL);
                 const slot = argument(call, 1);
                 const known = slot ? generationValue(slot) : 0;
@@ -5063,12 +5126,27 @@ function reachOnce(
                 disposedSolids.add(liveSolid(args[0], call));
                 return undefined;
             case "createMeshFromCsg2":
-            case "createMeshesFromCsg2":
-                return csg2Meshes(call, name === "createMeshesFromCsg2", args);
+            case "createMeshesFromCsg2": {
+                const solid = liveSolid(args[1], call);
+                return csgMeshes(call, name === "createMeshesFromCsg2", args, {
+                    defaultName: CSG2_OUTPUT.defaultName,
+                    nameRefusal: CSG2_OUTPUT.nameRefusal,
+                    bake: (output, materialCount, fail) =>
+                        CSG2_OUTPUT.bake(
+                            solid.plan,
+                            output,
+                            materialCount,
+                            fail,
+                        ),
+                });
+            }
             case "createVatBakeResults": {
                 const prepared = argument(call, 1);
                 const list = prepared && unview(prepared);
-                if (list?.kind !== "array" || list.elements.some((each) => each.spread))
+                if (
+                    list?.kind !== "array" ||
+                    list.elements.some((each) => each.spread)
+                )
                     return refuse(
                         prepared?.node ?? call.node,
                         "createVatBakeResults takes an array literal of its prepared records here.",
@@ -10996,14 +11074,16 @@ function reachOnce(
                     );
                 else if (value.target.kind === "local" && stored) {
                     values.set(value.target.local, stored);
-                    // A CSG2 solid held in a local written later: generation's
+                    // A CSG solid held in a local written later: generation's
                     // alone, as one declared with it (`generationLocals`).
-                    if (stored.kind === "csg2-solid") {
+                    if (
+                        stored.kind === "csg-solid" ||
+                        stored.kind === "csg2-solid"
+                    ) {
                         generationLocals.add(value.target.local);
                         generated.add(value);
                     }
-                }
-                else if (
+                } else if (
                     value.target.kind === "element" &&
                     value.operator === undefined
                 )
@@ -11635,11 +11715,12 @@ function reachOnce(
     /**
      * A local's truthiness the reach settles: one bound to a node-particle
      * set, its systems or one of them, which a build made, or to a record
-     * an object literal made; one holding a CSG2 solid on this path, which
+     * an object literal made; one holding a CSG solid on this path, which
      * only generation writes (`generationLocals`) (`settledTest`).
      */
     const madeTruthiness: KnownTruthiness = (local) => {
-        if (values.get(local)?.kind === "csg2-solid") return true;
+        const solid = values.get(local)?.kind;
+        if (solid === "csg-solid" || solid === "csg2-solid") return true;
         const reached = local.reassigned ? undefined : values.get(local);
         return reached?.kind === "particle-set" ||
             reached?.kind === "particle-systems" ||
@@ -11802,6 +11883,7 @@ function reachOnce(
                 reached?.kind === "animation-clip" ||
                 reached?.kind === "text-font" ||
                 reached?.kind === "node-block-loader" ||
+                reached?.kind === "csg-solid" ||
                 reached?.kind === "csg2-solid"
             )
                 generationLocals.add(each.local);
