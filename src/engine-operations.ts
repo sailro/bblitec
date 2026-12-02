@@ -6166,6 +6166,19 @@ export const ENGINE_OPERATIONS = operations({
      */
     parseNodeParticleSource: generationStep(1),
     /**
+     * Prepared VAT payloads the program builds, each record copied into
+     * the native payload at run time (`bbl::ir::vat_bakes`); the engine
+     * reach proves no record carries bone captures.
+     */
+    createVatBakeResults: {
+        features: ["mesh:vat", "mesh:vat-prepared"],
+        parameters: [handle("engine"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    /**
      * A native set's emitter provider (the engine reach's): its function
      * value, which the build it is passed to samples
      * (`bbl::ir::f32_array_callback`); its options are the build's.

@@ -289,6 +289,7 @@ import {
     irPrimaryCanvasContext,
     knownLoopElements,
     objectFields,
+    returnedLast,
     conditionalOptionLiteral,
     type OptionLiteral,
     type EngineFacts,
@@ -539,6 +540,7 @@ import {
     type TaskSpellings,
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
+import { VAT_BONE_CAPTURE_FIELDS } from "../compiler/intrinsics/vat.js";
 import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
@@ -4586,6 +4588,41 @@ function reachOnce(
             // The node-particle family's frozen path: generation builds and
             // steps each set, the bake draws it; what generation consumes
             // the reach erases (`generated`).
+            // Prepared VAT payloads the run builds: each record's own
+            // fields, its bone captures none (`bbl::ir::vat_bakes`).
+            case "createVatBakeResults": {
+                const prepared = argument(call, 1);
+                const list = prepared && unview(prepared);
+                if (list?.kind !== "array" || list.elements.some((each) => each.spread))
+                    return refuse(
+                        prepared?.node ?? call.node,
+                        "createVatBakeResults takes an array literal of its prepared records here.",
+                    );
+                for (const element of list.elements) {
+                    const record = unview(element.value);
+                    const called = programCallee(record);
+                    const returned = called && returnedLast(called)?.returned;
+                    const fields =
+                        objectFields(record) ?? (returned && objectFields(returned));
+                    if (!fields)
+                        refuse(
+                            element.value.node,
+                            "A prepared VAT record is an object literal, or a function's returned one, here.",
+                        );
+                    for (const capture of Object.keys(VAT_BONE_CAPTURE_FIELDS))
+                        if (fields.has(capture))
+                            refuse(
+                                element.value.node,
+                                `A prepared VAT record's ${capture} is not reached yet.`,
+                            );
+                }
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const records = at(1);
+                    return `bbl::ir::vat_bakes(${at(0).cpp}, ${records.boxed?.() ?? records.cpp})`;
+                });
+                return undefined;
+            }
             // A native set's emitter provider: its function, which the
             // engine calls each frame, walked as a callback; its value the
             // function, which the build samples.
@@ -10894,6 +10931,18 @@ function reachOnce(
                     refuse(
                         value.node,
                         "A value generation consumed is read at run time.",
+                    );
+                // An object literal cast to an engine object (a Texture2D of
+                // GPU parts) is no engine object the run could unbox.
+                if (
+                    value.kind === "view" &&
+                    engineHandleKind(value.type) !== undefined &&
+                    (unview(value).kind === "object" ||
+                        unview(value).kind === "object-members")
+                )
+                    refuse(
+                        value.node,
+                        `An object literal cast to a ${engineHandleKind(value.type)} is not reached yet: the IR does not build an engine object from its parts.`,
                     );
             });
         if (

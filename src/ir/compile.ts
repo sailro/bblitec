@@ -593,6 +593,10 @@ function engineProgram(
                 ...(callsEngineOperation(lowered.ir, "getRenderTaskGpuTimings")
                     ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
                     : []),
+                // Prepared VAT payloads the program builds (`bbl::ir::vat_bakes`).
+                ...(callsEngineOperation(lowered.ir, "createVatBakeResults")
+                    ? ["#include <bblite/ir_vat.hpp>"]
+                    : []),
                 // A native node-particle set's provider callback
                 // (`bbl::ir::f32_array_callback`).
                 ...(callsEngineOperation(
