@@ -201,17 +201,18 @@ export interface EngineEmission {
         node: ts.Node,
         expression: IrExpression,
     ): EngineSpelled | undefined;
-    /** A property read on a handle-held object. */
-    read(object: EngineOperand, name: string, node: ts.Node): EngineSpelled;
+    /** A property read on a handle-held object, `site` the read. */
+    read(object: EngineOperand, name: string, site: IrExpression): EngineSpelled;
     /**
-     * A property store on a handle-held object, as a statement; a
-     * compound one (`+=`) applies `operator` to the property first.
+     * A property store on a handle-held object (`site`, the store), as a
+     * statement; a compound one (`+=`) applies `operator` to the property
+     * first.
      */
     write(
         object: EngineOperand,
         name: string,
         value: EngineOperand,
-        node: ts.Node,
+        site: IrExpression,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): string;
     /**
@@ -229,15 +230,16 @@ export interface EngineEmission {
         component: string,
     ): EngineSpelled | undefined;
     /**
-     * `object.<vector>.<component> = value` on a handle-held object, as
-     * statements; a compound one (`+=`) applies `operator` to the component.
+     * `object.<vector>.<component> = value` on a handle-held object
+     * (`site`, the store), as statements; a compound one (`+=`) applies
+     * `operator` to the component.
      */
     vectorComponentWrite(
         object: EngineOperand,
         vector: string,
         component: string,
         value: EngineOperand,
-        node: ts.Node,
+        site: IrExpression,
         operator?: IrBinaryOperator | IrLogicalOperator,
     ): readonly string[];
     /**
@@ -262,21 +264,21 @@ export interface EngineEmission {
         kind: "color3" | "color4",
     ): string | undefined;
     /**
-     * The read at `node` of a render texture the task `object` publishes
+     * The read `site` of a render texture the task `object` publishes
      * (`EngineReach.taskTextures`): its reference, for a slot taking it;
      * undefined for another read.
      */
-    taskTexture(object: EngineOperand, node: ts.Node): string | undefined;
+    taskTexture(object: EngineOperand, site: IrExpression): string | undefined;
     /**
      * A render texture slot's value held in a dynamic place (`value`, a
      * record's field): its reference, a render target's own or a texture
      * a task publishes (`renderTextureValueCpp`).
      */
     heldTexture(value: string): string;
-    /** The declarations the reach lowered for `setAttribute("style", known)` at `node`; undefined for another call. */
-    styleAttribute(node: ts.Node): string | undefined;
-    /** The elements of known markup the query at `node` finds (the reach's); undefined for another call. */
-    markupQuery(node: ts.Node): MarkupQuerySpelling | undefined;
+    /** The declarations the reach lowered for the call `setAttribute("style", known)`; undefined for another call. */
+    styleAttribute(call: IrExpression): string | undefined;
+    /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
+    markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -294,7 +296,7 @@ export interface EngineEmission {
     meshWalkFill(
         container: () => EngineOperand,
         list: () => string,
-        site: ts.Node,
+        site: IrExpression,
     ): string | undefined;
 }
 
@@ -463,12 +465,12 @@ export interface EngineEmissionOptions {
     readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
     /** The meshes the engine reach constructed out of run order, by call: the runtime profile each draws through. */
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
-    /** What the engine reach recorded for a store, by its node (`EngineReach.storeSpellings`). */
-    readonly storeSpellings: ReadonlyMap<ts.Node, StoreSpelling>;
-    /** The render textures tasks publish, by the read's node (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<ts.Node, GeometryTaskTexture>;
-    /** The render targets tasks publish, by the read's node (`EngineReach.taskTargets`). */
-    readonly taskTargets: ReadonlyMap<ts.Node, TaskTarget>;
+    /** What the engine reach recorded for a store, by the store (`EngineReach.storeSpellings`). */
+    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
+    /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
+    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
+    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
     readonly engineCreation: EngineCreationOptions;
     /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
@@ -530,7 +532,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // surface registers through its default render task.
             if (
                 (options.pageSurface ||
-                    options.storeSpellings.get(node)?.kind ===
+                    options.storeSpellings.get(expression)?.kind ===
                         "surface-scene-registration") &&
                 name === "registerScene" &&
                 args[0]
@@ -722,10 +724,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ...engineCallResult(operation),
             };
         },
-        read: (object, name, node) => {
+        read: (object, name, site) => {
+            const node = site.node;
             // An SSAO record's setting, or a task's normal input, off the
             // record the reach found (`ssaoRecordCpp`).
-            const ssao = options.storeSpellings.get(node);
+            const ssao = options.storeSpellings.get(site);
             if (ssao?.kind === "ssao-setting")
                 return {
                     cpp: `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${ssao.field.native}`,
@@ -803,7 +806,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     primitive: layerScalar,
                 };
             // A render target a task publishes (a pass's `outputTexture`).
-            const target = options.taskTargets.get(node);
+            const target = options.taskTargets.get(site);
             if (target)
                 return {
                     cpp: target(options.engine, object.cpp),
@@ -812,7 +815,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A texture a task publishes, held in a literal's field or
             // element: the engine value its reference is (a slot takes it
             // through `taskTexture`, and reaches no read).
-            const published = options.taskTextures.get(node);
+            const published = options.taskTextures.get(site);
             if (published)
                 return {
                     cpp: publishedTextureValueCpp(published.cpp(object.cpp)),
@@ -849,7 +852,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (
                 object.handle === "asset" &&
                 name === "entities" &&
-                options.storeSpellings.get(node)?.kind === "asset-entities"
+                options.storeSpellings.get(site)?.kind === "asset-entities"
             )
                 return {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
@@ -899,7 +902,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     value: true,
                 };
             // A scene node's name, which the engine answers.
-            if (options.storeSpellings.get(node)?.kind === "scene-node-name")
+            if (options.storeSpellings.get(site)?.kind === "scene-node-name")
                 return {
                     cpp: `bbl::ir::scene_node_name_value(${options.engine}, ${object.cpp})`,
                     value: true,
@@ -956,7 +959,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
-        write: (object, name, value, node, operator) => {
+        write: (object, name, value, site, operator) => {
+            const node = site.node;
             // A render target's texture's sampler (`renderTextureSamplerCpp`),
             // the texture's target found, and checked, at run time.
             if (object.handle === "texture" && name === "sampler")
@@ -1026,7 +1030,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     "A compound store to an engine property is not spelled yet.",
                 );
             // A texture's UV transform property, on its own record.
-            const uv = options.storeSpellings.get(node);
+            const uv = options.storeSpellings.get(site);
             if (object.handle === "texture" && uv?.kind === "texture-uv")
                 return `bbl::ir::texture_uv_record(${object.cpp}).${uv.record} = ${
                     uv.known === undefined
@@ -1038,7 +1042,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         : String(uv.known)
                 };`;
             // A material's plugin list, which the reach folded.
-            const plugins = options.storeSpellings.get(node);
+            const plugins = options.storeSpellings.get(site);
             if (
                 object.handle === "material" &&
                 name === "plugins" &&
@@ -1085,7 +1089,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             // An SSAO record's setting, or a task's normal input: none, an
             // attachment, or a choice only run time makes.
-            const ssao = options.storeSpellings.get(node);
+            const ssao = options.storeSpellings.get(site);
             if (ssao?.kind === "ssao-setting") {
                 const { field } = ssao;
                 const spelled =
@@ -1123,7 +1127,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             // A plain post-process effect's settable option, into the
             // parameter slot the engine reach resolved.
-            const param = options.storeSpellings.get(node);
+            const param = options.storeSpellings.get(site);
             if (
                 object.handle === "task" &&
                 param?.kind === "post-process-param"
@@ -1150,7 +1154,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // as a `bbl::StoredTexture`, and the reach prepares only the file
             // one, which it holds.
             if (object.handle === "material" && name === "diffuseTexture") {
-                const spelling = options.storeSpellings.get(node);
+                const spelling = options.storeSpellings.get(site);
                 const storage =
                     spelling?.kind === "diffuse-texture"
                         ? spelling.storage
@@ -1169,7 +1173,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A PBR texture slot the engine reach recorded, filled through
             // the setter the entry compiler fills it with.
             if (object.handle === "material") {
-                const spelling = options.storeSpellings.get(node);
+                const spelling = options.storeSpellings.get(site);
                 if (spelling?.kind === "pbr-texture") {
                     const set = (material: string): string =>
                         setPbrTextureCpp(
@@ -1188,7 +1192,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A mesh's receiveShadows lane, as the entry compiler stores it,
             // by whether the reach found the mesh's scene profile.
             if (object.handle === "mesh" && name === "receiveShadows") {
-                const spelling = options.storeSpellings.get(node);
+                const spelling = options.storeSpellings.get(site);
                 if (spelling?.kind !== "receive-shadows")
                     return refuse(
                         node,
@@ -1246,7 +1250,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return `static_cast<void>(${value.cpp});`;
             // A glTF group's mask, which generation folded (`storeSpellings`).
             if (object.handle === "animation-group" && name === "mask") {
-                const spelling = options.storeSpellings.get(node);
+                const spelling = options.storeSpellings.get(site);
                 return spelling?.kind === "animation-group-mask"
                     ? animationGroupMaskCpp(
                           options.engine,
@@ -1276,7 +1280,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A rect area light's emission: the image the reach processed
             // (`storeSpellings`), null, or another texture, unprocessed.
             if (object.handle === "light" && name === "emissionTexture") {
-                const spelling = options.storeSpellings.get(node);
+                const spelling = options.storeSpellings.get(site);
                 return rectAreaLightEmissionCpp(
                     options.engine,
                     object.cpp,
@@ -1391,7 +1395,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // scene node only where it is a mesh (`walked-mesh-material`).
             const walked =
                 object.handle === "scene-node" &&
-                options.storeSpellings.get(node)?.kind ===
+                options.storeSpellings.get(site)?.kind ===
                     "walked-mesh-material";
             if ((object.handle === "mesh" || walked) && name === "material")
                 return meshMaterialAssignmentCpp(
@@ -1660,12 +1664,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             vector,
             component,
             value,
-            node,
+            site,
             operator,
         ) => {
+            const node = site.node;
             // A tracked material's PBR layer field, its record's float,
             // which the material's UBO writer reads.
-            const layer = options.storeSpellings.get(node);
+            const layer = options.storeSpellings.get(site);
             if (
                 object.handle === "material" &&
                 layer?.kind === "tracked-layer-field"
@@ -2021,17 +2026,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             object.handle && fieldValueKind(object.handle, name) === kind
                 ? fieldLocation(object.handle, name, object.cpp, options.engine)
                 : undefined,
-        taskTexture: (object, node) =>
-            options.taskTextures.get(node)?.cpp(object.cpp),
+        taskTexture: (object, site) =>
+            options.taskTextures.get(site)?.cpp(object.cpp),
         heldTexture: renderTextureValueCpp,
-        styleAttribute: (node) => {
-            const spelling = options.storeSpellings.get(node);
+        styleAttribute: (call) => {
+            const spelling = options.storeSpellings.get(call);
             return spelling?.kind === "style-attribute"
                 ? spelling.declarations
                 : undefined;
         },
-        markupQuery: (node) => {
-            const spelling = options.storeSpellings.get(node);
+        markupQuery: (call) => {
+            const spelling = options.storeSpellings.get(call);
             return spelling?.kind === "markup-query" ? spelling : undefined;
         },
         meshWalkFill: (container, list, site) => {
