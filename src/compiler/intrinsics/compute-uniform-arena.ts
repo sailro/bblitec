@@ -7,6 +7,19 @@ import {
     type UniformBufferIntrinsicContext,
 } from "./uniform-buffer.js";
 
+/** The native spellings of a uniform arena's operations, which the entry compiler and the IR share. */
+export const COMPUTE_UNIFORM_ARENA = {
+    features: [
+        "compute:task",
+        "compute:uniform-buffer",
+        "compute:uniform-arena",
+    ] as const,
+    createCpp: (task: string, length: string, count: string, label: string) =>
+        `bbl::create_compute_uniform_arena(${task}, ${length}, ${count}, ${label})`,
+    slotOffsetCpp: (arena: string, slot: string) =>
+        `bbl::compute_uniform_slot_offset(${arena}, ${slot})`,
+};
+
 export function compileComputeUniformArenaIntrinsic(
     context: UniformBufferIntrinsicContext,
     name: string,
@@ -22,9 +35,8 @@ export function compileComputeUniformArenaIntrinsic(
         return undefined;
     if (name === "createComputeUniformArena") {
         context.expectArgumentCount(call, 3, 4);
-        context.reachFeature("compute:task", call);
-        context.reachFeature("compute:uniform-buffer", call);
-        context.reachFeature("compute:uniform-arena", call);
+        for (const feature of COMPUTE_UNIFORM_ARENA.features)
+            context.reachFeature(feature, call);
         const task = context.compileValue(argumentAt(call, 0));
         context.expectKind(task, "compute-task", call);
         const length = context.compileNumber(argumentAt(call, 1), "double"),
@@ -33,7 +45,7 @@ export function compileComputeUniformArenaIntrinsic(
         return {
             kind: "compute-uniform-arena",
             dataType: { kind: "handle", handle: "compute-uniform-arena" },
-            cpp: `bbl::create_compute_uniform_arena(${task.cpp}, ${length}, ${count}, ${label})`,
+            cpp: COMPUTE_UNIFORM_ARENA.createCpp(task.cpp, length, count, label),
         };
     }
     const update = name === "updateComputeUniformSlot";
@@ -44,7 +56,7 @@ export function compileComputeUniformArenaIntrinsic(
     if (!update)
         return {
             kind: "number",
-            cpp: `bbl::compute_uniform_slot_offset(${arena.cpp}, ${slot})`,
+            cpp: COMPUTE_UNIFORM_ARENA.slotOffsetCpp(arena.cpp, slot),
         };
     const sourceExpression = argumentAt(call, 2),
         value = context.compileValue(sourceExpression),

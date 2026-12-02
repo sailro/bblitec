@@ -10,6 +10,43 @@ import {
 } from "./retained-options.js";
 import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
 
+/**
+ * A compute binding set (`createComputeBindingSet(shader, resources)`),
+ * which the entry compiler and the IR share: each resource by the engine
+ * object it is -- a buffer as its whole range, a texture, sampler or
+ * storage texture as itself -- or a buffer range record of its buffer,
+ * offset and size; its spellings and refusals.
+ */
+export const COMPUTE_BINDING_SET = {
+    feature: "compute:bindings" as const,
+    bufferKinds: ["uniform-buffer", "storage-buffer"] as readonly string[],
+    resourceKinds: [
+        "compute-texture-resource",
+        "compute-sampler",
+        "compute-storage-texture",
+    ] as readonly string[],
+    rangeFields: ["offset", "size"] as readonly string[],
+    bufferReferenceCpp: (buffer: string) =>
+        `bbl::compute_buffer_reference(${buffer})`,
+    wholeBufferCpp: (buffer: string) =>
+        `bbl::ComputeBufferRange{bbl::compute_buffer_reference(${buffer}), {}, {}}`,
+    /** A resource's slot, emptied before it is assigned: own-property presence is independent of an undefined value. */
+    slotCpp: (resources: string, name: string) =>
+        `${resources}[${stringLiteral(name)}]`,
+    emptyCpp: "std::monostate{}",
+    createCpp: (shader: string, resources: string) =>
+        `bbl::create_compute_binding_set(${shader}, ${resources})`,
+    disposeCpp: (bindings: string) =>
+        `bbl::dispose_compute_binding_set(${bindings})`,
+    nestedRefusal: "Nested compute buffer wrappers are not supported.",
+    rangeFieldRefusal: (name: string) =>
+        `Unrepresented compute buffer range field ${name}.`,
+    resourceRefusal: (name: string) =>
+        `Unrepresented compute binding resource ${name}.`,
+    presenceRefusal:
+        "Compute binding resource records require known own-property presence.",
+};
+
 export function compileComputeBindingsIntrinsic(
     context: UniformBufferIntrinsicContext,
     name: string,
@@ -20,14 +57,14 @@ export function compileComputeBindingsIntrinsic(
         name !== "disposeComputeBindingSet"
     )
         return undefined;
-    context.reachFeature("compute:bindings", call);
+    context.reachFeature(COMPUTE_BINDING_SET.feature, call);
     if (name === "disposeComputeBindingSet") {
         context.expectArgumentCount(call, 1, 1);
         const bindings = context.compileValue(argumentAt(call, 0));
         context.expectKind(bindings, "compute-binding-set", call);
         return {
             kind: "void",
-            cpp: `bbl::dispose_compute_binding_set(${bindings.cpp})`,
+            cpp: COMPUTE_BINDING_SET.disposeCpp(bindings.cpp),
         };
     }
     context.expectArgumentCount(call, 2, 2);
@@ -47,18 +84,14 @@ export function compileComputeBindingsIntrinsic(
             member.type?.kind === "handle"
                 ? member.type.handle
                 : member.value?.kind;
-        if (kind === "uniform-buffer" || kind === "storage-buffer") {
+        if (kind && COMPUTE_BINDING_SET.bufferKinds.includes(kind)) {
             context.emit({
                 kind: "expression",
-                code: `${destination} = bbl::ComputeBufferRange{bbl::compute_buffer_reference(${member.cpp}), {}, {}};`,
+                code: `${destination} = ${COMPUTE_BINDING_SET.wholeBufferCpp(member.cpp)};`,
             });
             return;
         }
-        if (
-            kind === "compute-texture-resource" ||
-            kind === "compute-sampler" ||
-            kind === "compute-storage-texture"
-        ) {
+        if (kind && COMPUTE_BINDING_SET.resourceKinds.includes(kind)) {
             context.emit({
                 kind: "expression",
                 code: `${destination} = ${member.cpp};`,
@@ -80,23 +113,17 @@ export function compileComputeBindingsIntrinsic(
                             part.type?.kind === "handle"
                                 ? part.type.handle
                                 : part.value?.kind;
-                        if (
-                            type === "uniform-buffer" ||
-                            type === "storage-buffer"
-                        )
+                        if (type && COMPUTE_BINDING_SET.bufferKinds.includes(type))
                             context.emit({
                                 kind: "expression",
-                                code: `${range}.buffer = bbl::compute_buffer_reference(${part.cpp});`,
+                                code: `${range}.buffer = ${COMPUTE_BINDING_SET.bufferReferenceCpp(part.cpp)};`,
                             });
                         else if (
                             part.type?.kind === "struct" ||
                             part.value?.kind === "record"
                         )
-                            context.fail(
-                                site,
-                                "Nested compute buffer wrappers are not supported.",
-                            );
-                    } else if (part.name === "offset" || part.name === "size") {
+                            context.fail(site, COMPUTE_BINDING_SET.nestedRefusal);
+                    } else if (COMPUTE_BINDING_SET.rangeFields.includes(part.name)) {
                         emitScalarOption(
                             context,
                             part,
@@ -105,10 +132,7 @@ export function compileComputeBindingsIntrinsic(
                             site,
                         );
                     } else
-                        context.fail(
-                            site,
-                            `Unrepresented compute buffer range field ${part.name}.`,
-                        );
+                        context.fail(site, COMPUTE_BINDING_SET.rangeFieldRefusal(part.name));
                 });
             context.emit({
                 kind: "expression",
@@ -122,22 +146,15 @@ export function compileComputeBindingsIntrinsic(
             )
         )
             return;
-        context.fail(
-            site,
-            `Unrepresented compute binding resource ${member.name}.`,
-        );
+        context.fail(site, COMPUTE_BINDING_SET.resourceRefusal(member.name));
     }
     for (const field of fields) {
         if (field.optionalProperty)
-            context.fail(
-                site,
-                "Compute binding resource records require known own-property presence.",
-            );
-        const destination = `${resources}[${stringLiteral(field.name)}]`;
-        // Own-property presence is independent of the source value being undefined.
+            context.fail(site, COMPUTE_BINDING_SET.presenceRefusal);
+        const destination = COMPUTE_BINDING_SET.slotCpp(resources, field.name);
         context.emit({
             kind: "expression",
-            code: `${destination} = std::monostate{};`,
+            code: `${destination} = ${COMPUTE_BINDING_SET.emptyCpp};`,
         });
         emitPresentOption(context, field, (member) =>
             assign(member, destination),
@@ -146,7 +163,7 @@ export function compileComputeBindingsIntrinsic(
     return {
         kind: "compute-binding-set",
         dataType: { kind: "handle", handle: "compute-binding-set" },
-        cpp: `bbl::create_compute_binding_set(${shader.cpp}, ${resources})`,
+        cpp: COMPUTE_BINDING_SET.createCpp(shader.cpp, resources),
         ...(shader.engineCpp ? { engineCpp: shader.engineCpp } : {}),
     };
 }

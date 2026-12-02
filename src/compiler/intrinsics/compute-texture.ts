@@ -9,7 +9,24 @@ import {
     type PositiveIntegerContext,
 } from "../option-helpers.js";
 import { stringLiteral } from "../../cpp-literals.js";
-import { compileRetainedComputeTextureOptions } from "./compute-texture-options.js";
+import {
+    COMPUTE_TEXTURE_OPTIONS,
+    compileRetainedComputeTextureOptions,
+} from "./compute-texture-options.js";
+
+/** A compute storage texture's operations, which the entry compiler and the IR share. */
+export const COMPUTE_STORAGE_TEXTURE = {
+    feature: "compute:storage-texture" as const,
+    mipmapsFeature: "compute:texture-mipmaps" as const,
+    realmRefusal: "Compute textures require a realm-owned engine.",
+    /** A `js::Promise` of the texture; `options` a `bbl::ComputeStorageTextureOptions` rvalue. */
+    createCpp: (engine: string, options: string) =>
+        `bbl::create_compute_storage_texture(${engine}, ${options})`,
+    disposeCpp: (texture: string) => `bbl::dispose_compute_storage_texture(${texture})`,
+    /** `textures` a braced list or a vector of storage textures. */
+    mipmapsTaskCpp: (label: string, textures: string) =>
+        `bbl::create_compute_storage_texture_mipmaps_task(${label}, ${textures})`,
+};
 
 export interface ComputeTextureIntrinsicContext
     extends
@@ -37,7 +54,7 @@ export function compileComputeTextureIntrinsic(
 ): Value | undefined {
     if (name === "createComputeStorageTextureMipmapsTask") {
         context.expectArgumentCount(call, 2, 2);
-        context.reachFeature("compute:texture-mipmaps", call);
+        context.reachFeature(COMPUTE_STORAGE_TEXTURE.mipmapsFeature, call);
         const label = context.compileValue(argumentAt(call, 0));
         context.expectKind(label, "string", call);
         const site = argumentAt(call, 1);
@@ -75,7 +92,7 @@ export function compileComputeTextureIntrinsic(
         return {
             kind: "compute-task",
             dataType: { kind: "handle", handle: "compute-task" },
-            cpp: `bbl::create_compute_storage_texture_mipmaps_task(${label.cpp}, ${values})`,
+            cpp: COMPUTE_STORAGE_TEXTURE.mipmapsTaskCpp(label.cpp, values),
         };
     }
     if (name === "disposeComputeStorageTexture") {
@@ -84,19 +101,16 @@ export function compileComputeTextureIntrinsic(
         context.expectKind(resource, "compute-storage-texture", call);
         return {
             kind: "void",
-            cpp: `bbl::dispose_compute_storage_texture(${resource.cpp})`,
+            cpp: COMPUTE_STORAGE_TEXTURE.disposeCpp(resource.cpp),
         };
     }
     if (name !== "createComputeStorageTexture") return undefined;
     context.expectArgumentCount(call, 2, 2);
-    context.reachFeature("compute:storage-texture", call);
+    context.reachFeature(COMPUTE_STORAGE_TEXTURE.feature, call);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", call);
     if (!engine.ownedEngineCpp)
-        return context.fail(
-            call,
-            "Compute textures require a realm-owned engine.",
-        );
+        return context.fail(call, COMPUTE_STORAGE_TEXTURE.realmRefusal);
     const optionExpression = argumentAt(call, 1);
     const target = ts.isObjectLiteralExpression(
         context.resolveStaticExpression(optionExpression),
@@ -105,7 +119,7 @@ export function compileComputeTextureIntrinsic(
         : compileRetainedComputeTextureOptions(context, optionExpression);
     return {
         kind: "promise",
-        cpp: `bbl::create_compute_storage_texture(${engine.ownedEngineCpp}, std::move(${target}))`,
+        cpp: COMPUTE_STORAGE_TEXTURE.createCpp(engine.ownedEngineCpp, `std::move(${target})`),
         promiseType: "std::shared_ptr<bbl::ComputeStorageTexture>",
         promiseResult: {
             kind: "compute-storage-texture",
@@ -139,12 +153,9 @@ function compileLiteralComputeTextureOptions(
         ],
         "Unrepresented compute texture option.",
     );
-    for (const required of ["width", "viewDimension", "format"])
+    for (const required of COMPUTE_TEXTURE_OPTIONS.required)
         if (!context.objectProperty(options, required))
-            context.fail(
-                options,
-                `Compute texture options require ${required}.`,
-            );
+            context.fail(options, COMPUTE_TEXTURE_OPTIONS.requiredRefusal(required));
     const target = context.allocateTemporaryCppName("compute_texture_options");
     context.emit(`bbl::ComputeStorageTextureOptions ${target};`);
     for (const property of context.objectProperties(options)) {
@@ -162,19 +173,10 @@ function compileLiteralComputeTextureOptions(
             : property.name;
         if (key === "sampler") {
             const sampler = context.expectObjectLiteral(value);
-            const fields: Record<string, string> = {
-                addressModeU: "address_u",
-                addressModeV: "address_v",
-                addressModeW: "address_w",
-                minFilter: "min_filter",
-                magFilter: "mag_filter",
-                mipmapFilter: "mip_filter",
-                maxAnisotropy: "anisotropy",
-            };
             validateObjectProperties(
                 context,
                 sampler,
-                Object.keys(fields),
+                [...COMPUTE_TEXTURE_OPTIONS.samplerModes.keys(), "maxAnisotropy"],
                 "Unrepresented compute sampler option.",
             );
             for (const entry of sampler.properties) {
@@ -217,41 +219,33 @@ function compileLiteralComputeTextureOptions(
                 }
                 context.emit({
                     kind: "expression",
-                    code: `${target}.descriptor.sampler.${fields[field]} = ${cpp};`,
+                    code: COMPUTE_TEXTURE_OPTIONS.samplerModeCpp(
+                        target,
+                        COMPUTE_TEXTURE_OPTIONS.samplerModes.get(field) ?? "anisotropy",
+                        cpp,
+                    ),
                 });
             }
             continue;
         }
-        if (
-            key === "width" ||
-            key === "height" ||
-            key === "depthOrArrayLayers"
-        ) {
+        const number = key && COMPUTE_TEXTURE_OPTIONS.numbers.get(key);
+        const flag = key && COMPUTE_TEXTURE_OPTIONS.flags.get(key);
+        if (number) {
             context.emit({
                 kind: "expression",
-                code: `${target}.${key === "depthOrArrayLayers" ? "depth" : key} = ${context.compileNumber(value, "double")};`,
+                code: `${target}.${number} = ${context.compileNumber(value, "double")};`,
             });
-        } else if (
-            key === "mipMaps" ||
-            key === "sampled" ||
-            key === "invertY"
-        ) {
-            const member =
-                key === "mipMaps"
-                    ? "mip_maps"
-                    : key === "invertY"
-                      ? "invert_y"
-                      : "sampled";
+        } else if (flag) {
             context.emit({
                 kind: "expression",
-                code: `${target}.${member} = ${context.compileBoolean(value)};`,
+                code: `${target}.${flag} = ${context.compileBoolean(value)};`,
             });
         } else if (key === "label") {
             const label = context.compileValue(value);
             context.expectKind(label, "string", value);
             context.emit({
                 kind: "expression",
-                code: `${target}.descriptor.label = ${label.cpp};`,
+                code: `${target}.${COMPUTE_TEXTURE_OPTIONS.strings.get(key)} = ${label.cpp};`,
             });
         } else {
             const literal = context.compileStringLiteral(value);
@@ -274,19 +268,17 @@ function compileLiteralComputeTextureOptions(
                     `Unrepresented compute texture ${key}: ${literal}.`,
                 );
             const member =
-                key === "viewDimension"
-                    ? "dimension"
-                    : key === "access"
-                      ? "accesses"
-                      : "format";
+                key === "access"
+                    ? "descriptor.accesses"
+                    : COMPUTE_TEXTURE_OPTIONS.strings.get(key ?? "");
             context.emit({
                 kind: "expression",
-                code: `${target}.descriptor.${member} = ${key === "access" ? `{${stringLiteral(literal)}}` : stringLiteral(literal)};`,
+                code: `${target}.${member} = ${key === "access" ? `{${stringLiteral(literal)}}` : stringLiteral(literal)};`,
             });
             if (key === "access")
                 context.emit({
                     kind: "expression",
-                    code: `${target}.access_supplied = true;`,
+                    code: COMPUTE_TEXTURE_OPTIONS.accessSuppliedCpp(target),
                 });
         }
     }
