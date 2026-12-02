@@ -5,6 +5,7 @@
 #include <bblite/features/has_audio.hpp>
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/has_ui.hpp>
+#include <bblite/features/physics_viewer.hpp>
 #include <bblite/features/workers.hpp>
 
 #include <bblite/runtime.hpp>
