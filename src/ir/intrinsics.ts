@@ -2381,6 +2381,23 @@ function typedArrayRows(): [string, Speller][] {
                     };
                 },
             ],
+            // `typed.copyWithin(target, start, end)`: the typed array, its
+            // run moved as the shared array helper moves it.
+            [
+                `${name}.prototype.copyWithin`,
+                (call, spelling) => {
+                    const [target, start, end] = plainArguments(
+                        call,
+                        spelling,
+                        1,
+                        3,
+                    );
+                    return {
+                        cpp: `[](const bbl::ir::Value& typed, double target, double start, double end) { std::visit([&](auto& values) { bbl::js::array_copy_within(values, target, start, end); }, bbl::ir::typed_numbers(typed, "copyWithin")); return typed; }(${receiver(call, spelling, "value")}, ${spelling.number(target!)}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
+                        held: "value",
+                    };
+                },
+            ],
         ],
     );
 }
