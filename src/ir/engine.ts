@@ -53,7 +53,11 @@ import { staticIterationCall, unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
-import { holdsOnly, presentMembers } from "../compiler/type-facts.js";
+import {
+    admitsUndefined,
+    holdsOnly,
+    presentMembers,
+} from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
 import {
@@ -2895,7 +2899,9 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  *   place in order (of the argument's type where nothing reassigns it),
  *   the helper's straight-line body moved in (`movedStatements`), its
  *   final `return` the value the declaration takes (or a statement where
- *   none does), all in the caller's own block.
+ *   none does), all in the caller's own block. An async helper's call
+ *   is inlined where it is awaited and returns no promise: its awaits
+ *   run in the caller's, the awaited value the one it returns.
  * - A call that is a field of an object literal, of a helper whose body is
  *   one `return` of an engine object, every argument a constant or a local
  *   never reassigned: that value, each parameter read as its argument,
@@ -2920,10 +2926,14 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                         (sites.get(expression.callee.function) ?? 0) + 1,
                     );
             });
+        // An async helper only where its call is awaited, handing back no
+        // promise: its awaits then run in the caller's, the awaited value
+        // the one it returns.
         const helperOf = (
             call: IrExpression | undefined,
             caller: IrFunction,
             carries: (type: ts.Type) => boolean,
+            awaited = false,
         ): IrFunction | undefined => {
             const helper =
                 call?.kind === "call" &&
@@ -2933,13 +2943,34 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                     : undefined;
             return helper &&
                 helper !== caller &&
+                (helper.async
+                    ? awaited && !returnsPromise(helper, checker)
+                    : !awaited) &&
                 (sites.get(helper) ?? 0) > 1 &&
                 call?.kind === "call" &&
-                call.arguments.length === helper.parameters.length &&
-                inlinedHelper(helper, carries)
+                passesEach(call, helper) &&
+                inlinedHelper(
+                    helper,
+                    helper.async
+                        ? (type) => carries(checker.getAwaitedType(type) ?? type)
+                        : carries,
+                )
                 ? helper
                 : undefined;
         };
+        // Each parameter its argument, or its default where the call
+        // passes none; an argument that may be undefined would choose.
+        const passesEach = (
+            call: IrExpression & { kind: "call" },
+            helper: IrFunction,
+        ): boolean =>
+            call.arguments.length <= helper.parameters.length &&
+            helper.parameters.every((parameter, index) => {
+                const passed = call.arguments[index];
+                return passed
+                    ? !parameter.initializer || !admitsUndefined(passed.value.type)
+                    : parameter.initializer !== undefined;
+            });
         const records = (type: ts.Type) => holdsEngineRecord(type, checker);
         const engineObject = (type: ts.Type) =>
             engineHandleKind(checker.getNonNullableType(type)) !== undefined;
@@ -2948,12 +2979,13 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
         const statementHelper = (
             call: IrExpression | undefined,
             caller: IrFunction,
+            awaited: boolean,
         ): IrFunction | undefined =>
-            helperOf(call, caller, records) ??
+            helperOf(call, caller, records, awaited) ??
             (call?.kind === "call" &&
             call.callee.kind === "function" &&
             preparesFromParameters(call.callee.function)
-                ? helperOf(call, caller, () => true)
+                ? helperOf(call, caller, () => true, awaited)
                 : undefined);
         for (const fn of program.functions) {
             rewriteBlocks(fn.body, (statement) => {
@@ -2980,9 +3012,17 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 if (
                     whole &&
                     list &&
-                    list.elements.some((element) =>
-                        statementHelper(unview(element.value), fn),
-                    )
+                    list.elements.some((element) => {
+                        const value = unview(element.value);
+                        return statementHelper(
+                            value,
+                            fn,
+                            awaitedList !== undefined &&
+                                value.kind === "call" &&
+                                value.callee.kind === "function" &&
+                                value.callee.function.async,
+                        );
+                    })
                 ) {
                     const temporaries = list.elements.map((element) => {
                         const value = unview(element.value);
@@ -3044,23 +3084,32 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                             : { kind: "expression", value: results },
                     ];
                 }
-                const call =
+                const value =
                     statement.kind === "expression"
                         ? unview(statement.value)
                         : statement.kind === "declare" && statement.initializer
                           ? unview(statement.initializer)
                           : undefined;
-                const helper = statementHelper(call, fn);
+                const awaited = value?.kind === "await";
+                const call = awaited ? unview(value.value) : value;
+                const helper = statementHelper(call, fn, awaited);
                 if (!helper || call?.kind !== "call") return undefined;
                 const last = returnedLast(helper);
                 const returned = last?.returned;
                 const statements: IrStatement[] = [
                     ...helper.parameters.map(
-                        (parameter, index): IrStatement => ({
-                            kind: "declare",
-                            local: parameter.local,
-                            initializer: call.arguments[index]!.value,
-                        }),
+                        (parameter, index): IrStatement => {
+                            const initializer =
+                                call.arguments[index]?.value ??
+                                parameter.initializer;
+                            return initializer
+                                ? {
+                                      kind: "declare",
+                                      local: parameter.local,
+                                      initializer,
+                                  }
+                                : { kind: "declare", local: parameter.local };
+                        },
                     ),
                     ...(last?.before ?? helper.body.statements),
                     ...(statement.kind === "declare"
@@ -3087,7 +3136,8 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                             : [
                                   [
                                       parameter.local,
-                                      call.arguments[index]!.value.type,
+                                      call.arguments[index]?.value.type ??
+                                          parameter.local.type,
                                   ] as const,
                               ],
                     ),
@@ -3117,6 +3167,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                     if (
                         !helper ||
                         call.kind !== "call" ||
+                        call.arguments.length !== helper.parameters.length ||
                         !only ||
                         only.before.length > 0 ||
                         !engineObject(helper.returnType) ||
@@ -3182,22 +3233,21 @@ function awaitedPromiseAll(
 const MAX_INLINE_PASSES = 8;
 
 /**
- * Whether a helper is one `inlineHelpers` inlines: a synchronous function
- * of the program, no method, its parameters plain, whose body is
- * straight-line (only its last statement a `return`), holds no function
- * and reads no `this`, passing or returning what `carries` answers for.
+ * Whether a helper is one `inlineHelpers` inlines: a function of the
+ * program (an async one where its call is awaited, `helperOf`), no
+ * method, no rest parameter (a default one takes what `passesEach` says),
+ * whose body is straight-line (only its last statement a `return`), holds
+ * no function and reads no `this`, passing or returning what `carries`
+ * answers for.
  */
 function inlinedHelper(
     fn: IrFunction,
     carries: (type: ts.Type) => boolean,
 ): boolean {
     if (
-        fn.async ||
         fn.generator ||
         fn.owner ||
-        fn.parameters.some(
-            (parameter) => parameter.rest || parameter.initializer,
-        ) ||
+        fn.parameters.some((parameter) => parameter.rest) ||
         holdsFunction(fn)
     )
         return false;

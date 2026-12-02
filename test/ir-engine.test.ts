@@ -7804,6 +7804,51 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /\b\w+_label\(/);
 });
 
+test("inlines per call site an awaited async helper returning a record of engine objects, and a helper whose default parameter a call omits", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-async-helper-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext, SceneContext, TransformNode } from "babylon-lite";
+interface Placed { readonly container: AssetContainer; readonly root: TransformNode }
+async function load(engine: EngineContext, url: string): Promise<Placed> {
+    const container = await loadGltf(engine, url);
+    return { container, root: container.entities[0] as TransformNode };
+}
+function place(scene: SceneContext, placed: Placed, x: number, y = 0): void {
+    placed.root.position.set(x, y, 0);
+    addToScene(scene, placed.container);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [a, b] = await Promise.all([load(engine, "a.glb"), load(engine, "b.glb")]);
+    place(scene, a, 1);
+    place(scene, b, 2, 3);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each call its own load and placement: neither helper left.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\b\w+_(?:load|place)\(/);
+});
+
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
