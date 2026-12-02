@@ -328,6 +328,8 @@ import {
     passedArguments,
 } from "./engine.js";
 import { executedUrlReference } from "../compiler/executed-url-function.js";
+import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
+import type { BakedTextureCalls } from "./browser-textures.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
@@ -1962,6 +1964,7 @@ export function engineReach(
     options: IrEntryOptions,
     checker: ts.TypeChecker,
     compilerProgram: ts.Program,
+    bakedTextures: BakedTextureCalls,
 ): EngineReach {
     const unorderedFunctions = new Set<IrFunction>();
     for (;;) {
@@ -1976,6 +1979,7 @@ export function engineReach(
                 compilerProgram,
                 unorderedFunctions,
                 mixed,
+                bakedTextures,
             ),
         );
         if (mixed.length === 0) {
@@ -1996,6 +2000,7 @@ function reachOnce(
     compilerProgram: ts.Program,
     unorderedFunctions: ReadonlySet<IrFunction>,
     mixed: IrFunction[],
+    bakedTextures: BakedTextureCalls,
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -4164,9 +4169,47 @@ function reachOnce(
             ]);
             return `[&](auto&& scene) { return bbl::ir::hold_environment(scene, ${load}); }(${
                 scene?.cpp ??
-                refuse(environment.call.node, "loadEnvironment takes its scene.")
+                refuse(
+                    environment.call.node,
+                    "loadEnvironment takes its scene.",
+                )
             })`;
         });
+    };
+    /**
+     * A browser texture producer's texture (`bakeBrowserTextureCalls`),
+     * packaged and made as the entry compiler binds it
+     * (`bakedTextureCreation`).
+     */
+    const bakedTexture = (call: IrExpression): Reached => {
+        const texture =
+            bakedTextures.textures.get(call) ??
+            refuse(call.node, "A browser texture the IR did not bake.");
+        const creation = bakedTextureCreation(
+            texture,
+            assetRegistry,
+            (message) => refuse(call.node, message),
+        );
+        reachFeature(creation.feature, call.node);
+        preparedCalls.set(call, (_engine, [engine]) =>
+            creation.cpp(
+                engine?.cpp ??
+                    refuse(
+                        call.node,
+                        "A baked browser texture takes its engine.",
+                    ),
+            ),
+        );
+        return creation.pixels
+            ? {
+                  kind: "texture",
+                  storage: "pixels",
+                  pixels: {
+                      ...creation.pixels,
+                      asset: stringLiteral(creation.pixels.asset),
+                  },
+              }
+            : { kind: "texture", storage: "file" };
     };
     const operation = (
         name: string,
@@ -4174,6 +4217,7 @@ function reachOnce(
         args: readonly (Reached | undefined)[],
         atRunTime = false,
     ): Reached | undefined => {
+        if (name === "bakedBrowserTexture") return bakedTexture(call);
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
         // A group operation on a property group runs the property one in
@@ -14322,7 +14366,7 @@ function reachOnce(
                     jsDataReached: false,
                     fileReaderReached: false,
                     jsRandomReached,
-                    browserTextureFunctions: new Set(),
+                    browserTextureFunctions: new Set(bakedTextures.producers),
                     executedVideoFunctions: new Set(),
                     canvasReadbackFunctions: new Set(),
                     defaultRenderTaskAdapted: false,

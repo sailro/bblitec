@@ -72,7 +72,7 @@ export interface BrowserTextureFunctionShape {
     returns: "value" | "record";
 }
 /** One texture the executed function handed a pinned factory. */
-type BakedBrowserTexture =
+export type BakedBrowserTexture =
     | {
           factory: "createTexture2DFromPixels";
           /** Raw RGBA8, exactly as the call passed it. */
@@ -90,7 +90,7 @@ type BakedBrowserTexture =
       };
 
 /** What one executed function produced: its textures and what it returned. */
-interface BrowserTextureBake {
+export interface BrowserTextureBake {
     textures: readonly BakedBrowserTexture[];
     result:
         | { kind: "texture"; index: number }
@@ -937,7 +937,8 @@ const producerShapes = new EmissionWeakMap<
     BrowserTextureFunctionShape | null
 >();
 
-function cachedBrowserTextureFunctionShape(
+/** `browserTextureFunctionShape`, once per declaration. */
+export function cachedBrowserTextureFunctionShape(
     checker: ts.TypeChecker,
     declaration: ts.Node,
 ): BrowserTextureFunctionShape | undefined {
@@ -1022,61 +1023,32 @@ function bindBakedTexture(
 ): Value {
     const label = `${shape.name}_texture_${index}`;
     const cppName = context.allocateTemporaryCppName(label);
-    if (texture.factory === "createTexture2DFromPixels") {
-        const asset = context.assetRegistry.registerAsset(
-            `data:application/octet-stream;base64,${Buffer.from(
-                texture.pixels,
-            ).toString("base64")}`,
-            "pixels",
-        );
-        const options = pixelsTextureOptionsCpp(texture.options, (message) =>
-            context.fail(call, message),
-        );
-        context.reachFeature("texture:pixels", call);
-        context.emit({
-            kind: "declaration",
-            type: "const bbl::PixelsTexture",
-            name: cppName,
-            initializer:
-                `bbl::create_texture_2d_from_pixels(` +
-                `${engineCpp}, ${assetPathCpp(asset.output)}, ` +
-                `${doubleLiteral(texture.width)}, ${doubleLiteral(texture.height)}` +
-                `${options ? `, ${options}` : ""})`,
-        });
+    const creation = bakedTextureCreation(
+        texture,
+        context.assetRegistry,
+        (message) => context.fail(call, message),
+    );
+    context.reachFeature(creation.feature, call);
+    context.emit({
+        kind: "declaration",
+        type: creation.pixels ? "const bbl::PixelsTexture" : "const auto",
+        name: cppName,
+        initializer: creation.cpp(engineCpp),
+    });
+    if (creation.pixels)
         return {
             kind: "texture",
             textureStorage: "pixels",
             cpp: cppName,
             engineCpp,
             nativeBinding: true,
-            textureWidth: texture.width,
-            textureHeight: texture.height,
+            textureWidth: creation.pixels.width,
+            textureHeight: creation.pixels.height,
             pixelsTexture: {
-                source: asset.source,
-                asset: context.cppString(asset.output),
-                width: texture.width,
-                height: texture.height,
-                options: texture.options,
+                ...creation.pixels,
+                asset: context.cppString(creation.pixels.asset),
             },
         };
-    }
-    const asset = context.assetRegistry.registerAsset(
-        `data:${texture.mediaType};base64,${Buffer.from(texture.image).toString(
-            "base64",
-        )}`,
-        "texture",
-    );
-    const upload = loadTexture2DUploadCpp(texture.options, (message) =>
-        context.fail(call, message),
-    );
-    const dimensions = pngDimensions(texture.image);
-    context.reachFeature("texture:file", call);
-    context.emit({
-        kind: "declaration",
-        type: "const auto",
-        name: cppName,
-        initializer: `bbl::load_file_texture(${engineCpp}, ${assetPathCpp(asset.output)}, ${upload.sampler}, ${upload.invertY ? "true" : "false"}, ${upload.srgb ? "true" : "false"}, ${upload.premultiplyAlpha ? "true" : "false"})`,
-    });
     return {
         kind: "texture",
         textureStorage: "file",
@@ -1086,12 +1058,79 @@ function bindBakedTexture(
         cpp: cppName,
         engineCpp,
         nativeBinding: true,
-        ...(dimensions
+        ...(creation.dimensions
             ? {
-                  textureWidth: dimensions.width,
-                  textureHeight: dimensions.height,
+                  textureWidth: creation.dimensions.width,
+                  textureHeight: creation.dimensions.height,
               }
             : {}),
         textureFile: {},
+    };
+}
+
+/**
+ * One baked texture's creation, as both compilers make it: its packaged
+ * asset, the feature it reaches and the native call making it on an
+ * engine (`cpp`); a pixels texture's source and size (`pixels`, its
+ * `asset` the packaged output name), a file's PNG size where it has one.
+ */
+export function bakedTextureCreation(
+    texture: BakedBrowserTexture,
+    assets: {
+        registerAsset(
+            source: string,
+            kind: "pixels" | "texture",
+        ): { readonly source: string; readonly output: string };
+    },
+    fail: (message: string) => never,
+): {
+    readonly feature: "texture:pixels" | "texture:file";
+    readonly cpp: (engine: string) => string;
+    readonly pixels?: {
+        readonly source: string;
+        readonly asset: string;
+        readonly width: number;
+        readonly height: number;
+        readonly options: Record<string, string>;
+    };
+    readonly dimensions?: { readonly width: number; readonly height: number };
+} {
+    if (texture.factory === "createTexture2DFromPixels") {
+        const asset = assets.registerAsset(
+            `data:application/octet-stream;base64,${Buffer.from(
+                texture.pixels,
+            ).toString("base64")}`,
+            "pixels",
+        );
+        const options = pixelsTextureOptionsCpp(texture.options, fail);
+        return {
+            feature: "texture:pixels",
+            cpp: (engine) =>
+                `bbl::create_texture_2d_from_pixels(` +
+                `${engine}, ${assetPathCpp(asset.output)}, ` +
+                `${doubleLiteral(texture.width)}, ${doubleLiteral(texture.height)}` +
+                `${options ? `, ${options}` : ""})`,
+            pixels: {
+                source: asset.source,
+                asset: asset.output,
+                width: texture.width,
+                height: texture.height,
+                options: texture.options,
+            },
+        };
+    }
+    const asset = assets.registerAsset(
+        `data:${texture.mediaType};base64,${Buffer.from(texture.image).toString(
+            "base64",
+        )}`,
+        "texture",
+    );
+    const upload = loadTexture2DUploadCpp(texture.options, fail);
+    const dimensions = pngDimensions(texture.image);
+    return {
+        feature: "texture:file",
+        cpp: (engine) =>
+            `bbl::load_file_texture(${engine}, ${assetPathCpp(asset.output)}, ${upload.sampler}, ${upload.invertY ? "true" : "false"}, ${upload.srgb ? "true" : "false"}, ${upload.premultiplyAlpha ? "true" : "false"})`,
+        ...(dimensions ? { dimensions } : {}),
     };
 }

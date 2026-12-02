@@ -6803,6 +6803,55 @@ void main();
     buildIrNative(t, "property-group-record", cpp, manifest.features);
 });
 
+test("bakes a bounded browser texture producer's textures as the entry compiler packages them", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { createFaceMaterialThroughParameter, createTilePair } from "./fixtures/browser-texture/tiles.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const tiles = await createTilePair(engine);
+    const box = createBox(engine, { size: 1 });
+    box.material = createFaceMaterialThroughParameter(engine);
+    addToScene(scene, box);
+    const floor = createBox(engine, { size: 2 });
+    const tile = createStandardMaterial();
+    tile.diffuseTexture = tiles.baseColor;
+    floor.material = tile;
+    addToScene(scene, floor);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: resolve("test/browser-texture-ir.ts") },
+    );
+    // The record's two textures, the browser's PNGs; the face, its pixels.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    assert.match(
+        cpp,
+        /bbl::create_texture_2d_from_pixels\([^;]*bbl::asset_path\("[^"]+\.rgba"\), 2\.0, 2\.0, bbl::PixelsTextureOptions\{/,
+    );
+    assert.match(cpp, /bbl::set_standard_diffuse_pixels_texture\(/);
+    // The producers run at generation only: no canvas of theirs is drawn.
+    assert.doesNotMatch(cpp, /ui_canvas|offscreen/i);
+    assert.deepEqual(manifest.assets.map((asset) => asset.kind).sort(), [
+        "pixels",
+        "texture",
+        "texture",
+    ]);
+    assert.ok(
+        manifest.adaptations.some(
+            (adaptation) =>
+                adaptation.id === "browser-produced-textures" &&
+                adaptation.sourceSemantics.includes("makeFaceTexture"),
+        ),
+    );
+    buildIrNative(t, "browser-texture-producers", cpp, manifest.features);
+});
+
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";

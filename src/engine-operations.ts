@@ -9278,6 +9278,21 @@ export const ENGINE_OPERATIONS = operations({
      * names it: the engine stage rewrites the push to this operation
      * (`spriteRendererHookPushes`), as the entry compiler recognizes it.
      */
+    /**
+     * A bounded browser texture producer's texture
+     * (`browserTextureFunctionShape`): no export names it; the IR rewrites
+     * each producer call to one call per texture it returns
+     * (`bakeBrowserTextureCalls`), which the engine reach spells as the
+     * entry compiler binds it (`bakedTextureCreation`).
+     */
+    bakedBrowserTexture: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
     spriteRendererBeforeUpdate: {
         features: [],
         parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
