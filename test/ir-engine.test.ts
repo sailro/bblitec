@@ -11638,8 +11638,9 @@ export {};
         assert.match(dump, pattern);
     assert.ok(ir.functions.some((fn) => fn.name === "demoAssetUrl"));
     // Where every call folds, no call reaches the helper: it is absorbed, so
-    // emission spells none of its body (`new URL`).
-    const { cpp } = compileIrSource(
+    // emission spells none of its body (`new URL`), and neither its row's
+    // feature nor its header is reached.
+    const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 
 function demoAssetUrl(path: string, moduleUrl: string): string {
@@ -11664,6 +11665,8 @@ export {};
     );
     assert.ok(cpp.includes('"/models/ship.glb"'), cpp);
     assert.ok(!cpp.includes("demoAssetUrl"), cpp);
+    assert.ok(!cpp.includes("bblite/ir_web.hpp"), cpp);
+    assert.ok(!manifest.features.includes("platform:web-objects"));
 });
 
 test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {

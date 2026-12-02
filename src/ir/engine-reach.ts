@@ -12695,6 +12695,16 @@ function reachOnce(
     let fetchAlternatives:
         | ((expression: IrExpression) => readonly string[] | undefined)
         | undefined;
+    /**
+     * Each library operation's call, construction or read, by its function:
+     * its row's features are reached where a run reaches the function, not
+     * in one only generation runs (`absorbedFunctions`).
+     */
+    const intrinsicDemands: {
+        readonly fn: IrFunction;
+        readonly expression: IrExpression;
+        readonly name: string | undefined;
+    }[] = [];
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -12798,24 +12808,8 @@ function reachOnce(
                         },
                         () => undefined,
                     );
-                // A refusal of one call's features is that call's.
-                refusalUnit(
-                    expression.node,
-                    () => {
-                        for (const feature of (name !== undefined &&
-                            INTRINSIC_FEATURES.get(name)) ||
-                            [])
-                            reachFeature(feature, expression.node);
-                        if (name !== undefined && expression.kind === "call")
-                            for (const feature of intrinsicCallFeatures(
-                                name,
-                                expression.arguments,
-                                checker,
-                            ))
-                                reachFeature(feature, expression.node);
-                    },
-                    () => undefined,
-                );
+                // Reached once absorption is known (`intrinsicDemands`).
+                intrinsicDemands.push({ fn, expression, name });
             },
             (statement) => {
                 if (statement.kind === "expression") {
@@ -13270,6 +13264,28 @@ function reachOnce(
             call.node,
             "A processed area-light image other than stored to a light's emissionTexture is not spelled yet.",
         );
+    const absorbed = absorbedFunctions(program, [
+        ...prepared.keys(),
+        ...consumedOptions,
+    ]);
+    for (const { fn, expression, name } of intrinsicDemands)
+        if (name !== undefined && !absorbed.has(fn))
+            // A refusal of one call's features is that call's.
+            refusalUnit(
+                expression.node,
+                () => {
+                    for (const feature of INTRINSIC_FEATURES.get(name) ?? [])
+                        reachFeature(feature, expression.node);
+                    if (expression.kind === "call")
+                        for (const feature of intrinsicCallFeatures(
+                            name,
+                            expression.arguments,
+                            checker,
+                        ))
+                            reachFeature(feature, expression.node);
+                },
+                () => undefined,
+            );
     // An ungated realm program the entry compiler runs as a plain engine
     // program (no operation of its own needs an application realm) would
     // capture the window's first frame, before its entry draws.
