@@ -1066,7 +1066,7 @@ export class HandleCollections {
         if (key !== undefined) this.meshWalkIdentities.set(key, index);
         return {
             ...target,
-            containerCpp: `bbl::asset_mesh_walk(${target.engineCpp}, ${owner.cpp}, ${index})`,
+            containerCpp: assetMeshWalkCpp(target.engineCpp, owner.cpp, index),
         };
     }
 
@@ -1075,15 +1075,8 @@ export class HandleCollections {
         asset: CompileAsset,
         node: ts.Node,
     ): void {
-        if (asset.kind === "gltf") {
-            return;
-        }
-        if (asset.kind !== "babylon") {
-            this.context.fail(
-                node,
-                `Flattening a container's entities is lowered for a glTF or .babylon document, whose loader records every renderable it creates; '${asset.output}' is neither.`,
-            );
-        }
+        const refusal = loaderFlattenedContainerRefusal(asset);
+        if (refusal) this.context.fail(node, refusal);
     }
 
     /**
@@ -3675,6 +3668,27 @@ export function recursiveMeshFlattenFill(
     return walk && isRecursiveMeshFlattenVisitor(walk, resolve, checker)
         ? { loop, entities, visit }
         : undefined;
+}
+
+/** A packaged walk's meshes of a container (`demandMeshWalk`), in its order. */
+export function assetMeshWalkCpp(
+    engine: string,
+    asset: string,
+    walk: number,
+): string {
+    return `bbl::asset_mesh_walk(${engine}, ${asset}, ${walk})`;
+}
+
+/**
+ * Why a container's entities do not flatten into a packaged walk: only a
+ * glTF or .babylon loader records every renderable it creates.
+ */
+export function loaderFlattenedContainerRefusal(
+    asset: CompileAsset,
+): string | undefined {
+    return asset.kind === "gltf" || asset.kind === "babylon"
+        ? undefined
+        : `Flattening a container's entities is lowered for a glTF or .babylon document, whose loader records every renderable it creates; '${asset.output}' is neither.`;
 }
 
 /**
