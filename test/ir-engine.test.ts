@@ -7347,7 +7347,7 @@ main().catch(console.error);
     );
 });
 
-test("walks a forEach callback over a literal list per element in run order, its switch settled by the element", () => {
+test("unrolls a forEach callback over a literal list per element, its switch settled and its return ending the element", () => {
     const source = (list: string) => `import HavokPhysics from "@babylonjs/havok";
 import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createPhysicsViewer, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, showPhysicsBody, startEngine } from "babylon-lite";
 import type { PhysicsViewer, PhysicsWorld, Mesh } from "babylon-lite";
@@ -7387,12 +7387,22 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    // Each element's walk shows its body in run order, its early return
-    // ending that element's call, the switch settled by its kind.
+    // One block per element, in run order: each its own box at its size
+    // (the switch settled by its kind, plus its index), the third ending
+    // at its return before it shows a body.
     const { cpp } = compileIrSource(
         source("[{ kind: 1 }, { kind: 2 }, { kind: 3 }]"),
         { fileName: "for-each.ts" },
     );
+    assert.doesNotMatch(cpp, /for_each|forEach/);
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 3);
+    for (const [kind, index] of [
+        [1, 0],
+        [2, 1],
+        [3, 2],
+    ])
+        assert.match(cpp, new RegExp(`\\(\\w+_sized\\(${kind}\\.0\\) \\+ ${index}\\.0\\)`));
+    assert.equal(cpp.match(/static_cast<void>\(\w+_show\(/g)?.length, 2);
     assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
     // A list the program may change is walked out of run order, where the
     // shown body refuses.
