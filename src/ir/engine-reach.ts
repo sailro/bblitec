@@ -129,6 +129,8 @@ import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { featureRequiresApplicationRealm } from "../feature-activation.js";
 import {
+    packagedAssetLookupCpp,
+    packagedAssetTableCpp,
     packagedFetchCandidate,
     packagedFetchCpp,
 } from "../compiler/static-fetch.js";
@@ -3604,6 +3606,23 @@ function reachOnce(
         const read = member === undefined ? literalRead(value) : undefined;
         return member ?? (read && pinnedEnumArgument(read, enumName));
     };
+    /** The strings an expression may be (`stringAlternatives`), made once. */
+    let alternatives: ReturnType<typeof stringAlternatives> | undefined;
+    const stringsOf = (expression: IrExpression) =>
+        (alternatives ??= stringAlternatives(program))(expression);
+    /**
+     * The packaged URLs a texture load's URL selects among at run time: the
+     * strings it may be (`stringsOf`), where generation knows no one on
+     * every path. Undefined for a URL generation knows, or one it does not
+     * know among.
+     */
+    const selectedUrls = (
+        url: IrExpression | undefined,
+    ): readonly string[] | undefined =>
+        url &&
+        typeof withoutPathValues(() => generationValue(url)) !== "string"
+            ? stringsOf(url)
+            : undefined;
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
         const known = value && generationValue(value);
@@ -7206,24 +7225,60 @@ function reachOnce(
                     });
                     return undefined;
                 }
-                const { value, url } = knownString(call, 1, name);
-                const asset = assetRegistry.registerAsset(url, "texture");
+                // A URL the run selects among packaged files (`selectedUrls`),
+                // each packaged: the load the same on every path, over the
+                // run's URL (the entry compiler's `compileDynamicPackagedAsset`).
+                const urls = selectedUrls(argument(call, 1));
+                const known = urls ? undefined : knownString(call, 1, name);
+                const asset =
+                    known && assetRegistry.registerAsset(known.url, "texture");
                 const { settings, loaderOptions } = texture2DSettings(
                     argument(call, 2),
                     call.node,
                 );
-                prepared.set(
-                    value,
-                    texture2DLoadSpelling(assetPathCpp(asset.output), settings),
-                );
+                if (urls) {
+                    const table = packagedAssetTableCpp(
+                        urls.map((url) => ({
+                            key: url,
+                            output: assetRegistry.registerAsset(url, "texture")
+                                .output,
+                        })),
+                        stringLiteral,
+                    );
+                    preparedCalls.set(call, (engine, operands) =>
+                        reached.spell(engine, [
+                            engine,
+                            texture2DLoadSpelling(
+                                packagedAssetLookupCpp(
+                                    table,
+                                    spelledOperand(call, name, operands)(
+                                        1,
+                                    ).text?.() ??
+                                        refuse(
+                                            call.node,
+                                            "loadTexture2D's URL is a string here.",
+                                        ),
+                                ),
+                                settings,
+                            ),
+                        ]),
+                    );
+                } else if (known && asset)
+                    prepared.set(
+                        known.value,
+                        texture2DLoadSpelling(
+                            assetPathCpp(asset.output),
+                            settings,
+                        ),
+                    );
                 const loaded: Reached = {
                     kind: "texture",
                     storage: "file",
-                    ...(loaderOptions
+                    ...(known && asset && loaderOptions
                         ? {
                               load: {
-                                  source: url.startsWith("data:")
-                                      ? url
+                                  source: known.url.startsWith("data:")
+                                      ? known.url
                                       : asset.source,
                                   loaderOptions,
                               },
@@ -12445,6 +12500,10 @@ function reachOnce(
             name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
         if (
             recordsNothingPerCall(operation) ||
+            // A texture load the run selects among packaged files records
+            // the same candidates at every call (`selectedUrls`).
+            (name === "loadTexture2D" &&
+                selectedUrls(argument(call, 1)) !== undefined) ||
             // A mesh a task draws with its own material records nothing:
             // only a material override does (`addMeshToTask`).
             (name === "addMeshToTask" && argument(call, 2) === undefined) ||
@@ -12847,10 +12906,6 @@ function reachOnce(
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
     const childrenAliases = new Map<IrLocal, IrExpression>();
-    /** The strings a fetch's URL may be (`stringAlternatives`), made once. */
-    let fetchAlternatives:
-        | ((expression: IrExpression) => readonly string[] | undefined)
-        | undefined;
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -12923,10 +12978,7 @@ function reachOnce(
                         () => {
                             const [url] = expression.arguments;
                             const urls =
-                                url &&
-                                !url.spread &&
-                                (fetchAlternatives ??=
-                                    stringAlternatives(program))(url.value);
+                                url && !url.spread && stringsOf(url.value);
                             if (!urls)
                                 return refuse(
                                     expression.node,
@@ -13132,7 +13184,6 @@ function reachOnce(
     // as the entry compiler lowers it (`UiStyleLowering`): the element held
     // in a local from its creation, which its text's stores name.
     const heldCreations = new Set<IrExpression>();
-    let alternativesOf: ReturnType<typeof stringAlternatives> | undefined;
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -13210,8 +13261,7 @@ function reachOnce(
                 expression.target.name === "cssText" &&
                 expression.operator === undefined
             ) {
-                const sources = (alternativesOf ??=
-                    stringAlternatives(program))(expression.value);
+                const sources = stringsOf(expression.value);
                 if (sources)
                     storeSpellings.set(expression, {
                         kind: "lowered-alternatives",

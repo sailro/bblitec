@@ -7804,6 +7804,44 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /\b\w+_label\(/);
 });
 
+test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+const ASSETS = {
+    stone: { color: "https://example.com/stone.png" },
+    wall: { color: "https://example.com/wall.png" },
+} as const;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const load = (asset: keyof typeof ASSETS) => {
+        const urls = ASSETS[asset];
+        return Promise.all([loadTexture2D(engine, urls.color, { srgb: false })]);
+    };
+    const [color] = await load("stone");
+    const material = createStandardMaterial();
+    material.diffuseTexture = color;
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    canvas.addEventListener("pointerdown", (event) => {
+        void load(event.button === 0 ? "stone" : "wall");
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "selected-textures.ts" },
+    );
+    // One load, its URL looked up among both packaged files at run time.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 1);
+    assert.match(cpp, /for \(const auto& \[source, output\] : std::array<std::pair<std::string_view, std::string_view>, 2>\{\{\{"https:\/\/example\.com\/stone\.png", "[^"]+"\}, \{"https:\/\/example\.com\/wall\.png", "[^"]+"\}\}\}\)/);
+});
+
 test("inlines per call site the helpers that carry records of engine objects, and a record's field calls of a material helper", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
