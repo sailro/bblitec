@@ -1,6 +1,7 @@
 import { EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { declaredSymbol, resolvedSymbol } from "./symbols.js";
+import { NATIVE_NODE_PARTICLES } from "./particle-buffer.js";
 // `Math.random = <arrow>`: the deterministic seed a scene installs before
 // stepping a node-particle simulation.
 //
@@ -257,17 +258,14 @@ export function emitDeterministicRandomInstall(
                 (set) => !set.native,
             )
         ) {
-            context.fail(
-                expression,
-                "A Math.random override cannot span native and generation-only particle systems.",
-            );
+            context.fail(expression, NATIVE_NODE_PARTICLES.randomSpan);
         }
         const saved = ts.isIdentifier(expression.right)
             ? context.bindings.lookup(expression.right)
             : undefined;
         const callback =
             saved?.kind === "js-random"
-                ? saved.cpp || "bbl::js::Callback<double()>{}"
+                ? saved.cpp || undefined
                 : context.compileForDataSink(expression.right, {
                       kind: "function",
                       parameters: [],
@@ -275,7 +273,7 @@ export function emitDeterministicRandomInstall(
                   });
         context.emit({
             kind: "expression",
-            code: `bbl::js::set_random_override(${callback});`,
+            code: `${NATIVE_NODE_PARTICLES.randomOverrideCpp(callback)};`,
         });
         return true;
     }

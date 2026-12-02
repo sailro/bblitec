@@ -458,6 +458,8 @@ function engineOriginated(
         taskTexture: (object, site) =>
             engine(() => emission.taskTexture(object, site)),
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
+        nativeParticleStore: (site, value) =>
+            engine(() => emission.nativeParticleStore(site, value)),
         styleAttribute: (call) => emission.styleAttribute(call),
         markupQuery: (call) => emission.markupQuery(call),
         packagedFetch: (call) => emission.packagedFetch(call),
@@ -590,6 +592,14 @@ function engineProgram(
                 // (`bbl::ir::render_task_gpu_timings`).
                 ...(callsEngineOperation(lowered.ir, "getRenderTaskGpuTimings")
                     ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
+                    : []),
+                // A native node-particle set's provider callback
+                // (`bbl::ir::f32_array_callback`).
+                ...(callsEngineOperation(
+                    lowered.ir,
+                    "withNodeParticleEmitterProvider",
+                )
+                    ? ["#include <bblite/ir_node_particles.hpp>"]
                     : []),
                 // The frame-graph contexts the engine holds
                 // (`bbl::ir::held_frame_graph_context`).

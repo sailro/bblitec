@@ -147,6 +147,7 @@ import {
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
 } from "../engine-operations.js";
+import { NATIVE_NODE_PARTICLES } from "../compiler/particle-buffer.js";
 import {
     eventParameterUse,
     eventReaderRefusal,
@@ -191,6 +192,16 @@ import { hasEffects } from "./effects.js";
 export interface EngineEmission {
     /** The native type of a handle representation (`bbl::MeshHandle`). */
     handleType(handle: EngineObjectKind): string;
+    /**
+     * A run-time store of a native node-particle set's program the engine
+     * reach recorded: a system's scalar (`native-particle-scalar`), named
+     * by its indices, or `Math.random`'s override (`random-override`);
+     * undefined for another store.
+     */
+    nativeParticleStore(
+        site: IrExpression,
+        value: () => EngineOperand,
+    ): string | undefined;
     /**
      * An engine operation's call, its operands spelled; undefined when
      * `name` (`createSphere`) is no engine operation the IR spells.
@@ -979,6 +990,28 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
+        },
+        nativeParticleStore: (site, value) => {
+            const spelling = options.storeSpellings.get(site);
+            if (spelling?.kind === "random-override") {
+                const operand = spelling.restore ? undefined : value();
+                return `${NATIVE_NODE_PARTICLES.randomOverrideCpp(
+                    operand &&
+                        `bbl::ir::random_callback(${operand.boxed?.() ?? operand.cpp})`,
+                )};`;
+            }
+            return spelling?.kind === "native-particle-scalar"
+                ? `${NATIVE_NODE_PARTICLES.scalarCpp(
+                      spelling.set,
+                      spelling.system,
+                      spelling.name,
+                      spellArgument(
+                          { kind: "number", precision: "double" },
+                          value(),
+                          spelling.name,
+                      ),
+                  )};`
+                : undefined;
         },
         write: (object, name, value, site, operator) => {
             const node = site.node;

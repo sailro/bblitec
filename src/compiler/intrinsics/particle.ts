@@ -18,7 +18,10 @@ import { createHash } from "node:crypto";
 import ts from "typescript";
 import { staticBooleanOf } from "../values/model.js";
 import { argumentAt, notJson } from "../syntax.js";
-import { requireParticleBakeWritable } from "../particle-buffer.js";
+import {
+    NATIVE_NODE_PARTICLES,
+    requireParticleBakeWritable,
+} from "../particle-buffer.js";
 import {
     staticGraphDocument,
     type ExecutedModuleReferenceContext,
@@ -654,13 +657,16 @@ export const PARTICLE_REGISTRATION_FEATURES = [
 /**
  * `registerNodeParticleSet`: one registration per set, the bake carrying
  * one state per system; its request index, which the native registration
- * names (`particleRegistrationCpp`).
+ * names (`particleRegistrationCpp`). A native set's registration in an
+ * arm of an `if` whose other arm registers it too (`alternative`) is a
+ * request of its own: the two never run together.
  */
 export function recordParticleRegistration(
     context: ParticleBakeContext,
     set: number,
     autoStart: boolean,
     node: ts.Node,
+    alternative = false,
 ): number {
     const program = context.sceneManifest.reachedNodeParticles;
     if (program.sets[set]?.native && context.isRuntimeResourceConstruction())
@@ -668,7 +674,10 @@ export function recordParticleRegistration(
             node,
             "A provider-backed particle set must be registered before recurring frame callbacks; repeated registration creates additional billboards and callbacks.",
         );
-    if (program.registrations.some((entry) => entry.set === set))
+    if (
+        !(alternative && program.sets[set]?.native) &&
+        program.registrations.some((entry) => entry.set === set)
+    )
         context.fail(
             node,
             "This node-particle set is already registered; the bake carries one state per system.",
@@ -841,20 +850,14 @@ export function compileParticleIntrinsic(
             context.expectArgumentCount(call, 1, 2);
             context.sceneManifest.reachedNodeParticles.nativeProvider = true;
             if (context.isRuntimeResourceConstruction()) {
-                context.fail(
-                    call,
-                    "A native emitter provider must be constructed before recurring frame callbacks; its set has one native identity.",
-                );
+                context.fail(call, NATIVE_NODE_PARTICLES.providerOrder);
             }
             if (
                 context.sceneManifest.reachedNodeParticles.steps.some(
                     (step) => step.op === "random",
                 )
             ) {
-                context.fail(
-                    call,
-                    "A native emitter provider cannot follow a generation-only Math.random override.",
-                );
+                context.fail(call, NATIVE_NODE_PARTICLES.providerAfterRandom);
             }
             const callback = context.compileForDataSink(argumentAt(call, 0), {
                 kind: "function",
@@ -876,7 +879,7 @@ export function compileParticleIntrinsic(
                 kind: "declaration",
                 type: "const auto",
                 name: initialMatrixCpp,
-                initializer: `bbl::upstream::sample_node_particle_emitter(${callbackCpp})`,
+                initializer: NATIVE_NODE_PARTICLES.sampleCpp(callbackCpp),
             });
             context.reachFeature("particle:node", call);
             const options = buildOptions(context, call.arguments[1]);
@@ -965,10 +968,7 @@ export function compileParticleIntrinsic(
                 textureBaseUrl = options.textureBaseUrl;
             }
             if (provider && context.isRuntimeResourceConstruction()) {
-                context.fail(
-                    call,
-                    "A provider-backed particle set must be built before recurring frame callbacks; each build needs its own native identity.",
-                );
+                context.fail(call, NATIVE_NODE_PARTICLES.buildOrder);
             }
             requireOneParticleKind(context, !!provider, call);
             // A flow-map graph derives its view-projection from the
@@ -999,7 +999,7 @@ export function compileParticleIntrinsic(
                 context.reachJsRandom();
                 context.emit({
                     kind: "expression",
-                    code: `bbl::upstream::initialize_native_node_particle_set(${context.sceneManifest.reachedNodeParticles.sets.length - 1}, ${provider.callbackCpp}, ${provider.initialMatrixCpp});`,
+                    code: `${NATIVE_NODE_PARTICLES.initializeCpp(context.sceneManifest.reachedNodeParticles.sets.length - 1, provider.callbackCpp, provider.initialMatrixCpp)};`,
                 });
             }
             return {
@@ -1018,7 +1018,11 @@ export function compileParticleIntrinsic(
             if (context.sceneManifest.reachedNodeParticles.sets[set]?.native) {
                 return {
                     kind: "void",
-                    cpp: `bbl::upstream::${importedName === "startParticleSystem" ? "start" : "stop"}_native_node_particle_system(${set}, ${system})`,
+                    cpp: NATIVE_NODE_PARTICLES.lifecycleCpp(
+                        set,
+                        system,
+                        importedName === "startParticleSystem",
+                    ),
                 };
             }
             recordParticleStep(
@@ -1044,7 +1048,11 @@ export function compileParticleIntrinsic(
             if (context.sceneManifest.reachedNodeParticles.sets[set]?.native) {
                 return {
                     kind: "void",
-                    cpp: `bbl::upstream::animate_native_node_particle_system(${set}, ${system}, ${context.compileNumber(argumentAt(call, 1), "double")})`,
+                    cpp: NATIVE_NODE_PARTICLES.animateCpp(
+                        set,
+                        system,
+                        context.compileNumber(argumentAt(call, 1), "double"),
+                    ),
                 };
             }
             const ratio = compileStaticNumber(

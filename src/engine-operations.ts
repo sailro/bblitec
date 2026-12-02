@@ -6165,6 +6165,19 @@ export const ENGINE_OPERATIONS = operations({
      * generation consumes spells nothing (the engine reach erases it).
      */
     parseNodeParticleSource: generationStep(1),
+    /**
+     * A native set's emitter provider (the engine reach's): its function
+     * value, which the build it is passed to samples
+     * (`bbl::ir::f32_array_callback`); its options are the build's.
+     */
+    withNodeParticleEmitterProvider: {
+        features: ["particle:node"],
+        parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
     buildNodeParticleSetWithFlowMaps: generationStep(4, 3),
