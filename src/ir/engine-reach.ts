@@ -12481,13 +12481,21 @@ function reachOnce(
                         const literal =
                             value.callee.kind === "value" &&
                             unview(value.callee.value).kind === "closure";
+                        // One returning an engine object it makes (a mesh
+                        // helper's) is followed too: each call's object is
+                        // one its caller may store on.
+                        const makesObject =
+                            !fn.async &&
+                            !fn.returnType.isUnion() &&
+                            engineHandleKind(fn.returnType) !== undefined;
                         if (
                             !literal &&
                             !calledOnce(fn) &&
                             (unorderedFunctions.has(fn) ||
                                 (referenced.has(fn) &&
                                     !calledDirectly.has(fn)) ||
-                                !needsRunOrder(fn.body, parametersOf(fn)))
+                                (!makesObject &&
+                                    !needsRunOrder(fn.body, parametersOf(fn))))
                         )
                             return bindAtRunTime(fn, args);
                         followedCalls.add(value);
@@ -12546,9 +12554,17 @@ function reachOnce(
             // a conditional does: whether the right one runs, and which
             // is the value. One the run settles walks out of run order.
             case "logical": {
+                // A local holding an object the reach knows (a followed
+                // call's parameter bound to its argument's) is never null.
+                const leftRead = unview(value.left);
+                const leftHeld =
+                    leftRead.kind === "local" &&
+                    !leftRead.local.reassigned &&
+                    values.has(leftRead.local);
                 const leftOnly =
                     value.operator === "??"
-                        ? settledNullish(value.left, accessorReads) === false
+                        ? leftHeld ||
+                          settledNullish(value.left, accessorReads) === false
                         : settledTest(value.left, accessorReads) ===
                           (value.operator === "||");
                 const rightToo =
@@ -14075,8 +14091,8 @@ function reachOnce(
             }
             if (reached) values.set(parameter.local, reached);
             else values.delete(parameter.local);
+            // An absent argument's parameter is undefined on this path.
             if (
-                argument &&
                 !parameter.rest &&
                 !parameter.initializer &&
                 !parameter.local.reassigned &&
@@ -18830,6 +18846,15 @@ function writesCameraType(expression: IrExpression): boolean {
     return false;
 }
 
+/** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
+function engineStore(expression: IrExpression): boolean {
+    return (
+        expression.kind === "assign" &&
+        expression.target.kind === "property" &&
+        engineHandleKind(unview(expression.target.object).type) !== undefined
+    );
+}
+
 /**
  * A store whose place in run order the engine's state reads: a mesh's id
  * or a light's include set, which join when the set is stored
@@ -18837,11 +18862,11 @@ function writesCameraType(expression: IrExpression): boolean {
  */
 function joinedStore(expression: IrExpression): boolean {
     return (
+        engineStore(expression) &&
         expression.kind === "assign" &&
         expression.target.kind === "property" &&
         (expression.target.name === "id" ||
-            expression.target.name === "includedOnlyMeshIds") &&
-        engineHandleKind(unview(expression.target.object).type) !== undefined
+            expression.target.name === "includedOnlyMeshIds")
     );
 }
 
@@ -18853,14 +18878,11 @@ function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
         walkFunction(fn, (expression) => {
             if (
                 engineCallName(expression) !== undefined ||
-                joinedStore(expression)
+                engineStore(expression)
             )
                 running.add(fn);
-            else if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            )
-                called.add(expression.callee.function);
+            else if (programCallee(expression))
+                called.add(programCallee(expression)!);
             else if (expression.kind === "new" && expression.class.construct)
                 called.add(expression.class.construct);
         });
