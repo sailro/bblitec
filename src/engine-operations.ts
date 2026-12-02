@@ -2546,6 +2546,56 @@ export function cameraPositionCpp(engine: string, camera: string): string {
     return `bbl::upstream::camera_position(${recordAt(`${engine}.cameras`, camera)})`;
 }
 
+/** The pin's camera matrix getters: each its native getter, and whether it takes an aspect ratio. */
+export const CAMERA_MATRIX_GETTERS = {
+    getViewMatrix: { native: "get_camera_view_matrix", aspect: false },
+    getProjectionMatrix: {
+        native: "get_camera_projection_matrix",
+        aspect: true,
+    },
+    getViewProjectionMatrix: {
+        native: "get_camera_view_projection_matrix",
+        aspect: true,
+    },
+} as const;
+
+/** The feature a camera matrix getter's call reaches. */
+export const CAMERA_MATRIX_FEATURE = "camera:view-projection";
+
+/**
+ * A camera matrix getter's call (`CAMERA_MATRIX_GETTERS`): the pin's
+ * Float32Array of the camera's matrix, at `aspect` where it takes one.
+ */
+export function cameraMatrixCpp(
+    name: keyof typeof CAMERA_MATRIX_GETTERS,
+    engine: string,
+    camera: string,
+    aspect: string | undefined,
+): string {
+    return `bbl::upstream::${CAMERA_MATRIX_GETTERS[name].native}(${recordAt(`${engine}.cameras`, camera)}${aspect === undefined ? "" : `, ${aspect}`})`;
+}
+
+/** A camera matrix getter as a row: its result the program's Float32Array value, a copy. */
+function cameraMatrixOperation(
+    name: keyof typeof CAMERA_MATRIX_GETTERS,
+): EngineOperation {
+    const { aspect } = CAMERA_MATRIX_GETTERS[name];
+    return {
+        features: [CAMERA_MATRIX_FEATURE],
+        parameters: [
+            handle("camera"),
+            ...(aspect
+                ? [{ kind: "number", precision: "double" } as const]
+                : []),
+        ],
+        required: aspect ? 2 : 1,
+        spell: (engine, [camera, ratio]) =>
+            `bbl::ir::typed_copy(${cameraMatrixCpp(name, engine, camera ?? "", aspect ? (ratio ?? "") : undefined)})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
 export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
     const names = hit.fields.map(([name]) => `"${name}"`);
@@ -8752,6 +8802,9 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    getViewMatrix: cameraMatrixOperation("getViewMatrix"),
+    getProjectionMatrix: cameraMatrixOperation("getProjectionMatrix"),
+    getViewProjectionMatrix: cameraMatrixOperation("getViewProjectionMatrix"),
     /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
     getCameraPosition: {
         features: [],

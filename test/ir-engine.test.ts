@@ -2033,6 +2033,42 @@ main().catch(console.error);
     );
 });
 
+test("reads a camera's view, projection and view-projection matrices as the entry compiler does, each a Float32Array copy", () => {
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, getProjectionMatrix, getViewMatrix, getViewProjectionMatrix, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    addToScene(scene, createSphere(engine, { diameter: 1 }));
+    await registerScene(scene);
+    await startEngine(engine);
+    const aspect = canvas.width / canvas.height;
+    const view = getViewMatrix(camera);
+    const projection = getProjectionMatrix(camera, aspect);
+    const both = getViewProjectionMatrix(camera, aspect);
+    canvas.dataset.matrix = String(view[0]! + projection[5]! + both[15]!);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "camera-matrices.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    for (const pattern of [
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_view_matrix\(bbl::handle_at\(\w+\.cameras, \w+\)\)\)/,
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_projection_matrix\(bbl::handle_at\(\w+\.cameras, \w+\), \w+aspect\)\)/,
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_view_projection_matrix\(bbl::handle_at\(\w+\.cameras, \w+\), \w+aspect\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("camera:view-projection"));
+});
+
 test("picks a billboard sprite as its hit record and reads a camera's position", () => {
     const source = `import { addBillboardSpriteIndex, addBillboardSystemToScene, createArcRotateCamera, createEngine, createFacingBillboardSystem, createSceneContext, getCameraPosition, loadSpriteAtlas, pickBillboardSprite, registerScene, startEngine, updateBillboardSpriteIndex } from "babylon-lite";
 import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
