@@ -1313,6 +1313,12 @@ export interface EngineOperation {
      * not of the handle's type (a solid texture, held as a file one).
      */
     readonly held?: (result: string) => string;
+    /**
+     * Whether its result is the pin's detach function, held as the function
+     * value `detachFunctionCpp` makes of the native callback: a callback
+     * parameter takes it as any function value.
+     */
+    readonly detach?: true;
     /** Whether its result is a plain JavaScript value its spelling builds (`bbl::ir::Value`), not an engine object. */
     readonly value?: true;
     /** Its result where it is a native primitive (`addSprite2DIndex`'s index, a double). */
@@ -3565,6 +3571,45 @@ function generationStep(
         synchronous: true,
     };
 }
+
+/** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
+function detachFunctionCpp(native: string): string {
+    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::js::Callback<void()>>{${native}}, [](auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { std::get<0>(environment)(); return bbl::ir::Value(); })))`;
+}
+
+/**
+ * `attachConfigurableFreeControl`'s options, in either pipeline: each key
+ * list a vector of key codes, the multiplier a double, a missing one the
+ * native default (`std::nullopt`).
+ */
+export const CONFIGURABLE_FREE_CONTROL = {
+    options: ["upKeys", "downKeys", "fastKeys", "fastMultiplier"],
+    optionsRefusal: "configurable free camera controls",
+    keysRefusal: "Configurable camera key lists require array literals.",
+    /** The options' initializer fields, from each option's spelling: a key list's codes or the multiplier. */
+    fields: (
+        option: (
+            name: string,
+        ) => string | readonly string[] | undefined,
+    ): string =>
+        CONFIGURABLE_FREE_CONTROL.options
+            .map((name) => {
+                const spelled = option(name);
+                return spelled === undefined
+                    ? "std::nullopt"
+                    : typeof spelled === "string"
+                      ? spelled
+                      : `std::vector<std::string>{${spelled.join(", ")}}`;
+            })
+            .join(", "),
+    cpp: (
+        engine: string,
+        camera: string,
+        scene: string,
+        fields: string | undefined,
+    ): string =>
+        `bbl::attach_configurable_free_control(${engine}, ${camera}, ${scene}, bbl::ConfigurableFreeControlOptions{${fields ?? ""}})`,
+} as const;
 
 /** A material record's local environment, assigned (`LOCAL_CUBEMAP`). */
 function localEnvironmentCpp(
@@ -6359,6 +6404,57 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [camera, limits]) =>
             cameraLimitsWrite(engine, camera ?? "", limits ?? ""),
+        synchronous: true,
+    },
+    /** The free camera's control with its key lists and fast multiplier (`CONFIGURABLE_FREE_CONTROL`). */
+    attachConfigurableFreeControl: {
+        features: ["camera:free", "camera:configurable-free"],
+        parameters: [
+            handle("camera"),
+            { kind: "surface" },
+            handle("scene"),
+            {
+                kind: "bag",
+                spell: (bag) => {
+                    for (const name of bag.names ?? [])
+                        if (
+                            !(
+                                CONFIGURABLE_FREE_CONTROL.options as readonly string[]
+                            ).includes(name)
+                        )
+                            bag.fail(CONFIGURABLE_FREE_CONTROL.optionsRefusal);
+                    return CONFIGURABLE_FREE_CONTROL.fields((name) => {
+                        const field = bag.field?.(name);
+                        if (!field) return undefined;
+                        if (name === "fastMultiplier")
+                            return (
+                                field.number?.() ??
+                                field.fail("A configurable camera's fastMultiplier is a number here.")
+                            );
+                        const keys =
+                            field.elements?.() ??
+                            field.fail(CONFIGURABLE_FREE_CONTROL.keysRefusal);
+                        return keys.map(
+                            (key) =>
+                                key.text?.() ??
+                                key.fail(CONFIGURABLE_FREE_CONTROL.keysRefusal),
+                        );
+                    });
+                },
+            },
+        ],
+        required: 3,
+        spell: (engine, [camera, , scene, options]) =>
+            detachFunctionCpp(
+                CONFIGURABLE_FREE_CONTROL.cpp(
+                    engine,
+                    camera ?? "",
+                    scene ?? "",
+                    options,
+                ),
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     attachFreeControl: {

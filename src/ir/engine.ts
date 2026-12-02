@@ -3583,6 +3583,12 @@ export function engineCallName(expression: IrExpression): string | undefined {
         : undefined;
 }
 
+/** Whether a value is the call of an engine operation returning its detach function (`EngineOperation.detach`). */
+export function detachCall(value: IrExpression): boolean {
+    const name = engineCallName(unview(value));
+    return name !== undefined && engineOperation(name)?.detach === true;
+}
+
 /** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */
 export function engineConstantName(
     expression: IrExpression,

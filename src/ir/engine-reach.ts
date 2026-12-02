@@ -227,6 +227,7 @@ import {
 import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
 import {
     engineCallName,
+    detachCall,
     generationValue,
     callbackFunction,
     engineConstantName,
@@ -10432,6 +10433,8 @@ function reachOnce(
                 continue;
             const callback = argument(call, index);
             const fn = callback && callbackFunction(callback);
+            // The detach function an engine operation returns, natively a callback.
+            if (!fn && callback && detachCall(callback)) continue;
             if (!fn)
                 refuse(
                     callback?.node ?? call.node,
