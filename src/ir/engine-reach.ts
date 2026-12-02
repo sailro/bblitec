@@ -5012,9 +5012,10 @@ function reachOnce(
                 }
                 // The run's WGSL selects among the programs every path
                 // records. Their set is exactly what the call may be passed:
-                // every walk reaching the call adds its path's literals, and
-                // a walk knowing no literal refuses above; so the last one is
-                // the selection's exhaustive else.
+                // every walk reaching the call adds the literals it proves
+                // (its path's, or every call site's, `possibleObjectFields`),
+                // and one proving none refuses above; so the last one is the
+                // selection's exhaustive else.
                 const artifact = (): string =>
                     `[&]() -> std::string { const std::string compute_entry = compute_options.entry_point.value_or(${stringLiteral(COMPUTE_SHADER.defaultEntryPoint())}); static_cast<void>(compute_entry); ${programs
                         .slice(0, -1)

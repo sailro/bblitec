@@ -10049,7 +10049,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createComputeShader: {
         features: COMPUTE_SHADER.features,
-        parameters: [handle("engine"), { kind: "prepared" }],
+        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (_engine, [, shader]) => shader ?? "",
         result: "compute-shader",
@@ -10074,7 +10074,7 @@ export const ENGINE_OPERATIONS = operations({
     /** Its resources each one its type proves, read at run time as that one (prepared by the engine reach). */
     createComputeBindingSet: {
         features: [COMPUTE_BINDING_SET.feature],
-        parameters: [handle("compute-shader"), { kind: "prepared" }],
+        parameters: [handle("compute-shader"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (_engine, [shader, resources]) =>
             COMPUTE_BINDING_SET.createCpp(shader ?? "", resources ?? ""),
@@ -10133,7 +10133,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createComputeStorageTexture: {
         features: [COMPUTE_STORAGE_TEXTURE.feature],
-        parameters: [handle("engine"), { kind: "prepared" }],
+        parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (_engine, [engine, options]) =>
             `bbl::ir::promise_engine(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, options ?? "")})`,
@@ -10224,8 +10224,8 @@ export const ENGINE_OPERATIONS = operations({
         features: COMPUTE_STORAGE_BUFFER.features,
         parameters: [
             handle("engine"),
-            { kind: "prepared" },
-            { kind: "prepared" },
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
         ],
         required: 3,
         spell: (_engine, [engine, source, options]) =>

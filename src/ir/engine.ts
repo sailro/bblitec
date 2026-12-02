@@ -1337,6 +1337,217 @@ function recordParameterArguments(
                 parameterArguments.set(parameter.local, passed);
         });
     }
+    recordEngineHandedArguments(program);
+}
+
+/**
+ * The arguments every call passes a parameter its function only hands to
+ * engine operations (`handedToEngineOnly`), where the program calls the
+ * function directly, through a local, or as an object literal's method
+ * (`objectMethodCalls`): the operation reads what the call passes, which
+ * `possibleExpressions` follows (a compute wrapper's options).
+ */
+const engineHandedArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
+
+function recordEngineHandedArguments(program: IrProgram): void {
+    for (const [fn, list] of [
+        ...directCalls(program),
+        ...localCalledFunctions(program),
+        ...objectMethodCalls(program),
+    ])
+        fn.parameters.forEach((parameter, index) => {
+            const passed =
+                !parameter.rest &&
+                !parameter.initializer &&
+                !parameter.local.reassigned &&
+                handedToEngineOnly(fn, parameter.local)
+                    ? list.map((call) =>
+                          call.kind === "call" &&
+                          call.arguments
+                              .slice(0, index + 1)
+                              .every((each) => !each.spread)
+                              ? call.arguments[index]?.value
+                              : undefined,
+                      )
+                    : [undefined];
+            if (passed.every((argument) => argument !== undefined))
+                engineHandedArguments.set(parameter.local, passed);
+            else engineHandedArguments.delete(parameter.local);
+        });
+}
+
+/**
+ * Whether every read of `local` in its function (closures within it
+ * included) is an argument of a pinned engine operation's call: the
+ * function reads, writes and hands on nothing of it.
+ */
+function handedToEngineOnly(fn: IrFunction, local: IrLocal): boolean {
+    let reads = 0;
+    let handed = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind === "local" && expression.local === local) reads++;
+        if (
+            expression.kind === "call" &&
+            expression.callee.kind === "intrinsic" &&
+            expression.callee.name.startsWith(`${PINNED_PACKAGE}#`)
+        )
+            for (const argument of expression.arguments) {
+                const value = unview(argument.value);
+                if (
+                    !argument.spread &&
+                    value.kind === "local" &&
+                    value.local === local
+                )
+                    handed++;
+            }
+    });
+    return reads > 0 && reads === handed;
+}
+
+/**
+ * The calls of each method of an object literal the program provably
+ * never lets escape (`owner.shader(options)`): the literal held by a local
+ * it initializes, or the one return of a function only called directly,
+ * each call initializing a local (`objectHolders`); every read of those
+ * locals a call of one of its methods or a read of another of its fields,
+ * and no method reading `this`. Any other use -- an argument, a spread, a
+ * store, a return, `Object.values`, a computed key, `for...in` -- may
+ * call a method where the program does not show, and leaves it out.
+ */
+function objectMethodCalls(program: IrProgram): Map<IrFunction, IrExpression[]> {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const direct = directCalls(program);
+    const initialized = new Map<IrExpression, IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    initialized.set(unview(statement.initializer), statement.local);
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (object) => {
+            if (object.kind !== "object") return;
+            const methods = new Map<string, IrFunction>();
+            object.layout.fields.forEach((field, index) => {
+                const value = unview(object.fields[index]!);
+                if (
+                    value.kind === "closure" &&
+                    ts.isMethodDeclaration(value.function.declaration)
+                )
+                    methods.set(field.name, value.function);
+            });
+            const holders =
+                methods.size > 0
+                    ? objectHolders(fn, object, direct, initialized)
+                    : undefined;
+            const found =
+                holders && !readsThis([...methods.values()])
+                    ? holderMethodCalls(program, holders, methods)
+                    : undefined;
+            for (const [method, list] of found ?? []) calls.set(method, list);
+        });
+    return calls;
+}
+
+/**
+ * The locals that alone hold an object literal: the one it initializes,
+ * or, for the one value `fn` returns (`fn` neither async nor a
+ * generator), the one each of its calls initializes, every call direct.
+ */
+function objectHolders(
+    fn: IrFunction,
+    object: IrExpression,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+    initialized: ReadonlyMap<IrExpression, IrLocal>,
+): ReadonlySet<IrLocal> | undefined {
+    const own = initialized.get(object);
+    if (own) return new Set([own]);
+    const returns: IrExpression[] = [];
+    let others = 0;
+    walkFunction(
+        fn,
+        () => undefined,
+        (statement) => {
+            if (statement.kind !== "return") return;
+            if (statement.value && unview(statement.value) === object)
+                returns.push(object);
+            else others++;
+        },
+    );
+    const sites = direct.get(fn);
+    if (
+        returns.length !== 1 ||
+        others > 0 ||
+        fn.async ||
+        fn.generator ||
+        !sites ||
+        sites.length === 0
+    )
+        return undefined;
+    const holders = new Set<IrLocal>();
+    for (const site of sites) {
+        const local = initialized.get(site);
+        if (!local) return undefined;
+        holders.add(local);
+    }
+    return holders;
+}
+
+/** Whether a method reads `this`, through which its object may escape. */
+function readsThis(methods: readonly IrFunction[]): boolean {
+    let reads = false;
+    for (const method of methods)
+        walkFunction(method, (expression) => {
+            if (expression.kind === "this") reads = true;
+        });
+    return reads;
+}
+
+/**
+ * The calls of an object's methods through the locals holding it, where
+ * every read of those locals is such a call's receiver or a read of a
+ * field no method holds; undefined where one is any other use.
+ */
+function holderMethodCalls(
+    program: IrProgram,
+    holders: ReadonlySet<IrLocal>,
+    methods: ReadonlyMap<string, IrFunction>,
+): Map<IrFunction, IrExpression[]> | undefined {
+    const held = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "local" && holders.has(read.local);
+    };
+    const calls = new Map<IrFunction, IrExpression[]>();
+    let reads = 0;
+    let allowed = 0;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && holders.has(expression.local))
+                reads++;
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "method" &&
+                held(expression.callee.receiver)
+            ) {
+                const method = methods.get(expression.callee.name);
+                if (!method) return;
+                allowed++;
+                calls.set(method, [...(calls.get(method) ?? []), expression]);
+            } else if (
+                expression.kind === "property" &&
+                held(expression.object) &&
+                !methods.has(expression.name)
+            )
+                allowed++;
+        });
+    return reads === allowed ? calls : undefined;
 }
 
 function recordLocalInitializers(program: IrProgram): void {
@@ -4947,9 +5158,9 @@ export function possibleValues(
 /**
  * Every expression a value may be where it runs: the literal it is on the
  * walk's path (`literalOf`), else itself, or for a parameter each
- * argument its call sites pass it (`parameterArguments`), followed as
- * `possibleValues` follows them; undefined for a parameter read within
- * its own arguments.
+ * argument its call sites pass it (`parameterArguments`, else
+ * `engineHandedArguments`), followed as `possibleValues` follows them;
+ * undefined for a parameter read within its own arguments.
  */
 export function possibleExpressions(
     expression: IrExpression,
@@ -4958,7 +5169,10 @@ export function possibleExpressions(
     if (literal) return [literal];
     const read = unview(expression);
     const passed =
-        read.kind === "local" ? passedArguments(read.local) : undefined;
+        read.kind === "local"
+            ? (passedArguments(read.local) ??
+              engineHandedArguments.get(read.local))
+            : undefined;
     if (read.kind !== "local" || !passed || passed.length === 0)
         return [expression];
     if (readingLocals.has(read.local)) return undefined;
