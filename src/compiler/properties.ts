@@ -717,6 +717,28 @@ export function fieldValueKind(
 }
 
 /**
+ * The number an access rule reads as `owner.property` (a GPU texture's
+ * `width`) over the owner held as `ownerCpp`, where one claims it; IR
+ * engine emission reads through it.
+ */
+export function accessNumberRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+): string | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            "access" in rule &&
+            rule.access &&
+            rule.value === "number"
+        )
+            return rule.access(ownerCpp);
+    return undefined;
+}
+
+/**
  * The JavaScript primitive (`number`, `boolean`, `string`) a field rule's
  * read of `owner.property` yields as its native field, where one claims it
  * and the field is no optional; IR engine emission converts the read from it.

@@ -4,6 +4,7 @@ import type {
     StoreSpelling,
     TaskTarget,
 } from "./engine-reach.js";
+import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     TEXT_LAYER_SCALARS,
@@ -29,6 +30,7 @@ import {
     fieldLocation,
     isBarrierProperty,
     fieldPrimitive,
+    accessNumberRead,
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
@@ -152,6 +154,16 @@ import {
 } from "../engine-operations.js";
 import { NATIVE_NODE_PARTICLES } from "../compiler/particle-buffer.js";
 import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
+import {
+    deviceSamplerCpp,
+    SAMPLER_DESCRIPTOR_REFUSAL,
+    samplerDescriptorMember,
+} from "../compiler/intrinsics/sampler.js";
+import {
+    gpuTextureViewCpp,
+    TEXTURE2D_PARTS,
+    texture2DFromPartsCpp,
+} from "../compiler/data-sinks/resources.js";
 import {
     eventParameterUse,
     eventReaderRefusal,
@@ -296,6 +308,22 @@ export interface EngineEmission {
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** The `fetch` call over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
     packagedFetch(call: IrExpression): ((selected: string) => string) | undefined;
+    /**
+     * `object.<method>(...)` on a handle-held object yielding a value: a
+     * GPU texture's whole view, a device's new sampler; undefined for
+     * another method.
+     */
+    valueMethod(
+        object: EngineOperand,
+        method: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+    ): EngineSpelled | undefined;
+    /** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), each part by name. */
+    partsTexture(
+        part: (name: string) => EngineOperand,
+        node: ts.Node,
+    ): EngineSpelled;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -1012,6 +1040,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (data) return { cpp: data, value: true };
+            const accessed =
+                object.handle &&
+                accessNumberRead(object.handle, name, object.cpp);
+            if (accessed) return { cpp: accessed, primitive: "number" };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -2191,6 +2223,63 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             );
         },
         // A post-process pass's own (the engine reach checks the task is one).
+        valueMethod: (object, method, args, node) => {
+            if (object.handle === "gpu-texture" && method === "createView") {
+                if (args.length > 0)
+                    return refuse(
+                        node,
+                        "A GPU texture's view of a descriptor is not spelled yet.",
+                    );
+                return {
+                    cpp: gpuTextureViewCpp(options.engine, object.cpp),
+                    handle: "gpu-texture-view",
+                };
+            }
+            if (object.handle === "gpu-device" && method === "createSampler") {
+                const descriptor = args[0];
+                const known = descriptor && generationValue(descriptor.expression);
+                if (descriptor && !isPlainRecord(known))
+                    return refuse(node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
+                const given = new Map<string, string | number>();
+                for (const [name, value] of Object.entries(known ?? {}))
+                    if (value !== undefined)
+                        given.set(
+                            name,
+                            samplerDescriptorMember(name, value, (message) =>
+                                refuse(node, message),
+                            ),
+                        );
+                return {
+                    cpp: deviceSamplerCpp(object.cpp, given),
+                    handle: "gpu-sampler",
+                };
+            }
+            return undefined;
+        },
+        partsTexture: (part, node) => {
+            const [texture, view, sampler, width, height] =
+                TEXTURE2D_PARTS.map(part);
+            if (
+                texture?.handle !== "gpu-texture" ||
+                view?.handle !== "gpu-texture-view" ||
+                sampler?.handle !== "gpu-sampler"
+            )
+                return refuse(
+                    node,
+                    "A Texture2D of GPU parts takes a GPU texture, a view of it and a sampler here.",
+                );
+            return {
+                cpp: texture2DFromPartsCpp(options.engine, [
+                    texture.cpp,
+                    view.cpp,
+                    sampler.cpp,
+                    ...[width!, height!].map(
+                        (lane) => lane.asNumber?.() ?? lane.cpp,
+                    ),
+                ]),
+                handle: "texture",
+            };
+        },
         method: (object, method, args, node) =>
             object.handle === "gpu-device" && method === "addEventListener"
                 ? gpuErrorListenerCpp(object, args, node)

@@ -542,6 +542,7 @@ import {
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "../compiler/intrinsics/vat.js";
+import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
@@ -10990,7 +10991,11 @@ function reachOnce(
                     value.kind === "view" &&
                     engineHandleKind(value.type) !== undefined &&
                     (unview(value).kind === "object" ||
-                        unview(value).kind === "object-members")
+                        unview(value).kind === "object-members") &&
+                    !(
+                        engineHandleKind(value.type) === "texture" &&
+                        texture2DParts(objectFields(value) ?? new Map())
+                    )
                 )
                     refuse(
                         value.node,
@@ -15149,7 +15154,8 @@ function numberLanes(
 }
 
 /** A parsed JSON object. */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+/** Whether a generation value is a plain object (no array, no null). */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

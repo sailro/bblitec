@@ -13753,6 +13753,72 @@ test("refuses a prepared VAT record carrying bone captures", () => {
     );
 });
 
+const VAT_PARTS_PROGRAM = (view: string): string => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createShaderMaterial, createVatBakeResults, registerScene, setShaderTexture, startEngine } from "babylon-lite";
+import type { EngineContext, Texture2D } from "babylon-lite";
+function partsTexture(engine: EngineContext, texture: GPUTexture): Texture2D {
+    const device = (engine as unknown as { _device: GPUDevice })._device;
+    const sampler = device.createSampler({ magFilter: "nearest", minFilter: "nearest", addressModeU: "clamp-to-edge" });
+    return { texture, view: ${view}, sampler, width: texture.width, height: texture.height } as unknown as Texture2D;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const data = new Float32Array(4 * 4 * 2 * 4);
+    for (let texel = 0; texel < 32; texel++) data[texel * 4] = texel / 31;
+    const [bake] = createVatBakeResults(engine, [{ boneCount: 4, frameCount: 2, data, clips: { idle: { fromRow: 0, frameCount: 2, fps: 30 } } }]);
+    if (!bake) throw new Error("No bake.");
+    const material = createShaderMaterial({
+        name: "bones",
+        vertexSource: "struct VertexOutput{@builtin(position) position:vec4<f32>,};\\n@vertex fn mainVertex(input:VertexInput)->VertexOutput{var out:VertexOutput;out.position=shaderSystem.worldViewProjection*vec4<f32>(input.position,1.0);return out;}",
+        fragmentSource: "struct VertexOutput{@builtin(position) position:vec4<f32>,};\\n@fragment fn mainFragment(input:VertexOutput)->@location(0) vec4<f32>{return textureLoad(bones,vec2<i32>(1,1),0);}",
+        attributes: ["position"],
+        uniforms: ["worldViewProjection"],
+        samplers: [{ name: "bones", sampleType: "unfilterable-float" }],
+    });
+    setShaderTexture(material, "bones", partsTexture(engine, bake.texture));
+    const plane = createPlane(engine);
+    plane.material = material;
+    addToScene(scene, plane);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+const VAT_PARTS_OPTIONS = {
+    fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "vat-parts-texture.ts"),
+    publicUrl: pinnedLabPublicUrl(),
+};
+
+test("binds a bake's texture through a Texture2D of its GPU parts", (t) => {
+    const { cpp, manifest } = compileIrSource(VAT_PARTS_PROGRAM("texture.createView()"), VAT_PARTS_OPTIONS);
+    // The entry compiler's spellings of each part and of the texture they make.
+    assert.match(cpp, /bbl::create_device_sampler\(/);
+    assert.match(cpp, /\.mag_filter = std::string\("nearest"\)/);
+    assert.match(cpp, /\.address_mode_u = std::string\("clamp-to-edge"\)/);
+    assert.match(cpp, /bbl::create_texture_view\(/);
+    assert.match(cpp, /static_cast<double>\(bbl::gpu_texture_texels\([^;]*\)\.width\)/);
+    assert.match(cpp, /static_cast<double>\(bbl::gpu_texture_texels\([^;]*\)\.height\)/);
+    assert.match(cpp, /bbl::StoredTexture\{bbl::gpu_parts_texture\(/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/vat-parts-texture");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a Texture2D of a view other than its texture's whole one", () => {
+    assert.throws(
+        () => compileIrSource(VAT_PARTS_PROGRAM("texture.createView({ mipLevelCount: 1 })"), VAT_PARTS_OPTIONS),
+        /A GPU texture's view of a descriptor is not spelled yet\./,
+    );
+});
+
 test("chains screen-space tasks, their gates stored from a callback", async (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addTask, addToScene, createArcRotateCamera, createBox, createDirectionalLight, createEngine, createRenderTarget, createRenderTask, createSceneContext, createScreenSpaceAmbientOcclusionPostProcessTask, createScreenSpaceContactShadowsPostProcessTask, onBeforeRender, registerScene, startEngine } from "babylon-lite";

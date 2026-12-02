@@ -44,6 +44,27 @@ export function storesAsTexture2D(value: Value): boolean {
     );
 }
 
+/** A `Texture2D` record's GPU parts, by name, in the native constructor's order. */
+export const TEXTURE2D_PARTS = ["texture", "view", "sampler", "width", "height"] as const;
+
+/** Whether a literal's fields are exactly a `Texture2D`'s GPU parts. */
+export function texture2DParts(fields: ReadonlyMap<string, unknown>): boolean {
+    return [...fields.keys()].sort().join() === [...TEXTURE2D_PARTS].sort().join();
+}
+
+/** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), as the stored texture the pin's bindings sample. */
+export function texture2DFromPartsCpp(
+    engine: string,
+    parts: readonly string[],
+): string {
+    return `bbl::StoredTexture{bbl::gpu_parts_texture(${engine}, ${parts.join(", ")})}`;
+}
+
+/** `texture.createView()`: the whole texture, a new view object. */
+export function gpuTextureViewCpp(engine: string, texture: string): string {
+    return `bbl::create_texture_view(${engine}, ${texture})`;
+}
+
 /**
  * A `Texture2D` record made of GPU parts -- exactly the interface's
  * required `{ texture, view, sampler, width, height }` -- as the stored
@@ -57,10 +78,7 @@ function texture2DFromParts(
     node: ts.Node,
 ): Value | undefined {
     const parts = value.kind === "record" ? value.recordProperties : undefined;
-    if (
-        !parts ||
-        Object.keys(parts).sort().join() !== "height,sampler,texture,view,width"
-    )
+    if (!parts || !texture2DParts(new Map(Object.entries(parts))))
         return undefined;
     const { texture, view, sampler, width, height } = parts;
     if (
@@ -74,7 +92,13 @@ function texture2DFromParts(
     const engine = context.requireEngine(view, node);
     return {
         kind: "texture",
-        cpp: `bbl::StoredTexture{bbl::gpu_parts_texture(${engine}, ${texture.cpp}, ${view.cpp}, ${sampler.cpp}, ${width.cpp}, ${height.cpp})}`,
+        cpp: texture2DFromPartsCpp(engine, [
+            texture.cpp,
+            view.cpp,
+            sampler.cpp,
+            width.cpp,
+            height.cpp,
+        ]),
         engineCpp: engine,
         textureStorage: "stored",
         dataType: { kind: "handle", handle: "texture" },
