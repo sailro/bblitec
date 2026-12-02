@@ -1443,12 +1443,16 @@ class ProgramEmitter {
                 numberList: (count) =>
                     `bbl::ir::tuple_numbers(${this.boxed(spelledValue(), expression.node)}, ${count})`,
                 // Read once per field; an operand whose read runs code is
-                // bound once, before the call, where the call binds.
+                // bound once, before the call, where the call binds, and
+                // read in place elsewhere where no accessor runs for it
+                // (`readsRunAccessor`).
                 numberFields: (keys) => {
                     let object = this.boxed(spelledValue(), expression.node);
                     if (
-                        hasEffects(expression, false) ||
-                        readsRunAccessor(expression, this.accessorNames)
+                        hasEffects(expression, this.accessorsDefined) &&
+                        (bindings ||
+                            hasEffects(expression, false) ||
+                            readsRunAccessor(expression, this.accessorNames))
                     ) {
                         if (!bindings) return undefined;
                         const bound = this.temporary();
@@ -1927,14 +1931,19 @@ class ProgramEmitter {
         const particle =
             value.kind === "assign" &&
             this.engineProgram &&
-            this.engine(value.node, scope).nativeParticleStore(value, (operand) =>
-                this.engineOperand(operand ?? value.value, scope),
+            this.engine(value.node, scope).nativeParticleStore(
+                value,
+                (operand) => this.engineOperand(operand ?? value.value, scope),
             );
         if (particle) return particle;
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).
         const keyed = this.engineProgram?.keyedStores.get(value);
-        if (keyed && value.kind === "assign" && value.target.kind === "element") {
+        if (
+            keyed &&
+            value.kind === "assign" &&
+            value.target.kind === "element"
+        ) {
             const key = this.temporary();
             const arms = keyed.map(
                 (store) =>
