@@ -1236,6 +1236,8 @@ const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
     "setThinInstanceMatrix",
     "flushThinInstances",
     "enableThinInstanceGpuCulling",
+    "addThinInstance",
+    "removeThinInstance",
 ]);
 
 /** The intrinsics creating an element of a tag. */
@@ -4166,6 +4168,21 @@ function reachOnce(
             return makes;
         }));
     /**
+     * Whether the program attaches a thin-instance pool (`setThinInstances`):
+     * a pool operation on a mesh only the run knows (one a runtime record
+     * selects) then names a mesh owning one, as the entry compiler takes it
+     * (`recordThinInstanceColorMesh`).
+     */
+    let pools: boolean | undefined;
+    const attachesPools = (): boolean =>
+        (pools ??= program.functions.some((fn) => {
+            let attaches = false;
+            walkFunction(fn, (each) => {
+                if (engineCallName(each) === "setThinInstances") attaches = true;
+            });
+            return attaches;
+        }));
+    /**
      * An engine operation, its arguments reached first; `atRunTime` where
      * the reach does not walk it once in run order (`constructAt`).
      */
@@ -4410,15 +4427,9 @@ function reachOnce(
             thinInstanceUploadOf(call) ??
             refuse(call.node, "A thin-instance upload the IR did not fold.");
         // A mesh the reach knows records its pool; one only the run knows
-        // holds a pool the program attached (`setThinInstances`), else the
+        // holds a pool the program attached (`attachesPools`), else the
         // upload throws, as the helper's read of its absent pool does.
-        let attaches = false;
-        for (const fn of program.functions)
-            walkFunction(fn, (value) => {
-                if (engineCallName(value) === "setThinInstances")
-                    attaches = true;
-            });
-        if (mesh === undefined ? !attaches : mesh.kind !== "mesh")
+        if (mesh === undefined ? !attachesPools() : mesh.kind !== "mesh")
             return refuse(
                 call.node,
                 "A thin-instance upload takes a mesh the engine reach knows, or one of a program attaching pools.",
@@ -7039,6 +7050,8 @@ function reachOnce(
             case "setThinInstanceCount":
             case "setThinInstanceMatrix":
             case "flushThinInstances":
+            case "addThinInstance":
+            case "removeThinInstance":
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
                 // A mesh the reach does not know, in a program making no
@@ -7050,6 +7063,18 @@ function reachOnce(
                     !makesOwnMeshes()
                 )
                     return undefined;
+                // A pool's stream or count on a mesh only the run knows,
+                // which names one owning a pool (`attachesPools`).
+                if (
+                    mesh === undefined &&
+                    name !== "setThinInstances" &&
+                    name !== "enableThinInstanceGpuCulling" &&
+                    attachesPools()
+                ) {
+                    if (name === "setThinInstanceColors")
+                        sceneManifest.recordThinInstanceColorMesh(undefined);
+                    return undefined;
+                }
                 if (mesh?.kind !== "mesh")
                     return refuse(
                         call.node,
@@ -7071,7 +7096,9 @@ function reachOnce(
                 else if (
                     name === "setThinInstanceCount" ||
                     name === "setThinInstanceMatrix" ||
-                    name === "flushThinInstances"
+                    name === "flushThinInstances" ||
+                    name === "addThinInstance" ||
+                    name === "removeThinInstance"
                 )
                     sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
                 else {

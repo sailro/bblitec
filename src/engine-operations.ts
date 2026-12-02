@@ -2218,6 +2218,12 @@ export const THIN_INSTANCE_UPDATES = {
         matrix: string,
     ): string =>
         `bbl::set_thin_instance_matrix(${engine}, ${mesh}, ${index}, ${matrix})`,
+    /** One instance appended, `matrix` a `bbl::js::NumericArrayView` of its lanes, copied; its index. */
+    addCpp: (engine: string, mesh: string, matrix: string): string =>
+        `bbl::add_thin_instance(${engine}, ${mesh}, ${matrix})`,
+    /** One instance removed, the last moved into its place. */
+    removeCpp: (engine: string, mesh: string, index: string): string =>
+        `bbl::remove_thin_instance(${engine}, ${mesh}, ${index})`,
 } as const;
 
 /**
@@ -7463,6 +7469,32 @@ export const ENGINE_OPERATIONS = operations({
                 index ?? "",
                 matrix ?? "",
             ),
+        synchronous: true,
+    },
+    /** One instance appended to a pool (`THIN_INSTANCE_UPDATES`), its matrix's lanes copied; its index. */
+    addThinInstance: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [
+            handle("mesh"),
+            {
+                kind: "bag",
+                spell: (matrix) =>
+                    `bbl::js::NumericArrayView(bbl::ir::typed_array_of<float, double>(${matrix.cpp}, "addThinInstance"))`,
+            },
+        ],
+        required: 2,
+        spell: (engine, [mesh, matrix]) =>
+            THIN_INSTANCE_UPDATES.addCpp(engine, mesh ?? "", matrix ?? ""),
+        primitive: "number",
+        synchronous: true,
+    },
+    /** One instance removed from a pool (`THIN_INSTANCE_UPDATES`). */
+    removeThinInstance: {
+        features: THIN_INSTANCE_UPDATES.features,
+        parameters: [handle("mesh"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [mesh, index]) =>
+            THIN_INSTANCE_UPDATES.removeCpp(engine, mesh ?? "", index ?? ""),
         synchronous: true,
     },
     /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */

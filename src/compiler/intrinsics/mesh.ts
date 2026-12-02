@@ -2160,17 +2160,18 @@ function compileAddThinInstance(
         context,
         argumentAt(call, 1),
     );
-    context.reachFeature("mesh:thin-instances", call);
-    context.reachFeature("mesh:thin-instances-dynamic", call);
+    for (const feature of THIN_INSTANCE_UPDATES.features)
+        context.reachFeature(feature, call);
     context.sceneManifest.recordThinInstanceMesh(
         mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
     );
     return {
         kind: "number",
-        cpp:
-            `bbl::add_thin_instance(` +
-            `${context.requireEngine(mesh, call)}, ${mesh.cpp}, ` +
-            `${matrix})`,
+        cpp: THIN_INSTANCE_UPDATES.addCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+            matrix,
+        ),
         dataType: { kind: "number" },
     };
 }
@@ -2183,17 +2184,18 @@ function compileRemoveThinInstance(
     const mesh = context.compileValue(argumentAt(call, 0));
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
     const index = context.compileNumber(argumentAt(call, 1), "double");
-    context.reachFeature("mesh:thin-instances", call);
-    context.reachFeature("mesh:thin-instances-dynamic", call);
+    for (const feature of THIN_INSTANCE_UPDATES.features)
+        context.reachFeature(feature, call);
     context.sceneManifest.recordThinInstanceMesh(
         mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::remove_thin_instance(` +
-            `${context.requireEngine(mesh, call)}, ${mesh.cpp}, ` +
-            `${index})`,
+        cpp: THIN_INSTANCE_UPDATES.removeCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+            index,
+        ),
     };
 }
 
