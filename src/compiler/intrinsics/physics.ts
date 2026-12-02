@@ -65,6 +65,7 @@ import {
     havokWorldCpp,
     physicsContainerShapeCpp,
     PHYSICS_EVENT_INFO,
+    PHYSICS_HEIGHTFIELD_REFUSAL,
     PHYSICS_MASS_PROPERTIES,
     physicsBodyInstanceCountCpp,
     PHYSICS_SHAPE_FILTER_MASKS,
@@ -809,21 +810,19 @@ function compileCreateHeightFieldShape(
         context,
         options,
         ["groundMesh"],
-        "Heightfields currently require a groundMesh square grid.",
+        PHYSICS_HEIGHTFIELD_REFUSAL,
     );
     const expression = context.objectProperty(options, "groundMesh");
-    if (!expression)
-        context.fail(
-            options,
-            "Heightfields currently require a groundMesh square grid.",
-        );
+    if (!expression) context.fail(options, PHYSICS_HEIGHTFIELD_REFUSAL);
     const mesh = context.compileValue(expression);
     context.expectKind(mesh, "mesh", expression);
     context.expectSameEngine(world, mesh, call);
-    context.reachFeature("physics:heightfield", call);
+    const operation = ENGINE_OPERATIONS.createHeightFieldShape;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "physics-shape",
-        cpp: `bbl::upstream::create_physics_heightfield_from_ground(${world.cpp}, ${mesh.cpp})`,
+        cpp: operation.spell(world.cpp, [world.cpp, mesh.cpp]),
         ...(world.engineCpp ? { engineCpp: world.engineCpp } : {}),
     };
 }
@@ -1081,7 +1080,11 @@ function compileSetPhysicsGravity(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp: `bbl::upstream::set_physics_gravity(${world.cpp}, ${context.compileVec3(argumentAt(call, 1), "double")}, ${compileNullableVec3(context, call.arguments[2])})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsGravity.spell(world.cpp, [
+            world.cpp,
+            context.compileVec3(argumentAt(call, 1), "double"),
+            compileNullableVec3(context, call.arguments[2]),
+        ]),
     };
 }
 
