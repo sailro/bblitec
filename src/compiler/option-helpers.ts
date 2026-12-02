@@ -15,6 +15,10 @@ import ts from "typescript";
 import { absenceOf, knownCondition } from "./values/model.js";
 import { traceSourceNode } from "./source-trace.js";
 import {
+    CONDITIONAL_OPTIONS,
+    selectConditionalOptions,
+} from "../conditional-options.js";
+import {
     engineSampleCountCpp,
     knownEngineSampleCount,
 } from "./engine-samples.js";
@@ -111,10 +115,7 @@ export function conditionalOptionObjects(
                     ])[0],
             )
         ) {
-            context.fail(
-                property,
-                "Conditional static options require a side-effect-free predicate independent of earlier option evaluations.",
-            );
+            context.fail(property, CONDITIONAL_OPTIONS.predicate);
         }
         const branch = (arm: ts.Expression): ts.ObjectLiteralExpression => {
             const selected = context.expectObjectLiteral(arm);
@@ -193,30 +194,15 @@ export function resolveConditionalOptions(
             resolved = arm(known ? selection.whenTrue : selection.whenFalse);
             return;
         }
-        const whenTrue = arm(selection.whenTrue);
-        const whenFalse = arm(selection.whenFalse);
-        resolved = Object.fromEntries(
-            Object.entries(whenTrue).map(([name, selected]) => {
-                const other = whenFalse[name]!;
-                if (selected !== other && fixed.includes(name))
-                    context.fail(
-                        options,
-                        `Option '${name}' decides generated resources: a run-time condition cannot select it.`,
-                    );
-                return [
-                    name,
-                    selected === other
-                        ? selected
-                        : `(${condition} ? ${selected} : ${other})`,
-                ];
-            }),
+        resolved = selectConditionalOptions(
+            condition,
+            arm(selection.whenTrue),
+            arm(selection.whenFalse),
+            fixed,
+            (message) => context.fail(options, message),
         );
     });
-    if (lines.length > 0)
-        context.fail(
-            options,
-            "Options under a conditional spread take plain values.",
-        );
+    if (lines.length > 0) context.fail(options, CONDITIONAL_OPTIONS.plainValues);
     return resolved;
 }
 

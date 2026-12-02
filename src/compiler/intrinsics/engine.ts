@@ -15,6 +15,8 @@ import {
     FRAME_GRAPH_CONTEXT,
     FRAME_GRAPH_CONTEXT_UPDATE,
     SCREEN_SPACE_TASK,
+    SURFACE_RENDER_TARGET_FEATURES,
+    renderTargetTextureDimensionsRefusal,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -738,14 +740,16 @@ export function compileEngineIntrinsic(
             );
             const surfaceSized =
                 importedName === "createSurfaceRenderTargetTexture";
-            if (surfaceSized) {
-                context.reachFeature("frame-graph:surface-target", call);
-                context.reachFeature("engine:gpu-retirement", call);
-            }
+            if (surfaceSized)
+                for (const feature of SURFACE_RENDER_TARGET_FEATURES)
+                    context.reachFeature(feature, call);
             if ((options.surface !== undefined) !== surfaceSized) {
                 context.fail(
                     call,
-                    `${importedName} requires ${surfaceSized ? "surface-backed" : "fixed pixel"} dimensions.`,
+                    renderTargetTextureDimensionsRefusal(
+                        importedName,
+                        surfaceSized,
+                    ),
                 );
             }
             if (options.surface)
@@ -779,15 +783,12 @@ export function compileEngineIntrinsic(
             if (!options.hasColor && knownCondition(sampleDepth) !== true) {
                 context.fail(call, RENDER_TARGET_DEPTH_SAMPLING.colorless);
             }
-            for (const feature of ENGINE_OPERATIONS.createRenderTargetTexture
-                .features)
+            const operation = ENGINE_OPERATIONS[importedName];
+            for (const feature of operation.features)
                 context.reachFeature(feature, call);
             return {
                 kind: "render-target-texture",
-                cpp: ENGINE_OPERATIONS.createRenderTargetTexture.spell(
-                    engine.cpp,
-                    [engine.cpp, optionsCpp, surfaceSized ? "true" : undefined],
-                ),
+                cpp: operation.spell(engine.cpp, [engine.cpp, optionsCpp]),
                 renderTextureSource: "render-target",
                 renderTargetSignature: options.signature,
                 // `rtt.ts` hands back the colour attachment when the

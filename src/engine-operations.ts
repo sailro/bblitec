@@ -104,6 +104,7 @@ import {
     postProcessComposite,
     postProcessEffect,
 } from "./post-process-effects.js";
+import { selectConditionalOptions } from "./conditional-options.js";
 import {
     isScreenSpaceIntrinsic,
     nativeSettingName,
@@ -163,6 +164,12 @@ export interface SpelledField {
     readonly renderTexture?: () => string | undefined;
     /** A property read's engine object (`light.direction`'s light), spelled when asked. */
     readonly owner?: () => SpelledField | undefined;
+    /** An options literal's conditional spread: its test and its arms (`resolvedBagOptions`). */
+    readonly arms?: {
+        readonly condition: SpelledField;
+        readonly then: SpelledField;
+        readonly otherwise: SpelledField;
+    };
     /** An object's or an array's fields at run time, each ToNumber (`EngineOperand.numberFields`). */
     readonly numberFields?: (
         keys: readonly (string | number)[],
@@ -3821,6 +3828,78 @@ export function liveTaskAddCpp(
     return `bbl::add_live_task(${scene}, ${task}, ${atStart})`;
 }
 
+/** What a surface-sized render target texture (`createSurfaceRenderTargetTexture`) reaches beside a fixed one's. */
+export const SURFACE_RENDER_TARGET_FEATURES = [
+    "frame-graph:surface-target",
+    "engine:gpu-retirement",
+] as const satisfies readonly Feature[];
+
+/** A render target texture's descriptor whose dimensions are not of its factory's kind. */
+export function renderTargetTextureDimensionsRefusal(
+    name: string,
+    surfaceSized: boolean,
+): string {
+    return `${name} requires ${surfaceSized ? "surface-backed" : "fixed pixel"} dimensions.`;
+}
+
+/**
+ * `createRenderTargetTexture`, or `createSurfaceRenderTargetTexture` for a
+ * target sized to its engine's surface: its descriptor the
+ * `bbl::RenderTargetOptions` the render-target options owner spells
+ * (`renderTargetOptionsCpp`), prepared; its depth provider the engine
+ * reach's (`RENDER_TARGET_DEPTH_SAMPLING`).
+ */
+function renderTargetTextureOperation(surfaceSized: boolean): EngineOperation {
+    return {
+        features: [
+            ...(surfaceSized ? SURFACE_RENDER_TARGET_FEATURES : []),
+            "frame-graph:resources",
+            RENDER_TARGET_FACADE_FEATURE,
+        ],
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? ", true" : ""})`,
+        result: "render-target-texture",
+        synchronous: true,
+    };
+}
+
+/** An options literal's conditional spread's test, as the condition selecting its arms. */
+export function conditionalTestCpp(test: SpelledField): string {
+    return (
+        test.boolean?.() ??
+        test.fail("its conditional spread's test is a boolean here.")
+    );
+}
+
+/**
+ * An options bag's spellings by name, `resolve` reading a plain literal:
+ * where a conditional spread decides some (`SpelledField.arms`), each arm
+ * resolved and an option they spell apart selected by the spread's test
+ * (`selectConditionalOptions`, the entry compiler's rule); `fixed`
+ * options decide generated artifacts and refuse to differ.
+ */
+export function resolvedBagOptions(
+    bag: SpelledField,
+    resolve: (literal: SpelledField) => Record<string, string>,
+    fixed: readonly string[] = [],
+): Record<string, string> {
+    const arms = bag.arms;
+    if (!arms) return resolve(bag);
+    return selectConditionalOptions(
+        conditionalTestCpp(arms.condition),
+        resolvedBagOptions(arms.then, resolve, fixed),
+        resolvedBagOptions(arms.otherwise, resolve, fixed),
+        fixed,
+        bag.fail,
+    );
+}
+
 /** A task added to a scene not registered yet, or to a frame-graph context: last, or first (`addTaskAtStart`). */
 export function taskAddCpp(owner: string, task: string, atStart: boolean): string {
     return `bbl::${atStart ? "add_task_at_start" : "add_task"}(${owner}, ${task})`;
@@ -5210,29 +5289,39 @@ export const ENGINE_OPERATIONS = operations({
             handle("shadow-generator"),
             {
                 kind: "bag",
-                spell: (options) => {
-                    for (const name of options.names ??
-                        options.fail("its options are an object literal here."))
-                        if (
-                            !CSM_STATIC_CACHE.options.some(
-                                (each) => each === name,
+                spell: (bag) => {
+                    const resolved = resolvedBagOptions(bag, (options) => {
+                        for (const name of options.names ??
+                            options.fail(
+                                "its options are an object literal here.",
+                            ))
+                            if (
+                                !CSM_STATIC_CACHE.options.some(
+                                    (each) => each === name,
+                                )
                             )
-                        )
-                            options.fail(CSM_STATIC_CACHE.optionsRefusal);
-                    if (!options.field?.("refitAngle"))
-                        options.fail(CSM_STATIC_CACHE.requiredRefusal);
+                                options.fail(CSM_STATIC_CACHE.optionsRefusal);
+                        if (!options.field?.("refitAngle"))
+                            options.fail(CSM_STATIC_CACHE.requiredRefusal);
+                        return Object.fromEntries(
+                            CSM_STATIC_CACHE.options.map((name) => {
+                                const field = options.field?.(name);
+                                return [
+                                    name,
+                                    CSM_STATIC_CACHE.optionCpp(
+                                        name,
+                                        field &&
+                                            (field.number?.() ??
+                                                field.fail(
+                                                    `its ${name} is a number here.`,
+                                                )),
+                                    ),
+                                ];
+                            }),
+                        );
+                    });
                     return CSM_STATIC_CACHE.options
-                        .map((name) => {
-                            const field = options.field?.(name);
-                            return CSM_STATIC_CACHE.optionCpp(
-                                name,
-                                field &&
-                                    (field.number?.() ??
-                                        field.fail(
-                                            `its ${name} is a number here.`,
-                                        )),
-                            );
-                        })
+                        .map((name) => resolved[name] ?? "")
                         .join(", ");
                 },
             },
@@ -7202,26 +7291,8 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
-    /**
-     * Its descriptor is the `bbl::RenderTargetOptions` the render-target
-     * options owner spells (`renderTargetOptionsCpp`), prepared.
-     */
-    createRenderTargetTexture: {
-        features: ["frame-graph:resources", RENDER_TARGET_FACADE_FEATURE],
-        // Its depth provider is the engine reach's (`RENDER_TARGET_DEPTH_SAMPLING`).
-        parameters: [
-            handle("engine"),
-            { kind: "prepared" },
-            { kind: "absorbed" },
-        ],
-        required: 2,
-        // A surface-sized one (`createSurfaceRenderTargetTexture`, the entry
-        // compiler's alone) passes `true` after its descriptor.
-        spell: (_engine, [engine, options, surfaceSized]) =>
-            `bbl::create_render_target_texture(${engine}, ${options}${surfaceSized ? `, ${surfaceSized}` : ""})`,
-        result: "render-target-texture",
-        synchronous: true,
-    },
+    createRenderTargetTexture: renderTargetTextureOperation(false),
+    createSurfaceRenderTargetTexture: renderTargetTextureOperation(true),
     /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
     setPbrGammaAlbedo: {
         ordered: true,
