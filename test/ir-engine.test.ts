@@ -7303,7 +7303,7 @@ main().catch(console.error);
     // shapes the viewer shows.
     assert.match(
         cpp,
-        /static void extract_physics_constructor_inputs\(const char\* output_path\) \{\n    bbl::pal::PhysicsDebugExtractionScope extraction;\n    try \{\n        bbl_program::entry\(\);\n    \} catch \(const bbl::pal::ConstructionComplete&\) \{/,
+        /static void extract_physics_constructor_inputs\(const char\* output_path\) \{\n {4}bbl::pal::PhysicsDebugExtractionScope extraction;\n {4}try \{\n {8}bbl_program::entry\(\);\n {4}\} catch \(const bbl::pal::ConstructionComplete&\) \{/,
     );
     assert.match(cpp, /"--physics-constructor-inputs"/);
     // A shown body's debug mesh the program reads refuses.
