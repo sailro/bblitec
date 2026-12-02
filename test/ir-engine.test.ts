@@ -9427,6 +9427,83 @@ main().catch(console.error);
     );
     assert.ok(updated.manifest.features.includes("text:layout"));
 });
+test("spells the standalone text renderer: its layer, a run replaced by a copy, the weight setter, layer stores and pointer capture", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createDefaultTextData, createEngine, createTextLayer, createTextRenderer, loadFont, loadFontWeightOffset, registerTextRenderer, startEngine, updateTextData } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const red = document.getElementById("red") as HTMLInputElement;
+function currentColor(): [number, number, number, number] {
+    return [+red.value, 0, 0, 1];
+}
+async function run(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const font = await loadFont("/fonts/Roboto-Regular.ttf");
+    const data = createDefaultTextData(font, 48, "Hi", currentColor());
+    const layer = createTextLayer(data, { positionPx: { y: 380, x: 360 }, opacity: 1 });
+    registerTextRenderer(createTextRenderer(engine, { layers: [layer], clearValue: { r: 0.05, g: 0.06, b: 0.09, a: 1 } }));
+    // A weight setter loaded when first needed (an async function: a realm).
+    let setter: Awaited<ReturnType<typeof loadFontWeightOffset>> | null = null;
+    const applyWeight = async (): Promise<void> => {
+        if (!setter) setter = await loadFontWeightOffset();
+        setter(data, 0, +red.value);
+    };
+    red.addEventListener("input", () => {
+        const r = data.runs[0]!;
+        updateTextData(data, { update: "replaceRun", previous: r, run: { ...r, defaultColor: currentColor() } });
+        void applyWeight();
+        layer.opacity = +red.value;
+        layer.rotationRad += 0.1;
+    });
+    canvas.addEventListener("pointerdown", (e) => {
+        layer.positionPx.x += e.clientX;
+        canvas.setPointerCapture(e.pointerId);
+    });
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void run();
+`,
+        {
+            // A page's canvas and slider: the canvas is a document one.
+            ...hostUiOptions(
+                {
+                    elements: [
+                        {
+                            tag: "input",
+                            attributes: { id: "red", type: "range" },
+                        },
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "text-renderer.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        // A colour the run computes makes the text data live.
+        /bbl::create_live_text_data\(0, [^;]*bbl::js::Tuple<4>\{bbl::ir::tuple_number\(/,
+        // The position's lanes are read in source order, stored whole.
+        /bbl::create_text_layer\([^;]*\[&\]\(\) \{ bbl::TextLayerOptions options; const double text_lane_0 = 380\.0; const double text_lane_1 = 360\.0; options\.position_px = bbl::Vec2d\{text_lane_1, text_lane_0\}; options\.opacity = 1\.0; return options; \}\(\)\)/,
+        /bbl::create_text_renderer\(bbl::text_surface\([^;]*bbl::TextRendererOptions options; options\.layers = bbl::js::Array<bbl::TextLayer>\{[^;]*\}; options\.clear_value = bbl::text_color\(bbl::Color4\{/,
+        /bbl::register_text_renderer\(/,
+        /bbl::ir::Value\(bbl::ir::Function\(bbl::js::make_closure\(std::tuple<>\{\}, [^\n]*bbl::set_font_weight_offset\(/,
+        /bbl::ir::engine_array\(\([^;]*\)->runs\)/,
+        /update\.update = std::string\("replaceRun"\); update\.previous = bbl::TextRunRef\{\w+\}; update\.run = bbl::TextRunRef\{\[&\]\(\) \{ auto run = std::make_shared<bbl::GlyphRun>\(\*\w+\); run->default_color = bbl::js::Tuple<4>\{/,
+        /->opacity = /,
+        /\{ const double text_previous = \([^;]*\)->rotation_rad; \([^;]*\)->rotation_rad = text_previous \+ \(0\.1\); \}/,
+        /\{ const double text_previous = \([^;]*\)->position_px\.x; bbl::text_write_position_px\(\*\([^;]*\), 0, text_previous \+ \(/,
+        /bbl::dom_set_pointer_capture\(bbl::dom_target_value\(/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of ["renderer:text", "text:layout", "text:weight"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
     const { cpp } = compileIrSource(
         `import { addTextRenderableToScene, attachControl, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, startEngine } from "babylon-lite";

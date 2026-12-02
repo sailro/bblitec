@@ -75,6 +75,7 @@ import {
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
     isFrameYieldStatement,
+    copiedObjectFields,
     objectFields,
     unview,
     type EngineFacts,
@@ -1049,6 +1050,37 @@ class ProgramEmitter {
                 },
             };
         }
+        const copied = copiedObjectFields(object);
+        if (copied)
+            return {
+                get cpp() {
+                    return spell();
+                },
+                expression,
+                boxed,
+                copied: {
+                    source: () =>
+                        this.engineOperand(
+                            copied.source,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        ),
+                    names: [...copied.fields.keys()],
+                    field: (name: string) => {
+                        const value = copied.fields.get(name);
+                        return (
+                            value &&
+                            this.engineOperand(
+                                value,
+                                scope,
+                                bindings,
+                                bindEffects,
+                            )
+                        );
+                    },
+                },
+            };
         // A record a local holds (options a parameter takes), every object
         // of which literals of one shape made: an options bag reads its
         // fields off it.
@@ -1577,6 +1609,12 @@ class ProgramEmitter {
                 if (read.kind === "array")
                     return read.elements.some((element) =>
                         runsCodeOutside(element.value),
+                    );
+                const copied = copiedObjectFields(read);
+                if (copied)
+                    return (
+                        runsCodeOutside(copied.source) ||
+                        [...copied.fields.values()].some(runsCodeOutside)
                     );
                 return hasEffects(value, this.accessorsDefined);
             };

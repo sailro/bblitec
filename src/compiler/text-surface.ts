@@ -51,6 +51,39 @@ const axes = (name: TextTransform): readonly string[] =>
           ? ["x", "y"]
           : ["x", "y", "z"];
 
+/**
+ * A text layer's scalar members, which its options set and the program reads
+ * and stores: whether each holds a number or a boolean (`visible`).
+ */
+export const TEXT_LAYER_SCALARS: ReadonlyMap<string, "number" | "boolean"> =
+    new Map([
+        ["rotationRad", "number"],
+        ["scale", "number"],
+        ["order", "number"],
+        ["opacity", "number"],
+        ["coverageGamma", "number"],
+        ["visible", "boolean"],
+    ]);
+
+/** A text layer's native member (`TEXT_LAYER_SCALARS`, `positionPx`), on an options record or a layer state. */
+export const textLayerField = field;
+
+/** A text layer's scalar member `name` on the layer held as `owner`. */
+export const textLayerMemberCpp = (owner: string, name: string): string =>
+    `(${owner})->${field(name)}`;
+
+/** A lane (`x`, `y`) of the layer held as `owner`'s `positionPx`. */
+export const textLayerPositionCpp = (owner: string, axis: string): string =>
+    `(${owner})->${field("positionPx")}.${axis}`;
+
+/** A store of `value` to a lane of the layer held as `owner`'s `positionPx`. */
+export const textLayerPositionWriteCpp = (
+    owner: string,
+    axis: string,
+    value: string,
+): string =>
+    `bbl::text_write_position_px(*(${owner}), ${axes("positionPx").indexOf(axis)}, ${value})`;
+
 /** A renderable's transform member (`position`, `scaling`, ...); undefined for another name. */
 export const textRenderableTransform = (
     name: string,
@@ -166,6 +199,11 @@ export function textDataExtentCpp(
     return `(${owner})->${axis}`;
 }
 
+/** A text data's live runs (the pin's `runs`, which aliases its `_runs`). */
+export function textDataRunsCpp(owner: string): string {
+    return `(${owner})->runs`;
+}
+
 export function readTextProperty(
     context: TextSurfaceContext,
     owner: Value,
@@ -179,7 +217,7 @@ export function readTextProperty(
             context.promoteTextData(site);
             return {
                 kind: "data",
-                cpp: `(${owner.cpp})->runs`,
+                cpp: textDataRunsCpp(owner.cpp),
                 dataType: {
                     kind: "vector",
                     element: { kind: "handle", handle: "text-run" },
@@ -213,26 +251,12 @@ export function readTextProperty(
                 dataType: { kind: "handle", handle: "text-data" },
                 freshData: true,
             };
-        if (
-            [
-                "rotationRad",
-                "scale",
-                "order",
-                "opacity",
-                "coverageGamma",
-            ].includes(name)
-        )
+        const scalar = TEXT_LAYER_SCALARS.get(name);
+        if (scalar)
             return {
-                kind: "number",
-                cpp: `(${owner.cpp})->${field(name)}`,
-                dataType: { kind: "number" },
-                freshData: true,
-            };
-        if (name === "visible")
-            return {
-                kind: "boolean",
-                cpp: `(${owner.cpp})->visible`,
-                dataType: { kind: "boolean" },
+                kind: scalar,
+                cpp: textLayerMemberCpp(owner.cpp, name),
+                dataType: { kind: scalar },
                 freshData: true,
             };
         context.fail(site, `Text layer property '${name}' is not represented.`);
@@ -288,7 +312,7 @@ export function readTextProperty(
             kind: "number",
             cpp:
                 transform === "positionPx"
-                    ? `(${owner.cpp})->${field(transform)}.${name}`
+                    ? textLayerPositionCpp(owner.cpp, name)
                     : sharedTextRecordModel().memberRead(
                           transformObject(owner.cpp, transform),
                           transformRecord(transform),
@@ -432,15 +456,7 @@ export function compileTextMutation(
     if (
         ["text-data", "text-run", "text-renderer"].includes(owner.kind) ||
         (owner.kind === "text-vector" && axis < 0) ||
-        (owner.kind === "text-layer" &&
-            ![
-                "rotationRad",
-                "scale",
-                "order",
-                "opacity",
-                "coverageGamma",
-                "visible",
-            ].includes(name)) ||
+        (owner.kind === "text-layer" && !TEXT_LAYER_SCALARS.has(name)) ||
         (owner.kind === "text-renderable" &&
             !["opacity", "order", "ignoreDepth"].includes(name))
     )
@@ -497,7 +513,7 @@ export function compileTextMutation(
     context.emit(
         owner.kind === "text-vector"
             ? transform === "positionPx"
-                ? `bbl::text_write_position_px(*(${owner.cpp}), ${axis}, ${result});`
+                ? `${textLayerPositionWriteCpp(owner.cpp, name, result)};`
                 : `${sharedTextRecordModel().memberWrite(
                       transformObject(owner.cpp, transform!),
                       transformRecord(transform!),
@@ -506,7 +522,7 @@ export function compileTextMutation(
                   )};`
             : owner.kind === "text-renderable"
               ? `${sharedTextRecordModel().memberWrite(`(${owner.cpp})`, "TextRenderable", name, result)};`
-              : `(${owner.cpp})->${field(name)} = ${result};`,
+              : `${textLayerMemberCpp(owner.cpp, name)} = ${result};`,
     );
     return {
         kind: boolean ? "boolean" : "number",

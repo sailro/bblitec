@@ -44,7 +44,10 @@ import {
     dateUtcArgumentsCpp,
 } from "../compiler/dates.js";
 import type { Feature } from "../compiler/types.js";
-import { CAPTION_ELEMENT_REFUSAL } from "../compiler/dom-lowerings.js";
+import {
+    CAPTION_ELEMENT_REFUSAL,
+    POINTER_CAPTURE_OPERATIONS,
+} from "../compiler/dom-lowerings.js";
 import {
     DOM_EVENT_METHODS,
     domListenerEventCpp,
@@ -1237,9 +1240,38 @@ function domListenerRows(): [string, Speller][] {
                 held: "void",
             };
         };
+    // A pointer capture on a retained element (the entry compiler's
+    // `POINTER_CAPTURE_OPERATIONS`), the element evaluated before the id.
+    const capture =
+        (name: string, operation: string): Speller =>
+        (call, spelling) => {
+            const [id] = plainArguments(call, spelling, 1, 1);
+            const element =
+                call.receiver?.held === "handle:ui-element" ||
+                call.receiver?.held === "value"
+                    ? spelling.convert(call.receiver, "handle:ui-element")
+                    : spelling.refuse(
+                          "A pointer capture's target is not a DOM element the IR holds.",
+                      );
+            const engine =
+                spelling.engine() ??
+                spelling.refuse(
+                    "A DOM operation in a program without its engine is not spelled yet.",
+                );
+            return {
+                cpp: `[&](const bbl::UiElementHandle element) { return ${operation}(bbl::dom_target_value(${engine}, bbl::DomEventTarget::node(element.value)), ${spelling.convert(id!, "number")}); }(${element})`,
+                held: name === "hasPointerCapture" ? "boolean" : "void",
+            };
+        };
     return [
         ["EventTarget.prototype.addEventListener", listen(false)],
         ["EventTarget.prototype.removeEventListener", listen(true)],
+        ...[...POINTER_CAPTURE_OPERATIONS].map(
+            ([api, operation]): [string, Speller] => {
+                const name = api.slice("Element.".length);
+                return [`Element.prototype.${name}`, capture(name, operation)];
+            },
+        ),
         ...[...DOM_EVENT_METHODS.keys()].map((name): [string, Speller] => [
             `Event.prototype.${name}`,
             method(name),

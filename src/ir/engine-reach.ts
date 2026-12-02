@@ -4454,7 +4454,11 @@ function reachOnce(
                 };
                 const color = argument(call, 3);
                 const known = color && generationValue(color);
-                if (color && known !== undefined) {
+                // A colour the run computes (slider values) makes the text
+                // live, its colour read at run time, as the entry compiler's.
+                const liveColor = known === UNKNOWN_AT_GENERATION;
+                if (liveColor) layout.live = true;
+                else if (color && known !== undefined) {
                     if (
                         !Array.isArray(known) ||
                         known.length !== 4 ||
@@ -4485,27 +4489,37 @@ function reachOnce(
                 const row = recordTextData(textRecords, font.font, layout);
                 if (typeof row === "string") return refuse(call.node, row);
                 if (row.layout.live) reachFeature("text:layout", call.node);
-                preparedCalls.set(call, (_engine, operands) =>
-                    textDataCreationCpp(
+                preparedCalls.set(call, (_engine, operands) => {
+                    if (!row.layout.live) return textDataCreationCpp(row, "");
+                    const at = spelledOperand(call, name, operands);
+                    const text =
+                        at(2).text?.() ??
+                        refuse(
+                            call.node,
+                            "A live text data's text is a string here.",
+                        );
+                    if (!liveColor) return textDataCreationCpp(row, text);
+                    // The colour's lanes, bound with the operands that run
+                    // code in source order (the engine call's bindings).
+                    const lanes =
+                        at(3).lanes?.(4) ??
+                        refuse(
+                            color?.node ?? call.node,
+                            "A live text colour is an array of four numbers here.",
+                        );
+                    return textDataCreationCpp(
                         row,
-                        row.layout.live
-                            ? (spelledOperand(
-                                  call,
-                                  name,
-                                  operands,
-                              )(2).text?.() ??
-                                  refuse(
-                                      call.node,
-                                      "A live text data's text is a string here.",
-                                  ))
-                            : "",
-                    ),
-                );
+                        text,
+                        `bbl::js::Tuple<4>{${lanes.join(", ")}}`,
+                    );
+                });
                 return undefined;
             }
-            // A text update lays the text out at run time: every text
-            // data is live, as the entry compiler makes it.
+            // A text update or a weight write lays the text out at run time:
+            // every text data is live, as the entry compiler makes it.
             case "updateDefaultTextData":
+            case "updateTextData":
+            case "loadFontWeightOffset":
                 promoteLiveTextData(textRecords);
                 return undefined;
             case "createTextRenderable":
@@ -8117,6 +8131,12 @@ function reachOnce(
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
+            // A text data's runs are a live one's, as the entry compiler
+            // makes every text data live where its runs are read.
+            if (owner === "text-data" && value.name === "runs") {
+                promoteLiveTextData(textRecords);
+                reachFeature("text:layout", value.node);
+            }
         } else if (
             value.kind === "call" &&
             value.callee.kind === "method" &&

@@ -112,6 +112,8 @@ import {
     transformNodeDefaults,
     type TransformNodeParameter,
 } from "./pinned-mesh-defaults.js";
+import { TEXT_LAYER_SCALARS, textLayerField } from "./compiler/text-surface.js";
+import { lazyWeightSetterCpp } from "./lowering/text-records.js";
 import {
     lightKindFacts,
     type Feature,
@@ -167,6 +169,12 @@ export interface SpelledField {
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
+    /** An object literal copying a value first, then setting its own fields (`EngineOperand.copied`). */
+    readonly copied?: {
+        readonly source: () => SpelledField;
+        readonly names: readonly string[];
+        readonly field: (name: string) => SpelledField | undefined;
+    };
     /** A dictionary's value at a key, read at run time (`EngineOperand.entry`). */
     readonly entry?: (name: string) => SpelledField | undefined;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
@@ -4376,6 +4384,227 @@ export function clearColorCpp(color: SpelledField): string {
 }
 
 /**
+ * `createTextLayer`'s options (`bbl::TextLayerOptions`), each member stored
+ * in source order (`TEXT_LAYER_SCALARS`), a position's lanes each read
+ * once in source order, then stored whole, as the entry compiler's.
+ */
+export function textLayerOptionsCpp(options: SpelledField): string {
+    const statements: string[] = [];
+    let lanes = 0;
+    for (const name of options.names ??
+        options.fail("Text options require a direct object literal.")) {
+        const value = options.field?.(name);
+        if (!value) continue;
+        const target = `options.${textLayerField(name)}`;
+        if (name === "positionPx") {
+            const axes = value.names;
+            if (
+                axes?.length !== 2 ||
+                !axes.includes("x") ||
+                !axes.includes("y")
+            )
+                return value.fail(
+                    "Text layer position requires x and y components.",
+                );
+            const read = new Map<string, string>();
+            for (const axis of axes) {
+                const lane = `text_lane_${lanes++}`;
+                const component =
+                    value.field?.(axis) ??
+                    value.fail(`Text layer position ${axis} is undefined.`);
+                statements.push(
+                    `const double ${lane} = ${spelledNumber(component, `Text layer position ${axis}`)};`,
+                );
+                read.set(axis, lane);
+            }
+            statements.push(
+                `${target} = bbl::Vec2d{${read.get("x")!}, ${read.get("y")!}};`,
+            );
+            continue;
+        }
+        const kind = TEXT_LAYER_SCALARS.get(name);
+        if (!kind)
+            return value.fail(
+                `Text layer option '${name}' is not represented.`,
+            );
+        statements.push(
+            `${target} = ${
+                kind === "boolean"
+                    ? (value.boolean?.() ??
+                      value.fail(`Text layer ${name} is a boolean here.`))
+                    : spelledNumber(value, `Text layer ${name}`)
+            };`,
+        );
+    }
+    return `[&]() { bbl::TextLayerOptions options; ${statements.join(" ")} return options; }()`;
+}
+
+/**
+ * `createTextRenderer`'s options (`bbl::TextRendererOptions`): an array
+ * literal of layers, a clear flag and a clear colour of four channels.
+ */
+function textRendererOptionsCpp(options: SpelledField): string {
+    const statements: string[] = [];
+    let layers = false;
+    for (const name of options.names ??
+        options.fail("Text options require a direct object literal.")) {
+        const value = options.field?.(name);
+        if (!value) continue;
+        if (name === "layers") {
+            const elements =
+                value.elements?.() ??
+                value.fail(
+                    "A text renderer's layers are an array literal here.",
+                );
+            statements.push(
+                `options.layers = bbl::js::Array<bbl::TextLayer>{${elements
+                    .map((layer) =>
+                        layer.handle === "text-layer"
+                            ? layer.cpp
+                            : layer.fail(
+                                  "A text renderer's layer is a text layer here.",
+                              ),
+                    )
+                    .join(", ")}};`,
+            );
+            layers = true;
+        } else if (name === "clear")
+            statements.push(
+                `options.clear = ${value.boolean?.() ?? value.fail("A text renderer's clear is a boolean here.")};`,
+            );
+        else if (name === "clearValue") {
+            if (
+                value.field &&
+                (["r", "g", "b", "a"] as const).some(
+                    (channel) => !value.field?.(channel),
+                )
+            )
+                value.fail(
+                    "A text renderer's clearValue has r, g, b and a channels.",
+                );
+            statements.push(
+                `options.clear_value = bbl::text_color(${clearColorCpp(value)});`,
+            );
+        } else value.fail(`Text renderer option '${name}' is not represented.`);
+    }
+    if (!layers) options.fail("Text renderer requires a layer array.");
+    return `[&]() { bbl::TextRendererOptions options; ${statements.join(" ")} return options; }()`;
+}
+
+/**
+ * A text run a value holds (`GlyphRun`), as the native `bbl::TextRun`: its
+ * handle, or an engine object a dynamic place holds, checked to be one.
+ */
+function textRunCpp(run: SpelledField): string {
+    return run.handle === "text-run"
+        ? run.cpp
+        : `bbl::ir::unbox_engine<bbl::TextRun>(${run.boxed?.() ?? run.fail("A text run is held as a value here.")}, "a GlyphRun")`;
+}
+
+/**
+ * A run reference (`GlyphRun | number`) a dynamic place holds, as the
+ * native `bbl::TextRunRef`: a number is a run's index.
+ */
+export function textRunRefCpp(boxed: string): string {
+    return `[](const bbl::ir::Value& ref) -> bbl::TextRunRef { if (const auto* index = ref.get_if<double>()) return *index; return bbl::ir::unbox_engine<bbl::TextRun>(ref, "a GlyphRun"); }(${boxed})`;
+}
+
+/**
+ * A `GlyphRun` value: a run held, or `{ ...run, member: value }` copying
+ * one with members replaced (`defaultColor`, `pixelsPerFontUnit`), as the
+ * entry compiler's `textRunValue`; a run's glyphs come from the pinned
+ * layout of a run held.
+ */
+function textRunValueCpp(value: SpelledField): string {
+    const copied = value.copied;
+    if (!copied) return textRunCpp(value);
+    const statements = [
+        `auto run = std::make_shared<bbl::GlyphRun>(*${textRunCpp(copied.source())});`,
+    ];
+    for (const name of copied.names) {
+        const member = copied.field(name);
+        if (name === "defaultColor") {
+            const lanes =
+                member?.lanes?.(4) ??
+                value.fail(
+                    "A text run's defaultColor is an array of four numbers here.",
+                );
+            statements.push(
+                `run->default_color = bbl::js::Tuple<4>{${lanes.join(", ")}};`,
+            );
+        } else if (name === "pixelsPerFontUnit")
+            statements.push(
+                `run->pixels_per_font_unit = ${member ? spelledNumber(member, "A text run's pixelsPerFontUnit") : value.fail("A text run's pixelsPerFontUnit is a number here.")};`,
+            );
+        else
+            value.fail(
+                `Text run member '${name}' is not represented; its curve set and glyphs come from the packaged repertoire.`,
+            );
+    }
+    return `[&]() { ${statements.join(" ")} return run; }()`;
+}
+
+/**
+ * `updateTextData`'s update (`bbl::TextDataUpdate`), member by member in
+ * source order, as the entry compiler's; which members an operation reads
+ * is the lowered `updateTextData`'s own switch.
+ */
+function textDataUpdateCpp(update: SpelledField): string {
+    const statements: string[] = [];
+    for (const name of update.names ??
+        update.fail("A text data update is an object literal here.")) {
+        const value = update.field?.(name);
+        if (!value) continue;
+        if (name === "update")
+            statements.push(
+                `update.update = ${value.text?.() ?? value.fail("A text data update's kind is a string here.")};`,
+            );
+        else if (name === "run" || name === "previous")
+            statements.push(
+                `update.${name} = ${
+                    value.copied || value.handle === "text-run"
+                        ? `bbl::TextRunRef{${textRunValueCpp(value)}}`
+                        : textRunRefCpp(
+                              value.boxed?.() ??
+                                  value.fail(
+                                      "A text run reference is held as a value here.",
+                                  ),
+                          )
+                };`,
+            );
+        else if (name === "insertBefore")
+            statements.push(
+                `update.insert_before = ${spelledNumber(value, "A text data update's insertBefore")};`,
+            );
+        else if (name === "runs")
+            statements.push(
+                `update.runs = bbl::js::Array<bbl::TextRun>{${(
+                    value.elements?.() ??
+                    value.fail(
+                        "A text data update's runs are an array literal here.",
+                    )
+                )
+                    .map(textRunValueCpp)
+                    .join(", ")}};`,
+            );
+        else
+            value.fail(
+                `Text data update member '${name}' is not represented; a replacement GlyphStorage needs outlines extracted at generation.`,
+            );
+    }
+    return `[&]() { bbl::TextDataUpdate update; ${statements.join(" ")} return update; }()`;
+}
+
+/**
+ * The function `loadFontWeightOffset` resolves to (`lazyWeightSetterCpp`),
+ * as the program's function value: it takes the text data, a run
+ * reference and the offset.
+ */
+function textWeightSetterValueCpp(): string {
+    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<>{}, [](auto&, bbl::ir::Value, bbl::ir::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { ${lazyWeightSetterCpp()}(bbl::ir::unbox_engine<bbl::TextData>(bbl::ir::argument(arguments, 0), "a TextData"), ${textRunRefCpp("bbl::ir::argument(arguments, 1)")}, bbl::ir::to_number(bbl::ir::argument(arguments, 2))); return bbl::ir::Value(); })))`;
+}
+
+/**
  * A render target's texture entering a Texture2D's storage: the file facade
  * that keeps its identity (`bbl::retained_render_texture`).
  */
@@ -5681,6 +5910,69 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (_engine, [scene, renderable]) =>
             `bbl::add_text_renderable_to_scene(${scene}, ${renderable})`,
+        synchronous: true,
+    },
+    /** The standalone text renderer's layer over a text data (`textLayerOptionsCpp`). */
+    createTextLayer: {
+        features: ["text:data", "renderer:text"],
+        parameters: [
+            handle("text-data"),
+            { kind: "bag", spell: textLayerOptionsCpp },
+        ],
+        required: 1,
+        spell: (_engine, [data, options]) =>
+            `bbl::create_text_layer(${data}, ${options ?? "std::nullopt"})`,
+        result: "text-layer",
+        synchronous: true,
+    },
+    /** A renderer of text layers over the engine's text surface (`textRendererOptionsCpp`). */
+    createTextRenderer: {
+        features: ["renderer:text"],
+        parameters: [
+            handle("engine"),
+            { kind: "bag", spell: textRendererOptionsCpp },
+        ],
+        required: 2,
+        spell: (_engine, [engine, options]) =>
+            `bbl::create_text_renderer(bbl::text_surface(${engine}), ${options})`,
+        result: "text-renderer",
+        synchronous: true,
+    },
+    registerTextRenderer: {
+        features: ["renderer:text"],
+        parameters: [handle("text-renderer")],
+        required: 1,
+        spell: (_engine, [renderer]) =>
+            `bbl::register_text_renderer(${renderer})`,
+        synchronous: true,
+    },
+    /**
+     * A text data's run edit (`textDataUpdateCpp`): the engine reach makes
+     * every text data live (`promoteLiveTextData`).
+     */
+    updateTextData: {
+        features: ["text:layout"],
+        parameters: [
+            handle("text-data"),
+            { kind: "bag", spell: textDataUpdateCpp },
+        ],
+        required: 2,
+        spell: (_engine, [data, update]) =>
+            `bbl::update_text_data(${data}, ${update})`,
+        synchronous: true,
+    },
+    /**
+     * The pin's lazy weight setter, as the program's function value
+     * (`textWeightSetterValueCpp`): the native one is ready when it
+     * returns, so its promise settles at once. The engine reach makes
+     * every text data live.
+     */
+    loadFontWeightOffset: {
+        features: ["text:layout", "text:weight"],
+        parameters: [],
+        required: 0,
+        spell: () => textWeightSetterValueCpp(),
+        value: true,
         synchronous: true,
     },
 

@@ -3546,6 +3546,29 @@ export function objectFields(
 }
 
 /**
+ * An object literal that copies one value, then sets fields of its own
+ * (`{ ...run, defaultColor: color }`): the value it copies and its fields
+ * by name, in source order; undefined for another expression.
+ */
+export function copiedObjectFields(expression: IrExpression):
+    | {
+          readonly source: IrExpression;
+          readonly fields: ReadonlyMap<string, IrExpression>;
+      }
+    | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object-members") return undefined;
+    const [first, ...rest] = object.members;
+    if (first?.kind !== "spread") return undefined;
+    const fields = new Map<string, IrExpression>();
+    for (const member of rest) {
+        if (member.kind !== "field") return undefined;
+        fields.set(object.layout.fields[member.field]!.name, member.value);
+    }
+    return { source: first.value, fields };
+}
+
+/**
  * The values a `for...of` takes where generation knows them: an array
  * literal written in place, or the one a local was declared with, which no
  * read changes (`unchangedLocal`) and no store reaches through

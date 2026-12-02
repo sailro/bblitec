@@ -6,7 +6,12 @@ import type {
 } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
+    TEXT_LAYER_SCALARS,
     textDataExtentCpp,
+    textDataRunsCpp,
+    textLayerMemberCpp,
+    textLayerPositionCpp,
+    textLayerPositionWriteCpp,
     textRenderableTransform,
     textTransformArity,
     textTransformSetCpp,
@@ -288,6 +293,16 @@ export interface EngineOperand {
     readonly handle?: EngineObjectKind;
     /** An object literal operand's field, spelled when asked. */
     readonly field?: (name: string) => EngineOperand | undefined;
+    /**
+     * An object literal copying a value first (`{ ...run, defaultColor }`,
+     * `copiedObjectFields`): the value it copies and its own fields, each
+     * spelled when asked; never spelled whole.
+     */
+    readonly copied?: {
+        readonly source: () => EngineOperand;
+        readonly names: readonly string[];
+        readonly field: (name: string) => EngineOperand | undefined;
+    };
     /**
      * A record a local holds, no literal, every object of which literals of
      * one shape made (`recordShape`): its field names in that shape's order
@@ -742,6 +757,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: textDataExtentCpp(object.cpp, name),
                     primitive: "number",
                 };
+            // A text data's live runs, an array of their handles, boxed.
+            if (object.handle === "text-data" && name === "runs")
+                return {
+                    cpp: `bbl::ir::engine_array(${textDataRunsCpp(object.cpp)})`,
+                    value: true,
+                };
+            const layerScalar =
+                object.handle === "text-layer"
+                    ? TEXT_LAYER_SCALARS.get(name)
+                    : undefined;
+            if (layerScalar)
+                return {
+                    cpp: textLayerMemberCpp(object.cpp, name),
+                    primitive: layerScalar,
+                };
             // A render target a task publishes (a pass's `outputTexture`).
             const target = options.taskTargets.get(node);
             if (target)
@@ -929,6 +959,30 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         : `${record}.${cameraField} ${arithmetic(operator, node)} (${spelled})`,
                     true,
                 )};`;
+            }
+            // A text layer's scalar member, the previous value read first
+            // for a compound store, as the entry compiler's.
+            const layerScalar =
+                object.handle === "text-layer"
+                    ? TEXT_LAYER_SCALARS.get(name)
+                    : undefined;
+            if (layerScalar) {
+                const member = textLayerMemberCpp(object.cpp, name);
+                if (layerScalar === "boolean")
+                    return operator === undefined
+                        ? `${member} = ${recordBoolean(value, name, node)};`
+                        : refuse(
+                              node,
+                              `A text layer's ${name} is stored whole.`,
+                          );
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    name,
+                );
+                return operator === undefined
+                    ? `${member} = ${number};`
+                    : `{ const double text_previous = ${member}; ${member} = text_previous ${arithmetic(operator, node)} (${number}); }`;
             }
             if (operator !== undefined)
                 return refuse(
@@ -1519,6 +1573,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.target.${component}`,
                     primitive: "number",
                 };
+            if (
+                object.handle === "text-layer" &&
+                vector === "positionPx" &&
+                (component === "x" || component === "y")
+            )
+                return {
+                    cpp: textLayerPositionCpp(object.cpp, component),
+                    primitive: "number",
+                };
             const transform = sceneNodeTransformDescriptor(vector);
             if (
                 !transform ||
@@ -1555,6 +1618,24 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return [
                     `${recordAt(`${options.engine}.materials`, object.cpp)}.${layer.field} = static_cast<float>(${spellArgument({ kind: "number", precision: "double" }, value, component)});`,
+                ];
+            }
+            // A text layer's position lane, the previous value read first
+            // for a compound store, as the entry compiler's.
+            if (
+                object.handle === "text-layer" &&
+                vector === "positionPx" &&
+                (component === "x" || component === "y")
+            ) {
+                const number = spellArgument(
+                    { kind: "number", precision: "double" },
+                    value,
+                    component,
+                );
+                return [
+                    operator === undefined
+                        ? `${textLayerPositionWriteCpp(object.cpp, component, number)};`
+                        : `{ const double text_previous = ${textLayerPositionCpp(object.cpp, component)}; ${textLayerPositionWriteCpp(object.cpp, component, `text_previous ${arithmetic(operator, node)} (${number})`)}; }`,
                 ];
             }
             // A camera's vector component, through its generated setter,
@@ -2337,6 +2418,19 @@ function spelledField(
                   entry: (name: string) => {
                       const named = entry(name);
                       return named && spelledField(named, operation);
+                  },
+              }
+            : {}),
+        ...(operand.copied
+            ? {
+                  copied: {
+                      source: () =>
+                          spelledField(operand.copied!.source(), operation),
+                      names: operand.copied.names,
+                      field: (name: string) => {
+                          const named = operand.copied!.field(name);
+                          return named && spelledField(named, operation);
+                      },
                   },
               }
             : {}),

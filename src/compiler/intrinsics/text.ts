@@ -32,6 +32,7 @@ import {
     lazyWeightSetterCpp,
     sharedTextRecordModel,
 } from "../../lowering/text-records.js";
+import { TEXT_LAYER_SCALARS, textLayerField } from "../text-surface.js";
 
 export interface TextIntrinsicContext
     extends
@@ -171,7 +172,10 @@ export function compileTextIntrinsic(
         context.reachFeature("text:layout", call);
         return {
             kind: "void",
-            cpp: `bbl::update_text_data(${owner.cpp}, ${update})`,
+            cpp: ENGINE_OPERATIONS.updateTextData.spell("", [
+                owner.cpp,
+                update,
+            ]),
         };
     }
     if (name === "createTextLayer") {
@@ -189,7 +193,8 @@ export function compileTextIntrinsic(
             context,
             call.arguments[1],
         )) {
-            const native = snakeCase(field);
+            const native = textLayerField(field);
+            const scalar = TEXT_LAYER_SCALARS.get(field);
             if (field === "positionPx") {
                 const components = textOptionEntries(context, value);
                 if (
@@ -223,19 +228,10 @@ export function compileTextIntrinsic(
                     kind: "expression",
                     code: `${options}.${native} = ${position};`,
                 });
-            } else if (
-                [
-                    "rotationRad",
-                    "scale",
-                    "order",
-                    "opacity",
-                    "coverageGamma",
-                    "visible",
-                ].includes(field)
-            ) {
+            } else if (scalar) {
                 context.emit({
                     kind: "expression",
-                    code: `${options}.${native} = ${field === "visible" ? context.compileBoolean(value) : context.compileNumber(value, "double")};`,
+                    code: `${options}.${native} = ${scalar === "boolean" ? context.compileBoolean(value) : context.compileNumber(value, "double")};`,
                 });
             } else
                 context.fail(
@@ -247,7 +243,10 @@ export function compileTextIntrinsic(
         context.reachFeature("renderer:text", call);
         return {
             kind: "text-layer",
-            cpp: `bbl::create_text_layer(${owner.cpp}, ${options})`,
+            cpp: ENGINE_OPERATIONS.createTextLayer.spell("", [
+                owner.cpp,
+                options,
+            ]),
             dataType: { kind: "handle", handle: "text-layer" },
         };
     }
@@ -291,7 +290,10 @@ export function compileTextIntrinsic(
         context.reachFeature("renderer:text", call);
         return {
             kind: "text-renderer",
-            cpp: `bbl::create_text_renderer(bbl::text_surface(${engine.cpp}), ${options})`,
+            cpp: ENGINE_OPERATIONS.createTextRenderer.spell("", [
+                engine.cpp,
+                options,
+            ]),
             engineCpp: engine.cpp,
             dataType: { kind: "handle", handle: "text-renderer" },
         };
@@ -303,7 +305,7 @@ export function compileTextIntrinsic(
         context.reachFeature("renderer:text", call);
         return {
             kind: "void",
-            cpp: `bbl::register_text_renderer(${value.cpp})`,
+            cpp: ENGINE_OPERATIONS.registerTextRenderer.spell("", [value.cpp]),
         };
     }
     if (name === "updateDefaultTextData") {
