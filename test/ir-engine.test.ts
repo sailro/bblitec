@@ -16294,3 +16294,48 @@ test("reaches the compute family, each resource the kind its types prove, throug
     );
 });
 
+
+test("drives a physics character controller: its capsule, a move and its position each step, its trigger collisions' records, a camera's position and a body's node", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createCapsule, createEngine, createHavokWorld, createPhysicsCharacterController, createSceneContext, onPhysicsAfterStep, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const capsule = createCapsule(engine, { height: 1.8, radius: 0.4 });
+    addToScene(scene, capsule);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const character = createPhysicsCharacterController(world, { x: 0, y: 1, z: 0 }, { capsuleHeight: 1.8, capsuleRadius: 0.4 });
+    const touched: string[] = [];
+    character.onTriggerCollisionObservable.add((event) => {
+        touched.push(event.collider.node.name + event.impulsePosition.x);
+    });
+    onPhysicsAfterStep(world, (dt) => {
+        const yaw = Math.atan2(camera.target.x - camera.position.x, camera.target.z - camera.position.z);
+        character.moveWithCollisions({ x: Math.sin(yaw) * dt, y: -dt, z: Math.cos(yaw) * dt });
+        const p = character.getPosition();
+        capsule.position.set(p.x, p.y, p.z);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "character.ts" },
+    );
+    for (const pattern of [
+        /bbl::character::create_physics_character_controller\([^;]*bbl::character::options\(bbl::js::Nullable<double>\{1\.8\}, bbl::js::Nullable<double>\{0\.4\}\)\)/,
+        /->onTriggerCollisionObservable\.add\(bbl::ir::event_callback<bbl::character::CharacterCollisionEvent>\(/,
+        /\(\*record\.impulsePosition\)\.x/,
+        /bbl::upstream::physics_body_node\(/,
+        /\.position\.x/,
+        /->moveWithCollisions\(bbl::character::vector\(/,
+        /bbl::ir::vec3_value\(\*[^;]*->getPosition\(\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("physics:character-controller"));
+});

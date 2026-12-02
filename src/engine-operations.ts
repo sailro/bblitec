@@ -78,6 +78,7 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { CHARACTER_CONTROLLER } from "./compiler/intrinsics/character-controller.js";
 import {
     audioEngineUnlockCpp,
     realmAudioEngineCpp,
@@ -5758,7 +5759,9 @@ const PHYSICS_COLLISION_INFO_FIELDS = [
 /**
  * The record each pinned physics event stream hands its handler: its
  * generated type and its fields. A trigger's has its type alone (its
- * bodies are `onPhysicsTriggerBodies`', which is not reached).
+ * bodies are `onPhysicsTriggerBodies`', which is not reached); a
+ * character controller's (`bbl::character`) holds its vectors by
+ * reference.
  */
 export const PHYSICS_EVENT_INFO = {
     collision: {
@@ -5773,6 +5776,23 @@ export const PHYSICS_EVENT_INFO = {
                 "string",
                 (info: string) =>
                     `std::string(bbl::upstream::physics_trigger_type_name(${info}.type))`,
+            ],
+        ],
+    },
+    character: {
+        type: "bbl::character::CharacterCollisionEvent",
+        fields: [
+            [
+                "collider",
+                "physics-body",
+                (info: string) => `${info}.collider->value`,
+            ],
+            ["colliderIndex", "number", (info: string) => `${info}.colliderIndex`],
+            ["impulse", "vec3", (info: string) => `(*${info}.impulse)`],
+            [
+                "impulsePosition",
+                "vec3",
+                (info: string) => `(*${info}.impulsePosition)`,
             ],
         ],
     },
@@ -9494,6 +9514,71 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [sprite]) =>
             `bbl::remove_billboard_sprite(${engine}, ${sprite})`,
+        synchronous: true,
+    },
+    /** The pin's character controller over a world (`CHARACTER_CONTROLLER`). */
+    createPhysicsCharacterController: {
+        features: CHARACTER_CONTROLLER.features,
+        parameters: [
+            handle("physics-world"),
+            { kind: "vec3", precision: "double" },
+            {
+                kind: "bag",
+                spell: (bag) => {
+                    for (const name of bag.names ?? [])
+                        if (
+                            !(
+                                CHARACTER_CONTROLLER.options as readonly string[]
+                            ).includes(name)
+                        )
+                            bag.fail(CHARACTER_CONTROLLER.optionsRefusal);
+                    return CHARACTER_CONTROLLER.optionsCpp((name) => {
+                        const field = bag.field?.(name);
+                        return (
+                            field &&
+                            (field.number?.() ??
+                                field.fail(
+                                    `A character controller's ${name} is a number here.`,
+                                ))
+                        );
+                    });
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, position, options]) =>
+            CHARACTER_CONTROLLER.createCpp(
+                world ?? "",
+                position ?? "",
+                options ?? "",
+            ),
+        result: "physics-character-controller",
+        synchronous: true,
+    },
+    /**
+     * `controller.onTriggerCollisionObservable.add(handler)`: the handler
+     * takes each `CharacterCollisionEvent` (`PHYSICS_EVENT_INFO`). No
+     * export names it: the engine stage rewrites the call to this
+     * operation (`characterTriggerSubscriptions`), as the entry compiler
+     * recognizes it; the remover it returns is not reached.
+     */
+    characterControllerTriggerCollision: {
+        features: [],
+        parameters: [
+            handle("physics-character-controller"),
+            {
+                kind: "event-callback",
+                event: PHYSICS_EVENT_INFO.character.type,
+                value: (record) =>
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.character.fields,
+                        record,
+                    ),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [controller, callback]) =>
+            `static_cast<void>(${CHARACTER_CONTROLLER.observerAddCpp(controller ?? "", callback ?? "")})`,
         synchronous: true,
     },
     /**

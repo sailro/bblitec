@@ -275,6 +275,7 @@ export function engineStage(
     }
     foldPinnedConstants(program, checker);
     spriteRendererHookPushes(program, checker);
+    characterTriggerSubscriptions(program, checker);
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
@@ -4465,6 +4466,64 @@ function spriteRendererHookPushes(
                         optional: false,
                     },
                     arguments: [{ value: hooks.object, spread: false }, hook],
+                    optional: false,
+                },
+            };
+        });
+}
+
+/**
+ * A statement subscribing a handler to a character controller's trigger
+ * collisions (`controller.onTriggerCollisionObservable.add(handler)`): the
+ * engine operation that does (`characterControllerTriggerCollision`), as
+ * the entry compiler recognizes the observable. A subscription whose
+ * remover is kept stays a call, which emission refuses.
+ */
+function characterTriggerSubscriptions(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            const add =
+                statement.kind === "expression" ? statement.value : undefined;
+            const observable =
+                add?.kind === "call" &&
+                add.callee.kind === "method" &&
+                add.callee.name === "add" &&
+                !add.callee.optional
+                    ? unview(add.callee.receiver)
+                    : undefined;
+            const [handler, ...others] =
+                add?.kind === "call" ? add.arguments : [];
+            if (
+                add?.kind !== "call" ||
+                observable?.kind !== "property" ||
+                observable.optional ||
+                observable.name !== "onTriggerCollisionObservable" ||
+                engineHandleKind(
+                    checker.getNonNullableType(observable.object.type),
+                ) !== "physics-character-controller" ||
+                !handler ||
+                handler.spread ||
+                others.length > 0
+            )
+                return undefined;
+            return {
+                kind: "expression",
+                value: {
+                    kind: "call",
+                    node: add.node,
+                    type: checker.getVoidType(),
+                    callee: {
+                        kind: "intrinsic",
+                        name: `${PINNED_PACKAGE}#characterControllerTriggerCollision`,
+                        optional: false,
+                    },
+                    arguments: [
+                        { value: observable.object, spread: false },
+                        handler,
+                    ],
                     optional: false,
                 },
             };

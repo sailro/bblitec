@@ -34,6 +34,11 @@ function handle(kind: HandleKind, cpp: string, owner: Value): Value {
     });
 }
 
+/** A physics body's `node`, the scene node it drives; both pipelines read it. */
+export function physicsBodyNodeCpp(body: string): string {
+    return `bbl::upstream::physics_body_node(${body})`;
+}
+
 /** Private Lite records remain typed transports across the solver boundary. */
 export function readPhysicsProperty(
     context: PropertyContext,
@@ -56,11 +61,7 @@ export function readPhysicsProperty(
             );
         if (property === "node")
             return {
-                ...handle(
-                    "scene-node",
-                    `bbl::upstream::physics_body_node(${owner.cpp})`,
-                    owner,
-                ),
+                ...handle("scene-node", physicsBodyNodeCpp(owner.cpp), owner),
                 engineCpp:
                     owner.engineCpp ??
                     `(*bbl::upstream::physics_world_state(bbl::upstream::physics_body_world(${owner.cpp})).engine)`,
