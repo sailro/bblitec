@@ -16061,6 +16061,13 @@ test("reaches the compute family, each resource the kind its types prove, throug
         // A realm program runs on the window application's workers.
         runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A binding the calls pass different engine objects selects the one the
+    // run's value holds among those alone.
+    const mixed = compileIrSource(
+        COMPUTE_PROGRAM("samples").replace("outputTex: copy });", "outputTex: copy, samples: sampled(copy) });"),
+        { fileName: "compute-mixed.ts" },
+    ).cpp;
+    assert.match(mixed, /compute_object->get_if<(bbl::StorageBufferHandle|std::shared_ptr<bbl::ComputeTextureResource>)>\(\) != nullptr; \}\(\) \? bbl::ComputeBindingInput\(/);
     // A resource whose type proves no one kind refuses.
     assert.throws(
         () => compileIrSource(COMPUTE_PROGRAM("(canvas.width > 0 ? samples : sampled(copy))"), { fileName: "compute-union.ts" }),
