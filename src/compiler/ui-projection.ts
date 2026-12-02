@@ -2414,49 +2414,31 @@ export class UiProjection {
                 if (typeof part === "string") {
                     source += part;
                 } else {
-                    source += `__BBLITE_UI_STYLE_${substitutions.length}__`;
+                    source += UiStyleLowering.uiStyleHole(substitutions.length);
                     substitutions.push(part);
                 }
             }
-            const enclosing = this.styles.numericStyleHoles;
-            this.styles.numericStyleHoles = new Set(
-                substitutions.flatMap((substitution, index) =>
-                    unionMembers(
-                        this.context.checker.getTypeAtLocation(substitution),
-                    ).every((member) => valueKindOf(member) === "number")
-                        ? [index]
-                        : [],
+            const chunks = this.styles.lowerUiStyleTemplate(
+                source,
+                new Set(
+                    substitutions.flatMap((substitution, index) =>
+                        unionMembers(
+                            this.context.checker.getTypeAtLocation(substitution),
+                        ).every((member) => valueKindOf(member) === "number")
+                            ? [index]
+                            : [],
+                    ),
                 ),
+                expression,
             );
-            let lowered: string;
-            try {
-                lowered = this.styles.lowerUiAttributeLiteral(
-                    "style",
-                    source,
-                    expression,
-                );
-            } finally {
-                this.styles.numericStyleHoles = enclosing;
-            }
-            const chunks = lowered.split(
-                /(__BBLITE_UI_(?:STYLE|ASSET)_\d+__)/g,
+            const parts = chunks.map((chunk) =>
+                typeof chunk === "string"
+                    ? this.context.cppString(chunk)
+                    : this.uiTemplateSubstitutionCpp(
+                          substitutions[chunk]!,
+                          "Native UI cssText",
+                      ),
             );
-            const parts: string[] = [];
-            for (const chunk of chunks) {
-                if (!chunk) continue;
-                const marker = chunk.match(
-                    /^__BBLITE_UI_(STYLE|ASSET)_(\d+)__$/,
-                );
-                if (!marker) {
-                    parts.push(this.context.cppString(chunk));
-                    continue;
-                }
-                const substitution = this.uiTemplateSubstitutionCpp(
-                    substitutions[Number(marker[2])]!,
-                    "Native UI cssText",
-                );
-                parts.push(substitution);
-            }
             this.context.reachJsData();
             return `bbl::js::concat(${parts.join(", ")})`;
         }

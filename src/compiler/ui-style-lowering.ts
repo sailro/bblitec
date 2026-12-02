@@ -1201,6 +1201,39 @@ export class UiStyleLowering {
         );
     }
 
+    /** The placeholder a style template's run-time substitution takes, by its order. */
+    public static uiStyleHole(index: number): string {
+        return `__BBLITE_UI_STYLE_${index}__`;
+    }
+
+    /**
+     * A style template (`cssText`) lowered with a run-time hole for each
+     * substitution (`uiStyleHole` in `source`; `numeric` the holes holding
+     * numbers): its fixed chunks and its holes, by substitution order, each
+     * hole's text joined in at run time, as both pipelines spell it.
+     */
+    public lowerUiStyleTemplate(
+        source: string,
+        numeric: ReadonlySet<number>,
+        site: ts.Node,
+    ): (string | number)[] {
+        const enclosing = this.numericStyleHoles;
+        this.numericStyleHoles = numeric;
+        let lowered: string;
+        try {
+            lowered = this.lowerUiAttributeLiteral("style", source, site);
+        } finally {
+            this.numericStyleHoles = enclosing;
+        }
+        return lowered
+            .split(/(__BBLITE_UI_(?:STYLE|ASSET)_\d+__)/g)
+            .filter(Boolean)
+            .map((chunk) => {
+                const hole = /^__BBLITE_UI_(?:STYLE|ASSET)_(\d+)__$/.exec(chunk);
+                return hole ? Number(hole[1]) : chunk;
+            });
+    }
+
     public lowerUiAttributeLiteral(
         name: string,
         value: string,

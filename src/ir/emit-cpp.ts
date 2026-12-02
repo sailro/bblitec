@@ -139,6 +139,7 @@ import {
 } from "./effects.js";
 import {
     uiSetInnerRmlCpp,
+    uiSetAttributeCpp,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
@@ -168,9 +169,10 @@ export interface EngineProgram {
     >;
     /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
-    /** An `innerHTML` store of flat markup the reach lowered (its `lowered-flat` spelling). */
+    /** An `innerHTML` or `cssText` store of a flat string the reach lowered (its `lowered-flat` spelling). */
     readonly flatMarkup: (store: IrExpression) =>
         | {
+              readonly style?: true;
               readonly chunks: readonly (string | number)[];
               readonly substitutions: readonly IrExpression[];
           }
@@ -2050,7 +2052,8 @@ class ProgramEmitter {
             );
         if (particle) return particle;
         // Flat markup (`lowered-flat`): the element, then each operand's
-        // text in order, escaped into the lowering's holes.
+        // text in order, escaped into the lowering's holes; a style
+        // template's joined in as it is, the element's style attribute.
         const flat = this.engineProgram?.flatMarkup(value);
         if (
             flat &&
@@ -2078,12 +2081,17 @@ class ProgramEmitter {
                   );
             const rml = `bbl::js::concat(${flat.chunks
                 .map((chunk) =>
-                    typeof chunk === "number"
-                        ? `bbl::ui_escape_rml(${texts[chunk]!.name})`
-                        : stringLiteral(chunk),
+                    typeof chunk === "string"
+                        ? stringLiteral(chunk)
+                        : flat.style
+                          ? texts[chunk]!.name
+                          : `bbl::ui_escape_rml(${texts[chunk]!.name})`,
                 )
                 .join(", ")})`;
-            return `{ const auto markup_element = ${element.cpp}; ${texts.map((text) => `const std::string ${text.name} = ${text.cpp};`).join(" ")} ${uiSetInnerRmlCpp(engine, "markup_element", rml)}; }`;
+            const store = flat.style
+                ? uiSetAttributeCpp(engine, "markup_element", stringLiteral("style"), rml)
+                : uiSetInnerRmlCpp(engine, "markup_element", rml);
+            return `{ const auto markup_element = ${element.cpp}; ${texts.map((text) => `const std::string ${text.name} = ${text.cpp};`).join(" ")} ${store}; }`;
         }
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
         // once, then the store its name makes (`EngineReach.keyedStores`).

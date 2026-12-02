@@ -1582,6 +1582,12 @@ export type StoreSpelling =
      */
     | {
           readonly kind: "lowered-flat";
+          /**
+           * Whether it is a style's `cssText` (`lowerUiStyleTemplate`):
+           * each operand's text joined in as it is, the element's style
+           * attribute.
+           */
+          readonly style?: true;
           /** The lowering's fixed text and its holes, by operand order. */
           readonly chunks: readonly (string | number)[];
           readonly substitutions: readonly IrExpression[];
@@ -1771,38 +1777,9 @@ function reachInnerMarkup(
             }
         });
     if (stores.length === 0) return;
-    // A flat markup a store builds (`a${b}c` or `a + b`): its known
-    // text with a hole for each run-time operand, which is its text, as
-    // the entry compiler's `uiMarkupForm` takes it; undefined for another.
-    const flatMarkup = (
-        value: IrExpression,
-    ): { source: string; substitutions: IrExpression[] } | undefined => {
-        const substitutions: IrExpression[] = [];
-        let source = "";
-        const add = (part: IrExpression): boolean => {
-            const read = unview(part);
-            const known = generationValue(read);
-            if (typeof known === "string") {
-                source += known;
-                return true;
-            }
-            if (read.kind === "binary" && read.operator === "+")
-                return add(read.left) && add(read.right);
-            if (read.kind === "template")
-                return read.strings.every((text, index) => {
-                    source += text;
-                    const each = read.values[index];
-                    return each === undefined || add(each);
-                });
-            if (read.kind === "conditional") return false;
-            source += uiMarkupHole(substitutions.length);
-            substitutions.push(part);
-            return true;
-        };
-        return add(value) && substitutions.length > 0
-            ? { source, substitutions }
-            : undefined;
-    };
+    // A flat markup a store builds, as the entry compiler's
+    // `uiMarkupForm` takes it.
+    const flatMarkup = (value: IrExpression) => flatString(value, uiMarkupHole);
     // Each store's markup: the one generation knows, else every markup it
     // may store (`stringAlternatives`).
     const alternativesOf = stringAlternatives(program);
@@ -15593,6 +15570,27 @@ function reachOnce(
                             ),
                         })),
                     });
+                // A template of run-time operands: its known text lowered
+                // with a hole for each (`lowerUiStyleTemplate`).
+                const flat =
+                    sources === undefined
+                        ? flatString(expression.value, UiStyleLowering.uiStyleHole)
+                        : undefined;
+                if (flat)
+                    storeSpellings.set(expression, {
+                        kind: "lowered-flat",
+                        style: true,
+                        chunks: uiStyles.lowerUiStyleTemplate(
+                            flat.source,
+                            new Set(
+                                flat.substitutions.flatMap((each, index) =>
+                                    holdsOnly(each.type, ["number"]) ? [index] : [],
+                                ),
+                            ),
+                            expression.value.node,
+                        ),
+                        substitutions: flat.substitutions,
+                    });
                 return;
             }
             // A known value of a style property the entry compiler audits
@@ -18902,6 +18900,42 @@ function getterField(owner: IrClass, name: string): string | undefined {
             : undefined;
     }
     return undefined;
+}
+
+/**
+ * A flat string a store builds (`a${b}c` or `a + b`): its known text with
+ * a hole (`hole`) for each run-time operand, which is its text; undefined
+ * for another, or for one without a run-time operand.
+ */
+function flatString(
+    value: IrExpression,
+    hole: (index: number) => string,
+): { source: string; substitutions: IrExpression[] } | undefined {
+    const substitutions: IrExpression[] = [];
+    let source = "";
+    const add = (part: IrExpression): boolean => {
+        const read = unview(part);
+        const known = generationValue(read);
+        if (typeof known === "string") {
+            source += known;
+            return true;
+        }
+        if (read.kind === "binary" && read.operator === "+")
+            return add(read.left) && add(read.right);
+        if (read.kind === "template")
+            return read.strings.every((text, index) => {
+                source += text;
+                const each = read.values[index];
+                return each === undefined || add(each);
+            });
+        if (read.kind === "conditional") return false;
+        source += hole(substitutions.length);
+        substitutions.push(part);
+        return true;
+    };
+    return add(value) && substitutions.length > 0
+        ? { source, substitutions }
+        : undefined;
 }
 
 /** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
