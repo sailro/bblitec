@@ -1970,25 +1970,31 @@ function reachOnce(
      * generation runs and bakes, or an image at a URL generation knows.
      */
     const spriteAtlasAsset = (source: IrExpression): CompileAsset => {
+        // The factory call first, as the entry compiler's
+        // `registerSpriteAtlasAsset` takes it: also where generation folded
+        // the call to the data URL it returns (`foldBrowserGeneratedStrings`).
+        const drawn = unview(source);
+        const reference = executedModule(drawn);
+        if (reference) {
+            if (
+                ts.isCallExpression(drawn.node) &&
+                drawn.node.arguments.length !== 0
+            )
+                refuse(
+                    drawn.node,
+                    "A drawn sprite atlas factory takes no arguments.",
+                );
+            return assetRegistry.registerAsset(
+                spriteAtlasAssetSource(reference.module, reference.exportName),
+                "sprite-atlas",
+            );
+        }
         const url = generationValue(source);
         if (typeof url === "string")
             return assetRegistry.registerAsset(url, "texture");
-        const drawn = unview(source);
-        const reference =
-            drawn.kind === "call" ? executedModule(drawn) : undefined;
-        if (drawn.kind !== "call" || !reference)
-            return refuse(
-                source.node,
-                "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
-            );
-        if (drawn.arguments.length !== 0)
-            refuse(
-                drawn.node,
-                "A drawn sprite atlas factory takes no arguments.",
-            );
-        return assetRegistry.registerAsset(
-            spriteAtlasAssetSource(reference.module, reference.exportName),
-            "sprite-atlas",
+        return refuse(
+            source.node,
+            "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
         );
     };
     /**

@@ -1255,6 +1255,13 @@ main().catch(console.error);
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
+    // The drawn atlas is the module's baked sprite atlas, as the entry
+    // compiler registers it, and the folded factory's canvas never runs.
+    assert.deepEqual(
+        manifest.assets.map((asset) => asset.kind),
+        ["sprite-atlas"],
+    );
+    assert.ok(!manifest.features.includes("ui:rml"));
     const refused = (
         shader: string,
         extra: string | undefined,
