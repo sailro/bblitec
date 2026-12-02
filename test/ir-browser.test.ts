@@ -568,6 +568,21 @@ test("calls localStorage's methods as the entry compiler does, a missing key rea
     assert.ok(manifest.features.includes("storage:local"));
 });
 
+test("reads an element's layout extents as the entry compiler does, a canvas's client box its window element's", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const panel = document.createElement("div");
+    const pad = document.createElement("canvas");
+    console.log(panel.offsetWidth, panel.clientHeight, pad.clientWidth);`),
+        { fileName: "dom-layout-extents.ts" },
+    );
+    for (const pattern of [
+        /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.offset_width\)/,
+        /std::round\(bbl::ui_get_client_rect\([^;]*panel[^;]*\)\.unzoomed\(\)\.height\)/,
+        /bbl::pal::window_element_size\([^;]*pad[^;]*\)\.width/,
+    ])
+        assert.match(cpp, pattern);
+});
+
 test("stores and reads an element's tabIndex as the entry compiler does, a canvas keeping its own", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
