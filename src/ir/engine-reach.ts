@@ -12982,6 +12982,24 @@ function reachOnce(
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
     const childrenAliases = new Map<IrLocal, IrExpression>();
+    /** The locals a property of which the program reads or writes, found once. */
+    let propertyReads: Set<IrLocal> | undefined;
+    const propertyReadLocals = (): Set<IrLocal> => {
+        if (propertyReads) return propertyReads;
+        const found = new Set<IrLocal>();
+        for (const each of program.functions)
+            walkFunction(each, (expression) => {
+                const object =
+                    expression.kind === "property"
+                        ? unview(expression.object)
+                        : expression.kind === "assign" &&
+                            expression.target.kind === "property"
+                          ? unview(expression.target.object)
+                          : undefined;
+                if (object?.kind === "local") found.add(object.local);
+            });
+        return (propertyReads = found);
+    };
     /**
      * Each library operation's call, construction or read, by its function:
      * its row's features are reached where a run reaches the function, not
@@ -13032,6 +13050,37 @@ function reachOnce(
                         expression,
                     ]);
                 }
+                // An engine object passed to a parameter whose object type
+                // names none, a property of which the program reads:
+                // emission spells an engine object's properties by its type,
+                // so the read would fail at run time. One typed `unknown` or
+                // `any` reads through the guards that narrow it.
+                if (expression.kind === "call" && callee)
+                    for (const [
+                        index,
+                        each,
+                    ] of expression.arguments.entries()) {
+                        const parameter = callee.parameters[index]?.local;
+                        if (
+                            parameter &&
+                            !each.spread &&
+                            !(
+                                parameter.type.flags &
+                                (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
+                            ) &&
+                            engineHandleKind(
+                                checker.getNonNullableType(each.value.type),
+                            ) &&
+                            !engineHandleKind(
+                                checker.getNonNullableType(parameter.type),
+                            ) &&
+                            propertyReadLocals().has(parameter)
+                        )
+                            refuse(
+                                each.value.node,
+                                "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet: emission spells an engine object's properties by its type.",
+                            );
+                    }
                 // A library operation called or constructed, or a global read.
                 const name =
                     expression.kind === "call" &&

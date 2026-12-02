@@ -10946,6 +10946,21 @@ main().catch(console.error);
             ),
         /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
     );
+    // An engine object passed where the parameter's type names none, read
+    // there: emission spells its properties by its type, so it refuses.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program(`function install(step: number): () => void { return () => { frames += step; }; }
+interface Pose { alpha: number }
+function poseAlpha(pose: Pose): number { return pose.alpha; }`).replace(
+                    "    await registerScene(scene);",
+                    "    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    frames += poseAlpha(camera);\n    await registerScene(scene);",
+                ).replace("import { createEngine,", "import { createArcRotateCamera, createEngine,"),
+                { fileName: "structural-camera-parameter.ts" },
+            ),
+        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet/,
+    );
 });
 
 test("spells a mesh's visibility, and a scene disposal callback", () => {
