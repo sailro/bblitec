@@ -9,7 +9,12 @@ import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
+    runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import {
+    DEFAULT_UPSTREAM_EMIT_OPTIONS,
+    emitUpstreamGenerated,
+} from "../src/upstream-lower.js";
 
 const native = optionalNativeFixtureTools(false);
 
@@ -327,7 +332,7 @@ main().catch(console.error);
     );
 });
 
-test("calls a keyboard listener reading its event with its record, and refuses an event no record serves", () => {
+test("calls a keyboard or touch listener reading its event with its record, and refuses an event no record serves", (t) => {
     const listen = (type: string, listener: string) =>
         engineProgram(`    const panel = document.getElementById("panel")!;
     panel.addEventListener("${type}", ${listener});`);
@@ -342,6 +347,35 @@ test("calls a keyboard listener reading its event with its record, and refuses a
         cpp,
         /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, \[\]\(const bbl::PlatformKeyboardEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"key", "location", "repeat", "preventDefault"\}\); return bbl::ir::make_object\(shape, \{bbl::ir::Value\(event\.key\), bbl::ir::Value\(static_cast<double>\(event\.location\)\), bbl::ir::Value\(event\.repeat\), bbl::ir::event_method\(event, \+\[\]\(const bbl::PlatformKeyboardEvent& dispatched\) \{ dispatched\.prevent_default\(\); \}\)\}\); \}\)/,
     );
+    // A touch event's list, each Touch a record of its numbers.
+    const touch = compileIrSource(
+        listen(
+            "touchmove",
+            "(e) => { const first = e.touches[0]; if (first) console.log(first.clientX, first.pageY, e.shiftKey); }",
+        ),
+        { fileName: "dom-touch-reading.ts" },
+    );
+    assert.match(
+        touch.cpp,
+        /bbl::ir::event_reading_listener<bbl::PlatformTouchEvent>\(listener, \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
+    );
+    if (native) {
+        const output = resolve("artifacts/ir-browser-native/touch-reading");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(
+            output,
+            touch.manifest.features,
+            DEFAULT_UPSTREAM_EMIT_OPTIONS,
+        );
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, touch.cpp);
+        runNativeFixtureCompiler(native, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
     for (const [type, listener, message] of [
         [
             "keydown",
@@ -350,8 +384,13 @@ test("calls a keyboard listener reading its event with its record, and refuses a
         ],
         [
             "touchmove",
-            "(e) => { console.log(e.touches.length); }",
-            "A touch listener reading its event is not spelled yet.",
+            "(e) => { const first = e.touches[0]; if (first) console.log(first.radiusX); }",
+            "A touch listener's read of a Touch's radiusX is not spelled yet.",
+        ],
+        [
+            "drop",
+            "(e) => { console.log(e.dataTransfer); }",
+            "A drag listener reading its event is not spelled yet.",
         ],
     ] as const)
         assert.throws(
