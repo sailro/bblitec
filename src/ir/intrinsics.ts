@@ -1217,13 +1217,28 @@ export function servedEventMethodCalls(
             if (called && family && isRecordEventFamily(family))
                 recordListeners.add(called);
         });
+    // The stores of a listener field (`this.onKey = (e) => {...}`), which
+    // make its closure, not read it.
+    const stores = new Set<object>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "assign") stores.add(expression.target);
+        });
     const served = new Set<ts.Node>();
     for (const listener of recordListeners) {
         const use = eventParameterUse(listener, program);
         if (!use || (use.async && use.methods.length > 0)) continue;
         // Used nowhere but as a listener: no call by name, every read of a
         // local or field holding it a listener argument, no method call of
-        // a field's name.
+        // the name of a field holding it.
+        const fields = new Set(
+            [...listenerArguments].flatMap((argument) =>
+                argument.kind === "property" &&
+                listenerFunction(argument) === listener
+                    ? [argument.name]
+                    : [],
+            ),
+        );
         let elsewhere = false;
         for (const fn of program.functions)
             walkFunction(fn, (expression) => {
@@ -1232,7 +1247,7 @@ export function servedEventMethodCalls(
                     ((expression.callee.kind === "function" &&
                         expression.callee.function === listener) ||
                         (expression.callee.kind === "method" &&
-                            listenerFields.has(expression.callee.name)))
+                            fields.has(expression.callee.name)))
                 )
                     elsewhere = true;
                 if (
@@ -1240,6 +1255,7 @@ export function servedEventMethodCalls(
                         (expression.kind === "property" &&
                             listenerFields.has(expression.name))) &&
                     !listenerArguments.has(expression) &&
+                    !stores.has(expression) &&
                     listenerFunction(expression) === listener
                 )
                     elsewhere = true;
