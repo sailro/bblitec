@@ -7389,8 +7389,35 @@ export function engineCanvasRead(value: IrExpression): boolean {
 /**
  * `locals` and the parameters, never reassigned, of a function the program
  * only calls directly, every call site passing one of them
- * (`directCalls`): each holds what one of `locals` holds.
+ * (`directCalls`), or of a constructor every construction of its class
+ * passes one, the class never read as a value; and the locals, never
+ * reassigned, declared with a field of a class instance every store to
+ * which stores one of them (`this.canvas = canvas`): each holds what one
+ * of `locals` holds.
  */
+/**
+ * Whether a class's constructor stores its field `name` at its top level
+ * before it runs any code a read of the field could be in: each statement
+ * before the store a store of a value running no code to a field of
+ * `this`.
+ */
+function storedFirst(owner: IrClass, name: string): boolean {
+    for (const statement of owner.construct?.body.statements ?? []) {
+        const store =
+            statement.kind === "expression" &&
+            statement.value.kind === "assign" &&
+            statement.value.operator === undefined &&
+            statement.value.target.kind === "property" &&
+            unview(statement.value.target.object).kind === "this"
+                ? statement.value
+                : undefined;
+        if (!store || hasEffects(store.value, true)) return false;
+        if (store.target.kind === "property" && store.target.name === name)
+            return true;
+    }
+    return false;
+}
+
 function withPassedParameters(
     program: IrProgram,
     locals: ReadonlySet<IrLocal>,
@@ -7401,8 +7428,85 @@ function withPassedParameters(
         return read.kind === "local" && held.has(read.local);
     };
     const calls = directCalls(program);
+    // A class's constructions, where it is never read as a value.
+    const classes = new Map(
+        program.classes.map((each) => [each.declaration as ts.Node, each]),
+    );
+    const instanceClass = (expression: IrExpression): IrClass | undefined => {
+        const declaration = unview(expression).type.getSymbol()?.declarations?.[0];
+        return declaration && classes.get(declaration);
+    };
+    const asValue = new Set<IrClass>();
+    const fieldStores = new Map<string, IrExpression[]>();
+    const fieldLocals: { local: IrLocal; key: string }[] = [];
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "class") asValue.add(expression.class);
+                else if (expression.kind === "new") {
+                    const construct = expression.class.construct;
+                    if (construct)
+                        calls.set(construct, [
+                            ...(calls.get(construct) ?? []),
+                            expression,
+                        ]);
+                } else if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property"
+                ) {
+                    const owner = instanceClass(expression.target.object);
+                    // A field's declaration without an initializer defines
+                    // it undefined before the constructor's body runs:
+                    // no read sees it where that body stores the field
+                    // first (`storedFirst`).
+                    if (
+                        owner &&
+                        !(
+                            ts.isPropertyDeclaration(expression.node) &&
+                            !expression.node.initializer &&
+                            storedFirst(owner, expression.target.name)
+                        )
+                    ) {
+                        const key = `${owner.id}:${expression.target.name}`;
+                        fieldStores.set(key, [
+                            ...(fieldStores.get(key) ?? []),
+                            expression.operator === undefined
+                                ? expression.value
+                                : expression,
+                        ]);
+                    }
+                }
+            },
+            (statement) => {
+                const read =
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                const owner =
+                    read?.kind === "property" ? instanceClass(read.object) : undefined;
+                if (owner && read?.kind === "property" && statement.kind === "declare")
+                    fieldLocals.push({
+                        local: statement.local,
+                        key: `${owner.id}:${read.name}`,
+                    });
+            },
+        );
+    for (const each of asValue)
+        if (each.construct) calls.delete(each.construct);
     for (let growing = held.size > 0; growing;) {
         growing = false;
+        for (const { local, key } of fieldLocals)
+            if (
+                !held.has(local) &&
+                (fieldStores.get(key) ?? []).length > 0 &&
+                fieldStores.get(key)!.every(isHeld)
+            ) {
+                held.add(local);
+                growing = true;
+            }
         for (const [fn, list] of calls)
             fn.parameters.forEach((parameter, index) => {
                 if (
@@ -7413,7 +7517,8 @@ function withPassedParameters(
                 )
                     return;
                 const passed = list.every((call) => {
-                    if (call.kind !== "call") return false;
+                    if (call.kind !== "call" && call.kind !== "new")
+                        return false;
                     const preceding = call.arguments.slice(0, index + 1);
                     const argument = call.arguments[index];
                     return (
