@@ -12,6 +12,8 @@ import {
     RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
     ADDITIONAL_SURFACE,
+    FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_CONTEXT_UPDATE,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -666,26 +668,26 @@ export function compileEngineIntrinsic(
                 validateObjectProperties(
                     context,
                     options,
-                    ["name", "clearColor", "update"],
-                    "A frame-graph context supports name, clearColor, and update.",
+                    FRAME_GRAPH_CONTEXT.options,
+                    FRAME_GRAPH_CONTEXT.optionsRefusal,
                 );
             }
             const update = options
-                ? context.objectProperty(options, "update")
+                ? context.objectProperty(options, FRAME_GRAPH_CONTEXT_UPDATE.name)
                 : undefined;
-            context.reachFeature("renderer:frame-graph", call);
+            context.reachFeature(FRAME_GRAPH_CONTEXT.feature, call);
             const nativeContext =
                 context.allocateTemporaryCppName("frame_graph");
             context.emit({
                 kind: "declaration",
                 type: "auto",
                 name: nativeContext,
-                initializer: `bbl::create_frame_graph_context(${surface.cpp})`,
+                initializer: FRAME_GRAPH_CONTEXT.cpp(surface.cpp),
             });
             if (update) {
                 context.emit({
                     kind: "expression",
-                    code: `bbl::on_frame_graph_update(${nativeContext}, ${context.callbacks.compileFrameCallback(update)});`,
+                    code: `${FRAME_GRAPH_CONTEXT.updateCpp(nativeContext, context.callbacks.compileFrameCallback(update))};`,
                 });
             }
             return {

@@ -12817,3 +12817,72 @@ main().catch(console.error);
         runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
+
+const FRAME_GRAPH_CONTEXT_PROGRAM = (options: string): string => `import { addTask, addTaskAtStart, createEngine, createFrameGraphContext, createRenderTarget, createUniformEffectRenderTask, createUniformEffectWrapper, registerFrameGraphContext, setUniformEffectUniforms, startEngine } from "babylon-lite";
+const FRAGMENT = "@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn effectFragment(input: EffectVertexOutput) -> @location(0) vec4<f32> { return u; }";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const effect = createUniformEffectWrapper(engine, { name: "pulse", fragmentWGSL: FRAGMENT, uniformByteLength: 16 });
+    const u = new Float32Array(4);
+    let elapsed = 0;
+    const source = createRenderTarget({ lbl: "pulse-source", format: engine.format, samples: 1, size: engine });
+    const context = createFrameGraphContext(engine, ${options});
+    addTaskAtStart(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-source", effect, target: source }, engine));
+    addTask(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-output", effect, target: engine.scRT }, engine));
+    registerFrameGraphContext(context);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("runs a frame-graph context's tasks, its update called each frame", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        FRAME_GRAPH_CONTEXT_PROGRAM(`{
+        name: "pulse",
+        update: (deltaMs) => {
+            elapsed += deltaMs;
+            u[0] = Math.sin(elapsed / 1000);
+            u[3] = 1;
+            setUniformEffectUniforms(effect, u);
+        },
+    }`),
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // The engine holds the context, its update registered on it.
+    assert.match(cpp, /#include <bblite\/ir_frame_graph_context\.hpp>/);
+    assert.match(cpp, /bbl::on_frame_graph_update\(\*context, \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{/);
+    assert.match(cpp, /bbl::ir::held_frame_graph_context\(/);
+    // Its tasks are its own: no scene's default render task.
+    assert.match(cpp, /bbl::add_task_at_start\(\*\w+, /);
+    assert.match(cpp, /bbl::add_task\(\*\w+, /);
+    assert.doesNotMatch(cpp, /bbl_ensure_default_render_task/);
+    assert.match(cpp, /bbl::register_frame_graph_context\(\*\w+\)/);
+    assert.ok(manifest.features.includes("renderer:frame-graph"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/frame-graph-context");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            effects: manifest.effects,
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a frame-graph context option the pin does not declare", () => {
+    assert.throws(
+        () =>
+            compileIrSource(FRAME_GRAPH_CONTEXT_PROGRAM(`{ label: "pulse" }`), {
+                fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A frame-graph context supports name, clearColor, and update\./,
+    );
+});

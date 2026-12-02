@@ -19,6 +19,7 @@ import {
     EFFECT_CLEAR_COLOR_DEFAULT,
     effectRendererOptionsCpp,
     effectTaskOptionsCpp,
+    effectTaskRendererFeature,
     ENGINE_OPERATIONS,
     spriteClearColorCpp,
 } from "../../engine-operations.js";
@@ -784,10 +785,7 @@ export function compileEffectIntrinsic(
             context.expectKind(target, "render-target", targetExpression);
             context.reachFeature("effect:wrapper", call);
             context.reachFeature("effect:task", call);
-            context.reachFeature(
-                scene ? "renderer:scene" : "renderer:frame-graph",
-                call,
-            );
+            context.reachFeature(effectTaskRendererFeature(!!scene), call);
             return {
                 kind: "task",
                 cpp: ENGINE_OPERATIONS.createEffectRenderTask.spell(engine, [

@@ -3644,15 +3644,23 @@ const effectWrapperCreation: EngineOperation = {
     synchronous: true,
 };
 
-/** An effect wrapper's frame-graph task (`effectTaskOptionsFromBag`). */
+/** The renderer an effect render task runs in: its scene's, or a scene-less frame graph's. */
+export function effectTaskRendererFeature(scene: boolean): Feature {
+    return scene ? "renderer:scene" : "renderer:frame-graph";
+}
+
+/**
+ * An effect wrapper's frame-graph task (`effectTaskOptionsFromBag`); the
+ * engine reach reaches its renderer (`effectTaskRendererFeature`).
+ */
 const effectRenderTask: EngineOperation = {
-    features: ["effect:wrapper", "effect:task", "renderer:scene"],
+    features: ["effect:wrapper", "effect:task"],
     parameters: [
         { kind: "bag", spell: effectTaskOptionsFromBag },
         handle("engine"),
         handle("scene"),
     ],
-    required: 3,
+    required: 2,
     spell: (_engine, [options, engine]) =>
         `bbl::create_effect_render_task(${engine}, ${options})`,
     result: "task",
@@ -3788,6 +3796,83 @@ export function liveTaskAddCpp(
 ): string {
     return `bbl::add_live_task(${scene}, ${task}, ${atStart})`;
 }
+
+/** A task added to a scene not registered yet, or to a frame-graph context: last, or first (`addTaskAtStart`). */
+export function taskAddCpp(owner: string, task: string, atStart: boolean): string {
+    return `bbl::${atStart ? "add_task_at_start" : "add_task"}(${owner}, ${task})`;
+}
+
+/**
+ * A frame-graph context's `update`: called each frame before its graph
+ * runs, with the frame's delta (`engine._currentDelta`).
+ */
+export const FRAME_GRAPH_CONTEXT_UPDATE = {
+    name: "update",
+    natives: ["float"],
+    argument: ([delta]) => `bbl::ir::Value(static_cast<double>(${delta}))`,
+} as const satisfies BagCallback;
+
+/**
+ * `createFrameGraphContext(surface, options)`: a scene-less frame graph,
+ * its options' `update` registered on it. The pin reads its name and
+ * clear colour nowhere else, and its `frameGraph` is natively the context
+ * itself, which holds its tasks.
+ */
+export const FRAME_GRAPH_CONTEXT = {
+    feature: "renderer:frame-graph",
+    options: ["name", "clearColor", "update"],
+    optionsRefusal:
+        "A frame-graph context supports name, clearColor, and update.",
+    graph: "frameGraph",
+    cpp: (engine: string): string =>
+        `bbl::create_frame_graph_context(${engine})`,
+    updateCpp: (context: string, callback: string): string =>
+        `bbl::on_frame_graph_update(${context}, ${callback})`,
+    registrationCpp: (context: string): string =>
+        `bbl::register_frame_graph_context(${context})`,
+} as const;
+
+/**
+ * `createFrameGraphContext`'s options spelled at run time: its update
+ * callback, or "" for none.
+ */
+function frameGraphContextUpdateFromBag(bag: SpelledField): string {
+    const names =
+        bag.names ??
+        bag.fail("its options are spelled from an object literal only.");
+    for (const name of names)
+        if (!FRAME_GRAPH_CONTEXT.options.some((each) => each === name))
+            bag.fail(FRAME_GRAPH_CONTEXT.optionsRefusal);
+    const update = bag.field?.("update");
+    return update
+        ? (update.callback?.(FRAME_GRAPH_CONTEXT_UPDATE) ??
+              update.fail("its update is a callback the engine reach walked."))
+        : "";
+}
+
+/**
+ * The task adds a frame-graph context runs in place of a scene's (their
+ * rows build the scene's default render task first): over the context
+ * the engine holds (`createFrameGraphContext`) and the task.
+ */
+export const FRAME_GRAPH_CONTEXT_TASK_OPERATIONS: Readonly<
+    Record<
+        string,
+        {
+            readonly features: readonly Feature[];
+            readonly spell: (engine: string, args: readonly string[]) => string;
+        }
+    >
+> = Object.fromEntries(
+    (["addTask", "addTaskAtStart"] as const).map((name) => [
+        name,
+        {
+            features: [],
+            spell: (_engine: string, [context, task]: readonly string[]) =>
+                taskAddCpp(`*${context}`, task ?? "", name === "addTaskAtStart"),
+        },
+    ]),
+);
 
 /**
  * `addMeshToTask(task, mesh, { material })`: the mesh drawn by the task,
@@ -9230,6 +9315,40 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) => `bbl::start_engine(${engine})`,
+        synchronous: true,
+    },
+    /**
+     * The context the engine holds (`bbl::ir::held_frame_graph_context`):
+     * registration publishes its address, which the program's locals do
+     * not outlive. Its update is registered on it.
+     */
+    createFrameGraphContext: {
+        features: [FRAME_GRAPH_CONTEXT.feature],
+        parameters: [
+            handle("engine"),
+            {
+                kind: "bag",
+                callbacks: [FRAME_GRAPH_CONTEXT_UPDATE],
+                spell: frameGraphContextUpdateFromBag,
+            },
+        ],
+        required: 1,
+        spell: (_engine, [surface, update]) => {
+            const held = `bbl::ir::held_frame_graph_context(${surface})`;
+            return update
+                ? `[&](auto context) { ${FRAME_GRAPH_CONTEXT.updateCpp("*context", update)}; return context; }(${held})`
+                : held;
+        },
+        result: "frame-graph-context-handle",
+        synchronous: true,
+    },
+    registerFrameGraphContext: {
+        ordered: true,
+        features: [],
+        parameters: [handle("frame-graph-context-handle")],
+        required: 1,
+        spell: (_engine, [context]) =>
+            FRAME_GRAPH_CONTEXT.registrationCpp(`*${context}`),
         synchronous: true,
     },
 });

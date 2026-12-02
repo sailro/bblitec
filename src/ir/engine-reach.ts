@@ -194,6 +194,9 @@ import {
     standardEmissiveTexture,
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
+    FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
+    effectTaskRendererFeature,
     ANIMATION_ADDITIVE,
     gltfAnimationGroupOnly,
     gltfLoadCpp,
@@ -909,6 +912,8 @@ type Reached =
       }
     /** A local-cubemap probe set: the plan its creation packed. */
     | { readonly kind: "pbr-local-probe-set"; readonly plan: LocalCubemapPlan }
+    /** A frame-graph context (`createFrameGraphContext`), which its `frameGraph` is too. */
+    | { readonly kind: "frame-graph-context" }
     /** A node material's block selection, the emitters generation composes (`selectedBlockEmitters`). */
     | {
           readonly kind: "node-block-loader";
@@ -3164,8 +3169,24 @@ function reachOnce(
             args[0]?.kind === "property-animation-group"
                 ? PROPERTY_GROUP_OPERATIONS[name]
                 : undefined;
-        for (const feature of propertyVariant?.features ?? reached.features)
+        // A task add on a frame-graph context runs the context's, which
+        // builds no default render task (`FRAME_GRAPH_CONTEXT_TASK_OPERATIONS`).
+        const contextVariant =
+            args[0]?.kind === "frame-graph-context"
+                ? FRAME_GRAPH_CONTEXT_TASK_OPERATIONS[name]
+                : undefined;
+        for (const feature of (propertyVariant ?? contextVariant)?.features ??
+            reached.features)
             reachFeature(feature, call.node);
+        if (contextVariant)
+            preparedCalls.set(call, (engine, [context, task]) =>
+                task?.handle === "task"
+                    ? contextVariant.spell(engine, [context?.cpp ?? "", task.cpp])
+                    : refuse(
+                          call.node,
+                          `${name} adds a render task to a frame-graph context here.`,
+                      ),
+            );
         if (propertyVariant)
             preparedCalls.set(call, (engine, [group, ...operands]) =>
                 propertyVariant.spell(engine, [
@@ -3238,6 +3259,8 @@ function reachOnce(
         switch (name) {
             case "createSurface":
                 return { kind: "surface" };
+            case "createFrameGraphContext":
+                return { kind: "frame-graph-context" };
             case "createMorphTargets":
                 return { kind: "morph-targets" };
             case "createSkeleton":
@@ -6053,6 +6076,10 @@ function reachOnce(
             }
             case "createEffectRenderTask":
             case "createUniformEffectRenderTask": {
+                reachFeature(
+                    effectTaskRendererFeature(argument(call, 2) !== undefined),
+                    call.node,
+                );
                 const options = argument(call, 0);
                 retainedClearColor(
                     options && objectField(options, "clearColor"),
@@ -8104,6 +8131,10 @@ function reachOnce(
                             ? renderTargetTextureMember(owner, name)
                             : owner?.kind === "material"
                               ? materialTexture(name)
+                              : owner?.kind === "frame-graph-context"
+                                ? name === FRAME_GRAPH_CONTEXT.graph
+                                    ? owner
+                                    : undefined
                               : owner?.kind !== "scene"
                                 ? undefined
                                 : name === "camera"

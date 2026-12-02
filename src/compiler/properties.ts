@@ -129,6 +129,7 @@ import { readPhysicsProperty } from "./physics-surface.js";
 import { geometryTaskTexture } from "./intrinsics/geometry-task-options.js";
 import {
     defaultRenderTaskHandleCpp,
+    FRAME_GRAPH_CONTEXT,
     postProcessOutputTargetCpp,
     renderTaskTargetsCpp,
 } from "../engine-operations.js";
@@ -5261,7 +5262,7 @@ export class PropertyAccessLowerer {
         }
         if (
             owner.kind === "frame-graph-context" &&
-            expression.name.text === "frameGraph"
+            expression.name.text === FRAME_GRAPH_CONTEXT.graph
         ) {
             return owner;
         }

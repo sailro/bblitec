@@ -140,6 +140,7 @@ import {
     type SpelledField,
     type BagCallback,
     SURFACE_SCENE_REGISTRATION,
+    FRAME_GRAPH_CONTEXT,
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
 } from "../engine-operations.js";
@@ -488,11 +489,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `${name} takes at most ${operation.parameters.length} argument(s).`,
                 );
-            if (operation.native)
-                options.native.define(
-                    operation.native.name,
-                    operation.native.lower,
-                );
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
                 if (canvas?.handle !== "ui-element")
@@ -569,6 +565,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     ...result,
                 };
+            // The native function its own spelling calls; a prepared call
+            // spells another (`FRAME_GRAPH_CONTEXT_TASK_OPERATIONS`).
+            if (operation.native)
+                options.native.define(
+                    operation.native.name,
+                    operation.native.lower,
+                );
             // A bag member's function, which the reach walked (`reachBag`).
             const walkedMember = (
                 value: EngineOperand,
@@ -831,6 +834,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::asset_entities(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
+            // A frame-graph context's graph: natively the context itself.
+            if (
+                object.handle === "frame-graph-context-handle" &&
+                name === FRAME_GRAPH_CONTEXT.graph
+            )
+                return { cpp: object.cpp, handle: object.handle };
             // An SSAO task's temporal settings (the reach proved the task one).
             if (object.handle === "task" && name === "temporal")
                 return {
