@@ -11438,6 +11438,43 @@ window.addEventListener("resize", () => draw(canvas, target));
     assert.ok(!manifest.features.includes("platform:window"));
 });
 
+test("holds a Sprite2D handle as the pin's record of its layer and id, and plays sprite animations stepped by the program", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addSprite2D, createEngine, createGridSpriteAtlas, createSolidTexture2D, createSprite2DLayer, createSpriteAnimationManager, createSpriteRenderer, enableSprite2DYSort, getSprite2DHandleIndex, playSprite2DAnimation, registerSpriteRenderer, setSprite2DYSortHandleBias, startEngine, updateSprite2D, updateSpriteAnimationManager } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const atlas = createGridSpriteAtlas(createSolidTexture2D(engine, 1, 1, 1, 1), { cellWidthPx: 1, cellHeightPx: 1, columns: 1, rows: 1 });
+const layer = createSprite2DLayer(atlas, { capacity: 2, depth: "none" });
+const sprite = addSprite2D(layer, { positionPx: [10, 20], frame: 0 });
+const state = enableSprite2DYSort(layer, { defaultBias: 2 });
+updateSprite2D(sprite, { positionPx: [30, 40] });
+setSprite2DYSortHandleBias(sprite, 5);
+const manager = createSpriteAnimationManager();
+playSprite2DAnimation(manager, sprite, 0, 3, true, 100, { removeWhenFinished: false });
+for (let step = 0; step < 4; step++) updateSpriteAnimationManager(manager, 100);
+registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer] }));
+await startEngine(engine);
+console.log(getSprite2DHandleIndex(sprite), state.enabled);
+`,
+        { fileName: "sprite-handles.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"layer", "id"\}\), \{bbl::ir::box_engine<bbl::Sprite2DLayerHandle>\(layer\), bbl::ir::Value\(bbl::add_sprite_2d\(/,
+    );
+    for (const spelled of [
+        /bbl::update_sprite_2d_id\([^;]*, layer, id, /,
+        /bbl::set_sprite_2d_y_sort_bias_id\([^;]*, layer, id, 5(?:\.0)?\)/,
+        /bbl::enable_sprite_2d_y_sort\([^;]*std::optional<double>\{2(?:\.0)?\}/,
+        /bbl::upstream::create_sprite_animation_manager\(/,
+        /bbl::SpriteAnimationTarget\{bbl::SpriteAnimationTargetKind::sprite_2d, layer, id, \{\}\}, 0(?:\.0)?, 3(?:\.0)?, true, 100(?:\.0)?, false\)/,
+        /bbl::upstream::update_sprite_animation_manager\(/,
+        /bbl::sprite_2d_handle_index\(/,
+    ])
+        assert.match(cpp, spelled);
+    for (const feature of ["sprite:2d", "sprite:2d-y-sort", "sprite:animation"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("runs a page script observing its canvas with a named callback and removing an element from its parent", () => {
     const { cpp } = compileIrSource(
         STARTUP_ENTRY,

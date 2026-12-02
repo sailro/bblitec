@@ -205,6 +205,7 @@ import {
     SET_PARENT,
     CHILD_PUSH,
     SPRITE_DEPTH_HOST_REFUSAL,
+    SPRITE_RENDERER_DEPTH_REFUSAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -5628,7 +5629,7 @@ function reachOnce(
                     if (layer.depth !== "none")
                         refuse(
                             element.value.node,
-                            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
+                            SPRITE_RENDERER_DEPTH_REFUSAL,
                         );
                 }
                 // The entry compiler spells a literal colour the program
@@ -5639,6 +5640,20 @@ function reachOnce(
                     "A sprite clear colour generation does not know is not reached yet.",
                 );
                 sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            // A standalone renderer's layer, one the reach knows created
+            // without depth.
+            case "addSpriteRendererLayer": {
+                const added = argument(call, 1);
+                const layer = added && expression(added);
+                if (!added || layer?.kind !== "sprite-layer")
+                    return refuse(
+                        added?.node ?? call.node,
+                        "A sprite renderer layer the engine reach does not know.",
+                    );
+                if (layer.depth !== "none")
+                    refuse(added.node, SPRITE_RENDERER_DEPTH_REFUSAL);
                 return undefined;
             }
             // A depth-hosted layer, one the reach knows created with a depth.
