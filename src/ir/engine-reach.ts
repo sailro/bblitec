@@ -40,6 +40,17 @@ import {
 } from "./scene-node-reads.js";
 import { selectsPerCallSite } from "./case-split.js";
 import {
+    CSG2_OUTPUT,
+    CSG2_READY_REFUSAL,
+    CSG2_SOLID_REFUSAL,
+    CSG2_SOURCE_REFUSAL,
+    csg2MaterialSlot,
+    csgSourceCall,
+    csgSourceMesh,
+} from "../compiler/csg-sources.js";
+import { bakedGeometryCpp, bakedMeshAsset } from "../compiler/baked-mesh.js";
+import { csg2BooleanNames, type Csg2SolidPlan } from "../pinned-csg2.js";
+import {
     decideSsaoTask,
     decideSsaoTemporal,
     recordScenePbrSsaoPlugin,
@@ -308,6 +319,7 @@ import {
     type IrEntryOptions,
     passedArguments,
 } from "./engine.js";
+import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
@@ -638,7 +650,7 @@ import {
     statementUnit,
     trialRefusals,
 } from "./refusal.js";
-import { walkFunction, walker } from "./walk.js";
+import { rewriteFunction, walkFunction, walker } from "./walk.js";
 import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import {
@@ -693,7 +705,11 @@ import {
     recordDeterministicRandomArrow,
     recordDeterministicRandomRestore,
 } from "../compiler/deterministic-random.js";
-import { libraryGlobal, libraryName } from "../compiler/symbols.js";
+import {
+    libraryGlobal,
+    libraryName,
+    valueSymbolOf,
+} from "../compiler/symbols.js";
 import {
     auditsUiStyleValue,
     nativeUiStyleProperty,
@@ -1082,6 +1098,8 @@ type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
+    /** A CSG2 solid: generation's plan (`csg-sources.ts`), which an output's bake replays. */
+    | { readonly kind: "csg2-solid"; readonly plan: Csg2SolidPlan }
     /** An array literal's elements (what `await Promise.all([...])` settles into). */
     | {
           readonly kind: "tuple";
@@ -1719,6 +1737,129 @@ function reachOnce(
     const taskTextures = new Map<IrExpression, TaskTexture>();
     const taskTargets = new Map<IrExpression, TaskTarget>();
     const keyedStores = new Map<IrExpression, readonly KeyedStore[]>();
+    /** Whether run order passed `initializeCsg2Async`. */
+    let csg2Ready = false;
+    /** The CSG2 solids `disposeCsg2` disposed. */
+    const disposedSolids = new WeakSet<Reached>();
+    /** A CSG2 solid an operation takes: generation's plan, live. */
+    const liveSolid = (
+        value: Reached | undefined,
+        call: IrExpression,
+    ): Reached & { kind: "csg2-solid" } =>
+        value?.kind === "csg2-solid" && !disposedSolids.has(value)
+            ? value
+            : refuse(call.node, CSG2_SOLID_REFUSAL);
+    /**
+     * The CSG source mesh an argument names (`csgSourceCall`,
+     * `csgSourceMesh`): the builder call proved unchanged, its options
+     * read as the numbers generation knows.
+     */
+    const csg2Source = (mesh: IrExpression) => {
+        const named = unview(mesh);
+        if (!ts.isIdentifier(named.node) && !ts.isCallExpression(named.node))
+            return undefined;
+        const builder = csgSourceCall(
+            {
+                unwrap: unwrapExpression,
+                valueSymbol: (node) => valueSymbolOf(checker, node),
+            },
+            named.node,
+        );
+        const call =
+            named.kind === "call"
+                ? named
+                : named.kind === "local" && !named.local.reassigned
+                  ? localInitializer(named.local)
+                  : undefined;
+        const made = call && unview(call);
+        if (!builder || !made || made.node !== builder) return undefined;
+        const options = argument(made, 1);
+        const read = options && unview(options);
+        const number = (value: IrExpression): number | undefined => {
+            const known = generationValue(value);
+            return typeof known === "number" ? known : undefined;
+        };
+        return csgSourceMesh(
+            engineCallName(made),
+            !read
+                ? { kind: "absent" }
+                : read.kind === "object"
+                  ? {
+                        kind: "bag",
+                        option: (name) => {
+                            const field = objectField(read, name);
+                            return field ? number(field) : "absent";
+                        },
+                    }
+                  : { kind: "scalar", value: number(read) },
+        );
+    };
+    /**
+     * `createMeshFromCsg2` / `createMeshesFromCsg2` (`CSG2_OUTPUT`): the
+     * solid's plan baked, each output a scene mesh from its packaged
+     * streams with its slot's Standard material, spelled in output order.
+     */
+    const csg2Meshes = (
+        call: IrExpression,
+        partitioned: boolean,
+        args: readonly (Reached | undefined)[],
+    ): Reached => {
+        const fail = (message: string): never => refuse(call.node, message);
+        const solid = liveSolid(args[1], call);
+        const list = partitioned ? args[2] : undefined;
+        if (partitioned && list?.kind !== "tuple")
+            fail(CSG2_OUTPUT.materialListRefusal);
+        const materials = (list?.kind === "tuple" ? list.values : []).map(
+            (material) =>
+                material?.kind === "material" && material.value.standardMaterial
+                    ? material
+                    : fail(CSG2_OUTPUT.standardRefusal),
+        );
+        const nameArgument = argument(call, partitioned ? 3 : 2);
+        const known = nameArgument ? generationValue(nameArgument) : "csg2";
+        const name =
+            typeof known === "string" ? known : fail(CSG2_OUTPUT.nameRefusal);
+        const outputs = CSG2_OUTPUT.bake(
+            solid.plan,
+            name,
+            partitioned ? materials.length : undefined,
+            fail,
+        ).map((output) => {
+            const material =
+                output.materialSlot === undefined
+                    ? undefined
+                    : materials[output.materialSlot];
+            if (partitioned && !material) fail(CSG2_OUTPUT.absentSlotRefusal);
+            return {
+                name: output.name,
+                slot: material ? output.materialSlot : undefined,
+                asset: bakedMeshAsset(assetRegistry, output.geometry),
+                sceneMeshIndex: CSG2_OUTPUT.record(sceneManifest, material?.value),
+            };
+        });
+        preparedCalls.set(call, (engine, operands) => {
+            const at = spelledOperand(call, "createMeshesFromCsg2", operands);
+            const spelled = partitioned ? at(2).elements?.() : undefined;
+            const meshes = outputs.map((output) => {
+                const material =
+                    output.slot === undefined
+                        ? undefined
+                        : (spelled?.[output.slot]?.cpp ??
+                          fail(CSG2_OUTPUT.materialListRefusal));
+                return `[&]() { const auto geometry = ${bakedGeometryCpp(output.asset)}; auto mesh = ${CSG2_OUTPUT.meshCpp(engine, output.name, { positions: "geometry.positions", normals: "geometry.normals", indices: "geometry.indices", uvs: "geometry.uvs" })};${material ? ` ${CSG2_OUTPUT.materialCpp(engine, "mesh", material)}` : ""} return mesh; }()`;
+            });
+            return partitioned
+                ? `bbl::ir::engine_array(bbl::js::Array<bbl::MeshHandle>{${meshes.join(", ")}})`
+                : meshes[0]!;
+        });
+        const meshes = outputs.map(
+            (output): Reached => ({
+                kind: "mesh",
+                sceneMeshIndex: output.sceneMeshIndex,
+            }),
+        );
+        return partitioned ? { kind: "tuple", values: meshes } : meshes[0]!;
+    };
     /**
      * A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): one named store
      * per name, each recorded as the property store it is, which emission
@@ -1946,14 +2087,27 @@ function reachOnce(
         }
         const read = unview(source);
         // A factory's arguments, the static JSON generation knows of each
-        // (the entry compiler's `staticArgumentJson`).
+        // (the entry compiler's `staticArgumentJson`); a URL a producer
+        // draws travels as the producer, which the driver runs in the same
+        // page before the build (`executedUrlLocal`).
+        const urlArguments: {
+            index: number;
+            module: string;
+            exportName: string;
+        }[] = [];
         const args =
             read.kind === "call"
-                ? read.arguments.map((argument) =>
-                      argument.spread
+                ? read.arguments.map((argument, index) => {
+                      const produced =
+                          !argument.spread && executedUrlLocal(argument.value);
+                      if (produced) {
+                          urlArguments.push({ index, ...produced.reference });
+                          return null;
+                      }
+                      return argument.spread
                           ? UNKNOWN_AT_GENERATION
-                          : generationValue(argument.value),
-                  )
+                          : generationValue(argument.value);
+                  })
                 : undefined;
         const reference =
             read.kind === "call"
@@ -1968,12 +2122,53 @@ function reachOnce(
                 source.node,
                 "A node-particle graph must be a static JSON literal or a module export this compiler can run at generation.",
             );
+        // A produced URL is generation's alone: so is the call passing it.
+        if (urlArguments.length > 0) consumedOptions.add(source);
         return {
             kind: "module",
             module: reference.module,
             exportName: reference.exportName,
             ...(args ? { args } : {}),
+            ...(urlArguments.length > 0 ? { urlArguments } : {}),
         };
+    };
+    /**
+     * A local a bounded URL producer's call initializes (`const url = await
+     * producer()`, `executedUrlReference`): the producer, which the bake
+     * driver runs; the local is generation's, its call and a revocation of
+     * it erased (`executedUrlUses`).
+     */
+    const executedUrlLocal = (
+        value: IrExpression,
+    ):
+        | {
+              local: IrLocal;
+              reference: {
+                  readonly module: string;
+                  readonly exportName: string;
+              };
+          }
+        | undefined => {
+        const read = unview(value);
+        if (read.kind !== "local" || read.local.reassigned) return undefined;
+        const initializer = localInitializer(read.local);
+        const held = initializer && unview(initializer);
+        const call = held?.kind === "await" ? unview(held.value) : held;
+        if (
+            call?.kind !== "call" ||
+            !ts.isCallExpression(call.node) ||
+            !ts.isIdentifier(call.node.expression)
+        )
+            return undefined;
+        const reference = executedUrlReference(
+            checker,
+            call.node,
+            call.node.expression,
+        );
+        if (typeof reference === "string") return refuse(call.node, reference);
+        if (!reference) return undefined;
+        generationLocals.add(read.local);
+        return { local: read.local, reference };
     };
     /** A build's emitter and texture base URL, values generation knows. */
     const particleBuildOptions = (
@@ -4809,6 +5004,48 @@ function reachOnce(
             // the reach erases (`generated`).
             // Prepared VAT payloads the run builds: each record's own
             // fields, its bone captures none (`bbl::ir::vat_bakes`).
+            // CSG2 (`csg-sources.ts`): each solid is generation's plan,
+            // which an output's bake replays; the run spells only the
+            // output meshes.
+            case "initializeCsg2Async":
+                csg2Ready = true;
+                return undefined;
+            case "createCsg2FromMesh": {
+                if (!csg2Ready) return refuse(call.node, CSG2_READY_REFUSAL);
+                const mesh = argument(call, 0);
+                const source =
+                    (mesh && csg2Source(mesh)) ??
+                    refuse(mesh?.node ?? call.node, CSG2_SOURCE_REFUSAL);
+                const slot = argument(call, 1);
+                const known = slot ? generationValue(slot) : 0;
+                const materialSlot = csg2MaterialSlot(
+                    typeof known === "number" ? known : undefined,
+                    (message) => refuse(slot?.node ?? call.node, message),
+                );
+                return {
+                    kind: "csg2-solid",
+                    plan: { op: "from-mesh", source, materialSlot },
+                };
+            }
+            case "csg2Subtract":
+            case "csg2Intersect":
+            case "csg2Add": {
+                const op =
+                    csg2BooleanNames.find((each) => each === name) ??
+                    refuse(call.node, `${name} is no CSG2 boolean.`);
+                const left = liveSolid(args[0], call);
+                const right = liveSolid(args[1], call);
+                return {
+                    kind: "csg2-solid",
+                    plan: { op, left: left.plan, right: right.plan },
+                };
+            }
+            case "disposeCsg2":
+                disposedSolids.add(liveSolid(args[0], call));
+                return undefined;
+            case "createMeshFromCsg2":
+            case "createMeshesFromCsg2":
+                return csg2Meshes(call, name === "createMeshesFromCsg2", args);
             case "createVatBakeResults": {
                 const prepared = argument(call, 1);
                 const list = prepared && unview(prepared);
@@ -10738,8 +10975,15 @@ function reachOnce(
                         value.value,
                         value.operator === undefined,
                     );
-                else if (value.target.kind === "local" && stored)
+                else if (value.target.kind === "local" && stored) {
                     values.set(value.target.local, stored);
+                    // A CSG2 solid held in a local written later: generation's
+                    // alone, as one declared with it (`generationLocals`).
+                    if (stored.kind === "csg2-solid") {
+                        generationLocals.add(value.target.local);
+                        generated.add(value);
+                    }
+                }
                 else if (
                     value.target.kind === "element" &&
                     value.operator === undefined
@@ -11019,10 +11263,21 @@ function reachOnce(
             );
         const chooses = choosesMaterialBy(loop.local, loop.body);
         if (elements && chooses) {
+            // Each element as the reach knows it too, where it knows the list.
+            const list = expression(loop.iterable);
+            const reached =
+                list?.kind === "tuple" && list.values.length === elements.length
+                    ? list.values
+                    : undefined;
             walkPaths(
                 loop.iterable.node,
                 loop.body,
-                elements.map((_, index) => ({ known: known(index) })),
+                elements.map((_, index) => ({
+                    known: known(index),
+                    ...(reached
+                        ? { bound: [loop.local, reached[index]] as const }
+                        : {}),
+                })),
             );
             return true;
         }
@@ -11176,10 +11431,9 @@ function reachOnce(
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
                     const transmission = transmissionStores.get(each.value);
-                    if (transmission)
-                        return { kind: "expression", value: transmission };
-                    const rebuilt = standIn(each.value);
-                    return rebuilt && { kind: "expression", value: rebuilt };
+                    return transmission
+                        ? { kind: "expression", value: transmission }
+                        : undefined;
                 }
                 if (each.kind === "loop" && unrolled.has(each)) return null;
                 if (each.kind === "if" && reachSettledTests.has(each)) {
@@ -11206,12 +11460,13 @@ function reachOnce(
                             ? { kind: "expression", value: initializer }
                             : null;
                     }
-                    const rebuilt =
-                        each.initializer && standIn(each.initializer);
-                    return rebuilt && { ...each, initializer: rebuilt };
                 }
                 return undefined;
             });
+        // A prepared call reading a consumed local, wherever it stands (a
+        // statement, an initializer, an assignment's value, a case split's
+        // arm), takes its stand-in.
+        for (const fn of program.functions) rewriteFunction(fn, standIn);
         // A closure captures an erased local no more.
         for (const fn of program.functions) {
             const kept = fn.captures.filter(
@@ -11236,6 +11491,16 @@ function reachOnce(
                     refuse(
                         value.node,
                         "A value generation consumed is read at run time.",
+                    );
+                if (
+                    value.kind === "assign" &&
+                    value.target.kind === "local" &&
+                    generationLocals.has(value.target.local) &&
+                    !generated.has(value)
+                )
+                    refuse(
+                        value.node,
+                        "A local only generation holds is written at run time.",
                     );
                 // An object literal cast to an engine object (a Texture2D of
                 // GPU parts) is no engine object the run could unbox.
@@ -11351,9 +11616,11 @@ function reachOnce(
     /**
      * A local's truthiness the reach settles: one bound to a node-particle
      * set, its systems or one of them, which a build made, or to a record
-     * an object literal made (`settledTest`).
+     * an object literal made; one holding a CSG2 solid on this path, which
+     * only generation writes (`generationLocals`) (`settledTest`).
      */
     const madeTruthiness: KnownTruthiness = (local) => {
+        if (values.get(local)?.kind === "csg2-solid") return true;
         const reached = local.reassigned ? undefined : values.get(local);
         return reached?.kind === "particle-set" ||
             reached?.kind === "particle-systems" ||
@@ -11515,7 +11782,8 @@ function reachOnce(
                 reached?.kind === "particle-system" ||
                 reached?.kind === "animation-clip" ||
                 reached?.kind === "text-font" ||
-                reached?.kind === "node-block-loader"
+                reached?.kind === "node-block-loader" ||
+                reached?.kind === "csg2-solid"
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -12457,6 +12725,20 @@ function reachOnce(
                             expression.kind === "global"
                           ? expression.name
                           : undefined;
+                // A produced URL's revocation is generation's: the bake
+                // driver's page held the URL (`executedUrlLocal`).
+                const [revoked] =
+                    name === "URL.revokeObjectURL" && expression.kind === "call"
+                        ? expression.arguments
+                        : [];
+                if (
+                    revoked &&
+                    !revoked.spread &&
+                    executedUrlLocal(revoked.value)
+                ) {
+                    generated.add(expression);
+                    return;
+                }
                 // A run-time fetch selects among the packaged files of the
                 // URLs it may fetch (`packagedFetchCandidate`, the entry
                 // compiler's owned response), a missing one rejecting.

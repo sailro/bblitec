@@ -3642,6 +3642,42 @@ function generationStep(
     };
 }
 
+/**
+ * A CSG2 step (`csg-sources.ts`): generation plans each solid, which the
+ * bake of its output replays; the run spells none of it.
+ */
+function csg2Step(parameters: number, required = parameters): EngineOperation {
+    return { ...generationStep(parameters, required), features: ["mesh:csg2"] };
+}
+
+/** What a CSG2 solid's output meshes reach (`CSG2_OUTPUT`). */
+export const CSG2_OUTPUT_FEATURES: readonly Feature[] = [
+    "mesh:csg2",
+    "mesh:from-data",
+];
+
+/**
+ * A CSG2 solid's output meshes (`CSG2_OUTPUT`), which the engine reach
+ * bakes and spells; `partitioned` takes the material list. The output
+ * name is prepared: a name each element of a loop knows
+ * (`\`csg-${row.op}\``) splits the call into one bake per element.
+ */
+function csg2Output(partitioned: boolean): EngineOperation {
+    return {
+        features: CSG2_OUTPUT_FEATURES,
+        parameters: [
+            handle("engine"),
+            { kind: "absorbed" },
+            ...(partitioned ? [{ kind: "absorbed" } as const] : []),
+            { kind: "prepared" },
+        ],
+        required: partitioned ? 3 : 2,
+        spell: () => "",
+        ...(partitioned ? { value: true as const } : { result: "mesh" as const }),
+        synchronous: true,
+    };
+}
+
 /** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
 function detachFunctionCpp(native: string): string {
     return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::js::Callback<void()>>{${native}}, [](auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { std::get<0>(environment)(); return bbl::ir::Value(); })))`;
@@ -6379,6 +6415,14 @@ export const ENGINE_OPERATIONS = operations({
      * reach spells whole.
      */
     loadFont: generationStep(1),
+    initializeCsg2Async: csg2Step(0),
+    createCsg2FromMesh: csg2Step(2, 1),
+    csg2Subtract: csg2Step(2),
+    csg2Intersect: csg2Step(2),
+    csg2Add: csg2Step(2),
+    disposeCsg2: csg2Step(1),
+    createMeshFromCsg2: csg2Output(false),
+    createMeshesFromCsg2: csg2Output(true),
     createDefaultTextData: {
         features: ["text:data"],
         parameters: Array.from({ length: 5 }, (): EngineArgument => ({

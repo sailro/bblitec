@@ -1,5 +1,6 @@
 import {
     BOX_OPTIONS,
+    CSG2_OUTPUT_FEATURES,
     ENGINE_OPERATIONS,
     GROUND_HEIGHT_MAP_OPTIONS,
     retainedMeshFromDataCpp,
@@ -55,13 +56,16 @@ import {
     type CsgSolidPlan,
     type CsgSourceMesh,
 } from "../../pinned-csg.js";
+import { csg2BooleanNames, type Csg2SolidPlan } from "../../pinned-csg2.js";
 import {
-    bakeCsg2Meshes,
-    csg2BooleanNames,
-    csg2MaterialSlotCount,
-    type Csg2SolidPlan,
-} from "../../pinned-csg2.js";
-import { recordAt } from "../record-access.js";
+    CSG2_OUTPUT,
+    CSG2_READY_REFUSAL,
+    CSG2_SOLID_REFUSAL,
+    CSG2_SOURCE_REFUSAL,
+    csg2MaterialSlot,
+    csgSourceCall,
+    csgSourceMesh,
+} from "../csg-sources.js";
 import { compileNullableHitRecord } from "./hit-record.js";
 import { writeVec3Lanes } from "./vec3-write.js";
 import { emitPresentOption, retainedOptions } from "./retained-options.js";
@@ -309,135 +313,43 @@ function compileVec3Path(
 }
 
 /**
- * The generation-known options a CSG source mesh was built with.
- *
- * The bake replays the pinned factory with these values, so an option that
- * does not settle to a number leaves the descriptor unbuilt and the CSG
- * call refuses by name. The names come from the one list the native
- * builder validates against, so an option this reader silently ignored
- * could not stop reaching the geometry.
+ * The CSG source mesh an argument names, by the entry compiler's reading of
+ * its builder call (`csgSourceCall`) and of its options' numbers
+ * (`csgSourceMesh`).
  */
-function csgOptionBag<Name extends string>(
-    context: MeshIntrinsicContext,
-    object: ts.ObjectLiteralExpression,
-    names: readonly Name[],
-): Partial<Record<Name, number>> | undefined {
-    const options: Partial<Record<Name, number>> = {};
-    for (const name of names) {
-        const property = context.objectProperty(object, name);
-        if (!property) continue;
-        const value = staticNumberValue(context, context.unwrap(property));
-        if (value === undefined) return undefined;
-        options[name] = value;
-    }
-    return options;
-}
-
-/**
- * The builder call a CSG source mesh came from, wherever the scene spelled
- * it.
- *
- * `createCsgFromMesh` reads a mesh's retained CPU geometry and bakes its
- * world matrix into every polygon, so generation has to replay the pinned
- * factory that built it AND know the mesh still stands where that factory
- * left it. One question decides both: which call produced this argument.
- *
- * Two spellings answer it. The argument may BE the builder call, which
- * nothing can have moved yet. Or it may name a local binding whose
- * initializer is that call and whose only prior uses assign its material.
- * Material setters do not alter geometry or the world transform; a `position` write, a
- * helper handed the mesh, or a callback closing over it all mention the
- * binding earlier. Naming the builder CALL rather than reading a
- * descriptor off the mesh's own value is what closes the other direction:
- * a helper that creates a mesh, moves it and returns it hands back a value
- * whose builder call this never sees.
- *
- * Everything else -- a parameter, a helper's return, a collection element
- * -- refuses by name rather than being baked at a transform generation
- * would have had to track.
- */
-function csgSourceCall(
+function csgSource(
     context: MeshIntrinsicContext,
     argument: ts.Expression,
-): ts.CallExpression | undefined {
-    const expression = context.unwrap(argument);
-    if (ts.isCallExpression(expression)) return expression;
-    if (!ts.isIdentifier(expression)) return undefined;
-    const source = expression.getSourceFile();
-    const limit = expression.getStart(source);
-    const symbol = context.symbols.valueSymbol(expression);
-    if (!symbol) return undefined;
-    const earlier: ts.Identifier[] = [];
-    const visit = (node: ts.Node): void => {
-        // A subtree starting at or after this argument can hold no
-        // earlier occurrence, so the walk stops at the call.
-        if (node.getStart(source) >= limit) return;
-        if (
-            ts.isIdentifier(node) &&
-            node.text === expression.text &&
-            context.symbols.valueSymbol(node) === symbol
-        ) {
-            // Material writes cannot change retained geometry or the world
-            // transform. Every other previous use still withdraws the proof.
-            const property = node.parent;
-            const assignment = property?.parent;
-            if (!(
-                ts.isPropertyAccessExpression(property) &&
-                property.expression === node &&
-                property.name.text === "material" &&
-                ts.isBinaryExpression(assignment) &&
-                assignment.left === property &&
-                assignment.operatorToken.kind === ts.SyntaxKind.EqualsToken
-            )) {
-                earlier.push(node);
-            }
-        }
-        node.forEachChild(visit);
-    };
-    visit(source);
-    const declaration = earlier[0]?.parent;
-    if (
-        earlier.length !== 1 ||
-        !declaration ||
-        !ts.isVariableDeclaration(declaration) ||
-        declaration.name !== earlier[0] ||
-        !declaration.initializer
-    ) {
-        return undefined;
-    }
-    const initializer = context.unwrap(declaration.initializer);
-    return ts.isCallExpression(initializer) ? initializer : undefined;
-}
-
-/** The descriptor a builder call carries, by its resolved import symbol. */
-function csgSourceFromCall(
-    context: MeshIntrinsicContext,
-    call: ts.CallExpression,
 ): CsgSourceMesh | undefined {
+    const call = csgSourceCall(
+        {
+            unwrap: (node) => context.unwrap(node),
+            valueSymbol: (node) => context.symbols.valueSymbol(node),
+        },
+        argument,
+    );
+    if (!call) return undefined;
     const callee = context.unwrap(call.expression);
     const factory = ts.isIdentifier(callee)
         ? context.symbols.importedName(callee)
         : undefined;
-    const options = call.arguments[1];
-    if (factory === "createBox") {
-        if (!options) return { factory, options: 1 };
-        const unwrapped = context.unwrap(options);
-        if (!ts.isObjectLiteralExpression(unwrapped)) {
-            // `createBox(engine, size)`, the pin's own shorthand.
-            const size = staticNumberValue(context, unwrapped);
-            return size === undefined ? undefined : { factory, options: size };
-        }
-        const bag = csgOptionBag(context, unwrapped, BOX_OPTIONS.names);
-        return bag && { factory, options: bag };
-    }
-    if (factory === "createSphere") {
-        if (!options) return { factory, options: {} };
-        const unwrapped = context.unwrap(options);
-        if (!ts.isObjectLiteralExpression(unwrapped)) return undefined;
-        const bag = csgOptionBag(context, unwrapped, SPHERE_OPTIONS.names);
-        return bag && { factory, options: bag };
-    }
-    return undefined;
+    const options = call.arguments[1] && context.unwrap(call.arguments[1]);
+    return csgSourceMesh(
+        factory,
+        !options
+            ? { kind: "absent" }
+            : ts.isObjectLiteralExpression(options)
+              ? {
+                    kind: "bag",
+                    option: (name) => {
+                        const property = context.objectProperty(options, name);
+                        return property
+                            ? staticNumberValue(context, context.unwrap(property))
+                            : "absent";
+                    },
+                }
+              : { kind: "scalar", value: staticNumberValue(context, options) },
+    );
 }
 
 /** The solid a `CsgSolid`-kinded value stands for, or a refusal. */
@@ -474,10 +386,7 @@ function requireCsg2Solid(
     const value = context.compileValue(argument);
     context.expectKind(value, "csg2-solid", argument);
     if (!value.csg2Solid || value.csg2Solid.disposed) {
-        context.fail(
-            argument,
-            "CSG2 requires a live generation-known solid; this solid is absent or disposed.",
-        );
+        context.fail(argument, CSG2_SOLID_REFUSAL);
     }
     return value.csg2Solid.plan;
 }
@@ -524,34 +433,17 @@ function compileCreateCsg2FromMesh(
 ): Value | undefined {
     context.expectArgumentCount(call, 1, 2);
     if (!initializedCsg2Contexts.has(context))
-        context.fail(
-            call,
-            "CSG2 requires initializeCsg2Async before creating a solid.",
-        );
+        context.fail(call, CSG2_READY_REFUSAL);
     const mesh = context.compileValue(argumentAt(call, 0));
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
-    const builder = csgSourceCall(context, argumentAt(call, 0));
-    const source = builder && csgSourceFromCall(context, builder);
-    if (!source)
-        context.fail(
-            argumentAt(call, 0),
-            "createCsg2FromMesh requires an unchanged identity-transform createBox/createSphere with generation-known options; only preceding material assignments are permitted.",
-        );
-    const materialSlot = call.arguments[1]
-        ? staticNumberValue(context, context.unwrap(call.arguments[1]))
-        : 0;
-    const slotCount = csg2MaterialSlotCount();
-    if (
-        materialSlot === undefined ||
-        !Number.isInteger(materialSlot) ||
-        materialSlot < 0 ||
-        materialSlot >= slotCount
-    ) {
-        context.fail(
-            call.arguments[1] ?? call,
-            `A CSG2 material slot must be a generation-known integer in [0, ${slotCount - 1}].`,
-        );
-    }
+    const source = csgSource(context, argumentAt(call, 0));
+    if (!source) context.fail(argumentAt(call, 0), CSG2_SOURCE_REFUSAL);
+    const materialSlot = csg2MaterialSlot(
+        call.arguments[1]
+            ? staticNumberValue(context, context.unwrap(call.arguments[1]))
+            : 0,
+        (message) => context.fail(call.arguments[1] ?? call, message),
+    );
     context.reachFeature("mesh:csg2", call);
     return {
         kind: "csg2-solid",
@@ -607,80 +499,44 @@ function compileCreateMeshFromCsg2(
         ? context.handleCollections.staticHandleList(argumentAt(call, 2))
         : undefined;
     if (partitioned && !materials)
-        context.fail(
-            argumentAt(call, 2),
-            "CSG2 material partitioning requires a generation-known material list.",
-        );
+        context.fail(argumentAt(call, 2), CSG2_OUTPUT.materialListRefusal);
     for (const material of materials ?? []) {
         context.expectKind(material.value, "material", material.node);
         context.expectSameEngine(engine, material.value, material.node);
         if (!material.value.standardMaterial)
-            context.fail(
-                material.node,
-                "CSG2 material partitioning currently requires Standard materials.",
-            );
+            context.fail(material.node, CSG2_OUTPUT.standardRefusal);
     }
     const nameArgument = call.arguments[partitioned ? 3 : 2];
     const name = nameArgument
         ? context.compileValue(nameArgument).staticString
         : "csg2";
     if (name === undefined)
-        context.fail(
-            nameArgument ?? call,
-            "A CSG2 output name must be generation-known.",
-        );
-    const baked = (() => {
-        try {
-            return bakeCsg2Meshes({
-                plan,
-                name,
-                ...(materials ? { materialCount: materials.length } : {}),
-            });
-        } catch (error) {
-            if (error instanceof Error) context.fail(call, error.message);
-            throw error;
-        }
-    })();
+        context.fail(nameArgument ?? call, CSG2_OUTPUT.nameRefusal);
+    const baked = CSG2_OUTPUT.bake(plan, name, materials?.length, (message) =>
+        context.fail(call, message),
+    );
     const meshes: Value[] = [];
     for (const output of baked) {
         const geometry = compileBakedMesh(context, output.geometry);
-        const sceneMeshIndex = context.sceneManifest.recordSceneMesh(
-            "from-data",
-            {
-                hasUv2: false,
-                hasTangents: false,
-                hasColors: false,
-            },
-        );
-        const cpp = context.allocateTemporaryCppName("csg2_mesh");
-        context.emit({
-            kind: "declaration",
-            type: "auto",
-            name: cpp,
-            initializer: `bbl::create_mesh_from_data(${engine.cpp}, ${context.cppString(output.name)}, ${geometry.positions}, ${geometry.normals}, ${geometry.indices}, ${geometry.uvs}, {}, {}, {})`,
-        });
         const material =
             output.materialSlot === undefined
                 ? undefined
                 : materials?.[output.materialSlot]?.value;
         if (partitioned && !material)
-            context.fail(
-                call,
-                "The pinned CSG2 output named an absent material slot.",
-            );
-        if (material) {
+            context.fail(call, CSG2_OUTPUT.absentSlotRefusal);
+        const sceneMeshIndex = CSG2_OUTPUT.record(context.sceneManifest, material);
+        const cpp = context.allocateTemporaryCppName("csg2_mesh");
+        context.emit({
+            kind: "declaration",
+            type: "auto",
+            name: cpp,
+            initializer: CSG2_OUTPUT.meshCpp(engine.cpp, output.name, geometry),
+        });
+        if (material)
             context.emit({
                 kind: "expression",
-                code: `${recordAt(`${engine.cpp}.meshes`, cpp)}.material = ${material.cpp};`,
+                code: CSG2_OUTPUT.materialCpp(engine.cpp, cpp, material.cpp),
             });
-            context.sceneManifest.recordSceneMeshMaterial(sceneMeshIndex, {
-                pbrMaterial: null,
-                nodeMaterial: null,
-                standardMaterial: true,
-                standardMaterialPluginIndex:
-                    material.standardMaterialPluginIndex,
-            });
-        }
         meshes.push({
             kind: "mesh",
             cpp,
@@ -697,8 +553,8 @@ function compileCreateMeshFromCsg2(
         });
     }
     context.reachJsData();
-    context.reachFeature("mesh:csg2", call);
-    context.reachFeature("mesh:from-data", call);
+    for (const feature of CSG2_OUTPUT_FEATURES)
+        context.reachFeature(feature, call);
     return partitioned
         ? { kind: "tuple", cpp: "", tupleElements: meshes }
         : meshes[0]!;
@@ -2576,8 +2432,7 @@ function compileCreateCsgFromMesh(
     context.expectArgumentCount(call, 1, 2);
     const mesh = context.compileValue(argumentAt(call, 0));
     context.expectKind(mesh, "mesh", argumentAt(call, 0));
-    const builder = csgSourceCall(context, argumentAt(call, 0));
-    const source = builder && csgSourceFromCall(context, builder);
+    const source = csgSource(context, argumentAt(call, 0));
     if (!source) {
         context.fail(
             argumentAt(call, 0),
