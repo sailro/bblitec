@@ -2208,7 +2208,7 @@ function reachOnce(
      */
     const computeShaderSites = new Map<IrExpression, { readonly keys: readonly string[]; readonly programs: ComputeProgram[] }>();
     const storageBufferSites = new Map<IrExpression, { readonly kinds: Set<"number" | TypedArrayElement>; readonly optionKeys: Set<string> }>();
-    const bindingSetSites = new Map<IrExpression, { readonly shapes: Map<string, ComputeBindingResource>; readonly partial: Set<string>; literals: number }>();
+    const bindingSetSites = new Map<IrExpression, { readonly shapes: Map<string, ComputeBindingResource[]>; readonly partial: Set<string>; literals: number }>();
     const storageTextureSites = new Map<IrExpression, { readonly keys: Set<string>; readonly samplerKeys: Set<string> }>();
     /**
      * A compute creation's spelling, recorded at its call's first walk: it
@@ -5155,7 +5155,7 @@ function reachOnce(
                 // binding some literal does not name is read where the run's
                 // record has it.
                 const site = bindingSetSites.get(call) ?? {
-                    shapes: new Map<string, ComputeBindingResource>(),
+                    shapes: new Map<string, ComputeBindingResource[]>(),
                     partial: new Set<string>(),
                     literals: 0,
                 };
@@ -5174,13 +5174,17 @@ function reachOnce(
                                 value.node,
                                 COMPUTE_BINDING_SET.resourceRefusal(key),
                             );
-                        const known = shapes.get(key);
-                        if (known && JSON.stringify(known) !== JSON.stringify(shape))
+                        // Several kinds a key may be at its calls are engine
+                        // objects the run's value selects among.
+                        const known = shapes.get(key) ?? [];
+                        if (!known.some((each) => JSON.stringify(each) === JSON.stringify(shape)))
+                            known.push(shape);
+                        if (known.length > 1 && known.some((each) => each.kind !== "handle"))
                             return refuse(
                                 value.node,
-                                `createComputeBindingSet's ${key} is the same resource at every call here.`,
+                                `createComputeBindingSet's ${key} is one buffer range, or engine objects, at every call here.`,
                             );
-                        shapes.set(key, shape);
+                        shapes.set(key, known);
                     }
                 }
                 preparedOnce(call, (_engine, operands) => {
@@ -5189,7 +5193,7 @@ function reachOnce(
                         at(1).boxed?.() ??
                         at(1).fail("its resources are not held as a value here.");
                     const assignments = [...shapes].map(([key, shape]) => {
-                        const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourceCpp(shape, "compute_value")}; } `;
+                        const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourcesCpp(shape, "compute_value")}; } `;
                         return partial.has(key)
                             ? `if (bbl::ir::has_own(compute_record, ${stringLiteral(key)})) ${assign}`
                             : assign;
@@ -17943,6 +17947,27 @@ function computeBindingResourceCpp(
                 : "std::optional<double>()",
         )
         .join(", ")}}`;
+}
+
+/**
+ * A binding resource one of `shapes` proves (`computeBindingResource`):
+ * the one, or among engine objects the one `value` holds, the last the
+ * selection's exhaustive else.
+ */
+function computeBindingResourcesCpp(
+    shapes: readonly ComputeBindingResource[],
+    value: string,
+): string {
+    const last = shapes.at(-1)!;
+    return shapes
+        .slice(0, -1)
+        .reduceRight(
+            (otherwise, shape) =>
+                shape.kind === "handle"
+                    ? `([&]() { const auto* compute_object = ${value}.get_if<bbl::ir::EngineObject>(); return compute_object != nullptr && compute_object->get_if<${handleCppType(shape.handle)}>() != nullptr; }() ? bbl::ComputeBindingInput(${computeBindingResourceCpp(shape, value)}) : ${otherwise})`
+                    : otherwise,
+            `bbl::ComputeBindingInput(${computeBindingResourceCpp(last, value)})`,
+        );
 }
 
 /** Whether a value generation knows is a list (`Array.isArray` types it `any[]`). */

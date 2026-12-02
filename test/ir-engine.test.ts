@@ -16208,6 +16208,13 @@ function owner(engine: EngineContext) {
         },
     };
 }
+// The owner and the factory handed on to helpers, every call passing them.
+function copyShaderOf(own: ReturnType<typeof owner>) {
+    return own.shader({ name: "copy", computeSource: COPY_WGSL, bindings: [computeTextureBinding("inputTex", { group: 0, binding: 0, sampleType: "float" }), computeStorageTextureViewBinding("outputTex", { group: 0, binding: 1, format: "rgba16float", access: "write-only", viewDimension: "2d" })] });
+}
+async function copyTextureOf(make: (options: Parameters<typeof createComputeStorageTexture>[1]) => Promise<ComputeStorageTexture>, label: string): Promise<ComputeStorageTexture> {
+    return make({ width: 64, viewDimension: "2d", format: "rgba16float", sampled: true, label });
+}
 function buffer(engine: EngineContext, source: Float32Array | number, options: Parameters<typeof createStorageBuffer>[2]) {
     return createStorageBuffer(engine, source, options);
 }
@@ -16223,7 +16230,7 @@ async function main(): Promise<void> {
     const own = owner(engine);
     const create = async (options: Parameters<typeof createComputeStorageTexture>[1]): Promise<ComputeStorageTexture> => createComputeStorageTexture(engine, options);
     const target = await create({ width: 64, height: 64, viewDimension: "2d", format: "rgba16float", access: "write-only", sampled: true, mipMaps: true, sampler: { addressModeU: "repeat", minFilter: "linear", maxAnisotropy: 4 }, invertY: false, label: "target" });
-    const copy = await create({ width: 64, viewDimension: "2d", format: "rgba16float", sampled: true, label: "copy" });
+    const copy = await copyTextureOf(create, "copy");
     const task = createComputeTask(engine, "fill");
     const layout = createComputeUniformLayout([{ name: "tint", type: "vec4<f32>" }, { name: "scale", type: "f32" }, { name: "count", type: "u32" }]);
     const arena = createComputeUniformArena(task, layout.byteLength, 2, { label: "params" });
@@ -16234,7 +16241,7 @@ async function main(): Promise<void> {
     const samples = buffer(engine, new Float32Array([0.5, 1]), { label: "samples" });
     const scratch = buffer(engine, 4 * 4, { label: "scratch", writable: true });
     const fill = own.shader({ name: "fill", computeSource: FILL_WGSL, bindings: [computeStorageTextureViewBinding("outputTex", { group: 0, binding: 0, format: "rgba16float", access: "write-only", viewDimension: "2d" }), computeUniformBufferBinding("params", { group: 0, binding: 1, dynamicOffset: true, minBindingSize: layout.byteLength }), computeStorageBufferBinding("samples", { group: 0, binding: 2 })] });
-    const copyShader = own.shader({ name: "copy", computeSource: COPY_WGSL, bindings: [computeTextureBinding("inputTex", { group: 0, binding: 0, sampleType: "float" }), computeStorageTextureViewBinding("outputTex", { group: 0, binding: 1, format: "rgba16float", access: "write-only", viewDimension: "2d" })] });
+    const copyShader = copyShaderOf(own);
     await prepareComputeShader(fill);
     await prepareComputeShader(copyShader);
     const fillBindings = own.bindings(fill, { outputTex: target, params: { buffer: arena.buffer, size: layout.byteLength }, samples: ${resources} });
@@ -16261,7 +16268,7 @@ test("reaches the compute family, each resource the kind its types prove, throug
     // Both programs recorded, the run's WGSL selecting the one artifact.
     assert.equal(manifest.computePrograms?.length, 2);
     assert.match(cpp, /bbl::create_compute_shader\(bbl::pal::owned_engine\(/);
-    assert.match(cpp, /if \(compute_options\.source == "@group\(0\) @binding\(0\) var outputTex/);
+    assert.match(cpp, /if \(compute_options\.source == "@group\(0\) @binding\(0\) var (outputTex|inputTex)/);
     // A byte length or a Float32Array, selected among those alone.
     assert.match(cpp, /compute_source\.is<double>\(\) \? bbl::storage_buffer_source\(bbl::ir::to_number\(compute_source\)\) : bbl::storage_buffer_source\(bbl::ir::typed_array_of<float>/);
     // Each resource read as the kind its type proves: no run-time kind dispatch.
@@ -16280,6 +16287,13 @@ test("reaches the compute family, each resource the kind its types prove, throug
         // A realm program runs on the window application's workers.
         runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A binding the calls pass different engine objects selects the one the
+    // run's value holds among those alone.
+    const mixed = compileIrSource(
+        COMPUTE_PROGRAM("samples").replace("outputTex: copy });", "outputTex: copy, samples: sampled(copy) });"),
+        { fileName: "compute-mixed.ts" },
+    ).cpp;
+    assert.match(mixed, /compute_object->get_if<(bbl::StorageBufferHandle|std::shared_ptr<bbl::ComputeTextureResource>)>\(\) != nullptr; \}\(\) \? bbl::ComputeBindingInput\(/);
     // A resource whose type proves no one kind refuses.
     assert.throws(
         () => compileIrSource(COMPUTE_PROGRAM("(canvas.width > 0 ? samples : sampled(copy))"), { fileName: "compute-union.ts" }),
