@@ -363,7 +363,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
-        functions: [],
+        program: { functions: [], classes: [] },
         preparedCalls: new Map(),
         heldResults: new Map(),
         runtimeMeshes: new Map(),
@@ -3489,7 +3489,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
-        functions: [],
+        program: { functions: [], classes: [] },
         preparedCalls: new Map(),
         heldResults: new Map(),
         runtimeMeshes: new Map(),
@@ -13660,7 +13660,7 @@ test("refuses an element query that markup may answer other than at generation",
 })();
 `),
             ),
-        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet/,
+        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup or of a created element no such markup may be inside, is not reached yet/,
     );
 });
 

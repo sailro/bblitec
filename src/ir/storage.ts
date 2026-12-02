@@ -6,20 +6,21 @@ import {
     unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
-import type {
-    IrArgument,
-    IrBlock,
-    IrCallee,
-    IrExpression,
-    IrFunction,
-    IrLayout,
-    IrLocal,
-    IrPlace,
-    IrProgram,
-    IrRepresentation,
-    IrStatement,
-    IrStorage,
-    IrStored,
+import {
+    classMethod,
+    type IrArgument,
+    type IrBlock,
+    type IrCallee,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrLocal,
+    type IrPlace,
+    type IrProgram,
+    type IrRepresentation,
+    type IrStatement,
+    type IrStorage,
+    type IrStored,
 } from "./model.js";
 import { walker, walkFunction } from "./walk.js";
 import {
@@ -168,15 +169,6 @@ export function analyzeStorage(
         "body" in value;
     const isArraySite = (value: Allocation): value is ArraySite =>
         "kind" in value && value.kind === "array-site";
-
-    /** The method `name` objects of `layout` call: their class's, or a base class's. */
-    const method = (layout: IrLayout, name: string): IrFunction | undefined => {
-        for (let owner = layout.class; owner; owner = owner.base) {
-            const found = owner.methods.get(name);
-            if (found) return found;
-        }
-        return undefined;
-    };
 
     /** Binds a call's arguments to `fn`'s parameters and its result to `result`. */
     const call = (
@@ -533,7 +525,7 @@ export function analyzeStorage(
                 return;
             case "super-method": {
                 const self = expression(target.receiver, fn);
-                const found = method(target.class.layout, target.name);
+                const found = classMethod(target.class, target.name);
                 if (found) call(found, args, result, self);
                 return;
             }
@@ -548,7 +540,7 @@ export function analyzeStorage(
                 const object = expression(target.receiver, fn);
                 rule(object, (allocation) => {
                     if (!isLayout(allocation)) return;
-                    const found = method(allocation, target.name);
+                    const found = classMethod(allocation.class, target.name);
                     if (found) {
                         call(found, args, result, object);
                         return;

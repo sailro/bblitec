@@ -12,6 +12,7 @@ import {
     possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
+    unview,
 } from "./engine.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
 import {
@@ -25,6 +26,7 @@ import {
     isRecordEventFamily,
     recordEventCpp,
     type EventParameterUse,
+    type EventProgram,
 } from "./event-records.js";
 import {
     createMutationObserverCpp,
@@ -58,6 +60,7 @@ import {
     domListenerOnCpp,
     isCustomDomEventName,
     type DomListenerFamily,
+    windowListenerFamily,
 } from "../compiler/dom-listeners.js";
 import {
     UI_PROJECTED_ATTRIBUTES,
@@ -1116,8 +1119,9 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
 
 /**
  * The listener family an element's listener for `type` joins: a named one,
- * an element's load and error being its resource's, its resize, focus and
- * blur the entry compiler's by what it knows of the target.
+ * an element's load and error being its resource's, and its resize none,
+ * as the entry compiler's listener on an element node
+ * (`emitDomEventListener`).
  */
 export function elementListenerFamily(
     type: string,
@@ -1127,7 +1131,7 @@ export function elementListenerFamily(
     const named = domListenerFamily(type);
     return named &&
         named !== "custom" &&
-        !["load", "error", "resize", "focus", "blur"].includes(type)
+        !["load", "error", "resize"].includes(type)
         ? named
         : undefined;
 }
@@ -1135,85 +1139,84 @@ export function elementListenerFamily(
 /**
  * The listeners whose event a record serves (`eventReadingListener`): a
  * program function of one parameter, used only as the listener of an
- * element's record-family (`isRecordEventFamily`) `addEventListener` or
- * `removeEventListener`
- * (the literal the call creates, or a local whose every read is one), its
- * use reading members and calling methods directly, not async where it
- * calls one. The calls of its methods on its parameter in its own body.
+ * element's or the window's record-family (`isRecordEventFamily`)
+ * `addEventListener` or `removeEventListener` (the literal the call
+ * creates, or a local or field whose every read is one), its use reading
+ * members and calling methods during its call, not async where it calls
+ * one. The calls of its methods on its parameter (`EventParameterUse.methodCalls`).
  */
 export function servedEventMethodCalls(
-    functions: readonly IrFunction[],
+    program: EventProgram,
     listenerFunction: (expression: IrExpression) => IrFunction | undefined,
 ): Set<ts.Node> {
-    const unviewed = (expression: IrExpression): IrExpression => {
-        let read = expression;
-        while (read.kind === "view") read = read.value;
-        return read;
-    };
     const listenerArguments = new Set<IrExpression>();
+    // The fields listener arguments read, whose other reads may call them.
+    const listenerFields = new Set<string>();
     const recordListeners = new Set<IrFunction>();
-    for (const fn of functions)
+    for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
                 expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                (expression.callee.name !==
-                    "EventTarget.prototype.addEventListener" &&
-                    expression.callee.name !==
-                        "EventTarget.prototype.removeEventListener")
+                expression.callee.kind !== "intrinsic"
             )
                 return;
+            const name = expression.callee.name;
+            const familyOf = ELEMENT_LISTENER_CHANGES.has(name)
+                ? elementListenerFamily
+                : WINDOW_LISTENER_NAMES.has(name)
+                  ? windowDomListenerFamily
+                  : undefined;
             const [type, listener] = expression.arguments;
-            if (!listener || listener.spread) return;
-            listenerArguments.add(unviewed(listener.value));
-            const read = type && unviewed(type.value);
+            if (!familyOf || !listener || listener.spread) return;
+            const held = unview(listener.value);
+            listenerArguments.add(held);
+            if (held.kind === "property") listenerFields.add(held.name);
+            const read = type && unview(type.value);
             const called = listenerFunction(listener.value);
             const family =
                 read?.kind === "constant" && typeof read.value === "string"
-                    ? elementListenerFamily(read.value)
+                    ? familyOf(read.value)
                     : undefined;
             if (called && family && isRecordEventFamily(family))
                 recordListeners.add(called);
         });
     const served = new Set<ts.Node>();
     for (const listener of recordListeners) {
-        const use = eventParameterUse(listener, functions);
+        const use = eventParameterUse(listener, program);
         if (!use || (use.async && use.methods.length > 0)) continue;
         // Used nowhere but as a listener: no call by name, every read of a
-        // local holding it a listener argument.
+        // local or field holding it a listener argument, no method call of
+        // a field's name.
         let elsewhere = false;
-        for (const fn of functions)
+        for (const fn of program.functions)
             walkFunction(fn, (expression) => {
                 if (
                     expression.kind === "call" &&
-                    expression.callee.kind === "function" &&
-                    expression.callee.function === listener
+                    ((expression.callee.kind === "function" &&
+                        expression.callee.function === listener) ||
+                        (expression.callee.kind === "method" &&
+                            listenerFields.has(expression.callee.name)))
                 )
                     elsewhere = true;
                 if (
-                    expression.kind === "local" &&
-                    listenerFunction(expression) === listener &&
-                    !listenerArguments.has(expression)
+                    (expression.kind === "local" ||
+                        (expression.kind === "property" &&
+                            listenerFields.has(expression.name))) &&
+                    !listenerArguments.has(expression) &&
+                    listenerFunction(expression) === listener
                 )
                     elsewhere = true;
             });
-        if (elsewhere) continue;
-        const parameter = listener.parameters[0]!.local;
-        walkFunction(listener, (expression) => {
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic" &&
-                expression.callee.receiver &&
-                /^Event\.prototype\./.test(expression.callee.name)
-            ) {
-                const receiver = unviewed(expression.callee.receiver);
-                if (receiver.kind === "local" && receiver.local === parameter)
-                    served.add(expression.node);
-            }
-        });
+        if (!elsewhere) for (const node of use.methodCalls) served.add(node);
     }
     return served;
 }
+
+/** The element listener changes a listener record may serve. */
+const ELEMENT_LISTENER_CHANGES: ReadonlySet<string> = new Set([
+    "EventTarget.prototype.addEventListener",
+    "EventTarget.prototype.removeEventListener",
+]);
 
 /**
  * `element.addEventListener(type, listener)` and `removeEventListener` on a
@@ -1375,13 +1378,14 @@ function listenerCallback(
 
 /**
  * The family of a window listener for `type` the entry compiler spells as
- * a DOM listener on the window (`DomEventTarget::window()`): a named one
- * reaching no feature beyond `input:dom`.
+ * a DOM listener on the window (`DomEventTarget::window()`,
+ * `windowListenerFamily`): a named one reaching no feature beyond
+ * `input:dom`.
  */
 function windowDomListenerFamily(
     type: string,
 ): Exclude<DomListenerFamily, "custom" | "gamepad"> | undefined {
-    const family = domListenerFamily(type);
+    const family = windowListenerFamily(type);
     return family === "custom" || family === "gamepad" ? undefined : family;
 }
 

@@ -304,6 +304,17 @@ export function domListenerFamily(type: string): DomListenerFamily | undefined {
     return isCustomDomEventName(type) ? "custom" : undefined;
 }
 
+/**
+ * The family a listener for `type` on the Window joins: a page lifecycle
+ * event (`beforeunload`) the pointer family's Window path, another
+ * `domListenerFamily`'s.
+ */
+export function windowListenerFamily(
+    type: string,
+): DomListenerFamily | undefined {
+    return pageLifecycleNames.has(type) ? "pointer" : domListenerFamily(type);
+}
+
 /** The DOM listener family an element `on<type>` handler joins, if any. */
 export function elementDomHandlerFamily(
     type: string,
@@ -776,8 +787,9 @@ export function emitDomEventListener(
     const resourceLoad = element
         ? resourceLoadEvent(context, element, callee.expression, type)
         : false;
-    const family =
-        pageLifecycle || resourceLoad ? "pointer" : domListenerFamily(type);
+    // A page lifecycle listener's target is the Window, or a stored target
+    // that may be it (checked above).
+    const family = resourceLoad ? "pointer" : windowListenerFamily(type);
     if (!family) return false;
     const descriptor = DOM_LISTENER_FAMILIES[family];
     if (

@@ -14,36 +14,54 @@ import {
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { callbackFunction } from "./engine.js";
-import type { IrExpression, IrFunction } from "./model.js";
+import type ts from "typescript";
+import { callbackFunction, unview } from "./engine.js";
+import {
+    classMethod,
+    type IrCallee,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrProgram,
+} from "./model.js";
 import { walkFunction } from "./walk.js";
+
+/** The program an event's use is found in: its functions and classes. */
+export type EventProgram = Pick<IrProgram, "functions" | "classes">;
+
 /** What a one-parameter function does with its parameter (`eventParameterUse`). */
 export interface EventParameterUse {
     readonly members: readonly string[];
     readonly methods: readonly string[];
+    /** The calls of those methods, each during the function's call: its own, or a sole-called helper's. */
+    readonly methodCalls: ReadonlySet<ts.Node>;
     readonly async: boolean;
     /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
     readonly touchMembers: readonly string[];
 }
 
 /**
- * What `fn` does with its one parameter, among `functions` (the program's,
- * which a closure reading it may be): the members it reads, in any of
- * them or in a program function it passes it to that only reads its
- * members, and the methods it calls directly on it in its own body, each a
- * name; undefined where it does anything else with it (passes it
- * elsewhere, stores through it, reassigns it, calls a method of it from a
- * nested function, which may run after the dispatch).
+ * What `fn` does with its one parameter, among `program`'s functions
+ * (which a closure reading it may be): the members it reads, in any of
+ * them or in a program function or `this` method it passes it to that
+ * does the same, and the methods it calls directly on it in its own body
+ * or in such a helper's, each a name, where the helper is synchronous, its
+ * call is in the caller's own body and is the helper's only use
+ * (`soleCall`); stored as a field of an object literal no read of the
+ * program names (`readsProperty`), it holds no member; undefined where it
+ * does anything else with it (passes it elsewhere, stores through it,
+ * reassigns it, calls a method of it from a nested function, which may run
+ * after the dispatch).
  */
 export function eventParameterUse(
     fn: IrFunction,
-    functions: readonly IrFunction[],
+    program: EventProgram,
 ): EventParameterUse | undefined {
     if (fn.parameters.length !== 1) return undefined;
-    const use = parameterUse(fn, 0, functions, new Map());
+    const use = parameterUse(fn, 0, program, new Map());
     if (!use) return undefined;
     const touchMembers = new Set<string>();
-    for (const each of functions)
+    for (const each of program.functions)
         walkFunction(each, (expression) => {
             if (
                 expression.kind === "property" &&
@@ -62,9 +80,9 @@ export function eventParameterUse(
 function parameterUse(
     fn: IrFunction,
     index: number,
-    functions: readonly IrFunction[],
+    program: EventProgram,
     visiting: Map<IrFunction, Set<number>>,
-): Pick<EventParameterUse, "members" | "methods"> | undefined {
+): Pick<EventParameterUse, "members" | "methods" | "methodCalls"> | undefined {
     const parameter = fn.parameters[index];
     if (
         !parameter ||
@@ -77,16 +95,28 @@ function parameterUse(
     visiting.set(fn, indices.add(index));
     const local = parameter.local;
     const isParameter = (expression: IrExpression): boolean => {
-        let read = expression;
-        while (read.kind === "view") read = read.value;
+        const read = unview(expression);
         return read.kind === "local" && read.local === local;
     };
     const members = new Set<string>();
     const methods = new Set<string>();
+    const methodCalls = new Set<ts.Node>();
     const accounted = new Set<IrExpression>();
     let other = false;
-    for (const each of functions)
+    for (const each of program.functions)
         walkFunction(each, (expression) => {
+            if (expression.kind === "object") {
+                expression.fields.forEach((field, at) => {
+                    const name = expression.layout.fields[at]?.name;
+                    if (
+                        isParameter(field) &&
+                        name !== undefined &&
+                        !readsProperty(program, name)
+                    )
+                        accounted.add(field);
+                });
+                return;
+            }
             if (
                 expression.kind === "property" &&
                 isParameter(expression.object)
@@ -102,10 +132,13 @@ function parameterUse(
                     ? callee.function
                     : callee.kind === "value"
                       ? callbackFunction(callee.value)
-                      : undefined;
+                      : callee.kind === "method"
+                        ? thisMethod(callee, each, program.classes)
+                        : undefined;
             if (called) {
-                // Passed to a program function that only reads its
-                // members: its reads are the record's too.
+                // Passed to a program function that reads its members:
+                // its reads are the record's too, and its method calls
+                // where it runs during this function's call alone.
                 expression.arguments.forEach((argument, at) => {
                     if (!isParameter(argument.value)) return;
                     accounted.add(argument.value);
@@ -114,13 +147,26 @@ function parameterUse(
                         const passed = parameterUse(
                             called,
                             at,
-                            functions,
+                            program,
                             visiting,
                         );
-                        if (!passed || passed.methods.length > 0) other = true;
-                        else
+                        if (
+                            !passed ||
+                            (passed.methods.length > 0 &&
+                                (each !== fn ||
+                                    called.async ||
+                                    called.generator ||
+                                    !soleCall(program, called, expression)))
+                        )
+                            other = true;
+                        else {
                             for (const name of passed.members)
                                 members.add(name);
+                            for (const name of passed.methods)
+                                methods.add(name);
+                            for (const node of passed.methodCalls)
+                                methodCalls.add(node);
+                        }
                     }
                 });
                 return;
@@ -137,24 +183,117 @@ function parameterUse(
                       ? /\.prototype\.(\w+)$/.exec(callee.name)?.[1]
                       : undefined;
             if (name === undefined || each !== fn) other = true;
-            else methods.add(name);
+            else {
+                methods.add(name);
+                methodCalls.add(expression.node);
+            }
             accounted.add(receiver);
         });
-    for (const each of functions)
+    for (const each of program.functions)
         walkFunction(each, (expression) => {
             if (isParameter(expression) && expression.kind !== "view") {
                 // A read some member or method use holds, through its views.
                 let held = false;
-                for (const use of accounted) {
-                    let read = use;
-                    while (read.kind === "view") read = read.value;
-                    if (read === expression) held = true;
-                }
+                for (const use of accounted)
+                    if (unview(use) === expression) held = true;
                 if (!held) other = true;
             }
         });
     indices.delete(index);
-    return other ? undefined : { members: [...members], methods: [...methods] };
+    return other
+        ? undefined
+        : { members: [...members], methods: [...methods], methodCalls };
+}
+
+/**
+ * The method a call on `this` (in `fn`, or captured from its method or
+ * constructor) runs: its class's, where no class extending it, nor an
+ * instance's field or accessor, runs another for the name.
+ */
+function thisMethod(
+    callee: IrCallee & { kind: "method" },
+    fn: IrFunction,
+    classes: readonly IrClass[],
+): IrFunction | undefined {
+    const receiver = unview(callee.receiver);
+    const cls =
+        receiver.kind === "this"
+            ? fn.owner
+            : receiver.kind === "local" &&
+                receiver.local.name === "this" &&
+                !receiver.local.reassigned
+              ? receiver.local.function.owner
+              : undefined;
+    const method = callee.optional ? undefined : classMethod(cls, callee.name);
+    if (!method) return undefined;
+    for (const other of classes)
+        for (let up: IrClass | undefined = other; up; up = up.base)
+            if (
+                up === cls &&
+                (classMethod(other, callee.name) !== method ||
+                    other.accessors.has(callee.name) ||
+                    other.layout.fields.some(
+                        (field) => field.name === callee.name,
+                    ))
+            )
+                return undefined;
+    return method;
+}
+
+/** Whether a read of the program names property `name`: `o.name`, or `o["name"]`. */
+function readsProperty(program: EventProgram, name: string): boolean {
+    let read = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const index =
+                expression.kind === "element"
+                    ? unview(expression.index)
+                    : undefined;
+            if (
+                (expression.kind === "property" && expression.name === name) ||
+                (index?.kind === "constant" && index.value === name)
+            )
+                read = true;
+        });
+    return read;
+}
+
+/**
+ * Whether `call` is the one use of `helper` in the program: no other call
+ * of a function, method or super method of its name, no read of a property
+ * of its name, and no closure of it, so no other value reaches its
+ * parameters.
+ */
+function soleCall(
+    program: EventProgram,
+    helper: IrFunction,
+    call: IrExpression,
+): boolean {
+    const name = helper.owner
+        ? [...helper.owner.methods].find(([, each]) => each === helper)?.[0]
+        : undefined;
+    let sole = true;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression === call) return;
+            if (
+                (expression.kind === "closure" &&
+                    expression.function === helper) ||
+                (expression.kind === "property" && expression.name === name)
+            )
+                sole = false;
+            if (expression.kind !== "call") return;
+            const callee = expression.callee;
+            if (
+                (callee.kind === "function" && callee.function === helper) ||
+                (callee.kind === "value" &&
+                    callbackFunction(callee.value) === helper) ||
+                ((callee.kind === "method" || callee.kind === "super-method") &&
+                    callee.name === name)
+            )
+                sole = false;
+        });
+    return sole;
 }
 
 /** The refusal of `reader` (a function called with an event) using it other than by reading its members. */
