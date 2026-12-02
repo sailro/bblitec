@@ -2494,7 +2494,10 @@ function foldVideoProducers(program: IrProgram, checker: ts.TypeChecker): void {
                 error instanceof Error ? error.message : String(error),
             );
         }
-        const returned = fn.body.statements.at(-1);
+        // Its one top-level return (`singleReturnedExpression`, the shape's).
+        const returned = fn.body.statements.find(
+            (statement) => statement.kind === "return",
+        );
         if (returned?.kind !== "return" || !returned.value)
             return refuse(site, "A video producer ends with the return of its video here.");
         const operation = (
