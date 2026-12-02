@@ -12859,6 +12859,33 @@ panel(${stack});
     );
 });
 
+test("knows the markups a loop over a record literal's elements stores, their fields joined arrays", () => {
+    const { cpp } = compileIrSource(
+        `const ICON_A = ["<div>", "a", "</div>"].join("");
+const ICON_B = ["<span>", "b", "</span>"].join("");
+const TOOLS: readonly { readonly key: string; readonly icon: string }[] = [
+    { key: "1", icon: ICON_A },
+    { key: "2", icon: ICON_B },
+];
+const root = document.createElement("div");
+for (const tool of TOOLS) {
+    const button = document.createElement("button");
+    button.innerHTML = tool.icon + \`<span class="key">\${tool.key}</span>\`;
+    root.appendChild(button);
+}
+document.body.append(root);
+`,
+        { fileName: "markup-loop.ts" },
+    );
+    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
+        (match) => match[1]!.replace(/\\"/g, '"'),
+    );
+    // Each element's markup, within the superset of each field's strings.
+    assert.ok(arms.includes('<div>a</div><span class="key">1</span>'), arms.join("\n"));
+    assert.ok(arms.includes('<span>b</span><span class="key">2</span>'), arms.join("\n"));
+    assert.equal(arms.length, 4);
+});
+
 test("creates SVG elements of the tags a parameter passes, stores cssText by its known strings, and replaces children", () => {
     const source = (
         tag: string,
