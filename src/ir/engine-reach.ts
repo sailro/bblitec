@@ -12676,8 +12676,9 @@ function reachOnce(
      * The stores a `markMaterialUboDirty` of `material` makes again before
      * it: the pin keeps each array a store of the material holds, which a
      * mark re-reads. Each is the store's array read where the mark runs: a
-     * field of `this`, in a method of the class whose method stored it,
-     * that no other store replaces.
+     * local the mark's function sees that nothing reassigns, or a field of
+     * `this`, in a method of the class whose method stored it, that no
+     * other store replaces.
      */
     const materialArrayRestores = (
         mark: IrExpression,
@@ -12727,6 +12728,25 @@ function reachOnce(
                 )
                     return;
                 const held = unview(store.value);
+                // A local the mark's function sees, which nothing reassigns.
+                const markFn = enclosing(mark);
+                const storeFn = enclosing(store);
+                if (
+                    held.kind === "local" &&
+                    !held.local.reassigned &&
+                    markFn &&
+                    (markFn === storeFn || markFn.captures.includes(held.local))
+                ) {
+                    restores.push({
+                        ...store,
+                        target: {
+                            ...store.target,
+                            object: { ...markArgument },
+                        },
+                        value: { ...held },
+                    });
+                    return;
+                }
                 const field =
                     held.kind === "property" &&
                     unview(held.object).kind === "this"
@@ -12759,10 +12779,10 @@ function reachOnce(
                     !field ||
                     stores !== 1 ||
                     !markOwner ||
-                    enclosing(store)?.owner !== markOwner
+                    storeFn?.owner !== markOwner
                 )
                     fail(
-                        "markMaterialUboDirty where a material holds an array other than a field of the mark's own `this` its class stores once is not reached yet.",
+                        "markMaterialUboDirty where a material holds an array other than a local its mark sees or a field of the mark's own `this` its class stores once is not reached yet.",
                     );
                 if (held.kind !== "property") return;
                 restores.push({

@@ -1126,7 +1126,7 @@ main().catch(console.error);
     );
 });
 
-test("marks a material's UBO dirty unless a field holds an array the program may change", () => {
+test("marks a material's UBO dirty, storing again first an array the program may change", () => {
     const source = (
         color: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, createStandardMaterial, invalidateRenderBundles, markMaterialUboDirty, registerScene, startEngine } from "babylon-lite";
@@ -1137,6 +1137,7 @@ async function main(): Promise<void> {
     scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const material = createStandardMaterial();
     const tint: [number, number, number] = [0.2, 0.4, 0.6];
+    const made = (): [number, number, number] => tint;
     material.emissiveColor = ${color};
     const sphere = createSphere(engine);
     sphere.material = material;
@@ -1157,15 +1158,25 @@ main().catch(console.error);
             cpp.includes("bbl::invalidate_render_bundles("),
         cpp,
     );
-    // The pin re-reads the held array there: refused, never stale.
+    // The pin re-reads the held array there: the local's lanes stored
+    // again first.
+    const held = compileIrSource(source("tint"), {
+        fileName: "ubo-dirty-held.ts",
+    }).cpp;
+    assert.equal(held.match(/\.emissive_factor = /g)?.length, 2);
+    assert.match(
+        held,
+        /\.emissive_factor = [^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+    );
+    // An array the mark cannot read again refuses, never stale.
     assert.throws(
         () =>
-            compileIrSource(source("tint"), { fileName: "ubo-dirty-held.ts" }),
+            compileIrSource(source("made()"), {
+                fileName: "ubo-dirty-made.ts",
+            }),
         (error: unknown) =>
             error instanceof CompileError &&
-            error.detail.startsWith(
-                "markMaterialUboDirty where a material field",
-            ),
+            error.detail.startsWith("markMaterialUboDirty where a material"),
     );
 });
 
