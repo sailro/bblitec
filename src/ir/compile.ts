@@ -61,6 +61,7 @@ import {
     type StoreSpelling,
     type TaskTarget,
 } from "./engine-reach.js";
+import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineCallName,
@@ -269,6 +270,10 @@ function lowerIr(
         ...(options.hostPage ? { hostPage: options.hostPage } : {}),
         ...(runtimeLocation ? { runtimeLocationSearch: true } : {}),
     };
+    // What bounded browser texture producers return, baked at generation.
+    const bakedTextures = refusalOrigin("engine", () =>
+        bakeBrowserTextureCalls(ir, checker, fileName),
+    );
     // What generation knows of the browser host and the engine.
     const facts = refusalOrigin("engine", () =>
         engineStage(
@@ -285,7 +290,15 @@ function lowerIr(
         ),
     );
     const reach = refusalOrigin("engine", () =>
-        engineReach(ir, facts, sourceFile, resolved, checker, program),
+        engineReach(
+            ir,
+            facts,
+            sourceFile,
+            resolved,
+            checker,
+            program,
+            bakedTextures,
+        ),
     );
     return {
         ir,
