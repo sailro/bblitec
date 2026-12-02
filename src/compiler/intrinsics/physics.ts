@@ -1097,9 +1097,10 @@ function compileSetPhysicsTimestepMs(
     context.expectKind(world, "physics-world", argumentAt(call, 0));
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::set_physics_timestep_ms(` +
-            `${world.cpp}, ${context.compileNumber(argumentAt(call, 1), "double")})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsTimestepMs.spell(world.cpp, [
+            world.cpp,
+            context.compileNumber(argumentAt(call, 1), "double"),
+        ]),
     };
 }
 
@@ -2052,9 +2053,12 @@ function compileApplyPhysicsImpulse(
         : "std::optional<bbl::Vec3d>{}";
     return {
         kind: "void",
-        cpp:
-            `bbl::upstream::apply_physics_impulse(` +
-            `${world.cpp}, ${body.cpp}, ${impulse}, ${point})`,
+        cpp: ENGINE_OPERATIONS.applyPhysicsImpulse.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            impulse,
+            point,
+        ]),
     };
 }
 

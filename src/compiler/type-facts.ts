@@ -571,6 +571,28 @@ export function reachedTypes(
 }
 
 /**
+ * Whether `JSON.stringify` of a value of `type` may meet an object whose
+ * `toJSON` it calls: a type it reaches (`reachedTypes`) declares one, or
+ * does not say what it holds (any, unknown, object, a type parameter).
+ */
+export function mayReachToJson(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): boolean {
+    const unsaid =
+        ts.TypeFlags.Any |
+        ts.TypeFlags.Unknown |
+        ts.TypeFlags.NonPrimitive |
+        ts.TypeFlags.TypeParameter;
+    return reachedTypes(checker, type).some(
+        (each) =>
+            (each.flags & unsaid) !== 0 ||
+            ((each.flags & ts.TypeFlags.Object) !== 0 &&
+                each.getProperty("toJSON") !== undefined),
+    );
+}
+
+/**
  * The element type of an array-like type, or undefined for another type.
  */
 export function arrayElementType(

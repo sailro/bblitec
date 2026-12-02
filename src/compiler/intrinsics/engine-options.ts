@@ -94,6 +94,11 @@ export interface CompiledRenderTargetOptions {
     signature: NonNullable<Value["renderTargetSignature"]>;
 }
 
+/** A render target's extent the run computes, as a `double`: its dimension, snapshot when the target is created. */
+export function renderTargetDimensionCpp(number: string): string {
+    return `bbl::render_target_dimension(${number})`;
+}
+
 /** Fixed extents snapshot the running expression when the target is created. */
 function compileRenderTargetDimension(
     context: EngineOptionContext,
@@ -101,7 +106,9 @@ function compileRenderTargetDimension(
 ): string {
     if (staticNumberValue(context, expression) !== undefined)
         return compilePositiveInteger(context, expression);
-    return `bbl::render_target_dimension(${context.compileNumber(expression, "double")})`;
+    return renderTargetDimensionCpp(
+        context.compileNumber(expression, "double"),
+    );
 }
 
 /** Fixed extents, a scaled surface, or pure getters of its backing extents. */
@@ -123,8 +130,7 @@ function fixedSizeExtents(
     value: Value,
     node: ts.Expression,
 ): { width: string; height: string } | undefined {
-    const dimension = (number: string): string =>
-        `bbl::render_target_dimension(${number})`;
+    const dimension = renderTargetDimensionCpp;
     const built =
         value.kind === "record" && !value.cpp
             ? value.recordProperties

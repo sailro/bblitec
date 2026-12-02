@@ -413,6 +413,8 @@ export const featureSources: Record<Feature, string[]> = {
     // and the codecs generated beside the records they serialize. What the
     // feature brings is the parser library CMake links behind it.
     "data:json": [],
+    // The IR runtime's toJSON step is header-only (BBLITE_JSON_TO_JSON).
+    "data:json-to-json": [],
     "data:locale": ["src/pal_locale.cpp"],
     // Header-only value families: a scene includes each header only when
     // its lowering reaches the family.

@@ -95,6 +95,7 @@ import {
     type OptionLiteral,
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
+import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
     CANCELS,
@@ -3864,8 +3865,23 @@ class ProgramEmitter {
                     cpp: `(co_await bbl::ir::awaited(${this.expression(expression.value, "value", scope)}))`,
                     held: "value",
                 };
-            case "view":
+            case "view": {
+                // A literal of a Texture2D's GPU parts cast to one (`TEXTURE2D_PARTS`).
+                const parts =
+                    this.engineTypeOf(expression) === "texture"
+                        ? objectFields(expression.value)
+                        : undefined;
+                if (parts && texture2DParts(parts))
+                    return this.engineResult(
+                        this.engine(node, scope).partsTexture(
+                            (name) => this.engineOperand(parts.get(name)!, scope),
+                            node,
+                        ),
+                        kind,
+                        node,
+                    );
                 return this.spell(expression.value, scope);
+            }
             case "sequence": {
                 const parts = expression.expressions.map((part) =>
                     this.spell(part, scope),
@@ -5157,7 +5173,30 @@ class ProgramEmitter {
                     scope,
                     node,
                 );
-            case "method":
+            case "method": {
+                // An engine object's method yielding a value (a GPU
+                // texture's view, a device's sampler).
+                const engineValue =
+                    this.engineTypeOf(callee.receiver) &&
+                    this.engine(node, scope).valueMethod(
+                        this.engineOperand(callee.receiver, scope),
+                        callee.name,
+                        expression.arguments.map((argument) =>
+                            argument.spread
+                                ? refuseEngine(
+                                      argument.value.node,
+                                      "A spread argument of an engine object's method is not spelled.",
+                                  )
+                                : this.engineOperand(argument.value, scope),
+                        ),
+                        node,
+                    );
+                if (engineValue)
+                    return this.engineResult(
+                        engineValue,
+                        held(this.storage.representation(expression)),
+                        node,
+                    );
                 this.dynamicReceiver(callee.receiver, "A method call", node);
                 return this.methodCall(
                     this.operand(callee.receiver, scope),
@@ -5167,6 +5206,7 @@ class ProgramEmitter {
                     scope,
                     node,
                 );
+            }
             case "value":
                 return this.valueCall(
                     this.operand(callee.value, scope),
@@ -5825,6 +5865,33 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            surfaceClientBox: () => {
+                const facts = this.engineProgram?.facts;
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver && unview(call.callee.receiver)
+                        : undefined;
+                if (
+                    !facts?.engineLocal ||
+                    facts.realm ||
+                    this.engineProgram?.pageSurface ||
+                    receiver?.kind !== "local" ||
+                    !facts.surfaceCanvases.has(receiver.local)
+                )
+                    return undefined;
+                const host = this.hostEngineReference(
+                    facts.engineLocal,
+                    scope,
+                    node,
+                );
+                return {
+                    width: canvasSizeCpp(host, { axis: "width", client: true }),
+                    height: canvasSizeCpp(host, {
+                        axis: "height",
+                        client: true,
+                    }),
+                };
+            },
             markupQuery: () =>
                 this.engineProgram &&
                 call &&

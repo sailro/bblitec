@@ -436,6 +436,7 @@ import {
     engineSampleCount,
     compileRenderTextureValue,
     windowPixelRatioCapCpp,
+    renderTargetDimensionCpp,
     type RenderTextureSlot,
 } from "../compiler/intrinsics/engine-options.js";
 import { decideCopyTask } from "../compiler/intrinsics/copy-task-options.js";
@@ -541,6 +542,7 @@ import {
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
 import { VAT_BONE_CAPTURE_FIELDS } from "../compiler/intrinsics/vat.js";
+import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
@@ -1987,25 +1989,31 @@ function reachOnce(
      * generation runs and bakes, or an image at a URL generation knows.
      */
     const spriteAtlasAsset = (source: IrExpression): CompileAsset => {
+        // The factory call first, as the entry compiler's
+        // `registerSpriteAtlasAsset` takes it: also where generation folded
+        // the call to the data URL it returns (`foldBrowserGeneratedStrings`).
+        const drawn = unview(source);
+        const reference = executedModule(drawn);
+        if (reference) {
+            if (
+                ts.isCallExpression(drawn.node) &&
+                drawn.node.arguments.length !== 0
+            )
+                refuse(
+                    drawn.node,
+                    "A drawn sprite atlas factory takes no arguments.",
+                );
+            return assetRegistry.registerAsset(
+                spriteAtlasAssetSource(reference.module, reference.exportName),
+                "sprite-atlas",
+            );
+        }
         const url = generationValue(source);
         if (typeof url === "string")
             return assetRegistry.registerAsset(url, "texture");
-        const drawn = unview(source);
-        const reference =
-            drawn.kind === "call" ? executedModule(drawn) : undefined;
-        if (drawn.kind !== "call" || !reference)
-            return refuse(
-                source.node,
-                "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
-            );
-        if (drawn.arguments.length !== 0)
-            refuse(
-                drawn.node,
-                "A drawn sprite atlas factory takes no arguments.",
-            );
-        return assetRegistry.registerAsset(
-            spriteAtlasAssetSource(reference.module, reference.exportName),
-            "sprite-atlas",
+        return refuse(
+            source.node,
+            "loadSpriteAtlas takes a URL generation knows or a scene module's atlas factory.",
         );
     };
     /**
@@ -2264,10 +2272,16 @@ function reachOnce(
      */
     const renderTargetDescriptor = (
         bag: IrExpression,
+        /**
+         * A `{ width, height }` lane generation does not know, spelled at
+         * run time (`renderTargetDimensionCpp`); refused without it.
+         */
+        runTimeExtent?: (name: "width" | "height") => string,
     ): {
         cpp: string;
         signature: RenderTargetSignature;
         surfaceSized: boolean;
+        runTimeSized: boolean;
     } => {
         const object = unview(bag);
         if (object.kind !== "object")
@@ -2317,10 +2331,20 @@ function reachOnce(
         const surfaceSized =
             sized?.kind === "local" &&
             values.get(sized.local)?.kind === "engine";
+        let runTimeSized = false;
         const extent = (name: "width" | "height"): string => {
             if (surfaceSized) return "0u";
             const lane = fixed && size ? objectField(size, name) : undefined;
             const value = lane && generationValue(lane);
+            if (
+                lane &&
+                value === UNKNOWN_AT_GENERATION &&
+                runTimeExtent &&
+                holdsOnly(lane.type, ["number"])
+            ) {
+                runTimeSized = true;
+                return runTimeExtent(name);
+            }
             if (
                 typeof value !== "number" ||
                 !Number.isInteger(value) ||
@@ -2382,6 +2406,8 @@ function reachOnce(
                 samples: count,
             },
             surfaceSized,
+            // Read after \`cpp\` spelled the extents.
+            runTimeSized,
         };
     };
     /**
@@ -3783,8 +3809,35 @@ function reachOnce(
                         call.node,
                         "createRenderTarget takes its descriptor.",
                     );
-                const descriptor = renderTargetDescriptor(options);
-                prepared.set(options, descriptor.cpp);
+                // An extent the run computes (`{ width: canvas.width * k }`):
+                // the whole call, its size's lanes read at run time, as the
+                // entry compiler's `compileRenderTargetDimension`.
+                const descriptor = renderTargetDescriptor(options, () => "0u");
+                if (!descriptor.runTimeSized)
+                    prepared.set(options, descriptor.cpp);
+                else
+                    preparedCalls.set(call, (engine, operands) => {
+                        const size = spelledOperand(
+                            call,
+                            name,
+                            operands,
+                        )(0).field?.("size");
+                        const runTime = renderTargetDescriptor(
+                            options,
+                            (axis) =>
+                                renderTargetDimensionCpp(
+                                    size?.field?.(axis)?.number?.() ??
+                                        refuse(
+                                            options.node,
+                                            `A render target's ${axis} is a number here.`,
+                                        ),
+                                ),
+                        );
+                        return ENGINE_OPERATIONS.createRenderTarget.spell(
+                            engine,
+                            [runTime.cpp],
+                        );
+                    });
                 return {
                     kind: "render-target",
                     signature: descriptor.signature,
@@ -10964,7 +11017,11 @@ function reachOnce(
                     value.kind === "view" &&
                     engineHandleKind(value.type) !== undefined &&
                     (unview(value).kind === "object" ||
-                        unview(value).kind === "object-members")
+                        unview(value).kind === "object-members") &&
+                    !(
+                        engineHandleKind(value.type) === "texture" &&
+                        texture2DParts(objectFields(value) ?? new Map())
+                    )
                 )
                     refuse(
                         value.node,
@@ -12235,6 +12292,7 @@ function reachOnce(
                             for (const feature of intrinsicCallFeatures(
                                 name,
                                 expression.arguments,
+                                checker,
                             ))
                                 reachFeature(feature, expression.node);
                     },
@@ -15124,7 +15182,8 @@ function numberLanes(
 }
 
 /** A parsed JSON object. */
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+/** Whether a generation value is a plain object (no array, no null). */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 

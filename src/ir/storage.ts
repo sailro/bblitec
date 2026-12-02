@@ -39,6 +39,7 @@ import {
     libraryName,
 } from "../compiler/symbols.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import { platformHandleKind } from "../compiler/data-types.js";
 
 /**
  * The native object an engine operation's value is, where its operation
@@ -1122,6 +1123,15 @@ export function representationOf(
 function nativeHandleKind(type: ts.Type): HandleKind | undefined {
     const engine = engineHandleKind(type);
     if (engine || !type.symbol) return engine;
+    // A WebGPU object the engine's device made (`platformHandleKind`).
+    const gpu = platformHandleKind(type);
+    if (
+        gpu === "gpu-device" ||
+        gpu === "gpu-texture" ||
+        gpu === "gpu-texture-view" ||
+        gpu === "gpu-sampler"
+    )
+        return gpu;
     const platform = DOM_PLATFORM_HANDLES.get(libraryName(type.symbol) ?? "");
     if (platform) return platform;
     return isUiElementHandleType(type.symbol) ||

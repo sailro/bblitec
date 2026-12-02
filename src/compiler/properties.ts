@@ -132,6 +132,7 @@ import {
     postProcessOutputTargetCpp,
     SCREEN_SPACE_TASK,
     renderTaskTargetsCpp,
+    type TypedArrayElement,
 } from "../engine-operations.js";
 import {
     VAT_BAKE_FIELDS,
@@ -231,6 +232,11 @@ interface PropertyRead {
     helperOwnerField?: string;
     /** The helper returns an owning data wrapper by value; backing storage may be shared. */
     helperReturnsFreshData?: true;
+    /**
+     * The pin's typed array a list-of-numbers read holds (a mesh's
+     * Float32Array world matrix), which an IR program reads as one.
+     */
+    pinnedTypedArray?: TypedArrayElement;
     retag?: true;
     barrier?: true;
     /**
@@ -600,6 +606,7 @@ export function helperDataRead(
           readonly cpp: string;
           readonly dataType: DataType;
           readonly feature?: Feature;
+          readonly pinnedTypedArray?: TypedArrayElement;
       }
     | undefined {
     const rule = helperRule(owner, property);
@@ -610,6 +617,9 @@ export function helperDataRead(
               cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
               dataType: rule.dataType,
               ...(rule.feature ? { feature: rule.feature } : {}),
+              ...(rule.pinnedTypedArray
+                  ? { pinnedTypedArray: rule.pinnedTypedArray }
+                  : {}),
           }
         : undefined;
 }
@@ -703,6 +713,28 @@ export function fieldValueKind(
             "value" in rule
         )
             return rule.value;
+    return undefined;
+}
+
+/**
+ * The number an access rule reads as `owner.property` (a GPU texture's
+ * `width`) over the owner held as `ownerCpp`, where one claims it; IR
+ * engine emission reads through it.
+ */
+export function accessNumberRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+): string | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            "access" in rule &&
+            rule.access &&
+            rule.value === "number"
+        )
+            return rule.access(ownerCpp);
     return undefined;
 }
 
@@ -2080,6 +2112,7 @@ export const propertyRules: readonly PropertyRule[] = [
         helper: "bbl::mesh_world_matrix_array",
         helperTakesEngine: true,
         helperReturnsFreshData: true,
+        pinnedTypedArray: "f32",
         alwaysTruthy: true,
         feature: "mesh:geometry-access",
     },
@@ -2113,6 +2146,7 @@ export const propertyRules: readonly PropertyRule[] = [
         helper: "bbl::asset_root_world_matrix_array",
         helperTakesEngine: true,
         helperReturnsFreshData: true,
+        pinnedTypedArray: "f32",
         alwaysTruthy: true,
         feature: "mesh:geometry-access",
     },

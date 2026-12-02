@@ -867,6 +867,11 @@ export async function composeScenePipeline({
         // The variant composer additionally takes the asset's selected
         // `KHR_materials_variants` name, which the material composer's own
         // options bag does not carry.
+        // The light lists ride along with every row the receiver bits widen.
+        const receiverOptions =
+            dynamicReceiverBits.length > 0
+                ? { shadowLights, perMeshLightLists }
+                : {};
         const assetVariantOptions = {
             ...assetComposeOptions,
             ...(asset.selectedVariant
@@ -916,9 +921,7 @@ export async function composeScenePipeline({
                     runtimePbrMeshBits,
                     dynamicReceiverBits,
                 ),
-                ...(dynamicReceiverBits.length > 0
-                    ? { shadowLights, perMeshLightLists }
-                    : {}),
+                ...receiverOptions,
             },
             // A PBR mesh drawn in a geometry-output task resolves the pin's
             // own MRT arm for that task's attachment list.
@@ -928,7 +931,8 @@ export async function composeScenePipeline({
         // A fractured or otherwise rebuilt scene mesh can retain the PBR
         // material read from its source asset. The material handle remains
         // the asset's, while the mesh-feature half of the runtime key is the
-        // new scene row, so compose that legal cross-product explicitly.
+        // new scene row, so compose that legal cross-product explicitly; its
+        // rows carry the receiver bits too (`runtimePbrAssetFeatureSets`).
         if (assetMaterialMeshFeatures.length > 0) {
             composedVariants.push(
                 ...(await composeRenderableVariants(
@@ -938,6 +942,7 @@ export async function composeScenePipeline({
                     {
                         ...assetVariantOptions,
                         meshFeatureSets: assetMaterialMeshFeatures,
+                        ...receiverOptions,
                     },
                     geometryTasks,
                 )),

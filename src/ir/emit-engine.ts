@@ -4,6 +4,7 @@ import type {
     StoreSpelling,
     TaskTarget,
 } from "./engine-reach.js";
+import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import {
     TEXT_LAYER_SCALARS,
@@ -19,14 +20,17 @@ import {
 import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineObjectCppType,
+    isEngineObjectKind,
     type EngineObjectKind,
 } from "../compiler/data-types/handles.js";
+import { engineHandleKind } from "./storage.js";
 import {
     cameraRecordField,
     engineCounter,
     fieldLocation,
     isBarrierProperty,
     fieldPrimitive,
+    accessNumberRead,
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
@@ -135,6 +139,7 @@ import {
     MORPH_TARGETS,
     SCENE_SKELETON,
     TYPED_ARRAY_ELEMENTS,
+    GPU_PICKING,
     type TypedArrayElement,
     type EngineArgument,
     type EngineOperation,
@@ -150,6 +155,16 @@ import {
 } from "../engine-operations.js";
 import { NATIVE_NODE_PARTICLES } from "../compiler/particle-buffer.js";
 import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
+import {
+    deviceSamplerCpp,
+    SAMPLER_DESCRIPTOR_REFUSAL,
+    samplerDescriptorMember,
+} from "../compiler/intrinsics/sampler.js";
+import {
+    gpuTextureViewCpp,
+    TEXTURE2D_PARTS,
+    texture2DFromPartsCpp,
+} from "../compiler/data-sinks/resources.js";
 import {
     eventParameterUse,
     eventReaderRefusal,
@@ -180,7 +195,7 @@ import {
     ssaoTemporalCpp,
 } from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
-import { holdsOnly, isNullable } from "../compiler/type-facts.js";
+import { holdsOnly, isNullable, nullability } from "../compiler/type-facts.js";
 import { hasEffects } from "./effects.js";
 
 /**
@@ -294,6 +309,22 @@ export interface EngineEmission {
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** The `fetch` call over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
     packagedFetch(call: IrExpression): ((selected: string) => string) | undefined;
+    /**
+     * `object.<method>(...)` on a handle-held object yielding a value: a
+     * GPU texture's whole view, a device's new sampler; undefined for
+     * another method.
+     */
+    valueMethod(
+        object: EngineOperand,
+        method: string,
+        args: readonly EngineOperand[],
+        node: ts.Node,
+    ): EngineSpelled | undefined;
+    /** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), each part by name. */
+    partsTexture(
+        part: (name: string) => EngineOperand,
+        node: ts.Node,
+    ): EngineSpelled;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -811,6 +842,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
                     value: true,
                 };
+            // A pick's node and ray, as the pin's PickingInfo holds them.
+            if (
+                object.handle === "picking-info" &&
+                (name === "pickedMesh" || name === "ray")
+            )
+                return {
+                    cpp:
+                        name === "ray"
+                            ? GPU_PICKING.ray(object.cpp)
+                            : GPU_PICKING.pickedNode(object.cpp),
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -987,7 +1030,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
-            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`,
+            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`, a mesh's `worldMatrix`,
             // a loaded material's `baseColorFactor`) as the program's value.
             const data =
                 object.handle &&
@@ -998,6 +1041,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (data) return { cpp: data, value: true };
+            const accessed =
+                object.handle &&
+                accessNumberRead(object.handle, name, object.cpp);
+            if (accessed) return { cpp: accessed, primitive: "number" };
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -1014,6 +1061,24 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `The engine colour ${name} of a ${object.handle} read as a value is not spelled yet.`,
                 );
+            // An engine object the read's type names no kind of
+            // (`Mesh.parent`, an `IWorldMatrixProvider | null`) is held
+            // as a value: boxed, an empty slot (`invalid_handle`) the
+            // absence the type names.
+            if (
+                kind !== undefined &&
+                isEngineObjectKind(kind) &&
+                engineHandleKind(site.type) === undefined
+            ) {
+                const absent = nullability(site.type);
+                return {
+                    cpp:
+                        absent.null && !absent.undefined
+                            ? `[](const auto& handle) { bbl::ir::Value boxed = bbl::ir::box_engine(handle); return boxed.is<bbl::ir::Undefined>() ? bbl::ir::Value(bbl::js::Null{}) : boxed; }(${location})`
+                            : `bbl::ir::box_engine(${location})`,
+                    value: true,
+                };
+            }
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
@@ -2166,6 +2231,63 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             );
         },
         // A post-process pass's own (the engine reach checks the task is one).
+        valueMethod: (object, method, args, node) => {
+            if (object.handle === "gpu-texture" && method === "createView") {
+                if (args.length > 0)
+                    return refuse(
+                        node,
+                        "A GPU texture's view of a descriptor is not spelled yet.",
+                    );
+                return {
+                    cpp: gpuTextureViewCpp(options.engine, object.cpp),
+                    handle: "gpu-texture-view",
+                };
+            }
+            if (object.handle === "gpu-device" && method === "createSampler") {
+                const descriptor = args[0];
+                const known = descriptor && generationValue(descriptor.expression);
+                if (descriptor && !isPlainRecord(known))
+                    return refuse(node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
+                const given = new Map<string, string | number>();
+                for (const [name, value] of Object.entries(known ?? {}))
+                    if (value !== undefined)
+                        given.set(
+                            name,
+                            samplerDescriptorMember(name, value, (message) =>
+                                refuse(node, message),
+                            ),
+                        );
+                return {
+                    cpp: deviceSamplerCpp(object.cpp, given),
+                    handle: "gpu-sampler",
+                };
+            }
+            return undefined;
+        },
+        partsTexture: (part, node) => {
+            const [texture, view, sampler, width, height] =
+                TEXTURE2D_PARTS.map(part);
+            if (
+                texture?.handle !== "gpu-texture" ||
+                view?.handle !== "gpu-texture-view" ||
+                sampler?.handle !== "gpu-sampler"
+            )
+                return refuse(
+                    node,
+                    "A Texture2D of GPU parts takes a GPU texture, a view of it and a sampler here.",
+                );
+            return {
+                cpp: texture2DFromPartsCpp(options.engine, [
+                    texture.cpp,
+                    view.cpp,
+                    sampler.cpp,
+                    ...[width!, height!].map(
+                        (lane) => lane.asNumber?.() ?? lane.cpp,
+                    ),
+                ]),
+                handle: "texture",
+            };
+        },
         method: (object, method, args, node) =>
             object.handle === "gpu-device" && method === "addEventListener"
                 ? gpuErrorListenerCpp(object, args, node)
