@@ -2939,10 +2939,8 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                           : undefined;
                 const helper = helperOf(call, fn, records);
                 if (!helper || call?.kind !== "call") return undefined;
-                const body = helper.body.statements;
-                const last = body.at(-1);
-                const returned =
-                    last?.kind === "return" ? last.value : undefined;
+                const last = returnedLast(helper);
+                const returned = last?.returned;
                 const statements: IrStatement[] = [
                     ...helper.parameters.map(
                         (parameter, index): IrStatement => ({
@@ -2951,7 +2949,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                             initializer: call.arguments[index]!.value,
                         }),
                     ),
-                    ...(last?.kind === "return" ? body.slice(0, -1) : body),
+                    ...(last?.before ?? helper.body.statements),
                     ...(statement.kind === "declare"
                         ? [
                               {
@@ -3002,13 +3000,12 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 const fields = expression.fields.map((field) => {
                     const call = unview(field);
                     const helper = helperOf(call, fn, engineObject);
-                    const [only] = helper?.body.statements ?? [];
+                    const only = helper && returnedLast(helper);
                     if (
                         !helper ||
                         call.kind !== "call" ||
-                        helper.body.statements.length !== 1 ||
-                        only?.kind !== "return" ||
-                        !only.value ||
+                        !only ||
+                        only.before.length > 0 ||
                         !engineObject(helper.returnType) ||
                         !call.arguments.every(({ value }) => {
                             const read = unview(value);
@@ -3034,7 +3031,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                     );
                     inlined.push({ call, from: helper });
                     changed = grew = true;
-                    return copy.expression(only.value);
+                    return copy.expression(only.returned);
                 });
                 return changed ? { ...expression, fields } : undefined;
             });
@@ -3067,21 +3064,20 @@ function inlinedHelper(
         holdsFunction(fn)
     )
         return false;
-    let leaves = false;
+    // Straight-line: no return, or one, its last statement's.
+    let readsThis = false;
+    let returns = 0;
     walker(
         (expression) => {
-            if (expression.kind === "this") leaves = true;
+            if (expression.kind === "this") readsThis = true;
         },
         (statement) => {
-            if (
-                statement.kind === "return" &&
-                statement !== fn.body.statements.at(-1)
-            )
-                leaves = true;
+            if (statement.kind === "return") returns++;
         },
     ).block(fn.body);
     return (
-        !leaves &&
+        !readsThis &&
+        (returns === 0 || (returns === 1 && returnedLast(fn) !== undefined)) &&
         [
             fn.returnType,
             ...fn.parameters.map((parameter) => parameter.local.type),
