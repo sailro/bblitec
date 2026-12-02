@@ -2733,7 +2733,7 @@ async function main(): Promise<void> {
     const scene = createSceneContext(engine);
     scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
     const textures: Record<string, Texture2D> = {};
-    textures[location.hash] = createSolidTexture2D(engine, 1, 1, 1, 1);
+    textures[String(Date.now())] = createSolidTexture2D(engine, 1, 1, 1, 1);
     const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, textures });
     const plane = createPlane(engine, { width: 2, height: 2 });
     plane.material = material;
