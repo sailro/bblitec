@@ -1166,9 +1166,14 @@ function createdElementTag(expression: IrExpression): string | undefined {
     const read = unview(expression);
     const created =
         read.kind === "local" ? localInitializer(read.local) : undefined;
-    const call = created && unview(created);
+    return created && creationTag(created);
+}
+
+/** The tag, in lower case, an element creation (`document.createElement("style")`) names. */
+function creationTag(expression: IrExpression): string | undefined {
+    const call = unview(expression);
     if (
-        call?.kind !== "call" ||
+        call.kind !== "call" ||
         call.callee.kind !== "intrinsic" ||
         !CREATE_ELEMENT.includes(call.callee.name)
     )
@@ -1178,6 +1183,45 @@ function createdElementTag(expression: IrExpression): string | undefined {
     return known?.kind === "constant" && typeof known.value === "string"
         ? known.value.toLowerCase()
         : undefined;
+}
+
+/**
+ * The tag of the element a field holds where every store of a field of
+ * that name, anywhere in the program, is a plain store of a creation of it
+ * (`this._style = document.createElement("style")`) or of no element
+ * (`null`, `undefined`), whose text store throws as the browser's does;
+ * undefined otherwise.
+ */
+function fieldElementTag(program: IrProgram, name: string): string | undefined {
+    const tags = new Set<string | undefined>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "property" &&
+                expression.target.name === name
+            ) {
+                const stored =
+                    expression.kind === "assign" &&
+                    expression.operator === undefined
+                        ? unview(expression.value)
+                        : undefined;
+                if (
+                    stored?.kind === "constant" &&
+                    (stored.value === null || stored.value === undefined)
+                )
+                    return;
+                tags.add(
+                    expression.kind === "assign" &&
+                        expression.operator === undefined
+                        ? creationTag(expression.value)
+                        : undefined,
+                );
+            }
+        });
+    const [tag, ...others] = tags;
+    return others.length === 0 ? tag : undefined;
 }
 
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
@@ -13319,12 +13363,28 @@ function reachOnce(
 
     // A created <style> element's text is its sheet, lowered at generation
     // as the entry compiler lowers it (`UiStyleLowering`): the element held
-    // in a local from its creation, which its text's stores name.
+    // in a local from its creation, or in a field every store of which
+    // creates one (`fieldElementTag`), which its text's stores name.
     const heldCreations = new Set<IrExpression>();
+    /** The tag of the element a field read holds (`fieldElementTag`). */
+    const heldFieldTag = (object: IrExpression): string | undefined => {
+        const read = unview(object);
+        return read.kind === "property"
+            ? fieldElementTag(program, read.name)
+            : undefined;
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
-            () => undefined,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property" &&
+                    fieldElementTag(program, expression.target.name) !==
+                        undefined
+                )
+                    heldCreations.add(unview(expression.value));
+            },
             (statement) => {
                 if (
                     statement.kind === "declare" &&
@@ -13439,7 +13499,8 @@ function reachOnce(
             if (
                 (expression.target.name !== "textContent" &&
                     expression.target.name !== "innerText") ||
-                createdElementTag(expression.target.object) !== "style"
+                (createdElementTag(expression.target.object) ??
+                    heldFieldTag(expression.target.object)) !== "style"
             )
                 return;
             const sheet =

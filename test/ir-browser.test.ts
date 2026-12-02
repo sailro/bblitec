@@ -501,6 +501,38 @@ document.body.append(button);
                 "A DOM listener other than a program function declaring at most its event is not spelled yet.",
             ),
     );
+    // A field every store of which creates a <style> element, or clears it.
+    const palette = (other: string) => `class Palette {
+    private sheet: HTMLStyleElement | null = null;
+    build(): void {
+        this.sheet = document.createElement("style");
+        this.sheet.textContent = \`.toggle { color: #102030; }\`;
+        document.head.append(this.sheet);
+    }
+    dispose(): void {
+        this.sheet?.remove();
+        this.sheet = null;
+    }
+}
+${other}
+const palette = new Palette();
+palette.build();
+`;
+    const field = compileIrSource(palette(""), { fileName: "dom-sheet-field.ts" });
+    assert.match(field.cpp, /bbl::ui_add_class_style\([^;]*, "toggle", "color:#102030;"\);/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                palette(`class Other { sheet = document.createElement("div"); }
+void new Other();`),
+                { fileName: "dom-sheet-field-mixed.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A created <style> element held other than in a local from its creation is not reached yet.",
+            ),
+    );
     // A function a local holds listens as itself.
     const named = compileIrSource(
         page("").replace(
