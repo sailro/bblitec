@@ -2128,6 +2128,7 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
                         : []),
                     ...(name === "Blob" ||
                     name === "Blob.prototype.text" ||
+                    name.startsWith("FileReader") ||
                     name.startsWith("URL.")
                         ? (["browser:file"] as const)
                         : []),
@@ -2843,10 +2844,17 @@ export const IR_WEB_STREAM_CLASSES: readonly string[] = [
     "Body",
 ];
 
-/** Object URLs (`ir_web_files.hpp`, browser:file), in a window application. */
+/**
+ * Object URLs, a Blob's text, a FileReader and a file input's selection
+ * (`ir_web_files.hpp`, browser:file), in a window application.
+ */
 export const IR_WEB_FILE_CLASSES: readonly string[] = [
     "URL.createObjectURL",
     "URL.revokeObjectURL",
+    "Blob.prototype.text",
+    "FileReader",
+    "FileReader.prototype.readAsText",
+    "HTMLInputElement.prototype.files",
 ];
 
 /** `URL.createObjectURL(blob)` and `URL.revokeObjectURL(url)` (`ir_web_files.hpp`). */
@@ -3133,6 +3141,11 @@ function webStreamRows(): [string, Speller][] {
         ],
         ["Blob.prototype.stream", method("Blob.stream", "blob_stream", 0)],
         ["Blob.prototype.text", method("Blob.text", "blob_text", 0)],
+        ["FileReader", construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0)],
+        [
+            "FileReader.prototype.readAsText",
+            method("FileReader.readAsText", "file_reader_read_as_text", 1),
+        ],
         [
             "ReadableStream.prototype.pipeThrough",
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),

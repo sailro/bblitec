@@ -55,6 +55,58 @@ inline void revoke_object_url(const Value& url) {
 }
 #endif
 
+namespace detail {
+[[nodiscard]] inline Value construct_file_reader(Array<Value> arguments);
+[[nodiscard]] inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments);
+} // namespace detail
+
+/**
+ * `FileReader`, reading a Blob (a selected File's too) as text: its
+ * `result`, `onload` and `onerror` own properties, null until set. The
+ * read completes inside `readAsText`, as the entry compiler's
+ * `js::FileReader` does: the bytes decoded as UTF-8 without a label,
+ * then `onload` called on the reader.
+ */
+inline const Class file_reader_class{"FileReader",
+                                     nullptr,
+                                     {{"readAsText", &detail::file_reader_read_as_text}},
+                                     {},
+                                     &detail::construct_file_reader,
+                                     {}};
+
+namespace detail {
+inline Value construct_file_reader(Array<Value>) {
+    Value reader = make_builtin(file_reader_class, Internal{});
+    for (const std::string_view name : {"result", "onload", "onerror"}) {
+        PropertyCache cache;
+        set(reader, name, Value(Null{}), cache);
+    }
+    return reader;
+}
+inline Value file_reader_read_as_text(const Value& self, Array<Value> arguments) {
+    const auto& bytes =
+        host_of<js::Blob>(argument(arguments, 0), "FileReader.prototype.readAsText").bytes();
+    PropertyCache result;
+    set(self, "result",
+        Value(js::decode_utf8_removing_bom(
+            std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))),
+        result);
+    PropertyCache load;
+    const Value onload = get(self, "onload", load);
+    if (onload.is<Function>())
+        static_cast<void>(call(onload, self, Array<Value>{}));
+    return Value();
+}
+} // namespace detail
+
+/** `new FileReader()`. */
+[[nodiscard]] inline Value make_file_reader() { return detail::construct_file_reader({}); }
+
+/** `reader.readAsText(blob)`. */
+inline Value file_reader_read_as_text(const Value& reader, const Value& blob) {
+    return detail::file_reader_read_as_text(reader, Array<Value>{blob});
+}
+
 /** A texture load in the window application as a promise of the texture, boxed. */
 [[nodiscard]] inline Value texture_promise(const js::Promise<StoredTexture>& load) {
     return promise_boxed(load);

@@ -293,6 +293,7 @@ export function engineStage(
     foldPackagedFetches(program);
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
+    foldEventHandlerStores(program);
     lookUpFormItemsOnTheForm(program);
     dispatchCustomEventsWhole(program);
     pruneSettledBranches(program);
@@ -378,8 +379,12 @@ export function engineStage(
         realm,
         new Set([...withPassedParameters(program, canvases), ...surfaces]),
     );
-    // Once the erasures dropped what only instrumentation held.
-    foldUnwrittenGlobalExpandos(program);
+    // Once the erasures dropped what only instrumentation held; a branch
+    // on a member it folds is settled.
+    if (foldUnwrittenGlobalExpandos(program)) {
+        recordLocalInitializers(program);
+        pruneSettledBranches(program);
+    }
     const canvasReadyGate = realm && writesCanvasReady(program, canvases);
     // A window realm's capture waits for its canvas's `data-ready`; one the
     // program never raises is the run's, which a window-frame capture takes
@@ -7942,6 +7947,92 @@ function lookUpFormItemsOnTheForm(program: IrProgram): void {
         });
 }
 
+/**
+ * `element.on<type> = listener` on an element held by a local never
+ * reassigned, the handler stored once and never read or cleared: the
+ * element's one listener for `type`, as `addEventListener` adds it.
+ */
+function foldEventHandlerStores(program: IrProgram): void {
+    const handler = (
+        owner: IrExpression,
+        name: string,
+    ): string | undefined => {
+        const object = unview(owner);
+        const symbol = object.type.getSymbol();
+        return /^on[a-z]+$/.test(name) &&
+            object.kind === "local" &&
+            !object.local.reassigned &&
+            symbol &&
+            isUiElementHandleType(symbol)
+            ? `${object.local.id}:${name}`
+            : undefined;
+    };
+    const stores = new Map<string, number>();
+    const reads = new Set<string>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property"
+            ) {
+                const key = handler(
+                    expression.target.object,
+                    expression.target.name,
+                );
+                if (
+                    key &&
+                    expression.operator === undefined &&
+                    unview(expression.value).kind === "closure"
+                )
+                    stores.set(key, (stores.get(key) ?? 0) + 1);
+                else if (key) reads.add(key);
+            } else if (expression.kind === "property") {
+                const key = handler(expression.object, expression.name);
+                if (key) reads.add(key);
+            }
+        });
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "assign" ||
+                expression.target.kind !== "property"
+            )
+                return undefined;
+            const key = handler(
+                expression.target.object,
+                expression.target.name,
+            );
+            if (!key || stores.get(key) !== 1 || reads.has(key))
+                return undefined;
+            if (unview(expression.value).kind !== "closure") return undefined;
+            const constant = (value: string): IrExpression => ({
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value,
+            });
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "call",
+                callee: {
+                    kind: "intrinsic",
+                    name: "EventTarget.prototype.addEventListener",
+                    receiver: expression.target.object,
+                    optional: false,
+                },
+                arguments: [
+                    {
+                        value: constant(expression.target.name.slice(2)),
+                        spread: false,
+                    },
+                    { value: expression.value, spread: false },
+                ],
+                optional: false,
+            };
+        });
+}
+
 /** The intrinsic a definition on the global object is (`foldGlobalDefinitions`). */
 export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
 
@@ -8013,9 +8104,53 @@ function foldTopLevelWindowIdentity(program: IrProgram): void {
  * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
  * defines it, so it reads undefined, as the entry compiler reads it. A
  * program handing the global object to a call may define any member: then
- * none is folded.
+ * none is folded. So is a local declared with the global object
+ * (`const w = window as unknown as Pickers`) whose every read is a member
+ * read: its declaration then holds nothing any read takes. Whether it
+ * folded anything.
  */
-function foldUnwrittenGlobalExpandos(program: IrProgram): void {
+function foldUnwrittenGlobalExpandos(program: IrProgram): boolean {
+    const memberReads = new Map<IrLocal, number>();
+    for (const fn of program.functions)
+        for (const local of fn.locals) {
+            const initializer = localInitializers.get(local);
+            if (initializer && isGlobalObject(initializer))
+                memberReads.set(local, 0);
+        }
+    const reads = new Map<IrLocal, number>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            // A member read, or a member's call (`w.showSaveFilePicker()`).
+            const object =
+                expression.kind === "property"
+                    ? unview(expression.object)
+                    : expression.kind === "call" &&
+                        expression.callee.kind === "method"
+                      ? unview(expression.callee.receiver)
+                      : undefined;
+            if (object?.kind === "local" && memberReads.has(object.local))
+                memberReads.set(
+                    object.local,
+                    memberReads.get(object.local)! + 1,
+                );
+            if (expression.kind === "local" && memberReads.has(expression.local))
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+        });
+    const aliases = new Set(
+        [...memberReads].flatMap(([local, count]) =>
+            count === (reads.get(local) ?? 0) ? [local] : [],
+        ),
+    );
+    const globalObject = (expression: IrExpression): boolean => {
+        const read = unview(expression);
+        return (
+            isGlobalObject(read) ||
+            (read.kind === "local" && aliases.has(read.local))
+        );
+    };
     const written = new Set<string>();
     let handedOn = false;
     for (const fn of program.functions)
@@ -8023,7 +8158,7 @@ function foldUnwrittenGlobalExpandos(program: IrProgram): void {
             if (
                 expression.kind === "assign" &&
                 expression.target.kind === "property" &&
-                isGlobalObject(expression.target.object)
+                globalObject(expression.target.object)
             )
                 written.add(expression.target.name);
             else if (
@@ -8034,20 +8169,37 @@ function foldUnwrittenGlobalExpandos(program: IrProgram): void {
             )
                 handedOn = true;
         });
-    if (handedOn) return;
+    if (handedOn) return false;
+    const declarations = new Set(
+        [...aliases].map((local) => localInitializers.get(local)!),
+    );
+    let folded = false;
     for (const fn of program.functions)
-        rewriteFunction(fn, (expression) =>
-            expression.kind === "property" &&
-            isGlobalObject(expression.object) &&
-            !written.has(expression.name)
-                ? {
-                      node: expression.node,
-                      type: expression.type,
-                      kind: "constant",
-                      value: undefined,
-                  }
-                : undefined,
-        );
+        rewriteFunction(fn, (expression) => {
+            if (declarations.has(expression)) {
+                folded = true;
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "constant",
+                    value: undefined,
+                };
+            }
+            if (
+                expression.kind !== "property" ||
+                !globalObject(expression.object) ||
+                written.has(expression.name)
+            )
+                return undefined;
+            folded = true;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value: undefined,
+            };
+        });
+    return folded;
 }
 
 /** The names of the global object's members the program reads (the frontend lowers only expandos). */

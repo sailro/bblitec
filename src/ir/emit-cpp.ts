@@ -593,6 +593,12 @@ function webHeaders(
                     names.add(expression.callee.name.split(".")[0]!);
                 } else if (expression.kind === "new-intrinsic")
                     names.add(expression.name);
+                // A file input's selection (`input_files_value`).
+                else if (
+                    expression.kind === "property" &&
+                    expression.name === "files"
+                )
+                    names.add("HTMLInputElement.prototype.files");
             });
     return WEB_HEADERS.filter(([, classes]) =>
         classes.some((each) => names.has(each)),
