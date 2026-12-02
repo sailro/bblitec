@@ -12512,3 +12512,65 @@ main().catch(console.error);
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
+
+test("bakes a seeded window, its restore, a column write and a live-count guard, then binds the frozen set in 2D", () => {
+    const source = (column: string) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const build = createSceneContext(engine);
+    const set = await buildNodeParticleSet(engine, build, parseNodeParticleSource(GRAPH));
+    const system = set.systems[0];
+    if (!system) throw new Error("no system");
+    const original = Math.random;
+    let seed = 1;
+    Math.random = () => {
+        const x = Math.sin(seed++) * 10000;
+        return x - Math.floor(x);
+    };
+    try {
+        startParticleSystem(system);
+        animateParticleSystem(system, 1);
+        if (system.buffer.alive !== 1) throw new Error("expected one particle");
+        system.updateSpeed = 0;
+        system.buffer.posX[0] = ${column};
+    } finally {
+        Math.random = original;
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerNodeParticleSet2DWithBlendModes(renderer, set, { autoStart: false, invertY: false, layer: { opacity: 0.5, order: 10 } });
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("4"), {
+        fileName: "node-particles-2d.ts",
+    });
+    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\(\w+, \w+, 0\)/);
+    assert.doesNotMatch(cpp, /Math|random|buffer|no system|expected one/);
+    assert.deepEqual(
+        nodeParticles?.steps.map((step) => step.op),
+        ["random", "start", "animate", "expect-alive", "scalar", "buffer-write", "random-restore"],
+    );
+    assert.deepEqual(nodeParticles?.sprite2d[0], {
+        set: 0,
+        exact: true,
+        autoStart: false,
+        invertY: false,
+        pixelsPerUnit: nodeParticles?.sprite2d[0]?.pixelsPerUnit,
+        originPx: nodeParticles?.sprite2d[0]?.originPx,
+        opacity: 0.5,
+        order: 10,
+    });
+    assert.throws(
+        () =>
+            compileIrSource(source("canvas.width"), {
+                fileName: "node-particles-2d.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith("A particle column written with a value the run computes") === true,
+    );
+});

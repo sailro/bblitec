@@ -279,16 +279,12 @@ export function emitDeterministicRandomInstall(
         });
         return true;
     }
-    // `Math.random = original`: the scene closing the seeded window it
-    // opened. The driver restores the generator it saved, so pinned code
-    // after this point draws from the browser's own again.
+    // `Math.random = original` (`recordDeterministicRandomRestore`).
     if (
         ts.isIdentifier(expression.right) &&
         context.bindings.lookup(expression.right).kind === "js-random"
     ) {
-        context.sceneManifest.reachedNodeParticles.steps.push({
-            op: "random-restore",
-        });
+        recordDeterministicRandomRestore(context);
         return true;
     }
     // `Math.random = makeSeed()`: the generator comes from a module-level
@@ -341,6 +337,19 @@ export function emitDeterministicRandomInstall(
     }
     recordDeterministicRandomArrow(context, expression, checker);
     return true;
+}
+
+/**
+ * Record `Math.random = original`: the scene closing the seeded window it
+ * opened. The driver restores the generator it saved, so pinned code after
+ * this point draws from the browser's own again.
+ */
+export function recordDeterministicRandomRestore(
+    context: Pick<DeterministicRandomContext, "sceneManifest">,
+): void {
+    context.sceneManifest.reachedNodeParticles.steps.push({
+        op: "random-restore",
+    });
 }
 
 /**
