@@ -10745,29 +10745,41 @@ main().catch(console.error);
         /A splat fragment is a pinned export or an object literal generation knows\./,
     );
 });
-test("walks a frame callback a local names, and one an operation out of run order takes", () => {
-    const { cpp } = compileIrSource(
-        `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+test("walks a frame callback a local names, one an operation out of run order takes, and one a helper's call returns", () => {
+    const program = (install: string) => `import { createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+let frames = 0;
+${install}
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
     const scene = createSceneContext(engine);
-    let frames = 0;
     function tick(): void { frames += 1; }
     const tock = (): void => { frames += 2; };
     onBeforeRender(scene, tick);
     for (let i = 0; i < 2; i++) onBeforeRender(scene, tock);
+    onBeforeRender(scene, install(3));
     await registerScene(scene);
     await startEngine(engine);
 }
 main().catch(console.error);
-`,
+`;
+    const { cpp } = compileIrSource(
+        program("function install(step: number): () => void { let seen = 0; return () => { seen += step; frames += seen; }; }"),
         { fileName: "named-frame-callbacks.ts" },
     );
     const callbacks = cpp
         .split("\n")
         .filter((line) => line.includes("bbl::ir::frame_callback("));
-    assert.equal(callbacks.length, 2, cpp);
+    assert.equal(callbacks.length, 3, cpp);
+    // A helper returning another value on some path names no one callback.
+    assert.throws(
+        () =>
+            compileIrSource(
+                program("function install(step: number): () => void { if (step > 2) return () => { frames += 1; }; return () => { frames += step; }; }"),
+                { fileName: "branching-frame-callback.ts" },
+            ),
+        /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
+    );
 });
 
 test("spells a mesh's visibility, and a scene disposal callback", () => {

@@ -7032,6 +7032,27 @@ export function callbackFunction(
 ): IrFunction | undefined {
     const value = unview(expression);
     if (value.kind === "closure") return value.function;
+    // A call of a synchronous program helper that ends returning a closure,
+    // no other statement returning: the function each call's closure runs
+    // (`onBeforeRender(scene, installSync(camera))`).
+    if (value.kind === "call" && value.callee.kind === "function") {
+        const helper = value.callee.function;
+        const last =
+            !helper.async && !helper.generator
+                ? returnedLast(helper)
+                : undefined;
+        const made = last && unview(last.returned);
+        let returns = 0;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return") returns++;
+            },
+        ).block(helper.body);
+        return made?.kind === "closure" && returns === 1
+            ? made.function
+            : undefined;
+    }
     const initializer =
         value.kind === "local"
             ? (literalBound(value.local) ?? localInitializers.get(value.local))
