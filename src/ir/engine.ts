@@ -1575,7 +1575,12 @@ export function generationValue(
             return generationValue(expression.value);
         case "local": {
             const onPath = pathValues.get(expression.local);
-            if (onPath && "value" in onPath) return onPath.value;
+            if (onPath && "value" in onPath)
+                return typeof onPath.value === "object" &&
+                    onPath.value !== null &&
+                    partialRecordValues.has(onPath.value)
+                    ? UNKNOWN_AT_GENERATION
+                    : onPath.value;
             // The literal a followed call passes the parameter on this path.
             if (onPath) return readOnlyValue(expression.local, onPath.literal);
             if (parameterArguments.has(expression.local)) {
@@ -4144,7 +4149,9 @@ export function copiedObjectFields(expression: IrExpression):
  * The values a `for...of` takes where generation knows them: an array
  * literal written in place, or the one a local was declared with, which no
  * read changes (`unchangedLocal`) and no store reaches through
- * (`storedThrough`, `localsStoredThrough`), nor through the loop's local.
+ * (`storedThrough`, `localsStoredThrough`), nor through the loop's local;
+ * object literals some of whose fields only the run knows are the partial
+ * records of the others (`partialRecords`).
  */
 export function knownLoopElements(
     loop: IrStatement & { kind: "for-of" },
@@ -4154,7 +4161,7 @@ export function knownLoopElements(
     // An array literal written in place, which nothing else holds.
     if (read.kind === "array" && !storedThrough.has(loop.local)) {
         const value = generationValue(read);
-        return isGenerationList(value) ? value : undefined;
+        return isGenerationList(value) ? value : partialRecords(read);
     }
     if (
         read.kind !== "local" ||
@@ -4165,7 +4172,42 @@ export function knownLoopElements(
         return undefined;
     const initializer = localInitializer(read.local);
     const value = initializer && generationValue(initializer);
-    return isGenerationList(value) ? value : undefined;
+    return isGenerationList(value)
+        ? value
+        : initializer && partialRecords(unview(initializer));
+}
+
+/**
+ * The records an object literal's fields generation knows make, whose
+ * other fields it does not: read member by member only (`pathMember`), a
+ * read of the whole unknown (`generationValue`), so no fold sees a record
+ * missing a field the run holds.
+ */
+const partialRecordValues = new WeakSet<object>();
+
+/**
+ * An array literal of object literals as the partial records generation
+ * knows of its elements (`partialRecordValues`): a loop over rows that mix
+ * values generation knows with ones the run makes (`{ op: "union", label }`)
+ * reads the known ones per element. Undefined for another list.
+ */
+function partialRecords(list: IrExpression): readonly GenerationValue[] | undefined {
+    if (list.kind !== "array" || list.elements.some((each) => each.spread))
+        return undefined;
+    const records: GenerationValue[] = [];
+    for (const element of list.elements) {
+        const object = unview(element.value);
+        if (object.kind !== "object") return undefined;
+        const record: Record<string, GenerationValue> = {};
+        for (const [index, field] of object.layout.fields.entries()) {
+            const part = object.fields[index];
+            const value = part ? generationValue(part) : UNKNOWN_AT_GENERATION;
+            if (value !== UNKNOWN_AT_GENERATION) record[field.name] = value;
+        }
+        partialRecordValues.add(record);
+        records.push(record);
+    }
+    return records;
 }
 
 /**
