@@ -66,6 +66,7 @@ import { walkFunction } from "./walk.js";
 import type {
     IrExpression,
     IrFunction,
+    IrLocal,
     IrProgram,
     IrStorage,
 } from "./model.js";
@@ -110,6 +111,8 @@ export interface IrCompilation {
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
+    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
     /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
@@ -278,6 +281,7 @@ function lowerIr(
         hostUi: reach.hostUi,
         pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
+        nodeParameterKinds: reach.nodeParameterKinds,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
         materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
@@ -452,6 +456,8 @@ function engineOriginated(
             engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>
             engine(() => emission.childPush(node, child, site)),
+        meshWalkFill: (container, list, site) =>
+            engine(() => emission.meshWalkFill(container, list, site)),
     };
 }
 
@@ -497,6 +503,7 @@ function engineProgram(
     return {
         facts: lowered.facts,
         absorbed: lowered.absorbed,
+        nodeParameterKinds: lowered.nodeParameterKinds,
         native,
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.hostUi,
@@ -605,9 +612,33 @@ function engineProgram(
                               window.height,
                           ),
                       })
-                    : standaloneMainCpp({ body: entry }),
+                    : features.includes("physics:viewer")
+                      ? `${physicsDebugExtractionCpp(entry)}${standaloneMainCpp({ body: entry, extraction: true })}`
+                      : standaloneMainCpp({ body: entry }),
         },
     };
+}
+
+/**
+ * A physics viewer program's construction-input extraction
+ * (`--physics-constructor-inputs`): its entry run in the extraction scope
+ * until it starts its engine (`ConstructionComplete`), each shape a body
+ * shows collected for generation to materialize.
+ */
+function physicsDebugExtractionCpp(entry: string): string {
+    return `
+#include <bblite/pal_physics_debug.hpp>
+#include <string_view>
+
+static void extract_physics_constructor_inputs(const char* output_path) {
+    bbl::pal::PhysicsDebugExtractionScope extraction;
+    try {
+${entry}
+    } catch (const bbl::pal::ConstructionComplete&) {
+    }
+    extraction.write(output_path);
+}
+`;
 }
 
 /**

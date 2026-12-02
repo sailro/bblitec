@@ -35,6 +35,8 @@ import {
 import { helperDataValue } from "./engine-data-reads.js";
 import { materialPluginsAttachCpp } from "../compiler/material-plugin.js";
 import { CAMERA_SCALAR_WRITES } from "../compiler/camera-writes.js";
+import { physicsViewerSceneCpp } from "../compiler/physics-viewer-material.js";
+import { assetMeshWalkCpp } from "../compiler/handle-collections.js";
 import {
     nodeMaterialInputsCpp,
     setNodeInputTextureCpp,
@@ -282,6 +284,16 @@ export interface EngineEmission {
     ): string;
     /** `node.children.push(child)` on a mesh or a transform node's own list (`CHILD_PUSH`), as a statement. */
     childPush(node: EngineOperand, child: EngineOperand, site: ts.Node): string;
+    /**
+     * A proven recursive fill's loop over `entities` (`mesh-walk-fill`,
+     * `site` its read), as a statement: the container's packaged walk
+     * pushed onto `list`, a dynamic array; undefined for another loop.
+     */
+    meshWalkFill(
+        container: () => EngineOperand,
+        list: () => string,
+        site: ts.Node,
+    ): string | undefined;
 }
 
 /** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
@@ -719,6 +731,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal`,
                     ),
                     value: true,
+                };
+            // A physics viewer's scene, which the native viewer keeps.
+            if (object.handle === "physics-viewer" && name === "scene")
+                return {
+                    cpp: physicsViewerSceneCpp(object.cpp),
+                    handle: "scene",
                 };
             // An additional surface's engine: the program's one, as an
             // engine handle is held (its stored engine).
@@ -1987,6 +2005,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         markupQuery: (node) => {
             const spelling = options.storeSpellings.get(node);
             return spelling?.kind === "markup-query" ? spelling : undefined;
+        },
+        meshWalkFill: (container, list, site) => {
+            const spelling = options.storeSpellings.get(site);
+            return spelling?.kind === "mesh-walk-fill"
+                ? `static_cast<void>(bbl::ir::array_push(${list()}, bbl::ir::collect(bbl::ir::engine_array(${assetMeshWalkCpp(options.engine, container().cpp, spelling.walk)}))));`
+                : undefined;
         },
         childPush: (parent, child, site) => {
             const kind =
