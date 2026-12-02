@@ -926,6 +926,50 @@ function compileCreateRenderTexture2D(
     };
 }
 
+/** `createSpriteAtlasFromFrames`' native spelling and refusals, in either pipeline. */
+export const SPRITE_ATLAS_FROM_FRAMES = {
+    /** One source's frame view, its fields spelled (`pixels` a pointer to its `js::U8Array`). */
+    frameViewCpp: (frame: {
+        readonly pixels: string;
+        readonly width: string;
+        readonly height: string;
+        readonly srcX: string;
+        readonly srcY: string;
+        readonly srcStrideBytes: string;
+        readonly pivot: string;
+    }): string =>
+        `bbl::SpriteAtlasFramePixelsView{` +
+        `${frame.pixels}, ${frame.width}, ${frame.height}, ` +
+        `${frame.srcX}, ${frame.srcY}, ` +
+        `${frame.srcStrideBytes}, ` +
+        `${frame.pivot}}`,
+    /** The pack options, each spelled or `std::nullopt`. */
+    packOptionsCpp: (options: {
+        readonly padding: string;
+        readonly maxWidth: string;
+        readonly sampling: string;
+        readonly premultiplied: string;
+        readonly capacity: string;
+    }): string =>
+        `bbl::SpriteAtlasPackOptions{` +
+        `${options.padding}, ${options.maxWidth}, ` +
+        `${options.sampling}, ` +
+        `${options.premultiplied}, ` +
+        `${options.capacity}}`,
+    capacityCpp: (lanes: readonly [string, string]): string =>
+        `std::optional<bbl::Vec2d>{bbl::Vec2d{${lanes[0]}, ${lanes[1]}}}`,
+    callCpp: (engine: string, frames: string, options: string): string =>
+        `bbl::create_sprite_atlas_from_frames(${engine}, ${frames}, ${options})`,
+    refusals: {
+        sources:
+            "createSpriteAtlasFromFrames expects an array of frame-source records.",
+        numeric: (name: string): string => `${name} must be numeric.`,
+        sampling: 'sampling must be the literal "nearest" or "linear".',
+        srgb: "sRGB in-memory sprite atlases are not lowered yet.",
+        premultiplied: "premultipliedAlpha must be boolean.",
+    },
+} as const;
+
 function compileCreateSpriteAtlasFromFrames(
     context: SpriteIntrinsicContext,
     call: ts.CallExpression,
@@ -939,10 +983,7 @@ function compileCreateSpriteAtlasFromFrames(
         sources.dataType?.kind !== "vector" ||
         sources.dataType.element.kind !== "struct"
     ) {
-        context.fail(
-            argumentAt(call, 1),
-            "createSpriteAtlasFromFrames expects an array of frame-source records.",
-        );
+        context.fail(argumentAt(call, 1), SPRITE_ATLAS_FROM_FRAMES.refusals.sources);
     }
     const sourceType = sources.dataType.element;
     const source = context.allocateTemporaryCppName("atlas_source");
@@ -970,7 +1011,10 @@ function compileCreateSpriteAtlasFromFrames(
         const value = property(options, name);
         if (!value) return "std::nullopt";
         if (value.kind !== "number") {
-            context.fail(argumentAt(call, 2), `${name} must be numeric.`);
+            context.fail(
+                argumentAt(call, 2),
+                SPRITE_ATLAS_FROM_FRAMES.refusals.numeric(name),
+            );
         }
         return value.cpp;
     };
@@ -980,23 +1024,17 @@ function compileCreateSpriteAtlasFromFrames(
         sampling.staticString !== "nearest" &&
         sampling.staticString !== "linear"
     ) {
-        context.fail(
-            argumentAt(call, 2),
-            'sampling must be the literal "nearest" or "linear".',
-        );
+        context.fail(argumentAt(call, 2), SPRITE_ATLAS_FROM_FRAMES.refusals.sampling);
     }
     const srgb = property(options, "srgb");
     if (srgb && staticBooleanOf(srgb) !== false) {
-        context.fail(
-            argumentAt(call, 2),
-            "sRGB in-memory sprite atlases are not lowered yet.",
-        );
+        context.fail(argumentAt(call, 2), SPRITE_ATLAS_FROM_FRAMES.refusals.srgb);
     }
     const premultiplied = property(options, "premultipliedAlpha");
     if (premultiplied && premultiplied.kind !== "boolean") {
         context.fail(
             argumentAt(call, 2),
-            "premultipliedAlpha must be boolean.",
+            SPRITE_ATLAS_FROM_FRAMES.refusals.premultiplied,
         );
     }
     const capacity = property(options, "capacityPx");
@@ -1011,18 +1049,31 @@ function compileCreateSpriteAtlasFromFrames(
             `std::vector<bbl::SpriteAtlasFramePixelsView> ${normalized}; ` +
             `${normalized}.reserve(${sourceList}.size()); ` +
             `for (const auto& ${source} : ${sourceList}) { ` +
-            `${normalized}.push_back(bbl::SpriteAtlasFramePixelsView{` +
-            `&${access("pixels")}, ${access("width")}, ${access("height")}, ` +
-            `${optionalNumber("srcX")}, ${optionalNumber("srcY")}, ` +
-            `${optionalNumber("srcStrideBytes")}, ` +
-            `(${pivot} ? std::optional<bbl::Vec2d>{bbl::Vec2d{(*${pivot})[0], ` +
-            `(*${pivot})[1]}} : std::nullopt)}); } ` +
-            `return bbl::create_sprite_atlas_from_frames(${engine.cpp}, ${normalized}, ` +
-            `bbl::SpriteAtlasPackOptions{` +
-            `${numberOption("paddingPx")}, ${numberOption("maxWidthPx")}, ` +
-            `${sampling?.cpp ?? "std::nullopt"}, ` +
-            `${premultiplied?.cpp ?? "std::nullopt"}, ` +
-            `${capacityLanes ? `std::optional<bbl::Vec2d>{bbl::Vec2d{${capacityLanes[0]!}, ${capacityLanes[1]!}}}` : "std::nullopt"}}); }())`,
+            `${normalized}.push_back(${SPRITE_ATLAS_FROM_FRAMES.frameViewCpp({
+                pixels: `&${access("pixels")}`,
+                width: access("width"),
+                height: access("height"),
+                srcX: optionalNumber("srcX"),
+                srcY: optionalNumber("srcY"),
+                srcStrideBytes: optionalNumber("srcStrideBytes"),
+                pivot: `(${pivot} ? std::optional<bbl::Vec2d>{bbl::Vec2d{(*${pivot})[0], (*${pivot})[1]}} : std::nullopt)`,
+            })}); } ` +
+            `return ${SPRITE_ATLAS_FROM_FRAMES.callCpp(
+                engine.cpp,
+                normalized,
+                SPRITE_ATLAS_FROM_FRAMES.packOptionsCpp({
+                    padding: numberOption("paddingPx"),
+                    maxWidth: numberOption("maxWidthPx"),
+                    sampling: sampling?.cpp ?? "std::nullopt",
+                    premultiplied: premultiplied?.cpp ?? "std::nullopt",
+                    capacity: capacityLanes
+                        ? SPRITE_ATLAS_FROM_FRAMES.capacityCpp([
+                              capacityLanes[0]!,
+                              capacityLanes[1]!,
+                          ])
+                        : "std::nullopt",
+                }),
+            )}; }())`,
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
 }
@@ -1927,8 +1978,13 @@ function compileClearBillboardSprites(
     context.reachFeature("sprite:billboard", call);
     return {
         kind: "void",
-        cpp: `bbl::clear_billboard_sprites(${engineCpp}, ${system.cpp})`,
+        cpp: clearBillboardSpritesCpp(engineCpp, system.cpp),
     };
+}
+
+/** `clearBillboardSprites(system)`'s native call, in either pipeline. */
+export function clearBillboardSpritesCpp(engine: string, system: string): string {
+    return `bbl::clear_billboard_sprites(${engine}, ${system})`;
 }
 
 /**

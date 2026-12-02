@@ -631,14 +631,26 @@ function compileShaderExternalTextures(
             return name;
         }),
     );
-    // Each binds a texture/sampler pair after the samplers', in the same slots.
-    if (samplers + names.length > MAX_SHADER_SAMPLERS) {
-        context.fail(
-            expression,
-            `Reached shader materials bind at most ${MAX_SHADER_SAMPLERS} sampler and external-texture pairs; this one binds ${samplers + names.length}.`,
-        );
-    }
+    checkShaderExternalTextureCount(samplers, names.length, (message) =>
+        context.fail(expression, message),
+    );
     return names;
+}
+
+/**
+ * Each external texture binds a texture/sampler pair after the samplers',
+ * in the same slots: the pairs together stay within the sampler limit. In
+ * either pipeline.
+ */
+export function checkShaderExternalTextureCount(
+    samplers: number,
+    externalTextures: number,
+    fail: (message: string) => never,
+): void {
+    if (samplers + externalTextures > MAX_SHADER_SAMPLERS)
+        fail(
+            `Reached shader materials bind at most ${MAX_SHADER_SAMPLERS} sampler and external-texture pairs; this one binds ${samplers + externalTextures}.`,
+        );
 }
 
 /**
@@ -1245,20 +1257,35 @@ export function resolveShaderExternalTextureSlot(
             "Shader external-texture bindings require a shader material.",
         );
     }
-    const program = context.sceneManifest.reachedShaderProgram(
+    return shaderExternalTextureSlot(
+        context.sceneManifest,
         material.shaderVariant,
+        context.compileStringLiteral(nameExpression),
         nameExpression,
+        (message) => context.fail(nameExpression, message),
     );
-    const name = context.compileStringLiteral(nameExpression);
+}
+
+/**
+ * The slot of external texture `name` in shader variant `variant`: its
+ * pair's position in the binding order (`shaderSamplerDeclarations`). In
+ * either pipeline.
+ */
+export function shaderExternalTextureSlot(
+    sceneManifest: Pick<SceneManifestRecorder, "reachedShaderProgram">,
+    variant: string,
+    name: string,
+    site: ts.Node,
+    fail: (message: string) => never,
+): number {
+    const program = sceneManifest.reachedShaderProgram(variant, site);
     const slot = shaderSamplerDeclarations(program).findIndex(
         (decl) => decl.external && decl.name === name,
     );
-    if (slot < 0) {
-        context.fail(
-            nameExpression,
+    if (slot < 0)
+        fail(
             `Shader variant '${program.name}' declares no external texture '${name}'.`,
         );
-    }
     return slot;
 }
 
