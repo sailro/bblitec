@@ -107,6 +107,10 @@ import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { featureRequiresApplicationRealm } from "../feature-activation.js";
+import {
+    packagedFetchCandidate,
+    packagedFetchCpp,
+} from "../compiler/static-fetch.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -272,9 +276,7 @@ import {
     localCalledFunctions,
     nestedBlocks,
     withPathValues,
-    literalElements,
     literalRead,
-    forEachElementTaker,
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
@@ -721,7 +723,7 @@ export interface EngineReach {
      * and the program holds this call's result (a `loadEnvironment` a
      * local cubemap copies from, `holdEnvironment`).
      */
-    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind>;
+    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
     /**
      * The meshes constructed out of run order, by call: the runtime
      * profile each draws through (`runtimeMeshCreationCpp`).
@@ -1224,6 +1226,11 @@ export type StoreSpelling =
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
           readonly query?: UiMarkupQuery;
+      }
+    /** A run-time fetch's packaged candidates, spelled over the URL it selects by (`packagedFetchCpp`). */
+    | {
+          readonly kind: "packaged-fetch";
+          readonly cpp: (selected: string) => string;
       };
 
 /** A query of an element's known markup (`StoreSpelling`). */
@@ -1571,7 +1578,7 @@ function reachOnce(
         (spelling) =>
             typeof spelling === "string" ? spelling : spelling("engine"),
     );
-    const heldResults = new Map<IrExpression, EngineObjectKind>();
+    const heldResults = new Map<IrExpression, EngineObjectKind | "value">();
     const preparedCalls = new PathSpellings<IrExpression, PreparedCall>(
         (each) => each.node,
         probedCall,
@@ -6517,7 +6524,62 @@ function reachOnce(
                     );
                 return undefined;
             }
+            // A KTX2 image of an object URL, loaded in the window
+            // application: the chain generation transcoded from the same
+            // bytes in a packaged file (`demandContentImages`).
+            case "loadKtx2Texture2D": {
+                if (!objectUrlArgument(argument(call, 1)))
+                    return refuse(
+                        call.node,
+                        "loadKtx2Texture2D of a URL other than an object URL is not reached yet.",
+                    );
+                assetRegistry.demandContentImages();
+                heldResults.set(call, "value");
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const srgb = argument(call, 2)
+                        ? (at(2).boolean?.() ??
+                          refuse(
+                              call.node,
+                              "loadKtx2Texture2D's srgb is a boolean here.",
+                          ))
+                        : "false";
+                    return objectUrlTextureLoadCpp(
+                        `bbl::pal::load_realm_ktx2_texture(${engine}, bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))}), ${srgb})`,
+                    );
+                });
+                return undefined;
+            }
             case "loadTexture2D": {
+                // An object URL's image is the bytes the URL holds, loaded
+                // in the window application; its options' srgb the run may
+                // decide.
+                if (objectUrlArgument(argument(call, 1))) {
+                    const { settings, srgb } = runTimeTexture2DSettings(
+                        argument(call, 2),
+                        call.node,
+                    );
+                    reachFeature("image:packaged-bytes", call.node);
+                    heldResults.set(call, "value");
+                    preparedCalls.set(call, (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const srgbCpp = srgb
+                            ? (at(2).field?.("srgb")?.boolean?.() ??
+                              refuse(
+                                  srgb.node,
+                                  "loadTexture2D's srgb is a boolean here.",
+                              ))
+                            : undefined;
+                        return objectUrlTextureLoadCpp(
+                            `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
+                                `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
+                                settings,
+                                srgbCpp,
+                            )})`,
+                        );
+                    });
+                    return undefined;
+                }
                 const { value, url } = knownString(call, 1, name);
                 const asset = assetRegistry.registerAsset(url, "texture");
                 const { settings, loaderOptions } = texture2DSettings(
@@ -7767,6 +7829,28 @@ function reachOnce(
         });
     };
     const guardedSlotStores = presenceGuardedSlotStores(program);
+    /** Whether the program makes a solid or a render texture, which a run-time texture may then be. */
+    let otherTextures: boolean | undefined;
+    const makesOtherTextures = (): boolean =>
+        (otherTextures ??= program.functions.some((fn) => {
+            let makes = false;
+            walkFunction(fn, (each) => {
+                const made = engineCallName(each);
+                const result = made && engineOperation(made)?.result;
+                if (
+                    result === "texture" &&
+                    made !== "loadTexture2D" &&
+                    made !== "loadKtx2Texture2D"
+                )
+                    makes = true;
+                if (
+                    result === "render-target" ||
+                    result === "render-target-texture"
+                )
+                    makes = true;
+            });
+            return makes;
+        }));
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -7986,6 +8070,28 @@ function reachOnce(
         // A Standard material's diffuse slot takes the texture through the
         // setter of its storage, which emission spells (`storeSpellings`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
+            // A texture only the run knows (a load's promise settled): one
+            // of the files and pixels the stored setter dispatches over,
+            // where the program makes no solid or render texture.
+            if (
+                value === undefined &&
+                engineHandleKind(checker.getNonNullableType(stored.type)) ===
+                    "texture" &&
+                !makesOtherTextures()
+            ) {
+                if (checker.getNonNullableType(stored.type) !== stored.type)
+                    refuse(
+                        node,
+                        "A diffuse texture that may be absent is not reached yet.",
+                    );
+                const { features: reached } = standardDiffuseTexture("stored");
+                for (const feature of reached) reachFeature(feature, node);
+                storeSpellings.set(site, {
+                    kind: "diffuse-texture",
+                    storage: "stored",
+                });
+                return;
+            }
             if (value?.kind !== "texture")
                 refuse(
                     node,
@@ -9909,7 +10015,6 @@ function reachOnce(
                             value.node,
                         );
                     }
-                    if (eachElement(value)) return undefined;
                     // What the call evaluates runs here, in run order: its
                     // receiver and its arguments (a load it is handed); a
                     // function it is handed is walked out of order
@@ -10445,8 +10550,6 @@ function reachOnce(
         loopBody: IrBlock,
         paths: readonly {
             readonly known: ReadonlyMap<IrLocal, GenerationValue>;
-            /** Locals generation reads at a literal (`withPathValues`). */
-            readonly literals?: ReadonlyMap<IrLocal, IrExpression>;
             readonly bound?: readonly [IrLocal, Reached | undefined];
         }[],
     ): void => {
@@ -10463,17 +10566,11 @@ function reachOnce(
                     if (element) values.set(local, element);
                     else values.delete(local);
                 }
-                // A `return` ends the path: a callback's call
-                // (`eachElement`); a loop's body holds none (`leavesEarly`).
                 const walk = () =>
-                    withPathValues(
-                        path.known,
-                        () => {
-                            for (const inner of loopBody.statements)
-                                if (statement(inner)) break;
-                        },
-                        path.literals,
-                    );
+                    withPathValues(path.known, () => {
+                        for (const inner of loopBody.statements)
+                            statement(inner);
+                    });
                 if (paths.length > 1) inWalk(walk);
                 else walk();
             }
@@ -10612,62 +10709,6 @@ function reachOnce(
             return true;
         }
         inPlace(loop.body, () => reachUnordered(loop.body));
-        return true;
-    };
-    /**
-     * `list.forEach(callback)` over an array generation knows (its values,
-     * or a read-only array literal's elements, `literalElements`), its callback
-     * a function literal whose body runs an engine operation that reaches
-     * no other way out of run order (`needsRunOrder`): the callback's body
-     * walked once per element in run order (`walkPaths`), as the entry
-     * compiler unrolls it, its element and index parameters at each
-     * element's values, a `return` ending that element's call. Whether it
-     * was; any other call is walked as its operands.
-     */
-    const eachElement = (call: IrExpression): boolean => {
-        const taker = forEachElementTaker(call);
-        const literal =
-            taker && call.kind === "call"
-                ? unview(call.arguments[0]!.value)
-                : undefined;
-        if (!taker || literal?.kind !== "closure") return false;
-        const { receiver } = taker;
-        const fn = literal.function;
-        const [element, index] = fn.parameters;
-        if (
-            fn.async ||
-            fn.generator ||
-            !needsRunOrder(fn.body, parametersOf(fn))
-        )
-            return false;
-        // Each element as generation knows it: its value, or the literal a
-        // read-only array literal holds there (`literalElements`).
-        const known = generationValue(receiver);
-        const values = Array.isArray(known) ? known : undefined;
-        const literals = values ? undefined : literalElements(receiver);
-        const count = values?.length ?? literals?.length;
-        if (count === undefined) return false;
-        const list = expression(receiver);
-        // Walked in run order at each element: not again out of it.
-        followed.add(fn);
-        walkPaths(
-            call.node,
-            fn.body,
-            Array.from({ length: count }, (_, at) => ({
-                known: new Map<IrLocal, GenerationValue>([
-                    ...(element && values
-                        ? [[element.local, values[at]] as const]
-                        : []),
-                    ...(index ? [[index.local, at] as const] : []),
-                ]),
-                ...(element && literals
-                    ? { literals: new Map([[element.local, literals[at]!]]) }
-                    : {}),
-                ...(element && list?.kind === "tuple"
-                    ? { bound: [element.local, list.values[at]] as const }
-                    : {}),
-            })),
-        );
         return true;
     };
     /**
@@ -12012,6 +12053,10 @@ function reachOnce(
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
     const childrenAliases = new Map<IrLocal, IrExpression>();
+    /** The strings a fetch's URL may be (`stringAlternatives`), made once. */
+    let fetchAlternatives:
+        | ((expression: IrExpression) => readonly string[] | undefined)
+        | undefined;
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -12052,13 +12097,55 @@ function reachOnce(
                         expression,
                     ]);
                 }
+                // A library operation called or constructed, or a global read.
                 const name =
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic"
                         ? expression.callee.name
-                        : expression.kind === "global"
+                        : expression.kind === "new-intrinsic" ||
+                            expression.kind === "global"
                           ? expression.name
                           : undefined;
+                // A run-time fetch selects among the packaged files of the
+                // URLs it may fetch (`packagedFetchCandidate`, the entry
+                // compiler's owned response), a missing one rejecting.
+                if (name === "fetch" && expression.kind === "call")
+                    refusalUnit(
+                        expression.node,
+                        () => {
+                            const [url] = expression.arguments;
+                            const urls =
+                                url &&
+                                !url.spread &&
+                                (fetchAlternatives ??=
+                                    stringAlternatives(program))(url.value);
+                            if (!urls)
+                                return refuse(
+                                    expression.node,
+                                    "A fetch of a URL other than one generation knows or chooses among is not reached yet.",
+                                );
+                            const candidates = urls.map((each) =>
+                                packagedFetchCandidate(
+                                    { assetRegistry, options },
+                                    each,
+                                ),
+                            );
+                            reachFeature(
+                                "platform:packaged-fetch",
+                                expression.node,
+                            );
+                            storeSpellings.set(expression, {
+                                kind: "packaged-fetch",
+                                cpp: (selected) =>
+                                    packagedFetchCpp(
+                                        { cppString: stringLiteral, options },
+                                        selected,
+                                        candidates,
+                                    ),
+                            });
+                        },
+                        () => undefined,
+                    );
                 // A refusal of one call's features is that call's.
                 refusalUnit(
                     expression.node,
@@ -12535,6 +12622,10 @@ function reachOnce(
     // A trial `engineReach` runs again leaves the program as it found it.
     if (mixed.length === 0) eraseGenerated();
     sceneManifest.settle();
+    // The KTX2 images the program's packaged bytes hold, where a load
+    // selects one by content (`demandContentImages`), as the entry
+    // compiler packages them once its walk is done.
+    assetRegistry.registerContentImages();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
         new Set(nodes.map((node) => node.pos));
@@ -13414,6 +13505,88 @@ function texture2DSettings(
     settings: Texture2DLoadSettings;
     loaderOptions: Texture2DOptions | undefined;
 } {
+    if (!value) return texture2DSettingsOf({}, site);
+    const known = generationValue(value);
+    if (!isKnownRecord(known))
+        return refuse(
+            value.node,
+            "loadTexture2D's options are not an object generation knows here.",
+        );
+    return texture2DSettingsOf(known, site);
+}
+
+/**
+ * `loadTexture2D`'s options an object literal gives (`{ srgb, ...REPEAT }`):
+ * those generation knows, and an `srgb` the run decides, the expression of
+ * the field that sets it last, where no member after it runs code.
+ */
+function runTimeTexture2DSettings(
+    value: IrExpression | undefined,
+    site: ts.Node,
+): {
+    settings: Texture2DLoadSettings;
+    srgb?: IrExpression;
+} {
+    if (!value) return texture2DSettings(undefined, site);
+    const object = unview(value);
+    if (object.kind !== "object-members" && object.kind !== "object")
+        return texture2DSettings(value, site);
+    const known: Record<string, GenerationValue> = {};
+    let srgb: IrExpression | undefined;
+    const members =
+        object.kind === "object"
+            ? object.fields.map((field, index) => ({
+                  kind: "field" as const,
+                  field: index,
+                  value: field,
+              }))
+            : object.members;
+    for (const member of members) {
+        if (member.kind === "spread") {
+            const spread = generationValue(member.value);
+            if (!isKnownRecord(spread))
+                return refuse(
+                    member.value.node,
+                    "loadTexture2D's options spread an object generation knows here.",
+                );
+            Object.assign(known, spread);
+            if ("srgb" in spread) srgb = undefined;
+            continue;
+        }
+        if (member.kind !== "field")
+            return refuse(
+                value.node,
+                "loadTexture2D's options are an object literal of named fields here.",
+            );
+        const name = object.layout.fields[member.field]!.name;
+        const field = generationValue(member.value);
+        if (name === "srgb" && field === UNKNOWN_AT_GENERATION) {
+            delete known.srgb;
+            srgb = member.value;
+        } else if (field === UNKNOWN_AT_GENERATION)
+            return refuse(
+                member.value.node,
+                `loadTexture2D's ${name} is an option generation knows here.`,
+            );
+        else {
+            known[name] = field;
+            if (name === "srgb") srgb = undefined;
+        }
+    }
+    return {
+        settings: texture2DSettingsOf(known, site).settings,
+        ...(srgb ? { srgb } : {}),
+    };
+}
+
+/** `loadTexture2D`'s options generation knows, as its settings and the pin's options. */
+function texture2DSettingsOf(
+    known: Record<string, GenerationValue>,
+    site: ts.Node,
+): {
+    settings: Texture2DLoadSettings;
+    loaderOptions: Texture2DOptions | undefined;
+} {
     const settings = defaultTexture2DLoadSettings();
     // Without a pinned spelling for one of them, none (as the entry
     // compiler records them).
@@ -13425,13 +13598,6 @@ function texture2DSettings(
         if (option === undefined) loaderOptions = undefined;
         else if (loaderOptions) loaderOptions[name] = option;
     };
-    if (!value) return { settings, loaderOptions };
-    const known = generationValue(value);
-    if (!isKnownRecord(known))
-        return refuse(
-            value.node,
-            "loadTexture2D's options are not an object generation knows here.",
-        );
     const fail = (node: ts.Node, message: string): never =>
         refuse(node, message);
     for (const [name, field] of Object.entries(known)) {
@@ -14515,6 +14681,43 @@ function gridOptions(options: IrExpression): Record<string, unknown> {
 }
 
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
+/**
+ * Whether a loader's URL is an object URL: `URL.createObjectURL(...)`, or a
+ * local nothing reassigns it initializes (the entry compiler's
+ * `objectUrlArgument`).
+ */
+function objectUrlArgument(value: IrExpression | undefined): boolean {
+    if (!value) return false;
+    const read = unview(value);
+    const held =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : read;
+    const call = held && unview(held);
+    return (
+        call?.kind === "call" &&
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "URL.createObjectURL"
+    );
+}
+
+/** The object URL a loader's URL operand names (`bbl::ir::object_url_handle`). */
+function objectUrlHandleCpp(call: IrExpression, url: SpelledField): string {
+    return `bbl::ir::object_url_handle(${
+        url.text?.() ??
+        refuse(call.node, "A loader's object URL is a string here.")
+    })`;
+}
+
+/**
+ * A texture load in the window application (`bbl::pal::load_realm_*`) as a
+ * promise of the texture, rejected as the load is, its throw at the call
+ * included (`rejecting_load`, `bbl::ir::texture_promise`).
+ */
+function objectUrlTextureLoadCpp(load: string): string {
+    return `bbl::ir::texture_promise(bbl::pal::rejecting_load([&] { return ${load}; }))`;
+}
+
 function spelledOperand(
     call: IrExpression,
     name: string,

@@ -7340,7 +7340,7 @@ main().catch(console.error);
     );
 });
 
-test("walks a forEach callback over a literal list per element in run order, its switch settled by the element", () => {
+test("unrolls a forEach callback over a literal list per element, its switch settled and its return ending the element", () => {
     const source = (list: string) => `import HavokPhysics from "@babylonjs/havok";
 import { addToScene, createArcRotateCamera, createBox, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createPhysicsViewer, createSceneContext, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, showPhysicsBody, startEngine } from "babylon-lite";
 import type { PhysicsViewer, PhysicsWorld, Mesh } from "babylon-lite";
@@ -7380,12 +7380,22 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    // Each element's walk shows its body in run order, its early return
-    // ending that element's call, the switch settled by its kind.
+    // One block per element, in run order: each its own box at its size
+    // (the switch settled by its kind, plus its index), the third ending
+    // at its return before it shows a body.
     const { cpp } = compileIrSource(
         source("[{ kind: 1 }, { kind: 2 }, { kind: 3 }]"),
         { fileName: "for-each.ts" },
     );
+    assert.doesNotMatch(cpp, /for_each|forEach/);
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 3);
+    for (const [kind, index] of [
+        [1, 0],
+        [2, 1],
+        [3, 2],
+    ])
+        assert.match(cpp, new RegExp(`\\(\\w+_sized\\(${kind}\\.0\\) \\+ ${index}\\.0\\)`));
+    assert.equal(cpp.match(/static_cast<void>\(\w+_show\(/g)?.length, 2);
     assert.match(cpp, /bbl::upstream::show_physics_body\(\w+, \w+, \d+u\)/);
     // A list the program may change is walked out of run order, where the
     // shown body refuses.
@@ -9764,6 +9774,138 @@ void run();
     ])
         assert.match(cpp, pattern);
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function inflate(bytes: Uint8Array): Promise<number> {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer()).length;
+}
+async function fetchBytes(url: string): Promise<Uint8Array> {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(String(response.status));
+    return new Uint8Array(await response.arrayBuffer());
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const packed = await fetchBytes("/textures/a.bin");
+    const inflated = await inflate(packed);
+    const other = await fetchBytes("/textures/b.bin");
+    console.log(inflated, other.length);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "web-streams.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /#include <bblite\/ir_web_streams\.hpp>/,
+        /#include <bblite\/ir_web_compression\.hpp>/,
+        // The URL's two alternatives, selected at run time.
+        /bbl::ir::fetch_response\(bbl::pal::fetch_packaged\([^;]*std::array<bbl::pal::PackagedFetchEntry, 2>/,
+        /bbl::ir::make_blob\(/,
+        /bbl::ir::blob_stream\(/,
+        /bbl::ir::make_byte_transform\(true, /,
+        /bbl::ir::stream_pipe_through\(/,
+        /bbl::ir::make_response\(/,
+        /bbl::ir::response_array_buffer\(/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of ["platform:compression", "platform:packaged-fetch"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
+test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, loadKtx2Texture2D, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, Texture2D } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const REPEAT = { addressModeU: "repeat" as const, invertY: false };
+function loadMap(engine: EngineContext, bytes: Uint8Array, compressed: boolean, srgb: boolean): Promise<Texture2D> {
+    const url = URL.createObjectURL(new Blob([bytes]));
+    const loading = compressed ? loadKtx2Texture2D(engine, url, srgb) : loadTexture2D(engine, url, { srgb, ...REPEAT });
+    return loading.finally(() => URL.revokeObjectURL(url));
+}
+async function read(bytes: Uint8Array, stored: boolean, members: Map<string, Uint8Array>): Promise<void> {
+    members.set("a", stored ? bytes : await Promise.resolve(bytes));
+}
+function panel(engine: EngineContext, scene: SceneContext, texture: Texture2D): void {
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const members = new Map<string, Uint8Array>();
+    await read(new Uint8Array(4), false, members);
+    const [a, b] = await Promise.all([loadMap(engine, members.get("a")!, true, false), loadMap(engine, new Uint8Array(4), false, members.size > 0)]);
+    panel(engine, scene, a);
+    panel(engine, scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "object-url-textures.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /#include <bblite\/ir_web_files\.hpp>/,
+        /bbl::ir::create_object_url\(/,
+        /bbl::ir::revoke_object_url\(/,
+        /bbl::ir::texture_promise\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::ir::object_url_handle\(/,
+        // The PNG's srgb is the run's, its other options generation's.
+        /bbl::pal::load_realm_file_texture\([^;]*bbl::js::object_url_image\([^;]*bbl::TextureAddressMode::repeat[^;]*, false, (?!true|false)[^,]+, false\)/,
+        /bbl::set_standard_diffuse_texture\(/,
+        // The conditional's await is a statement's, before the call.
+        /\w+_awaited = \(?co_await /,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "texture:ktx2",
+        "browser:file",
+        "image:packaged-bytes",
+        "material:standard-diffuse-file-texture",
+        "material:standard-diffuse-pixels-texture",
+    ])
         assert.ok(manifest.features.includes(feature), feature);
 });
 test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {

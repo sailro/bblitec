@@ -1048,6 +1048,25 @@ export function writeFixtureHeaders(
 }
 
 /** The defines a program run in `headlessRealmHost` builds with. */
+/** The feature macros the IR runtime reads (`ir_runtime.hpp` includes their headers). */
+const IR_RUNTIME_MACROS: readonly string[] = ["BBLITE_WEB_OBJECTS"];
+
+/**
+ * A generated IR program's runtime macros its manifest's features reach,
+ * as fixture flags, as a scene build's macro headers define them: the
+ * HostObject slot where it holds a web platform object
+ * (platform:web-objects).
+ */
+export function irRuntimeMacroFlags(features: readonly string[]): string[] {
+    return featureMacros
+        .filter(
+            (row) =>
+                IR_RUNTIME_MACROS.includes(row.macro) &&
+                featureMacroValue(row, { features, imageCodecs: [] }),
+        )
+        .map((row) => `/D${row.macro}=1`);
+}
+
 export const HEADLESS_REALM_FLAGS: readonly string[] = [
     "/DBBLITE_WORKERS=1",
     "/DBBLITE_HAS_UI=1",

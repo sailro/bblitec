@@ -43,6 +43,7 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:workers": [],
     "platform:http": ["src/pal_http.cpp"],
     "platform:packaged-fetch": [],
+    "platform:web-objects": [],
     "platform:compression": ["src/pal_compression.cpp"],
     "platform:meshopt": ["src/pal_meshopt.cpp"],
     "platform:web-platform": ["src/pal_web_platform.cpp"],

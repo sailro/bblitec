@@ -223,6 +223,7 @@ export function engineStage(
     if (location) foldLocation(program, location);
     if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
+    hoistConditionalAwaits(program);
     // A page running startup scripts is a window application, as the entry
     // compiler compiles it (`ApplicationRealmRequired`): its scripts and
     // its entry share the window realm's loop, where its awaits wait.
@@ -286,6 +287,10 @@ export function engineStage(
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
     if (unrollDocumentLoops(program, checker)) {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
+    if (unrollLiteralForEach(program)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
@@ -376,6 +381,119 @@ export function engineStage(
                 ? withPassedParameters(program, canvases)
                 : new Set(),
     };
+}
+
+/**
+ * A call statement awaiting in a conditional argument (`members.set(name,
+ * stored ? bytes : await inflate(bytes))`), every operand before it a
+ * constant or a local nothing reassigns: the conditional is a local's, set
+ * by an `if` before the call, so each await is a statement's (emission
+ * spells an operand sequence as a lambda, where a coroutine cannot
+ * suspend). Reading those earlier operands first is unobservable.
+ */
+function hoistConditionalAwaits(program: IrProgram): void {
+    let next = freshLocalId(program);
+    const awaits = (value: IrExpression): boolean => {
+        let found = false;
+        walker((each) => {
+            if (each.kind === "await") found = true;
+        }).expression(value);
+        return found;
+    };
+    const steady = (value: IrExpression | undefined): boolean => {
+        if (!value) return true;
+        const read = unview(value);
+        return (
+            read.kind === "constant" ||
+            (read.kind === "local" && !read.local.reassigned)
+        );
+    };
+    for (const fn of program.functions) {
+        if (!fn.async) continue;
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const call = unview(statement.value);
+            if (
+                call.kind !== "call" ||
+                (call.callee.kind !== "function" &&
+                    call.callee.kind !== "method" &&
+                    call.callee.kind !== "intrinsic") ||
+                !steady(call.callee.receiver)
+            )
+                return undefined;
+            const index = call.arguments.findIndex((each) => {
+                const value = unview(each.value);
+                return (
+                    !each.spread &&
+                    value.kind === "conditional" &&
+                    (awaits(value.then) || awaits(value.otherwise))
+                );
+            });
+            const argument = call.arguments[index];
+            const conditional = argument && unview(argument.value);
+            if (
+                !argument ||
+                conditional?.kind !== "conditional" ||
+                call.arguments
+                    .slice(0, index)
+                    .some((each) => each.spread || !steady(each.value))
+            )
+                return undefined;
+            const local: IrLocal = {
+                id: next++,
+                name: "awaited",
+                type: argument.value.type,
+                declaration: argument.value.node,
+                function: fn,
+                captured: false,
+                reassigned: true,
+            };
+            fn.locals.push(local);
+            const store = (value: IrExpression): IrStatement => ({
+                kind: "expression",
+                value: {
+                    node: value.node,
+                    type: value.type,
+                    kind: "assign",
+                    target: { kind: "local", local },
+                    value,
+                },
+            });
+            const read: IrExpression = {
+                node: argument.value.node,
+                type: argument.value.type,
+                kind: "local",
+                local,
+            };
+            return {
+                kind: "block",
+                body: {
+                    statements: [
+                        { kind: "declare", local },
+                        {
+                            kind: "if",
+                            test: conditional.test,
+                            then: { statements: [store(conditional.then)] },
+                            otherwise: {
+                                statements: [store(conditional.otherwise)],
+                            },
+                        },
+                        {
+                            kind: "expression",
+                            value: {
+                                ...call,
+                                arguments: call.arguments.map((each, at) =>
+                                    at === index
+                                        ? { ...each, value: read }
+                                        : each,
+                                ),
+                            },
+                        },
+                    ],
+                },
+            };
+        });
+    }
 }
 
 /** A local id no function of the program uses yet. */
@@ -1129,6 +1247,17 @@ function recordLocalInitializers(program: IrProgram): void {
                         else
                             for (const field of object.layout.fields)
                                 writtenFields.add(field.name);
+                    }
+                // A spread reads each own property of the object it copies,
+                // as a property read does, leaving it as it is.
+                if (expression.kind === "object-members")
+                    for (const member of expression.members) {
+                        const source =
+                            member.kind === "spread"
+                                ? unview(member.value)
+                                : undefined;
+                        if (source?.kind === "local")
+                            count(literalReads, source.local);
                     }
                 if (expression.kind === "property") {
                     count(fieldReads, expression.name);
@@ -2310,23 +2439,40 @@ interface FoldedIteration {
 }
 
 /**
- * A loop body's statements for one element (`unrollDocumentLoops`), with
- * generation's values: the loop's local at the element, each local the
- * body declares at the value generation knows of its initializer (its
- * declaration gone), each primitive generation knows a constant, each test
- * it settles its branch alone, and the loop's own unlabeled `continue` or
- * `break` the end of the element's statements. Undefined where a local
- * generation bound is still read, a jump stands under a test it does not
- * settle or in a `try`, or the body holds a `return` or a statement
- * other than an expression, a declaration, an `if`, a block, a `try`
- * or a `throw`.
+ * A loop body's statements for one element (`unrollDocumentLoops`,
+ * `unrollLiteralForEach`), with generation's values: the locals of
+ * `bound` at their values (the loop's local at the element, a callback's
+ * index), each of `literals` at its literal (a callback's element, its
+ * reads the literal's fields, `literalRead`), each local the body declares
+ * at the value generation knows of its initializer (its declaration gone),
+ * each primitive generation knows a constant, each test it settles its
+ * branch alone, and the loop's own unlabeled `continue` or `break` (with
+ * `returns`, a callback's bare `return`) the end of the element's
+ * statements. Undefined where a local generation bound is still read, a
+ * jump stands under a test it does not settle or in a `try`, or the body
+ * holds another `return` or a statement other than an expression, a
+ * declaration, an `if`, a block, a `try` or a `throw`.
  */
 function foldIteration(
     body: IrBlock,
-    local: IrLocal,
-    element: GenerationValue,
+    known: ReadonlyMap<IrLocal, GenerationValue>,
+    literals: ReadonlyMap<IrLocal, IrExpression> = new Map(),
+    returns = false,
 ): FoldedIteration | undefined {
-    const bound = new Map<IrLocal, GenerationValue>([[local, element]]);
+    const bound = new Map(known);
+    const held = <T>(run: () => T): T => withPathValues(bound, run, literals);
+    // A read of a literal's field is that field's expression.
+    const literalField = (each: IrExpression): IrExpression | undefined => {
+        if (literals.size === 0) return undefined;
+        const read = unview(each);
+        const object =
+            read.kind === "property" || read.kind === "element"
+                ? unview(read.object)
+                : undefined;
+        return object?.kind === "local" && literals.has(object.local)
+            ? held(() => literalRead(read))
+            : undefined;
+    };
     const primitive = (
         value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     ): value is Exclude<GenerationValue, object> | null =>
@@ -2355,6 +2501,8 @@ function foldIteration(
                 kind: "constant",
                 value,
             };
+        const field = literalField(each);
+        if (field) return field;
         return each.kind === "call"
             ? {
                   ...each,
@@ -2367,7 +2515,7 @@ function foldIteration(
             : undefined;
     });
     const fold = (value: IrExpression): IrExpression =>
-        withPathValues(bound, () => rewrite.expression(value));
+        held(() => rewrite.expression(value));
     const branch = (block: IrBlock): IrBlock | undefined => {
         const folded = statements(block.statements);
         return folded && !folded.jump
@@ -2380,14 +2528,12 @@ function foldIteration(
             case "throw":
                 return { statements: [{ ...each, value: fold(each.value) }] };
             case "declare": {
-                const known =
+                const value =
                     each.initializer && !each.local.reassigned
-                        ? withPathValues(bound, () =>
-                              generationValue(each.initializer!),
-                          )
+                        ? held(() => generationValue(each.initializer!))
                         : UNKNOWN_AT_GENERATION;
-                if (known !== UNKNOWN_AT_GENERATION) {
-                    bound.set(each.local, known);
+                if (value !== UNKNOWN_AT_GENERATION) {
+                    bound.set(each.local, value);
                     return { statements: [] };
                 }
                 return {
@@ -2416,9 +2562,7 @@ function foldIteration(
                 );
             }
             case "if": {
-                const test = withPathValues(bound, () =>
-                    generationValue(each.test),
-                );
+                const test = held(() => generationValue(each.test));
                 if (test !== UNKNOWN_AT_GENERATION) {
                     const taken = generationTruthy(test)
                         ? each.then
@@ -2483,6 +2627,10 @@ function foldIteration(
                 return each.label === undefined
                     ? { statements: [], jump: each.kind }
                     : undefined;
+            case "return":
+                return returns && !each.value
+                    ? { statements: [], jump: "continue" }
+                    : undefined;
             default:
                 return undefined;
         }
@@ -2503,7 +2651,11 @@ function foldIteration(
     if (!folded) return undefined;
     let unfolded = false;
     walker((each) => {
-        if (each.kind === "local" && bound.has(each.local)) unfolded = true;
+        if (
+            each.kind === "local" &&
+            (bound.has(each.local) || literals.has(each.local))
+        )
+            unfolded = true;
     }).block({ statements: folded.statements });
     return unfolded ? undefined : folded;
 }
@@ -2543,8 +2695,7 @@ function unrollDocumentLoops(
             for (const element of elements) {
                 const folded = foldIteration(
                     statement.body,
-                    statement.local,
-                    element,
+                    new Map([[statement.local, element]]),
                 );
                 if (!folded) return undefined;
                 if (folded.statements.length > 0)
@@ -2606,6 +2757,211 @@ function unrollDocumentLoops(
             );
     }
     return true;
+}
+
+/**
+ * Each `list.forEach(callback)` statement over a read-only array literal
+ * (`literalElements`) whose callback (`forEachElementTaker`), an arrow
+ * function holding no function of its own, reaches an engine operation:
+ * unrolled at generation, as the entry compiler unrolls a static iteration
+ * (`staticIterationCall`), into one block per element of the callback's body
+ * as generation knows it there (`foldIteration`): its element at the
+ * element's literal, its index at the element's, a bare `return` the end of
+ * the element's statements, each local it declares a fresh local of the
+ * caller's. Each element's operations are then expressions of their own,
+ * which the engine reach walks in run order. A call it cannot unroll stays.
+ * Whether one unrolled.
+ */
+function unrollLiteralForEach(program: IrProgram): boolean {
+    let nextId = freshLocalId(program);
+    const unrolled: { call: IrExpression; callback: IrFunction }[] = [];
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const call = statement.value;
+            const taker = forEachElementTaker(call);
+            const closure =
+                taker && call.kind === "call"
+                    ? unview(call.arguments[0]!.value)
+                    : undefined;
+            if (!taker || closure?.kind !== "closure") return undefined;
+            const callback = closure.function;
+            const elements = literalElements(taker.receiver);
+            if (
+                !elements ||
+                elements.length > MAX_UNROLLED_ELEMENTS ||
+                callback.async ||
+                callback.generator ||
+                !ts.isArrowFunction(callback.declaration) ||
+                holdsFunction(callback) ||
+                !reachesEngineOperation(callback)
+            )
+                return undefined;
+            const [, index] = callback.parameters;
+            const fresh: IrLocal[] = [];
+            const blocks: IrStatement[] = [];
+            for (const [at, element] of elements.entries()) {
+                const folded = foldIteration(
+                    callback.body,
+                    new Map(index ? [[index.local, at]] : []),
+                    new Map([[taker.element, element]]),
+                    true,
+                );
+                const owned =
+                    folded &&
+                    ownedStatements(folded.statements, callback, (local) => {
+                        const own = {
+                            ...local,
+                            id: nextId++,
+                            function: fn,
+                            captured: false,
+                        };
+                        fresh.push(own);
+                        return own;
+                    });
+                if (!owned) return undefined;
+                if (owned.length > 0)
+                    blocks.push({ kind: "block", body: { statements: owned } });
+            }
+            fn.locals.push(...fresh);
+            unrolled.push({ call, callback });
+            return { kind: "block", body: { statements: blocks } };
+        });
+    for (const { call, callback } of unrolled) {
+        dropUnreachedFunctions(program, call);
+        // What only the callback captured is its caller's own local now.
+        for (const local of callback.captures)
+            local.captured = program.functions.some(
+                (fn) => fn !== local.function && fn.captures.includes(local),
+            );
+    }
+    return unrolled.length > 0;
+}
+
+/** Whether a function's body holds a function of its own (a closure, an accessor). */
+function holdsFunction(fn: IrFunction): boolean {
+    let holds = false;
+    walkFunction(fn, (expression) => {
+        if (expression.kind === "closure" || expression.kind === "object-members")
+            holds = true;
+    });
+    return holds;
+}
+
+/** Whether a function, or one it reaches (`reachedFunctions`), calls an engine operation. */
+function reachesEngineOperation(fn: IrFunction): boolean {
+    return [...reachedFunctions([fn])].some((each) => {
+        let calls = false;
+        walkFunction(each, (expression) => {
+            if (engineCallName(expression) !== undefined) calls = true;
+        });
+        return calls;
+    });
+}
+
+/**
+ * Statements of `from`'s body (`foldIteration`'s) moved into another
+ * function: each local `from` declares there the one `own` makes for it,
+ * at its declaration and at each read and store. Undefined for a statement
+ * `foldIteration` does not keep.
+ */
+function ownedStatements(
+    statements: readonly IrStatement[],
+    from: IrFunction,
+    own: (local: IrLocal) => IrLocal,
+): IrStatement[] | undefined {
+    const owned = new Map<IrLocal, IrLocal>();
+    const local = (each: IrLocal): IrLocal => {
+        if (each.function !== from) return each;
+        const known = owned.get(each);
+        if (known) return known;
+        const made = own(each);
+        owned.set(each, made);
+        return made;
+    };
+    const rewrite = rewriter((each) => {
+        if (each.kind === "local" && each.local.function === from)
+            return { ...each, local: local(each.local) };
+        if (
+            (each.kind === "assign" || each.kind === "update") &&
+            each.target.kind === "local" &&
+            each.target.local.function === from
+        ) {
+            const target = { kind: "local" as const, local: local(each.target.local) };
+            return each.kind === "assign"
+                ? { ...each, target, value: rewrite.expression(each.value) }
+                : { ...each, target };
+        }
+        return undefined;
+    });
+    const block = (body: IrBlock): IrBlock | undefined => {
+        const inner = list(body.statements);
+        return inner && { statements: inner };
+    };
+    const statement = (each: IrStatement): IrStatement | undefined => {
+        switch (each.kind) {
+            case "expression":
+            case "throw":
+                return { ...each, value: rewrite.expression(each.value) };
+            case "declare":
+                return {
+                    ...each,
+                    local: local(each.local),
+                    ...(each.initializer && {
+                        initializer: rewrite.expression(each.initializer),
+                    }),
+                };
+            case "block": {
+                const body = block(each.body);
+                return body && { kind: "block", body };
+            }
+            case "if": {
+                const then = block(each.then);
+                const otherwise = each.otherwise && block(each.otherwise);
+                if (!then || (each.otherwise && !otherwise)) return undefined;
+                return {
+                    ...each,
+                    test: rewrite.expression(each.test),
+                    then,
+                    ...(otherwise && { otherwise }),
+                };
+            }
+            case "try": {
+                const body = block(each.body);
+                const handler = each.handler && block(each.handler);
+                const finalizer = each.finalizer && block(each.finalizer);
+                if (
+                    !body ||
+                    (each.handler && !handler) ||
+                    (each.finalizer && !finalizer)
+                )
+                    return undefined;
+                return {
+                    ...each,
+                    body,
+                    ...(each.catchLocal && {
+                        catchLocal: local(each.catchLocal),
+                    }),
+                    ...(handler && { handler }),
+                    ...(finalizer && { finalizer }),
+                };
+            }
+            default:
+                return undefined;
+        }
+    };
+    const list = (
+        each: readonly IrStatement[],
+    ): IrStatement[] | undefined => {
+        const kept: IrStatement[] = [];
+        for (const one of each) {
+            const moved = statement(one);
+            if (!moved) return undefined;
+            kept.push(moved);
+        }
+        return kept;
+    };
+    return list(statements);
 }
 
 /** Data generation knows as JSON, crossing into a run (`ExecutedArgument`); undefined for anything else. */

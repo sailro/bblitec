@@ -110,30 +110,20 @@ export function compileStaticFetch(
         context.options.fileName,
         context.options,
     );
-    // A URL the deployment's public directory holds no file at rejects when
-    // fetched, as a URL outside the package does. Only an owned response
-    // settles at run time; a generation-known one reads the file.
+    // Only an owned response settles at run time; a generation-known one
+    // reads the file.
+    if (response)
+        return ownedPackagedResponse(
+            context,
+            url,
+            [packagedFetchCandidate(context, logicalSource)],
+            { kind: "string", cpp: context.cppString(logicalSource) },
+        );
     if (
         deploymentAssetSource(logicalSource, context.options) === source &&
         !readablePackagedAsset(context, source)
-    ) {
-        if (!response) throw new ApplicationRealmRequired();
-        return ownedPackagedResponse(
-            context,
-            url,
-            [{ key: logicalSource, logicalSource, output: "" }],
-            { kind: "string", cpp: context.cppString(logicalSource) },
-        );
-    }
-    if (response) {
-        const asset = context.assetRegistry.registerAsset(source, "binary");
-        return ownedPackagedResponse(
-            context,
-            url,
-            [{ key: logicalSource, logicalSource, output: asset.output }],
-            { kind: "string", cpp: context.cppString(logicalSource) },
-        );
-    }
+    )
+        throw new ApplicationRealmRequired();
     return {
         kind: "static-fetch-response",
         cpp: "",
@@ -277,6 +267,55 @@ function generationKnownText(
             ),
         ) !== undefined
     );
+}
+
+/** A packaged candidate a fetch selects by its key. */
+export interface PackagedFetchCandidate {
+    readonly key: string;
+    readonly logicalSource: string;
+    readonly output: string;
+}
+
+/**
+ * The packaged candidate a run-time fetch of a URL generation knows
+ * selects: its file, packaged as binary, keyed by the URL; no output where
+ * the deployment's public directory holds no file there, which rejects when
+ * fetched, as a URL outside the package does. Both pipelines read it.
+ */
+export function packagedFetchCandidate(
+    context: Pick<StaticFetchContext, "assetRegistry" | "options">,
+    logicalSource: string,
+): PackagedFetchCandidate {
+    const source = resolveBundledAsset(
+        logicalSource,
+        context.options.fileName,
+        context.options,
+    );
+    const missing =
+        deploymentAssetSource(logicalSource, context.options) === source &&
+        !readablePackagedAsset(context, source);
+    return {
+        key: logicalSource,
+        logicalSource,
+        output: missing
+            ? ""
+            : context.assetRegistry.registerAsset(source, "binary").output,
+    };
+}
+
+/**
+ * `bbl::pal::fetch_packaged` of the candidate `selected` names, among
+ * `candidates` (`PackagedFetchEntry`): a promise of the owned response.
+ */
+export function packagedFetchCpp(
+    context: Pick<StaticFetchContext, "cppString" | "options">,
+    selected: string,
+    candidates: readonly PackagedFetchCandidate[],
+): string {
+    const entries = candidates.map(({ key, logicalSource, output }) =>
+        packagedFetchEntry(context, key, logicalSource, output),
+    );
+    return `bbl::pal::fetch_packaged(${selected}, std::array<bbl::pal::PackagedFetchEntry, ${entries.length}>{{${entries.join(", ")}}})`;
 }
 
 /**
@@ -808,11 +847,8 @@ function ownedPackagedResponse(
 ): Value {
     context.reachFeature("platform:packaged-fetch", node);
     context.reachJsData();
-    const entries = assets.map(({ key, logicalSource, output }) =>
-        packagedFetchEntry(context, key, logicalSource, output),
-    );
     const response = context.dataLowerer.leafValue(
-        `bbl::pal::fetch_packaged(${selected.cpp}, std::array<bbl::pal::PackagedFetchEntry, ${entries.length}>{{${entries.join(", ")}}})`,
+        packagedFetchCpp(context, selected.cpp, assets),
         { kind: "promise", result: { kind: "http-response" } },
     );
     if (response.kind !== "promise" || !response.promiseResult) return response;

@@ -3499,6 +3499,9 @@ export interface ValueFields {
 export type Feature =
     | "platform:http"
     | "platform:packaged-fetch"
+    // The web platform objects an IR program holds as dynamic values
+    // (`ir_runtime.hpp`'s HostObject, `ir_web*.hpp`).
+    | "platform:web-objects"
     | "platform:compression"
     | "platform:meshopt"
     | "platform:web-platform"
