@@ -14780,7 +14780,7 @@ function spelledOperand(
 /**
  * `createPhysicsAggregate`'s options, which emission spells at run time
  * (`physicsAggregateOptionsFromBag`): an object literal of the options
- * the entry compiler reads, its mass named; a shape is not reached yet.
+ * the entry compiler reads, its mass named.
  */
 function checkPhysicsAggregateOptions(options: IrExpression): void {
     const object = unview(options);
@@ -14793,21 +14793,24 @@ function checkPhysicsAggregateOptions(options: IrExpression): void {
     for (const field of object.layout.fields)
         if (!names.includes(field.name))
             refuse(options.node, PHYSICS_AGGREGATE_OPTIONS_REFUSAL);
-    if (objectField(options, "shape"))
-        refuse(
-            options.node,
-            "createPhysicsAggregate's shape is not reached yet.",
-        );
     if (!objectField(options, "mass"))
         refuse(options.node, "createPhysicsAggregate's options name its mass.");
     for (const [pinned, , shape] of SHAPE_PARAMETERS)
         if (shape === "vec3") checkVectorLiteral(options, pinned);
 }
 
-/** An options bag's field `name`, where it has one, as an `{ x, y, z }` object literal. */
+/**
+ * An options bag's field `name`, where it is an object literal, as an
+ * `{ x, y, z }` one; another value's lanes are the run's reads of the
+ * object it holds (`nullablePhysicsFieldCpp`).
+ */
 function checkVectorLiteral(options: IrExpression, name: string): void {
     const field = objectField(options, name);
-    if (field && !["x", "y", "z"].every((lane) => objectField(field, lane)))
+    if (
+        field &&
+        unview(field).kind === "object" &&
+        !["x", "y", "z"].every((lane) => objectField(field, lane))
+    )
         refuse(
             field.node,
             `The physics option ${name} is an { x, y, z } object literal here.`,
@@ -14825,12 +14828,18 @@ function physicsAggregateOptionsFromBag(bag: SpelledField): string {
     };
     const mass = bag.field?.("mass");
     const asleep = bag.field?.("startAsleep");
+    // A shape the program built (`createPhysicsShape`), which the
+    // aggregate's body takes instead of one from its geometry.
+    const shape = bag.field?.("shape");
+    if (shape && shape.handle !== "physics-shape")
+        shape.fail("createPhysicsAggregate's shape is a physics shape here.");
     return physicsAggregateOptionsCpp({
         mass: mass
             ? spelledNumber(mass, "mass")
             : bag.fail("createPhysicsAggregate's options name its mass."),
         friction: number("friction"),
         restitution: number("restitution"),
+        ...(shape ? { shape: shape.cpp } : {}),
         geometry: physicsGeometryLanes(bag),
         startAsleep: asleep
             ? (asleep.boolean?.() ??
@@ -14875,6 +14884,25 @@ function physicsGeometryLanes(bag: SpelledField | undefined): string[] {
 }
 
 /**
+ * `createPhysicsShape`'s `parameters` at run time: a literal's geometry
+ * lanes (`physicsGeometryLanes`), else those a record the run holds has,
+ * read once, each absent where it is nullish (the pin's `??`).
+ */
+function physicsShapeParametersFromBag(
+    parameters: SpelledField | undefined,
+): string {
+    return parameters && !parameters.names && parameters.readOnce
+        ? parameters.readOnce((property) =>
+              physicsShapeParametersCpp(
+                  SHAPE_PARAMETERS.map(([pinned, , shape]) =>
+                      nullablePhysicsFieldCpp(property(pinned), shape, pinned),
+                  ),
+              ),
+          )
+        : physicsShapeParametersCpp(physicsGeometryLanes(parameters));
+}
+
+/**
  * A `createPhysicsShape` call by its arm (`physicsShapeArm`), over its
  * world's C++ and its options as emission spells them at run time: a
  * container, a primitive from `parameters` (an object literal of
@@ -14916,15 +14944,14 @@ function physicsShapeCall(
         const pinned: readonly string[] = SHAPE_PARAMETERS.map(
             ([name]) => name,
         );
+        // A literal names only the pinned geometry; another record's is
+        // read at run time (`physicsGeometryLanes`).
         if (
-            parameters &&
-            (geometry?.kind !== "object" ||
-                geometry.layout.fields.some(
-                    (field) => !pinned.includes(field.name),
-                ))
+            geometry?.kind === "object" &&
+            geometry.layout.fields.some((field) => !pinned.includes(field.name))
         )
             refuse(
-                parameters.node,
+                geometry.node,
                 `createPhysicsShape's parameters are an object literal of ${pinned.join(", ")} here.`,
             );
         for (const [name, , shape] of SHAPE_PARAMETERS)
@@ -14934,9 +14961,7 @@ function physicsShapeCall(
             physicsPrimitiveShapeCpp(
                 world,
                 member,
-                physicsShapeParametersCpp(
-                    physicsGeometryLanes(bag.field?.("parameters")),
-                ),
+                physicsShapeParametersFromBag(bag.field?.("parameters")),
             );
     }
     const mesh = objectField(options, "mesh");
