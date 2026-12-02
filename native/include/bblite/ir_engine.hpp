@@ -118,25 +118,29 @@ namespace detail {
     return std::nullopt;
 }
 
+/**
+ * A scene node's `in` test, `mesh` whether it is a mesh: every scene node
+ * (the pin's `SceneNode`) has its `children`, `name` and
+ * `rotationQuaternion`; only a mesh carries geometry and a material slot
+ * (load-gltf.ts's `buildTightGltfMesh`), a transform node, the imported
+ * root and a loaded light (`createLightBase`) neither.
+ */
+[[nodiscard]] inline std::optional<bool> scene_node_has_key(bool mesh, std::string_view key) {
+    if (key == "children" || key == "name" || key == "rotationQuaternion")
+        return true;
+    if (key == "_gpu" || key == "material")
+        return mesh;
+    return std::nullopt;
+}
+
 [[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
                                                         std::string_view key) {
-    if (reads_engine() && object.get_if<LightHandle>()) {
-        if (key == "children" || key == "name")
-            return true;
-        if (key == "_gpu" || key == "material")
-            return false;
-        return std::nullopt;
-    }
+    if (reads_engine() && object.get_if<LightHandle>())
+        return scene_node_has_key(false, key);
     const auto node = scene_node_of(object);
     if (!reads_engine() || !node)
         return std::nullopt;
-    if (key == "children" || key == "name")
-        return true;
-    // Only a mesh carries geometry and a material slot (load-gltf.ts's
-    // `buildTightGltfMesh`); a transform node and the imported root do not.
-    if (key == "_gpu" || key == "material")
-        return std::holds_alternative<MeshHandle>(*node);
-    return std::nullopt;
+    return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key);
 }
 
 /** Installs the engine's reads of the scene nodes a read hands the program. */
@@ -203,6 +207,27 @@ struct TextureUvRecord {
 
 [[nodiscard]] inline TextureUvRecord texture_uv_record(StoredTexture& texture) {
     return std::visit([](auto& each) { return texture_uv_record(each); }, texture);
+}
+
+/**
+ * `key in node` on a scene node's handle (`scene_node_has_key`); the IR
+ * spells it only for a key the engine answers.
+ */
+[[nodiscard]] inline bool scene_node_in(const SceneNodeHandle& node, std::string_view key) {
+    if (const auto has =
+            detail::scene_node_has_key(std::holds_alternative<MeshHandle>(node), key))
+        return *has;
+    throw Unsupported("An `in` test of a scene node's key the engine does not answer.");
+}
+
+/**
+ * The mesh a scene node is, where a recursive walk the IR proved stores a
+ * mesh's material (`walked-mesh-material`): it reaches no other node.
+ */
+[[nodiscard]] inline MeshHandle scene_node_mesh(const SceneNodeHandle& node) {
+    if (const auto* mesh = std::get_if<MeshHandle>(&node))
+        return *mesh;
+    throw Unsupported("A walked mesh material store on a scene node that is no mesh.");
 }
 
 /** A scene node's name read off its handle (`scene_node_name`). */

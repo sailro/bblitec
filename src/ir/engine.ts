@@ -5286,11 +5286,14 @@ function holdsCanvas(type: ts.Type): boolean {
     );
 }
 
-/** The program's locals holding a canvas (`holdsCanvas`). */
+/** The program's locals holding a canvas (`holdsCanvas`), its parameters included. */
 function canvasLocals(program: IrProgram): Set<IrLocal> {
     const canvases = new Set<IrLocal>();
     for (const fn of program.functions)
-        for (const local of fn.locals)
+        for (const local of [
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ])
             if (holdsCanvas(local.type)) canvases.add(local);
     return canvases;
 }
