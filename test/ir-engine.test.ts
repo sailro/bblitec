@@ -15856,3 +15856,104 @@ main().catch(console.error);
         runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
+
+const COMPUTE_PROGRAM = (resources: string): string => `import { addComputeDispatch, armComputeOneShot, computeStorageBufferBinding, computeStorageTextureViewBinding, computeTextureBinding, computeUniformBufferBinding, createComputeBindingSet, createComputeDispatch, createComputeOneShot, createComputeShader, createComputeStorageTexture, createComputeStorageTextureMipmapsTask, createComputeTask, createComputeUniformArena, createComputeUniformLayout, createComputeUniformWriter, createEngine, createSceneContext, createArcRotateCamera, createStorageBuffer, getComputeUniformSlotOffset, prepareComputeShader, registerScene, setComputeDispatchDynamicOffset, setComputeUniformF32, setComputeUniformU32, setComputeUniformVector, startEngine, submitComputeTasks, waitForGpuIdle } from "babylon-lite";
+import type { ComputeStorageTexture, EngineContext } from "babylon-lite";
+const FILL_WGSL = "@group(0) @binding(0) var outputTex: texture_storage_2d<rgba16float, write>; @group(0) @binding(1) var<uniform> params: vec4<f32>; @group(0) @binding(2) var<storage, read> samples: array<f32>; @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(outputTex, vec2<i32>(id.xy), params * samples[0]); }";
+const COPY_WGSL = "@group(0) @binding(0) var inputTex: texture_2d<f32>; @group(0) @binding(1) var outputTex: texture_storage_2d<rgba16float, write>; @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) id: vec3<u32>) { textureStore(outputTex, vec2<i32>(id.xy), textureLoad(inputTex, vec2<i32>(id.xy), 0)); }";
+function shader(engine: EngineContext, options: Parameters<typeof createComputeShader>[1]) {
+    return createComputeShader(engine, options);
+}
+function buffer(engine: EngineContext, source: Float32Array | number, options: Parameters<typeof createStorageBuffer>[2]) {
+    return createStorageBuffer(engine, source, options);
+}
+function bindings(shader: Parameters<typeof createComputeBindingSet>[0], resources: Parameters<typeof createComputeBindingSet>[1]) {
+    return createComputeBindingSet(shader, resources);
+}
+function sampled(resource: ComputeStorageTexture) {
+    if (!resource.computeTexture) throw new Error("not sampleable");
+    return resource.computeTexture;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const target = await createComputeStorageTexture(engine, { width: 64, height: 64, viewDimension: "2d", format: "rgba16float", access: "write-only", sampled: true, mipMaps: true, sampler: { addressModeU: "repeat", minFilter: "linear", maxAnisotropy: 4 }, invertY: false, label: "target" });
+    const copy = await createComputeStorageTexture(engine, { width: 64, viewDimension: "2d", format: "rgba16float", sampled: true, label: "copy" });
+    const task = createComputeTask(engine, "fill");
+    const layout = createComputeUniformLayout([{ name: "tint", type: "vec4<f32>" }, { name: "scale", type: "f32" }, { name: "count", type: "u32" }]);
+    const arena = createComputeUniformArena(task, layout.byteLength, 2, { label: "params" });
+    const writer = createComputeUniformWriter(arena, 1, layout);
+    setComputeUniformVector(writer, "tint", new Float32Array([1, 0.5, 0.25, 1]));
+    setComputeUniformF32(writer, "scale", 2);
+    setComputeUniformU32(writer, "count", 3);
+    const samples = buffer(engine, new Float32Array([0.5, 1]), { label: "samples" });
+    const scratch = buffer(engine, 4 * 4, { label: "scratch", writable: true });
+    const fill = shader(engine, { name: "fill", computeSource: FILL_WGSL, bindings: [computeStorageTextureViewBinding("outputTex", { group: 0, binding: 0, format: "rgba16float", access: "write-only", viewDimension: "2d" }), computeUniformBufferBinding("params", { group: 0, binding: 1, dynamicOffset: true, minBindingSize: layout.byteLength }), computeStorageBufferBinding("samples", { group: 0, binding: 2 })] });
+    const copyShader = shader(engine, { name: "copy", computeSource: COPY_WGSL, bindings: [computeTextureBinding("inputTex", { group: 0, binding: 0, sampleType: "float" }), computeStorageTextureViewBinding("outputTex", { group: 0, binding: 1, format: "rgba16float", access: "write-only", viewDimension: "2d" })] });
+    await prepareComputeShader(fill);
+    await prepareComputeShader(copyShader);
+    const fillBindings = bindings(fill, { outputTex: target, params: { buffer: arena.buffer, size: layout.byteLength }, samples: ${resources} });
+    const dispatch = createComputeDispatch(fill, fillBindings, { size: { x: 8, y: 8 } });
+    setComputeDispatchDynamicOffset(dispatch, "params", getComputeUniformSlotOffset(arena, 1));
+    addComputeDispatch(task, dispatch);
+    const copyBindings = bindings(copyShader, { inputTex: sampled(target), outputTex: copy });
+    addComputeDispatch(task, createComputeDispatch(copyShader, copyBindings, { size: { x: 8, y: 8 }, enabled: true }));
+    const once = createComputeOneShot(task);
+    await armComputeOneShot(once);
+    const mipmaps = createComputeStorageTextureMipmapsTask("mips", [target]);
+    submitComputeTasks([task, mipmaps]);
+    await registerScene(scene);
+    await startEngine(engine);
+    await waitForGpuIdle(engine);
+    void scratch;
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+
+test("reaches the compute family, each resource the kind its types prove, through a followed function's parameters", (t) => {
+    const { cpp, manifest } = compileIrSource(COMPUTE_PROGRAM("samples"), { fileName: "compute.ts" });
+    // Both programs recorded, the run's WGSL selecting the one artifact.
+    assert.equal(manifest.computePrograms?.length, 2);
+    assert.match(cpp, /bbl::create_compute_shader\(bbl::pal::owned_engine\(/);
+    assert.match(cpp, /if \(compute_options\.source == "@group\(0\) @binding\(0\) var outputTex/);
+    // A byte length or a Float32Array, selected among those alone.
+    assert.match(cpp, /compute_source\.is<double>\(\) \? bbl::storage_buffer_source\(bbl::ir::to_number\(compute_source\)\) : bbl::storage_buffer_source\(bbl::ir::typed_array_of<float>/);
+    // Each resource read as the kind its type proves: no run-time kind dispatch.
+    assert.match(cpp, /bbl::ComputeBufferRange\{bbl::compute_buffer_reference\(bbl::ir::unbox_engine<std::shared_ptr<bbl::UniformBuffer>>/);
+    assert.match(cpp, /bbl::ir::unbox_engine<std::shared_ptr<bbl::ComputeTextureResource>>/);
+    assert.match(cpp, /bbl::ir::promise_engine\(bbl::create_compute_storage_texture\(/);
+    assert.match(cpp, /bbl::create_compute_storage_texture_mipmaps_task\(/);
+    assert.match(cpp, /#include <bblite\/ir_compute\.hpp>/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/compute-family");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program runs on the window application's workers.
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_WORKERS=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A resource whose type proves no one kind refuses.
+    assert.throws(
+        () => compileIrSource(COMPUTE_PROGRAM("(canvas.width > 0 ? samples : sampled(copy))"), { fileName: "compute-union.ts" }),
+        /Unrepresented compute binding resource samples\./,
+    );
+    // Options a walk out of run order reaches through a parameter (an
+    // object's method's), with no literal bound, refuse: no program is unproven.
+    assert.throws(
+        () =>
+            compileIrSource(
+                COMPUTE_PROGRAM("samples").replace(
+                    "await prepareComputeShader(copyShader);",
+                    "const later = { make(options: Parameters<typeof createComputeShader>[1]) { return createComputeShader(engine, options); } };\n    await prepareComputeShader(later.make({ computeSource: COPY_WGSL, bindings: [] }));",
+                ),
+                { fileName: "compute-later.ts" },
+            ),
+        /createComputeShader's options are object literals here\.|only a factory with a runtime profile constructs there/,
+    );
+});
+

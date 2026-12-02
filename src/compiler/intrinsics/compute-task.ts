@@ -12,6 +12,21 @@ export interface ComputeTaskIntrinsicContext
             "fail" | "bindings" | "emit" | "allocateTemporaryCppName"
         > {}
 
+/** A compute task's operations, which the entry compiler and the IR share. */
+export const COMPUTE_TASK = {
+    feature: "compute:task" as const,
+    executionFeature: "compute:task-execution" as const,
+    realmRefusal: "Compute tasks require a realm-owned engine.",
+    /** `label` the native label argument, or undefined for none. */
+    createCpp: (engine: string, label: string | undefined) =>
+        `bbl::create_compute_task(${engine}${label === undefined ? "" : `, ${label}`})`,
+    membershipCpp: (add: boolean, task: string, dispatch: string) =>
+        `bbl::${add ? "add_compute_dispatch" : "remove_compute_dispatch"}(${task}, ${dispatch})`,
+    prepareCpp: (task: string) => `bbl::prepare_compute_task(${task})`,
+    /** `tasks` a braced list or a vector of tasks. */
+    submitCpp: (tasks: string) => `bbl::submit_compute_tasks(${tasks})`,
+};
+
 export function compileComputeTaskIntrinsic(
     context: ComputeTaskIntrinsicContext,
     name: string,
@@ -28,7 +43,7 @@ export function compileComputeTaskIntrinsic(
     )
         return undefined;
     if (name !== "createComputeTask") {
-        context.reachFeature("compute:task-execution", call);
+        context.reachFeature(COMPUTE_TASK.executionFeature, call);
         const membership =
             name === "addComputeDispatch" || name === "removeComputeDispatch";
         context.expectArgumentCount(
@@ -70,14 +85,14 @@ export function compileComputeTaskIntrinsic(
             }
             return {
                 kind: "void",
-                cpp: `bbl::submit_compute_tasks(${values})`,
+                cpp: COMPUTE_TASK.submitCpp(values),
             };
         }
         context.expectKind(value, "compute-task", site);
         if (name === "prepareComputeTask")
             return {
                 kind: "promise",
-                cpp: `bbl::prepare_compute_task(${value.cpp})`,
+                cpp: COMPUTE_TASK.prepareCpp(value.cpp),
                 promiseType: "bbl::js::PromiseVoid",
                 promiseResult: { kind: "void", cpp: "" },
             };
@@ -90,30 +105,27 @@ export function compileComputeTaskIntrinsic(
         context.expectKind(dispatch, "compute-dispatch", call);
         return {
             kind: "void",
-            cpp: `bbl::${name === "addComputeDispatch" ? "add_compute_dispatch" : "remove_compute_dispatch"}(${task.cpp}, ${dispatch.cpp})`,
+            cpp: COMPUTE_TASK.membershipCpp(name === "addComputeDispatch", task.cpp, dispatch.cpp),
         };
     }
     context.expectArgumentCount(call, 1, 2);
-    context.reachFeature("compute:task", call);
+    context.reachFeature(COMPUTE_TASK.feature, call);
     const engine = context.compileValue(argumentAt(call, 0));
     context.expectKind(engine, "engine", call);
     if (!engine.ownedEngineCpp)
-        return context.fail(
-            call,
-            "Compute tasks require a realm-owned engine.",
-        );
-    let label = "";
+        return context.fail(call, COMPUTE_TASK.realmRefusal);
+    let label: string | undefined;
     if (call.arguments[1]) {
         const value = context.compileValue(call.arguments[1]);
         if (value.kind !== "json-null") {
             context.expectKind(value, "string", call.arguments[1]);
-            label = `, ${value.cpp}`;
+            label = value.cpp;
         }
     }
     return {
         kind: "compute-task",
         dataType: { kind: "handle", handle: "compute-task" },
         engineCpp: engine.cpp,
-        cpp: `bbl::create_compute_task(${engine.ownedEngineCpp}${label})`,
+        cpp: COMPUTE_TASK.createCpp(engine.ownedEngineCpp, label),
     };
 }

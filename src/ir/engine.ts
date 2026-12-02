@@ -4944,6 +4944,44 @@ export function possibleValues(
     }
 }
 
+/**
+ * Every expression a value may be where it runs: the literal it is on the
+ * walk's path (`literalOf`), else itself, or for a parameter each
+ * argument its call sites pass it (`parameterArguments`), followed as
+ * `possibleValues` follows them; undefined for a parameter read within
+ * its own arguments.
+ */
+export function possibleExpressions(
+    expression: IrExpression,
+): readonly IrExpression[] | undefined {
+    const literal = literalOf(expression);
+    if (literal) return [literal];
+    const read = unview(expression);
+    const passed =
+        read.kind === "local" ? passedArguments(read.local) : undefined;
+    if (read.kind !== "local" || !passed || passed.length === 0)
+        return [expression];
+    if (readingLocals.has(read.local)) return undefined;
+    readingLocals.add(read.local);
+    try {
+        const each = passed.map(possibleExpressions);
+        return each.every((one) => one !== undefined) ? each.flat() : undefined;
+    } finally {
+        readingLocals.delete(read.local);
+    }
+}
+
+/**
+ * Every object literal an expression may be (`possibleExpressions`, each
+ * one's `objectFields`); undefined where one is not a literal.
+ */
+export function possibleObjectFields(
+    expression: IrExpression,
+): readonly ReadonlyMap<string, IrExpression>[] | undefined {
+    const literals = possibleExpressions(expression)?.map(objectFields);
+    return literals?.every((each) => each !== undefined) ? literals : undefined;
+}
+
 /** An object literal's field `name`, through views; undefined when it has none. */
 export function objectField(
     expression: IrExpression,
