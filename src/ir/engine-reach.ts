@@ -299,6 +299,7 @@ import {
     programCallee,
     isFetchedGltfData,
     isGeneratedGltfData,
+    bakedVideoOf,
     settledNullish,
     settledTest,
     type KnownTruthiness,
@@ -389,6 +390,9 @@ import {
     recordParticleBufferWrite,
     recordParticleSystemPush,
 } from "../compiler/particle-buffer.js";
+import { EXTERNAL_TEXTURE } from "../compiler/intrinsics/external-texture.js";
+import { SPRITE_ATLAS_FROM_FRAMES } from "../compiler/intrinsics/sprite.js";
+import { BAKED_VIDEO } from "../compiler/executed-video-function.js";
 import {
     frozenParticleSheetFields,
     PARTICLE_SHEET_INDICES,
@@ -505,8 +509,10 @@ import {
 } from "../compiler/intrinsics/effect.js";
 import {
     reachSceneShaderProgram,
+    checkShaderExternalTextureCount,
     checkShaderSamplerCount,
     reserveSamplerPair,
+    shaderExternalTextureSlot,
     shaderTextureSlot,
     reserveShaderDefine,
     shaderSamplerSampleType,
@@ -656,15 +662,16 @@ import {
     pbrLayerArguments,
     pbrLayerOptionNames,
 } from "../pbr-layer-setters.js";
-import type {
-    IrBlock,
-    IrClass,
-    IrExpression,
-    IrFunction,
-    IrLocal,
-    IrPlace,
-    IrProgram,
-    IrStatement,
+import {
+    soleClassMethod,
+    type IrBlock,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrLocal,
+    type IrPlace,
+    type IrProgram,
+    type IrStatement,
 } from "./model.js";
 import {
     commitRefusals,
@@ -2166,6 +2173,8 @@ function reachOnce(
         reached?.kind === "particle-2d-bridge";
     /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
     const generationAssigns = new Set<IrExpression>();
+    /** The video producers the engine stage folded, by name (`createBakedVideo`'s operand). */
+    const bakedVideoProducers = new Set<string>();
     /** Whether run order passed `initializeCsg2Async`. */
     let csg2Ready = false;
     /** The CSG2 solids `disposeCsg2` disposed. */
@@ -4767,6 +4776,137 @@ function reachOnce(
             case "setShaderTexture":
                 textureSlotWrite(call, args[0]);
                 return undefined;
+            // Its slot from the material's program (`shaderExternalTextureSlot`),
+            // bound before the engine starts; `null` unbinds it.
+            case "setShaderExternalTexture": {
+                const [material] = args;
+                const named = argument(call, 1);
+                const known = named && generationValue(named);
+                const variant =
+                    material?.kind === "material"
+                        ? material.value.shaderVariant
+                        : undefined;
+                if (variant === undefined || typeof known !== "string")
+                    return refuse(
+                        call.node,
+                        "setShaderExternalTexture takes a shader material the engine reach knows and a name generation knows.",
+                    );
+                if (started) return refuse(call.node, EXTERNAL_TEXTURE.lateBinding);
+                const slot = shaderExternalTextureSlot(
+                    sceneManifest,
+                    variant,
+                    known,
+                    call.node,
+                    (message) => refuse(call.node, message),
+                );
+                const texture = argument(call, 2);
+                const unbound =
+                    texture !== undefined &&
+                    generationValue(texture) === null;
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return EXTERNAL_TEXTURE.bindCpp(
+                        engine,
+                        at(0).cpp,
+                        slot,
+                        unbound ? EXTERNAL_TEXTURE.unbound : at(2).cpp,
+                    );
+                });
+                return undefined;
+            }
+            // Its frame sources, records the run holds, read at run time into
+            // the native views over their pixels (`SPRITE_ATLAS_FROM_FRAMES`);
+            // its sampling and sRGB generation knows, as the entry compiler's.
+            case "createSpriteAtlasFromFrames": {
+                const options = argument(call, 2);
+                const known = (name: string): GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined => {
+                    const field = options && objectField(options, name);
+                    return field ? generationValue(field) : undefined;
+                };
+                if (options && unview(options).kind !== "object")
+                    return refuse(options.node, "createSpriteAtlasFromFrames' options are an object literal here.");
+                const sampling = known("sampling");
+                if (sampling !== undefined && sampling !== "nearest" && sampling !== "linear")
+                    return refuse(options!.node, SPRITE_ATLAS_FROM_FRAMES.refusals.sampling);
+                const srgb = known("srgb");
+                if (srgb !== undefined && srgb !== false)
+                    return refuse(options!.node, SPRITE_ATLAS_FROM_FRAMES.refusals.srgb);
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const field = (key: string) => (options ? at(2).field?.(key) : undefined);
+                    const number = (key: string): string => {
+                        const value = field(key);
+                        return value
+                            ? (value.number?.() ?? value.fail(SPRITE_ATLAS_FROM_FRAMES.refusals.numeric(key)))
+                            : "std::nullopt";
+                    };
+                    const premultiplied = field("premultipliedAlpha");
+                    const capacity = field("capacityPx")?.lanes?.(2);
+                    const list = at(1).boxed?.() ?? at(1).fail(SPRITE_ATLAS_FROM_FRAMES.refusals.sources);
+                    const read = (key: string) => `bbl::ir::get(source, ${stringLiteral(key)}, cache_${key})`;
+                    const optionalNumber = (key: string) =>
+                        `[](const bbl::ir::Value& value) { return value.is<bbl::ir::Undefined>() ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(value)}; }(${read(key)})`;
+                    const keys = ["pixels", "width", "height", "srcX", "srcY", "srcStrideBytes", "pivot"];
+                    return `[&]() { ${keys.map((key) => `static bbl::ir::PropertyCache cache_${key}; `).join("")}` +
+                        `const bbl::js::Array<bbl::ir::Value> sources = bbl::ir::array_of(${list}); ` +
+                        `std::vector<bbl::js::U8Array> pixels; pixels.reserve(sources.size()); ` +
+                        `for (const bbl::ir::Value& source : sources) pixels.push_back(bbl::ir::u8_array(${read("pixels")}, "createSpriteAtlasFromFrames")); ` +
+                        `std::vector<bbl::SpriteAtlasFramePixelsView> frames; frames.reserve(sources.size()); ` +
+                        `for (std::size_t index = 0; index < sources.size(); ++index) { const bbl::ir::Value& source = sources[index]; ` +
+                        `frames.push_back(${SPRITE_ATLAS_FROM_FRAMES.frameViewCpp({
+                            pixels: "&pixels[index]",
+                            width: `bbl::ir::to_number(${read("width")})`,
+                            height: `bbl::ir::to_number(${read("height")})`,
+                            srcX: optionalNumber("srcX"),
+                            srcY: optionalNumber("srcY"),
+                            srcStrideBytes: optionalNumber("srcStrideBytes"),
+                            pivot: `[](const bbl::ir::Value& pivot) { return pivot.is<bbl::ir::Undefined>() ? std::optional<bbl::Vec2d>{} : std::optional<bbl::Vec2d>{bbl::Vec2d{bbl::ir::tuple_number(pivot, 0), bbl::ir::tuple_number(pivot, 1)}}; }(${read("pivot")})`,
+                        })}); } ` +
+                        `return ${SPRITE_ATLAS_FROM_FRAMES.callCpp(
+                            at(0).cpp,
+                            "frames",
+                            SPRITE_ATLAS_FROM_FRAMES.packOptionsCpp({
+                                padding: number("paddingPx"),
+                                maxWidth: number("maxWidthPx"),
+                                sampling: typeof sampling === "string" ? `std::string(${stringLiteral(sampling)})` : "std::nullopt",
+                                premultiplied: premultiplied
+                                    ? (premultiplied.boolean?.() ?? premultiplied.fail(SPRITE_ATLAS_FROM_FRAMES.refusals.premultiplied))
+                                    : "std::nullopt",
+                                capacity: capacity
+                                    ? SPRITE_ATLAS_FROM_FRAMES.capacityCpp([capacity[0]!, capacity[1]!])
+                                    : "std::nullopt",
+                            }),
+                        )}; }()`;
+                });
+                return undefined;
+            }
+            // A producer's baked video (`foldVideoProducers`): its frame a
+            // packaged asset (`BAKED_VIDEO.createCpp`).
+            case "createBakedVideo": {
+                const video = bakedVideoOf(call);
+                const operand = argument(call, 0);
+                const producer = operand && generationValue(operand);
+                if (!video || !operand || typeof producer !== "string")
+                    return refuse(call.node, "createBakedVideo is the engine stage's, for a video producer it folded.");
+                bakedVideoProducers.add(producer);
+                const asset = assetRegistry.registerAsset(
+                    BAKED_VIDEO.frameSource(video.frame),
+                    "pixels",
+                );
+                prepared.set(
+                    operand,
+                    BAKED_VIDEO.createCpp(assetPathCpp(asset.output), video),
+                );
+                return undefined;
+            }
+            case "setBakedVideoReadyState": {
+                const state = argument(call, 1);
+                const known = state && generationValue(state);
+                if (!state || typeof known !== "number")
+                    return refuse(call.node, "setBakedVideoReadyState takes the readyState generation measured.");
+                prepared.set(state, String(known));
+                return undefined;
+            }
             // Its target by the object's pinned type: a billboard system, a
             // Sprite2D layer, or a material of the family the reach knows
             // (`alphaToCoverageTarget`); the call spelled for it.
@@ -9473,7 +9613,10 @@ function reachOnce(
             (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
             name === "material"
         ) {
-            const materials = value ? [value] : passedValues(stored);
+            // What run order knows, else what the run holds (`runtimeValue`:
+            // a method's return the walk does not follow), else a parameter's.
+            const known = value ?? runtimeValue(stored);
+            const materials = known ? [known] : passedValues(stored);
             for (const material of materials) {
                 if (material?.kind !== "material")
                     return refuse(
@@ -10860,12 +11003,13 @@ function reachOnce(
             : { kind: "runtime-mesh" };
     };
     /** `map.<method>(...)` on a local (`Map.prototype.set`, `get`, `has`), its arguments none spread. */
-    const mapCall = (
+    /** A Map's `method` call: its receiver, key and (a set's) stored value; undefined for another value. */
+    const mapMethodCall = (
         value: IrExpression,
         method: "set" | "get" | "has",
     ):
         | {
-              readonly local: IrLocal;
+              readonly receiver: IrExpression;
               readonly key: IrExpression;
               readonly value?: IrExpression;
           }
@@ -10880,13 +11024,97 @@ function reachOnce(
             return undefined;
         const receiver = value.callee.receiver && unview(value.callee.receiver);
         const [key, stored] = value.arguments;
-        return receiver?.kind === "local" && key
+        return receiver && key
             ? {
-                  local: receiver.local,
+                  receiver,
                   key: key.value,
                   ...(stored ? { value: stored.value } : {}),
               }
             : undefined;
+    };
+    /** A Map's `method` call on a local (`mapMethodCall`): the local, key and stored value. */
+    const mapCall = (
+        value: IrExpression,
+        method: "set" | "get" | "has",
+    ):
+        | {
+              readonly local: IrLocal;
+              readonly key: IrExpression;
+              readonly value?: IrExpression;
+          }
+        | undefined => {
+        const call = mapMethodCall(value, method);
+        return call?.receiver.kind === "local"
+            ? {
+                  local: call.receiver.local,
+                  key: call.key,
+                  ...(call.value ? { value: call.value } : {}),
+              }
+            : undefined;
+    };
+    /** The class field `object.name` names (`this.cache`): its owner class's symbol, or undefined. */
+    const classFieldOwner = (object: IrExpression): ts.Symbol | undefined => {
+        const owner = checker.getNonNullableType(object.type).getSymbol();
+        return owner?.declarations?.some((each) => ts.isClassLike(each))
+            ? owner
+            : undefined;
+    };
+    const fieldMapMemo = new Map<ts.Symbol, Map<string, readonly IrExpression[] | undefined>>();
+    /**
+     * A class field one `new Map()` store gives, that no access but its
+     * own set, get and has reads (`mapSites`, for a field): its set calls;
+     * undefined where anything else writes, reads or aliases it.
+     */
+    const fieldMapSets = (
+        owner: ts.Symbol,
+        name: string,
+    ): readonly IrExpression[] | undefined => {
+        const memo =
+            fieldMapMemo.get(owner) ??
+            new Map<string, readonly IrExpression[] | undefined>();
+        fieldMapMemo.set(owner, memo);
+        if (memo.has(name)) return memo.get(name);
+        const names = (object: IrExpression, named: string): boolean =>
+            named === name && classFieldOwner(object) === owner;
+        const sets: IrExpression[] = [];
+        let writes = 0;
+        let created = 0;
+        let reads = 0;
+        let allowed = 0;
+        for (const fn of program.functions)
+            walkFunction(fn, (each) => {
+                if (each.kind === "property" && names(each.object, each.name))
+                    reads++;
+                if (
+                    each.kind === "assign" &&
+                    each.target.kind === "property" &&
+                    names(each.target.object, each.target.name)
+                ) {
+                    writes++;
+                    const stored = unview(each.value);
+                    if (
+                        each.operator === undefined &&
+                        stored.kind === "new-intrinsic" &&
+                        stored.name === "Map" &&
+                        stored.arguments.length === 0
+                    )
+                        created++;
+                }
+                for (const method of ["set", "get", "has"] as const) {
+                    const call = mapMethodCall(each, method);
+                    if (
+                        call?.receiver.kind === "property" &&
+                        names(call.receiver.object, call.receiver.name)
+                    ) {
+                        allowed++;
+                        if (method === "set") sets.push(each);
+                    }
+                }
+            });
+        const found =
+            writes === 1 && created === 1 && reads === allowed ? sets : undefined;
+        memo.set(name, found);
+        return found;
     };
     /** What each set site stored, under the key generation knew, on every walk that reached it. */
     const mapSetValues = new Map<
@@ -13304,9 +13532,9 @@ function reachOnce(
                 pinnedHandleKind(value.target.object.type) === "mesh"
             )
                 if (readsAny(value.value, parameters)) needs = true;
+            if (runOrderOnly(value)) needs = true;
             const name = engineCallName(value);
             const reached = name !== undefined && engineOperation(name);
-            if (reached && !outOfOrderReach(name, value, reached)) needs = true;
             // A thin-instance operation takes a mesh the reach knows: one a
             // parameter passes, only the walk of each call knows.
             const pooled =
@@ -13344,6 +13572,19 @@ function reachOnce(
             }
         }).block(block);
         return needs;
+    };
+    /**
+     * Whether a value is an engine operation that does not reach out of
+     * run order (`outOfOrderReach`): walked there, it refuses.
+     */
+    const runOrderOnly = (value: IrExpression): boolean => {
+        const name = engineCallName(value);
+        const reached = name === undefined ? undefined : engineOperation(name);
+        return (
+            name !== undefined &&
+            reached !== undefined &&
+            outOfOrderReach(name, value, reached) === undefined
+        );
     };
     /** Whether an expression reads one of `locals`. */
     const readsAny = (
@@ -13419,6 +13660,120 @@ function reachOnce(
      * was declared with reached (`constructAt`), or what a program
      * function running engine operations returns (`runtimeReturn`).
      */
+    /**
+     * The method a call on a class instance runs (`cache.get(key)`): the
+     * class its receiver's type declares, its sole method of the name
+     * (`soleClassMethod`); undefined otherwise.
+     */
+    const classMethodCallee = (call: IrExpression): IrFunction | undefined => {
+        if (
+            call.kind !== "call" ||
+            call.callee.kind !== "method" ||
+            call.callee.optional
+        )
+            return undefined;
+        const symbol = checker
+            .getNonNullableType(call.callee.receiver.type)
+            .getSymbol();
+        const owner = program.classes.find((each) =>
+            symbol?.declarations?.includes(each.declaration),
+        );
+        return owner
+            ? soleClassMethod(owner, call.callee.name, program.classes)
+            : undefined;
+    };
+    /** The reassigned locals whose writes `writtenValue` joins now: a write reading one again adds nothing. */
+    const joiningLocals = new Set<IrLocal>();
+    /**
+     * What a reassigned local holds at run time where no one write reaches
+     * a read (`assignedValueRead`): what all its writes -- its declaration's
+     * initializer and its plain assignments -- hold, joined (`joinedWrites`).
+     * A write reading the local itself adds nothing, and the `get` of a
+     * class field's set-only Map (`fieldMapSets`) holds what its sets store.
+     * Undefined where a write is not plain or one is unknown.
+     */
+    const writtenValue = (local: IrLocal): Reached | undefined => {
+        if (local.captured || joiningLocals.has(local)) return undefined;
+        const writes: IrExpression[] = [];
+        let plain = true;
+        walkFunction(
+            local.function,
+            (each) => {
+                if (
+                    (each.kind === "assign" || each.kind === "update") &&
+                    each.target.kind === "local" &&
+                    each.target.local === local
+                ) {
+                    if (each.kind === "assign" && each.operator === undefined)
+                        writes.push(each.value);
+                    else plain = false;
+                }
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.local === local &&
+                    statement.initializer
+                )
+                    writes.push(statement.initializer);
+            },
+        );
+        if (!plain || writes.length === 0) return undefined;
+        joiningLocals.add(local);
+        try {
+            return joinedWrites(writes.map((each) => writeValue(each, local)));
+        } finally {
+            joiningLocals.delete(local);
+        }
+    };
+    /** What a write of `local` holds (`writtenValue`), or `SELF_WRITE` where it reads the local itself. */
+    const writeValue = (
+        written: IrExpression,
+        local: IrLocal,
+    ): Reached | undefined | typeof SELF_WRITE => {
+        const read = unview(written);
+        if (read.kind === "local" && read.local === local) return SELF_WRITE;
+        const get = mapMethodCall(read, "get");
+        const owner =
+            get?.receiver.kind === "property"
+                ? classFieldOwner(get.receiver.object)
+                : undefined;
+        if (get?.receiver.kind === "property" && owner) {
+            const sets = fieldMapSets(owner, get.receiver.name);
+            if (!sets) return undefined;
+            const stored = sets.map((set) => {
+                const value = mapMethodCall(set, "set")?.value;
+                return value ? writeValue(value, local) : undefined;
+            });
+            // A map storing only the local itself holds what the local does.
+            return stored.every((each) => each === SELF_WRITE)
+                ? SELF_WRITE
+                : joinedWrites(stored);
+        }
+        // A write running an engine operation only run order reaches
+        // (`runOrderOnly`) holds nothing known out of it.
+        let runOrder = false;
+        walker((value) => {
+            if (runOrderOnly(value)) runOrder = true;
+        }).expression(written);
+        return runOrder ? undefined : runtimeValue(written);
+    };
+    /**
+     * Writes' values joined: the one value they all hold, or the material
+     * a run-time selection between two gives (`selectedMaterial`); writes
+     * reading the local itself aside. Undefined where one is unknown.
+     */
+    const joinedWrites = (
+        values: readonly (Reached | undefined | typeof SELF_WRITE)[],
+    ): Reached | undefined => {
+        const known = values.filter(
+            (each): each is Reached | undefined => each !== SELF_WRITE,
+        );
+        let joined: Reached | undefined = known[0];
+        for (const each of known.slice(1))
+            joined = joined === each ? joined : selectedMaterial(joined, each);
+        return known.every((each) => each !== undefined) ? joined : undefined;
+    };
     const runtimeValue = (
         value: IrExpression | undefined,
     ): Reached | undefined => {
@@ -13430,7 +13785,9 @@ function reachOnce(
         if (read.kind === "local") {
             if (read.local.reassigned) {
                 const assigned = assignedValueRead(read);
-                return assigned && runtimeValue(assigned);
+                return assigned
+                    ? runtimeValue(assigned)
+                    : writtenValue(read.local);
             }
             const iterable = loopIterable(read.local);
             return iterable
@@ -13463,7 +13820,7 @@ function reachOnce(
         if (mapCall(read, "get")) return mappedValueOf(read);
         const flattened = flattenedMeshes(read, false);
         if (flattened) return flattened;
-        const called = programCallee(read);
+        const called = programCallee(read) ?? classMethodCallee(read);
         if (called && engineFunctions.running.has(called))
             return runtimeReturn(called);
         const name = engineCallName(read);
@@ -14367,7 +14724,7 @@ function reachOnce(
                     fileReaderReached: false,
                     jsRandomReached,
                     browserTextureFunctions: new Set(bakedTextures.producers),
-                    executedVideoFunctions: new Set(),
+                    executedVideoFunctions: bakedVideoProducers,
                     canvasReadbackFunctions: new Set(),
                     defaultRenderTaskAdapted: false,
                     options: {},
@@ -14795,6 +15152,22 @@ function sceneShaderMaterial(
         },
     );
     checkShaderSamplerCount(samplerDeclarations.length, fail);
+    // Each external texture a WGSL name beside its companion, as the entry
+    // compiler's `compileShaderExternalTextures` reads them.
+    const externalList = knownList(known.externalTextures ?? []);
+    if (!externalList)
+        return fail("createShaderMaterial's externalTextures are a list.");
+    const externalTextures = externalList.map((entry): string => {
+        if (typeof entry !== "string")
+            return fail("Shader external textures are names.");
+        reserveSamplerPair("external texture", entry, generatedNames, fail);
+        return entry;
+    });
+    checkShaderExternalTextureCount(
+        samplerDeclarations.length,
+        externalTextures.length,
+        fail,
+    );
     const declaredDefines = known.defines ?? {};
     if (!isKnownRecord(declaredDefines))
         return fail("createShaderMaterial's defines are an object.");
@@ -14847,6 +15220,7 @@ function sceneShaderMaterial(
             uniformDefaults,
             samplers: samplerDeclarations.map(({ name }) => name),
             samplerDeclarations,
+            ...(externalTextures.length > 0 ? { externalTextures } : {}),
             storageBuffers: [],
             defines,
             needAlphaBlending,
@@ -14935,6 +15309,9 @@ function runtimeDefaultUniforms(
  * variants generation knows, the material drawing any of them; undefined
  * for any other pair.
  */
+/** A write of a local reading the local itself (`writtenValue`): it adds nothing to the join. */
+const SELF_WRITE = Symbol("self-write");
+
 function selectedMaterial(
     left: Reached | undefined,
     right: Reached | undefined,
@@ -14968,6 +15345,7 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "attributes",
     "uniforms",
     "samplers",
+    "externalTextures",
     "defines",
     "needAlphaBlending",
     "blendMode",

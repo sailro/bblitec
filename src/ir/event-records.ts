@@ -17,7 +17,7 @@ import { stringLiteral } from "../cpp-literals.js";
 import type ts from "typescript";
 import { callbackFunction, unview } from "./engine.js";
 import {
-    classMethod,
+    soleClassMethod,
     type IrCallee,
     type IrClass,
     type IrExpression,
@@ -224,20 +224,9 @@ function thisMethod(
                 !receiver.local.reassigned
               ? receiver.local.function.owner
               : undefined;
-    const method = callee.optional ? undefined : classMethod(cls, callee.name);
-    if (!method) return undefined;
-    for (const other of classes)
-        for (let up: IrClass | undefined = other; up; up = up.base)
-            if (
-                up === cls &&
-                (classMethod(other, callee.name) !== method ||
-                    other.accessors.has(callee.name) ||
-                    other.layout.fields.some(
-                        (field) => field.name === callee.name,
-                    ))
-            )
-                return undefined;
-    return method;
+    return callee.optional
+        ? undefined
+        : soleClassMethod(cls, callee.name, classes);
 }
 
 /** Whether a read of the program names property `name`: `o.name`, or `o["name"]`. */
