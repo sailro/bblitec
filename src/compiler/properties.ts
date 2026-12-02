@@ -686,6 +686,17 @@ export const ENGINE_PATH_READS: readonly EnginePathRead[] = [
     },
 ];
 
+/**
+ * A stored texture's (`bbl::StoredTexture`, a file's or pixels') `width` or
+ * `height` as a double. Both pipelines read it.
+ */
+export function storedTextureSizeCpp(
+    texture: string,
+    axis: "width" | "height",
+): string {
+    return `std::visit([](const auto& texture) { return static_cast<double>(texture.${axis}); }, ${texture})`;
+}
+
 /** The two-link read `owner.link.property` claims, if one does. */
 export function enginePathRead(
     owner: string,
@@ -4648,7 +4659,7 @@ export class PropertyAccessLowerer {
                 if (owner.textureStorage === "stored" || storedTexture) {
                     return {
                         kind: "number",
-                        cpp: `std::visit([](const auto& texture) { return static_cast<double>(texture.${property}); }, ${owner.cpp})`,
+                        cpp: storedTextureSizeCpp(owner.cpp, property),
                         dataType: { kind: "number" },
                     };
                 }

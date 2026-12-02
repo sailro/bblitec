@@ -7,10 +7,7 @@ import type {
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
-import {
-    audioNodeTypeSpelling,
-    audioWrite,
-} from "../compiler/audio-surface.js";
+import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
 import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
 import { physicsBodyNodeCpp } from "../compiler/physics-surface.js";
 import {
@@ -44,6 +41,7 @@ import {
     accessNumberRead,
     helperDataRead,
     helperNumberRead,
+    storedTextureSizeCpp,
     handleCollectionLocation,
     spriteRendererLayersCpp,
     fieldValueKind,
@@ -1111,6 +1109,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
+            // A texture's size (`storedTextureSizeCpp`).
+            if (
+                object.handle === "texture" &&
+                (name === "width" || name === "height")
+            )
+                return {
+                    cpp: storedTextureSizeCpp(object.cpp, name),
+                    primitive: "number",
+                };
             // A helper's primitive (an audio engine's `state`).
             const helperPrimitive =
                 object.handle &&
@@ -1300,32 +1307,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         const types = [
                             ...new Set(possibleValues(value.expression) ?? []),
                         ];
-                        const natives = types.map((type) =>
-                            typeof type === "string"
-                                ? audioNodeTypeSpelling(type)
-                                : undefined,
-                        );
                         if (
                             types.length === 0 ||
-                            natives.some((native) => native === undefined) ||
-                            !value.text
+                            !types.every(isAudioNodeType) ||
+                            (types.length > 1 && !value.text)
                         )
                             return refuse(
                                 node,
                                 "A Web Audio type other than oscillator or filter types generation knows the run stores is not spelled yet.",
                             );
-                        const last = stringLiteral(natives.at(-1)!);
-                        const chosen =
-                            types.length === 1
-                                ? last
-                                : `[](const std::string& type) { ${types
-                                      .slice(0, -1)
-                                      .map(
-                                          (type, index) =>
-                                              `if (type == ${stringLiteral(String(type))}) return std::string(${stringLiteral(natives[index]!)});`,
-                                      )
-                                      .join(" ")} return std::string(${last}); }(${value.text()})`;
-                        return `${assign(object.cpp, chosen)};`;
+                        const storeOf = (type: string): string =>
+                            `${assign(object.cpp, stringLiteral(type))};`;
+                        const last = types.at(-1)!;
+                        return types.length === 1
+                            ? storeOf(last)
+                            : `{ const std::string type = ${value.text!()}; ${types
+                                  .slice(0, -1)
+                                  .map(
+                                      (type) =>
+                                          `if (type == ${stringLiteral(type)}) { ${storeOf(type)} } else`,
+                                  )
+                                  .join(" ")} { ${storeOf(last)} } }`;
                     }
                     default:
                         return refuse(

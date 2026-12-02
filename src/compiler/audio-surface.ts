@@ -57,9 +57,9 @@ const AUDIO_NODE_TYPES: ReadonlyMap<string, string> = new Map([
     ...BIQUAD_FILTER_KINDS,
 ]);
 
-/** The native spelling of a reached oscillator or filter `type`; undefined for another. Both pipelines store it. */
-export function audioNodeTypeSpelling(type: string): string | undefined {
-    return AUDIO_NODE_TYPES.get(type);
+/** Whether `type` is a reached oscillator or filter type, which both pipelines store. */
+export function isAudioNodeType(type: unknown): type is string {
+    return typeof type === "string" && AUDIO_NODE_TYPES.has(type);
 }
 
 const audioNodeType: TableOption = {
