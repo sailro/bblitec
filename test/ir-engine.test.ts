@@ -6697,7 +6697,11 @@ main().catch(console.error);
 `,
         { fileName: "runtime-box.ts" },
     );
-    assert.match(cpp, /bbl::create_box\([^;]*random/);
+    // The run's size, which runs code, bound once for the three extents.
+    assert.match(
+        cpp,
+        /\[&\]\(\) \{ const double (\w+) = \(static_cast<double>\(bbl::js::random_js\(\)\) \+ 1\.0\); return bbl::create_box\([^;]*bbl::BoxOptions\{static_cast<float>\(\1\), static_cast<float>\(\1\), static_cast<float>\(\1\)\}\)/,
+    );
 });
 
 test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
