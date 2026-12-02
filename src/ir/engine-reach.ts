@@ -289,6 +289,7 @@ import {
     irPrimaryCanvasContext,
     knownLoopElements,
     objectFields,
+    returnedLast,
     conditionalOptionLiteral,
     type OptionLiteral,
     type EngineFacts,
@@ -344,6 +345,7 @@ import {
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
 import {
+    NATIVE_NODE_PARTICLES,
     PARTICLE_ALIVE_GUARD,
     particleAliveGuardApplies,
     recordParticleAliveGuard,
@@ -539,6 +541,7 @@ import {
     type TaskSpellings,
 } from "../compiler/intrinsics/post-process-options.js";
 import { decideScreenSpaceTask } from "../compiler/intrinsics/screen-space-options.js";
+import { VAT_BONE_CAPTURE_FIELDS } from "../compiler/intrinsics/vat.js";
 import {
     CONDITIONAL_OPTIONS,
     selectConditionalOptions,
@@ -1026,6 +1029,14 @@ type Reached =
           readonly kind: "particle-graph";
           readonly graph: NodeParticleGraphSource;
       }
+    /** A native set's emitter provider (`withNodeParticleEmitterProvider`): the build options it carries. */
+    | {
+          readonly kind: "particle-provider";
+          readonly options: {
+              readonly emitter: readonly [number, number, number];
+              readonly textureBaseUrl?: string;
+          };
+      }
     | { readonly kind: "particle-set"; readonly set: number }
     | { readonly kind: "particle-systems"; readonly set: number }
     | {
@@ -1129,6 +1140,15 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** `Math.random`'s override where native sets draw from it, or the built-in generator back (`restore`). */
+    | { readonly kind: "random-override"; readonly restore: boolean }
+    /** A native node-particle set's system scalar (`NATIVE_NODE_PARTICLES.scalarCpp`). */
+    | {
+          readonly kind: "native-particle-scalar";
+          readonly set: number;
+          readonly system: number;
+          readonly name: string;
+      }
     /** A screen-space task's setting (`SCREEN_SPACE_TASK.setting`). */
     | {
           readonly kind: "screen-space-setting";
@@ -4620,6 +4640,78 @@ function reachOnce(
             // The node-particle family's frozen path: generation builds and
             // steps each set, the bake draws it; what generation consumes
             // the reach erases (`generated`).
+            // Prepared VAT payloads the run builds: each record's own
+            // fields, its bone captures none (`bbl::ir::vat_bakes`).
+            case "createVatBakeResults": {
+                const prepared = argument(call, 1);
+                const list = prepared && unview(prepared);
+                if (list?.kind !== "array" || list.elements.some((each) => each.spread))
+                    return refuse(
+                        prepared?.node ?? call.node,
+                        "createVatBakeResults takes an array literal of its prepared records here.",
+                    );
+                for (const element of list.elements) {
+                    const record = unview(element.value);
+                    const called = programCallee(record);
+                    const returned = called && returnedLast(called)?.returned;
+                    const fields =
+                        objectFields(record) ?? (returned && objectFields(returned));
+                    if (!fields)
+                        refuse(
+                            element.value.node,
+                            "A prepared VAT record is an object literal, or a function's returned one, here.",
+                        );
+                    for (const capture of Object.keys(VAT_BONE_CAPTURE_FIELDS))
+                        if (fields.has(capture))
+                            refuse(
+                                element.value.node,
+                                `A prepared VAT record's ${capture} is not reached yet.`,
+                            );
+                }
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const records = at(1);
+                    return `bbl::ir::vat_bakes(${at(0).cpp}, ${records.boxed?.() ?? records.cpp})`;
+                });
+                return undefined;
+            }
+            // A native set's emitter provider: its function, which the
+            // engine calls each frame, walked as a callback; its value the
+            // function, which the build samples.
+            case "withNodeParticleEmitterProvider": {
+                if (atRunTime)
+                    refuse(call.node, NATIVE_NODE_PARTICLES.providerOrder);
+                if (
+                    sceneManifest.reachedNodeParticles.steps.some(
+                        (step) => step.op === "random",
+                    )
+                )
+                    refuse(call.node, NATIVE_NODE_PARTICLES.providerAfterRandom);
+                const provider = argument(call, 0);
+                const fn =
+                    (provider && callbackFunction(provider)) ??
+                    refuse(
+                        provider?.node ?? call.node,
+                        `${name}'s provider is reached as a function literal or a local declared with one only.`,
+                    );
+                if (fn.parameters.length > 0)
+                    refuse(
+                        provider?.node ?? call.node,
+                        `${name}'s provider declares more parameters than the runtime passes it.`,
+                    );
+                callbacks.add(fn);
+                reachUnorderedFunction(fn);
+                sceneManifest.reachedNodeParticles.nativeProvider = true;
+                preparedCalls.set(
+                    call,
+                    (_engine, operands) =>
+                        spelledOperand(call, name, operands)(0).cpp,
+                );
+                return {
+                    kind: "particle-provider",
+                    options: particleBuildOptions(argument(call, 1)),
+                };
+            }
             case "parseNodeParticleSource": {
                 const source = argument(call, 0);
                 if (!source)
@@ -4640,8 +4732,24 @@ function reachOnce(
                         call.node,
                         `${name} takes a graph parseNodeParticleSource parsed.`,
                     );
-                requireOneParticleKind(particleBake, false, call.node);
-                const options = particleBuildOptions(argument(call, 3));
+                // A provider made where it is passed (`withNodeParticleEmitterProvider`)
+                // makes the set native: built at run time over the provider.
+                const passed = argument(call, 3);
+                const provider =
+                    args[3]?.kind === "particle-provider" ? args[3] : undefined;
+                if (
+                    provider &&
+                    engineCallName(unview(passed ?? call)) !==
+                        "withNodeParticleEmitterProvider"
+                )
+                    refuse(
+                        passed?.node ?? call.node,
+                        "A native emitter provider is reached where its build is passed it only.",
+                    );
+                if (provider && atRunTime)
+                    refuse(call.node, NATIVE_NODE_PARTICLES.buildOrder);
+                requireOneParticleKind(particleBake, !!provider, call.node);
+                const options = provider?.options ?? particleBuildOptions(passed);
                 const sets = sceneManifest.reachedNodeParticles.sets;
                 sets.push({
                     graph: graph.graph,
@@ -4650,9 +4758,19 @@ function reachOnce(
                     ...(name === "buildNodeParticleSetWithFlowMaps"
                         ? { camera: flowMapCamera(args[1], call.node) }
                         : {}),
+                    ...(provider ? { native: true as const } : {}),
                 });
-                generated.add(call);
-                return { kind: "particle-set", set: sets.length - 1 };
+                const set = sets.length - 1;
+                if (!provider) {
+                    generated.add(call);
+                    return { kind: "particle-set", set };
+                }
+                generated.delete(call);
+                preparedCalls.set(call, (_engine, operands) => {
+                    const callback = spelledOperand(call, name, operands)(3).cpp;
+                    return `[&](const auto& provider) { ${NATIVE_NODE_PARTICLES.initializeCpp(set, "provider", NATIVE_NODE_PARTICLES.sampleCpp("provider"))}; return bbl::ir::Value(); }(bbl::ir::f32_array_callback(${callback}))`;
+                });
+                return { kind: "particle-set", set };
             }
             case "startParticleSystem":
             case "stopParticleSystem":
@@ -4664,6 +4782,29 @@ function reachOnce(
                         "This particle system did not come from a built node-particle set.",
                     );
                 const { set, system: index } = system;
+                // A native set's system runs at run time.
+                if (sceneManifest.reachedNodeParticles.sets[set]?.native) {
+                    generated.delete(call);
+                    preparedCalls.set(call, (_engine, operands) =>
+                        name === "animateParticleSystem"
+                            ? NATIVE_NODE_PARTICLES.animateCpp(
+                                  set,
+                                  index,
+                                  spelledOperand(call, name, operands)(1)
+                                      .number?.() ??
+                                      refuse(
+                                          call.node,
+                                          "animateParticleSystem's scaled ratio is a number here.",
+                                      ),
+                              )
+                            : NATIVE_NODE_PARTICLES.lifecycleCpp(
+                                  set,
+                                  index,
+                                  name === "startParticleSystem",
+                              ),
+                    );
+                    return undefined;
+                }
                 const ratio =
                     name === "animateParticleSystem"
                         ? generationValue(argument(call, 1) ?? call)
@@ -4898,12 +5039,16 @@ function reachOnce(
                     typeof known["autoStart"] === "boolean"
                         ? known["autoStart"]
                         : pinnedDefaultFlag("nodeParticleAutoStart");
+                const earlier = particleRegistrations.get(set.set) ?? [];
                 const registration = recordParticleRegistration(
                     particleBake,
                     set.set,
                     autoStart,
                     call.node,
+                    earlier.length > 0 &&
+                        earlier.every((each) => exclusiveArms(each, call)),
                 );
+                particleRegistrations.set(set.set, [...earlier, call]);
                 preparedCalls.set(call, (engine, operands) =>
                     particleRegistrationCpp(
                         engine,
@@ -8350,6 +8495,51 @@ function reachOnce(
      * replays as a step (`recordParticleScalar`), or its texture
      * (`recordParticleTexture`), each the entry compiler's record.
      */
+    /** The stores on a native set's system, spelled at run time (`native-particle-scalar`). */
+    const nativeParticleStores = new Set<IrExpression>();
+    /** What run-time stores of a native set's program read at generation only: a system, a saved generator. */
+    const runtimeConsumed = new Set<IrExpression>();
+    /** Whether a store replaces `Math.random` in a program of native sets. */
+    const nativeRandomStore = (value: IrExpression): boolean =>
+        value.kind === "assign" &&
+        value.target.kind === "property" &&
+        value.target.name === "random" &&
+        unview(value.target.object).kind === "global" &&
+        ts.isBinaryExpression(value.node) &&
+        ts.isPropertyAccessExpression(value.node.left) &&
+        isDeterministicRandomRead(randomContext, value.node.left) &&
+        sceneManifest.reachedNodeParticles.sets.some((set) => set.native);
+    /**
+     * `Math.random = fn` in a program of native sets, which draw from it at
+     * run time: the override installed there; `Math.random = original`,
+     * the generator a local saved, the built-in one back, the local read at
+     * generation only (`NATIVE_NODE_PARTICLES.randomOverrideCpp`).
+     */
+    const randomOverride = (store: IrExpression & { kind: "assign" }): void => {
+        if (sceneManifest.reachedNodeParticles.sets.some((set) => !set.native))
+            refuse(store.node, NATIVE_NODE_PARTICLES.randomSpan);
+        if (store.operator !== undefined)
+            refuse(
+                store.node,
+                "Math.random is replaced by an arrow function or not at all.",
+            );
+        const saved = unview(store.value);
+        const original =
+            saved.kind === "local" && !saved.local.reassigned
+                ? localInitializer(saved.local)?.node
+                : undefined;
+        const restore =
+            saved.kind === "local" &&
+            original !== undefined &&
+            ts.isPropertyAccessExpression(original) &&
+            isDeterministicRandomRead(randomContext, original);
+        if (restore) {
+            generationLocals.add(saved.local);
+            runtimeConsumed.add(store.value);
+        }
+        storeSpellings.set(store, { kind: "random-override", restore });
+        nativeParticleStores.add(store);
+    };
     const particleSystemStore = (
         owner: Reached & { kind: "particle-system" },
         name: string,
@@ -8362,6 +8552,22 @@ function reachOnce(
                 `A node-particle system's ${name} takes a plain store.`,
             );
         const target = { set: owner.set, system: owner.system };
+        // A native set's scalar is written at run time, read off nothing
+        // the program holds (`NATIVE_NODE_PARTICLES.scalarCpp`).
+        if (
+            sceneManifest.reachedNodeParticles.sets[owner.set]?.native &&
+            (PARTICLE_SCALARS as readonly string[]).includes(name)
+        ) {
+            storeSpellings.set(assign, {
+                kind: "native-particle-scalar",
+                ...target,
+                name,
+            });
+            nativeParticleStores.add(assign);
+            if (assign.target.kind === "property")
+                runtimeConsumed.add(assign.target.object);
+            return;
+        }
         if ((PARTICLE_SCALARS as readonly string[]).includes(name)) {
             const known = generationValue(assign.value);
             recordParticleScalar(
@@ -10147,6 +10353,15 @@ function reachOnce(
                     ts.isPropertyAccessExpression(value.node.left) &&
                     isDeterministicRandomRead(randomContext, value.node.left)
                 ) {
+                    // A native set draws at run time: the override is installed there.
+                    if (
+                        sceneManifest.reachedNodeParticles.sets.some(
+                            (set) => set.native,
+                        )
+                    ) {
+                        randomOverride(value);
+                        return undefined;
+                    }
                     // `Math.random = original`: the generator a local saved
                     // before the seed, which generation restores; the local
                     // holds nothing at run time.
@@ -10250,7 +10465,7 @@ function reachOnce(
                         stored,
                         value,
                     );
-                    generated.add(value);
+                    if (!nativeParticleStores.has(value)) generated.add(value);
                 } else if (
                     value.target.kind === "property" &&
                     RECORDED_STORES.includes(value.target.name)
@@ -10721,7 +10936,23 @@ function reachOnce(
                     return branch ? { kind: "block", body: branch } : null;
                 }
                 if (each.kind === "declare") {
-                    if (generationLocals.has(each.local)) return null;
+                    // A local only generation reads, its initializer an
+                    // operation the run performs still (a native set's
+                    // build): the operation stays, as a statement.
+                    if (generationLocals.has(each.local)) {
+                        const initializer = each.initializer;
+                        const performed =
+                            initializer &&
+                            (initializer.kind === "await"
+                                ? initializer.value
+                                : initializer);
+                        return performed &&
+                            performed.kind === "call" &&
+                            preparedCalls.has(performed) &&
+                            !generated.has(performed)
+                            ? { kind: "expression", value: initializer }
+                            : null;
+                    }
                     const rebuilt =
                         each.initializer && standIn(each.initializer);
                     return rebuilt && { ...each, initializer: rebuilt };
@@ -10735,18 +10966,35 @@ function reachOnce(
             );
             fn.captures.splice(0, fn.captures.length, ...kept);
         }
-        // A consumed option is read at generation only.
+        // A consumed option is read at generation only, as is what a
+        // native set's run-time store reads so (`runtimeConsumed`).
         const inConsumedOptions = new Set<IrExpression>();
         for (const option of consumedOptions)
             walker((each) => {
                 inConsumedOptions.add(each);
             }).expression(option);
+        for (const consumedRead of runtimeConsumed)
+            walker((each) => {
+                inConsumedOptions.add(each);
+            }).expression(consumedRead);
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 if (consumed(value) && !inConsumedOptions.has(value))
                     refuse(
                         value.node,
                         "A value generation consumed is read at run time.",
+                    );
+                // An object literal cast to an engine object (a Texture2D of
+                // GPU parts) is no engine object the run could unbox.
+                if (
+                    value.kind === "view" &&
+                    engineHandleKind(value.type) !== undefined &&
+                    (unview(value).kind === "object" ||
+                        unview(value).kind === "object-members")
+                )
+                    refuse(
+                        value.node,
+                        `An object literal cast to a ${engineHandleKind(value.type)} is not reached yet: the IR does not build an engine object from its parts.`,
                     );
             });
         if (
@@ -10857,6 +11105,36 @@ function reachOnce(
     };
     /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
     const reachSettledTests = new Map<IrStatement, boolean>();
+    /** Each set's registration calls the reach recorded (`recordParticleRegistration`). */
+    const particleRegistrations = new Map<number, IrExpression[]>();
+    /** Whether two expressions run in the two arms of one `if`, never both. */
+    const exclusiveArms = (a: IrExpression, b: IrExpression): boolean => {
+        const contains = (block: IrBlock | undefined, target: IrExpression) => {
+            let found = false;
+            if (block)
+                walker((value) => {
+                    if (value === target) found = true;
+                }).block(block);
+            return found;
+        };
+        let exclusive = false;
+        for (const fn of program.functions)
+            walkFunction(
+                fn,
+                () => undefined,
+                (statement) => {
+                    if (
+                        statement.kind === "if" &&
+                        ((contains(statement.then, a) &&
+                            contains(statement.otherwise, b)) ||
+                            (contains(statement.then, b) &&
+                                contains(statement.otherwise, a)))
+                    )
+                        exclusive = true;
+                },
+            );
+        return exclusive;
+    };
     /** The frozen system a `<system>.buffer` read names. */
     const particleBufferOwner = (
         buffer: IrExpression,
@@ -11396,6 +11674,56 @@ function reachOnce(
      * profile constructs (`constructAtRunTime`); undefined where it does
      * not reach there.
      */
+    /** Whether a value is a native set (`withNodeParticleEmitterProvider`). */
+    const nativeParticleSet = (value: IrExpression | undefined): boolean => {
+        const set = value && boundValue(value);
+        return (
+            set?.kind === "particle-set" &&
+            sceneManifest.reachedNodeParticles.sets[set.set]?.native === true
+        );
+    };
+    /** Whether a call runs where an `if` the reach walks in place stands, in no loop: at most once. */
+    const runsOnceInPlace = (call: IrExpression): boolean => {
+        const holds = (block: IrBlock): boolean => {
+            let found = false;
+            walker((value) => {
+                if (value === call) found = true;
+            }).block(block);
+            return found;
+        };
+        let looped = false;
+        for (const fn of program.functions)
+            walkFunction(
+                fn,
+                () => undefined,
+                (statement) => {
+                    if (
+                        (statement.kind === "loop" ||
+                            statement.kind === "for-of" ||
+                            statement.kind === "for-in") &&
+                        holds({ statements: [statement] })
+                    )
+                        looped = true;
+                },
+            );
+        return (
+            !looped &&
+            inPlaceBlocks.some(
+                (block) =>
+                    block.statements.length === 1 &&
+                    block.statements[0]!.kind === "if" &&
+                    holds(block),
+            )
+        );
+    };
+    /** Whether a value is a system of a native set (`withNodeParticleEmitterProvider`). */
+    const nativeParticleSystem = (value: IrExpression | undefined): boolean => {
+        const system = value && boundValue(value);
+        return (
+            system?.kind === "particle-system" &&
+            sceneManifest.reachedNodeParticles.sets[system.set]?.native === true
+        );
+    };
     const outOfOrderReach = (
         name: string,
         call: IrExpression,
@@ -11420,6 +11748,15 @@ function reachOnce(
             // A mesh a task draws with its own material records nothing:
             // only a material override does (`addMeshToTask`).
             (name === "addMeshToTask" && argument(call, 2) === undefined) ||
+            // A native set's system runs at run time, recording nothing.
+            (NATIVE_PARTICLE_STEPS.includes(name) &&
+                nativeParticleSystem(argument(call, 0))) ||
+            // A native set's registration where an `if` the reach walks
+            // in place stands, outside any loop: it runs at most once, its
+            // request one of the `if`'s alternatives.
+            (name === "registerNodeParticleSet" &&
+                nativeParticleSet(argument(call, 1)) &&
+                runsOnceInPlace(call)) ||
             (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
@@ -11690,7 +12027,9 @@ function reachOnce(
                 (RECORDED_STORES.includes(value.target.name) ||
                     ssaoMember(value.target) ||
                     isNodeInputTextureStore(value.target) ||
-                    guardedSlotStores.has(value.node))
+                    guardedSlotStores.has(value.node) ||
+                    nativeParticleSystem(value.target.object) ||
+                    nativeRandomStore(value))
             )
                 stores.push(value);
         };
@@ -11759,7 +12098,19 @@ function reachOnce(
                     return;
                 if (isNodeInputTextureStore(stored.target))
                     return nodeInputTextureStore(stored, false);
+                if (nativeRandomStore(stored)) return randomOverride(stored);
                 const owner = runtimeValue(stored.target.object);
+                // A native set's system scalar, written at run time wherever.
+                if (
+                    owner?.kind === "particle-system" &&
+                    nativeParticleSystem(stored.target.object)
+                )
+                    return particleSystemStore(
+                        owner,
+                        stored.target.name,
+                        runtimeValue(stored.value),
+                        stored,
+                    );
                 // A live slot's guarded store records the same wherever it
                 // runs (`presenceGuardedSlotStores`), as does a screen-space
                 // task's setting: a field of its record.
@@ -15154,6 +15505,13 @@ const MESH_DEFORMATIONS = [
 ] as const;
 
 /** The engine object properties whose stores the reach records (`store`). */
+/** A node-particle system's lifecycle and animation steps, which a native set's system runs at run time. */
+const NATIVE_PARTICLE_STEPS: readonly string[] = [
+    "startParticleSystem",
+    "stopParticleSystem",
+    "animateParticleSystem",
+];
+
 const RECORDED_STORES: readonly string[] = [
     ...materialRecordProperties(),
     "diffuseTexture",

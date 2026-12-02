@@ -34,6 +34,51 @@ interface ParticleBufferContext
 
 type BufferIdentity = { set: number; system: number };
 
+/**
+ * A native provider-backed set's run-time operations, by set and system
+ * index (`node-particle-lowerer.ts` defines them): its build over the
+ * provider callback, sampled at once; a system's start, stop, animation
+ * and scalar writes; its buffer's live count and capacity.
+ */
+export const NATIVE_NODE_PARTICLES = {
+    initializeCpp: (set: number, provider: string, snapshot: string): string =>
+        `bbl::upstream::initialize_native_node_particle_set(${set}, ${provider}, ${snapshot})`,
+    sampleCpp: (provider: string): string =>
+        `bbl::upstream::sample_node_particle_emitter(${provider})`,
+    lifecycleCpp: (set: number, system: number, start: boolean): string =>
+        `bbl::upstream::${start ? "start" : "stop"}_native_node_particle_system(${set}, ${system})`,
+    animateCpp: (set: number, system: number, ratio: string): string =>
+        `bbl::upstream::animate_native_node_particle_system(${set}, ${system}, ${ratio})`,
+    scalarCpp: (
+        set: number,
+        system: number,
+        name: string,
+        value: string,
+    ): string =>
+        `bbl::upstream::set_native_node_particle_scalar(${set}, ${system}, "${name}", ${value})`,
+    /** A provider made in a recurring callback: its set has one native identity. */
+    providerOrder:
+        "A native emitter provider must be constructed before recurring frame callbacks; its set has one native identity.",
+    /** A provider after a generation-only `Math.random` override. */
+    providerAfterRandom:
+        "A native emitter provider cannot follow a generation-only Math.random override.",
+    /** A `Math.random` override in a program of both kinds of sets. */
+    randomSpan:
+        "A Math.random override cannot span native and generation-only particle systems.",
+    /** `Math.random = fn` (or the built-in generator back, `undefined`), which a native set draws from. */
+    randomOverrideCpp: (callback: string | undefined): string =>
+        `bbl::js::set_random_override(${callback ?? "bbl::js::Callback<double()>{}"})`,
+    /** A provider-backed build in a recurring callback. */
+    buildOrder:
+        "A provider-backed particle set must be built before recurring frame callbacks; each build needs its own native identity.",
+    bufferCpp: (
+        name: "alive" | "capacity",
+        set: number,
+        system: number,
+    ): string => `bbl::upstream::native_node_particle_${name}(${set}, ${system})`,
+} as const;
+
+
 export function frozenParticleBuffer(
     context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
     owner: BufferIdentity,
@@ -132,7 +177,11 @@ export function readFrozenParticleProperty(
         ) {
             return {
                 kind: "number",
-                cpp: `bbl::upstream::native_node_particle_${name}(${buffer.set}, ${buffer.system})`,
+                cpp: NATIVE_NODE_PARTICLES.bufferCpp(
+                    name,
+                    buffer.set,
+                    buffer.system,
+                ),
                 dataType: { kind: "number" },
             };
         }

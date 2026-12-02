@@ -1815,6 +1815,14 @@ class ProgramEmitter {
 
     /** A store to a handle-held object's property, as a statement; undefined for another store. */
     private engineStore(value: IrExpression, scope: Scope): string | undefined {
+        // A native node-particle system's scalar, named by its indices.
+        const particle =
+            value.kind === "assign" &&
+            this.engineProgram &&
+            this.engine(value.node, scope).nativeParticleStore(value, () =>
+                this.engineOperand(value.value, scope),
+            );
+        if (particle) return particle;
         if (
             value.kind !== "assign" ||
             value.target.kind !== "property" ||
@@ -2679,8 +2687,43 @@ class ProgramEmitter {
         );
         const engineLocal = this.engineProgram?.facts.engineLocal;
         // A realm application awaits its engine's start instead.
-        if (start < 0 || !engineLocal || this.engineProgram?.facts.realm)
+        if (!engineLocal || this.engineProgram?.facts.realm)
             return [...cells, ...spelled(block.statements)];
+        if (start < 0) {
+            const tried = this.startingTry(block, scope);
+            if (!tried) return [...cells, ...spelled(block.statements)];
+            // The entry's last statement, a `try` whose block runs
+            // `startEngine` at its top level: its finalizer a guard, run
+            // where the continuation ends, or where a throw leaves first.
+            const { statement, at } = tried;
+            const body = statement.body.statements;
+            const guard = this.temporary();
+            const completion = this.temporary();
+            const bodyCells = body.flatMap((each) =>
+                each.kind === "declare" && this.celled(each.local)
+                    ? [this.declaration(each.local, undefined)]
+                    : [],
+            );
+            return [
+                ...cells,
+                ...spelled(block.statements.slice(0, -1)),
+                `auto ${guard} = bbl::js::finally([&]() {`,
+                ...indent(this.block(statement.finalizer!, scope)),
+                "});",
+                ...bodyCells,
+                ...spelled(body.slice(0, at)),
+                startContinuationHead(
+                    this.engineReference(engineLocal, scope),
+                    "[&]",
+                ),
+                ...indent([
+                    `auto ${completion} = bbl::js::finally([&]() { ${guard}.run(); });`,
+                    ...spelled(body.slice(at + 1)),
+                ]),
+                "});",
+                ...spelled([body[at]!]),
+            ];
+        }
         // `startEngine` runs the frame loop: what follows it runs after the
         // first frame, registered before it (`startContinuationHead`). What
         // follows an enclosing block would run after the loop ends.
@@ -2736,6 +2779,54 @@ class ProgramEmitter {
             ...continuation(0),
             ...spelled([block.statements[start]!]),
         ];
+    }
+
+    /**
+     * An entry body whose last statement is a `try` with a finalizer and no
+     * handler, its block running `startEngine` at its top level, nothing
+     * after it yielding a frame, no `return` leaving it (a top-level `try`
+     * no `break` or `continue` leaves): the statement and where its block
+     * starts the engine; undefined for another block.
+     */
+    private startingTry(
+        block: IrBlock,
+        scope: Scope,
+    ):
+        | { readonly statement: IrStatement & { kind: "try" }; readonly at: number }
+        | undefined {
+        const starts = (each: IrStatement): boolean =>
+            each.kind === "expression" &&
+            engineCallName(each.value) === "startEngine";
+        const index = block.statements.findIndex(
+            (each) => each.kind === "try" && each.body.statements.some(starts),
+        );
+        const statement = block.statements[index];
+        if (
+            block !== scope.function.body ||
+            index !== block.statements.length - 1 ||
+            statement?.kind !== "try" ||
+            !statement.finalizer ||
+            statement.handler
+        )
+            return undefined;
+        const body = statement.body.statements;
+        const at = body.findIndex(starts);
+        let returns = false;
+        for (const each of [statement.body, statement.finalizer])
+            walker(
+                () => undefined,
+                (inner) => {
+                    if (inner.kind === "return") returns = true;
+                },
+            ).block(each);
+        if (returns || body.slice(at + 1).some(isFrameYieldStatement))
+            return refuse(
+                body[at]!.kind === "expression"
+                    ? body[at].value.node
+                    : scope.function.declaration,
+                "A startEngine inside a try whose block or finalizer returns, or yields a frame after it, is not spelled yet.",
+            );
+        return { statement, at };
     }
 
     private braced(lines: readonly string[]): string[] {

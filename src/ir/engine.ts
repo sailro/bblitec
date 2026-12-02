@@ -3237,7 +3237,7 @@ function builtDocument(fn: IrFunction): GenerationValue | undefined {
  * A function body that runs its statements and ends returning a value, no
  * other statement returning: the statements before, and the value.
  */
-function returnedLast(
+export function returnedLast(
     fn: IrFunction,
 ): { before: readonly IrStatement[]; returned: IrExpression } | undefined {
     const statements = fn.body.statements;
