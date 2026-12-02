@@ -140,6 +140,7 @@ import {
     vatBakeFieldCpp,
 } from "./intrinsics/vat.js";
 import {
+    SSAO_OUTPUT_TEXTURE,
     SSAO_RECORD_FIELDS,
     ssaoRecordCpp,
     ssaoRecordOf,
@@ -5718,16 +5719,13 @@ export class PropertyAccessLowerer {
                 ...engineCpp,
             };
         }
-        if (property === "outputTexture") {
-            // The pin's output target aliases the texture its last pass
-            // writes, which the backend resolves per frame.
+        if (property === "outputTexture")
             return {
                 kind: "render-texture",
-                cpp: `bbl::ssao_output_texture(${owner.cpp})`,
-                renderTextureSource: "task-output",
+                cpp: SSAO_OUTPUT_TEXTURE.cpp(owner.cpp),
+                ...SSAO_OUTPUT_TEXTURE.facts,
                 ...engineCpp,
             };
-        }
         if (property === "normalTexture") {
             // The task's normal input, or null: the attachment it holds.
             return {

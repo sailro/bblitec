@@ -5,6 +5,7 @@ import {
     renderTextureSamplerCpp,
     SCENE_SKELETON,
     sceneCameraAssignmentCpp,
+    taskGateStoreCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
@@ -172,10 +173,15 @@ export function gltfGroupFieldStore(
 /** A material family's property stored in its record (`materialRecordField`). */
 export interface MaterialRecordField {
     /** The families whose member the property is (`materialFieldHolds`). */
-    readonly family: "standard" | "pbr" | "standard-or-pbr";
+    readonly family: "standard" | "pbr" | "standard-or-pbr" | "any";
     readonly collection: "materials";
     /** The record field, or the pair a two-number value writes lane by lane. */
     readonly field: string | readonly [string, string];
+    /**
+     * The lane keeping the number the program stored, which its reads
+     * answer (`materialSourceStoreCpp`), beside the writer's field.
+     */
+    readonly source?: string;
     readonly value: "boolean" | "color3" | "number" | "number2";
     readonly invert: boolean;
     /** The width of a pair's lanes. */
@@ -183,12 +189,12 @@ export interface MaterialRecordField {
 }
 
 /**
- * A Standard or PBR material's property the program writes as one record
- * field holding a boolean, a colour or a number (`disableLighting`,
- * `emissiveColor`, `alpha`), or as a field pair holding two numbers
- * (`uvScale`), as the entry compiler's record-field assignment stores it;
- * undefined for any other, and for a number the record also keeps as the
- * program's own (`environmentIntensity`).
+ * A material's property the program writes as one record field holding
+ * a boolean, a colour or a number (`disableLighting`, `emissiveColor`,
+ * `alpha`), with the lane keeping the program's own number where the
+ * record has one (`environmentIntensity`), or as a field pair holding two
+ * numbers (`uvScale`), as the entry compiler's record-field assignment
+ * stores it; undefined for any other.
  */
 export function materialRecordField(
     property: string,
@@ -196,12 +202,7 @@ export function materialRecordField(
     const found = recordFieldAssignments.find(
         (each) => each.kind === "material" && each.property === property,
     );
-    if (
-        found?.kind !== "material" ||
-        found.materialFamily === "any" ||
-        found.source !== undefined ||
-        found.collection !== "materials"
-    )
+    if (found?.kind !== "material" || found.collection !== "materials")
         return undefined;
     const value =
         typeof found.field === "string"
@@ -222,7 +223,22 @@ export function materialRecordField(
               value,
               invert: found.invert === true,
               precision: found.scalarPrecision ?? "float",
+              ...(found.source !== undefined ? { source: found.source } : {}),
           };
+}
+
+/**
+ * A number stored in a material's field and the lane keeping the
+ * program's own (`MaterialRecordField.source`): the lane takes `value`,
+ * the field its float.
+ */
+export function materialSourceStoreCpp(
+    record: string,
+    field: string,
+    source: string,
+    value: string,
+): string {
+    return `${record}.${field} = static_cast<float>(*(${record}.${source} = ${value}));`;
 }
 
 /** A mesh's boolean property stored in its record (`meshRecordField`). */
@@ -1327,32 +1343,27 @@ function emitComputedKeyAssignment(
     expression: ts.BinaryExpression,
 ): boolean {
     const left = context.unwrap(expression.left);
-    if (
-        !ts.isElementAccessExpression(left) ||
-        !ts.isIdentifier(left.expression)
-    )
-        return false;
-    const owner = context.bindings.lookupOptional(left.expression);
-    if (!owner || ssaoRecordOf(owner) === undefined) return false;
-    const known = context.compileValue(left.argumentExpression).staticString;
-    if (known !== undefined)
+    if (!ts.isElementAccessExpression(left)) return false;
+    const owner = ts.isIdentifier(left.expression)
+        ? context.bindings.lookupOptional(left.expression)
+        : undefined;
+    const store = SSAO_COMPUTED_KEY_STORE.names(
+        { record: owner && ssaoRecordOf(owner), byName: owner !== undefined },
+        () => ({
+            known: context.compileValue(left.argumentExpression).staticString,
+            type: context.checker.getTypeAtLocation(left.argumentExpression),
+        }),
+        (message) => context.fail(left.argumentExpression, message),
+    );
+    if (!store || !owner) return false;
+    if (store.known)
         return emitNamedMemberAssignment(
             context,
             expression,
-            known,
+            store.names[0]!,
             left,
             owner,
         );
-    const type = context.checker.getTypeAtLocation(left.argumentExpression);
-    const names = unionMembers(type).map((member) =>
-        member.isStringLiteral() ? member.value : undefined,
-    );
-    if (names.length === 0 || names.some((name) => name === undefined)) {
-        return context.fail(
-            left.argumentExpression,
-            "A member written by a computed key needs a key of string-literal type.",
-        );
-    }
     const key = context.allocateTemporaryCppName("member_key");
     context.emit({
         kind: "declaration",
@@ -1365,14 +1376,13 @@ function emitComputedKeyAssignment(
     });
     context.enterRuntimeControlFlow();
     try {
-        // The names are distinct, so at most one arm runs.
-        for (const name of names) {
+        for (const name of store.names) {
             context.emit({
                 kind: "open",
-                code: `if (${key} == ${context.cppString(name!)}) {`,
+                code: `if (${SSAO_COMPUTED_KEY_STORE.armTest(key, name)}) {`,
             });
             context.increaseIndent();
-            emitNamedMemberAssignment(context, expression, name!, left, owner);
+            emitNamedMemberAssignment(context, expression, name, left, owner);
             context.decreaseIndent();
             context.emit({ kind: "close", code: "}" });
         }
@@ -3041,7 +3051,6 @@ import { surfaceResizeFunction } from "./surface-pixel-ratio.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { PINNED_ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
 import { unwrappedIdentifier } from "./syntax.js";
-import { unionMembers } from "./type-facts.js";
 import { ERROR_CLASS_FIELDS } from "./error-values.js";
 import {
     declaredIn,
@@ -3068,6 +3077,7 @@ import {
 import { compileRenderTextureValue } from "./intrinsics/engine-options.js";
 import {
     compileNormalInput,
+    SSAO_COMPUTED_KEY_STORE,
     ssaoRecordCpp,
     ssaoNormalAttachmentConflict,
     ssaoRecordOf,
@@ -3319,7 +3329,12 @@ function emitTargetPropertyAssignment(
         const gate = `bbl::js::Nullable<bool>(${context.dataLowerer.compileForSink(expression.right, { kind: "optional", inner: { kind: "boolean" } })})`;
         context.emit({
             kind: "expression",
-            code: `${recordAt(`${context.requireEngine(target, expression)}.frame_tasks`, target.cpp)}.${renderGate ? `render_enabled = ${gate}.value_or(true)` : `execution_enabled = ${gate}.to_optional()`};`,
+            code: taskGateStoreCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                renderGate ? "render" : "execution",
+                renderGate ? `${gate}.value_or(true)` : `${gate}.to_optional()`,
+            ),
         });
         return true;
     }
@@ -3563,8 +3578,9 @@ function emitTargetPropertyAssignment(
             // the lane and, at the writer's width, in its field.
             const lane = `${record}.${recordField.source}`;
             const field = recordField.field;
+            const source = recordField.source;
             const store = (value: string): string =>
-                `${record}.${field} = static_cast<float>(*(${lane} = ${value}));`;
+                materialSourceStoreCpp(record, field, source, value);
             if (operator === "=")
                 context.emit({
                     kind: "expression",
@@ -3733,11 +3749,11 @@ function emitTargetPropertyAssignment(
                         values,
                     ),
                 });
-                // The pin composes a PBR factor's presence.
-                if (property === "baseColorFactor")
-                    context.sceneManifest.recordPbrStateWrite(target, {
-                        baseColorFactor: true,
-                    });
+                recordMaterialColorArrayStore(
+                    context.sceneManifest,
+                    target,
+                    property,
+                );
                 return true;
             }
         }
@@ -5024,6 +5040,22 @@ export function pbrTextureSlotProp(property: string):
       }
     | undefined {
     return PBR_TEXTURE_SLOT_PROPS.get(property);
+}
+
+/**
+ * What a store of a material's colour array (`materialColorArray`) records
+ * of composition: the pin composes a PBR `baseColorFactor`'s presence.
+ */
+export function recordMaterialColorArrayStore(
+    sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
+    target: Pick<
+        Value,
+        "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
+    >,
+    property: string,
+): void {
+    if (property === "baseColorFactor")
+        sceneManifest.recordPbrStateWrite(target, { baseColorFactor: true });
 }
 
 /**

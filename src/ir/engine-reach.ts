@@ -43,6 +43,8 @@ import {
     decideSsaoTask,
     decideSsaoTemporal,
     recordScenePbrSsaoPlugin,
+    SSAO_COMPUTED_KEY_STORE,
+    SSAO_OUTPUT_TEXTURE,
     SSAO_RECORD_FIELDS,
     ssaoNormalAttachmentConflict,
     ssaoWriteRefusal,
@@ -219,6 +221,7 @@ import {
     processedAreaLightImageCpp,
     PROPERTY_GROUP_OPERATIONS,
     FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_TASK_BUILD,
     FRAME_GRAPH_CONTEXT_TASK_OPERATIONS,
     effectTaskRendererFeature,
     SCREEN_SPACE_TASK,
@@ -429,6 +432,8 @@ import {
     lightVectorAxis,
     pbrTextureSlotProp,
     recordPbrTextureSlotWrite,
+    materialColorArray,
+    recordMaterialColorArrayStore,
     runsForEveryRenderable,
 } from "../compiler/assignments.js";
 import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
@@ -453,7 +458,7 @@ import { decideCopyTask } from "../compiler/intrinsics/copy-task-options.js";
 import {
     decideGeometryRendererTask,
     geometryTaskTexture,
-    type GeometryTaskTexture,
+    type TaskTexture,
 } from "../compiler/intrinsics/geometry-task-options.js";
 import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
 import { reachThinInstanceGpuCulling } from "../compiler/intrinsics/mesh.js";
@@ -756,7 +761,7 @@ export interface EngineReach {
      * takes it (`EngineOperand.renderTexture`), as no program value holds
      * its native reference.
      */
-    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    readonly taskTextures: ReadonlyMap<IrExpression, TaskTexture>;
     /**
      * The render targets tasks publish (a pass's `outputTexture`), by the
      * read: their location over the engine and the task's handle.
@@ -780,6 +785,8 @@ export interface EngineReach {
      * node (`sceneNodeKinds`), which emission reads as that node's handle.
      */
     readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
+    readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -1033,6 +1040,8 @@ type Reached =
     | { readonly kind: "sprite-layer"; readonly depth: string }
     /** `createRenderTask`'s task: whether its target is proven single-sample. */
     | { readonly kind: "render-task"; readonly singleSample: boolean }
+    /** An effect render task's or a copy task's, which `buildFrameGraphTask` records again. */
+    | { readonly kind: "effect-task" | "copy-task" }
     /** A scene's `imageProcessing`. */
     | { readonly kind: "image-processing" }
     /** A node-particle graph, a set generation builds, its systems, one of them. */
@@ -1700,8 +1709,53 @@ function reachOnce(
         Reached,
         ReadonlySet<PbrLayerSetterName>
     >();
-    const taskTextures = new Map<IrExpression, GeometryTaskTexture>();
+    const taskTextures = new Map<IrExpression, TaskTexture>();
     const taskTargets = new Map<IrExpression, TaskTarget>();
+    const keyedStores = new Map<IrExpression, readonly KeyedStore[]>();
+    /**
+     * A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): one named store
+     * per name, each recorded as the property store it is, which emission
+     * selects by the key at run time (`keyedStores`). Undefined for another
+     * store, which emission refuses.
+     */
+    const keyedStore = (
+        value: IrExpression,
+    ): readonly KeyedStore[] | undefined => {
+        if (keyedStores.has(value)) return keyedStores.get(value);
+        if (
+            value.kind !== "assign" ||
+            value.operator !== undefined ||
+            value.target.kind !== "element" ||
+            (engineHandleKind(value.target.object.type) === undefined &&
+                pinnedResourceValueKind(value.target.object.type) === undefined)
+        )
+            return undefined;
+        const { object, index } = value.target;
+        const receiver = unview(object);
+        const store = SSAO_COMPUTED_KEY_STORE.names(
+            {
+                record: ssaoReachedRecord(runtimeValue(object))?.record,
+                byName: receiver.kind === "local",
+            },
+            () => {
+                const known = generationValue(index);
+                return {
+                    known: typeof known === "string" ? known : undefined,
+                    type: index.type,
+                };
+            },
+            (message) => refuse(index.node, message),
+        );
+        if (!store) return undefined;
+        const stores = store.names.map(
+            (name): KeyedStore => ({
+                ...value,
+                target: { kind: "property", object, name },
+            }),
+        );
+        keyedStores.set(value, stores);
+        return stores;
+    };
     let engineMsaaSamples: 1 | 4 | undefined;
     let engineCreation: EngineCreationOptions = {};
     /**
@@ -2316,16 +2370,20 @@ function reachOnce(
      */
     const taskTexture = (
         value: IrExpression,
-    ): GeometryTaskTexture | undefined => {
+    ): TaskTexture | undefined => {
         const read = unview(value);
         const owner =
             read.kind === "property" ? runtimeValue(read.object) : undefined;
         const texture =
-            read.kind === "property" && owner?.kind === "geometry-task"
-                ? geometryTaskTexture(owner.manifest, read.name, (message) =>
-                      refuse(read.node, message),
-                  )
-                : undefined;
+            read.kind !== "property"
+                ? undefined
+                : owner?.kind === "geometry-task"
+                  ? geometryTaskTexture(owner.manifest, read.name, (message) =>
+                        refuse(read.node, message),
+                    )
+                  : owner?.kind === "ssao-task" && read.name === "outputTexture"
+                    ? SSAO_OUTPUT_TEXTURE
+                    : undefined;
         if (texture) taskTextures.set(read, texture);
         return texture;
     };
@@ -6664,7 +6722,7 @@ function reachOnce(
                     false,
                     "An effect render task's clear colour generation does not know is not reached yet.",
                 );
-                return undefined;
+                return { kind: "effect-task" };
             }
             // A plane emission reads at run time could be null, which the
             // pin derives and a number conversion would not; an omitted
@@ -7811,7 +7869,17 @@ function reachOnce(
                         ),
                     );
                 });
-                return undefined;
+                return { kind: "copy-task" };
+            }
+            // A task of the kinds its record lowers (`FRAME_GRAPH_TASK_BUILD`).
+            case "buildFrameGraphTask": {
+                const kind = args[1]?.kind;
+                return kind === "render-task" ||
+                    kind === "effect-task" ||
+                    kind === "copy-task" ||
+                    kind === "ssao-task"
+                    ? undefined
+                    : refuse(call.node, FRAME_GRAPH_TASK_BUILD.refusal);
             }
             // A render task's depth is a geometry task's own, or a render
             // target's, its resolve target a render target
@@ -8219,6 +8287,12 @@ function reachOnce(
             });
             return;
         }
+        // A material's colour array, which emission spells: what the store
+        // changes of composition, as the entry compiler records it.
+        if (owner?.kind === "material" && materialColorArray(name)) {
+            recordMaterialColorArrayStore(sceneManifest, owner.value, name);
+            return;
+        }
         // A material's record field store: one family's member
         // (`materialRecordField`) on a material of that family, and what
         // the store changes of composition is recorded as the entry
@@ -8398,6 +8472,32 @@ function reachOnce(
                 slot: slotProp.slot,
                 view: true,
             });
+            return;
+        }
+        // A scene-code PBR material's ORM or base-colour slot written before
+        // its first build, as the entry compiler admits it
+        // (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
+        // whatever made it (`set_pbr_texture`); its presence composes nothing.
+        if (
+            owner?.kind === "material" &&
+            (slotProp?.slot === "orm" || slotProp?.slot === "base_color") &&
+            !owner.value.assetPbrMaterial &&
+            !owner.value.assetWholeMeshList &&
+            materialValueFamily(owner.value) === "pbr"
+        ) {
+            if (!plain || registered || started)
+                return refuse(
+                    node,
+                    `PBR ${name} requires a plain store before scene registration: the pin binds it when the material is first built.`,
+                );
+            if (value?.kind !== "texture")
+                return refuse(
+                    node,
+                    `A PBR ${name} the engine reach does not know as a texture is not reached yet.`,
+                );
+            reachFeature("material:pbr", node);
+            boundTextures.add(value);
+            storeSpellings.set(site, { kind: "pbr-texture", slot: slotProp.slot });
             return;
         }
         if (owner?.kind === "material" && slotProp) {
@@ -10453,6 +10553,28 @@ function reachOnce(
                           walkFilledElementOf(value.object));
             }
             case "assign": {
+                // Each name's store, its value reached once.
+                const keyed = keyedStore(value);
+                if (keyed) {
+                    let runs = false;
+                    walker((each) => {
+                        const called = programCallee(each);
+                        if (
+                            engineCallName(each) !== undefined ||
+                            (called && engineFunctions.running.has(called))
+                        )
+                            runs = true;
+                    }).expression(value.value);
+                    if (runs)
+                        refuse(
+                            value.node,
+                            "A store by a key of several names whose value runs engine operations is not reached yet.",
+                        );
+                    if (value.target.kind === "element")
+                        expression(value.target.index);
+                    for (const store of keyed) expression(store);
+                    return undefined;
+                }
                 reachMemberFeature(value);
                 assetRootWrite(value, true);
                 if (
@@ -11267,13 +11389,15 @@ function reachOnce(
     };
     /**
      * A local's truthiness the reach settles: one bound to a node-particle
-     * set, its systems or one of them, which a build made (`settledTest`).
+     * set, its systems or one of them, which a build made, or to a record
+     * an object literal made (`settledTest`).
      */
     const madeTruthiness: KnownTruthiness = (local) => {
         const reached = local.reassigned ? undefined : values.get(local);
         return reached?.kind === "particle-set" ||
             reached?.kind === "particle-systems" ||
-            reached?.kind === "particle-system"
+            reached?.kind === "particle-system" ||
+            reached?.kind === "record"
             ? true
             : undefined;
     };
@@ -12192,9 +12316,11 @@ function reachOnce(
                 ssaoRead(runtimeValue(value.object), value, value.name);
             const name = engineCallName(value);
             const fn = programCallee(value);
+            const keyed = keyedStore(value);
             if (name !== undefined) calls.push({ name, call: value });
             else if (fn && engineFunctions.running.has(fn))
                 calls.push({ call: value, fn });
+            else if (keyed) stores.push(...keyed);
             else if (
                 value.kind === "assign" &&
                 value.target.kind === "property" &&
@@ -12218,20 +12344,9 @@ function reachOnce(
         for (const { name, call } of calls)
             if (name !== undefined && !engineOperation(name))
                 reach(call, () => refuseUnknownOperation(name, call));
-        for (const { fn, call } of calls) {
-            // An asynchronous function running engine operations: what keeps it so.
-            const pending = fn && engineFunctions.pending.get(fn);
-            if (pending?.kind !== "await" || refused.has(call)) continue;
-            reach(call, () => {
-                const awaited = engineCallName(pending.value);
-                if (awaited !== undefined && !engineOperation(awaited))
-                    refuseUnknownOperation(awaited, pending.value);
-                refuse(
-                    pending.node,
-                    "An await of something other than an engine operation the runtime completes before it returns, in a function running engine operations, is not reached yet.",
-                );
-            });
-        }
+        // An asynchronous function's continuation runs later, which out of
+        // run order changes nothing: each operation is reached once, at a
+        // time generation does not know.
         for (const { name, call, fn } of calls) {
             if (refused.has(call)) continue;
             reach(call, () => {
@@ -12948,6 +13063,7 @@ function reachOnce(
             ...consumedOptions,
         ]),
         nodeParameterKinds,
+        keyedStores,
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -13995,6 +14111,12 @@ function postProcessTextures(name: string): readonly string[] {
  * it (`TaskDescriptor`): a value it does not know refuses where the pass
  * composition takes it.
  */
+/** One name's store of a store by a key of several names (`EngineReach.keyedStores`). */
+export type KeyedStore = IrExpression & {
+    readonly kind: "assign";
+    readonly target: IrPlace & { readonly kind: "property" };
+};
+
 /**
  * Whether a member may be an SSAO record's setting or a task's normal
  * input, by its object's type: one the reach records and spells wherever
@@ -15693,6 +15815,7 @@ const MATERIAL_FAMILY_NAMES = {
     standard: "Standard",
     pbr: "PBR",
     "standard-or-pbr": "Standard or PBR",
+    any: "any",
 } as const;
 
 /** A material's record fields whose stores composition records (`recordMaterialFieldStore`). */
