@@ -18,6 +18,9 @@
 #if BBLITE_WORKERS
 #include <bblite/pal_async_engine.hpp>
 #endif
+#if BBLITE_PHYSICS_VIEWER
+#include <bblite/pal_physics_debug.hpp>
+#endif
 #if BBLITE_HAS_AUDIO
 #include <bblite/pal_audio.hpp>
 #endif
@@ -513,6 +516,9 @@ static pal::Iteration<int> run_engine_iterations(Engine& engine) {
 #endif
 
 void pal::run_engine(Engine& engine) {
+#if BBLITE_PHYSICS_VIEWER
+    complete_construction();
+#endif
     require_runtime_execution("renderer or input execution");
 #if BBLITE_WORKERS
     static_cast<void>(engine);

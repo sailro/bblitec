@@ -496,6 +496,7 @@ import { PlatformCalls } from "./compiler/platform-calls.js";
 import { emitSharedCell } from "./compiler/shared-cells.js";
 import { UiProjection } from "./compiler/ui-projection.js";
 import { surfaceCanvasBindingCpp } from "./compiler/host-ui.js";
+import { PHYSICS_DEBUG_EXTRACTION_REFUSAL } from "./compiler/physics-viewer-material.js";
 
 export type {
     CompileAsset,
@@ -12462,9 +12463,7 @@ class Compiler implements LoweringServices {
                 this.presentationHostCpp ||
                 this.engineLifecycle.engineStartMark.indentLevel !== 2
             ) {
-                this.failAtFile(
-                    "Physics debug geometry extraction requires one top-level startEngine after the admitted construction graph.",
-                );
+                this.failAtFile(PHYSICS_DEBUG_EXTRACTION_REFUSAL);
             }
             physicsDebugConstructionBody = this.body
                 .slice(0, this.engineLifecycle.engineStartMark.index)
