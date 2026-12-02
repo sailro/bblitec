@@ -21,6 +21,10 @@ import {
     uiSetDeclaredAttributeCpp,
     uiSetInnerRmlCpp,
     uiSetTextCpp,
+    uiSetTabIndexCpp,
+    uiTabIndexCpp,
+    uiTabIndexStoreRefusal,
+    UI_CANVAS_TAB_INDEX,
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
 import {
@@ -42,7 +46,7 @@ import {
     uiSetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
-import { stringLiteral } from "../cpp-literals.js";
+import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
@@ -281,6 +285,15 @@ export function uiElementRead(
         return {
             cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
             primitive: "string",
+        };
+    // A canvas's tabIndex is its own, as the entry compiler reads it.
+    if (view === "element" && name === "tabIndex")
+        return {
+            cpp:
+                declaredTag(object) === "canvas"
+                    ? doubleLiteral(UI_CANVAS_TAB_INDEX)
+                    : uiTabIndexCpp(engine, object.cpp),
+            primitive: "number",
         };
     // A tree read (`parentNode`): the element, or null.
     const tree =
@@ -556,6 +569,25 @@ export function uiElementWrite(store: UiElementStore): string | false {
         if (createdTag(object) !== undefined)
             refused("A created form control's value is not spelled yet.");
         return `${uiSetFormValueCpp(engine, object.cpp, text())};`;
+    }
+    // A tabIndex, as the entry compiler stores it: a canvas keeps its own.
+    if (view === "element" && name === "tabIndex") {
+        const canvas = declaredTag(object) === "canvas";
+        const refusal = uiTabIndexStoreRefusal(
+            canvas,
+            written.kind === "constant" && typeof written.value === "number"
+                ? written.value
+                : undefined,
+        );
+        if (refusal) refused(refusal);
+        const order =
+            value.asNumber?.() ??
+            refused(
+                "A store of a value not held as a number to the DOM property tabIndex is not spelled yet.",
+            );
+        return canvas
+            ? `static_cast<void>(${order});`
+            : `${uiSetTabIndexCpp(engine, object.cpp, order)};`;
     }
     if (name === "innerHTML" && store.authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, store.authored, text);

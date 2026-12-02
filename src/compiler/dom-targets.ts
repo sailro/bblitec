@@ -7,6 +7,7 @@ import { documentEngine } from "./window-events.js";
 import { declaredInDomLibrary, declaredSymbol } from "./symbols.js";
 import { inheritsFrom } from "./type-facts.js";
 import { isDomElementType } from "./data-types/dom-handles.js";
+import { UI_CANVAS_TAB_INDEX } from "./ui-operations.js";
 
 /**
  * Whether a type is members picked from DOM element interfaces
@@ -354,6 +355,6 @@ export function isCanvasSurfaceWrite(
     return (
         left.name.text === "tabIndex" &&
         ts.isNumericLiteral(right) &&
-        Number(right.text) === 0
+        Number(right.text) === UI_CANVAS_TAB_INDEX
     );
 }

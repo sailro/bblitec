@@ -25,6 +25,8 @@ import {
     uiDocumentRootCpp,
     uiFormValueCpp,
     uiSelectedCpp,
+    uiTabIndexCpp,
+    UI_CANVAS_TAB_INDEX,
 } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
@@ -3530,15 +3532,17 @@ export class PropertyAccessLowerer {
                     freshData: true,
                 };
             if (property === "tabIndex") {
-                // Native keyboard input targets the always-focusable SDL surface.
                 if (
                     owner.uiTag === "canvas" ||
                     this.declaresCanvas(ownerExpression)
                 )
-                    return numberConstantValue(0);
+                    return numberConstantValue(UI_CANVAS_TAB_INDEX);
                 return {
                     kind: "number",
-                    cpp: `bbl::ui_tab_index(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
+                    cpp: uiTabIndexCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                    ),
                     dataType: { kind: "number" },
                     impure: true,
                 };

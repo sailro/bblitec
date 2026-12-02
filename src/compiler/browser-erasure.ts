@@ -7,6 +7,7 @@ import { hostAccessorValue } from "./host-globals.js";
 import { windowViewportDimension } from "./canvas.js";
 import { gpuValue } from "./gpu-value.js";
 import { PERFORMANCE_TIME_ORIGIN_CPP } from "./clocks.js";
+import { UI_CANVAS_TAB_INDEX } from "./ui-operations.js";
 import {
     emissionArray,
     EmissionSet,
@@ -2086,7 +2087,7 @@ export class BrowserErasure {
         ) {
             // Native keyboard events target the SDL surface directly. Treat
             // that surface as the focusable canvas the entry page establishes.
-            return { kind: "number", value: 0 };
+            return { kind: "number", value: UI_CANVAS_TAB_INDEX };
         }
         if (ts.isPrefixUnaryExpression(unwrapped)) {
             const operand = this.browserValueOf(unwrapped.operand);

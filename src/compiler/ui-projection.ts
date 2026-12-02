@@ -37,6 +37,8 @@ import {
     uiSetTextCpp,
     uiCanvasSizeWriteCpp,
     uiPrimaryCanvasCpp,
+    uiSetTabIndexCpp,
+    uiTabIndexStoreRefusal,
     UPDATE_WINDOW_DOCUMENT_CPP,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "./ui-operations.js";
@@ -3967,34 +3969,26 @@ export class UiProjection {
             return;
         }
         if (property === "tabIndex") {
-            if (
-                element.uiCanvas ||
+            const canvas =
+                element.uiCanvas === true ||
                 element.uiTag === "canvas" ||
-                this.context.isCanvasElement(receiver)
-            )
-                this.context.fail(
-                    site,
-                    "A native canvas keeps tabIndex 0: keyboard focus targets the SDL surface.",
-                );
-            const pinned = pinDetached(
-                this.context,
-                element,
-                "tab_index_receiver",
-                receiver,
-            );
+                this.context.isCanvasElement(receiver);
+            const pinned = canvas
+                ? undefined
+                : pinDetached(
+                      this.context,
+                      element,
+                      "tab_index_receiver",
+                      receiver,
+                  );
             const order = this.assignedValue(assigned);
-            if (
-                order.staticNumber !== undefined &&
-                order.staticNumber > 0 &&
-                order.staticNumber < 2 ** 31
-            )
-                this.context.fail(
-                    assigned.site,
-                    "Positive tabIndex values are not supported: native sequential focus navigation follows tree order.",
-                );
+            const refusal = uiTabIndexStoreRefusal(canvas, order.staticNumber);
+            if (refusal)
+                this.context.fail(canvas ? site : assigned.site, refusal);
+            if (!pinned) return;
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_tab_index(${this.context.requireEngine(pinned, site)}, ${pinned.cpp}, ${this.context.dataLowerer.compileKnownValueForSink(order, { kind: "number" }, assigned.site)});`,
+                code: `${uiSetTabIndexCpp(this.context.requireEngine(pinned, site), pinned.cpp, this.context.dataLowerer.compileKnownValueForSink(order, { kind: "number" }, assigned.site))};`,
             });
             return;
         }

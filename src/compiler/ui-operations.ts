@@ -46,6 +46,46 @@ export function uiRemoveAttributeCpp(
     return `bbl::ui_remove_attribute(${engine}, ${element}, ${name})`;
 }
 
+/**
+ * A native canvas's tabIndex: keyboard input targets the always-focusable
+ * SDL surface.
+ */
+export const UI_CANVAS_TAB_INDEX = 0;
+
+/** `element.tabIndex` of an element other than a canvas (`UI_CANVAS_TAB_INDEX`). */
+export function uiTabIndexCpp(engine: string, element: string): string {
+    return `bbl::ui_tab_index(${engine}, ${element})`;
+}
+
+/** `element.tabIndex = order`, `order` held as a number. */
+export function uiSetTabIndexCpp(
+    engine: string,
+    element: string,
+    order: string,
+): string {
+    return `bbl::ui_set_tab_index(${engine}, ${element}, ${order})`;
+}
+
+/**
+ * Why a store to an element's tabIndex refuses (`known` its value where
+ * generation knows it), or undefined: a canvas keeps its own
+ * (`UI_CANVAS_TAB_INDEX`), which a store of it leaves, storing nothing;
+ * native sequential focus navigation follows tree order, which a positive
+ * one would change.
+ */
+export function uiTabIndexStoreRefusal(
+    canvas: boolean,
+    known: number | undefined,
+): string | undefined {
+    if (canvas)
+        return known === UI_CANVAS_TAB_INDEX
+            ? undefined
+            : "A native canvas keeps tabIndex 0: keyboard focus targets the SDL surface.";
+    return known !== undefined && known > 0 && known < 2 ** 31
+        ? "Positive tabIndex values are not supported: native sequential focus navigation follows tree order."
+        : undefined;
+}
+
 /** `parent.replaceChildren()`: every child removed. */
 export function uiReplaceChildrenCpp(engine: string, parent: string): string {
     return `bbl::ui_replace_children(${engine}, ${parent})`;

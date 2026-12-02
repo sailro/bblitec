@@ -528,7 +528,7 @@ test("groups an element property the IR does not spell as browser work", () => {
     try {
         compileIrSource(
             engineProgram(`    const label = document.createElement("span");
-    label.tabIndex = 2;`),
+    label.scrollTop = 2;`),
             { fileName: "dom-property.ts" },
             "collect",
         );
@@ -543,11 +543,45 @@ test("groups an element property the IR does not spell as browser work", () => {
         inventory.report().classes.map((each) => [each.construct, each.group]),
         [
             [
-                "A store to the DOM property tabIndex of an element is not spelled yet.",
+                "A store to the DOM property scrollTop of an element is not spelled yet.",
                 "browser/DOM",
             ],
         ],
     );
+});
+
+test("stores and reads an element's tabIndex as the entry compiler does, a canvas keeping its own", () => {
+    const { cpp } = compileIrSource(
+        engineProgram(`    const label = document.createElement("span");
+    label.tabIndex = -1;
+    const pad = document.createElement("canvas");
+    pad.tabIndex = 0;
+    console.log(label.tabIndex, pad.tabIndex);`),
+        { fileName: "dom-tab-index.ts" },
+    );
+    assert.match(cpp, /bbl::ui_set_tab_index\([^;]*label[^;]*\);/);
+    assert.doesNotMatch(cpp, /bbl::ui_set_tab_index\([^;]*pad/);
+    assert.match(cpp, /bbl::ui_tab_index\([^;]*label/);
+    assert.doesNotMatch(cpp, /bbl::ui_tab_index\([^;]*pad/);
+    for (const [body, message] of [
+        [
+            'const pad = document.createElement("canvas");\n    pad.tabIndex = 1;',
+            "A native canvas keeps tabIndex 0: keyboard focus targets the SDL surface.",
+        ],
+        [
+            'const label = document.createElement("span");\n    label.tabIndex = 3;',
+            "Positive tabIndex values are not supported: native sequential focus navigation follows tree order.",
+        ],
+    ] as const)
+        assert.throws(
+            () =>
+                compileIrSource(engineProgram(`    ${body}`), {
+                    fileName: "dom-tab-index.ts",
+                }),
+            (error: unknown) =>
+                error instanceof IrRefusal && error.message.endsWith(message),
+            body,
+        );
 });
 
 test("writes an element's text and the string attributes it reflects through the entry compiler's UI operations", () => {
