@@ -1451,36 +1451,55 @@ function eventReadingListener(
  * `custom_event_value`), as the entry compiler's window listeners read it.
  */
 function windowListenerRows(): [string, Speller][] {
-    const add: Speller = (call, spelling) => {
+    // A listener of a named DOM family on the window, added or removed as
+    // an element's is; undefined for another type.
+    const domChange = (
+        call: Parameters<Speller>[0],
+        spelling: IntrinsicSpelling,
+        removing: boolean,
+    ): ReturnType<Speller> | undefined => {
         const named = call.arguments[0]?.constant?.value;
         const domFamily =
             typeof named === "string"
                 ? windowDomListenerFamily(named)
                 : undefined;
-        if (domFamily) {
-            const [, listener, options] = plainArguments(call, spelling, 2, 3);
-            const engine =
-                spelling.engine() ??
-                spelling.refuse(
-                    "A DOM operation in a program without its engine is not spelled yet.",
-                );
-            const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(named as string)}`;
-            const change = domListenerOnCpp(
-                domFamily,
-                prefix,
-                "bbl::ir::listener_identity(listener)",
-                listenerCallback(domFamily, listener, false, spelling),
-                knownListenerOptions(
-                    options,
-                    `bbl::dom_listener_passive_default(${prefix})`,
-                    (message) => spelling.refuse(message),
-                ),
+        if (!domFamily) return undefined;
+        const [, listener, options] = plainArguments(call, spelling, 2, 3);
+        const engine =
+            spelling.engine() ??
+            spelling.refuse(
+                "A DOM operation in a program without its engine is not spelled yet.",
             );
-            return {
-                cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${change}); }(${spelling.convert(listener!, "value")})`,
-                held: "void",
-            };
-        }
+        const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(named as string)}`;
+        const identity = "bbl::ir::listener_identity(listener)";
+        const flags = knownListenerOptions(
+            options,
+            `bbl::dom_listener_passive_default(${prefix})`,
+            (message) => spelling.refuse(message),
+        );
+        // A removal's listener is a program function too, its identity.
+        const callback = listenerCallback(
+            domFamily,
+            listener,
+            removing,
+            spelling,
+        );
+        const change = removing
+            ? domListenerOffCpp(domFamily, prefix, identity, flags.capture)
+            : domListenerOnCpp(domFamily, prefix, identity, callback, flags);
+        return {
+            cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${change}); }(${spelling.convert(listener!, "value")})`,
+            held: "void",
+        };
+    };
+    const remove: Speller = (call, spelling) =>
+        domChange(call, spelling, true) ??
+        spelling.refuse(
+            "A window listener's removal other than of a DOM listener family's is not spelled yet.",
+        );
+    const add: Speller = (call, spelling) => {
+        const dom = domChange(call, spelling, false);
+        if (dom) return dom;
         if (
             call.arguments.length !== 2 ||
             call.arguments.some((argument) => argument.spread)
@@ -1542,7 +1561,10 @@ function windowListenerRows(): [string, Speller][] {
             held: "void",
         };
     };
-    return [["addEventListener", add]];
+    return [
+        ["addEventListener", add],
+        ["removeEventListener", remove],
+    ];
 }
 
 /**

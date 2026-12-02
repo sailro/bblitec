@@ -6,6 +6,7 @@ import { requireObservedPromise } from "./promise-observations.js";
 import { compileGpuAdapterCall } from "./gpu-adapter.js";
 import { hostAccessorValue } from "./host-globals.js";
 import { windowViewportValue } from "./canvas.js";
+import { PARTICLE_2D_BRIDGE_REFUSALS } from "./intrinsics/particle.js";
 import { mayCompileDataMethodCall } from "./data-methods.js";
 import { compileBoundCollectionMethod } from "./collection-functions.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
@@ -5782,8 +5783,7 @@ export class ExpressionLowerer {
             ) {
                 this.context.fail(
                     unwrapped.argumentExpression,
-                    "A pure-2D binding's bridges are indexed by a static " +
-                        "non-negative integer.",
+                    PARTICLE_2D_BRIDGE_REFUSALS.index,
                 );
             }
             return {

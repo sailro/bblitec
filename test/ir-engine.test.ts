@@ -10673,6 +10673,49 @@ main().catch(console.error);
     );
 });
 
+test("binds a live node-particle set to a 2D renderer, its bridge's origin and live count spelled by request", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2D, registerSpriteRenderer, startEngine } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const buildScene = createSceneContext(engine);
+    let set;
+    try {
+        set = await buildNodeParticleSet(engine, buildScene, parseNodeParticleSource(GRAPH));
+    } finally {
+        console.log("built");
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    const binding = registerNodeParticleSet2D(renderer, set, { pixelsPerUnit: 190, layer: { order: 1 } });
+    const bridge = binding.bridges[0]!;
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+    let x = 0;
+    const tick = (): void => {
+        x += 1;
+        bridge.originPx[0] = x;
+        bridge.originPx[1] = 2 * x;
+        console.log(bridge.system.buffer.alive);
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-particles-live-2d.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\(/);
+    assert.match(cpp, /bbl::upstream::set_node_particle_2d_origin\(0, 0, 0, /);
+    assert.match(cpp, /bbl::upstream::set_node_particle_2d_origin\(0, 0, 1, /);
+    assert.match(cpp, /bbl::upstream::node_particle_2d_alive\(0, 0\)/);
+    // The live set draws from the seeded JS generator; no binding or bridge reaches the run.
+    assert.match(cpp, /bbl::js::seed_random\(1u\);/);
+    assert.doesNotMatch(cpp, /bridges|originPx/);
+    assert.equal(manifest.adaptations.some((each) => each.id === "deterministic-seeded-random"), true);
+});
+
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
     const source = (
         after: string,
@@ -11387,20 +11430,29 @@ main().catch(console.error);
             ),
         /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
     );
-    // An engine object passed where the parameter's type names none, read
-    // there: emission spells its properties by its type, so it refuses.
+    // A parameter whose type names no engine object, every call passing it
+    // a camera: read as that camera, through the engine. Passed a plain
+    // object too, it refuses: emission spells an engine object's
+    // properties by its type.
+    const posed = (calls: string) =>
+        program(`function install(step: number): () => void { return () => { frames += step; }; }
+interface Pose { alpha: number }
+function poseAlpha(pose: Pose): number { return pose.alpha; }`)
+            .replace(
+                "    await registerScene(scene);",
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    ${calls}\n    await registerScene(scene);`,
+            )
+            .replace("import { createEngine,", "import { createArcRotateCamera, createEngine,");
+    const { cpp: camera } = compileIrSource(posed("frames += poseAlpha(camera);"), {
+        fileName: "structural-camera-parameter.ts",
+    });
+    assert.match(camera, /bbl::ir::unbox_engine<bbl::CameraHandle>\([^;]*"a camera"\)\)\.alpha/);
     assert.throws(
         () =>
-            compileIrSource(
-                program(`function install(step: number): () => void { return () => { frames += step; }; }
-interface Pose { alpha: number }
-function poseAlpha(pose: Pose): number { return pose.alpha; }`).replace(
-                    "    await registerScene(scene);",
-                    "    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    frames += poseAlpha(camera);\n    await registerScene(scene);",
-                ).replace("import { createEngine,", "import { createArcRotateCamera, createEngine,"),
-                { fileName: "structural-camera-parameter.ts" },
-            ),
-        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet/,
+            compileIrSource(posed("frames += poseAlpha(camera) + poseAlpha({ alpha: 1 });"), {
+                fileName: "structural-mixed-parameter.ts",
+            }),
+        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too/,
     );
 });
 
@@ -13246,6 +13298,33 @@ panel(${stack});
             ),
         /An innerHTML store of markup generation does not know, or of more than 32 markups it knows, is not reached yet/,
     );
+});
+
+test("knows the markups a loop over a record literal's elements stores, their fields joined arrays", () => {
+    const { cpp } = compileIrSource(
+        `const ICON_A = ["<div>", "a", "</div>"].join("");
+const ICON_B = ["<span>", "b", "</span>"].join("");
+const TOOLS: readonly { readonly key: string; readonly icon: string }[] = [
+    { key: "1", icon: ICON_A },
+    { key: "2", icon: ICON_B },
+];
+const root = document.createElement("div");
+for (const tool of TOOLS) {
+    const button = document.createElement("button");
+    button.innerHTML = tool.icon + \`<span class="key">\${tool.key}</span>\`;
+    root.appendChild(button);
+}
+document.body.append(root);
+`,
+        { fileName: "markup-loop.ts" },
+    );
+    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
+        (match) => match[1]!.replace(/\\"/g, '"'),
+    );
+    // Each element's markup, within the superset of each field's strings.
+    assert.ok(arms.includes('<div>a</div><span class="key">1</span>'), arms.join("\n"));
+    assert.ok(arms.includes('<span>b</span><span class="key">2</span>'), arms.join("\n"));
+    assert.equal(arms.length, 4);
 });
 
 test("creates SVG elements of the tags a parameter passes, stores cssText by its known strings, and replaces children", () => {

@@ -3,6 +3,7 @@ import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
 import { projectCompileResult } from "../compiler/compile-result.js";
 import {
+    JS_RANDOM_SEED_CPP,
     meshProfileFallbackCpp,
     renderMainIncludes,
     standaloneMainCpp,
@@ -54,6 +55,7 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
+    type EngineReach,
     type KeyedStore,
     type StoreSpelling,
     type TaskTarget,
@@ -120,9 +122,16 @@ export interface IrCompilation {
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
+    /** The parameters every call passes one kind of engine object (`EngineReach.passedHandleParameters`). */
+    readonly passedHandleParameters: EngineReach["passedHandleParameters"];
     /** The stores by a key of several names (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Whether a live pure-2D binding draws from the seeded JS generator (`EngineReach.jsRandomReached`). */
+    readonly jsRandomReached: boolean;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
     /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
@@ -314,7 +323,9 @@ function lowerIr(
         pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
         nodeParameterKinds: reach.nodeParameterKinds,
+        passedHandleParameters: reach.passedHandleParameters,
         keyedStores: reach.keyedStores,
+        jsRandomReached: reach.jsRandomReached,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
         screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
@@ -501,6 +512,7 @@ function engineOriginated(
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         nativeParticleStore: (site, value) =>
             engine(() => emission.nativeParticleStore(site, value)),
+        wholeRead: (site) => engine(() => emission.wholeRead(site)),
         valueMethod: (object, method, args, node) =>
             engine(() => emission.valueMethod(object, method, args, node)),
         partsTexture: (part, node) =>
@@ -568,6 +580,7 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         nodeParameterKinds: lowered.nodeParameterKinds,
+        passedHandleParameters: lowered.passedHandleParameters,
         keyedStores: lowered.keyedStores,
         native,
         // A realm's document is made before its entry runs (`realmBody`).
@@ -619,7 +632,7 @@ function engineProgram(
                     ...includes,
                     jsDataReached: false,
                     imageDecodeReached: false,
-                    jsRandomReached: false,
+                    jsRandomReached: lowered.jsRandomReached,
                     throwReached: false,
                     postProcessCompositeCount:
                         lowered.postProcessCompositeCount,
@@ -696,8 +709,12 @@ function engineProgram(
             ].join("\n"),
             // A realm application runs its entry as the window realm's
             // initialization, on the realm's loop.
-            main: (entry) =>
-                lowered.facts.realm
+            main: (unseeded) => {
+                // A program drawing from the JS generator starts it seeded.
+                const entry = lowered.jsRandomReached
+                    ? `${JS_RANDOM_SEED_CPP}\n${unseeded}`
+                    : unseeded;
+                return lowered.facts.realm
                     ? windowApplicationMainCpp({
                           body: realmBody(lowered.hostUi, entry),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
@@ -709,7 +726,8 @@ function engineProgram(
                       })
                     : features.includes("physics:viewer")
                       ? `${physicsDebugExtractionCpp(entry)}${standaloneMainCpp({ body: entry, extraction: true })}`
-                      : standaloneMainCpp({ body: entry }),
+                      : standaloneMainCpp({ body: entry });
+            },
         },
     };
 }

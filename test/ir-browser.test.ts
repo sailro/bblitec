@@ -376,6 +376,27 @@ test("calls a keyboard or touch listener reading its event with its record, and 
             file,
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A listener a field holds, each class's own: every store of the field
+    // on its class one closure, removed as itself.
+    const held = compileIrSource(
+        engineProgram(`    class Keys {
+        private readonly onKey: (e: KeyboardEvent) => void;
+        constructor() {
+            this.onKey = (e: KeyboardEvent): void => { console.log(e.key); };
+            window.addEventListener("keydown", this.onKey);
+        }
+        dispose(): void { window.removeEventListener("keydown", this.onKey); }
+    }
+    class Other {
+        private readonly onKey = (): void => { console.log("other"); };
+        constructor() { window.addEventListener("keyup", this.onKey); }
+    }
+    new Keys().dispose();
+    void new Other();`),
+        { fileName: "dom-field-listener.ts" },
+    );
+    assert.match(held.cpp, /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, /);
+    assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
     for (const [type, listener, message] of [
         [
             "keydown",
@@ -499,6 +520,38 @@ document.body.append(button);
             error instanceof IrRefusal &&
             error.message.endsWith(
                 "A DOM listener other than a program function declaring at most its event is not spelled yet.",
+            ),
+    );
+    // A field every store of which creates a <style> element, or clears it.
+    const palette = (other: string) => `class Palette {
+    private sheet: HTMLStyleElement | null = null;
+    build(): void {
+        this.sheet = document.createElement("style");
+        this.sheet.textContent = \`.toggle { color: #102030; }\`;
+        document.head.append(this.sheet);
+    }
+    dispose(): void {
+        this.sheet?.remove();
+        this.sheet = null;
+    }
+}
+${other}
+const palette = new Palette();
+palette.build();
+`;
+    const field = compileIrSource(palette(""), { fileName: "dom-sheet-field.ts" });
+    assert.match(field.cpp, /bbl::ui_add_class_style\([^;]*, "toggle", "color:#102030;"\);/);
+    assert.throws(
+        () =>
+            compileIrSource(
+                palette(`class Other { sheet = document.createElement("div"); }
+void new Other();`),
+                { fileName: "dom-sheet-field-mixed.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof IrRefusal &&
+            error.message.endsWith(
+                "A created <style> element held other than in a local from its creation is not reached yet.",
             ),
     );
     // A function a local holds listens as itself.

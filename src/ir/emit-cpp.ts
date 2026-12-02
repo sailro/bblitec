@@ -79,7 +79,11 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
-import { containerLiteralEntity, type KeyedStore } from "./engine-reach.js";
+import {
+    containerLiteralEntity,
+    type EngineReach,
+    type KeyedStore,
+} from "./engine-reach.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
@@ -138,6 +142,8 @@ export interface EngineProgram {
     readonly facts: EngineFacts;
     /** The functions only generation runs (`absorbedFunctions`): not spelled. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The parameters every call passes one kind of engine object (`EngineReach.passedHandleParameters`): read as that object. */
+    readonly passedHandleParameters: EngineReach["passedHandleParameters"];
     /** The scene-node parameters every call passes one kind of node (`EngineReach.nodeParameterKinds`): read as that node's handle. */
     readonly nodeParameterKinds: ReadonlyMap<
         IrLocal,
@@ -1659,6 +1665,10 @@ class ProgramEmitter {
             handleOf(held(this.storage.representation(expression))) ??
             handleOf(held(this.storage.representation(read))) ??
             element(expression) ??
+            // A parameter every call passes one kind of engine object.
+            (read.kind === "local"
+                ? this.engineProgram?.passedHandleParameters.get(read.local)
+                : undefined) ??
             engineHandleKind(expression.type) ??
             engineHandleKind(read.type) ??
             // An element's view: its class list, style or dataset.
@@ -3837,6 +3847,16 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                // A read the engine reach spelled whole, its object unread.
+                const whole =
+                    this.engineProgram &&
+                    this.engine(node, scope).wholeRead(expression);
+                if (whole)
+                    return this.engineResult(
+                        whole,
+                        held(this.storage.representation(expression)),
+                        node,
+                    );
                 const surface = this.surfaceCanvasRead(expression, scope);
                 if (surface) return surface;
                 // A lane's component of an engine object (`mesh.position.y`).
@@ -6269,7 +6289,8 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
-            const called = argument && callbackFunction(argument.value);
+            const called =
+                argument && callbackFunction(argument.value, this.program);
             const eventUse =
                 called?.parameters.length === 1
                     ? eventParameterUse(called, this.program.functions)

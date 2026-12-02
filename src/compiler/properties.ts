@@ -124,6 +124,7 @@ import {
 import { fullscreenElementValue } from "./fullscreen.js";
 import { eventTargetCpp } from "./dom-targets.js";
 import { readCharacterProperty } from "./intrinsics/character-controller.js";
+import { particleSprite2DAliveCpp } from "./intrinsics/particle.js";
 import { readPhysicsProperty } from "./physics-surface.js";
 import { geometryTaskTexture } from "./intrinsics/geometry-task-options.js";
 import {
@@ -5262,10 +5263,10 @@ export class PropertyAccessLowerer {
         ) {
             return {
                 kind: "number",
-                cpp:
-                    "bbl::upstream::node_particle_2d_alive(" +
-                    `${owner.nodeParticleRequestIndex!}, ` +
-                    `${owner.nodeParticleBridgeIndex!})`,
+                cpp: particleSprite2DAliveCpp(
+                    owner.nodeParticleRequestIndex!,
+                    owner.nodeParticleBridgeIndex!,
+                ),
                 dataType: { kind: "number" },
             };
         }
