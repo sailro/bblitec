@@ -23,6 +23,22 @@ import {
 import { mathConstantAccess } from "../compiler/math-intrinsics.js";
 import { numberConstant } from "../compiler/number-intrinsics.js";
 import { isProgramSourceFile } from "../compiler/program.js";
+import {
+    pinnedProgramExportNames,
+    pinnedProgramSources,
+} from "../pinned-program-sources.js";
+
+/**
+ * A file the frontend lowers: a program source, or a pinned or vendored
+ * module compiling as program code (`pinned-program-sources.ts`).
+ */
+function loweredSourceFile(file: ts.SourceFile): boolean {
+    return (
+        !file.isDeclarationFile &&
+        (isProgramSourceFile(file) ||
+            pinnedProgramSources().module(file.fileName) !== undefined)
+    );
+}
 import { sharedUpstreamStore } from "../upstream-source.js";
 import { arrayElementType } from "../compiler/type-facts.js";
 import {
@@ -47,6 +63,7 @@ import {
     namedMember,
     resolvedSymbol,
     valueSymbolOf,
+    isBabylonModule,
 } from "../compiler/symbols.js";
 import {
     bindingNameIdentifiers,
@@ -479,6 +496,11 @@ class Frontend {
                         () => undefined,
                     );
                     if (module) visit(module);
+                    else
+                        for (const pinned of this.pinnedProgramModules(
+                            statement,
+                        ))
+                            visit(pinned);
                 }
             order.push(file);
         };
@@ -509,11 +531,46 @@ class Frontend {
             this.fail(specifier, "an import of an unresolved module");
         if (declarationOrigin(module) === "babylon") return undefined;
         if (
-            !isProgramSourceFile(module) ||
+            !loweredSourceFile(module) ||
             !this.program.getSourceFile(module.fileName)
         )
             this.fail(specifier, "an import of a package module");
         return module;
+    }
+
+    /**
+     * The pinned modules an import of the package runs where it names an
+     * export compiling as program code (`pinned-program-sources.ts`): the
+     * modules declaring those exports, which the program lowers as its own.
+     */
+    private pinnedProgramModules(
+        statement: ts.ImportDeclaration | ts.ExportDeclaration,
+    ): ts.SourceFile[] {
+        const specifier = statement.moduleSpecifier;
+        const bindings = ts.isImportDeclaration(statement)
+            ? statement.importClause?.namedBindings
+            : statement.exportClause;
+        if (
+            !specifier ||
+            !ts.isStringLiteral(specifier) ||
+            !isBabylonModule(specifier.text) ||
+            !bindings ||
+            ts.isNamespaceImport(bindings) ||
+            ts.isNamespaceExport(bindings)
+        )
+            return [];
+        const names = pinnedProgramExportNames();
+        return bindings.elements.flatMap((element) => {
+            if (!names.has((element.propertyName ?? element.name).text))
+                return [];
+            const symbol = this.checker.getSymbolAtLocation(element.name);
+            const target =
+                symbol && symbol.flags & ts.SymbolFlags.Alias
+                    ? this.checker.getAliasedSymbol(symbol)
+                    : symbol;
+            const file = target?.declarations?.[0]?.getSourceFile();
+            return file && loweredSourceFile(file) ? [file] : [];
+        });
     }
 
     /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
@@ -533,7 +590,7 @@ class Frontend {
             if (
                 declaration &&
                 ts.isFunctionDeclaration(declaration) &&
-                isProgramSourceFile(declaration.getSourceFile())
+                loweredSourceFile(declaration.getSourceFile())
             )
                 this.functionValues.add(declaration);
         }
