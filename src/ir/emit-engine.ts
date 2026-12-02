@@ -644,6 +644,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         : typeof prepared === "function"
                           ? prepared(engine)
                           : prepared;
+                // An options bag, its callback members walked callbacks.
+                if (parameter.kind === "bag")
+                    return parameter.spell(
+                        spelledField(operand, name, (value, member) =>
+                            bagCallbackCpp(
+                                member,
+                                value.cpp,
+                                walkedMember(value, member.name).parameters
+                                    .length > 0,
+                            ),
+                        ),
+                        engine,
+                    );
                 if (parameter.kind !== "prepared")
                     return spellArgument(parameter, operand, name);
                 if (prepared === undefined)
@@ -2171,7 +2184,10 @@ function spellArgument(
             return `${type}{${lanes.join(", ")}}`;
         }
         case "bag":
-            return parameter.spell(spelledField(operand, operation));
+            return refuse(
+                node,
+                `${operation}'s options bag is spelled at its operation's call only.`,
+            );
         case "typed-array":
             // A typed array of another class, or a list, which an
             // `ArrayLike` parameter of the pin also takes, is not spelled.
@@ -2213,10 +2229,6 @@ function spellArgument(
 }
 
 /**
- * An operand as an options bag spelled at run time sees it; a field the
- * program writes as `undefined` is unnamed.
- */
-/**
  * A program function as the native callback an options bag's member is:
  * called with the value its member's `argument` spells where it declares
  * a parameter, else with none.
@@ -2248,7 +2260,16 @@ function engineCallResult(
             : {};
 }
 
-function spelledField(operand: EngineOperand, operation: string): SpelledField {
+/**
+ * An operand as an options bag spelled at run time sees it; a field the
+ * program writes as `undefined` is unnamed. A field that is a walked
+ * callback spells through `callback`.
+ */
+function spelledField(
+    operand: EngineOperand,
+    operation: string,
+    callback?: (value: EngineOperand, member: BagCallback) => string,
+): SpelledField {
     const { elements, lanes, entry } = operand;
     const field = operand.field ?? operand.record?.field;
     const fields = objectFields(operand.expression);
@@ -2285,13 +2306,16 @@ function spelledField(operand: EngineOperand, operation: string): SpelledField {
         ...(lanes ? { lanes } : {}),
         ...(operand.numberList ? { numberList: operand.numberList } : {}),
         ...(operand.boxed ? { boxed: operand.boxed } : {}),
+        ...(callback
+            ? { callback: (member: BagCallback) => callback(operand, member) }
+            : {}),
         ...(field
             ? {
                   field: (name: string) => {
                       const named = field(name);
                       return named &&
                           generationValue(named.expression) !== undefined
-                          ? spelledField(named, operation)
+                          ? spelledField(named, operation, callback)
                           : undefined;
                   },
               }

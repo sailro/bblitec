@@ -19,7 +19,10 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
-import { closedRunContext, liftShaderSourceBuilders } from "./shader-builders.js";
+import {
+    closedRunContext,
+    liftShaderSourceBuilders,
+} from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -35,6 +38,7 @@ import {
     libraryGlobal,
     libraryName,
     pinnedConstantProperty,
+    pinnedInterfaceType,
 } from "../compiler/symbols.js";
 import { reactionOrderIsUnobservable } from "../compiler/continuation-order.js";
 import { EvaluationOrder } from "../compiler/evaluation-order.js";
@@ -51,7 +55,9 @@ import { holdsOnly, presentMembers } from "../compiler/type-facts.js";
 import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
 import { helperDataValue } from "./engine-data-reads.js";
 import {
+    canvasContextIds,
     implicitEngineCanvasIds,
+    primaryCanvasIds,
     type PrimaryCanvasContext,
 } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
@@ -144,11 +150,17 @@ export interface EngineFacts {
     /** The canvas lookups and instrumentation writes the stage erased. */
     readonly erasedBrowser: readonly ts.Node[];
     /**
-     * A realm program's primary canvas ids (`implicitEngineCanvasIds`):
-     * the engine canvas the realm main creates in the window document
-     * before the entry runs. At most one; none outside a realm.
+     * The primary canvas ids the document creates its canvas under before
+     * the program looks it up: a realm program's engine canvas the realm
+     * main creates in the window document (`implicitEngineCanvasIds`), or
+     * a presentation host's canvas (`hostPresentation`). At most one.
      */
     readonly primaryCanvasIds: readonly string[];
+    /**
+     * Whether the program's engine is its presentation host
+     * (`hostPresentation`): created first in the entry, started last.
+     */
+    readonly presentationHost: boolean;
     /**
      * Whether a realm program writes its canvas's `dataset.ready`
      * (`opensCanvasReadyGate`): the window capture waits for it.
@@ -168,12 +180,13 @@ export interface EngineFacts {
      */
     readonly surfaceCanvases: ReadonlySet<IrLocal>;
     /**
-     * In a realm, the locals holding the page's canvas, the engine's, and
-     * the parameters every call passes one (`withPassedParameters`): a
-     * retained UI canvas whose client box is the engine surface's
-     * (`canvasSizeAxis`), as the entry compiler reads a primary canvas's.
+     * In a realm or under a presentation host, the locals holding the
+     * document's canvas and the parameters every call passes one
+     * (`withPassedParameters`): a retained UI canvas whose client box is
+     * the engine surface's (`canvasSizeAxis`), as the entry compiler reads
+     * a primary canvas's.
      */
-    readonly realmCanvases: ReadonlySet<IrLocal>;
+    readonly documentCanvases: ReadonlySet<IrLocal>;
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
@@ -190,7 +203,7 @@ function holdsDocumentElement(program: IrProgram): boolean {
 export function engineStage(
     program: IrProgram,
     checker: ts.TypeChecker,
-    canvas: PrimaryCanvasContext,
+    canvas: IrPrimaryCanvasContext,
     location?: (property: LocationProperty) => string | undefined,
     order?: ReactionOrderContext,
 ): EngineFacts {
@@ -227,13 +240,14 @@ export function engineStage(
             settledAwaits: [],
             erasedBrowser: program.erasedBrowser,
             primaryCanvasIds: [],
+            presentationHost: false,
             // Its capture waits for the canvas it raises, as an engine
             // program's does.
             canvasReadyGate:
                 realm && writesCanvasReady(program, canvasLocals(program)),
             engineLocal: undefined,
             surfaceCanvases: new Set(),
-            realmCanvases: new Set(),
+            documentCanvases: new Set(),
         };
     }
     foldPinnedConstants(program, checker);
@@ -265,7 +279,7 @@ export function engineStage(
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
-    const engine_ = engineLocal(program);
+    let engine_ = engineLocal(program);
     foldShaderSources(program);
     liftShaderSourceBuilders(program, checker);
     foldModuleRelativeAssets(program, checker);
@@ -282,17 +296,23 @@ export function engineStage(
     const realm =
         pageRealm ||
         program.functions.some((fn) => fn.async && !generationOnly.has(fn));
+    const presentationHost =
+        !engine_ && !realm && !canvas.options.hostPage
+            ? hostPresentation(program, canvas)
+            : undefined;
+    engine_ ??= presentationHost;
     const canvases = canvasLocals(program);
     const surfaces = realm
         ? new Set<IrLocal>()
         : surfaceCanvasLocals(program, canvases);
     if (dropSurfaceParameters(program, surfaces))
         recordLocalInitializers(program);
+    // A canvas a parameter holds is the one every call passes it.
     const erasedHost = eraseBrowserHost(
         program,
         checker,
         realm,
-        new Set([...canvases, ...surfaces]),
+        new Set([...withPassedParameters(program, canvases), ...surfaces]),
     );
     // Once the erasures dropped what only instrumentation held.
     foldUnwrittenGlobalExpandos(program);
@@ -333,14 +353,110 @@ export function engineStage(
                   hostUiTags(canvas.options.hostPage?.hostUi),
                   (message) => refuse(canvas.sourceFile, message),
               )
-            : [],
+            : presentationHost
+              ? [...primaryCanvasIds(canvas)]
+              : [],
+        presentationHost: presentationHost !== undefined,
         canvasReadyGate,
         engineLocal: engine_,
         surfaceCanvases: surfaces,
-        realmCanvases: realm
-            ? withPassedParameters(program, canvases)
-            : new Set(),
+        documentCanvases:
+            realm || presentationHost
+                ? withPassedParameters(program, canvases)
+                : new Set(),
     };
+}
+
+/** A local id no function of the program uses yet. */
+function freshLocalId(program: IrProgram): number {
+    return (
+        Math.max(
+            -1,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1
+    );
+}
+
+/**
+ * The presentation host of a program reaching the engine without creating
+ * one, which draws its primary canvas through a 2D context
+ * (`canvasContextIds`), as the entry compiler's `requirePresentationHost`
+ * lowers it: an engine `createEngine()` makes first in the entry, on
+ * which its animation manager runs and whose document holds the canvas,
+ * and which `startEngine` starts last. Undefined for a program drawing no
+ * canvas.
+ */
+function hostPresentation(
+    program: IrProgram,
+    canvas: IrPrimaryCanvasContext,
+): IrLocal | undefined {
+    if (canvasContextIds(canvas).size === 0) return undefined;
+    const node = canvas.sourceFile;
+    const ids = primaryCanvasIds(canvas);
+    if (ids.size !== 1)
+        refuse(
+            node,
+            `The native primary canvas carries one id; this program looks it up by ${[...ids].map((id) => JSON.stringify(id)).join(", ")}.`,
+        );
+    const type =
+        pinnedInterfaceType(canvas.program, canvas.checker, "EngineContext") ??
+        refuse(node, "The pinned typings declare no EngineContext.");
+    const entry = program.entry;
+    const local: IrLocal = {
+        id: freshLocalId(program),
+        name: "presentation_host",
+        type,
+        declaration: node,
+        function: entry,
+        captured: false,
+        reassigned: false,
+    };
+    entry.locals.push(local);
+    const operation = (
+        name: string,
+        args: readonly IrExpression[],
+        result: ts.Type,
+    ): IrExpression => ({
+        kind: "call",
+        node,
+        type: result,
+        callee: {
+            kind: "intrinsic",
+            name: `${PINNED_PACKAGE}#${name}`,
+            optional: false,
+        },
+        arguments: args.map((value) => ({ value, spread: false })),
+        optional: false,
+    });
+    entry.body.statements.unshift({
+        kind: "declare",
+        local,
+        // Its canvas is the PAL surface (`withoutSurface`).
+        initializer: operation(
+            "createEngine",
+            [
+                {
+                    kind: "constant",
+                    value: undefined,
+                    node,
+                    type: canvas.checker.getUndefinedType(),
+                },
+            ],
+            type,
+        ),
+    });
+    entry.body.statements.push({
+        kind: "expression",
+        value: operation(
+            "startEngine",
+            [{ kind: "local", local, node, type }],
+            canvas.checker.getVoidType(),
+        ),
+    });
+    return local;
 }
 
 /** The options an IR compile resolves: its entry's (`entryOptions`), and its host page. */
@@ -1405,7 +1521,11 @@ export function recordMember(
     record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    if (typeof record === "object" && record !== null && documentObjects.has(record))
+    if (
+        typeof record === "object" &&
+        record !== null &&
+        documentObjects.has(record)
+    )
         return documentMember(record, name);
     return typeof record === "object" &&
         record !== null &&
@@ -1585,8 +1705,7 @@ function generationCall(
             : arguments_();
     // A regular expression literal a string method takes (`replace`).
     const first_ = call.arguments[0] && unview(call.arguments[0].value);
-    const pattern =
-        first_?.kind === "regexp" ? regExpOf(first_) : undefined;
+    const pattern = first_?.kind === "regexp" ? regExpOf(first_) : undefined;
     if (call.callee.kind === "method" && call.callee.receiver)
         return knownMethodCall(
             receiverValue(call.callee.receiver, call.callee.name),
@@ -1971,7 +2090,9 @@ function recordDocumentObjects(value: GenerationValue): void {
  * it lacks that no object has (`Object.prototype`'s).
  */
 function documentMember(
-    owner: readonly GenerationValue[] | { readonly [key: string]: GenerationValue },
+    owner:
+        | readonly GenerationValue[]
+        | { readonly [key: string]: GenerationValue },
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     if (isGenerationList(owner))
@@ -1986,7 +2107,11 @@ function documentMember(
 /** Whether generation knows a value as part of a decoded document (`documentObjects`). */
 export function isDocumentPart(expression: IrExpression): boolean {
     const value = generationValue(expression);
-    return typeof value === "object" && value !== null && documentObjects.has(value);
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        documentObjects.has(value)
+    );
 }
 
 /**
@@ -2020,7 +2145,7 @@ function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
         recordDocumentObjects(document);
         return value;
     };
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions)
             rewriteFunction(fn, (expression) => {
@@ -2193,7 +2318,10 @@ function foldIteration(
                     inner && {
                         ...inner,
                         statements: [
-                            { kind: "block", body: { statements: inner.statements } },
+                            {
+                                kind: "block",
+                                body: { statements: inner.statements },
+                            },
                         ],
                     }
                 );
@@ -2215,7 +2343,9 @@ function foldIteration(
                                     ? [
                                           {
                                               kind: "block",
-                                              body: { statements: inner.statements },
+                                              body: {
+                                                  statements: inner.statements,
+                                              },
                                           },
                                       ]
                                     : [],
@@ -2465,10 +2595,7 @@ function documentPass(
         return document &&
             expression.arguments.length === 1 &&
             isDecodedDocument(unview(document.value))
-            ? jsonDocument(
-                  restoreInputNameAliases(values[0]),
-                  expression.node,
-              )
+            ? jsonDocument(restoreInputNameAliases(values[0]), expression.node)
             : undefined;
     }
     const args: (ExecutedArgument | undefined)[] = [];
@@ -3392,14 +3519,7 @@ export function engineConstantName(
  * callee is a function, so nothing runs between the two.
  */
 function hoistEngineArguments(program: IrProgram): void {
-    let next =
-        Math.max(
-            -1,
-            ...program.functions.flatMap((fn) => [
-                ...fn.locals.map((local) => local.id),
-                ...fn.parameters.map((parameter) => parameter.local.id),
-            ]),
-        ) + 1;
+    let next = freshLocalId(program);
     for (const fn of program.functions) {
         const hoist = (block: IrBlock): void => {
             const statements = block.statements;
@@ -5131,6 +5251,11 @@ export function irReactionOrderContext(
     };
 }
 
+/** What the engine stage reads of an IR program's canvases: its primary canvas context, and the checked program declaring its pinned typings. */
+export interface IrPrimaryCanvasContext extends PrimaryCanvasContext {
+    readonly program: ts.Program;
+}
+
 /**
  * What the engine canvas ids read of an IR program (`engineCanvasIds`):
  * its files and their symbols, and its host page.
@@ -5140,8 +5265,9 @@ export function irPrimaryCanvasContext(
     checker: ts.TypeChecker,
     sourceFile: ts.SourceFile,
     hostPage?: HostPage,
-): PrimaryCanvasContext {
+): IrPrimaryCanvasContext {
     return {
+        program,
         checker,
         sourceFile,
         sourceFiles: () => program.getSourceFiles(),

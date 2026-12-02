@@ -552,6 +552,10 @@ import {
 import { walkFunction, walker } from "./walk.js";
 import { liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
+import {
+    recordAnimationPaths,
+    recordAnimationTargetCpp,
+} from "./record-animation.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
@@ -3594,7 +3598,11 @@ function reachOnce(
                           );
                 };
                 for (const [key, value] of fields)
-                    if (!(SHADOW_ONLY.options as readonly string[]).includes(key))
+                    if (
+                        !(SHADOW_ONLY.options as readonly string[]).includes(
+                            key,
+                        )
+                    )
                         refuse(
                             value.node,
                             `setShadowOnly's option '${key}' is not reached.`,
@@ -3644,10 +3652,7 @@ function reachOnce(
                         PBR_LIGHTMAP_REFUSALS.texture,
                     );
                 const facts = textureObjectFacts.get(texture);
-                if (
-                    facts?.invertY === undefined ||
-                    facts.uAng === null
-                )
+                if (facts?.invertY === undefined || facts.uAng === null)
                     return refuse(
                         textureArgument.node,
                         "A lightmap texture whose invertY or uAng generation does not know is not reached: both pick the extension's V-flip arm.",
@@ -3659,9 +3664,12 @@ function reachOnce(
                     : new Map<string, IrExpression>();
                 for (const [key, value] of fields)
                     if (
-                        !["level", "coordIndex", "useAsShadowmap", "gamma"].includes(
-                            key,
-                        )
+                        ![
+                            "level",
+                            "coordIndex",
+                            "useAsShadowmap",
+                            "gamma",
+                        ].includes(key)
                     )
                         refuse(value.node, PBR_LIGHTMAP_REFUSALS.options);
                 const known = <T>(
@@ -4999,10 +5007,22 @@ function reachOnce(
                         "createPropertyAnimationGroup takes a clip generation knows here.",
                     );
                 const { clip } = made;
-                if (target?.kind !== "mesh" || clip.target !== "mesh")
+                const record =
+                    target?.kind !== "mesh"
+                        ? recordAnimationPaths(
+                              checker,
+                              argument(call, 1),
+                              clip.paths,
+                              (message) => refuse(call.node, message),
+                          )
+                        : undefined;
+                if (
+                    !record &&
+                    (target?.kind !== "mesh" || clip.target !== "mesh")
+                )
                     return refuse(
                         call.node,
-                        "A property animation group of a target other than a mesh is not reached yet.",
+                        "A property animation group of a target other than a mesh or a plain record is not reached yet.",
                     );
                 const options = argument(call, 3);
                 const spelledOptions = propertyAnimationGroupOptions(
@@ -5014,27 +5034,42 @@ function reachOnce(
                     clip,
                     (message) => refuse(call.node, message),
                 );
-                preparedCalls.set(call, (engine, [manager, mesh]) =>
-                    propertyAnimationGroupCpp(
+                preparedCalls.set(call, (engine, [manager, owner]) => {
+                    const spelledTarget =
+                        owner ??
+                        refuse(
+                            call.node,
+                            "createPropertyAnimationGroup takes its target.",
+                        );
+                    return propertyAnimationGroupCpp(
                         manager?.cpp ??
                             refuse(
                                 call.node,
                                 "createPropertyAnimationGroup takes its manager.",
                             ),
                         engine,
-                        propertyAnimationTargetsCpp(
-                            "mesh",
-                            mesh?.cpp ??
-                                refuse(
-                                    call.node,
-                                    "createPropertyAnimationGroup takes its target.",
-                                ),
-                            clip.paths.length,
-                        ),
+                        record
+                            ? `{${record
+                                  .map((path) =>
+                                      recordAnimationTargetCpp(
+                                          spelledTarget.boxed?.() ??
+                                              refuse(
+                                                  call.node,
+                                                  "A property animation record target is not held as a value.",
+                                              ),
+                                          path,
+                                      ),
+                                  )
+                                  .join(", ")}}`
+                            : propertyAnimationTargetsCpp(
+                                  "mesh",
+                                  spelledTarget.cpp,
+                                  clip.paths.length,
+                              ),
                         clip.cpp,
                         spelledOptions,
-                    ),
-                );
+                    );
+                });
                 return { kind: "property-animation-group" };
             }
             case "createPbrMaterial": {
@@ -5376,9 +5411,13 @@ function reachOnce(
                                         `bbl::node_material_texture(${stringLiteral(texture)}, ${
                                             (() => {
                                                 const textures =
-                                                    options?.field?.("textures");
+                                                    options?.field?.(
+                                                        "textures",
+                                                    );
                                                 return (
-                                                    textures?.field?.(texture) ??
+                                                    textures?.field?.(
+                                                        texture,
+                                                    ) ??
                                                     textures?.entry?.(texture)
                                                 );
                                             })()?.cpp ??
@@ -6875,7 +6914,8 @@ function reachOnce(
         // A texture's UV transform property, written on the texture before
         // a material slot takes its copy (`boundTextures`); its `invertY`
         // is composition input, which generation settles.
-        const uv = owner?.kind === "texture" ? TEXTURE_UV_PROPERTIES[name] : undefined;
+        const uv =
+            owner?.kind === "texture" ? TEXTURE_UV_PROPERTIES[name] : undefined;
         if (uv && owner?.kind === "texture") {
             if (!plain)
                 refuse(node, `A texture's ${name} takes a plain store.`);
@@ -9516,14 +9556,17 @@ function reachOnce(
                 ? values.get(object.local)
                 : undefined;
         const entries =
-            owner?.kind === "record" ? recordEntries.get(owner.fields) : undefined;
+            owner?.kind === "record"
+                ? recordEntries.get(owner.fields)
+                : undefined;
         if (!entries) return;
         const key = generationValue(target.index);
         if (typeof key !== "string") {
             entries.open = true;
             return;
         }
-        if (handledTries > 0 && !entries.fields.has(key)) entries.unset.add(key);
+        if (handledTries > 0 && !entries.fields.has(key))
+            entries.unset.add(key);
         else if (handledTries === 0) entries.unset.delete(key);
         entries.fields.set(
             key,
@@ -9728,7 +9771,8 @@ function reachOnce(
         for (const [index, parameter] of operation.parameters.entries()) {
             if (
                 parameter.kind === "predicate-bag" ||
-                parameter.kind === "callback-bag"
+                parameter.kind === "callback-bag" ||
+                (parameter.kind === "bag" && parameter.callbacks)
             ) {
                 const bag = argument(call, index);
                 if (bag) reachBag(name, bag, parameter);
@@ -9756,12 +9800,16 @@ function reachOnce(
      * walked as `reachCallbacks` walks one. A predicate's (`predicate-bag`)
      * declares no parameter, or the pointer event one of its `eventMembers`
      * is called with, which it only reads (`eventParameterUse`); another's
-     * (`callback-bag`) at most the one its member's `argument` spells.
+     * (`callback-bag`) at most the one its member's `argument` spells. An
+     * options bag's (`bag`) are its `callbacks` members, its others
+     * spelled as they are.
      */
     const reachBag = (
         name: string,
         bag: IrExpression,
-        parameter: EngineArgument & { kind: "predicate-bag" | "callback-bag" },
+        parameter: EngineArgument & {
+            kind: "predicate-bag" | "callback-bag" | "bag";
+        },
     ): void => {
         const fields =
             objectFields(bag) ??
@@ -9770,14 +9818,19 @@ function reachOnce(
                 `${name}'s options are reached as an object literal only.`,
             );
         for (const [member, value] of fields) {
-            const callback =
+            const members =
                 parameter.kind === "callback-bag"
-                    ? parameter.members.find((each) => each.name === member)
-                    : undefined;
-            if (
-                parameter.kind === "callback-bag"
-                    ? !callback
-                    : !parameter.members.includes(member)
+                    ? parameter.members
+                    : parameter.kind === "bag"
+                      ? (parameter.callbacks ?? [])
+                      : undefined;
+            const callback = members?.find((each) => each.name === member);
+            if (parameter.kind === "bag") {
+                if (!callback) continue;
+            } else if (
+                parameter.kind === "predicate-bag"
+                    ? !parameter.members.includes(member)
+                    : !callback
             )
                 refuse(value.node, parameter.refusal);
             const fn =
@@ -9786,7 +9839,7 @@ function reachOnce(
                     value.node,
                     `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
                 );
-            if (parameter.kind === "callback-bag") {
+            if (parameter.kind !== "predicate-bag") {
                 if (fn.parameters.length > (callback?.argument ? 1 : 0))
                     refuse(
                         value.node,
@@ -10699,17 +10752,26 @@ function reachOnce(
                 sourceFile,
                 "A host page's markup in a program without an engine or a document realm is not lowered by the IR pipeline yet.",
             );
-        if (!page?.hostUi && !(facts.realm && facts.primaryCanvasIds.length))
+        if (!page?.hostUi && !facts.primaryCanvasIds.length)
             return { lines: [], surface: false };
         const engine = facts.realm
             ? WINDOW_DOCUMENT_ENGINE_CPP
             : STORED_ENGINE_CPP;
         if (page?.hostUi) reachFeature("ui:rml", sourceFile);
+        // A presentation host presents its primary canvas (the entry
+        // compiler's `primaryPresentationCanvas`).
+        if (facts.presentationHost)
+            for (const feature of [
+                "ui:rml",
+                "backend:sdl",
+                "renderer:canvas",
+            ] as const)
+                reachFeature(feature, sourceFile);
         let temporaries = 0;
         const lines = hostUiCpp({
             page,
             engine,
-            primaryIds: facts.realm ? facts.primaryCanvasIds : [],
+            primaryIds: facts.primaryCanvasIds,
             styles: uiStyles,
             cppString: stringLiteral,
             allocateTemporaryCppName: (label) => `${label}_${++temporaries}`,

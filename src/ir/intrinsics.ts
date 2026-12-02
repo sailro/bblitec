@@ -51,6 +51,7 @@ import {
     domListenerFamily,
     domListenerOffCpp,
     domListenerOnCpp,
+    type DomListenerFamily,
 } from "../compiler/dom-listeners.js";
 import {
     UI_PROJECTED_ATTRIBUTES,
@@ -1182,28 +1183,12 @@ function domListenerRows(): [string, Speller][] {
                 spelling.refuse(
                     `A DOM listener for '${name}' on an element is not spelled yet.`,
                 );
-            if (
-                removing
-                    ? listener?.functionParameters === undefined
-                    : listener?.functionParameters !== 0 &&
-                      listener?.functionParameters !== 1
-            )
-                spelling.refuse(
-                    removing
-                        ? "A DOM listener removed other than a program function is not spelled yet."
-                        : "A DOM listener other than a program function declaring at most its event is not spelled yet.",
-                );
-            const callback =
-                removing || listener?.functionParameters === 0
-                    ? `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`
-                    : eventReadingListener(
-                          family,
-                          listener?.eventUse ??
-                              spelling.refuse(
-                                  "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-                              ),
-                          (message) => spelling.refuse(message),
-                      );
+            const callback = listenerCallback(
+                family,
+                listener,
+                removing,
+                spelling,
+            );
             const element =
                 call.receiver?.held === "handle:ui-element" ||
                 call.receiver?.held === "value"
@@ -1263,6 +1248,52 @@ function domListenerRows(): [string, Speller][] {
 }
 
 /**
+ * The native callback of a DOM listener of `family` (`listener`, held as
+ * a value): a program function declaring no parameter, or a reading
+ * listener of its event (`eventReadingListener`); a removal's identity.
+ */
+function listenerCallback(
+    family: Exclude<DomListenerFamily, "custom">,
+    listener: IntrinsicOperand | undefined,
+    removing: boolean,
+    spelling: IntrinsicSpelling,
+): string {
+    if (
+        removing
+            ? listener?.functionParameters === undefined
+            : listener?.functionParameters !== 0 &&
+              listener?.functionParameters !== 1
+    )
+        spelling.refuse(
+            removing
+                ? "A DOM listener removed other than a program function is not spelled yet."
+                : "A DOM listener other than a program function declaring at most its event is not spelled yet.",
+        );
+    return removing || listener?.functionParameters === 0
+        ? `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`
+        : eventReadingListener(
+              family,
+              listener?.eventUse ??
+                  spelling.refuse(
+                      "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+                  ),
+              (message) => spelling.refuse(message),
+          );
+}
+
+/**
+ * The family of a window listener for `type` the entry compiler spells as
+ * a DOM listener on the window (`DomEventTarget::window()`): a named one
+ * reaching no feature beyond `input:dom`.
+ */
+function windowDomListenerFamily(
+    type: string,
+): Exclude<DomListenerFamily, "custom" | "gamepad"> | undefined {
+    const family = domListenerFamily(type);
+    return family === "custom" || family === "gamepad" ? undefined : family;
+}
+
+/**
  * A listener's options as the DOM flattens them (`listenerOptions`), known
  * at generation: absent; a boolean, its capture; or an options literal, its
  * capture, once and passive (each a boolean or undefined), passive
@@ -1319,14 +1350,45 @@ function eventReadingListener(
     return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse)})`;
 }
 /**
- * `window.addEventListener(type, listener)` in an application realm: the
- * window's error and rejection reports (`window_on_application_error`) and
- * its custom events (`on_dom_custom`), each listener a function the call
- * creates, called with its event as a record (`application_error_value`,
+ * `window.addEventListener(type, listener)`: a listener of a named DOM
+ * family (`windowDomListenerFamily`) on the window, on the program's
+ * engine, as an element's is; in an application realm, the window's error
+ * and rejection reports (`window_on_application_error`) and its custom
+ * events (`on_dom_custom`), each listener a function the call creates,
+ * called with its event as a record (`application_error_value`,
  * `custom_event_value`), as the entry compiler's window listeners read it.
  */
 function windowListenerRows(): [string, Speller][] {
     const add: Speller = (call, spelling) => {
+        const named = call.arguments[0]?.constant?.value;
+        const domFamily =
+            typeof named === "string"
+                ? windowDomListenerFamily(named)
+                : undefined;
+        if (domFamily) {
+            const [, listener, options] = plainArguments(call, spelling, 2, 3);
+            const engine =
+                spelling.engine() ??
+                spelling.refuse(
+                    "A DOM operation in a program without its engine is not spelled yet.",
+                );
+            const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(named as string)}`;
+            const change = domListenerOnCpp(
+                domFamily,
+                prefix,
+                "bbl::ir::listener_identity(listener)",
+                listenerCallback(domFamily, listener, false, spelling),
+                knownListenerOptions(
+                    options,
+                    `bbl::dom_listener_passive_default(${prefix})`,
+                    (message) => spelling.refuse(message),
+                ),
+            );
+            return {
+                cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${change}); }(${spelling.convert(listener!, "value")})`,
+                held: "void",
+            };
+        }
         if (
             call.arguments.length !== 2 ||
             call.arguments.some((argument) => argument.spread)
@@ -1512,6 +1574,16 @@ export function intrinsicCallFeatures(
     name: string,
     args: readonly IrArgument[],
 ): readonly Feature[] {
+    if (WINDOW_LISTENER_NAMES.has(name)) {
+        const type =
+            args[0] && !args[0].spread && possibleValues(args[0].value);
+        const [only, ...others] = type || [];
+        return typeof only === "string" &&
+            others.length === 0 &&
+            windowDomListenerFamily(only)
+            ? ["input:dom"]
+            : ["platform:window", "ui:rml", "input:dom", "data:json"];
+    }
     if (
         name !== "document.createElementNS" &&
         name !== "Document.prototype.createElementNS"
@@ -1528,6 +1600,11 @@ export function intrinsicCallFeatures(
     ];
 }
 
+/** The window listener rows' names, whose features each call's type decides. */
+const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
+    windowListenerRows().map(([name]) => name),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
@@ -1542,11 +1619,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             ["platform:window", "ui:rml"],
         ]),
-        // A custom event's detail is JSON (the custom family's feature).
-        ...windowListenerRows().map(([name]): [string, readonly Feature[]] => [
-            name,
-            ["platform:window", "ui:rml", "input:dom", "data:json"],
-        ]),
+        // A window listener's are its type's (`intrinsicCallFeatures`).
+        ...[...WINDOW_LISTENER_NAMES].map(
+            (name): [string, readonly Feature[]] => [name, []],
+        ),
     ]);
 
 /** Promises, timers and the realm's end. */

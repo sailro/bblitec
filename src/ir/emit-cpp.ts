@@ -932,9 +932,10 @@ class ProgramEmitter {
         const owner = unview(expression.object);
         if (owner.kind !== "local" || !facts) return undefined;
         const property = canvasSizeAxis(expression.name);
-        // A realm's canvas is a retained UI canvas, which owns its backing
-        // extent; its client box is the engine surface's.
-        if (facts.realmCanvases.has(owner.local)) {
+        // A realm's or a presentation host's canvas is a retained UI canvas,
+        // which owns its backing extent; its client box is the engine
+        // surface's.
+        if (facts.documentCanvases.has(owner.local)) {
             if (!property?.client || !facts.engineLocal) return undefined;
             return {
                 cpp: canvasSizeCpp(
