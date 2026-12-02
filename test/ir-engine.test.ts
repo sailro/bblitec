@@ -7641,6 +7641,43 @@ main().catch(console.error);
     );
 });
 
+test("inlines per call site a helper whose texture load's URL a function computes from its parameter, its calls an awaited Promise.all's elements", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, StandardMaterialProps } from "babylon-lite";
+function urlOf(name: string): string {
+    return "https://example.com/" + name + ".png";
+}
+async function label(engine: EngineContext, name: string): Promise<StandardMaterialProps> {
+    const material = createStandardMaterial();
+    material.diffuseTexture = await loadTexture2D(engine, urlOf(name));
+    return material;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [first, second] = await Promise.all([label(engine, "first"), label(engine, "second")]);
+    const a = createBox(engine, 1);
+    a.material = first;
+    addToScene(scene, a);
+    const b = createBox(engine, 1);
+    b.material = second;
+    addToScene(scene, b);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "label-helpers.ts" },
+    );
+    // Each call its own load, of the URL it names: no helper left.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    assert.equal(cpp.match(/bbl::create_standard_material\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\b\w+_label\(/);
+});
+
 test("inlines per call site the helpers that carry records of engine objects, and a record's field calls of a material helper", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";

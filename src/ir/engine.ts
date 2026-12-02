@@ -288,12 +288,6 @@ export function engineStage(
     inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
-    // A canvas helper's data URL is generation's; the helper then goes.
-    if (foldBrowserGeneratedStrings(program, checker)) {
-        dropUncalledDeclarations(program);
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    }
     if (unrollDocumentLoops(program, checker)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
@@ -303,6 +297,13 @@ export function engineStage(
         recordParameterArguments(program, checker);
     }
     if (inlineHelpers(program, checker)) {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
+    // A canvas helper's data URL is generation's, each unrolled or inlined
+    // call's its own; the helper then goes.
+    if (foldBrowserGeneratedStrings(program, checker)) {
+        dropUncalledDeclarations(program);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
@@ -2882,7 +2883,9 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  * expressions of its own, which the reach walks and emission spells per
  * call.
  * - A call that is a statement or a declaration's value, of a helper
- *   passing or returning a record of engine objects (`holdsEngineRecord`):
+ *   passing or returning a record of engine objects (`holdsEngineRecord`)
+ *   or loading a texture whose URL a parameter names
+ *   (`preparesFromParameters`):
  *   each argument a fresh local of the caller declared at its parameter's
  *   place in order (of the argument's type where nothing reassigns it),
  *   the helper's straight-line body moved in (`movedStatements`), its
@@ -2935,15 +2938,114 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
         const records = (type: ts.Type) => holdsEngineRecord(type, checker);
         const engineObject = (type: ts.Type) =>
             engineHandleKind(checker.getNonNullableType(type)) !== undefined;
+        // A helper a statement's call inlines: one carrying records, or
+        // preparing an operation's argument from a parameter.
+        const statementHelper = (
+            call: IrExpression | undefined,
+            caller: IrFunction,
+        ): IrFunction | undefined =>
+            helperOf(call, caller, records) ??
+            (call?.kind === "call" &&
+            call.callee.kind === "function" &&
+            preparesFromParameters(call.callee.function)
+                ? helperOf(call, caller, () => true)
+                : undefined);
         for (const fn of program.functions) {
             rewriteBlocks(fn.body, (statement) => {
+                // An array literal, or an awaited `Promise.all` of one, one
+                // of whose elements such a call is: each element a
+                // declaration of its own in order, as the entry compiler
+                // runs that input (its ordered setup input), awaited where
+                // the `Promise.all` awaits it (a settled helper's call
+                // completes); the value the array of them.
+                const whole =
+                    statement.kind === "expression"
+                        ? statement.value
+                        : statement.kind === "declare"
+                          ? statement.initializer
+                          : undefined;
+                const literal = whole && unview(whole);
+                const awaitedList = whole && awaitedPromiseAll(whole);
+                const list =
+                    awaitedList ??
+                    (literal?.kind === "array" &&
+                    !literal.elements.some((element) => element.spread)
+                        ? literal
+                        : undefined);
+                if (
+                    whole &&
+                    list &&
+                    list.elements.some((element) =>
+                        statementHelper(unview(element.value), fn),
+                    )
+                ) {
+                    const temporaries = list.elements.map((element) => {
+                        const value = unview(element.value);
+                        const settled =
+                            !awaitedList ||
+                            (value.kind === "call" &&
+                                value.callee.kind === "function" &&
+                                settledHelpers.has(value.callee.function));
+                        const type = settled
+                            ? element.value.type
+                            : (checker.getAwaitedType(element.value.type) ??
+                              element.value.type);
+                        const local: IrLocal = {
+                            id: nextId++,
+                            name: "element",
+                            type,
+                            declaration: element.value.node,
+                            function: fn,
+                            captured: false,
+                            reassigned: false,
+                        };
+                        return {
+                            local,
+                            initializer: settled
+                                ? element.value
+                                : {
+                                      node: element.value.node,
+                                      type,
+                                      kind: "await" as const,
+                                      value: element.value,
+                                  },
+                        };
+                    });
+                    fn.locals.push(...temporaries.map(({ local }) => local));
+                    const results: IrExpression = {
+                        ...list,
+                        type: whole.type,
+                        elements: temporaries.map(({ local, initializer }) => ({
+                            spread: false,
+                            value: {
+                                node: initializer.node,
+                                type: local.type,
+                                kind: "local" as const,
+                                local,
+                            },
+                        })),
+                    };
+                    grew = true;
+                    return [
+                        ...temporaries.map(
+                            ({ local, initializer }): IrStatement => ({
+                                kind: "declare",
+                                local,
+                                initializer,
+                            }),
+                        ),
+                        statement.kind === "declare"
+                            ? { ...statement, initializer: results }
+                            : { kind: "expression", value: results },
+                    ];
+                }
                 const call =
                     statement.kind === "expression"
                         ? unview(statement.value)
                         : statement.kind === "declare" && statement.initializer
                           ? unview(statement.initializer)
                           : undefined;
-                const helper = helperOf(call, fn, records);
+                const helper = statementHelper(call, fn);
                 if (!helper || call?.kind !== "call") return undefined;
                 const last = returnedLast(helper);
                 const returned = last?.returned;
@@ -3047,6 +3149,30 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
     return inlined.length > 0;
 }
 
+/**
+ * The array literal an awaited `Promise.all([...])` takes, no element
+ * spread; undefined for another value.
+ */
+function awaitedPromiseAll(
+    value: IrExpression,
+): (IrExpression & { kind: "array" }) | undefined {
+    const awaited = unview(value);
+    const all = awaited.kind === "await" ? unview(awaited.value) : undefined;
+    const list =
+        all?.kind === "call" &&
+        all.callee.kind === "intrinsic" &&
+        all.callee.name === "Promise.all" &&
+        all.callee.receiver === undefined &&
+        all.arguments.length === 1 &&
+        !all.arguments[0]!.spread
+            ? unview(all.arguments[0]!.value)
+            : undefined;
+    return list?.kind === "array" &&
+        !list.elements.some((element) => element.spread)
+        ? list
+        : undefined;
+}
+
 /** The passes `inlineHelpers` runs at most: helpers inlined into helpers. */
 const MAX_INLINE_PASSES = 8;
 
@@ -3089,6 +3215,42 @@ function inlinedHelper(
             ...fn.parameters.map((parameter) => parameter.local.type),
         ].some(carries)
     );
+}
+
+/**
+ * Whether a helper loads a texture whose argument generation prepares
+ * (`prepared`, the texture's URL) a program function computes from one of
+ * its parameters (`labelTextureUrl(text)`, a canvas helper's data URL):
+ * each call's is that function's value for its own arguments, which
+ * generation folds (`foldBrowserGeneratedStrings`) once the call is
+ * inlined; a URL the helper spells itself (a template of a parameter) is
+ * the call-site split's.
+ */
+function preparesFromParameters(fn: IrFunction): boolean {
+    const parameters = new Set(
+        fn.parameters.map((parameter) => parameter.local),
+    );
+    let prepares = false;
+    walkFunction(fn, (expression) => {
+        const name = engineCallName(expression);
+        const operation = name === undefined ? undefined : engineOperation(name);
+        if (operation?.result !== "texture" || expression.kind !== "call")
+            return;
+        for (const [index, parameter] of operation.parameters.entries()) {
+            const argument = expression.arguments[index];
+            if (parameter.kind !== "prepared" || !argument) continue;
+            walker((call) => {
+                if (call.kind !== "call" || call.callee.kind !== "function")
+                    return;
+                for (const passed of call.arguments)
+                    walker((each) => {
+                        if (each.kind === "local" && parameters.has(each.local))
+                            prepares = true;
+                    }).expression(passed.value);
+            }).expression(argument.value);
+        }
+    });
+    return prepares;
 }
 
 /** Whether a type is a record (no engine object itself, no array) with a property holding an engine object. */
