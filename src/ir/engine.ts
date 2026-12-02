@@ -2692,25 +2692,54 @@ function foldModuleRelativeAssets(
                 ? moduleRelativeAssetHelper(checker, declaration)
                 : undefined;
             const [path, moduleUrl] = expression.arguments;
-            if (
-                !replacements ||
-                !isModuleUrl(moduleUrl!.value) ||
-                hasEffects(path!.value, reads)
-            )
+            if (!replacements || !isModuleUrl(moduleUrl!.value))
                 return undefined;
-            const text = generationValue(path!.value);
+            const text = hasEffects(path!.value, reads)
+                ? undefined
+                : generationValue(path!.value);
             const folded =
                 typeof text === "string"
                     ? moduleRelativeUrl(text, replacements)
                     : undefined;
-            return folded === undefined
-                ? undefined
-                : {
-                      node: expression.node,
-                      type: expression.type,
-                      kind: "constant",
-                      value: folded,
-                  };
+            if (folded === undefined) {
+                // A directory generation knows, then a run-time name
+                // (`./sounds/${name}`): the directory's URL, then the name,
+                // which packaged directory fetches select by
+                // (`packagedDirectory`).
+                const template = unview(path!.value);
+                const [head, tail, ...more] =
+                    template.kind === "template" ? template.strings : [];
+                const name =
+                    template.kind === "template" ? template.values[0] : undefined;
+                const directory =
+                    head?.endsWith("/") &&
+                    tail === "" &&
+                    more.length === 0 &&
+                    name
+                        ? moduleRelativeUrl(head, replacements)
+                        : undefined;
+                return directory === undefined || !name
+                    ? undefined
+                    : {
+                          node: expression.node,
+                          type: expression.type,
+                          kind: "binary",
+                          operator: "+",
+                          left: {
+                              node: expression.node,
+                              type: expression.type,
+                              kind: "constant",
+                              value: directory,
+                          },
+                          right: name,
+                      };
+            }
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value: folded,
+            };
         });
 }
 

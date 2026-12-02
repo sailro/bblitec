@@ -4010,7 +4010,12 @@ function reachOnce(
         url: IrExpression,
         node: ts.Node,
     ): readonly string[] | undefined => {
-        const value = unview(url);
+        // Through a local never reassigned, its initializer.
+        const read = unview(url);
+        const value =
+            read.kind === "local" && !read.local.reassigned
+                ? unview(localInitializer(read.local) ?? read)
+                : read;
         let prefix: string | undefined;
         if (value.kind === "binary" && value.operator === "+") {
             const head = generationValue(value.left);

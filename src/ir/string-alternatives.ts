@@ -39,6 +39,14 @@ export function stringAlternatives(
         const known = writes.has(local) ? writes.get(local) : [];
         writes.set(local, value && known ? [...known, value] : undefined);
     };
+    // The array a callback's element parameter walks
+    // (`list.map((each) => ...)`), by the parameter.
+    const callbackLists = new Map<IrLocal, IrExpression>();
+    // A set's added values (`set.add(value)`), and its reads otherwise
+    // than as an add's receiver or a spread array element.
+    const setAdds = new Map<IrLocal, IrExpression[]>();
+    const setReads = new Map<IrLocal, number>();
+    const setUses = new Set<IrExpression>();
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -53,6 +61,51 @@ export function stringAlternatives(
                             ? expression.value
                             : undefined,
                     );
+                if (expression.kind === "local")
+                    setReads.set(
+                        expression.local,
+                        (setReads.get(expression.local) ?? 0) + 1,
+                    );
+                if (
+                    expression.kind !== "call" ||
+                    expression.callee.kind !== "intrinsic" ||
+                    !expression.callee.receiver
+                ) {
+                    if (expression.kind === "array")
+                        for (const element of expression.elements) {
+                            const spread = unview(element.value);
+                            if (element.spread && spread.kind === "local")
+                                setUses.add(spread);
+                        }
+                    return;
+                }
+                const receiver = unview(expression.callee.receiver);
+                const [first] = expression.arguments;
+                if (
+                    expression.callee.name === "Set.prototype.add" &&
+                    receiver.kind === "local" &&
+                    first &&
+                    !first.spread
+                ) {
+                    setUses.add(receiver);
+                    setAdds.set(receiver.local, [
+                        ...(setAdds.get(receiver.local) ?? []),
+                        first.value,
+                    ]);
+                }
+                const callback = first && !first.spread && unview(first.value);
+                const [element] =
+                    callback && callback.kind === "closure"
+                        ? callback.function.parameters
+                        : [];
+                if (
+                    (expression.callee.name === "Array.prototype.map" ||
+                        expression.callee.name === "Array.prototype.forEach") &&
+                    element &&
+                    !element.rest &&
+                    !element.local.reassigned
+                )
+                    callbackLists.set(element.local, receiver);
             },
             (statement) => {
                 if (statement.kind === "declare")
@@ -76,6 +129,50 @@ export function stringAlternatives(
             ? list.elements.map((element) => element.value)
             : undefined;
     };
+    /**
+     * The strings a set holds: one never reassigned, made empty, every read
+     * of it an add of a value or a spread array element.
+     */
+    const setStrings = (
+        set: IrLocal,
+        bound: ReadonlyMap<IrLocal, readonly string[]>,
+    ): readonly string[] | undefined => {
+        const [made, ...others] = writes.get(set) ?? [];
+        const empty = made && unview(made);
+        const uses = [...setUses].filter(
+            (use) => use.kind === "local" && use.local === set,
+        ).length;
+        if (
+            set.reassigned ||
+            others.length > 0 ||
+            empty?.kind !== "new-intrinsic" ||
+            empty.name !== "Set" ||
+            empty.arguments.length > 0 ||
+            uses !== setReads.get(set)
+        )
+            return undefined;
+        return union(
+            (setAdds.get(set) ?? []).map((value) => strings(value, bound)),
+        );
+    };
+    /** The strings an array literal's elements may be, a spread set's each. */
+    const listStrings = (
+        list: IrExpression,
+        bound: ReadonlyMap<IrLocal, readonly string[]>,
+    ): readonly string[] | undefined => {
+        const value = unview(list);
+        if (value.kind !== "array") return undefined;
+        return union(
+            value.elements.map((element) => {
+                const read = unview(element.value);
+                return element.spread
+                    ? read.kind === "local"
+                        ? setStrings(read.local, bound)
+                        : undefined
+                    : strings(element.value, bound);
+            }),
+        );
+    };
     const reading = new Set<IrLocal>();
     const strings = (
         expression: IrExpression,
@@ -91,6 +188,16 @@ export function stringAlternatives(
             const elements = loopElements(local);
             if (elements)
                 return union(elements.map((each) => strings(each, bound)));
+            // A callback's element: each the array it walks may hold.
+            const list = callbackLists.get(local);
+            if (list) {
+                reading.add(local);
+                try {
+                    return listStrings(list, bound);
+                } finally {
+                    reading.delete(local);
+                }
+            }
             // A parameter some call site passes another way holds any value.
             const passed = parameters.has(local) ? passedArguments(local) : [];
             const written = writes.has(local) ? writes.get(local) : [];
