@@ -87,6 +87,8 @@ import {
     uiRemoveCpp,
     uiReplaceChildrenCpp,
     uiSetAttributeCpp,
+    canvasFocusCpp,
+    uiFocusCpp,
 } from "../compiler/ui-operations.js";
 import {
     CANVAS_2D_METHODS,
@@ -102,6 +104,7 @@ import {
 } from "../compiler/ui-static-markup.js";
 import type { MarkupQuerySpelling } from "./engine-reach.js";
 import { stringLiteral as cppStringLiteral } from "../cpp-literals.js";
+import { MEDIA_QUERY } from "../compiler/canvas.js";
 import { regexpConstruction } from "../compiler/regexp-unicode.js";
 import {
     cssPropertyName,
@@ -191,6 +194,8 @@ export interface IntrinsicSpelling {
     engine(): string | undefined;
     /** Whether the program runs as a window application (an application realm). */
     realm(): boolean;
+    /** The DOM library interface the call's receiver is typed as (`HTMLCanvasElement`); undefined for another. */
+    receiverInterface(): string | undefined;
     /**
      * The client box of the call's receiver where it is the canvas that is
      * the engine's surface outside an application realm (`EngineFacts.surfaceCanvases`),
@@ -929,6 +934,25 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        // The canvas the engine draws to takes keyboard focus natively; a
+        // retained UI element through the UI's focus (`focusVisible` not
+        // spelled yet).
+        [
+            "HTMLOrSVGElement.prototype.focus",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp:
+                        spelling.receiverInterface() === "HTMLCanvasElement"
+                        ? canvasFocusCpp(engine(spelling))
+                        : uiFocusCpp(
+                              engine(spelling),
+                              element(call.receiver, spelling, "A focused element"),
+                          ),
+                    held: "void",
+                };
+            },
+        ],
         [
             "Element.prototype.setAttribute",
             (call, spelling) => {
@@ -1568,6 +1592,26 @@ function windowObjectRows(): [string, Speller][] {
                   "A MutationObserver the IR does not hold as its handle is not spelled yet.",
               );
     return [
+        // A media query list over the Window realm's viewport and input.
+        [
+            "matchMedia",
+            (call, spelling) => {
+                if (!spelling.realm())
+                    spelling.refuse(
+                        "matchMedia outside an application realm is not spelled yet.",
+                    );
+                const [query] = plainArguments(call, spelling, 1, 1);
+                if (
+                    typeof query!.known === "string" &&
+                    !MEDIA_QUERY.represented(query!.known)
+                )
+                    spelling.refuse(MEDIA_QUERY.refusal);
+                return {
+                    cpp: MEDIA_QUERY.create(spelling.string(query!)),
+                    held: "handle:worker-media-query",
+                };
+            },
+        ],
         [
             "MutationObserver",
             (call, spelling) => {
@@ -1773,6 +1817,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
         ]),
+        // A canvas's focus is the native surface's; an element's is the
+        // UI's, which holding the element reached.
+        ["HTMLOrSVGElement.prototype.focus", []],
         // A window listener's are its type's (`intrinsicCallFeatures`).
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],

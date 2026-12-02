@@ -288,7 +288,13 @@ async function runBuffered(
 
 /** The bblitec invocation for a scene: its entry, its output and the
  *  options its registry entry declares. */
-function compilerArguments(scene: SceneDefinition): string[] {
+/** The compiler pipeline a registry compile runs (`--pipeline`, the compiler's own flag). */
+type CompilePipeline = "current" | "ir";
+
+function compilerArguments(
+    scene: SceneDefinition,
+    pipeline: CompilePipeline = "current",
+): string[] {
     const arguments_ = [
         join(compilerDistSource(), "cli.js"),
         ...(scene.page
@@ -329,6 +335,7 @@ function compilerArguments(scene: SceneDefinition): string[] {
     // Diagnostic CPU scopes for the named source functions (docs/debugging.md).
     const sourceProfile = process.env.BBLITE_SOURCE_PROFILE;
     if (sourceProfile) arguments_.push("--source-profile", sourceProfile);
+    if (pipeline === "ir") arguments_.push("--pipeline", "ir");
     return arguments_;
 }
 
@@ -338,14 +345,25 @@ function coldBuild(): boolean {
     return process.env.BBLITE_COLD_BUILD === "1";
 }
 
-async function compile(idOrSource: string): Promise<void> {
+async function compile(
+    idOrSource: string,
+    pipeline: CompilePipeline = "current",
+): Promise<void> {
     await compileScenes(
         idOrSource === "all" ? scenes : [resolveScene(idOrSource)],
+        pipeline,
     );
 }
 
+/**
+ * Generates each stale scene through `pipeline`, then specializes the
+ * physics debug geometry of each one a physics viewer reaches from its
+ * own build's construction (`specializePhysicsDebugGeometry`), whichever
+ * pipeline generated it.
+ */
 async function compileScenes(
     selected: readonly SceneDefinition[],
+    pipeline: CompilePipeline = "current",
 ): Promise<void> {
     // A scene whose recorded inputs are unchanged is not generated again:
     // its tree already holds what the compiler would write. What a hit
@@ -355,7 +373,10 @@ async function compileScenes(
     const stale: SceneDefinition[] = [];
     let refreshedStamps = 0;
     for (const scene of selected) {
-        if (!cold && generationIsCurrent(scene, compilerArguments(scene))) {
+        if (
+            !cold &&
+            generationIsCurrent(scene, compilerArguments(scene, pipeline))
+        ) {
             if (refreshBuildStamp(scene.output)) refreshedStamps += 1;
         } else {
             stale.push(scene);
@@ -396,7 +417,7 @@ async function compileScenes(
         (scene) => scene.id,
         (scene) =>
             runBuffered({ buffer: stale.length > 1 }, async (run) => {
-                const arguments_ = compilerArguments(scene);
+                const arguments_ = compilerArguments(scene, pipeline);
                 const startedAt = Date.now();
                 await run(
                     process.execPath,
@@ -425,7 +446,7 @@ async function compileScenes(
         // for the rest of the pool between them.
         recordGeneration(
             scene,
-            compilerArguments(scene),
+            compilerArguments(scene, pipeline),
             generation.startedAt,
             {
                 durationMs: generation.durationMs + Date.now() - specializedAt,
@@ -3158,8 +3179,12 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "compile",
         argument: SCENE_OR_ALL_ARGUMENT,
-        flags: { value: AD_HOC_SOURCE_FLAGS, boolean: ["--cold"] },
-        summary: "generate C++, WGSL, assets and manifests",
+        flags: {
+            value: [...AD_HOC_SOURCE_FLAGS, "--pipeline"],
+            boolean: ["--cold"],
+        },
+        summary:
+            "generate C++, WGSL, assets and manifests (--pipeline current|ir, the compiler's)",
         lock: true,
     },
     {
@@ -3416,9 +3441,15 @@ async function main(): Promise<void> {
             if (!runStatus(id!, parsed.flags.has("--run")))
                 process.exitCode = 1;
             return;
-        case "compile":
-            await withColdBuild(parsed, () => compile(id!));
+        case "compile": {
+            const pipeline = parsed.values.get("--pipeline") ?? "current";
+            if (pipeline !== "current" && pipeline !== "ir")
+                throw new Error(
+                    `compile: --pipeline is current or ir, not ${pipeline}.`,
+                );
+            await withColdBuild(parsed, () => compile(id!, pipeline));
             return;
+        }
         case "build":
             await withBuildOptions("build", parsed, () => build(id!));
             return;

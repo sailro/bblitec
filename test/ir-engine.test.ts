@@ -6778,7 +6778,11 @@ main().catch(console.error);
 `,
         { fileName: "runtime-box.ts" },
     );
-    assert.match(cpp, /bbl::create_box\([^;]*random/);
+    // The run's size, which runs code, bound once for the three extents.
+    assert.match(
+        cpp,
+        /\[&\]\(\) \{ const double (\w+) = \(static_cast<double>\(bbl::js::random_js\(\)\) \+ 1\.0\); return bbl::create_box\([^;]*bbl::BoxOptions\{static_cast<float>\(\1\), static_cast<float>\(\1\), static_cast<float>\(\1\)\}\)/,
+    );
 });
 
 test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
@@ -7263,7 +7267,8 @@ main().catch(console.error);
     assert.deepEqual(asset?.sceneUnlit, { tint: [0.5, 0.5, 0.5] });
     // A list the program may change past the fill knows no mesh: a store
     // that needs the mesh's record refuses (a material store takes a mesh
-    // of a program that makes none of its own as a loaded one).
+    // of a program that makes none of its own as a loaded one, and any
+    // mesh's receiveShadows is its record's at run time).
     refuses(
         "A store the engine reach records, on an engine object it does not know, is not reached yet.",
         `    const meshes: Mesh[] = [];
@@ -7272,7 +7277,7 @@ main().catch(console.error);
     }
     const alias = meshes;
     alias.reverse();
-    meshes[0]!.receiveShadows = true;`,
+    meshes[0]!.id = "first";`,
     );
     // A stamp a branch may skip, or on a list a loop does not walk whole.
     const stamp =
@@ -7952,6 +7957,446 @@ main().catch(console.error);
     assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
     assert.equal(cpp.match(/bbl::create_standard_material\(/g)?.length, 2);
     assert.doesNotMatch(cpp, /\b\w+_label\(/);
+});
+
+test("inlines per call site an awaited async helper returning a record of engine objects, and a helper whose default parameter a call omits", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-async-helper-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext, SceneContext, TransformNode } from "babylon-lite";
+interface Placed { readonly container: AssetContainer; readonly root: TransformNode }
+async function load(engine: EngineContext, url: string): Promise<Placed> {
+    const container = await loadGltf(engine, url);
+    return { container, root: container.entities[0] as TransformNode };
+}
+function place(scene: SceneContext, placed: Placed, x: number, y = 0): void {
+    placed.root.position.set(x, y, 0);
+    addToScene(scene, placed.container);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const [a, b] = await Promise.all([load(engine, "a.glb"), load(engine, "b.glb")]);
+    place(scene, a, 1);
+    place(scene, b, 2, 3);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each call its own load and placement: neither helper left.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\b\w+_(?:load|place)\(/);
+});
+
+test("places a container the run chooses, a clone's or a loaded one, in a loop over a run-time list, and stores receiveShadows on the meshes it pushed", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-placed-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name, children: [1] }, { name: "child" }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, cloneTransformNode, createArcRotateCamera, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createSceneContext, getContainerMeshes, loadGltf, registerScene, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { AssetContainer, EngineContext, Mesh, SceneContext, TransformNode } from "babylon-lite";
+interface PlacementAsset { readonly container: AssetContainer; readonly root: TransformNode; placed: boolean }
+async function loadPlacementAsset(engine: EngineContext, url: string): Promise<PlacementAsset> {
+    const container = await loadGltf(engine, url);
+    return { container, root: container.entities[0] as TransformNode, placed: false };
+}
+function placeAsset(scene: SceneContext, asset: PlacementAsset, meshes: Mesh[], x: number, quarterTurns = 0): void {
+    const container = asset.placed ? { entities: [cloneTransformNode(asset.root)] } : asset.container;
+    asset.placed = true;
+    const root = container.entities[0] as TransformNode;
+    root.position.set(x, 0, 0);
+    root.rotation.y = (quarterTurns * Math.PI) / 2;
+    addToScene(scene, container);
+    meshes.push(...getContainerMeshes(container));
+}
+const CELLS = [{ x: 1, kind: "a" }, { x: 2, kind: "b" }, { x: 3, kind: "a" }];
+function cells(list: readonly { x: number; kind: string }[]): { x: number; kind: string }[] {
+    return list.map((cell) => ({ x: cell.x * 2, kind: cell.kind }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sun = createDirectionalLight([0, -1, 0], 1);
+    addToScene(scene, sun);
+    const shadows = createCsmDirectionalShadowGenerator(engine, sun, { mapSize: 512 });
+    sun.shadowGenerator = shadows;
+    const [a, b] = await Promise.all([loadPlacementAsset(engine, "a.glb"), loadPlacementAsset(engine, "b.glb")]);
+    const meshes: Mesh[] = [];
+    for (const c of cells(CELLS)) {
+        placeAsset(scene, c.kind === "a" ? a : b, meshes, c.x, 1);
+    }
+    for (const x of [1, 2]) {
+        placeAsset(scene, a, meshes, x);
+    }
+    const track = { meshes };
+    for (const mesh of track.meshes) {
+        mesh.receiveShadows = true;
+    }
+    const casters = (): void => setShadowTaskCasterMeshes(shadows, [...meshes, ...track.meshes]);
+    casters();
+    window.addEventListener("keydown", () => casters());
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // A clone's container where the asset was placed, else the loaded one.
+    assert.match(
+        cpp,
+        /\? bbl::cloned_asset_container\(bbl::clone_scene_node\(/,
+    );
+    assert.match(cpp, /bbl::add_to_scene\(\w+, \w+_container\)/);
+    assert.match(cpp, /\.receives_shadows = true;/);
+    assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+});
+
+test("unrolls a map over a literal list into per-element loads of an async helper, each URL a module-relative helper's, an element read handing out a record no store writes", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-mapped-loads-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, TransformNode } from "babylon-lite";
+function assetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/bundle/", "/");
+    return url.href;
+}
+interface Def { name: string; url: string; moto: boolean }
+const DEFS: readonly Def[] = [
+    { name: "A", url: "./a.glb", moto: false },
+    { name: "B", url: "./b.glb", moto: true },
+];
+interface Loaded { readonly root: TransformNode; readonly moto: boolean }
+async function loadOne(engine: EngineContext, scene: SceneContext, url: string, moto = false): Promise<Loaded> {
+    const container = await loadGltf(engine, url);
+    addToScene(scene, container);
+    return { root: container.entities[0] as TransformNode, moto };
+}
+class Garage {
+    static async load(engine: EngineContext, scene: SceneContext): Promise<readonly Loaded[]> {
+        const all = await Promise.all(DEFS.map((def) => loadOne(engine, scene, assetUrl(def.url, import.meta.url), def.moto)));
+        return all;
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await Garage.load(engine, scene);
+    loaded[0]!.root.position.set(1, 0, 0);
+    canvas.dataset.vehicle = DEFS[0]!.name;
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each element its own load of its packaged file.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+});
+
+test("queries a physics shape's proximity and its cast each step, reading the pin's result records", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addToScene, createArcRotateCamera, createCapsule, createEngine, createHavokWorld, createPhysicsBody, createPhysicsShape, createSceneContext, createSphere, onPhysicsAfterStep, PhysicsMotionType, PhysicsShapeType, registerScene, setPhysicsBodyShape, shapeCast, shapeProximity, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp);
+    const probe = createPhysicsShape(world, { type: PhysicsShapeType.SPHERE, parameters: { center: { x: 0, y: 0, z: 0 }, radius: 0.5 } });
+    const capsule = createCapsule(engine, { height: 2, radius: 0.5 });
+    addToScene(scene, capsule);
+    const body = createPhysicsBody(world, capsule, PhysicsMotionType.ANIMATED);
+    setPhysicsBodyShape(world, body, createPhysicsShape(world, { type: PhysicsShapeType.CAPSULE, parameters: { pointA: { x: 0, y: -0.5, z: 0 }, pointB: { x: 0, y: 0.5, z: 0 }, radius: 0.5 } }));
+    const marker = createSphere(engine, { diameter: 0.1 });
+    addToScene(scene, marker);
+    const start = { x: -3, y: 0, z: 0 };
+    onPhysicsAfterStep(world, () => {
+        const near = shapeProximity(world, { shape: probe, position: { x: -2, y: 0, z: 0 }, rotation: { x: 0, y: 0, z: 0, w: 1 }, maxDistance: 10 });
+        if (near.hasHit) marker.position.set(near.hitPoint.x, near.hitPoint.y, near.distance);
+        const cast = shapeCast(world, { shape: probe, rotation: { x: 0, y: 0, z: 0, w: 1 }, startPosition: start, endPosition: { x: 3, y: 0, z: 0 } });
+        if (cast.hasHit) marker.position.x = cast.fraction;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "shape-queries.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::physics_shape_query_value\(bbl::upstream::shape_proximity\([^,]+, [^,]+, bbl::Vec3d\{\(-2\.0\), 0\.0, 0\.0\}, std::array<double, 4>\{0\.0, 0\.0, 0\.0, 1\.0\}, 10\.0, false\), true\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::physics_shape_query_value\(bbl::upstream::shape_cast\(.*, bbl::Vec3d\{3\.0, 0\.0, 0\.0\}, false, bbl::pal::PhysicsBodyHandle\{\}\), false\)/,
+    );
+});
+
+test("inlines the callback a static method is handed where every call passes it, its module-relative URL folded and the literal passed no more", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-static-callback-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, TransformNode } from "babylon-lite";
+function assetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/bundle/", "/");
+    return url.href;
+}
+const DEFS: readonly { url: string }[] = [{ url: "./a.glb" }, { url: "./b.glb" }];
+interface Loaded { readonly root: TransformNode }
+async function loadOne(engine: EngineContext, scene: SceneContext, url: string): Promise<Loaded> {
+    const container = await loadGltf(engine, url);
+    addToScene(scene, container);
+    return { root: container.entities[0] as TransformNode };
+}
+class Garage {
+    static async load(engine: EngineContext, scene: SceneContext, resolve: (url: string) => string): Promise<readonly Loaded[]> {
+        const all = await Promise.all(DEFS.map((def) => loadOne(engine, scene, resolve(def.url))));
+        return all;
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await Garage.load(engine, scene, (url) => assetUrl(url, import.meta.url));
+    loaded[0]!.root.position.set(1, 0, 0);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each element its own load of its packaged file; the helper is gone.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\bURL\b|_assetUrl\(/);
+});
+
+test("reaches a body's velocity, a run-time sphere diameter, a rig's camera alpha, an instance matrix and billboard sprites a class's methods change each frame", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addBillboardSprite, addBillboardSystemToScene, addToScene, applyPhysicsBodyForce, composeMat4, createArcRotateCamera, createEngine, createFacingBillboardSystem, createGround, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, getPhysicsBodyLinearVelocity, loadSpriteAtlas, onBeforeRender, PhysicsShapeType, registerScene, removeBillboardSprite, setThinInstanceMatrix, setThinInstances, startEngine, updateBillboardSprite } from "babylon-lite";
+import type { ArcRotateCamera, BillboardSpriteHandle, EngineContext, FacingBillboardSpriteSystem, Mesh, SceneContext } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+class Rig {
+    private readonly camera: ArcRotateCamera;
+    private alpha = 0;
+    constructor(scene: SceneContext) {
+        const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        scene.camera = camera;
+        this.camera = camera;
+    }
+    tick(dt: number): void {
+        this.alpha += dt;
+        this.camera.alpha = this.alpha;
+    }
+}
+class Marks {
+    private readonly mesh: Mesh;
+    constructor(engine: EngineContext, scene: SceneContext) {
+        const mesh = createGround(engine, { width: 1, height: 1, subdivisions: 1 });
+        setThinInstances(mesh, new Float32Array(32), 2);
+        addToScene(scene, mesh);
+        this.mesh = mesh;
+    }
+    stamp(index: number, x: number): void {
+        setThinInstanceMatrix(this.mesh, index, composeMat4(x, 0, 0, 0, 0, 0, 1, 1, 1, 1));
+    }
+}
+class Smoke {
+    private readonly system: FacingBillboardSpriteSystem;
+    private readonly live: BillboardSpriteHandle[] = [];
+    constructor(system: FacingBillboardSpriteSystem) {
+        this.system = system;
+    }
+    update(x: number): void {
+        if (this.live.length === 0) this.live.push(addBillboardSprite(this.system, { position: [x, 0, 0], sizeWorld: [1, 1], frame: 0 }));
+        const handle = this.live[0]!;
+        if (x > 10) {
+            removeBillboardSprite(handle);
+            this.live.pop();
+        } else {
+            updateBillboardSprite(handle, { position: [x, 0, 0] });
+        }
+    }
+}
+const BUMPS = [{ r: 0.5 }, { r: 1 }];
+function bumps(list: readonly { r: number }[]): { r: number }[] {
+    return list.map((bump) => ({ r: bump.r * 2 }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const rig = new Rig(scene);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    for (const bump of bumps(BUMPS)) {
+        const sphere = createSphere(engine, { diameter: bump.r * 2, segments: 8 });
+        addToScene(scene, sphere);
+    }
+    const ball = createSphere(engine, { diameter: 1, segments: 8 });
+    addToScene(scene, ball);
+    const { body } = createPhysicsAggregate(world, ball, PhysicsShapeType.SPHERE, { mass: 1 });
+    const marks = new Marks(engine, scene);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const system = createFacingBillboardSystem(atlas, { capacity: 4 });
+    addBillboardSystemToScene(scene, system);
+    const smoke = new Smoke(system);
+    onBeforeRender(scene, () => {
+        const velocity = getPhysicsBodyLinearVelocity(world, body);
+        applyPhysicsBodyForce(world, body, { x: -velocity.x, y: 0, z: 0 }, { x: 0, y: 0, z: 0 });
+        rig.tick(0.016);
+        marks.stamp(0, velocity.x);
+        smoke.update(velocity.x);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "racer-pieces.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(cpp, /bbl::ir::vec3_value\(bbl::upstream::get_physics_body_linear_velocity\(/);
+    assert.match(cpp, /bbl::set_thin_instance_matrix\(/);
+    assert.match(cpp, /bbl::update_billboard_sprite\(/);
+    assert.match(cpp, /bbl::remove_billboard_sprite\(/);
+});
+
+test("stores a camera's fov compounded each frame and reads a lane of a scene node that may be absent", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-node-lane-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "car.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "car", translation: [0, 2, 0] }],
+        }),
+    );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { TransformNode } from "babylon-lite";
+function find(root: TransformNode, name: string): TransformNode | null {
+    return root.name === name ? root : null;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const container = await loadGltf(engine, "car.glb");
+    addToScene(scene, container);
+    const body = find(container.entities[0] as TransformNode, "car");
+    const rest = body?.position.y ?? 0;
+    onBeforeRender(scene, () => {
+        camera.fov += (0.8 + rest - camera.fov) * 0.1;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    assert.match(cpp, /\.fov = [^;]*\.fov \+ \(/);
+    assert.match(cpp, /bbl::scene_node_position\([^;]*\)\.y/);
+});
+
+test("reads a media query, focuses the canvas and leaves its tabIndex the native surface's in a window application", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    canvas.tabIndex = 0;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const touch = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+    scene.camera = createArcRotateCamera(touch ? 1 : 0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    canvas.focus();
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "media-focus.ts" },
+    );
+    assert.match(cpp, /bbl::pal::create_media_query\(/);
+    assert.match(cpp, /\)->matches\(\)/);
+    assert.match(cpp, /bbl::focus_canvas\(/);
+    assert.doesNotMatch(cpp, /tabIndex|tab_index/);
 });
 
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
@@ -14072,13 +14517,22 @@ await startEngine(engine);
         /bbl::create_box\(.*, bbl::BoxOptions\{static_cast<float>\(\w+_size\), /,
     );
     assert.ok(manifest.features.includes("renderer:geometry-velocity"));
-    assert.throws(
-        () =>
-            compileIrSource(source("Math.random()"), {
-                fileName: "velocity-random.ts",
-            }),
-        /createBox's size takes a number generation knows here\./,
-    );
+    // A size that runs code, which the box reads for each extent, is bound
+    // once before the call, as an options literal's field or as the scalar.
+    for (const [form, file] of [
+        ["{ size: Math.random() }", "velocity-random.ts"],
+        ["Math.random()", "velocity-random-scalar.ts"],
+    ] as const) {
+        const random = compileIrSource(
+            source("size").replace("{ size: size }", form),
+            { fileName: file },
+        ).cpp;
+        assert.match(
+            random,
+            /\[&\]\(\) \{ const double (\w+) = static_cast<double>\(bbl::js::random_js\(\)\); return [^;]*bbl::create_box\([^;]*bbl::BoxOptions\{static_cast<float>\(\1\), static_cast<float>\(\1\), static_cast<float>\(\1\)\}\)/,
+            form,
+        );
+    }
 });
 
 test("reads a tuple each call passes a function where its reach needs the value", () => {

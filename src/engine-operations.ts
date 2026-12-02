@@ -829,6 +829,137 @@ export const PHYSICS_RAYCAST = {
         `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
+/** A physics body's linear or angular velocity as both pipelines read it: the generated getter's `bbl::Vec3d`. */
+export function physicsBodyVelocityCpp(
+    which: "linear" | "angular",
+    world: string,
+    body: string,
+): string {
+    return `bbl::upstream::get_physics_body_${which}_velocity(${world}, ${body})`;
+}
+
+/** A body velocity getter's row: its result the pin's fresh `{ x, y, z }` (`physicsBodyVelocityCpp`). */
+function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
+    return {
+        features: [],
+        parameters: [handle("physics-world"), handle("physics-body")],
+        required: 2,
+        spell: (_engine, [world, body]) =>
+            `bbl::ir::vec3_value(${physicsBodyVelocityCpp(which, world ?? "", body ?? "")})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
+/** The physics shape queries both pipelines reach (`PHYSICS_SHAPE_QUERY`). */
+export type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
+
+/**
+ * `shapeProximity(world, query)` and `shapeCast(world, query)` as both
+ * pipelines spell them: the generated query (`lowerPhysicsQueries`) over
+ * the query record's fields, each spelled natively (the shape, a point a
+ * `bbl::Vec3d`, the rotation four lanes, a scalar a double), triggers missed
+ * and no body excluded where the record names neither. Its result's scalar
+ * is the proximity's `distance` or the cast's `fraction`.
+ */
+export const PHYSICS_SHAPE_QUERY = {
+    fields: {
+        shapeProximity: {
+            required: ["shape", "position", "rotation", "maxDistance"],
+            optional: ["shouldHitTriggers"],
+            scalar: "distance",
+        },
+        shapeCast: {
+            required: ["shape", "rotation", "startPosition", "endPosition"],
+            optional: ["shouldHitTriggers", "ignoreBody"],
+            scalar: "fraction",
+        },
+    },
+    optionRefusal: "Unsupported physics shape query option.",
+    feature: "physics:queries",
+    /** The query's arguments after its world, from its fields' native forms (each required one present: `fail` otherwise). */
+    arguments: (
+        name: PhysicsShapeQueryName,
+        fields: ReadonlyMap<string, string>,
+        fail: (message: string) => never,
+    ): string => {
+        const field = (each: string): string =>
+            fields.get(each) ?? fail(`${name} requires '${each}'.`);
+        const triggers = fields.get("shouldHitTriggers") ?? "false";
+        return [
+            field("shape"),
+            ...(name === "shapeProximity"
+                ? [field("position"), field("rotation"), field("maxDistance"), triggers]
+                : [
+                      field("rotation"),
+                      field("startPosition"),
+                      field("endPosition"),
+                      triggers,
+                      fields.has("ignoreBody")
+                          ? `${field("ignoreBody")}.handle`
+                          : "bbl::pal::PhysicsBodyHandle{}",
+                  ]),
+        ].join(", ");
+    },
+    cpp: (name: PhysicsShapeQueryName, world: string, args: string): string =>
+        `bbl::upstream::shape_${name === "shapeProximity" ? "proximity" : "cast"}(${world}, ${args})`,
+} as const;
+
+/** A physics shape query's row: its record of the query's fields read at run time, its result the pin's record (`bbl::ir::physics_shape_query_value`). */
+function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
+    const { required, optional, scalar } = PHYSICS_SHAPE_QUERY.fields[name];
+    return {
+        features: [PHYSICS_SHAPE_QUERY.feature],
+        parameters: [
+            handle("physics-world"),
+            {
+                kind: "bag",
+                // The query's arguments, each field in its native form.
+                spell: (query) => {
+                    const names: readonly string[] = [...required, ...optional];
+                    if ((query.names ?? []).some((each) => !names.includes(each)))
+                        return query.fail(PHYSICS_SHAPE_QUERY.optionRefusal);
+                    // A record's lanes: a literal's fields, or a value's read at run time.
+                    const lanes = (value: SpelledField, keys: readonly string[]) =>
+                        value.names
+                            ? keys.map((key) =>
+                                  spelledNumber(
+                                      value.field?.(key) ??
+                                          value.fail(`${name}'s record lacks its ${key}.`),
+                                      `${name}'s ${key}`,
+                                  ),
+                              )
+                            : (value.numberFields?.(keys) ??
+                              value.fail(`${name}'s ${keys.join(", ")} record is not spelled here.`));
+                    const fields = new Map<string, string>();
+                    for (const each of names) {
+                        const value = query.field?.(each);
+                        if (value)
+                            fields.set(
+                                each,
+                                each === "shape" || each === "ignoreBody"
+                                    ? value.cpp
+                                    : each === "rotation"
+                                      ? `std::array<double, 4>{${lanes(value, ["x", "y", "z", "w"]).join(", ")}}`
+                                      : each === "maxDistance"
+                                        ? spelledNumber(value, `${name}'s maxDistance`)
+                                        : each === "shouldHitTriggers"
+                                          ? spelledBoolean(value, `${name}'s shouldHitTriggers`)
+                                          : `bbl::Vec3d{${lanes(value, ["x", "y", "z"]).join(", ")}}`,
+                            );
+                    }
+                    return PHYSICS_SHAPE_QUERY.arguments(name, fields, query.fail);
+                },
+            },
+        ],
+        required: 2,
+        spell: (_engine, [world, args]) =>
+            `bbl::ir::physics_shape_query_value(${PHYSICS_SHAPE_QUERY.cpp(name, world ?? "", args ?? "")}, ${scalar === "distance" ? "true" : "false"})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
@@ -2034,6 +2165,14 @@ export const THIN_INSTANCE_UPDATES = {
         `bbl::${drawOnly ? "set_thin_instance_draw_count" : "set_thin_instance_count"}(${engine}, ${mesh}, ${count})`,
     flushCpp: (engine: string, mesh: string): string =>
         `bbl::flush_thin_instances(${engine}, ${mesh})`,
+    /** One instance's matrix, `matrix` a `bbl::js::NumericArrayView` of its lanes. */
+    matrixCpp: (
+        engine: string,
+        mesh: string,
+        index: string,
+        matrix: string,
+    ): string =>
+        `bbl::set_thin_instance_matrix(${engine}, ${mesh}, ${index}, ${matrix})`,
 } as const;
 
 /**
@@ -3045,8 +3184,17 @@ function gridSpriteAtlasFromBag(
     };
 }
 
-/** `BillboardSpriteProps` for an add from an options bag spelled at run time. */
-function billboardPropsFromBag(props: SpelledField, operation: string): string {
+/**
+ * `BillboardSpriteProps` from an options bag spelled at run time: an add's
+ * names its position and size, an update's patches what it names.
+ */
+function billboardPropsFromBag(
+    props: SpelledField,
+    operation:
+        | "addBillboardSprite"
+        | "addBillboardSpriteIndex"
+        | "updateBillboardSprite",
+): string {
     if (!props.names)
         return props.fail(
             "Billboard props are spelled from an object literal only.",
@@ -3071,8 +3219,9 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
     };
     const position = vector("position");
     const sizeWorld = vector("sizeWorld");
-    if (!position) props.fail(`${operation}: position required.`);
-    if (!sizeWorld) props.fail(`${operation}: sizeWorld required.`);
+    const update = operation === "updateBillboardSprite";
+    if (!update && !position) props.fail(`${operation}: position required.`);
+    if (!update && !sizeWorld) props.fail(`${operation}: sizeWorld required.`);
     const pivot = vector("pivot");
     const color = vector("color");
     const frame = number("frame");
@@ -6021,6 +6170,8 @@ export const ENGINE_OPERATIONS = operations({
             defaults: [undefined, undefined, VEC3_MATH.normalizeEpsilon],
         },
     ),
+    shapeProximity: physicsShapeQueryRow("shapeProximity"),
+    shapeCast: physicsShapeQueryRow("shapeCast"),
     /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
     physicsRaycast: {
         features: [],
@@ -7024,6 +7175,28 @@ export const ENGINE_OPERATIONS = operations({
             THIN_INSTANCE_UPDATES.flushCpp(engine, mesh ?? ""),
         synchronous: true,
     },
+    /** One instance's matrix, a list of its lanes (`THIN_INSTANCE_UPDATES`); the mesh's record notes its pool. */
+    setThinInstanceMatrix: {
+        features: ["mesh:thin-instances-dynamic"],
+        parameters: [
+            handle("mesh"),
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (matrix) =>
+                    `bbl::js::NumericArrayView(bbl::ir::typed_array_of<float, double>(${matrix.cpp}, "setThinInstanceMatrix"))`,
+            },
+        ],
+        required: 3,
+        spell: (engine, [mesh, index, matrix]) =>
+            THIN_INSTANCE_UPDATES.matrixCpp(
+                engine,
+                mesh ?? "",
+                index ?? "",
+                matrix ?? "",
+            ),
+        synchronous: true,
+    },
     /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */
     setThinInstanceColors: {
         features: ["mesh:thin-instance-colors"],
@@ -7430,6 +7603,8 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::upstream::set_physics_body_collision_events_enabled(${world}, ${body}, ${enabled})`,
         synchronous: true,
     },
+    getPhysicsBodyLinearVelocity: physicsBodyVelocityRow("linear"),
+    getPhysicsBodyAngularVelocity: physicsBodyVelocityRow("angular"),
     applyPhysicsBodyForce: {
         features: [],
         parameters: [
@@ -9044,6 +9219,30 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [system, props]) =>
             `bbl::add_billboard_sprite(${engine}, ${system}, ${props})`,
         result: "billboard-sprite",
+        synchronous: true,
+    },
+    /** A sprite's props patch, each unnamed field the slot's own. */
+    updateBillboardSprite: {
+        features: ["sprite:billboard"],
+        parameters: [
+            handle("billboard-sprite"),
+            {
+                kind: "bag",
+                spell: (props) =>
+                    billboardPropsFromBag(props, "updateBillboardSprite"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [sprite, props]) =>
+            `bbl::update_billboard_sprite(${engine}, ${sprite}, ${props})`,
+        synchronous: true,
+    },
+    removeBillboardSprite: {
+        features: ["sprite:billboard"],
+        parameters: [handle("billboard-sprite")],
+        required: 1,
+        spell: (engine, [sprite]) =>
+            `bbl::remove_billboard_sprite(${engine}, ${sprite})`,
         synchronous: true,
     },
     /**

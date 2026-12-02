@@ -90,6 +90,20 @@ function canvasOwner(
     return context.compileValue(expression);
 }
 
+/**
+ * `matchMedia(query)` and its result's reads, as both pipelines spell
+ * them: the Window realm's `bbl::pal::MediaQueryList` (`refusal` for a
+ * literal query outside the represented grammar, `parseMediaQuery`).
+ */
+export const MEDIA_QUERY = {
+    reads: ["matches", "media"],
+    refusal: "matchMedia query is outside the represented media grammar.",
+    represented: (query: string): boolean =>
+        parseMediaQuery(query, "window") !== undefined,
+    create: (query: string): string => `bbl::pal::create_media_query(${query})`,
+    read: (owner: string, name: string): string => `(${owner})->${name}()`,
+} as const;
+
 export function readMediaQueryProperty(
     context: CanvasContext,
     owner: Value,
@@ -97,13 +111,13 @@ export function readMediaQueryProperty(
 ): Value | undefined {
     if (
         owner.kind !== "worker-media-query" ||
-        !["matches", "media"].includes(access.name.text)
+        !(MEDIA_QUERY.reads as readonly string[]).includes(access.name.text)
     )
         return undefined;
     requireWindowHost(context, access);
     return {
         kind: access.name.text === "matches" ? "boolean" : "string",
-        cpp: `(${owner.cpp})->${access.name.text}()`,
+        cpp: MEDIA_QUERY.read(owner.cpp, access.name.text),
         readOnly: true,
     };
 }
@@ -255,7 +269,7 @@ export function compileCanvasValue(
                 result: { kind: "handle", handle: "worker-media-query" },
                 identity: true,
             },
-            "return bbl::pal::create_media_query(argument_0);",
+            `return ${MEDIA_QUERY.create("argument_0")};`,
         );
     }
     const accessor = hostAccessorValue(context, node);
@@ -405,16 +419,17 @@ export function compileCanvasValue(
             const query = context.unwrap(argumentAt(node, 0));
             if (
                 ts.isStringLiteralLike(query) &&
-                parseMediaQuery(query.text, "window") === undefined
+                !MEDIA_QUERY.represented(query.text)
             )
-                return context.fail(
-                    query,
-                    "matchMedia query is outside the represented media grammar.",
-                );
+                return context.fail(query, MEDIA_QUERY.refusal);
             return {
                 kind: "worker-media-query",
                 dataType: { kind: "handle", handle: "worker-media-query" },
-                cpp: `bbl::pal::create_media_query(${context.dataLowerer.compileForSink(argumentAt(node, 0), { kind: "string" })})`,
+                cpp: MEDIA_QUERY.create(
+                    context.dataLowerer.compileForSink(argumentAt(node, 0), {
+                        kind: "string",
+                    }),
+                ),
                 impure: true,
             };
         }

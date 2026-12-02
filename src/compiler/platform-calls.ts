@@ -61,6 +61,8 @@ import {
     uiReplaceChildrenCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
+    canvasFocusCpp,
+    uiFocusCpp,
 } from "./ui-operations.js";
 import { canvas2DCallCpp, canvas2DMethod } from "./canvas-2d.js";
 import {
@@ -867,7 +869,7 @@ export class PlatformCalls {
         ) {
             return {
                 kind: "void",
-                cpp: `bbl::focus_canvas(${this.context.requireDefaultEngine(call)})`,
+                cpp: canvasFocusCpp(this.context.requireDefaultEngine(call)),
             };
         }
         if (
@@ -2027,7 +2029,7 @@ export class PlatformCalls {
             this.context.expectArgumentCount(call, 0, 1);
             const visible = this.focusVisibleOption(call.arguments[0]);
             const engine = this.context.requireEngine(element, call);
-            const focus = `bbl::ui_focus(${engine}, ${element.cpp}${visible === undefined ? "" : `, ${visible}`})`;
+            const focus = uiFocusCpp(engine, element.cpp, visible);
             return {
                 kind: "void",
                 cpp: whenPresent(element, focus),

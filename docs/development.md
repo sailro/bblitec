@@ -115,7 +115,7 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 | `help [command]`, `list [--json]`, `show <scene>` | Usage and registry data |
 | `show <scene> --activation\|--adaptations\|--provenance` | Feature/evidence inventory |
 | `status <scene> [--run]` | Generation, payload and executable stamps |
-| `compile <scene\|all>` | C++, WGSL, assets, manifests |
+| `compile <scene\|all> [--pipeline current\|ir]` | C++, WGSL, assets, manifests, through the compiler's pipeline |
 | `build <scene\|all>` | Native build/deployment; no shader compilation |
 | `process <scene\|all> [--cold]` | Generate, compile shaders, build; `--cold` redoes work without deleting caches |
 | `parity <scene\|all> [--backend sdl_gpu\|dawn]` | Measure against the reference ([ladder](debugging.md#the-ladder)) |
