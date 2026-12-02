@@ -77,6 +77,7 @@ import type {
 } from "./model.js";
 import { rewriteFunction, rewriter, walkFunction, walker } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
+import { pinnedResourceValueKind } from "../compiler/data-types/pinned-handles.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
     foldedSearchParamGet,
@@ -251,6 +252,7 @@ export function engineStage(
         };
     }
     foldPinnedConstants(program, checker);
+    spriteRendererHookPushes(program, checker);
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
@@ -2979,6 +2981,59 @@ function foldPinnedConstants(
 }
 
 /**
+ * A statement pushing a hook onto a sprite renderer's own per-frame list
+ * (`renderer._beforeUpdate.push(hook)`): the engine operation that
+ * installs it (`spriteRendererBeforeUpdate`). A push whose length is
+ * read stays a push of the list, which the engine does not hold.
+ */
+function spriteRendererHookPushes(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            const push =
+                statement.kind === "expression" ? statement.value : undefined;
+            // The list's `push`, a method of the pin's field.
+            const hooks =
+                push?.kind === "call" &&
+                push.callee.kind === "method" &&
+                push.callee.name === "push" &&
+                !push.callee.optional
+                    ? unview(push.callee.receiver)
+                    : undefined;
+            const [hook, ...others] =
+                push?.kind === "call" ? push.arguments : [];
+            if (
+                push?.kind !== "call" ||
+                hooks?.kind !== "property" ||
+                hooks.name !== "_beforeUpdate" ||
+                pinnedResourceValueKind(hooks.object.type) !==
+                    "sprite-renderer" ||
+                !hook ||
+                hook.spread ||
+                others.length > 0
+            )
+                return undefined;
+            return {
+                kind: "expression",
+                value: {
+                    kind: "call",
+                    node: push.node,
+                    type: checker.getVoidType(),
+                    callee: {
+                        kind: "intrinsic",
+                        name: `${PINNED_PACKAGE}#spriteRendererBeforeUpdate`,
+                        optional: false,
+                    },
+                    arguments: [{ value: hooks.object, spread: false }, hook],
+                    optional: false,
+                },
+            };
+        });
+}
+
+/**
  * Reads the page's `location` as the values generation knows (the
  * deployment's, `deploymentLocation`), as the entry compiler folds them.
  */
@@ -3195,7 +3250,8 @@ function settledTruthiness(
             const shape = fn && !fn.async && !fn.generator && returnedLast(fn);
             return shape &&
                 shape.before.every(
-                    (each) => each.kind === "declare" || each.kind === "expression",
+                    (each) =>
+                        each.kind === "declare" || each.kind === "expression",
                 )
                 ? settle(shape.returned)
                 : undefined;
