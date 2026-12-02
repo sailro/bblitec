@@ -22,6 +22,7 @@ import {
 } from "./retained-options.js";
 import { overlayRefusals } from "../../lowering/overlay-scene-lowerer.js";
 import { argumentAt } from "../syntax.js";
+import { RENDER_TARGET_DEPTH_SAMPLING } from "../render-target-options.js";
 import {
     postProcessComposite,
     postProcessEffect,
@@ -255,10 +256,7 @@ function compileDepthSampler(
         context.emitDiscardedValue(value);
         return "false";
     }
-    return context.fail(
-        node,
-        "Render-target depth sampling requires withSampledDepthTexture or an absent provider.",
-    );
+    return context.fail(node, RENDER_TARGET_DEPTH_SAMPLING.provider);
 }
 
 function reachRenderer(
@@ -773,16 +771,10 @@ export function compileEngineIntrinsic(
                 (!options.signature.depthFormat ||
                     options.signature.samples !== 1)
             ) {
-                context.fail(
-                    call,
-                    "withSampledDepthTexture requires a single-sample depth attachment.",
-                );
+                context.fail(call, RENDER_TARGET_DEPTH_SAMPLING.singleSample);
             }
             if (!options.hasColor && knownCondition(sampleDepth) !== true) {
-                context.fail(
-                    call,
-                    "A colorless render-target texture requires withSampledDepthTexture.",
-                );
+                context.fail(call, RENDER_TARGET_DEPTH_SAMPLING.colorless);
             }
             for (const feature of ENGINE_OPERATIONS.createRenderTargetTexture
                 .features)

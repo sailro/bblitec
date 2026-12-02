@@ -5763,6 +5763,26 @@ export const ENGINE_OPERATIONS = operations({
      * mesh made from data, drawn by the line variant its flags settle; the
      * engine reach spells it whole (`lineSystemCreationCpp`).
      */
+    /** A Standard material's no-color view: a material slot of its own. */
+    createStandardNoColorMaterialView: {
+        features: ["material:no-color-view", "renderer:scene"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::create_standard_no_color_material_view(${engine}, ${material})`,
+        result: "material",
+        synchronous: true,
+    },
+    /** A scene-code PBR material's no-color view: a copy of its record (`recordScenePbrNoColorView`). */
+    createPbrNoColorMaterialView: {
+        features: ["material:no-color-view", "renderer:scene"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::create_pbr_no_color_material_view(${engine}, ${material})`,
+        result: "material",
+        synchronous: true,
+    },
     /** A line material of the permutation its flags settle (`lineMaterialCreationCpp`). */
     createLineMaterial: {
         features: ["mesh:lines", "material:shader", "renderer:scene"],
@@ -6662,7 +6682,12 @@ export const ENGINE_OPERATIONS = operations({
      */
     createRenderTargetTexture: {
         features: ["frame-graph:resources", RENDER_TARGET_FACADE_FEATURE],
-        parameters: [handle("engine"), { kind: "prepared" }],
+        // Its depth provider is the engine reach's (`RENDER_TARGET_DEPTH_SAMPLING`).
+        parameters: [
+            handle("engine"),
+            { kind: "prepared" },
+            { kind: "absorbed" },
+        ],
         required: 2,
         // A surface-sized one (`createSurfaceRenderTargetTexture`, the entry
         // compiler's alone) passes `true` after its descriptor.
