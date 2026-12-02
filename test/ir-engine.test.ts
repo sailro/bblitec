@@ -365,7 +365,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
-        functions: [],
+        program: { functions: [], classes: [] },
         preparedCalls: new Map(),
         heldResults: new Map(),
         runtimeMeshes: new Map(),
@@ -3492,7 +3492,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         engine: "v_engine",
         prepared: new Map(),
         callbacks: new Set(),
-        functions: [],
+        program: { functions: [], classes: [] },
         preparedCalls: new Map(),
         heldResults: new Map(),
         runtimeMeshes: new Map(),
@@ -11093,20 +11093,29 @@ main().catch(console.error);
             ),
         /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
     );
-    // An engine object passed where the parameter's type names none, read
-    // there: emission spells its properties by its type, so it refuses.
+    // A parameter whose type names no engine object, every call passing it
+    // a camera: read as that camera, through the engine. Passed a plain
+    // object too, it refuses: emission spells an engine object's
+    // properties by its type.
+    const posed = (calls: string) =>
+        program(`function install(step: number): () => void { return () => { frames += step; }; }
+interface Pose { alpha: number }
+function poseAlpha(pose: Pose): number { return pose.alpha; }`)
+            .replace(
+                "    await registerScene(scene);",
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    ${calls}\n    await registerScene(scene);`,
+            )
+            .replace("import { createEngine,", "import { createArcRotateCamera, createEngine,");
+    const { cpp: camera } = compileIrSource(posed("frames += poseAlpha(camera);"), {
+        fileName: "structural-camera-parameter.ts",
+    });
+    assert.match(camera, /bbl::ir::unbox_engine<bbl::CameraHandle>\([^;]*"a camera"\)\)\.alpha/);
     assert.throws(
         () =>
-            compileIrSource(
-                program(`function install(step: number): () => void { return () => { frames += step; }; }
-interface Pose { alpha: number }
-function poseAlpha(pose: Pose): number { return pose.alpha; }`).replace(
-                    "    await registerScene(scene);",
-                    "    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    frames += poseAlpha(camera);\n    await registerScene(scene);",
-                ).replace("import { createEngine,", "import { createArcRotateCamera, createEngine,"),
-                { fileName: "structural-camera-parameter.ts" },
-            ),
-        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet/,
+            compileIrSource(posed("frames += poseAlpha(camera) + poseAlpha({ alpha: 1 });"), {
+                fileName: "structural-mixed-parameter.ts",
+            }),
+        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too/,
     );
 });
 
@@ -12954,6 +12963,33 @@ panel(${stack});
     );
 });
 
+test("knows the markups a loop over a record literal's elements stores, their fields joined arrays", () => {
+    const { cpp } = compileIrSource(
+        `const ICON_A = ["<div>", "a", "</div>"].join("");
+const ICON_B = ["<span>", "b", "</span>"].join("");
+const TOOLS: readonly { readonly key: string; readonly icon: string }[] = [
+    { key: "1", icon: ICON_A },
+    { key: "2", icon: ICON_B },
+];
+const root = document.createElement("div");
+for (const tool of TOOLS) {
+    const button = document.createElement("button");
+    button.innerHTML = tool.icon + \`<span class="key">\${tool.key}</span>\`;
+    root.appendChild(button);
+}
+document.body.append(root);
+`,
+        { fileName: "markup-loop.ts" },
+    );
+    const arms = [...cpp.matchAll(/if \(stored == "([^;]*?)"\) return "/g)].map(
+        (match) => match[1]!.replace(/\\"/g, '"'),
+    );
+    // Each element's markup, within the superset of each field's strings.
+    assert.ok(arms.includes('<div>a</div><span class="key">1</span>'), arms.join("\n"));
+    assert.ok(arms.includes('<span>b</span><span class="key">2</span>'), arms.join("\n"));
+    assert.equal(arms.length, 4);
+});
+
 test("creates SVG elements of the tags a parameter passes, stores cssText by its known strings, and replaces children", () => {
     const source = (
         tag: string,
@@ -13283,7 +13319,7 @@ test("refuses an element query that markup may answer other than at generation",
 })();
 `),
             ),
-        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet/,
+        /An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup or of a created element no such markup may be inside, is not reached yet/,
     );
 });
 

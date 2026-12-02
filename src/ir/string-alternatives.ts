@@ -34,6 +34,7 @@ export function stringAlternatives(
             fn.parameters.map((parameter) => parameter.local),
         ),
     );
+    const loops = new Map<IrLocal, IrExpression>();
     const write = (local: IrLocal, value: IrExpression | undefined): void => {
         const known = writes.has(local) ? writes.get(local) : [];
         writes.set(local, value && known ? [...known, value] : undefined);
@@ -56,8 +57,25 @@ export function stringAlternatives(
             (statement) => {
                 if (statement.kind === "declare")
                     write(statement.local, statement.initializer);
+                if (statement.kind === "for-of" && !statement.await)
+                    loops.set(statement.local, statement.iterable);
             },
         );
+    /**
+     * The elements a `for...of`'s local takes, each in turn, where it
+     * walks a read-only array literal (`literalOf`) holding no spread.
+     */
+    const loopElements = (
+        local: IrLocal,
+    ): readonly IrExpression[] | undefined => {
+        const iterable = loops.get(local);
+        const list =
+            !local.reassigned && iterable ? literalOf(iterable) : undefined;
+        return list?.kind === "array" &&
+            !list.elements.some((element) => element.spread)
+            ? list.elements.map((element) => element.value)
+            : undefined;
+    };
     const reading = new Set<IrLocal>();
     const strings = (
         expression: IrExpression,
@@ -69,6 +87,10 @@ export function stringAlternatives(
             const held = bound.get(local);
             if (held) return held;
             if (reading.has(local)) return undefined;
+            // A loop's local: each element of the literal it walks.
+            const elements = loopElements(local);
+            if (elements)
+                return union(elements.map((each) => strings(each, bound)));
             // A parameter some call site passes another way holds any value.
             const passed = parameters.has(local) ? passedArguments(local) : [];
             const written = writes.has(local) ? writes.get(local) : [];
@@ -126,6 +148,33 @@ export function stringAlternatives(
                 );
             }
             case "call": {
+                // An array literal's join (`[...].join("")`): each element's
+                // strings in order, between the separator generation knows.
+                if (
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Array.prototype.join" &&
+                    value.callee.receiver
+                ) {
+                    const list = unview(value.callee.receiver);
+                    const [separator, ...extra] = value.arguments;
+                    const between = separator
+                        ? generationValue(separator.value)
+                        : ",";
+                    if (
+                        list.kind !== "array" ||
+                        list.elements.some((element) => element.spread) ||
+                        separator?.spread ||
+                        extra.length > 0 ||
+                        typeof between !== "string"
+                    )
+                        return undefined;
+                    return product(
+                        list.elements.flatMap((element, index) => [
+                            ...(index > 0 ? [[between]] : []),
+                            strings(element.value, bound),
+                        ]),
+                    );
+                }
                 // A program function returning one expression of its parameters.
                 const fn =
                     value.callee.kind === "function"
@@ -174,6 +223,17 @@ export function stringAlternatives(
         const literal = literalOf(expression);
         if (literal) return literal.kind === "object" ? [literal] : undefined;
         const value = unview(expression);
+        // A loop's local: each record literal of the literal it walks.
+        const elements = value.kind === "local" && loopElements(value.local);
+        if (elements) {
+            const each = elements
+                .map((element) => literalOf(element))
+                .filter(
+                    (record): record is RecordLiteral =>
+                        record?.kind === "object",
+                );
+            return each.length === elements.length ? each : undefined;
+        }
         if (value.kind === "local") {
             const written = writes.has(value.local)
                 ? writes.get(value.local)

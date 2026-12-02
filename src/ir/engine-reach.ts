@@ -87,6 +87,7 @@ import {
     holdsOnly,
     isNullable,
     presentMembers,
+    unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
@@ -680,7 +681,11 @@ import {
 } from "./record-animation.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
-import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
+import {
+    INTRINSIC_FEATURES,
+    intrinsicCallFeatures,
+    IR_GLOBAL_VALUES,
+} from "./intrinsics.js";
 import {
     nodeParticleColumnWidths,
     type NodeParticleCamera,
@@ -823,7 +828,19 @@ export interface EngineReach {
      * The parameters typed as any scene node every call passes one kind of
      * node (`sceneNodeKinds`), which emission reads as that node's handle.
      */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
+    /**
+     * The parameters of an object type naming no engine object that every
+     * call passes one kind of engine object, which emission reads as that
+     * object.
+     */
+    readonly passedHandleParameters: ReadonlyMap<
+        IrLocal,
+        NonNullable<ReturnType<typeof engineHandleKind>>
+    >;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
@@ -1190,9 +1207,14 @@ function createdElementTag(expression: IrExpression): string | undefined {
     const read = unview(expression);
     const created =
         read.kind === "local" ? localInitializer(read.local) : undefined;
-    const call = created && unview(created);
+    return created && creationTag(created);
+}
+
+/** The tag, in lower case, an element creation (`document.createElement("style")`) names. */
+function creationTag(expression: IrExpression): string | undefined {
+    const call = unview(expression);
     if (
-        call?.kind !== "call" ||
+        call.kind !== "call" ||
         call.callee.kind !== "intrinsic" ||
         !CREATE_ELEMENT.includes(call.callee.name)
     )
@@ -1202,6 +1224,163 @@ function createdElementTag(expression: IrExpression): string | undefined {
     return known?.kind === "constant" && typeof known.value === "string"
         ? known.value.toLowerCase()
         : undefined;
+}
+
+/**
+ * The tag of the element a field holds where every store of a field of
+ * that name, anywhere in the program, is a plain store of a creation of it
+ * (`this._style = document.createElement("style")`) or of no element
+ * (`null`, `undefined`), whose text store throws as the browser's does;
+ * undefined otherwise.
+ */
+function fieldElementTag(program: IrProgram, name: string): string | undefined {
+    const tags = new Set<string | undefined>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "property" &&
+                expression.target.name === name
+            ) {
+                const stored =
+                    expression.kind === "assign" &&
+                    expression.operator === undefined
+                        ? unview(expression.value)
+                        : undefined;
+                if (
+                    stored?.kind === "constant" &&
+                    (stored.value === null || stored.value === undefined)
+                )
+                    return;
+                tags.add(
+                    expression.kind === "assign" &&
+                        expression.operator === undefined
+                        ? creationTag(expression.value)
+                        : undefined,
+                );
+            }
+        });
+    const [tag, ...others] = tags;
+    return others.length === 0 ? tag : undefined;
+}
+
+/** Whether a value of `type` is an element, where it may be absent too (a store to it stores to the element, or throws). */
+function isUiElement(checker: ts.TypeChecker, type: ts.Type): boolean {
+    const symbol = checker.getNonNullableType(type).symbol;
+    return symbol !== undefined && isUiElementHandleType(symbol);
+}
+
+/**
+ * Whether an element's subtree is all retained elements, which a run-time
+ * query walks: the element a never-reassigned local holds from its
+ * creation, or a field whose every store creates one (or stores none),
+ * where no element whose markup is lowered (`holders`) is it or inside it.
+ * Its parents follow the program's child insertions (`CHILD_INSERTIONS`),
+ * each element they insert, and each they insert into other than a
+ * document root, such an element; undefined where one is not.
+ */
+function retainedSubtrees(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    holders: readonly IrExpression[],
+): (element: IrExpression) => boolean {
+    type Identity = IrLocal | ts.Symbol;
+    const fieldSymbol = (
+        object: IrExpression,
+        name: string,
+    ): ts.Symbol | undefined => {
+        const type = checker.getNonNullableType(object.type);
+        return (
+            type.isTypeParameter() ? (type.getConstraint() ?? type) : type
+        ).getProperty(name);
+    };
+    // A field's every store creates an element or stores none.
+    const createdFields = new Map<ts.Symbol, boolean>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind !== "assign" &&
+                    expression.kind !== "update") ||
+                expression.target.kind !== "property"
+            )
+                return;
+            const symbol = fieldSymbol(
+                expression.target.object,
+                expression.target.name,
+            );
+            if (!symbol) return;
+            const stored =
+                expression.kind === "assign" &&
+                expression.operator === undefined
+                    ? unview(expression.value)
+                    : undefined;
+            const creates =
+                stored !== undefined &&
+                ((stored.kind === "constant" &&
+                    (stored.value === null || stored.value === undefined)) ||
+                    creationTag(stored) !== undefined);
+            createdFields.set(
+                symbol,
+                (createdFields.get(symbol) ?? true) && creates,
+            );
+        });
+    const identity = (element: IrExpression): Identity | undefined => {
+        const read = unview(element);
+        if (read.kind === "local")
+            return !read.local.reassigned &&
+                createdElementTag(read) !== undefined
+                ? read.local
+                : undefined;
+        const symbol =
+            read.kind === "property"
+                ? fieldSymbol(read.object, read.name)
+                : undefined;
+        return symbol && createdFields.get(symbol) ? symbol : undefined;
+    };
+    const parents = new Map<Identity, Set<Identity>>();
+    let unknown = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                !CHILD_INSERTIONS.has(expression.callee.name)
+            )
+                return;
+            const receiver = expression.callee.receiver;
+            const into = receiver && unview(receiver);
+            const documentRoot =
+                into?.kind === "global" && IR_GLOBAL_VALUES.has(into.name);
+            const parent = documentRoot
+                ? undefined
+                : receiver && identity(receiver);
+            if (!documentRoot && !parent) unknown = true;
+            for (const argument of expression.arguments) {
+                if (!isUiElement(checker, argument.value.type)) continue;
+                const child = !argument.spread && identity(argument.value);
+                if (!child) unknown = true;
+                else if (parent)
+                    parents.set(
+                        child,
+                        (parents.get(child) ?? new Set()).add(parent),
+                    );
+            }
+        });
+    const holderIdentities = holders.map(identity);
+    return (element) => {
+        const root = identity(element);
+        if (!root || unknown) return false;
+        for (const holder of holderIdentities) {
+            if (!holder) return false;
+            const seen = new Set<Identity>([holder]);
+            for (const each of seen) {
+                if (each === root) return false;
+                for (const parent of parents.get(each) ?? []) seen.add(parent);
+            }
+        }
+        return true;
+    };
 }
 
 /** What emission spells a recorded store from (`EngineReach.storeSpellings`). */
@@ -1472,8 +1651,9 @@ function authoredMarkupNodes(
  * reassigned. A query of such an owner whose one store is all the content
  * the program gives it finds the markup's elements at generation
  * (`bbl::ui_query_markup`), as the entry compiler finds them: they are not
- * in the retained tree a run-time query walks, so any other element query
- * refuses in a program storing markup.
+ * in the retained tree a run-time query walks, which answers only a query
+ * of a created element no such markup may be inside (`retainedSubtrees`);
+ * another element query refuses in a program storing markup.
  */
 function reachInnerMarkup(
     program: IrProgram,
@@ -1500,11 +1680,6 @@ function reachInnerMarkup(
         };
     },
 ): void {
-    // A store to an element that may be absent stores to the element (or throws).
-    const isElement = (type: ts.Type): boolean => {
-        const symbol = checker.getNonNullableType(type).symbol;
-        return symbol !== undefined && isUiElementHandleType(symbol);
-    };
     const stores: (IrExpression & { kind: "assign" })[] = [];
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -1515,7 +1690,7 @@ function reachInnerMarkup(
                 return;
             if (
                 expression.target.name === "innerHTML" &&
-                isElement(expression.target.object.type)
+                isUiElement(checker, expression.target.object.type)
             )
                 stores.push(expression);
             // A link's href store installs its navigation (`uiElementWrite`).
@@ -1565,6 +1740,8 @@ function reachInnerMarkup(
     // The owners whose markup creates form controls: retained elements,
     // which a run-time query walks.
     const authored = new Set<IrLocal>();
+    // The elements whose markup is lowered, not retained.
+    const loweredHolders: IrExpression[] = [];
     const owners = new Map<
         IrLocal,
         {
@@ -1623,6 +1800,7 @@ function reachInnerMarkup(
                         roots,
                         chosen: alternatives.length > 1,
                     });
+                loweredHolders.push(store.target.object);
                 storeSpellings.set(store, {
                     kind: "lowered-alternatives",
                     alternatives,
@@ -1680,6 +1858,7 @@ function reachInnerMarkup(
                 else if (statement.kind === "return") escapes(statement.value);
             },
         );
+    let retainedSubtree: ((element: IrExpression) => boolean) | undefined;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
@@ -1701,10 +1880,21 @@ function reachInnerMarkup(
                     // A query of retained elements walks them at run time.
                     if (owner && authored.has(owner)) return;
                     const markup = owner && owners.get(owner);
+                    if (
+                        !markup &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.receiver &&
+                        (retainedSubtree ??= retainedSubtrees(
+                            program,
+                            checker,
+                            loweredHolders,
+                        ))(expression.callee.receiver)
+                    )
+                        return;
                     if (!markup)
                         refuse(
                             call.node,
-                            "An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup, is not reached yet: the markup's elements are not in the retained tree a run-time query walks.",
+                            "An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup or of a created element no such markup may be inside, is not reached yet: the markup's elements are not in the retained tree a run-time query walks.",
                         );
                     if (markup.stores !== 1 || changed.has(owner))
                         refuse(
@@ -12646,7 +12836,7 @@ function reachOnce(
             const reads =
                 fn.parameters.length === 1 &&
                 parameter.eventMembers.includes(member)
-                    ? eventParameterUse(fn, program.functions)
+                    ? eventParameterUse(fn, program)
                     : undefined;
             if (
                 fn.parameters.length > 0 &&
@@ -13347,35 +13537,6 @@ function reachOnce(
                 }
                 // An engine object passed to a parameter whose object type
                 // names none, a property of which the program reads:
-                // emission spells an engine object's properties by its type,
-                // so the read would fail at run time. One typed `unknown` or
-                // `any` reads through the guards that narrow it.
-                if (expression.kind === "call" && callee)
-                    for (const [
-                        index,
-                        each,
-                    ] of expression.arguments.entries()) {
-                        const parameter = callee.parameters[index]?.local;
-                        if (
-                            parameter &&
-                            !each.spread &&
-                            !(
-                                parameter.type.flags &
-                                (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
-                            ) &&
-                            engineHandleKind(
-                                checker.getNonNullableType(each.value.type),
-                            ) &&
-                            !engineHandleKind(
-                                checker.getNonNullableType(parameter.type),
-                            ) &&
-                            propertyReadLocals().has(parameter)
-                        )
-                            refuse(
-                                each.value.node,
-                                "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet: emission spells an engine object's properties by its type.",
-                            );
-                    }
                 // A library operation called or constructed, or a global read.
                 const name =
                     expression.kind === "call" &&
@@ -13474,6 +13635,40 @@ function reachOnce(
             if (engineHandleKind(local.type) !== "scene-node") continue;
             const kinds = sceneNodeKinds(local);
             if (kinds?.length === 1) nodeParameterKinds.set(local, kinds[0]!);
+        }
+    // Each parameter of an object type naming no engine object, a property
+    // of which the program reads, that every call passes one kind of engine
+    // object (`passedKnown`): emission reads it as that object. Passed
+    // another engine object it refuses, as emission spells an engine
+    // object's properties by its type. One typed `unknown` or `any` reads
+    // through the guards that narrow it.
+    const passedHandleParameters = new Map<
+        IrLocal,
+        NonNullable<ReturnType<typeof engineHandleKind>>
+    >();
+    for (const fn of program.functions)
+        for (const { local } of fn.parameters) {
+            const declared = checker.getNonNullableType(local.type);
+            if (
+                local.type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+                unionMembers(declared).some(
+                    (each) => engineHandleKind(each) !== undefined,
+                ) ||
+                !propertyReadLocals().has(local)
+            )
+                continue;
+            const passed = passedKnown(local, (argument) =>
+                engineHandleKind(checker.getNonNullableType(argument.type)),
+            );
+            if (passed.every((each) => each === undefined)) continue;
+            const [kind, ...others] = new Set(passed);
+            if (kind !== undefined && others.length === 0 && !local.reassigned)
+                passedHandleParameters.set(local, kind);
+            else
+                refuse(
+                    local.declaration,
+                    "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too: emission spells an engine object's properties by its type.",
+                );
         }
     // A scene node's `children` read is a copy of its list (the IR
     // runtime's `scene_node_children_value`): the list changes only by a
@@ -13596,12 +13791,28 @@ function reachOnce(
 
     // A created <style> element's text is its sheet, lowered at generation
     // as the entry compiler lowers it (`UiStyleLowering`): the element held
-    // in a local from its creation, which its text's stores name.
+    // in a local from its creation, or in a field every store of which
+    // creates one (`fieldElementTag`), which its text's stores name.
     const heldCreations = new Set<IrExpression>();
+    /** The tag of the element a field read holds (`fieldElementTag`). */
+    const heldFieldTag = (object: IrExpression): string | undefined => {
+        const read = unview(object);
+        return read.kind === "property"
+            ? fieldElementTag(program, read.name)
+            : undefined;
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
-            () => undefined,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property" &&
+                    fieldElementTag(program, expression.target.name) !==
+                        undefined
+                )
+                    heldCreations.add(unview(expression.value));
+            },
             (statement) => {
                 if (
                     statement.kind === "declare" &&
@@ -13716,7 +13927,8 @@ function reachOnce(
             if (
                 (expression.target.name !== "textContent" &&
                     expression.target.name !== "innerText") ||
-                createdElementTag(expression.target.object) !== "style"
+                (createdElementTag(expression.target.object) ??
+                    heldFieldTag(expression.target.object)) !== "style"
             )
                 return;
             const sheet =
@@ -13953,6 +14165,7 @@ function reachOnce(
             ...consumedOptions,
         ]),
         nodeParameterKinds,
+        passedHandleParameters,
         keyedStores,
         jsRandomReached,
         adaptations: (ordered) =>

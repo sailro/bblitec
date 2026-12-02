@@ -7038,13 +7038,17 @@ export function programCallee(call: IrExpression): IrFunction | undefined {
 /**
  * The program function a callback argument is: a function literal, or a
  * local declared once with one (a named function, `const tick = () => {}`)
- * or a path holds at one (`returnedValue`'s callback parameter).
+ * or a path holds at one (`returnedValue`'s callback parameter); among
+ * `program`'s functions, a field's (`fieldClosure`).
  */
 export function callbackFunction(
     expression: IrExpression,
+    program?: IrProgram,
 ): IrFunction | undefined {
     const value = unview(expression);
     if (value.kind === "closure") return value.function;
+    if (value.kind === "property" && program)
+        return fieldClosure(program, value.name, fieldOwner(value.object.type));
     // A call of a synchronous program helper that ends returning a closure,
     // no other statement returning: the function each call's closure runs
     // (`onBeforeRender(scene, installSync(camera))`).
@@ -7072,6 +7076,57 @@ export function callbackFunction(
             : undefined;
     const closure = initializer && unview(initializer);
     return closure?.kind === "closure" ? closure.function : undefined;
+}
+
+/** The class a field's object is: its type's, through a class's polymorphic `this`. */
+function fieldOwner(type: ts.Type): ts.Symbol | undefined {
+    const constraint = type.isTypeParameter()
+        ? type.getConstraint()
+        : undefined;
+    return (constraint ?? type).getSymbol();
+}
+
+/**
+ * The function a field holds where every store of a field of that name on
+ * an object of the owner's type (`this` in its class), anywhere in the
+ * program, is a plain store of a closure of that one function
+ * (`this.onKey = (e) => {...}`); undefined otherwise, or with no owner.
+ */
+export function fieldClosure(
+    program: IrProgram,
+    name: string,
+    owner: ts.Symbol | undefined,
+): IrFunction | undefined {
+    if (!owner) return undefined;
+    const stored = new Set<IrFunction | undefined>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "property" &&
+                expression.target.name === name &&
+                fieldOwner(expression.target.object.type) === owner
+            ) {
+                const value =
+                    expression.kind === "assign" &&
+                    expression.operator === undefined
+                        ? unview(expression.value)
+                        : undefined;
+                // A declaration's `undefined`, or a clearing `null`, holds
+                // no function.
+                if (
+                    value?.kind === "constant" &&
+                    (value.value === undefined || value.value === null)
+                )
+                    return;
+                stored.add(
+                    value?.kind === "closure" ? value.function : undefined,
+                );
+            }
+        });
+    const [held, ...others] = stored;
+    return others.length === 0 ? held : undefined;
 }
 
 /**

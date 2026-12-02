@@ -103,6 +103,18 @@ export interface IrClass {
     readonly keyedMethods: readonly IrKeyedMethod[];
 }
 
+/** The method a class's instances run for `name`: their class's or the nearest base's. */
+export function classMethod(
+    cls: IrClass | undefined,
+    name: string,
+): IrFunction | undefined {
+    for (let current = cls; current; current = current.base) {
+        const method = current.methods.get(name);
+        if (method) return method;
+    }
+    return undefined;
+}
+
 /** A method of a key its class's declaration computes. */
 export interface IrKeyedMethod {
     readonly key: IrLocal;

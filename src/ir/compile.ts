@@ -55,6 +55,7 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
+    type EngineReach,
     type KeyedStore,
     type StoreSpelling,
     type TaskTarget,
@@ -121,7 +122,12 @@ export interface IrCompilation {
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
+    /** The parameters every call passes one kind of engine object (`EngineReach.passedHandleParameters`). */
+    readonly passedHandleParameters: EngineReach["passedHandleParameters"];
     /** The stores by a key of several names (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** Whether a live pure-2D binding draws from the seeded JS generator (`EngineReach.jsRandomReached`). */
@@ -317,6 +323,7 @@ function lowerIr(
         pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
         nodeParameterKinds: reach.nodeParameterKinds,
+        passedHandleParameters: reach.passedHandleParameters,
         keyedStores: reach.keyedStores,
         jsRandomReached: reach.jsRandomReached,
         postProcessCompositeCount:
@@ -571,6 +578,7 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         nodeParameterKinds: lowered.nodeParameterKinds,
+        passedHandleParameters: lowered.passedHandleParameters,
         keyedStores: lowered.keyedStores,
         native,
         // A realm's document is made before its entry runs (`realmBody`).
@@ -598,7 +606,7 @@ function engineProgram(
                     },
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
-                    functions: lowered.ir.functions,
+                    program: lowered.ir,
                     preparedCalls: lowered.preparedCalls,
                     heldResults: lowered.heldResults,
                     runtimeMeshes: lowered.runtimeMeshes,

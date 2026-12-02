@@ -183,6 +183,7 @@ import {
     eventReaderRefusal,
     eventRecordCpp,
     recordEventCpp,
+    type EventProgram,
 } from "./event-records.js";
 import {
     callbackFunction,
@@ -574,8 +575,8 @@ export interface EngineEmissionOptions {
     readonly engineSamples: 1 | 4 | undefined;
     /** The functions the engine reach walked as callbacks the engine calls; no other spells as one. */
     readonly callbacks: ReadonlySet<IrFunction>;
-    /** The program's functions, which a callback's parameter may be read in (`eventParameterUse`). */
-    readonly functions: readonly IrFunction[];
+    /** The program's functions and classes, which a callback's parameter may be read in (`eventParameterUse`). */
+    readonly program: EventProgram;
     /**
      * Whether the program is a realm application (`EngineFacts.realm`): its
      * engine is created on the window's canvas and started as a promise.
@@ -745,10 +746,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             // The pointer event its member is called with,
                             // which it reads (the reach checked it).
                             const use =
-                                eventParameterUse(
-                                    callback,
-                                    options.functions,
-                                ) ??
+                                eventParameterUse(callback, options.program) ??
                                 refuse(
                                     value.expression.node,
                                     eventReaderRefusal(`${name}'s ${member}`),
