@@ -1255,6 +1255,13 @@ main().catch(console.error);
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
+    // The drawn atlas is the module's baked sprite atlas, as the entry
+    // compiler registers it, and the folded factory's canvas never runs.
+    assert.deepEqual(
+        manifest.assets.map((asset) => asset.kind),
+        ["sprite-atlas"],
+    );
+    assert.ok(!manifest.features.includes("ui:rml"));
     const refused = (
         shader: string,
         extra: string | undefined,
@@ -6556,7 +6563,7 @@ main().catch(console.error);
 test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
-import { addToScene, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, startEngine } from "babylon-lite";
+import { addToScene, applyPhysicsImpulse, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, setPhysicsTimestepMs, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -6569,7 +6576,11 @@ async function main(): Promise<void> {
     });
     const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
     const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
-    createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1, restitution: 0.75 });
+    setPhysicsTimestepMs(world, (1000 / 60 / 8) * 6);
+    const aggregate = createPhysicsAggregate(world, sphere, PhysicsShapeType.SPHERE, { mass: 1, restitution: 0.75 });
+    const point = Math.random() > 0.5 ? [1, 2, 3] : null;
+    applyPhysicsImpulse(world, aggregate.body, { x: 0, y: 4, z: 0 }, point ? { x: point[0], y: point[1], z: point[2] } : undefined);
+    applyPhysicsImpulse(world, aggregate.body, { x: 1, y: 0, z: 0 }, { x: 0, y: 0, z: 0 });
     await registerScene(scene);
     await startEngine(engine);
 }
@@ -6580,6 +6591,10 @@ main().catch(console.error);
     for (const pattern of [
         /bbl::upstream::create_havok_world\(\w+, bbl::Vec3d\{0\.0, -9\.8, 0\.0\}\)/,
         /bbl::upstream::create_physics_aggregate\(\w+, \w+, bbl::upstream::PhysicsShapeType::SPHERE, bbl::upstream::PhysicsAggregateOptions\{1\.0, bbl::js::Nullable<double>\{\}, bbl::js::Nullable<double>\{0\.75\}, /,
+        /bbl::upstream::set_physics_timestep_ms\(/,
+        // A point the run chooses: none where it is nullish, else its lanes.
+        /bbl::Vec3d\{0\.0, 4\.0, 0\.0\}, \[\]\(const bbl::ir::Value& point\) -> std::optional<bbl::Vec3d> \{ if \(bbl::ir::is_nullish\(point\)\) return std::nullopt;/,
+        /std::optional<bbl::Vec3d>\{bbl::Vec3d\{0\.0, 0\.0, 0\.0\}\}/,
     ])
         assert.match(cpp, pattern);
     // The frame callback's canvas write is erased, and so is its capture.
@@ -9969,6 +9984,32 @@ void main();
     ])
         assert.ok(manifest.features.includes(feature), feature);
 });
+test("sizes a render target at run time from the canvas, as the entry compiler's render_target_dimension", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const target = createRenderTarget({ format: engine.format, samples: 1, size: { width: Math.max(1, Math.floor(canvas.width * 0.5)), height: canvas.height } });
+    console.log(target !== undefined);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "run-time-target.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_render_target\(\w+, bbl::RenderTargetOptions\{1u, true, false, false, bbl::render_target_dimension\(/,
+    );
+    // Both lanes the run's, from the engine's extents.
+    assert.equal(
+        [...cpp.matchAll(/bbl::render_target_dimension\(/g)].length,
+        2,
+    );
+});
 test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
     const source = (
         swap: string,
@@ -12697,6 +12738,66 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
         /if \(!\(\(\w+\.picked_kind != bbl::PickedNodeKind::none\)\)\) .*bbl::picked_node_name\(\w+\)/s,
     );
     assert.ok(manifest.features.includes("mesh:visible"));
+});
+
+test("reads a pick's mesh and ray, a mesh's world matrix, bounds and positions, and the surface canvas's rect", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type Mesh } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const box = createBox(engine, 1);
+addToScene(scene, box);
+await registerScene(scene);
+await startEngine(engine);
+const positions = (box as unknown as { _cpuPositions?: Float32Array })._cpuPositions;
+const wm = box.worldMatrix;
+const min = box.boundMin ?? [-0.5, -0.5, -0.5];
+console.log(positions ? positions.length : -1, wm[12], min[0], box.boundMax?.[1]);
+const boxes = new Map<Mesh, string>([[box, "box"]]);
+const rect = canvas.getBoundingClientRect();
+const info = await pickAsync(createGpuPicker(scene), 640 - rect.left, 360 - rect.top);
+const picked = info.pickedMesh as Mesh | null;
+const d = info.ray?.direction ?? [0, -1, 0];
+console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
+`,
+        { fileName: "pick-mesh.ts" },
+    );
+    // The pick's node as the engine object it is, and its ray, null for a basic pick.
+    assert.match(
+        cpp,
+        /case bbl::PickedNodeKind::mesh: return bbl::ir::box_engine\(bbl::picked_mesh\(info\)\);/,
+    );
+    assert.match(
+        cpp,
+        /if \(!info\.ray\) return bbl::ir::Value\(bbl::js::Null\{\}\);/,
+    );
+    // The pin's Float32Array world matrix, the shared CPU positions, plain bounds.
+    assert.match(
+        cpp,
+        /bbl::ir::typed_copy\(std::vector<float>\(lanes\.begin\(\), lanes\.end\(\)\)\); \}\(bbl::mesh_world_matrix_array\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::typed_value\(\*stream\) : bbl::ir::Value\(\); \}\(bbl::mesh_cpu_stream_owner\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::optional_number_array\(bbl::mesh_bound_min_array\(/,
+    );
+    // The surface canvas sits at the client origin, its size the client box.
+    assert.match(
+        cpp,
+        /bbl::ir::make_dom_rect\(0\.0, 0\.0, [^,]*canvas_client_width, [^)]*canvas_client_height\)/,
+    );
+    assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
+    for (const feature of [
+        "mesh:geometry-access",
+        "platform:web-objects",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+    assert.ok(!manifest.features.includes("ui:rml"));
 });
 
 test("reads a pick that may be absent through the engine, never dynamically", () => {

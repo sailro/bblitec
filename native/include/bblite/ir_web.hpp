@@ -1,7 +1,8 @@
 #pragma once
 // The web platform's data objects for IR programs, each the native value an
-// object holds (`HostObject`): DataView (`js::DataView`) and TextDecoder
-// (`js::TextDecoder`). Emission includes it where a program reaches one.
+// object holds (`HostObject`): DataView (`js::DataView`), TextDecoder
+// (`js::TextDecoder`) and DOMRect. Emission includes it where a program
+// reaches one.
 #include <bblite/features/web_objects.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_text_codec.hpp>
@@ -11,6 +12,9 @@
     "ir_web.hpp holds platform objects in the IR runtime's HostObject slot: BBLITE_WEB_OBJECTS (platform:web-objects)."
 #endif
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <string_view>
 
@@ -21,6 +25,14 @@ struct DataViewState {
     js::DataView view;
     Value buffer;
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(buffer); }
+};
+
+/** A DOMRect: its origin and its size, which its edges derive. */
+struct DomRectState {
+    double x = 0.0;
+    double y = 0.0;
+    double width = 0.0;
+    double height = 0.0;
 };
 
 /** The lanes a DataView reads: their width in bytes and native read. */
@@ -35,6 +47,14 @@ template <DataViewLane Lane>
 [[nodiscard]] inline Value data_view_buffer(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_text_decoder(Array<Value> arguments);
 [[nodiscard]] inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments);
+template <double DomRectState::* Member>
+[[nodiscard]] Value dom_rect_get(const Value& self, Array<Value> arguments);
+template <double DomRectState::* Member>
+[[nodiscard]] Value dom_rect_set(const Value& self, Array<Value> arguments);
+template <bool Horizontal, bool Far>
+[[nodiscard]] Value dom_rect_edge(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value dom_rect_to_json(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_dom_rect(Array<Value> arguments);
 } // namespace detail
 
 inline const Class data_view_class{
@@ -60,6 +80,50 @@ inline const Class text_decoder_class{"TextDecoder",
                                       {},
                                       &detail::construct_text_decoder,
                                       {}};
+
+/** DOMRectReadOnly.prototype: the origin, the size and the edges read, and `toJSON`. */
+inline const Class dom_rect_read_only_class{
+    "DOMRectReadOnly",
+    nullptr,
+    {{"toJSON", &detail::dom_rect_to_json}},
+    {{"x", &detail::dom_rect_get<&DomRectState::x>, nullptr},
+     {"y", &detail::dom_rect_get<&DomRectState::y>, nullptr},
+     {"width", &detail::dom_rect_get<&DomRectState::width>, nullptr},
+     {"height", &detail::dom_rect_get<&DomRectState::height>, nullptr},
+     {"top", &detail::dom_rect_edge<false, false>, nullptr},
+     {"right", &detail::dom_rect_edge<true, true>, nullptr},
+     {"bottom", &detail::dom_rect_edge<false, true>, nullptr},
+     {"left", &detail::dom_rect_edge<true, false>, nullptr}},
+    nullptr,
+    {}};
+
+/** DOMRect.prototype: the origin and the size, each also written. */
+inline const Class dom_rect_class{
+    "DOMRect",
+    &dom_rect_read_only_class,
+    {},
+    {{"x", &detail::dom_rect_get<&DomRectState::x>, &detail::dom_rect_set<&DomRectState::x>},
+     {"y", &detail::dom_rect_get<&DomRectState::y>, &detail::dom_rect_set<&DomRectState::y>},
+     {"width", &detail::dom_rect_get<&DomRectState::width>,
+      &detail::dom_rect_set<&DomRectState::width>},
+     {"height", &detail::dom_rect_get<&DomRectState::height>,
+      &detail::dom_rect_set<&DomRectState::height>}},
+    &detail::construct_dom_rect,
+    {}};
+
+/** A DOMRect of an origin and a size (an element's measured box). */
+[[nodiscard]] inline Value make_dom_rect(double x, double y, double width, double height) {
+    return detail::make_builtin(dom_rect_class, HostObject(DomRectState{x, y, width, height}));
+}
+
+/** `new DOMRect(x, y, width, height)`: each ToNumber, an omitted one 0. */
+[[nodiscard]] inline Value dom_rect_of(const Value& x, const Value& y, const Value& width,
+                                       const Value& height) {
+    const auto lane = [](const Value& value) {
+        return value.is<Undefined>() ? 0.0 : to_number(value);
+    };
+    return make_dom_rect(lane(x), lane(y), lane(width), lane(height));
+}
 
 /**
  * `new DataView(buffer, byteOffset, byteLength)`: a view of an ArrayBuffer
@@ -198,6 +262,37 @@ inline Value construct_text_decoder(Array<Value> arguments) {
 }
 inline Value text_decoder_decode_method(const Value& self, Array<Value> arguments) {
     return Value(text_decoder_decode(self, argument(arguments, 0), argument(arguments, 1)));
+}
+template <double DomRectState::* Member> Value dom_rect_get(const Value& self, Array<Value>) {
+    return Value(host_of<DomRectState>(self, "DOMRectReadOnly.prototype").*Member);
+}
+template <double DomRectState::* Member>
+Value dom_rect_set(const Value& self, Array<Value> arguments) {
+    host_of<DomRectState>(self, "DOMRect.prototype").*Member = to_number(argument(arguments, 0));
+    return Value();
+}
+/** An edge: the lesser (near) or the greater (far) of the origin and the origin plus the size, NaN propagating. */
+template <bool Horizontal, bool Far> Value dom_rect_edge(const Value& self, Array<Value>) {
+    const auto& rect = host_of<DomRectState>(self, "DOMRectReadOnly.prototype");
+    const double origin = Horizontal ? rect.x : rect.y;
+    const double end = origin + (Horizontal ? rect.width : rect.height);
+    if (std::isnan(origin) || std::isnan(end))
+        return Value(std::numeric_limits<double>::quiet_NaN());
+    return Value(Far ? std::max(origin, end) : std::min(origin, end));
+}
+inline Value dom_rect_to_json(const Value& self, Array<Value>) {
+    static const Shape& shape =
+        Shape::literal({"x", "y", "width", "height", "top", "right", "bottom", "left"});
+    return make_object(
+        shape, {dom_rect_get<&DomRectState::x>(self, {}), dom_rect_get<&DomRectState::y>(self, {}),
+                dom_rect_get<&DomRectState::width>(self, {}),
+                dom_rect_get<&DomRectState::height>(self, {}),
+                dom_rect_edge<false, false>(self, {}), dom_rect_edge<true, true>(self, {}),
+                dom_rect_edge<false, true>(self, {}), dom_rect_edge<true, false>(self, {})});
+}
+inline Value construct_dom_rect(Array<Value> arguments) {
+    return dom_rect_of(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2),
+                       argument(arguments, 3));
 }
 } // namespace detail
 

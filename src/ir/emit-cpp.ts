@@ -5825,6 +5825,33 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            surfaceClientBox: () => {
+                const facts = this.engineProgram?.facts;
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver && unview(call.callee.receiver)
+                        : undefined;
+                if (
+                    !facts?.engineLocal ||
+                    facts.realm ||
+                    this.engineProgram?.pageSurface ||
+                    receiver?.kind !== "local" ||
+                    !facts.surfaceCanvases.has(receiver.local)
+                )
+                    return undefined;
+                const host = this.hostEngineReference(
+                    facts.engineLocal,
+                    scope,
+                    node,
+                );
+                return {
+                    width: canvasSizeCpp(host, { axis: "width", client: true }),
+                    height: canvasSizeCpp(host, {
+                        axis: "height",
+                        client: true,
+                    }),
+                };
+            },
             markupQuery: () =>
                 this.engineProgram &&
                 call &&

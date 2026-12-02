@@ -1978,6 +1978,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "beside the records a scene's own stringify reaches",
         consumers: CMAKE,
     },
+    "data:json-to-json": {
+        provenance:
+            "the ECMAScript SerializeJSONProperty's toJSON step, in the IR runtime's JSON.stringify",
+        consumers: INVENTORY,
+    },
     "data:bigint": {
         provenance:
             "the ECMAScript BigInt values and BigInt64Array/BigUint64Array views",

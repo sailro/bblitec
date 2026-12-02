@@ -134,6 +134,7 @@ import {
     MORPH_TARGETS,
     SCENE_SKELETON,
     TYPED_ARRAY_ELEMENTS,
+    GPU_PICKING,
     type TypedArrayElement,
     type EngineArgument,
     type EngineOperation,
@@ -810,6 +811,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
                     value: true,
                 };
+            // A pick's node and ray, as the pin's PickingInfo holds them.
+            if (
+                object.handle === "picking-info" &&
+                (name === "pickedMesh" || name === "ray")
+            )
+                return {
+                    cpp:
+                        name === "ray"
+                            ? GPU_PICKING.ray(object.cpp)
+                            : GPU_PICKING.pickedNode(object.cpp),
+                    value: true,
+                };
             if (object.handle === "engine") {
                 const counter = engineCounter(name, object.cpp);
                 if (counter) return { cpp: counter, primitive: "number" };
@@ -986,7 +999,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                 );
             if (helper) return { cpp: helper.cpp, handle: helper.handle };
-            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`,
+            // A helper's data (`splat.splatsData`, a pick's `pickedPoint`, a mesh's `worldMatrix`,
             // a loaded material's `baseColorFactor`) as the program's value.
             const data =
                 object.handle &&

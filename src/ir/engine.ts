@@ -13,6 +13,7 @@ import {
     PAGE_ENTRY_IMPORT_UNREACHED,
 } from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
+import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import {
     isImportMetaUrlSyntax,
     moduleRelativeAssetHelper,
@@ -286,6 +287,12 @@ export function engineStage(
     inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
+    // A canvas helper's data URL is generation's; the helper then goes.
+    if (foldBrowserGeneratedStrings(program, checker)) {
+        dropUncalledDeclarations(program);
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
     if (unrollDocumentLoops(program, checker)) {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
@@ -381,6 +388,60 @@ export function engineStage(
                 ? withPassedParameters(program, canvases)
                 : new Set(),
     };
+}
+
+/**
+ * A call of a scene helper that draws a canvas and returns its data URL
+ * (`createFenceTextureUrl()`), every argument a value generation knows:
+ * the string the helper returns, which generation runs in the capture
+ * browser (the entry compiler's `browserGeneratedString`), so the helper's
+ * canvas code never runs. Whether one was folded.
+ */
+function foldBrowserGeneratedStrings(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const symbols = new CompilerSymbols(checker);
+    let folded = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function" ||
+                !ts.isCallExpression(expression.node) ||
+                expression.arguments.some((each) => each.spread)
+            )
+                return undefined;
+            const operands = new Map(
+                expression.arguments.map((each) => [
+                    each.value.node,
+                    each.value,
+                ]),
+            );
+            const value = browserGeneratedString(
+                checker,
+                expression.node,
+                (argument) => {
+                    const operand = operands.get(argument);
+                    const known = operand && generationValue(operand);
+                    return typeof known === "string" ||
+                        typeof known === "number" ||
+                        typeof known === "boolean"
+                        ? known
+                        : undefined;
+                },
+                (template) => symbols.pinnedWgslTemplate(template),
+            );
+            if (value === undefined) return undefined;
+            folded = true;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value,
+            };
+        });
+    return folded;
 }
 
 /**
@@ -5696,8 +5757,9 @@ function dropSurfaceParameters(
 /**
  * The surface canvases' lookups (`surfaceCanvasLocals`), erased once the
  * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
- * read (`canvasSizeAxis`), which emission spells over the engine; any
- * other use refuses. Returns the erased lookups.
+ * read (`canvasSizeAxis`) or a measure of its box (`getBoundingClientRect`),
+ * which emission spells over the engine; any other use refuses. Returns
+ * the erased lookups.
  */
 function eraseSurfaceCanvases(
     program: IrProgram,
@@ -5707,13 +5769,18 @@ function eraseSurfaceCanvases(
     const sized = new Set<IrExpression>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (expression.kind !== "property") return;
-            const owner = unview(expression.object);
-            if (
-                owner.kind === "local" &&
-                surfaces.has(owner.local) &&
+            const owner =
+                expression.kind === "property" &&
                 canvasSizeAxis(expression.name)
-            )
+                    ? unview(expression.object)
+                    : expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.name ===
+                            "Element.prototype.getBoundingClientRect" &&
+                        expression.callee.receiver
+                      ? unview(expression.callee.receiver)
+                      : undefined;
+            if (owner?.kind === "local" && surfaces.has(owner.local))
                 sized.add(owner);
         });
     for (const fn of program.functions)
@@ -5725,7 +5792,7 @@ function eraseSurfaceCanvases(
             )
                 refuse(
                     expression.node,
-                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write or its size.",
+                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write, its size or its measured box.",
                 );
         });
     const erased: ts.Node[] = [];
