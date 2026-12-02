@@ -12758,7 +12758,8 @@ console.log(positions ? positions.length : -1, wm[12], min[0], box.boundMax?.[1]
 const boxes = new Map<Mesh, string>([[box, "box"]]);
 const rect = canvas.getBoundingClientRect();
 const info = await pickAsync(createGpuPicker(scene), 640 - rect.left, 360 - rect.top);
-const picked = info.pickedMesh as Mesh | null;
+let picked = info.pickedMesh as Mesh | null;
+while (picked && !boxes.has(picked)) picked = picked.parent as Mesh | null;
 const d = info.ray?.direction ?? [0, -1, 0];
 console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
 `,
@@ -12772,6 +12773,11 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
     assert.match(
         cpp,
         /if \(!info\.ray\) return bbl::ir::Value\(bbl::js::Null\{\}\);/,
+    );
+    // A mesh's parent, an `IWorldMatrixProvider | null`: boxed, none null.
+    assert.match(
+        cpp,
+        /boxed\.is<bbl::ir::Undefined>\(\) \? bbl::ir::Value\(bbl::js::Null\{\}\) : boxed; \}\(bbl::handle_at\([^)]*\.meshes, /,
     );
     // The pin's Float32Array world matrix, the shared CPU positions, plain bounds.
     assert.match(
