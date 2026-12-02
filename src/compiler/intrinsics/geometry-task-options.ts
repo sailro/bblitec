@@ -267,8 +267,8 @@ export function compileGeometryTaskOptions(
     };
 }
 
-/** A render texture a geometry task publishes: its spelling over the task's handle, and what a slot it fills checks. */
-export interface GeometryTaskTexture {
+/** A render texture a task publishes: its spelling over the task's handle, and what a slot it fills checks. */
+export interface TaskTexture {
     readonly cpp: (task: string) => string;
     readonly facts: Pick<
         Value,
@@ -285,7 +285,7 @@ export function geometryTaskTexture(
     task: GeometryOutputTaskManifest,
     property: string,
     fail: (message: string) => never,
-): GeometryTaskTexture | undefined {
+): TaskTexture | undefined {
     if (property === "outputTexture") {
         if (!task.emitColor) fail("Geometry task has no targetTexture output.");
         return {

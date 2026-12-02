@@ -801,10 +801,17 @@ namespace detail {
  * The unboxed value of a representation the analysis proved exact. Another
  * value there is a broken invariant, never converted silently.
  */
+/** The types a value is held as unboxed (`unbox`). */
+template <typename T>
+concept HeldUnboxed =std::is_same_v<T, double> || std::is_same_v<T, bool> ||
+                      std::is_same_v<T, std::string> || std::is_same_v<T, BigInt>;
+
+/** What `present`'s one-argument form holds: an unboxed value (`HeldUnboxed`) or the value itself. */
+template <typename T>
+concept PresentHeld = std::is_same_v<T, Value> || HeldUnboxed<T>;
+
 template <typename T> [[nodiscard]] T unbox(const Value& value) {
-    static_assert(std::is_same_v<T, double> || std::is_same_v<T, bool> ||
-                      std::is_same_v<T, std::string> || std::is_same_v<T, BigInt>,
-                  "Only numbers, strings, booleans and BigInts are held unboxed.");
+    static_assert(HeldUnboxed<T>, "Only numbers, strings, booleans and BigInts are held unboxed.");
     if (const auto* held = value.get_if<T>())
         return *held;
     const char* expected = std::is_same_v<T, double>        ? "number"
@@ -816,13 +823,28 @@ template <typename T> [[nodiscard]] T unbox(const Value& value) {
 }
 
 /** A defaulted parameter's argument: absent where it is undefined, else held as `T`. */
-template <typename T> [[nodiscard]] std::optional<T> present(const Value& value) {
+template <typename T>
+    requires PresentHeld<T>
+[[nodiscard]] std::optional<T> present(const Value& value) {
     if (value.is<Undefined>())
         return std::nullopt;
     if constexpr (std::is_same_v<T, Value>)
         return value;
     else
         return unbox<T>(value);
+}
+
+/**
+ * A defaulted parameter's argument held as what the one-argument form
+ * cannot hold (`!PresentHeld`, an engine object): absent where it is
+ * undefined, else converted by `convert`. The two forms' types are disjoint.
+ */
+template <typename T, typename Convert>
+    requires(!PresentHeld<T>) && std::is_invocable_r_v<T, Convert, const Value&>
+[[nodiscard]] std::optional<T> present(const Value& value, Convert&& convert) {
+    if (value.is<Undefined>())
+        return std::nullopt;
+    return std::forward<Convert>(convert)(value);
 }
 
 /** A library position argument whose undefined is the end (`endsWith`, `slice`'s end). */
