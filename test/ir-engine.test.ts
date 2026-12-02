@@ -10125,6 +10125,49 @@ main().catch(console.error);
     );
 });
 
+test("binds a live node-particle set to a 2D renderer, its bridge's origin and live count spelled by request", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2D, registerSpriteRenderer, startEngine } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const buildScene = createSceneContext(engine);
+    let set;
+    try {
+        set = await buildNodeParticleSet(engine, buildScene, parseNodeParticleSource(GRAPH));
+    } finally {
+        console.log("built");
+    }
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    const binding = registerNodeParticleSet2D(renderer, set, { pixelsPerUnit: 190, layer: { order: 1 } });
+    const bridge = binding.bridges[0]!;
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+    let x = 0;
+    const tick = (): void => {
+        x += 1;
+        bridge.originPx[0] = x;
+        bridge.originPx[1] = 2 * x;
+        console.log(bridge.system.buffer.alive);
+        requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-particles-live-2d.ts" },
+    );
+    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\(/);
+    assert.match(cpp, /bbl::upstream::set_node_particle_2d_origin\(0, 0, 0, /);
+    assert.match(cpp, /bbl::upstream::set_node_particle_2d_origin\(0, 0, 1, /);
+    assert.match(cpp, /bbl::upstream::node_particle_2d_alive\(0, 0\)/);
+    // The live set draws from the seeded JS generator; no binding or bridge reaches the run.
+    assert.match(cpp, /bbl::js::seed_random\(1u\);/);
+    assert.doesNotMatch(cpp, /bridges|originPx/);
+    assert.equal(manifest.adaptations.some((each) => each.id === "deterministic-seeded-random"), true);
+});
+
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
     const source = (
         after: string,

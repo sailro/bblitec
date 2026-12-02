@@ -1499,7 +1499,7 @@ function emitBridgeOriginWrite(
     if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
         context.fail(
             expression.operatorToken,
-            "A bridge origin takes a plain assignment.",
+            PARTICLE_2D_BRIDGE_REFUSALS.operator,
         );
     }
     const axis = context.compileValue(left.argumentExpression);
@@ -1507,20 +1507,18 @@ function emitBridgeOriginWrite(
         axis.kind !== "number" ||
         (axis.staticNumber !== 0 && axis.staticNumber !== 1)
     ) {
-        context.fail(
-            left.argumentExpression,
-            "A bridge origin has two components, indexed 0 and 1.",
-        );
+        context.fail(left.argumentExpression, PARTICLE_2D_BRIDGE_REFUSALS.axis);
     }
     const value = context.compileValue(expression.right);
     context.expectKind(value, "number", expression.right);
     context.emit({
         kind: "expression",
-        code:
-            "bbl::upstream::set_node_particle_2d_origin(" +
-            `${owner.nodeParticleRequestIndex!}, ` +
-            `${owner.nodeParticleBridgeIndex!}, ${axis.staticNumber}, ` +
-            `${value.cpp});`,
+        code: `${particleSprite2DOriginCpp(
+            owner.nodeParticleRequestIndex!,
+            owner.nodeParticleBridgeIndex!,
+            axis.staticNumber === 0 ? 0 : 1,
+            value.cpp,
+        )};`,
     });
     return true;
 }
@@ -3000,7 +2998,9 @@ import {
     NATIVE_NODE_PARTICLES,
 } from "./particle-buffer.js";
 import {
+    PARTICLE_2D_BRIDGE_REFUSALS,
     PARTICLE_SCALARS,
+    particleSprite2DOriginCpp,
     recordParticleScalar,
     recordParticleTexture,
     type ParticleScalar,
