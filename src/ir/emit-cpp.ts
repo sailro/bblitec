@@ -3647,19 +3647,22 @@ class ProgramEmitter {
      * value is, which a narrowed type may not say.
      */
     private unconverted(expression: IrExpression, scope: Scope): Operand {
-        return {
-            ...this.natural(
+        return this.operandOf(
+            expression,
+            this.natural(
                 expression,
                 held(this.storage.representation(expression)),
                 scope,
             ),
-            node: expression.node,
-            effects: hasEffects(expression, this.accessorsDefined),
-            constant: isConstant(expression),
-        };
+        );
     }
 
     private operand(expression: IrExpression, scope: Scope): Operand {
+        return this.operandOf(expression, this.spell(expression, scope));
+    }
+
+    /** An expression's spelling as an operand: its effects, the local it reads, the locals it assigns (`sequenced`). */
+    private operandOf(expression: IrExpression, spelled: Spelled): Operand {
         const assigns = new Set<IrLocal>();
         walker((value) => {
             if (
@@ -3669,7 +3672,7 @@ class ProgramEmitter {
                 assigns.add(value.target.local);
         }).expression(expression);
         return {
-            ...this.spell(expression, scope),
+            ...spelled,
             node: expression.node,
             effects: hasEffects(expression, this.accessorsDefined),
             constant: isConstant(expression),
@@ -3706,6 +3709,26 @@ class ProgramEmitter {
                         .every((later) => !later.assigns?.has(local)))
             );
         };
+        // One operand that is not stable, which assigns no local another
+        // reads, is the only one whose value its order changes: the others'
+        // reads are the same before and after it, so none needs a copy (and
+        // an await in it stays in the coroutine).
+        const unstable = operands.filter(
+            (operand, index) => !stable(operand, index),
+        );
+        if (
+            unstable.length <= 1 &&
+            operands.every(
+                (operand) =>
+                    operand.local === undefined ||
+                    unstable.every(
+                        (other) =>
+                            other === operand ||
+                            !other.assigns?.has(operand.local!),
+                    ),
+            )
+        )
+            return combine(operands.map((operand) => operand.cpp));
         const names = operands.map((operand, index) =>
             stable(operand, index) ? operand.cpp : this.temporary(),
         );

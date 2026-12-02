@@ -7,6 +7,13 @@ import type {
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
+import { audioWrite } from "../compiler/audio-surface.js";
+import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
+import { physicsBodyNodeCpp } from "../compiler/physics-surface.js";
+import {
+    webAudioMemberAssign,
+    webAudioMemberRead,
+} from "../lowering/web-platform-schema.js";
 import {
     TEXT_LAYER_SCALARS,
     textDataExtentCpp,
@@ -871,6 +878,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: MEDIA_QUERY.read(object.cpp, name),
                     primitive: name === "matches" ? "boolean" : "string",
                 };
+            // A physics body's scene node (`physicsBodyNodeCpp`).
+            if (object.handle === "physics-body" && name === "node")
+                return { cpp: physicsBodyNodeCpp(object.cpp), handle: "scene-node" };
             // A physics viewer's scene, which the native viewer keeps.
             if (object.handle === "physics-viewer" && name === "scene")
                 return {
@@ -1218,6 +1228,56 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         write: (object, name, value, site, operator) => {
             const node = site.node;
+            // A Web Audio member the records write (`audioWrite`); a
+            // compound store reads the member first.
+            const audio = object.handle && audioWrite(object.handle, name);
+            if (audio) {
+                const assign = webAudioMemberAssign(audio.record, name);
+                const number = (): string => {
+                    const spelled = spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    );
+                    return operator === undefined
+                        ? spelled
+                        : `${webAudioMemberRead(audio.record, name)(object.cpp)} ${arithmetic(operator, node)} (${spelled})`;
+                };
+                if (operator !== undefined && audio.form !== "number")
+                    return refuse(node, `A Web Audio ${name} is stored whole.`);
+                switch (audio.form) {
+                    case "number":
+                        return `${assign(object.cpp, number())};`;
+                    case "boolean":
+                        return `${assign(object.cpp, recordBoolean(value, name, node))};`;
+                    case "audio-buffer":
+                        return `${assign(
+                            object.cpp,
+                            spellArgument(
+                                { kind: "handle", handle: "audio-buffer" },
+                                value,
+                                name,
+                            ),
+                        )};`;
+                    // The function value the source calls once it ends.
+                    case "ended-handler":
+                        return `${assign(
+                            object.cpp,
+                            `bbl::ir::void_callback(${
+                                value.boxed?.() ??
+                                refuse(
+                                    node,
+                                    "An ended handler not held as a value.",
+                                )
+                            })`,
+                        )};`;
+                    default:
+                        return refuse(
+                            node,
+                            `A store to the Web Audio member ${name} is not spelled yet.`,
+                        );
+                }
+            }
             // A render target's texture's sampler (`renderTextureSamplerCpp`),
             // the texture's target found, and checked, at run time.
             if (object.handle === "texture" && name === "sampler")
@@ -1914,16 +1974,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             return `${location} = ${spellArgument(parameter, value, name)};`;
         },
-        // A mesh's or a transform node's lane, or a camera's target's, read
-        // where it is, as the entry compiler reads it (no feature reached).
+        // A mesh's or a transform node's lane, or a camera's vector's
+        // (`cameraVectorField`), read where it is, as the entry compiler
+        // reads it (no feature reached).
         vectorComponentRead: (object, vector, component) => {
-            if (
-                object.handle === "camera" &&
-                vector === "target" &&
-                ["x", "y", "z"].includes(component)
-            )
+            const cameraVector =
+                object.handle === "camera" ? cameraVectorField(vector) : undefined;
+            if (cameraVector && ["x", "y", "z"].includes(component))
                 return {
-                    cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.target.${component}`,
+                    cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.${cameraVector}.${component}`,
                     primitive: "number",
                 };
             if (
@@ -2386,6 +2445,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         // A post-process pass's own (the engine reach checks the task is one).
         valueMethod: (object, method, args, node) => {
+            // A character controller's vector, the pin's fresh `{ x, y, z }`.
+            if (
+                object.handle === "physics-character-controller" &&
+                (CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(
+                    method,
+                ) &&
+                args.length === 0
+            )
+                return {
+                    cpp: `bbl::ir::vec3_value(*${CHARACTER_CONTROLLER.getterCpp(object.cpp, method)})`,
+                    value: true,
+                };
             if (object.handle === "gpu-texture" && method === "createView") {
                 if (args.length > 0)
                     return refuse(
@@ -2443,7 +2514,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
         },
         method: (object, method, args, node) =>
-            object.handle === "gpu-device" && method === "addEventListener"
+            // A character controller's vector setter.
+            object.handle === "physics-character-controller" &&
+            (CHARACTER_CONTROLLER.vectorSetters as readonly string[]).includes(
+                method,
+            ) &&
+            args.length === 1
+                ? `${CHARACTER_CONTROLLER.setterCpp(
+                      object.cpp,
+                      method,
+                      spellArgument(
+                          { kind: "vec3", precision: "double" },
+                          args[0]!,
+                          method,
+                      ),
+                  )};`
+                : object.handle === "gpu-device" && method === "addEventListener"
                 ? gpuErrorListenerCpp(object, args, node)
                 : object.handle === "task" &&
                     method === "updateUniforms" &&

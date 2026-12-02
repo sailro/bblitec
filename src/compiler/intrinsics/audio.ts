@@ -590,6 +590,37 @@ function soundSource(
 }
 
 /**
+ * A realm's own audio engine, as both pipelines spell it: its context opens
+ * its device in a native job on the session, and the engine promise
+ * settles after that device transition (the audio contract), the pin's
+ * function building the engine on it with the options (`bbl::AudioEngineOptions`).
+ */
+export function realmAudioEngineCpp(session: string, options: string): string {
+    return (
+        `bbl::pal::audio_create_context_async(${session}).then(bbl::js::make_closure(std::tuple{${options}}, [](auto& captured, const bbl::pal::AudioContextHandle& context) { ` +
+        `auto options = std::get<0>(captured); options.audio_context = context; ` +
+        `return bbl::create_audio_engine_async(std::move(options)); }))`
+    );
+}
+
+/** `createSoundSourceAsync(engine, node, options)`: the pin's source over a node the program built. */
+export function soundSourceCpp(
+    engine: string,
+    node: string,
+    options: string,
+): string {
+    return `bbl::create_sound_source_async(${engine}, ${node}, ${options})`;
+}
+
+/**
+ * `unlockAudioEngineAsync(engine)`: `ctx.resume()` behind the pin's own
+ * `state !== "running"` guard, which the PAL's resume already carries.
+ */
+export function audioEngineUnlockCpp(engine: string): string {
+    return `bbl::pal::audio_resume((${engine}).context)`;
+}
+
+/**
  * `createAudioEngineAsync`: the call site opens the context (a device
  * opening is the PAL's) unless the options adopt one, and the pin's own
  * function builds the engine on it: its main output and bus, the master
@@ -631,14 +662,10 @@ function compileEngineCreation(
     const session = context.audioSessionCpp();
     const created = `bbl::create_audio_engine_async(${options})`;
     if (context.options.workers) {
-        // A realm's own context opens its device in a native job, and the
-        // engine promise settles after that device transition (the audio
-        // contract); on an adopted context, already open, the pin's
-        // function runs at the call. The engine is built on the realm.
-        const opened =
-            `bbl::pal::audio_create_context_async(${session}).then(bbl::js::make_closure(std::tuple{${options}}, [](auto& captured, const bbl::pal::AudioContextHandle& context) { ` +
-            `auto options = std::get<0>(captured); options.audio_context = context; ` +
-            `return bbl::create_audio_engine_async(std::move(options)); }))`;
+        // A realm's own context opens its device in a native job
+        // (`realmAudioEngineCpp`); on an adopted context, already open, the
+        // pin's function runs at the call. The engine is built on the realm.
+        const opened = realmAudioEngineCpp(session, options);
         return {
             kind: "promise",
             cpp: rejectedWhenRefused(
@@ -817,7 +844,7 @@ function compileLibraryCall(
                 consumers: { outBus: outBusConsumer(context) },
                 label: "Sound source",
             });
-            const created = `bbl::create_sound_source_async(${engine}, ${input}, ${lowered.options})`;
+            const created = soundSourceCpp(engine, input, lowered.options);
             if (context.options.workers)
                 return {
                     kind: "promise",
@@ -1349,15 +1376,10 @@ export function compileAudioIntrinsic(
 
     switch (importedName) {
         case "unlockAudioEngineAsync": {
-            // `ctx.resume()` behind the pin's own `state !== "running"`
-            // guard, which the PAL's resume already carries.
             context.expectArgumentCount(call, 1, 1);
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "audio-engine", argumentAt(call, 0));
-            return {
-                kind: "void",
-                cpp: `bbl::pal::audio_resume((${engine.cpp}).context)`,
-            };
+            return { kind: "void", cpp: audioEngineUnlockCpp(engine.cpp) };
         }
 
         case "disposeAudioEngine": {

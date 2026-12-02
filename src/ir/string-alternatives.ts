@@ -212,7 +212,8 @@ export function stringAlternatives(
     };
     /**
      * The read-only record literals (`literalOf`) an expression may be: the
-     * one it is, any a local is written, or the entries of one a key reads
+     * one it is, any a local is written or a call site passes a parameter,
+     * or the entries of one a key reads
      * (`TABLE[key]`), those it may name, every entry where generation does
      * not know it.
      */
@@ -235,24 +236,26 @@ export function stringAlternatives(
             return each.length === elements.length ? each : undefined;
         }
         if (value.kind === "local") {
-            const written = writes.has(value.local)
-                ? writes.get(value.local)
-                : [];
+            const local = value.local;
+            const passed = parameters.has(local) ? passedArguments(local) : [];
+            const written = writes.has(local) ? writes.get(local) : [];
             if (
+                !passed ||
                 !written ||
-                written.length === 0 ||
-                parameters.has(value.local) ||
-                reading.has(value.local)
+                passed.length + written.length === 0 ||
+                reading.has(local)
             )
                 return undefined;
-            reading.add(value.local);
+            reading.add(local);
             try {
-                const each = written.map((source) => records(source, bound));
+                const each = [...passed, ...written].map((source) =>
+                    records(source, bound),
+                );
                 return each.some((set) => set === undefined)
                     ? undefined
                     : [...new Set(each.flatMap((set) => set ?? []))];
             } finally {
-                reading.delete(value.local);
+                reading.delete(local);
             }
         }
         if (value.kind !== "element") return undefined;

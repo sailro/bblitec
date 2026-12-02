@@ -35,7 +35,6 @@ import type { NativeCaptureBinding } from "../closure-captures.js";
 // sees the WASM the browser loaded.
 import ts from "typescript";
 import { argumentAt, unwrapExpression } from "../syntax.js";
-import { characterVectorValue } from "./character-controller.js";
 import { vec3Record } from "./mesh.js";
 import {
     physicsViewerColor,
@@ -470,16 +469,16 @@ function compileShapeParameters(
 export function physicsEventInfoType(
     event: "collision" | "trigger" | "character",
 ): string {
-    return event === "character"
-        ? "bbl::character::CharacterCollisionEvent"
-        : PHYSICS_EVENT_INFO[event].type;
+    return PHYSICS_EVENT_INFO[event].type;
 }
 
 /**
  * The value a physics event handler's own parameter binds to.
  *
  * Collision records include body identities, instance indices and contact
- * data. Trigger records carry their type. Enum strings use the pinned names.
+ * data; a character controller's its collider and impulse vectors. Trigger
+ * records carry their type. Enum strings use the pinned names
+ * (`PHYSICS_EVENT_INFO`).
  */
 export function physicsEventInfoValue(
     event: "collision" | "trigger" | "character",
@@ -497,20 +496,6 @@ export function physicsEventInfoValue(
                   ),
               }
             : { ...value, nativeCaptures: [binding] };
-    if (event === "character")
-        return retained({
-            kind: "record",
-            cpp: "",
-            recordProperties: {
-                collider: {
-                    kind: "physics-body",
-                    cpp: `${cpp}.collider->value`,
-                },
-                colliderIndex: { kind: "number", cpp: `${cpp}.colliderIndex` },
-                impulse: characterVectorValue(`${cpp}.impulse`),
-                impulsePosition: characterVectorValue(`${cpp}.impulsePosition`),
-            },
-        });
     const fields: readonly PhysicsInfoField[] =
         PHYSICS_EVENT_INFO[event].fields;
     return retained({

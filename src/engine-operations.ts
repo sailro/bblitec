@@ -78,6 +78,12 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { CHARACTER_CONTROLLER } from "./compiler/intrinsics/character-controller.js";
+import {
+    audioEngineUnlockCpp,
+    realmAudioEngineCpp,
+    soundSourceCpp,
+} from "./compiler/intrinsics/audio.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { EXTERNAL_TEXTURE } from "./compiler/intrinsics/external-texture.js";
 import { COMPUTE_UNIFORM_ARENA } from "./compiler/intrinsics/compute-uniform-arena.js";
@@ -1542,6 +1548,11 @@ export interface EngineOperation {
     readonly spellOperands?: PreparedCall;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /**
+     * Whether a call is a root of the pin's lowered audio family, which
+     * joins the program's library header (`recordAudioLibraryRoot`).
+     */
+    readonly audioLibraryRoot?: true;
     /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
     readonly generation?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
@@ -4879,6 +4890,48 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
     );
 }
 
+/**
+ * The Lite audio engine a realm program opens, a source over a node it
+ * built, and the engine's unlock, as the entry compiler spells them
+ * (`realmAudioEngineCpp`, `soundSourceCpp`, `audioEngineUnlockCpp`): an
+ * engine opened on the program's audio session, each promise boxed. Their
+ * options are not spelled yet.
+ */
+function audioEngineOperations(): Record<string, EngineOperation> {
+    return {
+        createAudioEngineAsync: {
+            features: ["audio:pinned-engine"],
+            audioLibraryRoot: true,
+            parameters: [],
+            required: 0,
+            spell: (engine) =>
+                `bbl::ir::promise_boxed(${realmAudioEngineCpp(`${engine}.audio_session`, "bbl::AudioEngineOptions{}")})`,
+            value: true,
+            synchronous: false,
+        },
+        createSoundSourceAsync: {
+            features: ["audio:pinned-engine"],
+            audioLibraryRoot: true,
+            parameters: [handle("audio-engine"), handle("audio-node")],
+            required: 2,
+            spell: (_engine, [engine, node]) =>
+                `bbl::ir::promise_boxed(${soundSourceCpp(engine ?? "", node ?? "", "bbl::SoundSourceOptions{}")})`,
+            value: true,
+            synchronous: false,
+        },
+        // The resume runs at the call; its promise is already settled.
+        unlockAudioEngineAsync: {
+            features: [],
+            parameters: [handle("audio-engine")],
+            required: 1,
+            spell: (_engine, [engine]) =>
+                `(${audioEngineUnlockCpp(engine ?? "")}, bbl::ir::promise_resolve())`,
+            value: true,
+            synchronous: true,
+        },
+    };
+}
+
 /** Each display gizmo's factory and attach call, as rows (`DISPLAY_GIZMOS`). */
 function displayGizmoOperations(): Record<string, EngineOperation> {
     return Object.fromEntries(
@@ -5706,7 +5759,9 @@ const PHYSICS_COLLISION_INFO_FIELDS = [
 /**
  * The record each pinned physics event stream hands its handler: its
  * generated type and its fields. A trigger's has its type alone (its
- * bodies are `onPhysicsTriggerBodies`', which is not reached).
+ * bodies are `onPhysicsTriggerBodies`', which is not reached); a
+ * character controller's (`bbl::character`) holds its vectors by
+ * reference.
  */
 export const PHYSICS_EVENT_INFO = {
     collision: {
@@ -5721,6 +5776,23 @@ export const PHYSICS_EVENT_INFO = {
                 "string",
                 (info: string) =>
                     `std::string(bbl::upstream::physics_trigger_type_name(${info}.type))`,
+            ],
+        ],
+    },
+    character: {
+        type: "bbl::character::CharacterCollisionEvent",
+        fields: [
+            [
+                "collider",
+                "physics-body",
+                (info: string) => `${info}.collider->value`,
+            ],
+            ["colliderIndex", "number", (info: string) => `${info}.colliderIndex`],
+            ["impulse", "vec3", (info: string) => `(*${info}.impulse)`],
+            [
+                "impulsePosition",
+                "vec3",
+                (info: string) => `(*${info}.impulsePosition)`,
             ],
         ],
     },
@@ -5963,6 +6035,7 @@ export const ENGINE_OPERATIONS = operations({
     ...editGizmoOperations(),
     ...compositeGizmoOperations(),
     ...displayGizmoOperations(),
+    ...audioEngineOperations(),
     createBoundingBoxGizmo: {
         ordered: true,
         features: BOUNDING_BOX_GIZMO.features,
@@ -9441,6 +9514,71 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [sprite]) =>
             `bbl::remove_billboard_sprite(${engine}, ${sprite})`,
+        synchronous: true,
+    },
+    /** The pin's character controller over a world (`CHARACTER_CONTROLLER`). */
+    createPhysicsCharacterController: {
+        features: CHARACTER_CONTROLLER.features,
+        parameters: [
+            handle("physics-world"),
+            { kind: "vec3", precision: "double" },
+            {
+                kind: "bag",
+                spell: (bag) => {
+                    for (const name of bag.names ?? [])
+                        if (
+                            !(
+                                CHARACTER_CONTROLLER.options as readonly string[]
+                            ).includes(name)
+                        )
+                            bag.fail(CHARACTER_CONTROLLER.optionsRefusal);
+                    return CHARACTER_CONTROLLER.optionsCpp((name) => {
+                        const field = bag.field?.(name);
+                        return (
+                            field &&
+                            (field.number?.() ??
+                                field.fail(
+                                    `A character controller's ${name} is a number here.`,
+                                ))
+                        );
+                    });
+                },
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, position, options]) =>
+            CHARACTER_CONTROLLER.createCpp(
+                world ?? "",
+                position ?? "",
+                options ?? "",
+            ),
+        result: "physics-character-controller",
+        synchronous: true,
+    },
+    /**
+     * `controller.onTriggerCollisionObservable.add(handler)`: the handler
+     * takes each `CharacterCollisionEvent` (`PHYSICS_EVENT_INFO`). No
+     * export names it: the engine stage rewrites the call to this
+     * operation (`characterTriggerSubscriptions`), as the entry compiler
+     * recognizes it; the remover it returns is not reached.
+     */
+    characterControllerTriggerCollision: {
+        features: [],
+        parameters: [
+            handle("physics-character-controller"),
+            {
+                kind: "event-callback",
+                event: PHYSICS_EVENT_INFO.character.type,
+                value: (record) =>
+                    physicsInfoValueCpp(
+                        PHYSICS_EVENT_INFO.character.fields,
+                        record,
+                    ),
+            },
+        ],
+        required: 2,
+        spell: (_engine, [controller, callback]) =>
+            `static_cast<void>(${CHARACTER_CONTROLLER.observerAddCpp(controller ?? "", callback ?? "")})`,
         synchronous: true,
     },
     /**

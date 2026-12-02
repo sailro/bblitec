@@ -991,17 +991,20 @@ export function packagedBodyRead(
     read: ts.CallExpression,
     body: string,
 ): NonNullable<Value["fetchedBytes"]> {
-    return {
-        expression: read,
-        sources: [
-            fetchedFile(
-                context,
-                resolveBundledAsset(
-                    body,
-                    context.options.fileName,
-                    context.options,
-                ),
-            ),
-        ],
-    };
+    return { expression: read, sources: [packagedFetchedFile(context, body)] };
+}
+
+/** The file a packaged fetch of `logicalSource` serves, as its bytes are read at generation. */
+export function packagedFetchedFile(
+    context: Pick<LoweringServices, "options">,
+    logicalSource: string,
+): string {
+    return fetchedFile(
+        context,
+        resolveBundledAsset(
+            logicalSource,
+            context.options.fileName,
+            context.options,
+        ),
+    );
 }

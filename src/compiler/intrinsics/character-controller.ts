@@ -34,6 +34,45 @@ export interface CharacterIntrinsicContext
             | "registerNativeBinding"
         > {}
 
+/**
+ * The pin's character controller (`bbl::character`, lowered from it) as
+ * both pipelines spell it: its creation and capsule options, its vector
+ * setters and getters, and its trigger-collision subscription.
+ */
+export const CHARACTER_CONTROLLER = {
+    options: ["capsuleHeight", "capsuleRadius"],
+    optionsRefusal:
+        "Character options must describe the capsule height and radius.",
+    features: [
+        "physics:character-controller",
+        "physics:world",
+        "mesh:transform-node",
+    ],
+    /** `options(height, radius)`, each a double or absent. */
+    optionsCpp: (option: (name: string) => string | undefined): string =>
+        `bbl::character::options(${["capsuleHeight", "capsuleRadius"]
+            .map((name) => {
+                const value = option(name);
+                return value === undefined
+                    ? "bbl::js::Nullable<double>{}"
+                    : `bbl::js::Nullable<double>{${value}}`;
+            })
+            .join(", ")})`,
+    createCpp: (world: string, position: string, options: string): string =>
+        `bbl::character::create_physics_character_controller(${world}, ${position}, ${options})`,
+    vectorSetters: ["moveWithCollisions", "setPosition", "setVelocity"],
+    /** A vector setter of the controller, given a `bbl::Vec3d`. */
+    setterCpp: (owner: string, name: string, vector: string): string =>
+        `${owner}->${name}(bbl::character::vector(${vector}))`,
+    vectorGetters: ["getPosition", "getVelocity"],
+    /** A vector getter of the controller: the pin's `Ref<Vec3>`. */
+    getterCpp: (owner: string, name: string): string =>
+        `${owner}->${name}()`,
+    /** `onTriggerCollisionObservable.add(callback)`: its remover. */
+    observerAddCpp: (owner: string, callback: string): string =>
+        `${owner}->onTriggerCollisionObservable.add(${callback})`,
+} as const;
+
 function options(
     context: CharacterOptionsContext,
     expression: ts.Expression,
@@ -42,19 +81,16 @@ function options(
     validateObjectProperties(
         context,
         object,
-        ["capsuleHeight", "capsuleRadius"],
-        "Character options must describe the capsule height and radius.",
+        CHARACTER_CONTROLLER.options,
+        CHARACTER_CONTROLLER.optionsRefusal,
     );
-    const field = (name: string): string => {
+    return CHARACTER_CONTROLLER.optionsCpp((name) => {
         const value = context.objectProperty(object, name);
-        return value
-            ? `bbl::js::Nullable<double>{${context.compileNumber(value, "double")}}`
-            : "bbl::js::Nullable<double>{}";
-    };
-    return `bbl::character::options(${field("capsuleHeight")}, ${field("capsuleRadius")})`;
+        return value && context.compileNumber(value, "double");
+    });
 }
 
-export function characterVectorValue(
+function characterVectorValue(
     cpp: string,
     nativeCaptures: Value["nativeCaptures"] = [],
 ): Value<"record"> {
@@ -105,12 +141,15 @@ export function compileCharacterIntrinsic(
         context.expectArgumentCount(call, 3, 3);
         const world = context.compileValue(argumentAt(call, 0));
         context.expectKind(world, "physics-world", argumentAt(call, 0));
-        context.reachFeature("physics:character-controller", call);
-        context.reachFeature("physics:world", call);
-        context.reachFeature("mesh:transform-node", call);
+        for (const feature of CHARACTER_CONTROLLER.features)
+            context.reachFeature(feature, call);
         return {
             kind: "physics-character-controller",
-            cpp: `bbl::character::create_physics_character_controller(${world.cpp}, ${context.compileVec3(argumentAt(call, 1), "double")}, ${options(context, argumentAt(call, 2))})`,
+            cpp: CHARACTER_CONTROLLER.createCpp(
+                world.cpp,
+                context.compileVec3(argumentAt(call, 1), "double"),
+                options(context, argumentAt(call, 2)),
+            ),
             dataType: {
                 kind: "handle",
                 handle: "physics-character-controller",
@@ -151,21 +190,33 @@ export function compileCharacterMethod(
         context.expectArgumentCount(call, 1, 1);
         return {
             kind: "data",
-            cpp: `${owner.cpp}->onTriggerCollisionObservable.add(${context.callbacks.compilePhysicsCharacterCallback(argumentAt(call, 0))})`,
+            cpp: CHARACTER_CONTROLLER.observerAddCpp(
+                owner.cpp,
+                context.callbacks.compilePhysicsCharacterCallback(
+                    argumentAt(call, 0),
+                ),
+            ),
             dataType: { kind: "function", parameters: [] },
         };
     }
     if (owner.kind !== "physics-character-controller") return;
-    if (["moveWithCollisions", "setPosition", "setVelocity"].includes(name)) {
+    if ((CHARACTER_CONTROLLER.vectorSetters as readonly string[]).includes(name)) {
         context.expectArgumentCount(call, 1, 1);
         return {
             kind: "void",
-            cpp: `${owner.cpp}->${name}(bbl::character::vector(${context.compileVec3(argumentAt(call, 0), "double")}))`,
+            cpp: CHARACTER_CONTROLLER.setterCpp(
+                owner.cpp,
+                name,
+                context.compileVec3(argumentAt(call, 0), "double"),
+            ),
         };
     }
-    if (["getPosition", "getVelocity"].includes(name)) {
+    if ((CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(name)) {
         context.expectArgumentCount(call, 0, 0);
-        return retainCharacterVector(context, `${owner.cpp}->${name}()`);
+        return retainCharacterVector(
+            context,
+            CHARACTER_CONTROLLER.getterCpp(owner.cpp, name),
+        );
     }
     if (name === "getBody") {
         context.expectArgumentCount(call, 0, 0);

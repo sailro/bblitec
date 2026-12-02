@@ -145,7 +145,9 @@ import {
     packagedAssetTableCpp,
     packagedFetchCandidate,
     packagedFetchCpp,
+    packagedFetchedFile,
 } from "../compiler/static-fetch.js";
+import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -4291,6 +4293,7 @@ function reachOnce(
         for (const feature of (propertyVariant ?? contextVariant)?.features ??
             reached.features)
             reachFeature(feature, call.node);
+        if (reached.audioLibraryRoot) sceneManifest.recordAudioLibraryRoot(name);
         if (contextVariant)
             preparedCalls.set(call, (engine, [context, task]) =>
                 task?.handle === "task"
@@ -14749,6 +14752,36 @@ function reachOnce(
         readonly expression: IrExpression;
         readonly name: string | undefined;
     }[] = [];
+    /** The files each packaged fetch may serve, by its call (`packagedFetchedFile`). */
+    const fetchedFiles = new Map<IrExpression, readonly string[]>();
+    /**
+     * The files bytes may be, where they are an awaited `arrayBuffer()` of a
+     * local's awaited packaged fetch (`await (await fetch(url)).arrayBuffer()`);
+     * undefined where generation cannot trace them.
+     */
+    const fetchedBytesFiles = (
+        bytes: IrExpression | undefined,
+    ): readonly string[] | undefined => {
+        const awaited = bytes && unview(bytes);
+        const read =
+            awaited?.kind === "await" ? unview(awaited.value) : undefined;
+        if (
+            read?.kind !== "call" ||
+            read.callee.kind !== "intrinsic" ||
+            read.callee.name !== "Body.prototype.arrayBuffer" ||
+            !read.callee.receiver
+        )
+            return undefined;
+        const response = unview(read.callee.receiver);
+        const initializer =
+            response.kind === "local" && !response.local.reassigned
+                ? localInitializer(response.local)
+                : undefined;
+        const fetched = initializer && unview(initializer);
+        const call =
+            fetched?.kind === "await" ? unview(fetched.value) : undefined;
+        return call && fetchedFiles.get(call);
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -14833,6 +14866,19 @@ function reachOnce(
                                 packagedFetchCandidate(
                                     { assetRegistry, options },
                                     each,
+                                ),
+                            );
+                            fetchedFiles.set(
+                                expression,
+                                candidates.flatMap((candidate) =>
+                                    candidate.output
+                                        ? [
+                                              packagedFetchedFile(
+                                                  { options },
+                                                  candidate.logicalSource,
+                                              ),
+                                          ]
+                                        : [],
                                 ),
                             );
                             reachFeature(
@@ -15375,6 +15421,20 @@ function reachOnce(
                             checker,
                         ))
                             reachFeature(feature, expression.node);
+                    // A decode's decoders, those of the files its bytes may
+                    // be (`decodedAudioCodecs`).
+                    if (
+                        name === "BaseAudioContext.prototype.decodeAudioData" &&
+                        expression.kind === "call"
+                    )
+                        for (const codec of decodedAudioCodecs(
+                            fetchedBytesFiles(expression.arguments[0]?.value),
+                            options.fileName,
+                        ))
+                            reachFeature(
+                                `audio:decode-${codec}`,
+                                expression.node,
+                            );
                 },
                 () => undefined,
             );
