@@ -807,7 +807,19 @@ export interface EngineReach {
      * The parameters typed as any scene node every call passes one kind of
      * node (`sceneNodeKinds`), which emission reads as that node's handle.
      */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
+    /**
+     * The parameters of an object type naming no engine object that every
+     * call passes one kind of engine object, which emission reads as that
+     * object.
+     */
+    readonly passedHandleParameters: ReadonlyMap<
+        IrLocal,
+        NonNullable<ReturnType<typeof engineHandleKind>>
+    >;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** The program's adaptations for its ordered features. */
@@ -13052,35 +13064,6 @@ function reachOnce(
                 }
                 // An engine object passed to a parameter whose object type
                 // names none, a property of which the program reads:
-                // emission spells an engine object's properties by its type,
-                // so the read would fail at run time. One typed `unknown` or
-                // `any` reads through the guards that narrow it.
-                if (expression.kind === "call" && callee)
-                    for (const [
-                        index,
-                        each,
-                    ] of expression.arguments.entries()) {
-                        const parameter = callee.parameters[index]?.local;
-                        if (
-                            parameter &&
-                            !each.spread &&
-                            !(
-                                parameter.type.flags &
-                                (ts.TypeFlags.Any | ts.TypeFlags.Unknown)
-                            ) &&
-                            engineHandleKind(
-                                checker.getNonNullableType(each.value.type),
-                            ) &&
-                            !engineHandleKind(
-                                checker.getNonNullableType(parameter.type),
-                            ) &&
-                            propertyReadLocals().has(parameter)
-                        )
-                            refuse(
-                                each.value.node,
-                                "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet: emission spells an engine object's properties by its type.",
-                            );
-                    }
                 // A library operation called or constructed, or a global read.
                 const name =
                     expression.kind === "call" &&
@@ -13179,6 +13162,37 @@ function reachOnce(
             if (engineHandleKind(local.type) !== "scene-node") continue;
             const kinds = sceneNodeKinds(local);
             if (kinds?.length === 1) nodeParameterKinds.set(local, kinds[0]!);
+        }
+    // Each parameter of an object type naming no engine object, a property
+    // of which the program reads, that every call passes one kind of engine
+    // object (`passedKnown`): emission reads it as that object. Passed
+    // another engine object it refuses, as emission spells an engine
+    // object's properties by its type. One typed `unknown` or `any` reads
+    // through the guards that narrow it.
+    const passedHandleParameters = new Map<
+        IrLocal,
+        NonNullable<ReturnType<typeof engineHandleKind>>
+    >();
+    for (const fn of program.functions)
+        for (const { local } of fn.parameters) {
+            if (
+                local.type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+                engineHandleKind(checker.getNonNullableType(local.type)) ||
+                !propertyReadLocals().has(local)
+            )
+                continue;
+            const passed = passedKnown(local, (argument) =>
+                engineHandleKind(checker.getNonNullableType(argument.type)),
+            );
+            if (passed.every((each) => each === undefined)) continue;
+            const [kind, ...others] = new Set(passed);
+            if (kind !== undefined && others.length === 0 && !local.reassigned)
+                passedHandleParameters.set(local, kind);
+            else
+                refuse(
+                    local.declaration,
+                    "An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too: emission spells an engine object's properties by its type.",
+                );
         }
     // A scene node's `children` read is a copy of its list (the IR
     // runtime's `scene_node_children_value`): the list changes only by a
@@ -13658,6 +13672,7 @@ function reachOnce(
             ...consumedOptions,
         ]),
         nodeParameterKinds,
+        passedHandleParameters,
         keyedStores,
         adaptations: (ordered) =>
             compileAdaptations(

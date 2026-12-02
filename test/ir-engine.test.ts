@@ -10946,20 +10946,29 @@ main().catch(console.error);
             ),
         /onBeforeRender's callback is reached as a function literal or a local declared with one only\./,
     );
-    // An engine object passed where the parameter's type names none, read
-    // there: emission spells its properties by its type, so it refuses.
+    // A parameter whose type names no engine object, every call passing it
+    // a camera: read as that camera, through the engine. Passed a plain
+    // object too, it refuses: emission spells an engine object's
+    // properties by its type.
+    const posed = (calls: string) =>
+        program(`function install(step: number): () => void { return () => { frames += step; }; }
+interface Pose { alpha: number }
+function poseAlpha(pose: Pose): number { return pose.alpha; }`)
+            .replace(
+                "    await registerScene(scene);",
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    ${calls}\n    await registerScene(scene);`,
+            )
+            .replace("import { createEngine,", "import { createArcRotateCamera, createEngine,");
+    const { cpp: camera } = compileIrSource(posed("frames += poseAlpha(camera);"), {
+        fileName: "structural-camera-parameter.ts",
+    });
+    assert.match(camera, /bbl::ir::unbox_engine<bbl::CameraHandle>\([^;]*"a camera"\)\)\.alpha/);
     assert.throws(
         () =>
-            compileIrSource(
-                program(`function install(step: number): () => void { return () => { frames += step; }; }
-interface Pose { alpha: number }
-function poseAlpha(pose: Pose): number { return pose.alpha; }`).replace(
-                    "    await registerScene(scene);",
-                    "    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });\n    scene.camera = camera;\n    frames += poseAlpha(camera);\n    await registerScene(scene);",
-                ).replace("import { createEngine,", "import { createArcRotateCamera, createEngine,"),
-                { fileName: "structural-camera-parameter.ts" },
-            ),
-        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet/,
+            compileIrSource(posed("frames += poseAlpha(camera) + poseAlpha({ alpha: 1 });"), {
+                fileName: "structural-mixed-parameter.ts",
+            }),
+        /An engine object passed to a parameter whose type names no engine object, a property of which is read, is not spelled yet where its calls pass other values too/,
     );
 });
 

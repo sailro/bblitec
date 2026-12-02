@@ -54,6 +54,7 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
+    type EngineReach,
     type KeyedStore,
     type StoreSpelling,
     type TaskTarget,
@@ -120,7 +121,12 @@ export interface IrCompilation {
     /** The functions only prepared arguments reach, which emission spells none of. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
+    /** The parameters every call passes one kind of engine object (`EngineReach.passedHandleParameters`). */
+    readonly passedHandleParameters: EngineReach["passedHandleParameters"];
     /** The stores by a key of several names (`EngineReach.keyedStores`). */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
@@ -314,6 +320,7 @@ function lowerIr(
         pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
         nodeParameterKinds: reach.nodeParameterKinds,
+        passedHandleParameters: reach.passedHandleParameters,
         keyedStores: reach.keyedStores,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
@@ -565,6 +572,7 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         nodeParameterKinds: lowered.nodeParameterKinds,
+        passedHandleParameters: lowered.passedHandleParameters,
         keyedStores: lowered.keyedStores,
         native,
         // A realm's document is made before its entry runs (`realmBody`).
