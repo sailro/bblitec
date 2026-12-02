@@ -78,6 +78,17 @@ function assertPinnedResizeEngine(): void {
     resizeEngineAnchored = true;
 }
 
+/**
+ * `resizeEngine(engine)` (and `resizeSurface`), as both pipelines spell it:
+ * nothing, since native frame loops already refresh every surface's extent
+ * from its window (`assertPinnedResizeEngine`); with workers, the installed
+ * resize a cap write needs.
+ */
+export function resizeEngineCpp(engine: string, workers: boolean): string {
+    assertPinnedResizeEngine();
+    return workers ? `bbl::resize_engine(${engine})` : "";
+}
+
 /** `enableShaderMaterialUniformCaching` only installs the memoizing writers. */
 let uniformCachingAnchored = false;
 function assertPinnedUniformCaching(): void {
@@ -533,15 +544,12 @@ export function compileEngineIntrinsic(
             // installs the lowered `resizeSurface`, which this call also
             // runs. An engine is its own primary surface, the one the
             // installed resize sizes; other surfaces refuse by kind.
-            assertPinnedResizeEngine();
             context.expectArgumentCount(call, 1, 1);
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "engine", argumentAt(call, 0));
-            if (!context.options.workers) {
-                context.emitDiscardedValue(engine);
-                return { kind: "void", cpp: "" };
-            }
-            return { kind: "void", cpp: `bbl::resize_engine(${engine.cpp})` };
+            const cpp = resizeEngineCpp(engine.cpp, !!context.options.workers);
+            if (!cpp) context.emitDiscardedValue(engine);
+            return { kind: "void", cpp };
         }
 
         case "enableAsyncShaderPipelineCompilation": {

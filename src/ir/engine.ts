@@ -37,6 +37,7 @@ import {
     declaredIn,
     GLOBAL_OBJECT_NAMES,
     libraryGlobal,
+    isTopLevelWindow,
     libraryName,
     pinnedConstantProperty,
     pinnedInterfaceType,
@@ -270,6 +271,7 @@ export function engineStage(
     foldGltfProducers(program, checker);
     foldCompressedJson(program, checker);
     foldPackagedFetches(program);
+    foldTopLevelWindowIdentity(program);
     pruneSettledBranches(program);
     const helpers = pageRealm ? [] : settleAwaitedHelpers(program, checker);
     // A top-level await settles in the entry itself.
@@ -6140,6 +6142,37 @@ function isGlobalObject(expression: IrExpression): boolean {
         global.kind === "global" &&
         (global.name === "window" || global.name === "globalThis")
     );
+}
+
+/**
+ * An identity comparison of two names of the Window (`window.parent !==
+ * window`), which the native window, a top-level browsing context, always
+ * answers alike (`isTopLevelWindow`): the comparison's answer, as the entry
+ * compiler folds it.
+ */
+function foldTopLevelWindowIdentity(program: IrProgram): void {
+    const windowName = (expression: IrExpression): boolean => {
+        const read = unview(expression);
+        return read.kind === "global" && isTopLevelWindow(read.name);
+    };
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "binary" ||
+                !["===", "!==", "==", "!="].includes(expression.operator) ||
+                !windowName(expression.left) ||
+                !windowName(expression.right)
+            )
+                return undefined;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value:
+                    expression.operator === "===" ||
+                    expression.operator === "==",
+            };
+        });
 }
 
 /**

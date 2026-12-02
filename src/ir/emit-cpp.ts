@@ -21,7 +21,8 @@ import {
     type SpelledField,
     TYPED_ARRAY_ELEMENTS,
 } from "../engine-operations.js";
-import { libraryName } from "../compiler/symbols.js";
+import { isTopLevelWindow, libraryName } from "../compiler/symbols.js";
+import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
 import {
     canvasSizeAxis,
     canvasSizeCpp,
@@ -136,7 +137,10 @@ export interface EngineProgram {
     /** The functions only generation runs (`absorbedFunctions`): not spelled. */
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters every call passes one kind of node (`EngineReach.nodeParameterKinds`): read as that node's handle. */
-    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    readonly nodeParameterKinds: ReadonlyMap<
+        IrLocal,
+        "mesh" | "transform-node"
+    >;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
@@ -2850,7 +2854,10 @@ class ProgramEmitter {
         block: IrBlock,
         scope: Scope,
     ):
-        | { readonly statement: IrStatement & { kind: "try" }; readonly at: number }
+        | {
+              readonly statement: IrStatement & { kind: "try" };
+              readonly at: number;
+          }
         | undefined {
         const starts = (each: IrStatement): boolean =>
             each.kind === "expression" &&
@@ -3292,8 +3299,10 @@ class ProgramEmitter {
         // visit of each entity and the list.
         const entities = unview(statement.iterable);
         const [visit] = statement.body.statements;
-        const call = visit?.kind === "expression" ? unview(visit.value) : undefined;
-        const list = call?.kind === "call" ? call.arguments[1]?.value : undefined;
+        const call =
+            visit?.kind === "expression" ? unview(visit.value) : undefined;
+        const list =
+            call?.kind === "call" ? call.arguments[1]?.value : undefined;
         const filled =
             this.engineProgram?.facts.engine &&
             entities.kind === "property" &&
@@ -3874,7 +3883,8 @@ class ProgramEmitter {
                 if (parts && texture2DParts(parts))
                     return this.engineResult(
                         this.engine(node, scope).partsTexture(
-                            (name) => this.engineOperand(parts.get(name)!, scope),
+                            (name) =>
+                                this.engineOperand(parts.get(name)!, scope),
                             node,
                         ),
                         kind,
@@ -4615,6 +4625,29 @@ class ProgramEmitter {
         if (value) return value(this.intrinsicSpelling(node, scope));
         const known = this.globalValues.get(name);
         if (known) return { cpp: known, held: "value" };
+        // The Window, a top-level browsing context's every name of it
+        // (`isTopLevelWindow`), compared by identity (`event.source !==
+        // window.parent`): one object for all of them. Any other use reads
+        // members the object does not hold, so it refuses.
+        if (isTopLevelWindow(name)) {
+            const comparison = outermostWrapper(node).parent;
+            if (
+                !ts.isBinaryExpression(comparison) ||
+                !equalityOperator(comparison.operatorToken.kind)
+            )
+                return refuse(
+                    node,
+                    `The Window (${name}) read as a value other than an identity comparison's operand is not spelled yet.`,
+                );
+            const window = this.globalValues.get("window") ?? "global_window";
+            if (!this.globalValues.has("window")) {
+                this.globalDefinitions.push(
+                    `inline const bbl::ir::Value ${window}{bbl::ir::make_literal()};`,
+                );
+                this.globalValues.set("window", window);
+            }
+            return { cpp: window, held: "value" };
+        }
         // Outside a realm, the window's size is the engine's surface's, as
         // the entry compiler reads it (`windowViewportValue`).
         const axis = windowViewportAxis(name);

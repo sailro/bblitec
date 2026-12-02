@@ -12740,6 +12740,85 @@ console.log(info.hit ? (info.pickedMesh?.name ?? "") : "miss");
     assert.ok(manifest.features.includes("mesh:visible"));
 });
 
+test("binds a Standard bump map and parallax occlusion on both families, and erases resizeEngine", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, resizeEngine, setPbrParallaxOcclusion, setStandardBumpTexture, setStandardParallaxOcclusion, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const height = await loadTexture2D(engine, "textures/height.png", { srgb: false });
+const props = (depth: number) => ({ heightTexture: height, heightChannel: "a" as const, heightScale: depth, minSteps: 8 });
+const standard = createStandardMaterial();
+setStandardBumpTexture(standard, height);
+setStandardParallaxOcclusion(standard, props(0.1));
+const pbr = createPbrMaterial({ metallicFactor: 0 });
+setPbrParallaxOcclusion(pbr, Math.random() > 0.5 ? props(0.2) : null);
+const plane = createPlane(engine, { width: 1, height: 1 });
+plane.material = standard;
+addToScene(scene, plane);
+const other = createPlane(engine, { width: 1, height: 1 });
+other.material = pbr;
+addToScene(scene, other);
+await registerScene(scene);
+await startEngine(engine);
+resizeEngine(engine);
+`,
+        { fileName: "parallax.ts", publicUrl: pinnedLabPublicUrl() },
+    );
+    assert.match(cpp, /bbl::set_standard_bump_texture\(/);
+    // The props a value holds, read member by member; none for null.
+    assert.match(
+        cpp,
+        /bbl::set_parallax_occlusion\([^[]*\[\]\(const bbl::ir::Value& props\) -> std::optional<bbl::ParallaxOcclusionProps> \{ if \(bbl::ir::is_nullish\(props\)\) return std::nullopt;/,
+    );
+    assert.match(
+        cpp,
+        /\.height_texture = bbl::stored_texture_data\(bbl::ir::unbox_engine<bbl::StoredTexture>\(member\("heightTexture"\), "a texture"\)\), \.height_scale = number\("heightScale"\), \.height_center = number\("heightCenter"\), \.height_channel = text\("heightChannel"\), \.min_steps = number\("minSteps"\)/,
+    );
+    assert.doesNotMatch(cpp, /resize_engine/);
+    for (const feature of [
+        "material:standard-bump",
+        "material:parallax-occlusion",
+        "material:standard",
+        "material:pbr",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
+test("folds a comparison of the Window's names, and compares a value with the Window by identity", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+if (window.parent !== window) {
+    window.parent.postMessage({ type: "framed" }, location.origin);
+}
+const source: unknown = Math.random() > 2 ? 1 : null;
+console.log(source !== window.parent);
+`,
+        { fileName: "window-identity.ts" },
+    );
+    // Natively the window is top level: the framed branch is gone.
+    assert.doesNotMatch(cpp, /postMessage|framed/);
+    assert.match(
+        cpp,
+        /inline const bbl::ir::Value global_window\{bbl::ir::make_literal\(\)\};/,
+    );
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+console.log(Object.keys(window.parent).length);
+`,
+                { fileName: "window-value.ts" },
+            ),
+        /The Window \(parent\) read as a value other than an identity comparison's operand is not spelled yet/,
+    );
+});
+
 test("reads a pick's mesh and ray, a mesh's world matrix, bounds and positions, and the surface canvas's rect", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type Mesh } from "babylon-lite";

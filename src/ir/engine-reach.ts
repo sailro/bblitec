@@ -298,6 +298,7 @@ import {
     passedArguments,
 } from "./engine.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
+import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
@@ -6351,6 +6352,20 @@ function reachOnce(
                 if (atRunTime || registered || started)
                     return refuse(call.node, BENT_NORMALS_ORDER_REFUSAL);
                 generated.add(call);
+                return undefined;
+            // A PBR material composes its parallax extension from what it
+            // holds when drawn: a state write of the material the reach
+            // knows, else of every asset's (the entry compiler's rule).
+            case "setPbrParallaxOcclusion":
+                sceneManifest.recordPbrStateWrite(
+                    args[0]?.kind === "material" ? args[0].value : {},
+                    { parallaxOcclusion: true },
+                );
+                return undefined;
+            // Nothing natively (`resizeEngineCpp`, the IR taking no
+            // workers): the call is erased.
+            case "resizeEngine":
+                if (resizeEngineCpp("", false) === "") generated.add(call);
                 return undefined;
             // A Standard lightmap, bound ahead of registration: a texture the
             // reach knows loaded from a file, or null; out of run order, only

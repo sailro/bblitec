@@ -5016,6 +5016,45 @@ function optionalPhysicsPointCpp(point: SpelledField): string {
     return `[](const bbl::ir::Value& point) -> std::optional<bbl::Vec3d> { if (bbl::ir::is_nullish(point)) return std::nullopt; bbl::ir::PropertyCache x, y, z; return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(point, "x", x)), bbl::ir::to_number(bbl::ir::get(point, "y", y)), bbl::ir::to_number(bbl::ir::get(point, "z", z))}; }(${boxed})`;
 }
 
+/**
+ * The `ParallaxOcclusionProps` members after `heightTexture`, the native
+ * field each lands in and its kind, as both pipelines read them.
+ */
+export const PARALLAX_OCCLUSION_PROPS = [
+    ["heightScale", "height_scale", "number"],
+    ["heightCenter", "height_center", "number"],
+    ["heightChannel", "height_channel", "string"],
+    ["minSteps", "min_steps", "number"],
+    ["maxSteps", "max_steps", "number"],
+    ["refinementSteps", "refinement_steps", "number"],
+] as const;
+
+/**
+ * Parallax occlusion props a program holds as a value, as the native
+ * `std::optional<bbl::ParallaxOcclusionProps>`: none for null or
+ * undefined; else `heightTexture`'s texture data, then each member
+ * (`PARALLAX_OCCLUSION_PROPS`) read once in that order, a nullish one
+ * none, a number ToNumber, a string ToString.
+ */
+function parallaxOcclusionPropsCpp(props: SpelledField): string {
+    if (props.isNull) return "std::nullopt";
+    const boxed =
+        props.boxed?.() ??
+        props.fail("Parallax occlusion props are held as a value here.");
+    const members = PARALLAX_OCCLUSION_PROPS.map(
+        ([name, field, kind]) =>
+            `.${field} = ${kind === "number" ? "number" : "text"}("${name}")`,
+    );
+    return (
+        `[](const bbl::ir::Value& props) -> std::optional<bbl::ParallaxOcclusionProps> { ` +
+        "if (bbl::ir::is_nullish(props)) return std::nullopt; " +
+        "const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(props, key, cache); }; " +
+        "const auto number = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(value)}; }; " +
+        "const auto text = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<std::string>{} : std::optional<std::string>{bbl::ir::to_string(value)}; }; " +
+        `return std::optional<bbl::ParallaxOcclusionProps>{bbl::ParallaxOcclusionProps{.height_texture = bbl::stored_texture_data(bbl::ir::unbox_engine<bbl::StoredTexture>(member("heightTexture"), "a texture")), ${members.join(", ")}}}; }(${boxed})`
+    );
+}
+
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
 export function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
@@ -9034,6 +9073,47 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [material]) =>
             `bbl::enable_material_uv_transform(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** A Standard material's bump (normal and height) map: a stored texture. */
+    setStandardBumpTexture: {
+        features: ["material:standard-bump"],
+        parameters: [handle("material"), handle("texture")],
+        required: 2,
+        spell: (engine, [material, texture]) =>
+            `bbl::set_standard_bump_texture(${engine}, ${material}, ${texture})`,
+        synchronous: true,
+    },
+    /** A Standard material's parallax occlusion (`parallaxOcclusionPropsCpp`), none to clear it. */
+    setStandardParallaxOcclusion: {
+        features: ["material:parallax-occlusion", "material:standard"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+        ],
+        required: 2,
+        spell: (engine, [material, props]) =>
+            `bbl::set_parallax_occlusion(${engine}, ${material}, ${props})`,
+        synchronous: true,
+    },
+    /** A PBR material's parallax occlusion, as `setStandardParallaxOcclusion`'s. */
+    setPbrParallaxOcclusion: {
+        features: ["material:parallax-occlusion", "material:pbr"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: parallaxOcclusionPropsCpp },
+        ],
+        required: 2,
+        spell: (engine, [material, props]) =>
+            `bbl::set_parallax_occlusion(${engine}, ${material}, ${props})`,
+        synchronous: true,
+    },
+    /** `resizeEngine(engine)`: its native spelling is `resizeEngineCpp`'s, which the engine reach chooses. */
+    resizeEngine: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
         synchronous: true,
     },
     /**
