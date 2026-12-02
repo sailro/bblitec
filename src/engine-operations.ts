@@ -7866,6 +7866,21 @@ export const ENGINE_OPERATIONS = operations({
         result: "billboard-sprite",
         synchronous: true,
     },
+    /**
+     * `renderer._beforeUpdate.push(hook)`: the pin keeps a renderer's
+     * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
+     * `spriteRendererUpdate` runs before it reads its layers. No export
+     * names it: the engine stage rewrites the push to this operation
+     * (`spriteRendererHookPushes`), as the entry compiler recognizes it.
+     */
+    spriteRendererBeforeUpdate: {
+        features: [],
+        parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
+        required: 2,
+        spell: (engine, [renderer, hook]) =>
+            `bbl::sprite_renderer_before_update(${engine}, ${renderer}, ${hook})`,
+        synchronous: true,
+    },
     registerSpriteRenderer: {
         features: ["renderer:sprite"],
         parameters: [handle("sprite-renderer")],

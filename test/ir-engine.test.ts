@@ -11592,7 +11592,9 @@ setSprite2DYSortHandleBias(sprite, 5);
 const manager = createSpriteAnimationManager();
 playSprite2DAnimation(manager, sprite, 0, 3, true, 100, { removeWhenFinished: false });
 for (let step = 0; step < 4; step++) updateSpriteAnimationManager(manager, 100);
-registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer] }));
+const renderer = createSpriteRenderer(engine, { layers: [layer] });
+renderer._beforeUpdate.push(() => updateSprite2D(sprite, { frame: 1 }));
+registerSpriteRenderer(renderer);
 await startEngine(engine);
 console.log(getSprite2DHandleIndex(sprite), state.enabled);
 `,
@@ -11610,6 +11612,8 @@ console.log(getSprite2DHandleIndex(sprite), state.enabled);
         /bbl::SpriteAnimationTarget\{bbl::SpriteAnimationTargetKind::sprite_2d, layer, id, \{\}\}, 0(?:\.0)?, 3(?:\.0)?, true, 100(?:\.0)?, false\)/,
         /bbl::upstream::update_sprite_animation_manager\(/,
         /bbl::sprite_2d_handle_index\(/,
+        // The renderer's own hook list, its push the hook's installation.
+        /bbl::sprite_renderer_before_update\([^;]*, bbl::ir::frame_callback\(/,
     ])
         assert.match(cpp, spelled);
     for (const feature of ["sprite:2d", "sprite:2d-y-sort", "sprite:animation"])
@@ -12360,7 +12364,10 @@ await startEngine(engine);
 });
 
 test("packs local cubemaps over the environments their loads hold; a rerun of the reach keeps generation's steps", (t) => {
-    const source = (debug: string, extra = "") => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
+    const source = (
+        debug: string,
+        extra = "",
+    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -12408,8 +12415,15 @@ main().catch(console.error);
         });
     const { cpp, manifest } = compile("false");
     // Each load a cubemap copies from holds its state by the scene's environment identity.
-    assert.equal(cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)?.length, 2);
-    assert.match(cpp, /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/);
+    assert.equal(
+        cpp.match(/bbl::ir::hold_environment\(scene, bbl::load_environment\(/g)
+            ?.length,
+        2,
+    );
+    assert.match(
+        cpp,
+        /std::shared_ptr<bbl::LocalCubemapRecord> \w+ = bbl::load_local_cubemap\(bbl::asset_path\("[^"]+"\), \{bbl::ir::held_environment\(\w+_left\), bbl::ir::held_environment\(\w+_right\)\}\)/,
+    );
     assert.equal(cpp.match(/\.local_environment = /g)?.length, 3);
     assert.match(cpp, /#include <bblite\/ir_local_cubemap\.hpp>/);
     assert.ok(manifest.features.includes("material:local-cubemap"));
