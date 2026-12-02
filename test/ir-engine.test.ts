@@ -5672,11 +5672,10 @@ main().catch(console.error);
     // The helpers run in order to completion: no realm, no promise.
     assert.doesNotMatch(cpp, /run_window_application|promise/i);
     assert.equal([...cpp.matchAll(/\bf\d+_load\(\w+, /g)].length, 2, cpp);
-    // A helper also called without awaiting it stays asynchronous, keeping
-    // a window realm without a ready gate: refused.
+    // A helper also called without awaiting it stays asynchronous: refused.
     assert.throws(
         () => compile('    void load(engine, "https://example.com/c.gltf");'),
-        /without a canvas ready gate, is not reached yet/,
+        /An asynchronous function running engine operations, called without awaiting it, is not reached yet/,
     );
 });
 
