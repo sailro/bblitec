@@ -1,3 +1,4 @@
+import { programBakesVideos } from "../compiler/executed-video-function.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
@@ -289,7 +290,12 @@ function lowerIr(
     return {
         ir,
         facts,
-        storage: analyzeStorage(ir, checker, facts.engine || facts.realm),
+        storage: analyzeStorage(
+            ir,
+            checker,
+            facts.engine || facts.realm,
+            programBakesVideos(checker, program),
+        ),
         parts: {
             features: reach.features,
             featureSites: reach.featureSites,

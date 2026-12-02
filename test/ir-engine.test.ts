@@ -10755,6 +10755,141 @@ main().catch(console.error);
     assert.equal(manifest.adaptations.some((each) => each.id === "deterministic-seeded-random"), true);
 });
 
+test("packs a sprite atlas from frame records the run builds, out of run order, each frame's pixels a view the call keeps", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSpriteAtlasFromFrames, createSpriteRenderer, registerSpriteRenderer, startEngine, type SpriteAtlasFrameSource } from "babylon-lite";
+class Frames {
+    constructor(private readonly engine: Awaited<ReturnType<typeof createEngine>>) {}
+    build(count: number) {
+        const sources: SpriteAtlasFrameSource[] = [];
+        for (let index = 0; index < count; index++)
+            sources.push({ pixels: new Uint8Array(4 * 4 * 4).fill(index * 16), width: 4, height: 4, pivot: [0, 0], name: \`f\${index}\` });
+        return createSpriteAtlasFromFrames(this.engine, sources, { maxWidthPx: 64 });
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const frames = new Frames(engine);
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerSpriteRenderer(renderer);
+    renderer._beforeUpdate.push(() => {
+        frames.build(3);
+    });
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "atlas-frames.ts" },
+    );
+    assert.match(cpp, /bbl::create_sprite_atlas_from_frames\([^;]*, frames, bbl::SpriteAtlasPackOptions\{std::nullopt, 64\.0, std::nullopt, std::nullopt, std::nullopt\}\)/);
+    assert.match(cpp, /bbl::ir::u8_array\(bbl::ir::get\(source, "pixels", cache_pixels\), "createSpriteAtlasFromFrames"\)/);
+    assert.ok(manifest.features.includes("sprite:2d"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/atlas-frames");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("stores a material a class's method caches in a field's Map, joined over the local's writes, out of run order", () => {
+    const source = (refill: string) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createShaderMaterial, createSphere, onBeforeRender, registerScene, startEngine, type ShaderMaterial } from "babylon-lite";
+const vertexSource = ${JSON.stringify("@vertex fn mainVertex(input: VertexInput) -> @builtin(position) vec4<f32> {\n    return shaderSystem.worldViewProjection * vec4<f32>(input.position, 1.0);\n}")};
+const fragmentSource = ${JSON.stringify("@fragment fn mainFragment() -> @location(0) vec4<f32> {\n    return vec4<f32>(1.0, 0.0, 0.0, 1.0);\n}")};
+function createFlat(name: string): ShaderMaterial {
+    return createShaderMaterial({ name, vertexSource, fragmentSource, attributes: ["position"], uniforms: ["worldViewProjection"] });
+}
+class Materials {
+    private readonly materials = new Map<string, ShaderMaterial>();
+    materialFor(name: string): ShaderMaterial {
+        let material = this.materials.get(name);
+        if (!material) {
+            ${refill}
+            this.materials.set(name, material);
+        }
+        return material;
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sphere = createSphere(engine);
+    addToScene(scene, sphere);
+    const materials = new Materials();
+    sphere.material = materials.materialFor("start");
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame++;
+        sphere.material = materials.materialFor(\`frame\${frame % 2}\`);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp } = compileIrSource(source("material = createFlat(name);"), { fileName: "material-cache.ts" });
+    assert.match(cpp, /bbl::create_shader_material\(/);
+    // A write the reach does not know leaves the material unknown, as before.
+    assert.throws(
+        () => compileIrSource(source("material = (globalThis as unknown as { m: ShaderMaterial }).m;"), { fileName: "material-cache-unknown.ts" }),
+        /A mesh material the engine reach does not know/,
+    );
+});
+
+test("binds a video a producer bakes at generation to a shader material's external texture, its dispose the measured readyState", (t) => {
+    const source = (bind: string) => `import { addToScene, createArcRotateCamera, createEngine, createExternalTexture, createPlane, createSceneContext, createShaderMaterial, registerScene, setShaderExternalTexture, startEngine } from "babylon-lite";
+import { createStillVideo } from "./fixtures/executed-video/producers.js";
+const vertexSource = ${JSON.stringify("struct VertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n};\n@vertex fn mainVertex(input: VertexInput) -> VertexOutput {\n    var out: VertexOutput;\n    out.position = vec4<f32>(input.position.xy, 0.0, 1.0);\n    out.uv = input.uv;\n    return out;\n}")};
+const fragmentSource = ${JSON.stringify("struct VertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n};\n@fragment fn mainFragment(input: VertexOutput) -> @location(0) vec4<f32> {\n    return textureSampleBaseClampToEdge(frame, frameSampler, input.uv);\n}")};
+async function main(): Promise<void> {
+    const fixture = await createStillVideo();
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(-Math.PI / 2, Math.PI / 2, 4, { x: 0, y: 0, z: 0 });
+    const material = createShaderMaterial({ vertexSource, fragmentSource, attributes: ["position", "uv"], externalTextures: ["frame"] });
+    ${bind}
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    window.addEventListener("beforeunload", () => fixture.dispose(), { once: true });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (bind: string) =>
+        compileIrSource(source(bind), { fileName: resolve("test/executed-video-ir.ts") });
+    const { cpp, manifest } = compile(`setShaderExternalTexture(material, "frame", createExternalTexture(fixture.video));`);
+    // The producer's body is its baked video; its method writes the measured readyState.
+    assert.match(cpp, /bbl::create_baked_video\(bbl::asset_path\("[^"]+"\), \d+u, \d+u, \d+\)/);
+    assert.match(cpp, /->ready_state = \d+/);
+    assert.match(cpp, /bbl::set_shader_external_texture\(\S+, [^;]*, 0u, bbl::create_external_texture\(/);
+    // A page lifecycle listener on the window is the pointer family's, as the entry compiler's.
+    assert.match(cpp, /bbl::on_dom_pointer\([^;]*"beforeunload"/);
+    assert.doesNotMatch(cpp, /createElement|captureStream|srcObject/);
+    assert.ok(manifest.features.includes("material:shader-external-texture"));
+    assert.ok(manifest.adaptations.some((each) => each.id === "browser-produced-videos"));
+    // A null texture unbinds; an undeclared name refuses.
+    assert.match(compile(`setShaderExternalTexture(material, "frame", null);`).cpp, /bbl::set_shader_external_texture\([^;]*, 0u, nullptr\)/);
+    assert.throws(() => compile(`setShaderExternalTexture(material, "other", null);`), /declares no external texture 'other'/);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/baked-video");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
 test("writes a frozen buffer through an alias local, sizes a sprite sheet by its capacity and binds it in 2D at a run-time origin", (t) => {
     const { cpp, manifest, nodeParticles } = compileIrSource(
         `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2D, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";

@@ -110,6 +110,7 @@ export function analyzeStorage(
     program: IrProgram,
     checker: ts.TypeChecker,
     engineObjects = true,
+    bakedVideos = false,
 ): IrStorage {
     const nodes = new Map<object, FlowNode>();
     const fields = new Map<string, FlowNode>();
@@ -809,11 +810,11 @@ export function analyzeStorage(
 
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
-            const result = representationOf(checker, value.returnType);
+            const result = representationOf(checker, value.returnType, bakedVideos);
             return {
                 kind: "function",
                 parameters: value.parameters.map((parameter) =>
-                    representationOf(checker, parameter.local.type),
+                    representationOf(checker, parameter.local.type, bakedVideos),
                 ),
                 // A result that may be an unchecked undefined is never unboxed.
                 result:
@@ -824,12 +825,12 @@ export function analyzeStorage(
             };
         }
         if ("layout" in value && "field" in value)
-            return representationOf(checker, value.field.type);
+            return representationOf(checker, value.field.type, bakedVideos);
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
                 : produced(
-                      representationOf(checker, value.type),
+                      representationOf(checker, value.type, bakedVideos),
                       producedLocals.get(value),
                   );
         // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
@@ -844,7 +845,7 @@ export function analyzeStorage(
                 return object;
         }
         const checked = produced(
-            representationOf(checker, value.type),
+            representationOf(checker, value.type, bakedVideos),
             value.kind === "local"
                 ? producedLocals.get(value.local)
                 : producedHandle(value),
@@ -902,7 +903,7 @@ export function analyzeStorage(
         const forced = (part: IrExpression): boolean =>
             mayBeUnchecked(part) ||
             (representation(part).kind === "dynamic" &&
-                unboxed(representationOf(checker, part.type)));
+                unboxed(representationOf(checker, part.type, bakedVideos)));
         switch (value.kind) {
             // A constant null or undefined (a declared field's first value)
             // holds no number, whatever the type it is given.
@@ -985,16 +986,16 @@ export function analyzeStorage(
         changed = false;
         for (const [local, value] of stores) {
             if (unchecked.has(local)) continue;
-            const held = representationOf(checker, local.type).kind;
+            const held = representationOf(checker, local.type, bakedVideos).kind;
             // An unboxed local holds an unchecked value dynamic; any other but
             // an engine handle (a Value either way) passes its absence on
             // (`last && same(last)` with `last = data[data.length - 1]`).
             // A handle local given another engine object, which a cast
             // (`node as unknown as Mesh`) does not convert, holds it dynamic.
             if (
-                unboxed(representationOf(checker, local.type))
+                unboxed(representationOf(checker, local.type, bakedVideos))
                     ? representation(value).kind === "dynamic" &&
-                      unboxed(representationOf(checker, value.type))
+                      unboxed(representationOf(checker, value.type, bakedVideos))
                     : held === "handle"
                       ? otherEngineObject(representation(local), value)
                       : mayBeUnchecked(value)
@@ -1032,6 +1033,7 @@ type Absent = "none" | "null" | "undefined" | "both";
 export function representationOf(
     checker: ts.TypeChecker,
     type: ts.Type,
+    bakedVideos = false,
 ): IrRepresentation {
     let hasNull = false;
     let hasUndefined = false;
@@ -1059,7 +1061,7 @@ export function representationOf(
     if (resources.size === 1 && resource !== undefined)
         return { kind: "resource", resource, absent };
     // An engine object is its native handle, whatever its members.
-    const handles = new Set(present.map((member) => nativeHandleKind(member)));
+    const handles = new Set(present.map((member) => nativeHandleKind(member, bakedVideos)));
     const handle = [...handles][0];
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
@@ -1079,7 +1081,7 @@ export function representationOf(
             );
             const element =
                 elements.length === 1
-                    ? representationOf(checker, elements[0]!)
+                    ? representationOf(checker, elements[0]!, bakedVideos)
                     : { kind: "dynamic" as const };
             return { kind: "array", element, absent };
         }
@@ -1095,9 +1097,10 @@ export function representationOf(
                         representationOf(
                             checker,
                             checker.getTypeOfSymbol(parameter),
+                            bakedVideos,
                         ),
                     ),
-                result: representationOf(checker, signature.getReturnType()),
+                result: representationOf(checker, signature.getReturnType(), bakedVideos),
                 absent,
             };
         }
@@ -1116,9 +1119,20 @@ export function representationOf(
  * declaration and dataset are its element's handle too: their operations
  * take the element.
  */
-function nativeHandleKind(type: ts.Type): HandleKind | undefined {
+function nativeHandleKind(
+    type: ts.Type,
+    bakedVideos: boolean,
+): HandleKind | undefined {
     const engine = engineHandleKind(type);
     if (engine || !type.symbol) return engine;
+    // A program declaring a bounded video producer holds the videos
+    // generation bakes (`programBakesVideos`), as the entry compiler does.
+    if (
+        bakedVideos &&
+        libraryName(type.symbol) === "HTMLVideoElement" &&
+        declaredInDomLibrary(type.symbol)
+    )
+        return "video";
     // A WebGPU object the engine's device made (`platformHandleKind`).
     const gpu = platformHandleKind(type);
     if (

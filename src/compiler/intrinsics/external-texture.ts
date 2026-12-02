@@ -6,6 +6,24 @@ import type { MaterialIntrinsicContext } from "./material.js";
 
 const feature = "material:shader-external-texture";
 
+/** The external-texture operations' native spellings and refusal, in either pipeline. */
+export const EXTERNAL_TEXTURE = {
+    feature,
+    createCpp: (video: string): string =>
+        `bbl::create_external_texture(${video})`,
+    bindCpp: (
+        engine: string,
+        material: string,
+        slot: number | string,
+        texture: string,
+    ): string =>
+        `bbl::set_shader_external_texture(${engine}, ${material}, ${slot}u, ${texture})`,
+    /** No texture: `null` unbinds the slot. */
+    unbound: "nullptr",
+    lateBinding:
+        "setShaderExternalTexture binds before the engine starts: the native renderer uploads a material's textures with its first frame.",
+} as const;
+
 /** `createExternalTexture(video)`: a fresh `{ video }` record, one identity per call. */
 export function compileCreateExternalTexture(
     context: MaterialIntrinsicContext,
@@ -22,7 +40,7 @@ export function compileCreateExternalTexture(
         kind: "declaration",
         type: "const bbl::ExternalTextureHandle",
         name: cpp,
-        initializer: `bbl::create_external_texture(${video.cpp})`,
+        initializer: EXTERNAL_TEXTURE.createCpp(video.cpp),
     });
     return {
         kind: "external-texture",
@@ -69,13 +87,10 @@ export function compileSetShaderExternalTexture(
         context.engineLifecycle.engineHasStarted() ||
         context.isRuntimeResourceConstruction()
     ) {
-        context.fail(
-            call,
-            "setShaderExternalTexture binds before the engine starts: the native renderer uploads a material's textures with its first frame.",
-        );
+        context.fail(call, EXTERNAL_TEXTURE.lateBinding);
     }
     const textureExpression = argumentAt(call, 2);
-    let texture = "nullptr";
+    let texture: string = EXTERNAL_TEXTURE.unbound;
     if (textureExpression.kind !== ts.SyntaxKind.NullKeyword) {
         const value = context.compileValue(textureExpression);
         context.expectKind(value, "external-texture", textureExpression);
@@ -84,9 +99,11 @@ export function compileSetShaderExternalTexture(
     context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp:
-            `bbl::set_shader_external_texture(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${slot}u, ${texture})`,
+        cpp: EXTERNAL_TEXTURE.bindCpp(
+            context.requireEngine(material, call),
+            material.cpp,
+            slot,
+            texture,
+        ),
     };
 }
