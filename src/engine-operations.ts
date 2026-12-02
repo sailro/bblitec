@@ -9465,6 +9465,19 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    /**
+     * A plugin texture's bind after its list's attach: no export names it;
+     * the engine reach adds one per texture a folded `plugins` list binds
+     * (`pluginTextureReads`), spelled as the entry compiler binds it
+     * (`materialPluginTextureCpp`).
+     */
+    addMaterialPluginTexture: {
+        features: ["material:plugin-textures"],
+        parameters: [handle("material"), handle("texture")],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
     spriteRendererBeforeUpdate: {
         features: [],
         parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
