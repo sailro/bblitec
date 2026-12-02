@@ -13322,6 +13322,69 @@ test("refuses a run-time test selecting a CSM option that decides generated reso
     );
 });
 
+test("runs a provider-backed node-particle set natively, its frozen or live registration chosen at run time", () => {
+    const { cpp, nodeParticles } = compileIrSource(
+        `import { animateParticleSystem, buildNodeParticleSet, composeMat4, createArcRotateCamera, createEngine, createSceneContext, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine, startParticleSystem, withNodeParticleEmitterProvider } from "babylon-lite";
+import { createScene302NpeGraph, createScene302SeededRandom } from "../shared/scene302-npe-moving-emitter.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(1, 1, 8, { x: 0, y: 0, z: 0 });
+    const matrix = composeMat4(0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+    let calls = 0;
+    const provider = () => {
+        calls++;
+        return matrix;
+    };
+    const originalRandom = Math.random;
+    try {
+        const set = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(createScene302NpeGraph()), withNodeParticleEmitterProvider(provider, { emitter: { x: 0, y: 0, z: 0 } }));
+        const system = set.systems[0]!;
+        // A test only the run answers.
+        if (canvas.width > 0) {
+            Math.random = createScene302SeededRandom();
+            startParticleSystem(system);
+            animateParticleSystem(system, 1);
+            system.updateSpeed = 0;
+            registerNodeParticleSet(scene, set, { autoStart: false });
+        } else {
+            registerNodeParticleSet(scene, set);
+        }
+        await registerScene(scene);
+        await startEngine(engine);
+        canvas.dataset.ready = "true";
+    } finally {
+        Math.random = originalRandom;
+    }
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "native-particles.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Built at run time over the provider, sampled at once.
+    assert.match(cpp, /bbl::upstream::initialize_native_node_particle_set\(0, provider, bbl::upstream::sample_node_particle_emitter\(provider\)\); return bbl::ir::Value\(\); \}\(bbl::ir::f32_array_callback\(/);
+    // Each step, scalar and the override the run takes, natively.
+    assert.match(cpp, /bbl::js::set_random_override\(bbl::ir::random_callback\(/);
+    assert.match(cpp, /bbl::upstream::start_native_node_particle_system\(0, 0\)/);
+    assert.match(cpp, /bbl::upstream::animate_native_node_particle_system\(0, 0, /);
+    assert.match(cpp, /bbl::upstream::set_native_node_particle_scalar\(0, 0, "updateSpeed", /);
+    // One request per arm, which never run together.
+    assert.match(cpp, /bbl::upstream::register_node_particle_set\([^;]*, 0\)/);
+    assert.match(cpp, /bbl::upstream::register_node_particle_set\([^;]*, 1\)/);
+    assert.deepEqual(nodeParticles?.registrations, [
+        { set: 0, autoStart: false },
+        { set: 0, autoStart: true },
+    ]);
+    // The finalizer a guard the start's continuation runs at its end.
+    assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{\s*bbl::js::set_random_override\(bbl::js::Callback<double\(\)>\{\}\);/);
+    assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{ \w+\.run\(\); \}\);/);
+    assert.equal(nodeParticles?.sets[0]?.native, true);
+});
+
 test("chains screen-space tasks, their gates stored from a callback", async (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addTask, addToScene, createArcRotateCamera, createBox, createDirectionalLight, createEngine, createRenderTarget, createRenderTask, createSceneContext, createScreenSpaceAmbientOcclusionPostProcessTask, createScreenSpaceContactShadowsPostProcessTask, onBeforeRender, registerScene, startEngine } from "babylon-lite";
