@@ -87,6 +87,7 @@ import {
     holdsOnly,
     isNullable,
     presentMembers,
+    unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
 import {
@@ -13175,9 +13176,12 @@ function reachOnce(
     >();
     for (const fn of program.functions)
         for (const { local } of fn.parameters) {
+            const declared = checker.getNonNullableType(local.type);
             if (
                 local.type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
-                engineHandleKind(checker.getNonNullableType(local.type)) ||
+                unionMembers(declared).some(
+                    (each) => engineHandleKind(each) !== undefined,
+                ) ||
                 !propertyReadLocals().has(local)
             )
                 continue;
