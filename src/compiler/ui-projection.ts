@@ -38,6 +38,7 @@ import {
     UPDATE_WINDOW_DOCUMENT_CPP,
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "./ui-operations.js";
+import { CANVAS_2D_PROPERTIES, canvas2DStoreCpp } from "./canvas-2d.js";
 import { numberConstantValue } from "./number-intrinsics.js";
 import {
     inVideoProducer,
@@ -4096,76 +4097,33 @@ export class UiProjection {
             });
             return;
         }
-        if (element.uiCanvasContext) {
-            if (property === "fillStyle" || property === "strokeStyle") {
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_${property === "fillStyle" ? "fill_style" : "stroke_style"}(` +
-                        `${engine}, ${element.cpp}, ` +
-                        `${this.uiStringCpp(assigned.site, `Canvas2D ${property}`, assigned.value)});`,
-                });
-                return;
-            }
-            if (property === "lineWidth") {
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_line_width(${engine}, ${element.cpp}, ` +
-                        `${this.assignedNumber(assigned)});`,
-                });
-                return;
-            }
-            if (property === "lineJoin" || property === "lineCap") {
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_${property === "lineJoin" ? "line_join" : "line_cap"}(` +
-                        `${engine}, ${element.cpp}, ` +
-                        `${this.uiStringCpp(assigned.site, `Canvas2D ${property}`, assigned.value)});`,
-                });
-                return;
-            }
-            if (property === "imageSmoothingEnabled") {
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_image_smoothing(${engine}, ${element.cpp}, ` +
-                        `${this.uiBooleanCpp(assigned.site, "Canvas2D imageSmoothingEnabled", assigned.value)});`,
-                });
-                return;
-            }
-            if (
-                property === "font" ||
-                property === "textBaseline" ||
-                property === "shadowColor" ||
-                property === "imageSmoothingQuality"
-            ) {
-                const runtimeProperty =
-                    property === "textBaseline"
-                        ? "text_baseline"
-                        : property === "shadowColor"
-                          ? "shadow_color"
-                          : property === "imageSmoothingQuality"
-                            ? "image_smoothing_quality"
-                            : "font";
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_${runtimeProperty}(${engine}, ${element.cpp}, ` +
-                        `${this.uiStringCpp(assigned.site, `Canvas2D ${property}`, assigned.value)});`,
-                });
-                return;
-            }
-            if (property === "shadowBlur") {
-                this.context.emit({
-                    kind: "expression",
-                    code:
-                        `bbl::ui_canvas_set_shadow_blur(${engine}, ${element.cpp}, ` +
-                        `${this.assignedNumber(assigned)});`,
-                });
-                return;
-            }
+        const stored = element.uiCanvasContext
+            ? CANVAS_2D_PROPERTIES.get(property)
+            : undefined;
+        if (stored) {
+            const what = `Canvas2D ${property}`;
+            this.context.emit({
+                kind: "expression",
+                code: `${canvas2DStoreCpp(
+                    engine,
+                    element.cpp,
+                    stored,
+                    stored.kind === "number"
+                        ? this.assignedNumber(assigned)
+                        : stored.kind === "boolean"
+                          ? this.uiBooleanCpp(
+                                assigned.site,
+                                what,
+                                assigned.value,
+                            )
+                          : this.uiStringCpp(
+                                assigned.site,
+                                what,
+                                assigned.value,
+                            ),
+                )};`,
+            });
+            return;
         }
         if (
             ["textContent", "innerText", "innerHTML", "text"].includes(

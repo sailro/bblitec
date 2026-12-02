@@ -7,10 +7,15 @@
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     type GenerationValue,
+    possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
 } from "./engine.js";
-import type { IrExpression, IrFunction } from "./model.js";
+import type { IrArgument, IrExpression, IrFunction } from "./model.js";
+import {
+    svgCreationFeatures,
+    svgCreationRefusal,
+} from "../compiler/ui-authored-markup.js";
 import { walkFunction } from "./walk.js";
 import {
     eventParameterUse,
@@ -46,6 +51,7 @@ import {
     domListenerFamily,
     domListenerOffCpp,
     domListenerOnCpp,
+    type DomListenerFamily,
 } from "../compiler/dom-listeners.js";
 import {
     UI_PROJECTED_ATTRIBUTES,
@@ -65,8 +71,14 @@ import {
     uiQueryElementsCpp,
     uiRemoveChildCpp,
     uiRemoveCpp,
+    uiReplaceChildrenCpp,
     uiSetAttributeCpp,
 } from "../compiler/ui-operations.js";
+import {
+    CANVAS_2D_METHODS,
+    canvas2DCallCpp,
+    canvas2DMethod,
+} from "../compiler/canvas-2d.js";
 import { uiQuerySelectorList, uiSelectorListCpp } from "../ui-selector.js";
 import {
     uiQueryMarkupAmongCpp,
@@ -134,6 +146,8 @@ export interface IntrinsicOperand {
     readonly eventUse?: EventParameterUse;
     /** Its whole value where it is an object or array generation knows (an options literal). */
     readonly known?: GenerationValue;
+    /** Every value generation knows it may hold wherever the call runs (`possibleValues`); undefined where one is unknown. */
+    readonly possible?: () => readonly GenerationValue[] | undefined;
 }
 
 export interface IntrinsicCall {
@@ -451,6 +465,83 @@ function uiRows(): [string, Speller][] {
             held: "handle:ui-element",
         };
     };
+    /**
+     * A retained SVG element (`svgCreationRefusal`): its tag one generation
+     * knows, or read at run time where every tag a run may pass is one.
+     */
+    const createElementNS: Speller = (call, spelling) => {
+        const [namespace, tag] = plainArguments(call, spelling, 2, 2);
+        const space = known(
+            namespace,
+            spelling,
+            "A created element's namespace",
+        );
+        const tags = tag?.possible?.() ?? [];
+        if (tags.length === 0)
+            spelling.refuse(
+                "A created SVG element's tag is a string generation knows, or one of strings it knows.",
+            );
+        for (const each of tags)
+            if (typeof each !== "string")
+                spelling.refuse("A created SVG element's tag is a string.");
+            else {
+                const refusal = svgCreationRefusal(space, each);
+                if (refusal) spelling.refuse(refusal);
+            }
+        const [only] = tags;
+        return {
+            cpp: uiCreateElementCpp(
+                engine(spelling),
+                tags.length === 1 && typeof only === "string"
+                    ? cppStringLiteral(only)
+                    : spelling.convert(tag!, "string"),
+                true,
+            ),
+            held: "handle:ui-element",
+        };
+    };
+    /**
+     * `append`, or `replaceChildren` (`replace`): the parent once, its
+     * children removed first where it replaces them, then its new nodes in
+     * order. Spread nodes come as one array of values: each a string, a
+     * text node's, or an element, unboxed checked.
+     */
+    const appendNodes =
+        (replace: boolean): Speller =>
+        (call, spelling) => {
+            const parent = element(
+                call.receiver,
+                spelling,
+                `${replace ? "replaceChildren" : "append"}'s parent`,
+            );
+            const native = engine(spelling);
+            const cleared = replace
+                ? `static_cast<void>(${uiReplaceChildrenCpp(native, "parent")}); `
+                : "";
+            if (call.arguments.some((argument) => argument.spread))
+                return {
+                    cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
+                    held: "void",
+                };
+            const nodes = plainArguments(
+                call,
+                spelling,
+                0,
+                Number.POSITIVE_INFINITY,
+            ).map((node) =>
+                node.held === "string"
+                    ? uiAppendTextCpp(native, "parent", node.cpp)
+                    : uiAppendChildCpp(
+                          native,
+                          "parent",
+                          element(node, spelling, "An appended node"),
+                      ),
+            );
+            return {
+                cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
+                held: "void",
+            };
+        };
     const classList =
         (method: "add" | "remove" | "toggle"): Speller =>
         (call, spelling) => {
@@ -679,6 +770,8 @@ function uiRows(): [string, Speller][] {
         ],
         ["document.createElement", createElement],
         ["Document.prototype.createElement", createElement],
+        ["document.createElementNS", createElementNS],
+        ["Document.prototype.createElementNS", createElementNS],
         ["document.getElementById", getElementById],
         ["Document.prototype.getElementById", getElementById],
         [
@@ -699,43 +792,48 @@ function uiRows(): [string, Speller][] {
                 };
             },
         ],
+        ["ParentNode.prototype.append", appendNodes(false)],
+        ["ParentNode.prototype.replaceChildren", appendNodes(true)],
+        // A retained canvas's 2D context is its canvas (`canvas-2d.ts`).
         [
-            "ParentNode.prototype.append",
+            "HTMLCanvasElement.prototype.getContext",
             (call, spelling) => {
-                const parent = element(
-                    call.receiver,
-                    spelling,
-                    "append's parent",
-                );
-                const native = engine(spelling);
-                // Spread nodes come as one array of values: each a string,
-                // a text node's, or an element, unboxed checked.
-                if (call.arguments.some((argument) => argument.spread))
-                    return {
-                        cpp: `[&](const bbl::UiElementHandle parent) { for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
-                        held: "void",
-                    };
-                const nodes = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    Number.POSITIVE_INFINITY,
-                ).map((node) =>
-                    node.held === "string"
-                        ? uiAppendTextCpp(native, "parent", node.cpp)
-                        : uiAppendChildCpp(
-                              native,
-                              "parent",
-                              element(node, spelling, "An appended node"),
-                          ),
-                );
-                // The parent once, then its new nodes in order.
+                const [kind] = plainArguments(call, spelling, 1, 1);
+                if (known(kind, spelling, "A canvas context's kind") !== "2d")
+                    spelling.refuse(
+                        "Retained native canvas only supports the '2d' context.",
+                    );
                 return {
-                    cpp: `[&](const bbl::UiElementHandle parent) { ${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
-                    held: "void",
+                    cpp: element(call.receiver, spelling, "A canvas"),
+                    held: "handle:ui-element",
                 };
             },
         ],
+        ...[...CANVAS_2D_METHODS].map(
+            ([name, { declaredBy }]): [string, Speller] => [
+                `${declaredBy}.prototype.${name}`,
+                (call, spelling) => {
+                    const method = canvas2DMethod(name, call.arguments.length)!;
+                    const args = plainArguments(
+                        call,
+                        spelling,
+                        method.required,
+                        method.parameters.length,
+                    ).map((argument, index) =>
+                        spelling.convert(argument, method.parameters[index]!),
+                    );
+                    return {
+                        cpp: canvas2DCallCpp(
+                            engine(spelling),
+                            element(call.receiver, spelling, "A 2D context"),
+                            method,
+                            args,
+                        ),
+                        held: "void",
+                    };
+                },
+            ],
+        ),
         [
             "ParentNode.prototype.prepend",
             (call, spelling) => {
@@ -1085,28 +1183,12 @@ function domListenerRows(): [string, Speller][] {
                 spelling.refuse(
                     `A DOM listener for '${name}' on an element is not spelled yet.`,
                 );
-            if (
-                removing
-                    ? listener?.functionParameters === undefined
-                    : listener?.functionParameters !== 0 &&
-                      listener?.functionParameters !== 1
-            )
-                spelling.refuse(
-                    removing
-                        ? "A DOM listener removed other than a program function is not spelled yet."
-                        : "A DOM listener other than a program function declaring at most its event is not spelled yet.",
-                );
-            const callback =
-                removing || listener?.functionParameters === 0
-                    ? `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`
-                    : eventReadingListener(
-                          family,
-                          listener?.eventUse ??
-                              spelling.refuse(
-                                  "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-                              ),
-                          (message) => spelling.refuse(message),
-                      );
+            const callback = listenerCallback(
+                family,
+                listener,
+                removing,
+                spelling,
+            );
             const element =
                 call.receiver?.held === "handle:ui-element" ||
                 call.receiver?.held === "value"
@@ -1166,6 +1248,52 @@ function domListenerRows(): [string, Speller][] {
 }
 
 /**
+ * The native callback of a DOM listener of `family` (`listener`, held as
+ * a value): a program function declaring no parameter, or a reading
+ * listener of its event (`eventReadingListener`); a removal's identity.
+ */
+function listenerCallback(
+    family: Exclude<DomListenerFamily, "custom">,
+    listener: IntrinsicOperand | undefined,
+    removing: boolean,
+    spelling: IntrinsicSpelling,
+): string {
+    if (
+        removing
+            ? listener?.functionParameters === undefined
+            : listener?.functionParameters !== 0 &&
+              listener?.functionParameters !== 1
+    )
+        spelling.refuse(
+            removing
+                ? "A DOM listener removed other than a program function is not spelled yet."
+                : "A DOM listener other than a program function declaring at most its event is not spelled yet.",
+        );
+    return removing || listener?.functionParameters === 0
+        ? `bbl::ir::event_listener<std::remove_cvref_t<${domListenerEventCpp(family)}>>(listener)`
+        : eventReadingListener(
+              family,
+              listener?.eventUse ??
+                  spelling.refuse(
+                      "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+                  ),
+              (message) => spelling.refuse(message),
+          );
+}
+
+/**
+ * The family of a window listener for `type` the entry compiler spells as
+ * a DOM listener on the window (`DomEventTarget::window()`): a named one
+ * reaching no feature beyond `input:dom`.
+ */
+function windowDomListenerFamily(
+    type: string,
+): Exclude<DomListenerFamily, "custom" | "gamepad"> | undefined {
+    const family = domListenerFamily(type);
+    return family === "custom" || family === "gamepad" ? undefined : family;
+}
+
+/**
  * A listener's options as the DOM flattens them (`listenerOptions`), known
  * at generation: absent; a boolean, its capture; or an options literal, its
  * capture, once and passive (each a boolean or undefined), passive
@@ -1222,14 +1350,45 @@ function eventReadingListener(
     return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse)})`;
 }
 /**
- * `window.addEventListener(type, listener)` in an application realm: the
- * window's error and rejection reports (`window_on_application_error`) and
- * its custom events (`on_dom_custom`), each listener a function the call
- * creates, called with its event as a record (`application_error_value`,
+ * `window.addEventListener(type, listener)`: a listener of a named DOM
+ * family (`windowDomListenerFamily`) on the window, on the program's
+ * engine, as an element's is; in an application realm, the window's error
+ * and rejection reports (`window_on_application_error`) and its custom
+ * events (`on_dom_custom`), each listener a function the call creates,
+ * called with its event as a record (`application_error_value`,
  * `custom_event_value`), as the entry compiler's window listeners read it.
  */
 function windowListenerRows(): [string, Speller][] {
     const add: Speller = (call, spelling) => {
+        const named = call.arguments[0]?.constant?.value;
+        const domFamily =
+            typeof named === "string"
+                ? windowDomListenerFamily(named)
+                : undefined;
+        if (domFamily) {
+            const [, listener, options] = plainArguments(call, spelling, 2, 3);
+            const engine =
+                spelling.engine() ??
+                spelling.refuse(
+                    "A DOM operation in a program without its engine is not spelled yet.",
+                );
+            const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(named as string)}`;
+            const change = domListenerOnCpp(
+                domFamily,
+                prefix,
+                "bbl::ir::listener_identity(listener)",
+                listenerCallback(domFamily, listener, false, spelling),
+                knownListenerOptions(
+                    options,
+                    `bbl::dom_listener_passive_default(${prefix})`,
+                    (message) => spelling.refuse(message),
+                ),
+            );
+            return {
+                cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${change}); }(${spelling.convert(listener!, "value")})`,
+                held: "void",
+            };
+        }
         if (
             call.arguments.length !== 2 ||
             call.arguments.some((argument) => argument.spread)
@@ -1324,9 +1483,12 @@ function windowObjectRows(): [string, Speller][] {
                     callback!.spread
                 )
                     spelling.refuse(MUTATION_OBSERVER_REFUSALS.callback);
-                if (callback!.closureParameters !== 0)
+                // A program function (one the call creates, or a local
+                // declared once holds) declaring no parameter: called with
+                // none of the records the browser passes.
+                if (callback!.functionParameters !== 0)
                     spelling.refuse(
-                        "A MutationObserver callback other than a function the call creates, declaring no parameter, is not spelled yet.",
+                        "A MutationObserver callback other than a program function declaring no parameter is not spelled yet.",
                     );
                 return {
                     cpp: createMutationObserverCpp(
@@ -1403,6 +1565,46 @@ function windowObjectRows(): [string, Speller][] {
     ];
 }
 
+/**
+ * The features one call of an intrinsic needs beyond its name's
+ * (`INTRINSIC_FEATURES`): a created SVG element's, by each tag it may
+ * create (`svgCreationFeatures`).
+ */
+export function intrinsicCallFeatures(
+    name: string,
+    args: readonly IrArgument[],
+): readonly Feature[] {
+    if (WINDOW_LISTENER_NAMES.has(name)) {
+        const type =
+            args[0] && !args[0].spread && possibleValues(args[0].value);
+        const [only, ...others] = type || [];
+        return typeof only === "string" &&
+            others.length === 0 &&
+            windowDomListenerFamily(only)
+            ? ["input:dom"]
+            : ["platform:window", "ui:rml", "input:dom", "data:json"];
+    }
+    if (
+        name !== "document.createElementNS" &&
+        name !== "Document.prototype.createElementNS"
+    )
+        return [];
+    const tag = args[1];
+    const tags = tag && !tag.spread ? possibleValues(tag.value) : undefined;
+    return [
+        ...new Set(
+            (tags ?? []).flatMap((each) =>
+                typeof each === "string" ? svgCreationFeatures(each) : [],
+            ),
+        ),
+    ];
+}
+
+/** The window listener rows' names, whose features each call's type decides. */
+const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
+    windowListenerRows().map(([name]) => name),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
@@ -1417,11 +1619,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             ["platform:window", "ui:rml"],
         ]),
-        // A custom event's detail is JSON (the custom family's feature).
-        ...windowListenerRows().map(([name]): [string, readonly Feature[]] => [
-            name,
-            ["platform:window", "ui:rml", "input:dom", "data:json"],
-        ]),
+        // A window listener's are its type's (`intrinsicCallFeatures`).
+        ...[...WINDOW_LISTENER_NAMES].map(
+            (name): [string, readonly Feature[]] => [name, []],
+        ),
     ]);
 
 /** Promises, timers and the realm's end. */

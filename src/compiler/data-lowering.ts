@@ -1,4 +1,5 @@
 import { elementChildrenSnapshot } from "./element-children.js";
+import { uiDatasetAttribute, uiRemoveAttributeCpp } from "./ui-operations.js";
 import { filledLengthGrowth } from "./array-length-growth.js";
 import {
     hasScalarFacts,
@@ -16650,10 +16651,15 @@ ${selectedLines.map((line) => `    ${line}\n`).join("")}    return ${resultCpp};
                 target.expression.expression,
             );
             if (element.kind === "ui-element") {
-                const name = `data-${target.name.text.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
                 this.context.emit({
                     kind: "expression",
-                    code: `bbl::ui_remove_attribute(${this.context.requireEngine(element, expression)}, ${element.cpp}, ${this.context.cppString(name)});`,
+                    code: `${uiRemoveAttributeCpp(
+                        this.context.requireEngine(element, expression),
+                        element.cpp,
+                        this.context.cppString(
+                            uiDatasetAttribute(target.name.text),
+                        ),
+                    )};`,
                 });
                 return;
             }

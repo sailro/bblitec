@@ -10,6 +10,7 @@ import {
     uiSelectedCpp,
     uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
+    uiRemoveAttributeCpp,
     uiDatasetValueCpp,
     uiSetAttributeCpp,
     uiSetBooleanAttributeCpp,
@@ -20,6 +21,10 @@ import {
     uiSetTextCpp,
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
+import {
+    CANVAS_2D_PROPERTIES,
+    canvas2DStoreCpp,
+} from "../compiler/canvas-2d.js";
 import {
     DEGRADED_UI_STYLE_PROPERTIES,
     INERT_UI_STYLE_PROPERTIES,
@@ -40,7 +45,9 @@ import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
-import type { UiMarkupAlternative } from "./engine-reach.js";
+import { uiTreeReadCpp } from "../compiler/properties.js";
+import type { LoweredAlternative } from "./engine-reach.js";
+import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import { generationValue, localInitializer, unview } from "./engine.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
@@ -161,6 +168,21 @@ function createdTag(object: EngineOperand): string | null | undefined {
     return typeof tag === "string" ? tag.toLowerCase() : null;
 }
 
+/** Whether an element handle is a canvas's 2D context (`canvas-2d.ts`), which is its canvas's handle. */
+function isCanvas2DContext(object: EngineOperand): boolean {
+    const present = unionMembers(object.expression.type).filter(
+        (member) =>
+            !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
+    );
+    return (
+        present.length > 0 &&
+        present.every(
+            (member) =>
+                libraryName(member.getSymbol()) === "CanvasRenderingContext2D",
+        )
+    );
+}
+
 /** Whether a dataset view is a canvas's, whose dataset is the capture handshake. */
 function isCanvasDataset(object: EngineOperand): boolean {
     const view = unview(object.expression);
@@ -186,6 +208,9 @@ export function uiElementRead(
         view === "element" &&
         (name === "classList" || name === "style" || name === "dataset")
     )
+        return { cpp: object.cpp, handle: "ui-element" };
+    // A 2D context's canvas is the handle it holds.
+    if (name === "canvas" && isCanvas2DContext(object))
         return { cpp: object.cpp, handle: "ui-element" };
     // A form control's state, as the entry compiler reads it.
     if (view === "element" && (name === "checked" || name === "selected")) {
@@ -218,6 +243,12 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    // A tree read (`parentNode`): the element, or null.
+    const tree =
+        view === "element"
+            ? uiTreeReadCpp(engine, object.cpp, name)
+            : undefined;
+    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})` };
     const backing = view === "element" && canvasBackingAxis(object, name);
     if (backing)
         return {
@@ -262,30 +293,30 @@ export interface UiElementStore {
     /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
     readonly auditedStyle: boolean;
     /**
-     * Where the store is an `innerHTML` of markup generation knows, each
-     * markup it may store and its RML (the reach's).
+     * Where the store is an `innerHTML` or a style's `cssText` of strings
+     * generation knows, each it may store and its lowering (the reach's).
      */
-    readonly markup: readonly UiMarkupAlternative[] | undefined;
+    readonly lowered: readonly LoweredAlternative[] | undefined;
 }
 
 /**
- * The RML an `innerHTML` store sets: its one markup's, or the one whose
- * markup the run stores (`text`). The alternatives hold every markup the
- * run may store, so no other is reached.
+ * What a store lowered at generation sets: its one string's lowering, or
+ * the one of the string the run stores (`text`). The alternatives hold
+ * every string the run may store, so no other is reached.
  */
-function chosenMarkupCpp(
-    alternatives: readonly UiMarkupAlternative[],
+function chosenLoweringCpp(
+    alternatives: readonly LoweredAlternative[],
     text: () => string,
 ): string {
     const [only] = alternatives;
-    if (only && alternatives.length === 1) return stringLiteral(only.rml);
+    if (only && alternatives.length === 1) return stringLiteral(only.lowered);
     const arms = alternatives
         .map(
-            ({ html, rml }) =>
-                `if (markup == ${stringLiteral(html)}) return ${stringLiteral(rml)};`,
+            ({ source, lowered }) =>
+                `if (stored == ${stringLiteral(source)}) return ${stringLiteral(lowered)};`,
         )
         .join(" ");
-    return `[](const std::string& markup) -> std::string { ${arms} throw std::logic_error("An innerHTML store's markup is outside the alternatives generation found."); }(${text()})`;
+    return `[](const std::string& stored) -> std::string { ${arms} throw std::logic_error("A stored string is outside the alternatives generation found."); }(${text()})`;
 }
 
 /**
@@ -321,8 +352,35 @@ export function uiElementWrite(store: UiElementStore): string | false {
                 : refused(
                       `A store of a value not held as a string, which may be null or undefined, to the DOM property ${name} is not spelled yet.`,
                   );
+    const context = isCanvas2DContext(object)
+        ? CANVAS_2D_PROPERTIES.get(name)
+        : undefined;
+    if (context)
+        return `${canvas2DStoreCpp(
+            engine,
+            object.cpp,
+            context,
+            context.kind === "string"
+                ? text()
+                : ((context.kind === "number"
+                      ? value.asNumber?.()
+                      : holdsOnly(unview(value.expression).type, ["boolean"])
+                        ? value.asBoolean?.()
+                        : undefined) ??
+                      refused(
+                          `A store of a value not held as a ${context.kind} to the 2D context property ${name} is not spelled yet.`,
+                      )),
+        )};`;
     const view = viewOf(object);
     const written = unview(value.expression);
+    // `cssText` is the element's style attribute (the entry compiler's
+    // `compileUiStyleString`).
+    if (view === "style" && name === "cssText")
+        return store.lowered
+            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("style"), chosenLoweringCpp(store.lowered, text))};`
+            : refused(
+                  `A cssText of strings generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} it knows, is not spelled yet.`,
+              );
     if (view === "style")
         return uiStyleWrite({
             engine,
@@ -398,8 +456,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     )
         };`;
     }
-    if (name === "innerHTML" && store.markup !== undefined)
-        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenMarkupCpp(store.markup, text))};`;
+    if (name === "innerHTML" && store.lowered !== undefined)
+        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(store.lowered, text))};`;
     if (name === "textContent" || name === "innerText")
         return [
             ...(store.styleSheet?.(engine, object.cpp) ?? []),
@@ -447,6 +505,20 @@ export interface UiStyleWriteInput {
     /** Whether generation audited its known value as the entry compiler does (the reach's). */
     readonly audited: boolean;
     readonly refused: (message: string) => never;
+}
+
+/**
+ * `delete element.dataset.key`: its `data-` attribute removed, as a
+ * statement; undefined for another delete.
+ */
+export function uiElementDelete(
+    object: EngineOperand,
+    name: string,
+    engine: string,
+): string | undefined {
+    return object.handle === "ui-element" && viewOf(object) === "dataset"
+        ? `${uiRemoveAttributeCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))};`
+        : undefined;
 }
 
 /**

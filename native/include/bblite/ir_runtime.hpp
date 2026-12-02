@@ -46,6 +46,11 @@
 #include <io.h>
 #endif
 
+namespace bbl::pal {
+/** A JavaScript realm's thread (`pal_worker.hpp`, a build with workers): what `request_animation_frame` subscribes. */
+class WorkerRealm;
+} // namespace bbl::pal
+
 namespace bbl::ir {
 
 using js::Array;
@@ -5461,15 +5466,19 @@ inline void clear_timer(const Value& id = Value()) {
 }
 
 /**
- * `requestAnimationFrame(callback)` in a realm without an engine: the
- * callback runs at the window's next frame with its timestamp; the
- * request's id.
+ * `requestAnimationFrame(callback)` in a realm without an engine (or once
+ * its engine stopped): the callback runs at the owner window's next
+ * repaint, to which the request subscribes the realm
+ * (`WorkerRealm::request_animation_frame`), with its timestamp; the
+ * request's id. A template on the realm, which only a build with workers
+ * defines (`pal_worker.hpp`), instantiated where a realm program calls it.
  */
-inline double request_animation_frame(const Value& callback) {
+template <typename Realm = pal::WorkerRealm>
+double request_animation_frame(const Value& callback) {
     if (!callback.is<Function>())
         throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
-    return static_cast<double>(pal::EventLoop::current().request_animation_frame(
-        [callback](double timestamp) {
+    return static_cast<double>(
+        Realm::current().request_animation_frame([callback](double timestamp) {
             static_cast<void>(call(callback, Value(), Array<Value>{Value(timestamp)}));
         }));
 }
