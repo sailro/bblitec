@@ -1304,24 +1304,46 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     // may store a reached one generation knows, chosen at
                     // run time among exactly those.
                     case "node-type": {
-                        const types = [
-                            ...new Set(possibleValues(value.expression) ?? []),
+                        // What generation knows the run stores, else what
+                        // the value's type proves (`OscillatorType`), whose
+                        // "custom" throws as the platform's setter does.
+                        const known = possibleValues(value.expression);
+                        const types: unknown[] = [
+                            ...new Set<unknown>(
+                                known ??
+                                    (value.expression.type.isUnion()
+                                        ? value.expression.type.types
+                                        : [value.expression.type]
+                                    ).map((member) =>
+                                        member.isStringLiteral()
+                                            ? member.value
+                                            : undefined,
+                                    ),
+                            ),
                         ];
+                        const custom = known === undefined;
+                        const reached = types.filter(
+                            (type): type is string =>
+                                isAudioNodeType(type) ||
+                                (custom && type === "custom"),
+                        );
                         if (
-                            types.length === 0 ||
-                            !types.every(isAudioNodeType) ||
-                            (types.length > 1 && !value.text)
+                            reached.length === 0 ||
+                            reached.length !== types.length ||
+                            (reached.length > 1 && !value.text)
                         )
                             return refuse(
                                 node,
                                 "A Web Audio type other than oscillator or filter types generation knows the run stores is not spelled yet.",
                             );
                         const storeOf = (type: string): string =>
-                            `${assign(object.cpp, stringLiteral(type))};`;
-                        const last = types.at(-1)!;
-                        return types.length === 1
+                            type === "custom"
+                                ? `throw bbl::js::NamedError("InvalidStateError", "A custom oscillator type is set through setPeriodicWave.");`
+                                : `${assign(object.cpp, stringLiteral(type))};`;
+                        const last = reached.at(-1)!;
+                        return reached.length === 1
                             ? storeOf(last)
-                            : `{ const std::string type = ${value.text!()}; ${types
+                            : `{ const std::string type = ${value.text!()}; ${reached
                                   .slice(0, -1)
                                   .map(
                                       (type) =>
