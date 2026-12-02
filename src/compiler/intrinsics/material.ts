@@ -21,6 +21,7 @@ import {
     scenePbrMaterialIndexOf,
     REBUILD_MATERIAL_OPTIONS,
     REBUILD_MATERIAL_OPTIONS_REFUSAL,
+    RUNTIME_REBUILD_MATERIAL,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -2220,20 +2221,19 @@ function compileRebuildMaterial(
     // material's draw rows are rebuilt from the record
     // (`material_rebuild.cpp`); before the first upload that is harmless.
     if (flags.get("rebuildFrameGraph") === true)
-        context.fail(
-            call,
-            "rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered.",
-        );
+        context.fail(call, RUNTIME_REBUILD_MATERIAL.frameGraphRefusal);
     if (!context.hasRegisteredScene())
-        context.fail(
-            call,
-            "rebuildMaterial after startEngine rebuilds a registered scene's renderables; this program registers none.",
-        );
-    context.reachFeature("material:runtime-rebuild", call);
+        context.fail(call, RUNTIME_REBUILD_MATERIAL.unregisteredRefusal);
+    context.reachFeature(RUNTIME_REBUILD_MATERIAL.feature, call);
     return {
         kind: "data",
         dataType: { kind: "optional", inner: { kind: "promise" } },
-        cpp: `bbl::rebuild_material(${context.requireEngine(material, call)}, ${scene.cpp}, ${material.cpp}, ${flags.get("rebuildViews") !== false})`,
+        cpp: RUNTIME_REBUILD_MATERIAL.cpp(
+            context.requireEngine(material, call),
+            scene.cpp,
+            material.cpp,
+            flags.get("rebuildViews") !== false,
+        ),
         impure: true,
     };
 }

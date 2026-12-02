@@ -4806,6 +4806,28 @@ export const REBUILD_MATERIAL_OPTIONS_REFUSAL =
     "rebuildMaterial options support rebuildViews and rebuildFrameGraph.";
 
 /**
+ * `rebuildMaterial` after the engine's start, or where it may run after
+ * it: the material's draw rows rebuilt from its record
+ * (`material_rebuild.cpp`), the pin's completion or none; before the
+ * first upload that is harmless. Its refusals.
+ */
+export const RUNTIME_REBUILD_MATERIAL = {
+    feature: "material:runtime-rebuild",
+    frameGraphRefusal:
+        "rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered.",
+    unregisteredRefusal:
+        "rebuildMaterial after startEngine rebuilds a registered scene's renderables; this program registers none.",
+    /** A `js::Nullable<js::Promise<js::PromiseVoid>>`. */
+    cpp: (
+        engine: string,
+        scene: string,
+        material: string,
+        rebuildViews: boolean,
+    ): string =>
+        `bbl::rebuild_material(${engine}, ${scene}, ${material}, ${rebuildViews})`,
+} as const satisfies { readonly feature: Feature } & Record<string, unknown>;
+
+/**
  * `createTextLayer`'s options (`bbl::TextLayerOptions`), each member stored
  * in source order (`TEXT_LAYER_SCALARS`), a position's lanes each read
  * once in source order, then stored whole, as the entry compiler's.

@@ -10509,11 +10509,11 @@ main().catch(console.error);
         2,
     );
 });
-test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
+test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", (t) => {
     const source = (
         swap: string,
         after = "",
-    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
+    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, onBeforeRender, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
 import type { PbrMaterialProps } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -10550,13 +10550,33 @@ main().catch(console.error);
             ),
         /A store to the engine property occlusionTexture of a material is not spelled yet/,
     );
+    // After the start, the material's rows rebuilt, its completion a
+    // promise where the pin returns one, as the entry compiler's.
+    const { cpp, manifest } = compileIrSource(
+        source(
+            "",
+            "onBeforeRender(scene, () => { if (found) void rebuildMaterial(scene, found, { rebuildViews: false }); });",
+        ),
+        { fileName: "occlusion-rebuild.ts" },
+    );
+    assert.match(cpp, /bbl::rebuild_material\([^;]*, false\); return completion\.has_value\(\) \? bbl::ir::promise_void\(completion\.value\(\)\) : bbl::ir::Value\(\);/);
+    assert.ok(manifest.features.includes("material:runtime-rebuild"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/runtime-rebuild");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
     assert.throws(
         () =>
             compile(
                 "",
-                "if (found) void rebuildMaterial(scene, found, { rebuildViews: false });",
+                "if (found) void rebuildMaterial(scene, found, { rebuildFrameGraph: true });",
             ),
-        /rebuildMaterial after startEngine, or where it may run after it, is not reached yet/,
+        /rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered./,
     );
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {

@@ -258,6 +258,7 @@ import {
     SPRITE_RENDERER_DEPTH_REFUSAL,
     REBUILD_MATERIAL_OPTIONS,
     REBUILD_MATERIAL_OPTIONS_REFUSAL,
+    RUNTIME_REBUILD_MATERIAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -5444,30 +5445,54 @@ function reachOnce(
             }
             // Before the engine's start, nothing (the start builds from the
             // final records), as the entry compiler's; its operands run no
-            // code, its options are booleans generation knows.
+            // code, its options are booleans generation knows. After it,
+            // or where it may run after it, the material's rows rebuilt
+            // (`RUNTIME_REBUILD_MATERIAL`), its completion a promise or
+            // undefined.
             case "rebuildMaterial": {
                 const options = argument(call, 2);
-                if (options) {
-                    const known = generationValue(options);
-                    if (
-                        !isPlainRecord(known) ||
-                        Object.entries(known).some(
-                            ([name, value]) =>
-                                !(
-                                    REBUILD_MATERIAL_OPTIONS as readonly string[]
-                                ).includes(name) || typeof value !== "boolean",
-                        )
+                const known = options ? generationValue(options) : {};
+                if (
+                    !isPlainRecord(known) ||
+                    Object.entries(known).some(
+                        ([name, value]) =>
+                            !(
+                                REBUILD_MATERIAL_OPTIONS as readonly string[]
+                            ).includes(name) || typeof value !== "boolean",
                     )
-                        return refuse(
-                            options.node,
-                            REBUILD_MATERIAL_OPTIONS_REFUSAL,
-                        );
-                }
-                if ((atRunTime && !runsInPlace(call)) || started)
+                )
                     return refuse(
-                        call.node,
-                        "rebuildMaterial after startEngine, or where it may run after it, is not reached yet.",
+                        options?.node ?? call.node,
+                        REBUILD_MATERIAL_OPTIONS_REFUSAL,
                     );
+                if ((atRunTime && !runsInPlace(call)) || started) {
+                    if (known.rebuildFrameGraph === true)
+                        return refuse(
+                            call.node,
+                            RUNTIME_REBUILD_MATERIAL.frameGraphRefusal,
+                        );
+                    if (sceneRegistrations.length === 0)
+                        return refuse(
+                            call.node,
+                            RUNTIME_REBUILD_MATERIAL.unregisteredRefusal,
+                        );
+                    reachFeature(RUNTIME_REBUILD_MATERIAL.feature, call.node);
+                    preparedCalls.set(call, (engine, operands) => {
+                        const at = spelledOperand(
+                            call,
+                            "rebuildMaterial",
+                            operands,
+                        );
+                        const completion = RUNTIME_REBUILD_MATERIAL.cpp(
+                            engine,
+                            at(0).cpp,
+                            at(1).cpp,
+                            known.rebuildViews !== false,
+                        );
+                        return `[&]() -> bbl::ir::Value { auto completion = ${completion}; return completion.has_value() ? bbl::ir::promise_void(completion.value()) : bbl::ir::Value(); }()`;
+                    });
+                    return undefined;
+                }
                 const reads = definesAccessors(program);
                 if (
                     call.kind !== "call" ||
