@@ -376,6 +376,27 @@ test("calls a keyboard or touch listener reading its event with its record, and 
             file,
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A listener a field holds, each class's own: every store of the field
+    // on its class one closure, removed as itself.
+    const held = compileIrSource(
+        engineProgram(`    class Keys {
+        private readonly onKey: (e: KeyboardEvent) => void;
+        constructor() {
+            this.onKey = (e: KeyboardEvent): void => { console.log(e.key); };
+            window.addEventListener("keydown", this.onKey);
+        }
+        dispose(): void { window.removeEventListener("keydown", this.onKey); }
+    }
+    class Other {
+        private readonly onKey = (): void => { console.log("other"); };
+        constructor() { window.addEventListener("keyup", this.onKey); }
+    }
+    new Keys().dispose();
+    void new Other();`),
+        { fileName: "dom-field-listener.ts" },
+    );
+    assert.match(held.cpp, /bbl::ir::event_reading_listener<bbl::PlatformKeyboardEvent>\(listener, /);
+    assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
     for (const [type, listener, message] of [
         [
             "keydown",

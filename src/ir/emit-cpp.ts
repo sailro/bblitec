@@ -6205,7 +6205,8 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
-            const called = argument && callbackFunction(argument.value);
+            const called =
+                argument && callbackFunction(argument.value, this.program);
             const eventUse =
                 called?.parameters.length === 1
                     ? eventParameterUse(called, this.program.functions)
