@@ -6,6 +6,7 @@ import type {
 } from "./engine-reach.js";
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
+import { MEDIA_QUERY } from "../compiler/canvas.js";
 import {
     TEXT_LAYER_SCALARS,
     textDataExtentCpp,
@@ -830,6 +831,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                     value: true,
                 };
+            // A media query list's state, as the entry compiler reads it.
+            if (
+                object.handle === "worker-media-query" &&
+                (MEDIA_QUERY.reads as readonly string[]).includes(name)
+            )
+                return {
+                    cpp: MEDIA_QUERY.read(object.cpp, name),
+                    primitive: name === "matches" ? "boolean" : "string",
+                };
             // A physics viewer's scene, which the native viewer keeps.
             if (object.handle === "physics-viewer" && name === "scene")
                 return {
@@ -1189,11 +1199,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? `${member} = ${number};`
                     : `{ const double text_previous = ${member}; ${member} = text_previous ${arithmetic(operator, node)} (${number}); }`;
             }
-            if (operator !== undefined)
-                return refuse(
-                    node,
-                    "A compound store to an engine property is not spelled yet.",
-                );
+            // A compound store to a number record field: its previous value
+            // read where it is, then stored again.
+            if (operator !== undefined) {
+                const location =
+                    object.handle &&
+                    fieldLocation(object.handle, name, object.cpp, options.engine);
+                return location &&
+                    object.handle &&
+                    fieldValueKind(object.handle, name) === "number"
+                    ? `${location} = ${location} ${arithmetic(operator, node)} (${spellArgument({ kind: "number", precision: "double" }, value, name)});`
+                    : refuse(
+                          node,
+                          "A compound store to an engine property is not spelled yet.",
+                      );
+            }
             // A texture's UV transform property, on its own record.
             const uv = options.storeSpellings.get(site);
             if (object.handle === "texture" && uv?.kind === "texture-uv")
@@ -1838,6 +1858,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 !transform ||
                 (object.handle !== "mesh" &&
                     object.handle !== "transform-node" &&
+                    object.handle !== "scene-node" &&
                     object.handle !== "splat-mesh") ||
                 !transform.components.some((each) => each === component)
             )
@@ -2844,11 +2865,15 @@ function optionSpellings(
     }
     // An object literal some of whose number options only the run knows
     // (a size a function's parameter gives): those read at run time, each
-    // once, where reading it runs no code; any other generation knows.
+    // once, where the builder's own order of them cannot reorder code they
+    // run (one alone, or none running any); any other generation knows.
     const fields =
         value === UNKNOWN_AT_GENERATION
             ? objectFields(operand.expression)
             : undefined;
+    const runtimeFields = [...(fields ?? [])].filter(
+        ([, field]) => generationValue(field) === UNKNOWN_AT_GENERATION,
+    );
     const spelled = new Map<string, string>();
     const known: Record<string, GenerationValue> = {};
     for (const [name, field] of fields ?? []) {
@@ -2860,7 +2885,7 @@ function optionSpellings(
         const form = options.forms[name];
         const number =
             (form === "number" || form === "float" || form === "double") &&
-            !hasEffects(field, true)
+            (runtimeFields.length === 1 || !hasEffects(field, true))
                 ? operand.field?.(name)?.asNumber?.()
                 : undefined;
         if (number === undefined)

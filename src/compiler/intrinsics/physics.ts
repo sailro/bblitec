@@ -84,6 +84,7 @@ import {
     PHYSICS_DEBUG_MESH_FEATURES,
     PHYSICS_RAYCAST,
     PHYSICS_SHAPE_QUERY,
+    physicsBodyVelocityCpp,
 } from "../../engine-operations.js";
 import {
     nullablePhysicsLaneCpp,
@@ -1681,7 +1682,11 @@ function compileGetPhysicsBodyVelocity(
         kind: "declaration",
         type: "const bbl::Vec3d",
         name: velocity,
-        initializer: `bbl::upstream::get_physics_body_${angular ? "angular" : "linear"}_velocity(${world.cpp}, ${body.cpp})`,
+        initializer: physicsBodyVelocityCpp(
+            angular ? "angular" : "linear",
+            world.cpp,
+            body.cpp,
+        ),
     });
     return vec3Record(velocity);
 }

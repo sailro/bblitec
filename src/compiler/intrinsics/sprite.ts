@@ -1892,9 +1892,10 @@ function compileUpdateBillboardSprite(
     context.reachFeature("sprite:billboard", call);
     return {
         kind: "void",
-        cpp:
-            `bbl::update_billboard_sprite(${engineCpp}, ${handle.cpp}, ` +
-            `${props})`,
+        cpp: ENGINE_OPERATIONS.updateBillboardSprite.spell(engineCpp, [
+            handle.cpp,
+            props,
+        ]),
     };
 }
 
@@ -1909,7 +1910,9 @@ function compileRemoveBillboardSprite(
     context.reachFeature("sprite:billboard", call);
     return {
         kind: "void",
-        cpp: `bbl::remove_billboard_sprite(${engineCpp}, ${handle.cpp})`,
+        cpp: ENGINE_OPERATIONS.removeBillboardSprite.spell(engineCpp, [
+            handle.cpp,
+        ]),
     };
 }
 

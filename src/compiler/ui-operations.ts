@@ -270,6 +270,20 @@ export function uiFindElementByIdCpp(engine: string, id: string): string {
     return `bbl::ui_find_element_by_id(${engine}, ${id})`;
 }
 
+/** `element.focus(options?)` on a retained UI element, `visible` its `focusVisible` where named. */
+export function uiFocusCpp(
+    engine: string,
+    element: string,
+    visible?: string,
+): string {
+    return `bbl::ui_focus(${engine}, ${element}${visible === undefined ? "" : `, ${visible}`})`;
+}
+
+/** `canvas.focus()` on the canvas the engine draws to: the native surface takes keyboard focus. */
+export function canvasFocusCpp(engine: string): string {
+    return `bbl::focus_canvas(${engine})`;
+}
+
 /** `element.setAttribute(name, value)`. */
 export function uiSetAttributeCpp(
     engine: string,

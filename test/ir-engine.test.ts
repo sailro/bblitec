@@ -8149,6 +8149,171 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /\bURL\b|_assetUrl\(/);
 });
 
+test("reaches a body's velocity, a run-time sphere diameter, a rig's camera alpha, an instance matrix and billboard sprites a class's methods change each frame", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addBillboardSprite, addBillboardSystemToScene, addToScene, applyPhysicsBodyForce, composeMat4, createArcRotateCamera, createEngine, createFacingBillboardSystem, createGround, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, getPhysicsBodyLinearVelocity, loadSpriteAtlas, onBeforeRender, PhysicsShapeType, registerScene, removeBillboardSprite, setThinInstanceMatrix, setThinInstances, startEngine, updateBillboardSprite } from "babylon-lite";
+import type { ArcRotateCamera, BillboardSpriteHandle, EngineContext, FacingBillboardSpriteSystem, Mesh, SceneContext } from "babylon-lite";
+import { getSpriteAtlasDataUrl, SPRITE_ATLAS_INFO } from "../_shared/sprite-atlas-image";
+class Rig {
+    private readonly camera: ArcRotateCamera;
+    private alpha = 0;
+    constructor(scene: SceneContext) {
+        const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        scene.camera = camera;
+        this.camera = camera;
+    }
+    tick(dt: number): void {
+        this.alpha += dt;
+        this.camera.alpha = this.alpha;
+    }
+}
+class Marks {
+    private readonly mesh: Mesh;
+    constructor(engine: EngineContext, scene: SceneContext) {
+        const mesh = createGround(engine, { width: 1, height: 1, subdivisions: 1 });
+        setThinInstances(mesh, new Float32Array(32), 2);
+        addToScene(scene, mesh);
+        this.mesh = mesh;
+    }
+    stamp(index: number, x: number): void {
+        setThinInstanceMatrix(this.mesh, index, composeMat4(x, 0, 0, 0, 0, 0, 1, 1, 1, 1));
+    }
+}
+class Smoke {
+    private readonly system: FacingBillboardSpriteSystem;
+    private readonly live: BillboardSpriteHandle[] = [];
+    constructor(system: FacingBillboardSpriteSystem) {
+        this.system = system;
+    }
+    update(x: number): void {
+        if (this.live.length === 0) this.live.push(addBillboardSprite(this.system, { position: [x, 0, 0], sizeWorld: [1, 1], frame: 0 }));
+        const handle = this.live[0]!;
+        if (x > 10) {
+            removeBillboardSprite(handle);
+            this.live.pop();
+        } else {
+            updateBillboardSprite(handle, { position: [x, 0, 0] });
+        }
+    }
+}
+const BUMPS = [{ r: 0.5 }, { r: 1 }];
+function bumps(list: readonly { r: number }[]): { r: number }[] {
+    return list.map((bump) => ({ r: bump.r * 2 }));
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const rig = new Rig(scene);
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    for (const bump of bumps(BUMPS)) {
+        const sphere = createSphere(engine, { diameter: bump.r * 2, segments: 8 });
+        addToScene(scene, sphere);
+    }
+    const ball = createSphere(engine, { diameter: 1, segments: 8 });
+    addToScene(scene, ball);
+    const { body } = createPhysicsAggregate(world, ball, PhysicsShapeType.SPHERE, { mass: 1 });
+    const marks = new Marks(engine, scene);
+    const atlas = await loadSpriteAtlas(engine, getSpriteAtlasDataUrl(), {
+        gridSize: [SPRITE_ATLAS_INFO.cellWidthPx, SPRITE_ATLAS_INFO.cellHeightPx],
+        sampling: "linear",
+    });
+    const system = createFacingBillboardSystem(atlas, { capacity: 4 });
+    addBillboardSystemToScene(scene, system);
+    const smoke = new Smoke(system);
+    onBeforeRender(scene, () => {
+        const velocity = getPhysicsBodyLinearVelocity(world, body);
+        applyPhysicsBodyForce(world, body, { x: -velocity.x, y: 0, z: 0 }, { x: 0, y: 0, z: 0 });
+        rig.tick(0.016);
+        marks.stamp(0, velocity.x);
+        smoke.update(velocity.x);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "racer-pieces.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(cpp, /bbl::ir::vec3_value\(bbl::upstream::get_physics_body_linear_velocity\(/);
+    assert.match(cpp, /bbl::set_thin_instance_matrix\(/);
+    assert.match(cpp, /bbl::update_billboard_sprite\(/);
+    assert.match(cpp, /bbl::remove_billboard_sprite\(/);
+});
+
+test("stores a camera's fov compounded each frame and reads a lane of a scene node that may be absent", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-node-lane-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "car.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "car", translation: [0, 2, 0] }],
+        }),
+    );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { TransformNode } from "babylon-lite";
+function find(root: TransformNode, name: string): TransformNode | null {
+    return root.name === name ? root : null;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const container = await loadGltf(engine, "car.glb");
+    addToScene(scene, container);
+    const body = find(container.entities[0] as TransformNode, "car");
+    const rest = body?.position.y ?? 0;
+    onBeforeRender(scene, () => {
+        camera.fov += (0.8 + rest - camera.fov) * 0.1;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    assert.match(cpp, /\.fov = [^;]*\.fov \+ \(/);
+    assert.match(cpp, /bbl::scene_node_position\([^;]*\)\.y/);
+});
+
+test("reads a media query, focuses the canvas and leaves its tabIndex the native surface's in a window application", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    canvas.tabIndex = 0;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const touch = window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+    scene.camera = createArcRotateCamera(touch ? 1 : 0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    canvas.focus();
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "media-focus.ts" },
+    );
+    assert.match(cpp, /bbl::pal::create_media_query\(/);
+    assert.match(cpp, /\)->matches\(\)/);
+    assert.match(cpp, /bbl::focus_canvas\(/);
+    assert.doesNotMatch(cpp, /tabIndex|tab_index/);
+});
+
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";

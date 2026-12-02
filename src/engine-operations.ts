@@ -829,6 +829,28 @@ export const PHYSICS_RAYCAST = {
         `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
+/** A physics body's linear or angular velocity as both pipelines read it: the generated getter's `bbl::Vec3d`. */
+export function physicsBodyVelocityCpp(
+    which: "linear" | "angular",
+    world: string,
+    body: string,
+): string {
+    return `bbl::upstream::get_physics_body_${which}_velocity(${world}, ${body})`;
+}
+
+/** A body velocity getter's row: its result the pin's fresh `{ x, y, z }` (`physicsBodyVelocityCpp`). */
+function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
+    return {
+        features: [],
+        parameters: [handle("physics-world"), handle("physics-body")],
+        required: 2,
+        spell: (_engine, [world, body]) =>
+            `bbl::ir::vec3_value(${physicsBodyVelocityCpp(which, world ?? "", body ?? "")})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** The physics shape queries both pipelines reach (`PHYSICS_SHAPE_QUERY`). */
 export type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
 
@@ -2143,6 +2165,14 @@ export const THIN_INSTANCE_UPDATES = {
         `bbl::${drawOnly ? "set_thin_instance_draw_count" : "set_thin_instance_count"}(${engine}, ${mesh}, ${count})`,
     flushCpp: (engine: string, mesh: string): string =>
         `bbl::flush_thin_instances(${engine}, ${mesh})`,
+    /** One instance's matrix, `matrix` a `bbl::js::NumericArrayView` of its lanes. */
+    matrixCpp: (
+        engine: string,
+        mesh: string,
+        index: string,
+        matrix: string,
+    ): string =>
+        `bbl::set_thin_instance_matrix(${engine}, ${mesh}, ${index}, ${matrix})`,
 } as const;
 
 /**
@@ -3104,8 +3134,17 @@ function gridSpriteAtlasFromBag(
     };
 }
 
-/** `BillboardSpriteProps` for an add from an options bag spelled at run time. */
-function billboardPropsFromBag(props: SpelledField, operation: string): string {
+/**
+ * `BillboardSpriteProps` from an options bag spelled at run time: an add's
+ * names its position and size, an update's patches what it names.
+ */
+function billboardPropsFromBag(
+    props: SpelledField,
+    operation:
+        | "addBillboardSprite"
+        | "addBillboardSpriteIndex"
+        | "updateBillboardSprite",
+): string {
     if (!props.names)
         return props.fail(
             "Billboard props are spelled from an object literal only.",
@@ -3130,8 +3169,9 @@ function billboardPropsFromBag(props: SpelledField, operation: string): string {
     };
     const position = vector("position");
     const sizeWorld = vector("sizeWorld");
-    if (!position) props.fail(`${operation}: position required.`);
-    if (!sizeWorld) props.fail(`${operation}: sizeWorld required.`);
+    const update = operation === "updateBillboardSprite";
+    if (!update && !position) props.fail(`${operation}: position required.`);
+    if (!update && !sizeWorld) props.fail(`${operation}: sizeWorld required.`);
     const pivot = vector("pivot");
     const color = vector("color");
     const frame = number("frame");
@@ -7085,6 +7125,28 @@ export const ENGINE_OPERATIONS = operations({
             THIN_INSTANCE_UPDATES.flushCpp(engine, mesh ?? ""),
         synchronous: true,
     },
+    /** One instance's matrix, a list of its lanes (`THIN_INSTANCE_UPDATES`); the mesh's record notes its pool. */
+    setThinInstanceMatrix: {
+        features: ["mesh:thin-instances-dynamic"],
+        parameters: [
+            handle("mesh"),
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (matrix) =>
+                    `bbl::js::NumericArrayView(bbl::ir::typed_array_of<float, double>(${matrix.cpp}, "setThinInstanceMatrix"))`,
+            },
+        ],
+        required: 3,
+        spell: (engine, [mesh, index, matrix]) =>
+            THIN_INSTANCE_UPDATES.matrixCpp(
+                engine,
+                mesh ?? "",
+                index ?? "",
+                matrix ?? "",
+            ),
+        synchronous: true,
+    },
     /** The per-instance RGBA stream, a Float32Array; the mesh's record notes it (`recordThinInstanceColorMesh`). */
     setThinInstanceColors: {
         features: ["mesh:thin-instance-colors"],
@@ -7491,6 +7553,8 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::upstream::set_physics_body_collision_events_enabled(${world}, ${body}, ${enabled})`,
         synchronous: true,
     },
+    getPhysicsBodyLinearVelocity: physicsBodyVelocityRow("linear"),
+    getPhysicsBodyAngularVelocity: physicsBodyVelocityRow("angular"),
     applyPhysicsBodyForce: {
         features: [],
         parameters: [
@@ -9102,6 +9166,30 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [system, props]) =>
             `bbl::add_billboard_sprite(${engine}, ${system}, ${props})`,
         result: "billboard-sprite",
+        synchronous: true,
+    },
+    /** A sprite's props patch, each unnamed field the slot's own. */
+    updateBillboardSprite: {
+        features: ["sprite:billboard"],
+        parameters: [
+            handle("billboard-sprite"),
+            {
+                kind: "bag",
+                spell: (props) =>
+                    billboardPropsFromBag(props, "updateBillboardSprite"),
+            },
+        ],
+        required: 2,
+        spell: (engine, [sprite, props]) =>
+            `bbl::update_billboard_sprite(${engine}, ${sprite}, ${props})`,
+        synchronous: true,
+    },
+    removeBillboardSprite: {
+        features: ["sprite:billboard"],
+        parameters: [handle("billboard-sprite")],
+        required: 1,
+        spell: (engine, [sprite]) =>
+            `bbl::remove_billboard_sprite(${engine}, ${sprite})`,
         synchronous: true,
     },
     /**

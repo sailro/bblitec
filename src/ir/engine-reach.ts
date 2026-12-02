@@ -1135,6 +1135,7 @@ const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
     "setThinInstances",
     "setThinInstanceColors",
     "setThinInstanceCount",
+    "setThinInstanceMatrix",
     "flushThinInstances",
     "enableThinInstanceGpuCulling",
 ]);
@@ -5825,6 +5826,7 @@ function reachOnce(
             case "setThinInstances":
             case "setThinInstanceColors":
             case "setThinInstanceCount":
+            case "setThinInstanceMatrix":
             case "flushThinInstances":
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
@@ -5857,6 +5859,7 @@ function reachOnce(
                 // the run updates it (`THIN_INSTANCE_UPDATES`).
                 else if (
                     name === "setThinInstanceCount" ||
+                    name === "setThinInstanceMatrix" ||
                     name === "flushThinInstances"
                 )
                     sceneManifest.recordThinInstanceMesh(mesh.sceneMeshIndex);
@@ -9390,6 +9393,10 @@ function reachOnce(
             )
                 return;
             const field = materialRecordField(name);
+            // A material field's name on another engine object (a camera's
+            // `alpha`) is that object's own property: it records nothing.
+            const kind = engineHandleKind(object);
+            if (field && kind !== undefined && kind !== "material") return;
             if (
                 field &&
                 !MATERIAL_COMPOSITION_STORES.includes(name) &&
@@ -12876,6 +12883,8 @@ function reachOnce(
         const read = value && unview(value);
         if (!read) return undefined;
         if (read.kind === "await") return runtimeValue(read.value);
+        // A method's \`this\`: its class's one instance run order built.
+        if (read.kind === "this") return thisInstance(read);
         if (read.kind === "local") {
             if (read.local.reassigned) {
                 const assigned = assignedValueRead(read);

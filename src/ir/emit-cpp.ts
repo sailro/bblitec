@@ -5765,6 +5765,34 @@ class ProgramEmitter {
                         ),
                     );
                 }
+                // A lane of a vector of an engine object that may be absent
+                // (`body?.position.y`): the engine's read of the present
+                // one's lane.
+                const vector = unview(link.object);
+                const owner =
+                    !link.optional &&
+                    vector.kind === "property" &&
+                    vector.optional
+                        ? this.presentEngineTypeOf(vector.object)
+                        : undefined;
+                if (owner && vector.kind === "property") {
+                    const holder = object(vector.object, true);
+                    const lane = this.engine(node, scope).vectorComponentRead(
+                        {
+                            cpp: this.convert(
+                                holder.cpp,
+                                holder.held,
+                                `handle:${owner}`,
+                                node,
+                            ),
+                            expression: vector.object,
+                            handle: owner,
+                        },
+                        vector.name,
+                        link.name,
+                    );
+                    if (lane) return as(this.engineResult(lane, stored, node));
+                }
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(
@@ -5974,6 +6002,13 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            receiverInterface: () => {
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver
+                        : undefined;
+                return receiver && libraryName(receiver.type.getSymbol());
+            },
             surfaceClientBox: () => {
                 const facts = this.engineProgram?.facts;
                 const receiver =
