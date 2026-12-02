@@ -10553,6 +10553,45 @@ void main();
     for (const feature of ["platform:compression", "platform:packaged-fetch"])
         assert.ok(manifest.features.includes(feature), feature);
 });
+test("reads a run-time packaged fetch's body as text and as JSON in a realm", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const map = await (await fetch("/textures/a.bin")).json();
+    const text = await (await fetch("/textures/b.bin")).text();
+    console.log(map, text.length);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "web-body.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /#include <bblite\/ir_web_streams\.hpp>/,
+        /bbl::ir::response_json\(/,
+        /bbl::ir::response_text\(/,
+    ])
+        assert.match(cpp, pattern);
+});
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, loadKtx2Texture2D, loadTexture2D, registerScene, startEngine } from "babylon-lite";

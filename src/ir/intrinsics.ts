@@ -2626,6 +2626,8 @@ function webStreamRows(): [string, Speller][] {
             "Body.prototype.arrayBuffer",
             method("Response.arrayBuffer", "response_array_buffer", 0),
         ],
+        ["Body.prototype.text", method("Response.text", "response_text", 0)],
+        ["Body.prototype.json", method("Response.json", "response_json", 0)],
         [
             "fetch",
             (call, spelling) => {
