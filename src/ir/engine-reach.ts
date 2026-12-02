@@ -10109,6 +10109,13 @@ function reachOnce(
             if (helper?.feature) reachFeature(helper.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value, { kind: "scene-node-name" });
+            // A scene node's lane, which its generated getter answers
+            // (`sceneNodeVectorCpp`).
+            if (
+                owner === "scene-node" &&
+                sceneNodeTransformDescriptor(value.name)
+            )
+                reachFeature("scene:node-transforms", value.node);
             if (owner === "material" && value.name === "inputs")
                 reachFeature(NODE_INPUTS_FEATURE, value.node);
             if (owner === "scene" && value.name === "defaultRenderTask")

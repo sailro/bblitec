@@ -4345,6 +4345,8 @@ for (const node of nodes) {
     const clone = cloneTransformNode(node);
     clone.position.set(2, 0, 0);
     clone.scaling.set(0.5, 0.5, 0.5);
+    clone.position.y = clone.position.x + 1;
+    clone.position.z += 0.25;
     clone.parent = holder;
     holder.children.push(clone);
     addToScene(scene, clone);
@@ -4357,6 +4359,16 @@ await startEngine(engine);
     assert.match(cpp, /bbl::clone_scene_node\(/);
     assert.match(cpp, /bbl::set_scene_node_position\(/);
     assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    // A lane's component read, whole or under a compound store, through its
+    // generated getter.
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*, 1u, [^;]*bbl::scene_node_position\([^;]*\)\.x/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*, 2u, [^;]*static_cast<double>\(bbl::scene_node_position\([^;]*\)\.z\) \+ /,
+    );
     // The clone, a scene node only the run knows the kind of, hangs under
     // the holder and joins its children as the node it is.
     assert.match(cpp, /bbl::set_scene_node_parent\(/);

@@ -1866,7 +1866,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 !transform ||
                 (object.handle !== "mesh" &&
                     object.handle !== "transform-node" &&
-                    object.handle !== "splat-mesh") ||
+                    object.handle !== "splat-mesh" &&
+                    object.handle !== "scene-node") ||
                 !transform.components.some((each) => each === component)
             )
                 return undefined;
@@ -2004,7 +2005,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const result =
                     operator === undefined
                         ? number
-                        : `(static_cast<double>(bbl::scene_node_${transform.nativeField}(${options.engine}, ${node_}).${component}) ${arithmetic(operator, node)} ${number})`;
+                        : `(static_cast<double>(${sceneNodeVectorCpp("scene-node", node_, options.engine, transform)}.${component}) ${arithmetic(operator, node)} ${number})`;
                 return [
                     sceneNodeComponentCpp(
                         transform,
