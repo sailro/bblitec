@@ -87,6 +87,7 @@ import {
     uiRemoveCpp,
     uiReplaceChildrenCpp,
     uiSetAttributeCpp,
+    uiHasAttributeCpp,
     canvasFocusCpp,
     uiFocusCpp,
 } from "../compiler/ui-operations.js";
@@ -969,6 +970,26 @@ function uiRows(): [string, Speller][] {
                               element(call.receiver, spelling, "A focused element"),
                           ),
                     held: "void",
+                };
+            },
+        ],
+        [
+            "Element.prototype.hasAttribute",
+            (call, spelling) => {
+                const [name] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: uiHasAttributeCpp(
+                        engine(spelling),
+                        element(
+                            call.receiver,
+                            spelling,
+                            "hasAttribute's element",
+                        ),
+                        cppStringLiteral(
+                            known(name, spelling, "An attribute's name"),
+                        ),
+                    ),
+                    held: "boolean",
                 };
             },
         ],

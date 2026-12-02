@@ -354,6 +354,15 @@ export function canvasFocusCpp(engine: string): string {
     return `bbl::focus_canvas(${engine})`;
 }
 
+/** `element.hasAttribute(name)`. */
+export function uiHasAttributeCpp(
+    engine: string,
+    element: string,
+    name: string,
+): string {
+    return `bbl::ui_has_attribute(${engine}, ${element}, ${name})`;
+}
+
 /** `element.setAttribute(name, value)`. */
 export function uiSetAttributeCpp(
     engine: string,

@@ -61,6 +61,7 @@ import {
     uiReplaceChildrenCpp,
     uiRemoveCpp,
     uiSetAttributeCpp,
+    uiHasAttributeCpp,
     canvasFocusCpp,
     uiFocusCpp,
 } from "./ui-operations.js";
@@ -2076,7 +2077,13 @@ export class PlatformCalls {
                 method === "contains"
                     ? this.uiContainsCpp(element, engine, argumentAt(call, 0))
                     : method === "hasAttribute"
-                      ? `bbl::ui_has_attribute(${engine}, ${element.cpp}, ${this.context.cppString(this.ui.uiAttributeName(argumentAt(call, 0)))})`
+                      ? uiHasAttributeCpp(
+                            engine,
+                            element.cpp,
+                            this.context.cppString(
+                                this.ui.uiAttributeName(argumentAt(call, 0)),
+                            ),
+                        )
                       : `bbl::ui_dataset_value(${engine}, ${element.cpp}, ${this.context.cppString(this.ui.uiAttributeName(argumentAt(call, 0)))})`;
             if (method === "getAttribute") {
                 if (ts.isOptionalChain(call))

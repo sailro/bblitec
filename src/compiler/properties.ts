@@ -15,7 +15,10 @@
 // `camera.target` synthesizes a three-component record. Those differ in
 // what they *do*, not in which field they name.
 import { readShaderMaterialFact } from "./shader-material-views.js";
-import { nativeUiStyleProperty } from "./ui-style-properties.js";
+import {
+    nativeUiStyleProperty,
+    uiGetStylePropertyCpp,
+} from "./ui-style-properties.js";
 import {
     UI_FORM_VALUE_TAGS,
     uiCanvasSizeCpp,
@@ -29,6 +32,7 @@ import {
     UI_CANVAS_TAB_INDEX,
     UI_LAYOUT_EXTENTS,
     uiLayoutExtentCpp,
+    uiHasAttributeCpp,
 } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
@@ -3716,7 +3720,11 @@ export class PropertyAccessLowerer {
             if (attribute)
                 return {
                     kind: "boolean",
-                    cpp: `bbl::ui_has_attribute(${this.context.requireEngine(owner, expression)}, ${owner.cpp}, ${this.context.cppString(attribute)})`,
+                    cpp: uiHasAttributeCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                        this.context.cppString(attribute),
+                    ),
                     impure: true,
                 };
         }
@@ -4268,7 +4276,11 @@ export class PropertyAccessLowerer {
                 );
                 return {
                     kind: "string",
-                    cpp: `bbl::ui_get_style_property(${engine}, ${element.cpp}, ${this.context.cppString(property)})`,
+                    cpp: uiGetStylePropertyCpp(
+                        engine,
+                        element.cpp,
+                        this.context.cppString(property),
+                    ),
                 };
             }
         }

@@ -21,7 +21,11 @@ import {
     type SpelledField,
     TYPED_ARRAY_ELEMENTS,
 } from "../engine-operations.js";
-import { isTopLevelWindow, libraryName } from "../compiler/symbols.js";
+import {
+    declarationOrigin,
+    isTopLevelWindow,
+    libraryName,
+} from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
 import {
     canvasSizeAxis,
@@ -2079,6 +2083,22 @@ class ProgramEmitter {
         )
             return undefined;
         const node = expression.node;
+        // A value generation knows (`msg.style.opacity = "0"` an arrow
+        // returns): stored, then yielded, in either order alike.
+        const known = generationValue(expression.value);
+        if (
+            typeof known === "string" ||
+            typeof known === "number" ||
+            typeof known === "boolean"
+        ) {
+            const write = this.engineStore(expression, scope);
+            const result = this.spell(expression.value, scope);
+            if (write)
+                return {
+                    cpp: `[&]() { ${write} return ${this.convert(result.cpp, result.held, kind, node)}; }()`,
+                    held: kind,
+                };
+        }
         if (hasEffects(target.object, this.accessorsDefined))
             refuseEngine(
                 node,
@@ -4072,7 +4092,24 @@ class ProgramEmitter {
                 return this.arrayLiteral(expression, scope);
             case "closure":
                 return this.closure(expression.function, scope, node);
-            case "unary":
+            case "unary": {
+                // `typeof context.createStereoPanner`: a method the
+                // platform declares on an engine object, a function.
+                const tested = unview(expression.operand);
+                const declaration =
+                    tested.kind === "property"
+                        ? tested.type.getSymbol()?.declarations?.[0]
+                        : undefined;
+                if (
+                    expression.operator === "typeof" &&
+                    tested.kind === "property" &&
+                    !tested.optional &&
+                    this.engineTypeOf(tested.object) &&
+                    declaration &&
+                    ts.isMethodSignature(declaration) &&
+                    declarationOrigin(declaration) === "dom"
+                )
+                    return { cpp: 'std::string("function")', held: "string" };
                 return this.unary(
                     expression.operator,
                     expression.operator === "typeof"
@@ -4080,6 +4117,7 @@ class ProgramEmitter {
                         : this.operand(expression.operand, scope),
                     node,
                 );
+            }
             case "binary":
                 // The class operand of instanceof is a class of the program, not a value.
                 if (expression.operator === "instanceof")

@@ -46,6 +46,7 @@ import {
     nativeUiStyleProperty,
     rewrittenUiStyleValue,
     uiBackgroundShorthandCpp,
+    uiGetStylePropertyCpp,
     uiSetStylePropertyCpp,
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
@@ -331,6 +332,19 @@ export function uiElementRead(
             cpp: uiCanvasSizeCpp(engine, object.cpp, backing),
             primitive: "number",
         };
+    // A style property of the reviewed surface (`uiStyleSurfaceRefusal`).
+    if (view === "style") {
+        const surface = uiStyleSurfaceRefusal(cssStylePropertyName(name));
+        if (surface) refuseDom(node, surface);
+        return {
+            cpp: uiGetStylePropertyCpp(
+                engine,
+                object.cpp,
+                stringLiteral(nativeUiStyleProperty(name)),
+            ),
+            primitive: "string",
+        };
+    }
     if (view === "dataset") {
         if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
@@ -340,7 +354,7 @@ export function uiElementRead(
     }
     return refuseDom(
         node,
-        `The DOM property ${name} of ${view === "style" ? "a style declaration" : "an element"} is not spelled yet.`,
+        `The DOM property ${name} of an element is not spelled yet.`,
     );
 }
 
