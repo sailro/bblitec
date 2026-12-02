@@ -7082,8 +7082,9 @@ function surfaceCanvasLocals(
 
 /**
  * The locals, never reassigned, holding the engine's own canvas
- * (`const canvas = engine.canvas`, `engineCanvasRead`): its surface, in a
- * realm too, where the page's canvases are retained UI canvases.
+ * (`const canvas = engine.canvas`, `engineCanvasRead`) whose every read is
+ * a size read (`canvasSizeAxis`): its surface, in a realm too, where the
+ * page's canvases are retained UI canvases.
  */
 function engineCanvasLocals(program: IrProgram): Set<IrLocal> {
     const locals = new Set<IrLocal>();
@@ -7101,6 +7102,25 @@ function engineCanvasLocals(program: IrProgram): Set<IrLocal> {
                     locals.add(statement.local);
             },
         );
+    const sized = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner =
+                expression.kind === "property" &&
+                canvasSizeAxis(expression.name)
+                    ? unview(expression.object)
+                    : undefined;
+            if (owner?.kind === "local") sized.add(owner);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                locals.has(expression.local) &&
+                !sized.has(expression)
+            )
+                locals.delete(expression.local);
+        });
     return locals;
 }
 
