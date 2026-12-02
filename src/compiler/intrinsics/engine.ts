@@ -12,6 +12,9 @@ import {
     RENDER_TASK_TRANSMISSION,
     sceneContextCreationCpp,
     ADDITIONAL_SURFACE,
+    FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_CONTEXT_UPDATE,
+    SCREEN_SPACE_TASK,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -666,26 +669,26 @@ export function compileEngineIntrinsic(
                 validateObjectProperties(
                     context,
                     options,
-                    ["name", "clearColor", "update"],
-                    "A frame-graph context supports name, clearColor, and update.",
+                    FRAME_GRAPH_CONTEXT.options,
+                    FRAME_GRAPH_CONTEXT.optionsRefusal,
                 );
             }
             const update = options
-                ? context.objectProperty(options, "update")
+                ? context.objectProperty(options, FRAME_GRAPH_CONTEXT_UPDATE.name)
                 : undefined;
-            context.reachFeature("renderer:frame-graph", call);
+            context.reachFeature(FRAME_GRAPH_CONTEXT.feature, call);
             const nativeContext =
                 context.allocateTemporaryCppName("frame_graph");
             context.emit({
                 kind: "declaration",
                 type: "auto",
                 name: nativeContext,
-                initializer: `bbl::create_frame_graph_context(${surface.cpp})`,
+                initializer: FRAME_GRAPH_CONTEXT.cpp(surface.cpp),
             });
             if (update) {
                 context.emit({
                     kind: "expression",
-                    code: `bbl::on_frame_graph_update(${nativeContext}, ${context.callbacks.compileFrameCallback(update)});`,
+                    code: `${FRAME_GRAPH_CONTEXT.updateCpp(nativeContext, context.callbacks.compileFrameCallback(update))};`,
                 });
             }
             return {
@@ -1026,9 +1029,9 @@ function compileScreenSpaceIntrinsic(
         context,
         importedName,
         call,
-        "the frame function reads the scene renderer's camera matrices.",
+        SCREEN_SPACE_TASK.sceneRequired,
     );
-    context.reachFeature("renderer:screen-space", call);
+    context.reachFeature(SCREEN_SPACE_TASK.feature, call);
     const compiled = compileScreenSpaceTaskOptions(
         context,
         importedName,
@@ -1038,9 +1041,11 @@ function compileScreenSpaceIntrinsic(
     context.sceneManifest.recordScreenSpaceTask(compiled.manifest);
     return {
         kind: "task",
-        cpp:
-            `bbl::create_screen_space_task_${compiled.manifest.taskIndex}(` +
-            `${engine.cpp}, ${compiled.argumentsCpp})`,
+        cpp: SCREEN_SPACE_TASK.cpp(
+            engine.cpp,
+            compiled.manifest.taskIndex,
+            compiled.argumentsCpp,
+        ),
         engineCpp: engine.engineCpp ?? engine.cpp,
         screenSpaceTask: compiled.manifest,
     };

@@ -115,6 +115,8 @@ export interface IrCompilation {
     readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
+    /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
+    readonly screenSpaceTaskCount: number;
     /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
     readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
@@ -284,6 +286,7 @@ function lowerIr(
         nodeParameterKinds: reach.nodeParameterKinds,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
+        screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
         materialFunctions: reach.sceneManifest.materialFunctionsCpp(),
     };
 }
@@ -482,15 +485,14 @@ function loweredOf(
         : undefined;
 }
 
-/** Whether a program reads a GPU task timing snapshot (`getRenderTaskGpuTimings`). */
-function readsGpuTaskTimings(program: IrProgram): boolean {
-    let reads = false;
+/** Whether a program calls the engine operation `name` anywhere. */
+function callsEngineOperation(program: IrProgram, name: string): boolean {
+    let calls = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (engineCallName(expression) === "getRenderTaskGpuTimings")
-                reads = true;
+            if (engineCallName(expression) === name) calls = true;
         });
-    return reads;
+    return calls;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
@@ -550,7 +552,7 @@ function engineProgram(
                     throwReached: false,
                     postProcessCompositeCount:
                         lowered.postProcessCompositeCount,
-                    screenSpaceTaskCount: 0,
+                    screenSpaceTaskCount: lowered.screenSpaceTaskCount,
                     // A realm application's headers: its loop, its realm engine.
                     ...(lowered.facts.realm
                         ? {
@@ -585,8 +587,13 @@ function engineProgram(
                     : []),
                 // The timing snapshot as the program's object
                 // (`bbl::ir::render_task_gpu_timings`).
-                ...(readsGpuTaskTimings(lowered.ir)
+                ...(callsEngineOperation(lowered.ir, "getRenderTaskGpuTimings")
                     ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
+                    : []),
+                // The frame-graph contexts the engine holds
+                // (`bbl::ir::held_frame_graph_context`).
+                ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")
+                    ? ["#include <bblite/ir_frame_graph_context.hpp>"]
                     : []),
                 ...(lowered.facts.engine
                     ? [

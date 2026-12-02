@@ -5,11 +5,13 @@ import {
     ENGINE_OPERATIONS,
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
+    FRAME_GRAPH_CONTEXT,
     liveTaskAddCpp,
     SCENE_CLIP_PLANE,
     SCENE_REGISTRATION,
     SCENE_REMOVAL,
     recordSceneLight,
+    taskAddCpp,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
@@ -298,9 +300,11 @@ export function compileSceneIntrinsic(
                       task.cpp,
                       importedName === "addTaskAtStart",
                   )
-                : importedName === "addTaskAtStart"
-                  ? `bbl::add_task_at_start(${sceneCpp}, ${task.cpp})`
-                  : `bbl::add_task(${sceneCpp}, ${task.cpp})`;
+                : taskAddCpp(
+                      sceneCpp,
+                      task.cpp,
+                      importedName === "addTaskAtStart",
+                  );
             return {
                 kind: "void",
                 cpp: defaultTask
@@ -325,7 +329,7 @@ export function compileSceneIntrinsic(
             );
             return {
                 kind: "void",
-                cpp: `bbl::register_frame_graph_context(${frameGraph.cpp})`,
+                cpp: FRAME_GRAPH_CONTEXT.registrationCpp(frameGraph.cpp),
             };
         }
 

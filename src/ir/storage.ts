@@ -31,7 +31,7 @@ import {
     DOM_PLATFORM_HANDLES,
     isHandleKind,
 } from "../compiler/data-types/handles.js";
-import { engineOperation } from "../engine-operations.js";
+import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import { engineCallName, unview } from "./engine.js";
 import {
     declaredIn,
@@ -838,6 +838,15 @@ export function analyzeStorage(
                   );
         // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
         if (value.kind === "view") return representation(value.value);
+        // A frame-graph context's graph is natively the context itself.
+        if (value.kind === "property" && value.name === FRAME_GRAPH_CONTEXT.graph) {
+            const object = representation(value.object);
+            if (
+                object.kind === "resource" &&
+                object.resource === "frame-graph-context-handle"
+            )
+                return object;
+        }
         const checked = produced(
             representationOf(checker, value.type),
             value.kind === "local"

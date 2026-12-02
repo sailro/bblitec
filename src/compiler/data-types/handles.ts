@@ -380,6 +380,14 @@ const resourceValues = {
         cppType: "std::shared_ptr<bbl::LocalCubemapRecord>",
         pinnedType: "PbrLocalEnvironmentProbeSet",
     },
+    // A frame-graph context as the IR holds it, which its engine owns
+    // (`bbl::ir::held_frame_graph_context`): the program's locals end with
+    // its main. The entry compiler's `frame-graph-context` value is the
+    // context itself, in the scope its program runs in.
+    "frame-graph-context-handle": {
+        cppType: "std::shared_ptr<bbl::FrameGraphContext>",
+        pinnedType: "FrameGraphContext",
+    },
     "asset-root": { cppType: "bbl::AssetHandle" },
     "frame-graph": { cppType: "bbl::Scene", pinnedType: "FrameGraph" },
 } as const satisfies Record<

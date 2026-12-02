@@ -50,6 +50,7 @@ import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
+import { composeScreenSpaceTask } from "../src/pinned-screen-space.js";
 import { hostUiOptions } from "./host-page-fixture.js";
 
 /** Scene 2 of the registry (Directional Light Sphere), as the lab writes it. */
@@ -13112,6 +13113,144 @@ main().catch(console.error);
         emitUpstreamGenerated(output, manifest.features, {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             effects: manifest.effects,
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+const FRAME_GRAPH_CONTEXT_PROGRAM = (options: string): string => `import { addTask, addTaskAtStart, createEngine, createFrameGraphContext, createRenderTarget, createUniformEffectRenderTask, createUniformEffectWrapper, registerFrameGraphContext, setUniformEffectUniforms, startEngine } from "babylon-lite";
+const FRAGMENT = "@group(0) @binding(0) var<uniform> u: vec4<f32>; @fragment fn effectFragment(input: EffectVertexOutput) -> @location(0) vec4<f32> { return u; }";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const effect = createUniformEffectWrapper(engine, { name: "pulse", fragmentWGSL: FRAGMENT, uniformByteLength: 16 });
+    const u = new Float32Array(4);
+    let elapsed = 0;
+    const source = createRenderTarget({ lbl: "pulse-source", format: engine.format, samples: 1, size: engine });
+    const context = createFrameGraphContext(engine, ${options});
+    addTaskAtStart(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-source", effect, target: source }, engine));
+    addTask(context.frameGraph, createUniformEffectRenderTask({ name: "pulse-output", effect, target: engine.scRT }, engine));
+    registerFrameGraphContext(context);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("runs a frame-graph context's tasks, its update called each frame", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        FRAME_GRAPH_CONTEXT_PROGRAM(`{
+        name: "pulse",
+        update: (deltaMs) => {
+            elapsed += deltaMs;
+            u[0] = Math.sin(elapsed / 1000);
+            u[3] = 1;
+            setUniformEffectUniforms(effect, u);
+        },
+    }`),
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // The engine holds the context, its update registered on it.
+    assert.match(cpp, /#include <bblite\/ir_frame_graph_context\.hpp>/);
+    assert.match(cpp, /bbl::on_frame_graph_update\(\*context, \[program = bbl::ir::ProgramCallback<bbl::ir::Value>\{/);
+    assert.match(cpp, /bbl::ir::held_frame_graph_context\(/);
+    // Its tasks are its own: no scene's default render task.
+    assert.match(cpp, /bbl::add_task_at_start\(\*\w+, /);
+    assert.match(cpp, /bbl::add_task\(\*\w+, /);
+    assert.doesNotMatch(cpp, /bbl_ensure_default_render_task/);
+    assert.match(cpp, /bbl::register_frame_graph_context\(\*\w+\)/);
+    assert.ok(manifest.features.includes("renderer:frame-graph"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/frame-graph-context");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            effects: manifest.effects,
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a frame-graph context option the pin does not declare", () => {
+    assert.throws(
+        () =>
+            compileIrSource(FRAME_GRAPH_CONTEXT_PROGRAM(`{ label: "pulse" }`), {
+                fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "frame-graph-context.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A frame-graph context supports name, clearColor, and update\./,
+    );
+});
+
+test("chains screen-space tasks, their gates stored from a callback", async (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addTask, addToScene, createArcRotateCamera, createBox, createDirectionalLight, createEngine, createRenderTarget, createRenderTask, createSceneContext, createScreenSpaceAmbientOcclusionPostProcessTask, createScreenSpaceContactShadowsPostProcessTask, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine, { defaultRenderTask: false });
+    addToScene(scene, createBox(engine));
+    const camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    const sun = createDirectionalLight([0.3, -1, 0.2], 0.9);
+    addToScene(scene, sun);
+    const target = createRenderTarget({ lbl: "scene", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: engine });
+    const sceneTask = createRenderTask({ name: "scene", rt: target, clr: true }, engine, scene);
+    const contact = createScreenSpaceContactShadowsPostProcessTask({ name: "contact", sourceTexture: target, camera, lightDirection: sun.direction, intensity: 0.6 }, engine, scene);
+    const occlusion = createScreenSpaceAmbientOcclusionPostProcessTask({ name: "ao", sourceTexture: contact.outputTexture, depthTexture: target, camera, targetTexture: engine.scRT, radius: 0.5 }, engine, scene);
+    addTask(scene, sceneTask);
+    addTask(scene, contact);
+    addTask(scene, occlusion);
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        frames += 1;
+        contact.enabled = frames % 2 === 0;
+        occlusion.radius = 0.5 + (frames % 3) * 0.1;
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "screen-space.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Each task is its generated factory's, the contact producer reading
+    // its light live, the occlusion sampling the contact's output.
+    assert.match(cpp, /#include <bblite\/upstream\/frame_graph_screen_space\.hpp>/);
+    assert.match(cpp, /bbl::create_screen_space_task_0\([^;]*bbl::ScreenSpaceLightDirection\{\w+, bbl::Vec3d\{\}\}\)/);
+    assert.match(cpp, /bbl::create_screen_space_task_1\([^;]*\.screen_space\.output_target, /);
+    assert.match(cpp, /\.screen_space\.enabled = /);
+    assert.match(cpp, /\.screen_space\.radius = /);
+    assert.deepEqual(
+        manifest.screenSpaceTasks.map((task) => [task.intrinsic, task.hasTarget, task.hasDepthTexture]),
+        [
+            ["createScreenSpaceContactShadowsPostProcessTask", false, false],
+            ["createScreenSpaceAmbientOcclusionPostProcessTask", true, true],
+        ],
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/screen-space");
+        mkdirSync(output, { recursive: true });
+        // The factories are composed from the manifest's tasks, as the CLI composes them.
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            screenSpaceTasks: await Promise.all(
+                manifest.screenSpaceTasks.map(async (task) => ({
+                    manifest: task,
+                    composed: await composeScreenSpaceTask(task),
+                })),
+            ),
         });
         const file = resolve(output, "main.cpp");
         writeFileSync(file, cpp);
