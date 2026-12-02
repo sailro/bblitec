@@ -47,7 +47,7 @@ import { engineBodies } from "../compiler/engine-bodies.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
-import { unwrapExpression } from "../compiler/syntax.js";
+import { staticIterationCall, unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import { canvasSizeAxis } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
@@ -799,9 +799,10 @@ function literalOf(
 }
 
 /**
- * `list.forEach(callback)` whose callback is a function literal declaring
- * its element, and at most its index, neither reassigned: the list and the
- * local taking each element. Undefined for another expression.
+ * `list.forEach(callback)`, a static iteration's call (`staticIterationCall`)
+ * whose callback is a function literal declaring its element, and at most
+ * its index, neither reassigned: the list and the local taking each
+ * element. Undefined for another expression.
  */
 export function forEachElementTaker(
     expression: IrExpression,
@@ -812,12 +813,19 @@ export function forEachElementTaker(
         expression.callee.name !== "Array.prototype.forEach" ||
         expression.callee.optional ||
         !expression.callee.receiver ||
-        expression.arguments.length !== 1 ||
-        expression.arguments[0]!.spread
+        !ts.isCallExpression(expression.node)
     )
         return undefined;
-    const callback = unview(expression.arguments[0]!.value);
-    if (callback.kind !== "closure") return undefined;
+    const iteration = staticIterationCall(expression.node, "forEach");
+    const [argument] = expression.arguments;
+    const callback = argument && unview(argument.value);
+    if (
+        !iteration ||
+        "refusal" in iteration ||
+        callback?.kind !== "closure" ||
+        callback.function.declaration !== iteration.local
+    )
+        return undefined;
     const parameters = callback.function.parameters;
     const [element] = parameters;
     return element &&

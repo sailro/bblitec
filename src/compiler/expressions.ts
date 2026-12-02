@@ -152,7 +152,7 @@ import {
     restParameterIndex,
     isModuleConstDeclaration,
     isMemberAccess,
-    localCallback,
+    staticIterationCall,
     propertyKey,
     selectionArms,
     thisMember,
@@ -5248,19 +5248,16 @@ export class ExpressionLowerer {
         owner: Value,
         method: string,
     ): Value | undefined {
-        if (
-            owner.kind !== "tuple" ||
-            (method !== "map" && method !== "some" && method !== "forEach")
-        ) {
-            return undefined;
-        }
-        if (call.arguments.length !== 1) {
-            this.context.fail(
-                call,
-                `Compile-time Array.${method} requires exactly one callback and no thisArg.`,
-            );
-        }
-        const callback = this.context.unwrap(argumentAt(call, 0));
+        const iteration =
+            owner.kind === "tuple"
+                ? staticIterationCall(call, method, (expression) =>
+                      this.context.unwrap(expression),
+                  )
+                : undefined;
+        if (!iteration) return undefined;
+        if ("refusal" in iteration)
+            return this.context.fail(call, iteration.refusal);
+        const { callback, local } = iteration;
         const callee = namedMember(
             this.context.checker,
             this.context.unwrap(call.expression),
@@ -5273,7 +5270,6 @@ export class ExpressionLowerer {
             )
         )
             return undefined;
-        const local = localCallback(callback);
         // Static iterations specialize local callbacks with their exact inputs.
         // Resource results can carry loader metadata without an erased stored
         // function signature; already stored callbacks retain that signature.
