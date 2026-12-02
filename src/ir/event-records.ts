@@ -8,8 +8,11 @@ import { DOM_EVENT_METHODS } from "../compiler/dom-listeners.js";
 import {
     KEYBOARD_EVENT_MEMBERS,
     MOUSE_EVENT_MEMBERS,
+    TOUCH_EVENT_MEMBERS,
+    TOUCH_NUMBER_FIELDS,
     type PlatformEventMember,
 } from "../compiler/properties.js";
+import { libraryName } from "../compiler/symbols.js";
 import { stringLiteral } from "../cpp-literals.js";
 import { callbackFunction } from "./engine.js";
 import type { IrExpression, IrFunction } from "./model.js";
@@ -19,6 +22,8 @@ export interface EventParameterUse {
     readonly members: readonly string[];
     readonly methods: readonly string[];
     readonly async: boolean;
+    /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
+    readonly touchMembers: readonly string[];
 }
 
 /**
@@ -36,7 +41,17 @@ export function eventParameterUse(
 ): EventParameterUse | undefined {
     if (fn.parameters.length !== 1) return undefined;
     const use = parameterUse(fn, 0, functions, new Map());
-    return use && { ...use, async: fn.async };
+    if (!use) return undefined;
+    const touchMembers = new Set<string>();
+    for (const each of functions)
+        walkFunction(each, (expression) => {
+            if (
+                expression.kind === "property" &&
+                libraryName(expression.object.type) === "Touch"
+            )
+                touchMembers.add(expression.name);
+        });
+    return { ...use, async: fn.async, touchMembers: [...touchMembers] };
 }
 
 /**
@@ -49,7 +64,7 @@ function parameterUse(
     index: number,
     functions: readonly IrFunction[],
     visiting: Map<IrFunction, Set<number>>,
-): Omit<EventParameterUse, "async"> | undefined {
+): Pick<EventParameterUse, "members" | "methods"> | undefined {
     const parameter = fn.parameters[index];
     if (
         !parameter ||
@@ -154,6 +169,7 @@ const RECORD_EVENTS = {
         cpp: "bbl::PlatformKeyboardEvent",
         members: KEYBOARD_EVENT_MEMBERS,
     },
+    touch: { cpp: "bbl::PlatformTouchEvent", members: TOUCH_EVENT_MEMBERS },
 } as const;
 
 /** The event families whose listeners and predicates a record serves. */
@@ -178,6 +194,16 @@ export function recordEventCpp(family: RecordEventFamily): string {
  * pointerId).
  */
 function recordFieldCpp(member: PlatformEventMember): string {
+    // A touch list: each Touch a record of its numbers (`TOUCH_NUMBER_FIELDS`).
+    if (member.kind === "touch-list") {
+        const names = [...TOUCH_NUMBER_FIELDS.keys()].map((name) =>
+            stringLiteral(name),
+        );
+        const fields = [...TOUCH_NUMBER_FIELDS.values()].map(
+            (field) => `bbl::ir::Value(touch.${field})`,
+        );
+        return `[&]() { static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal({${names.join(", ")}}); bbl::js::Array<bbl::ir::Value> touches; for (const auto& touch : bbl::dom_touch_list(event, bbl::DomTouchListKind::${member.field})) touches.push_back(bbl::ir::make_object(touch_shape, {${fields.join(", ")}})); return bbl::ir::Value(touches); }()`;
+    }
     const field = `event.${member.field}`;
     const value =
         member.kind === "integer"
@@ -205,6 +231,13 @@ export function eventRecordCpp(
     refuse: (message: string) => never,
 ): string {
     const event = `const ${recordEventCpp(family)}`;
+    // A Touch is a record of its numbers: a read of another member refuses.
+    if (family === "touch")
+        for (const name of use.touchMembers)
+            if (!TOUCH_NUMBER_FIELDS.has(name))
+                refuse(
+                    `${reader}'s read of a Touch's ${name} is not spelled yet.`,
+                );
     const fields = [
         ...use.members.map((name) => {
             const member = RECORD_EVENTS[family].members.get(name);

@@ -1488,6 +1488,40 @@ console.log(empty.width, empty.bottom);
     );
 });
 
+test("reads and writes a URL's components and query, and a FormData's entries by name", (t) => {
+    const source = `
+const url = new URL("https://example.com/a/b?x=1#h");
+url.search = "?y=2";
+console.log(url.href, url.pathname, url.searchParams.get("y"), url.origin, url.searchParams === url.searchParams);
+const data = new FormData();
+data.append("a", "1");
+data.append("a", "2");
+data.set("b", "3");
+console.log(data.get("a"), data.getAll("a").length, data.has("b"), data.get("z"));
+data.delete("a");
+console.log(data.has("a"));
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "web-url.ts",
+    });
+    assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    return t.test(
+        "generated C++ prints what a browser prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/web-url", cpp, {
+                expectedOutput:
+                    "https://example.com/a/b?y=2#h /a/b 2 https://example.com true\n1 2 true null\nfalse\n",
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
 test("stringifies an object as its toJSON returns for its key, a member returning undefined skipped", (t) => {
     const source = `
 class Point {

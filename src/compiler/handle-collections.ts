@@ -1,4 +1,5 @@
 import { ENTITIES_LIST_REFUSALS } from "./intrinsics/asset.js";
+import { recordParticleSystemPush } from "./particle-buffer.js";
 import {
     booleanValue,
     presenceFlagCpp,
@@ -1723,14 +1724,7 @@ export class HandleCollections {
 
     /**
      * `set.systems.push(other)`: one built set's systems composed into
-     * another's, so a single registration renders both.
-     *
-     * `NodeParticleSet.systems` is a mutable array behind a readonly
-     * property upstream, and the corpus uses exactly that to render a
-     * Multiply system beside a MultiplyAdd one. It records a step rather
-     * than emitting: the bake replays the push and reports which systems
-     * the registration then walked, because the set's own count is the
-     * graph's answer.
+     * another's (`recordParticleSystemPush`).
      */
     public compileParticleSystemsPush(
         call: ts.CallExpression,
@@ -1760,38 +1754,15 @@ export class HandleCollections {
                 "A pushed particle system comes from a built set.",
             );
         }
-        if (
-            this.context.sceneManifest.reachedNodeParticles.sets[
-                set.nodeParticleSetIndex
-            ]?.native ||
-            this.context.sceneManifest.reachedNodeParticles.sets[
-                system.nodeParticleSetIndex
-            ]?.native
-        ) {
-            this.context.fail(
-                call,
-                "System-list composition with a provider-backed particle set is not lowered; pushed systems must retain their original native identity.",
-            );
-        }
-        if (
-            this.context.sceneManifest.reachedNodeParticles.buffers.some(
-                (buffer) =>
-                    (!buffer.runtime || buffer.observed || buffer.sheet) &&
-                    (buffer.set === set.nodeParticleSetIndex ||
-                        buffer.set === system.nodeParticleSetIndex),
-            )
-        ) {
-            this.context.fail(
-                call,
-                "System-list composition cannot follow native frozen particle buffer reads or sprite-sheet assignment; pushed systems share their original buffer identity.",
-            );
-        }
-        this.context.sceneManifest.reachedNodeParticles.steps.push({
-            op: "push-system",
-            set: set.nodeParticleSetIndex,
-            fromSet: system.nodeParticleSetIndex,
-            fromSystem: system.nodeParticleSystemIndex,
-        });
+        recordParticleSystemPush(
+            this.context.sceneManifest,
+            set.nodeParticleSetIndex,
+            {
+                set: system.nodeParticleSetIndex,
+                system: system.nodeParticleSystemIndex,
+            },
+            (message) => this.context.fail(call, message),
+        );
         return { kind: "void", cpp: "" };
     }
 

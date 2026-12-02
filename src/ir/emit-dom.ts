@@ -7,6 +7,8 @@ import {
     uiCanvasSizeCpp,
     uiCheckedCpp,
     uiFormValueCpp,
+    uiSetFormValueCpp,
+    uiLinkHrefCpp,
     uiSelectedCpp,
     uiCanvasSizeWriteCpp,
     uiDatasetAttribute,
@@ -138,22 +140,37 @@ function canvasBackingAxis(
  * its type names the same one.
  */
 function declaredTag(object: EngineOperand): string | undefined {
+    const tags = declaredTags(object);
+    return tags?.size === 1 ? [...tags][0] : undefined;
+}
+
+/**
+ * The tags an element may be, as the entry compiler's `declaresUiTags`
+ * reads them: the one it was created with, or the one each present member
+ * of its declared type names; undefined where one names none.
+ */
+function declaredTags(object: EngineOperand): ReadonlySet<string> | undefined {
     const created = createdTag(object);
-    if (created !== undefined) return created ?? undefined;
-    const tags = new Set(
-        unionMembers(object.expression.type)
-            .filter(
-                (member) =>
-                    !(
-                        member.flags &
-                        (ts.TypeFlags.Null | ts.TypeFlags.Undefined)
-                    ),
-            )
-            .map((member) =>
-                elementInterfaceTag(member.getSymbol()?.name ?? ""),
-            ),
+    if (created !== undefined)
+        return created === null ? undefined : new Set([created]);
+    const tags = unionMembers(object.expression.type)
+        .filter(
+            (member) =>
+                !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
+        )
+        .map((member) => elementInterfaceTag(member.getSymbol()?.name ?? ""));
+    return tags.length > 0 && tags.every((tag) => tag !== undefined)
+        ? new Set(tags)
+        : undefined;
+}
+
+/** Whether every tag an element may be is one of `tags` (`declaredTags`). */
+function declaresTags(object: EngineOperand, tags: readonly string[]): boolean {
+    const declared = declaredTags(object);
+    return (
+        declared !== undefined &&
+        [...declared].every((tag) => tags.includes(tag))
     );
-    return tags.size === 1 ? [...tags][0] : undefined;
 }
 
 /**
@@ -212,6 +229,7 @@ export function uiElementRead(
     engine: string,
     realm: boolean,
     node: ts.Node,
+    documentUrl: string,
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
     const view = viewOf(object);
@@ -240,7 +258,7 @@ export function uiElementRead(
     if (
         view === "element" &&
         name === "value" &&
-        UI_FORM_VALUE_TAGS.includes(declaredTag(object) ?? "")
+        declaresTags(object, UI_FORM_VALUE_TAGS)
     ) {
         // A type store may make a created input a file input, whose value
         // the entry compiler does not read as a form value.
@@ -254,6 +272,16 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    // A link's href: its attribute resolved against the document's URL.
+    if (
+        view === "element" &&
+        name === "href" &&
+        declaresTags(object, ["a", "area"])
+    )
+        return {
+            cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
+            primitive: "string",
+        };
     // A tree read (`parentNode`): the element, or null.
     const tree =
         view === "element"
@@ -313,6 +341,8 @@ export interface UiElementStore {
      * each markup it may store and its element tree (the reach's).
      */
     readonly authored: AuthoredSpelling | undefined;
+    /** A link's navigation, installed before a link's href is stored (`linkNavigationInstallCpp`). */
+    readonly linkNavigation: (engine: string) => string;
 }
 
 /**
@@ -516,6 +546,16 @@ export function uiElementWrite(store: UiElementStore): string | false {
                         on,
                     )
         };`;
+    }
+    // A link's href: its navigation installed, then its attribute, as the
+    // entry compiler stores it (the reach read the location at run time).
+    if (name === "href" && declaresTags(object, ["a", "area"]))
+        return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
+    // A form control's value, as the entry compiler stores it.
+    if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {
+        if (createdTag(object) !== undefined)
+            refused("A created form control's value is not spelled yet.");
+        return `${uiSetFormValueCpp(engine, object.cpp, text())};`;
     }
     if (name === "innerHTML" && store.authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, store.authored, text);

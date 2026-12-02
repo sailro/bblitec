@@ -801,6 +801,21 @@ export function readHandleCollection(
 }
 
 /**
+ * A Touch snapshot's numbers (`bbl::DomTouch`), by member: pageX/pageY read
+ * the client coordinates (docs/ui.md).
+ */
+export const TOUCH_NUMBER_FIELDS: ReadonlyMap<string, string> = new Map([
+    ["identifier", "identifier"],
+    ["clientX", "client_x"],
+    ["clientY", "client_y"],
+    ["pageX", "client_x"],
+    ["pageY", "client_y"],
+    ["screenX", "screen_x"],
+    ["screenY", "screen_y"],
+    ["force", "force"],
+]);
+
+/**
  * Exported for the table-validation test beside it, which is what keeps
  * a container-returning helper from shipping without
  * `helperReturnsFreshData` -- the flag whose absence bound a C++
@@ -1913,20 +1928,8 @@ export const propertyRules: readonly PropertyRule[] = [
         helper: "bbl::gamepad_button_value",
         helperTakesEngine: true,
     },
-    // A Touch snapshot (`bbl::DomTouch`); pageX/pageY read the client
-    // coordinates (docs/ui.md).
-    ...(
-        [
-            ["identifier", "identifier"],
-            ["clientX", "client_x"],
-            ["clientY", "client_y"],
-            ["pageX", "client_x"],
-            ["pageY", "client_y"],
-            ["screenX", "screen_x"],
-            ["screenY", "screen_y"],
-            ["force", "force"],
-        ] as const
-    ).map(([property, field]): PropertyRead => ({
+    // A Touch snapshot (`bbl::DomTouch`).
+    ...[...TOUCH_NUMBER_FIELDS].map(([property, field]): PropertyRead => ({
         owner: "touch",
         property,
         value: "number",
@@ -2840,7 +2843,7 @@ const KEY_EVENT_FIELDS = new EmissionMap<string, string>([
     ["isComposing", "is_composing"],
 ]);
 /** TouchEvent's lists and their `bbl::DomTouchListKind`. */
-const TOUCH_EVENT_LISTS: ReadonlyMap<string, string> = new Map([
+export const TOUCH_EVENT_LISTS: ReadonlyMap<string, string> = new Map([
     ["touches", "Touches"],
     ["targetTouches", "TargetTouches"],
     ["changedTouches", "ChangedTouches"],
@@ -2912,7 +2915,8 @@ const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
  */
 export interface PlatformEventMember {
     readonly field: string;
-    readonly kind: "number" | "integer" | "boolean" | "string";
+    /** A `touch-list`'s field is its `bbl::DomTouchListKind`. */
+    readonly kind: "number" | "integer" | "boolean" | "string" | "touch-list";
     readonly payload?: "mouse" | "pointer";
 }
 /** A mouse or pointer event's members (`bbl::PlatformMouseEvent`) beyond its input payload's. */
@@ -2956,6 +2960,25 @@ export const KEYBOARD_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
         ["code", { field: "code", kind: "string" }],
         ["key", { field: "key", kind: "string" }],
         ["location", { field: "location", kind: "integer" }],
+    ]);
+/**
+ * A touch event's members (`bbl::PlatformTouchEvent`): its lists, each by
+ * its `bbl::DomTouchListKind` (`TOUCH_EVENT_LISTS`), and its modifier keys.
+ */
+export const TOUCH_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
+    new Map<string, PlatformEventMember>([
+        ...[...TOUCH_EVENT_LISTS].map(
+            ([member, field]): [string, PlatformEventMember] => [
+                member,
+                { field, kind: "touch-list" },
+            ],
+        ),
+        ...[...MODIFIER_FIELDS].map(
+            ([member, field]): [string, PlatformEventMember] => [
+                member,
+                { field, kind: "boolean" },
+            ],
+        ),
     ]);
 /** A platform event member's read off `event` (`PlatformEventMember`). */
 export function platformEventMemberRead(

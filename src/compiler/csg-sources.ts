@@ -7,7 +7,12 @@
  */
 import ts from "typescript";
 import { BOX_OPTIONS, SPHERE_OPTIONS } from "../engine-operations.js";
-import type { CsgSourceMesh } from "../pinned-csg.js";
+import {
+    bakeCsgMesh,
+    type BakedCsgMesh,
+    type CsgSolidPlan,
+    type CsgSourceMesh,
+} from "../pinned-csg.js";
 import {
     bakeCsg2Meshes,
     csg2MaterialSlotCount,
@@ -158,11 +163,36 @@ export function csgSourceMesh(
 }
 
 /**
+ * `createMeshFromCsg`: the pinned bake of a solid, one mesh from its
+ * packaged streams (`CSG_OUTPUT_MESH`). Both pipelines plan, bake and
+ * refuse it here; what it reaches is the rows' (`CSG_OUTPUT_FEATURES`).
+ */
+export const CSG_OUTPUT = {
+    sourceRefusal:
+        "createCsgFromMesh replays the pinned factory that built the mesh's retained CPU geometry and bakes its world matrix into every polygon, so the reached slice is createBox or createSphere with generation-known options, named here or by a local binding whose first use is this call.",
+    materialSlotRefusal:
+        "A CSG material slot tags every polygon the solid carries, so it is generation-known.",
+    solidRefusal: "This CSG solid carries no generation-known plan.",
+    nameRefusal:
+        "A CSG mesh's name is generation-known: the solid is replayed at generation and the mesh it produces is named there.",
+    /** `createMeshFromCsg(engine, solid, name = "csg")`. */
+    defaultName: "csg",
+    /** The pin's one output of `plan`, named `name`. */
+    bake: (
+        plan: CsgSolidPlan,
+        name: string,
+    ): readonly {
+        readonly name: string;
+        readonly geometry: BakedCsgMesh;
+    }[] => [{ name, geometry: bakeCsgMesh(plan, name) }],
+};
+
+/**
  * `createMeshFromCsg2` / `createMeshesFromCsg2`: the pinned bake of a
- * solid, each output a mesh from its packaged streams (`bakedMeshAsset`)
+ * solid, each output a mesh from its packaged streams (`CSG_OUTPUT_MESH`)
  * with its slot's material, which the list names among Standard
- * materials. Both pipelines bake, spell, record and refuse it here; what
- * it reaches is the rows' (`CSG2_OUTPUT_FEATURES`).
+ * materials. Both pipelines bake and refuse it here; what it reaches is
+ * the rows' (`CSG2_OUTPUT_FEATURES`).
  */
 export const CSG2_OUTPUT = {
     materialListRefusal:
@@ -171,6 +201,8 @@ export const CSG2_OUTPUT = {
         "CSG2 material partitioning currently requires Standard materials.",
     nameRefusal: "A CSG2 output name must be generation-known.",
     absentSlotRefusal: "The pinned CSG2 output named an absent material slot.",
+    /** `createMeshFromCsg2(engine, solid, name = "csg2")`. */
+    defaultName: "csg2",
     /** The pin's outputs of `plan`, partitioned by `materialCount` slots where given. */
     bake(
         plan: Csg2SolidPlan,
@@ -189,6 +221,14 @@ export const CSG2_OUTPUT = {
             throw error;
         }
     },
+};
+
+/**
+ * A CSG output mesh of either version (`CSG_OUTPUT`, `CSG2_OUTPUT`): made
+ * from its packaged streams (`bakedMeshAsset`), recorded, and given its
+ * slot's material where it takes one.
+ */
+export const CSG_OUTPUT_MESH = {
     /** An output's mesh over its read streams (`bakedGeometryCpp`'s fields). */
     meshCpp: (
         engine: string,

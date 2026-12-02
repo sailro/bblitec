@@ -21,6 +21,8 @@ import type {
 import { deploymentLocation } from "../compiler/deployment.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
+    documentUrlCpp,
+    linkNavigationInstallCpp,
     runtimeLocationHrefCpp,
     runtimeLocationSearchCpp,
 } from "../compiler/window-events.js";
@@ -443,6 +445,7 @@ function engineOriginated(
                 documentEngine,
                 options.realm,
                 site.node,
+                options.location.documentUrl,
             ) ?? engine(() => emission.read(object, name, site)),
         remove: (object, name) => uiElementDelete(object, name, documentEngine),
         write: (object, name, value, site, operator) =>
@@ -455,6 +458,7 @@ function engineOriginated(
                     options.storeSpellings.get(site)?.kind === "audited-style",
                 lowered: loweredOf(options.storeSpellings.get(site)),
                 authored: authoredOf(options.storeSpellings.get(site)),
+                linkNavigation: options.location.linkNavigation,
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -581,6 +585,11 @@ function engineProgram(
                     width: window.width,
                     height: window.height,
                     engine: engineCpp,
+                    location: {
+                        documentUrl: documentUrlCpp(window),
+                        linkNavigation: (engine) =>
+                            linkNavigationInstallCpp(engine, window),
+                    },
                     prepared: lowered.prepared,
                     callbacks: lowered.callbacks,
                     functions: lowered.ir.functions,

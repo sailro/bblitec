@@ -365,6 +365,24 @@ export function uiFormValueCpp(engine: string, element: string): string {
     return `bbl::ui_get_form_value(${engine}, ${element})`;
 }
 
+/** A link's `href`: its attribute resolved against the document's URL (`documentUrlCpp`). */
+export function uiLinkHrefCpp(
+    engine: string,
+    element: string,
+    documentUrl: string,
+): string {
+    return `bbl::js::hyperlink_href(bbl::ui_dataset_value(${engine}, ${element}, "href"), ${documentUrl})`;
+}
+
+/** A store to a form control's `value` (`UI_FORM_VALUE_TAGS`). */
+export function uiSetFormValueCpp(
+    engine: string,
+    element: string,
+    value: string,
+): string {
+    return `bbl::ui_set_form_value(${engine}, ${element}, ${value})`;
+}
+
 /** String IDL attributes reflecting one content attribute. */
 export interface UiReflectedAttribute {
     attribute: string;

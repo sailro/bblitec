@@ -54,16 +54,12 @@ export function linkNavigationInstallCpp(
  * where the program navigates its query, else the deployment's.
  */
 export function documentUrlCpp(
-    context: Pick<
-        LoweringServices,
-        "options" | "cppString" | "referenceSearch"
-    >,
+    options: RuntimeLocationOptions &
+        Pick<LoweringServices["options"], "runtimeLocationSearch">,
 ): string {
-    return context.options.runtimeLocationSearch
-        ? runtimeLocationHrefCpp(context.options)
-        : context.cppString(
-              deploymentUrl(context.options).href + context.referenceSearch(),
-          );
+    return options.runtimeLocationSearch
+        ? runtimeLocationHrefCpp(options)
+        : stringLiteral(deploymentUrl(options).href + options.search);
 }
 
 /**

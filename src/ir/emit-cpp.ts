@@ -543,20 +543,27 @@ const WEB_HEADERS: readonly (readonly [string, readonly string[]])[] = [
     ["ir_web_files.hpp", IR_WEB_FILE_CLASSES],
 ];
 
-/** The web platform headers a program's rows reach (`WEB_HEADERS`). */
-function webHeaders(program: IrProgram): string[] {
+/**
+ * The web platform headers a program's rows reach (`WEB_HEADERS`), in the
+ * functions a run reaches (not `absorbed`).
+ */
+function webHeaders(
+    program: IrProgram,
+    absorbed: ReadonlySet<IrFunction> | undefined,
+): string[] {
     const names = new Set<string>();
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic"
-            ) {
-                names.add(expression.callee.name);
-                names.add(expression.callee.name.split(".")[0]!);
-            } else if (expression.kind === "new-intrinsic")
-                names.add(expression.name);
-        });
+        if (!absorbed?.has(fn))
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic"
+                ) {
+                    names.add(expression.callee.name);
+                    names.add(expression.callee.name.split(".")[0]!);
+                } else if (expression.kind === "new-intrinsic")
+                    names.add(expression.name);
+            });
     return WEB_HEADERS.filter(([, classes]) =>
         classes.some((each) => names.has(each)),
     ).map(([header]) => header);
@@ -691,7 +698,7 @@ class ProgramEmitter {
                   ]),
             "#include <bblite/ir_runtime.hpp>",
             // The web platform objects the program reaches (`WEB_HEADERS`).
-            ...webHeaders(this.program).map(
+            ...webHeaders(this.program, this.engineProgram?.absorbed).map(
                 (header) => `#include <bblite/${header}>`,
             ),
             "",

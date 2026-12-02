@@ -5080,6 +5080,44 @@ export function recordPbrTextureSlotWrite(
 }
 
 /**
+ * Why a PBR texture prop's store is not lowered on its target, or
+ * undefined: the target is a PBR material; an occlusion texture replaces
+ * a loaded material's, whose composed variant carries the slot; a normal
+ * texture replaces one of the material it names, else of every scene-code
+ * PBR material it can be, each created with one. Both pipelines decide it
+ * here.
+ */
+export function pbrTextureSlotTargetRefusal(
+    property: string,
+    slot: PbrTextureSlot,
+    family: string | undefined,
+    target: Partial<
+        Pick<
+            Value,
+            "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
+        >
+    >,
+    scenePbrMaterials: readonly { readonly hasNormalTexture?: true }[],
+): string | undefined {
+    if (family !== "pbr") return `${property} requires a known PBR material.`;
+    if (slot === "occlusion" && !target.assetPbrMaterial)
+        return "Replacing occlusionTexture is lowered for a PBR material read from a loaded asset, whose composed variant already carries that slot.";
+    const normalMapped =
+        target.scenePbrMaterialIndex !== undefined
+            ? scenePbrMaterials[target.scenePbrMaterialIndex]
+                  ?.hasNormalTexture === true
+            : !target.assetPbrMaterial &&
+              !target.assetWholeMeshList &&
+              scenePbrMaterials.length > 0 &&
+              scenePbrMaterials.every(
+                  (material) => material.hasNormalTexture === true,
+              );
+    if (slot === "normal" && !normalMapped)
+        return "Replacing normalTexture is lowered for a scene-code PBR material created with one, whose composed variants carry the normal map.";
+    return undefined;
+}
+
+/**
  * `pbr.<texture prop> = texture`: the record's slot takes the texture,
  * whatever its storage. A bent normal texture's presence is composition
  * input, so its write reaches composition as a state of the materials it
@@ -5112,35 +5150,14 @@ function emitPbrTextureSlotAssignment(
             `PBR ${property} requires static setup before scene registration: the pin binds it when the material is first built.`,
         );
     }
-    if (materialFamily(context, target, left.expression) !== "pbr")
-        context.fail(left, `${property} requires a known PBR material.`);
-    if (prop.slot === "occlusion" && !target.assetPbrMaterial) {
-        context.fail(
-            left,
-            "Replacing occlusionTexture is lowered for a PBR material read from a loaded asset, whose composed variant already carries that slot.",
-        );
-    }
-    // The material it names, else every scene-code PBR material it can be.
-    const normalMapped = (): boolean => {
-        const materials = context.sceneManifest.scenePbrMaterials;
-        if (target.scenePbrMaterialIndex !== undefined)
-            return (
-                materials[target.scenePbrMaterialIndex]?.hasNormalTexture ===
-                true
-            );
-        return (
-            !target.assetPbrMaterial &&
-            !target.assetWholeMeshList &&
-            materials.length > 0 &&
-            materials.every((material) => material.hasNormalTexture === true)
-        );
-    };
-    if (prop.slot === "normal" && !normalMapped()) {
-        context.fail(
-            left,
-            "Replacing normalTexture is lowered for a scene-code PBR material created with one, whose composed variants carry the normal map.",
-        );
-    }
+    const refusal = pbrTextureSlotTargetRefusal(
+        property,
+        prop.slot,
+        materialFamily(context, target, left.expression),
+        target,
+        context.sceneManifest.scenePbrMaterials,
+    );
+    if (refusal) context.fail(left, refusal);
     // The setter is the PBR factory's own (createPbrMaterial's texture props).
     context.reachFeature("material:pbr", expression);
     const texture = context.compileValue(expression.right);

@@ -31,6 +31,8 @@ import {
     uiSetCheckedCpp,
     uiSetDeclaredAttributeCpp,
     uiSetInnerRmlCpp,
+    uiSetFormValueCpp,
+    uiLinkHrefCpp,
     uiSetSelectedCpp,
     uiSetTextCpp,
     uiCanvasSizeWriteCpp,
@@ -3464,7 +3466,11 @@ export class UiProjection {
             this.context.reachJsData();
             return {
                 kind: "string",
-                cpp: `bbl::js::hyperlink_href(bbl::ui_dataset_value(${this.context.requireEngine(element, site)}, ${element.cpp}, "href"), ${documentUrlCpp(this.context)})`,
+                cpp: uiLinkHrefCpp(
+                    this.context.requireEngine(element, site),
+                    element.cpp,
+                    documentUrlCpp(this.context.options),
+                ),
                 dataType: { kind: "string" },
                 freshData: true,
                 impure: true,
@@ -4024,7 +4030,7 @@ export class UiProjection {
         ) {
             this.context.emit({
                 kind: "expression",
-                code: `bbl::ui_set_form_value(${engine}, ${element.cpp}, ${this.uiStringCpp(assigned.site, "Form value", assigned.value)});`,
+                code: `${uiSetFormValueCpp(engine, element.cpp, this.uiStringCpp(assigned.site, "Form value", assigned.value))};`,
             });
             return;
         }

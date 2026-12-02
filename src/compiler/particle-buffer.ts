@@ -79,6 +79,49 @@ export const NATIVE_NODE_PARTICLES = {
 } as const;
 
 
+/**
+ * `set.systems.push(other)`: one built set's systems composed into
+ * another's, so a single registration renders both.
+ *
+ * `NodeParticleSet.systems` is a mutable array behind a readonly
+ * property upstream, and the corpus uses exactly that to render a
+ * Multiply system beside a MultiplyAdd one. It records a step rather
+ * than emitting: the bake replays the push and reports which systems
+ * the registration then walked, because the set's own count is the
+ * graph's answer. Refused where either set is provider-backed, or a
+ * native frozen buffer read or sprite sheet already holds either set's
+ * buffer identity. The entry compiler and the IR's engine reach record
+ * it here.
+ */
+export function recordParticleSystemPush(
+    sceneManifest: ParticleBufferContext["sceneManifest"],
+    set: number,
+    from: BufferIdentity,
+    fail: (message: string) => never,
+): void {
+    const program = sceneManifest.reachedNodeParticles;
+    if (program.sets[set]?.native || program.sets[from.set]?.native)
+        fail(
+            "System-list composition with a provider-backed particle set is not lowered; pushed systems must retain their original native identity.",
+        );
+    if (
+        program.buffers.some(
+            (buffer) =>
+                (!buffer.runtime || buffer.observed || buffer.sheet) &&
+                (buffer.set === set || buffer.set === from.set),
+        )
+    )
+        fail(
+            "System-list composition cannot follow native frozen particle buffer reads or sprite-sheet assignment; pushed systems share their original buffer identity.",
+        );
+    program.steps.push({
+        op: "push-system",
+        set,
+        fromSet: from.set,
+        fromSystem: from.system,
+    });
+}
+
 export function frozenParticleBuffer(
     context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
     owner: BufferIdentity,

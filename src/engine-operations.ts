@@ -3752,12 +3752,22 @@ function generationStep(
 }
 
 /**
- * A CSG2 step (`csg-sources.ts`): generation plans each solid, which the
- * bake of its output replays; the run spells none of it.
+ * A CSG step of either version (`csg-sources.ts`): generation plans each
+ * solid, which the bake of its output replays; the run spells none of it.
  */
-function csg2Step(parameters: number, required = parameters): EngineOperation {
-    return { ...generationStep(parameters, required), features: ["mesh:csg2"] };
+function csgStep(
+    feature: "mesh:csg" | "mesh:csg2",
+    parameters: number,
+    required = parameters,
+): EngineOperation {
+    return { ...generationStep(parameters, required), features: [feature] };
 }
+
+/** What a CSG solid's output mesh reaches (`CSG_OUTPUT`). */
+export const CSG_OUTPUT_FEATURES: readonly Feature[] = [
+    "mesh:csg",
+    "mesh:from-data",
+];
 
 /** What a CSG2 solid's output meshes reach (`CSG2_OUTPUT`). */
 export const CSG2_OUTPUT_FEATURES: readonly Feature[] = [
@@ -3766,14 +3776,17 @@ export const CSG2_OUTPUT_FEATURES: readonly Feature[] = [
 ];
 
 /**
- * A CSG2 solid's output meshes (`CSG2_OUTPUT`), which the engine reach
- * bakes and spells; `partitioned` takes the material list. The output
- * name is prepared: a name each element of a loop knows
+ * A CSG solid's output meshes (`CSG_OUTPUT`, `CSG2_OUTPUT`), which the
+ * engine reach bakes and spells; `partitioned` takes the material list.
+ * The output name is prepared: a name each element of a loop knows
  * (`\`csg-${row.op}\``) splits the call into one bake per element.
  */
-function csg2Output(partitioned: boolean): EngineOperation {
+function csgOutput(
+    features: readonly Feature[],
+    partitioned: boolean,
+): EngineOperation {
     return {
-        features: CSG2_OUTPUT_FEATURES,
+        features,
         parameters: [
             handle("engine"),
             { kind: "absorbed" },
@@ -4900,6 +4913,28 @@ export const REBUILD_MATERIAL_OPTIONS = [
 /** An options bag naming another member refuses with this. */
 export const REBUILD_MATERIAL_OPTIONS_REFUSAL =
     "rebuildMaterial options support rebuildViews and rebuildFrameGraph.";
+
+/**
+ * `rebuildMaterial` after the engine's start, or where it may run after
+ * it: the material's draw rows rebuilt from its record
+ * (`material_rebuild.cpp`), the pin's completion or none; before the
+ * first upload that is harmless. Its refusals.
+ */
+export const RUNTIME_REBUILD_MATERIAL = {
+    feature: "material:runtime-rebuild",
+    frameGraphRefusal:
+        "rebuildMaterial with rebuildFrameGraph after startEngine rebuilds a live frame graph, which is not lowered.",
+    unregisteredRefusal:
+        "rebuildMaterial after startEngine rebuilds a registered scene's renderables; this program registers none.",
+    /** A `js::Nullable<js::Promise<js::PromiseVoid>>`. */
+    cpp: (
+        engine: string,
+        scene: string,
+        material: string,
+        rebuildViews: boolean,
+    ): string =>
+        `bbl::rebuild_material(${engine}, ${scene}, ${material}, ${rebuildViews})`,
+} as const satisfies { readonly feature: Feature } & Record<string, unknown>;
 
 /**
  * `createTextLayer`'s options (`bbl::TextLayerOptions`), each member stored
@@ -6528,14 +6563,19 @@ export const ENGINE_OPERATIONS = operations({
      * reach spells whole.
      */
     loadFont: generationStep(1),
-    initializeCsg2Async: csg2Step(0),
-    createCsg2FromMesh: csg2Step(2, 1),
-    csg2Subtract: csg2Step(2),
-    csg2Intersect: csg2Step(2),
-    csg2Add: csg2Step(2),
-    disposeCsg2: csg2Step(1),
-    createMeshFromCsg2: csg2Output(false),
-    createMeshesFromCsg2: csg2Output(true),
+    createCsgFromMesh: csgStep("mesh:csg", 2, 1),
+    csgUnion: csgStep("mesh:csg", 2),
+    csgSubtract: csgStep("mesh:csg", 2),
+    csgIntersect: csgStep("mesh:csg", 2),
+    createMeshFromCsg: csgOutput(CSG_OUTPUT_FEATURES, false),
+    initializeCsg2Async: csgStep("mesh:csg2", 0),
+    createCsg2FromMesh: csgStep("mesh:csg2", 2, 1),
+    csg2Subtract: csgStep("mesh:csg2", 2),
+    csg2Intersect: csgStep("mesh:csg2", 2),
+    csg2Add: csgStep("mesh:csg2", 2),
+    disposeCsg2: csgStep("mesh:csg2", 1),
+    createMeshFromCsg2: csgOutput(CSG2_OUTPUT_FEATURES, false),
+    createMeshesFromCsg2: csgOutput(CSG2_OUTPUT_FEATURES, true),
     createDefaultTextData: {
         features: ["text:data"],
         parameters: Array.from({ length: 5 }, (): EngineArgument => ({
