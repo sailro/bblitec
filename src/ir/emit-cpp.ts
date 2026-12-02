@@ -134,6 +134,7 @@ import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 import {
+    enginePathRead,
     helperDataRead,
     helperHandleRead,
     optionalRetagRead,
@@ -1701,6 +1702,30 @@ class ProgramEmitter {
     }
 
     /**
+     * `owner.link.name` the property table spells through both links
+     * (`engine._pbrFallbackTex.texture`, `enginePathRead`), `link` never
+     * read on its own; undefined for any other read.
+     */
+    private enginePathRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const link = unview(expression.object);
+        if (link.kind !== "property" || link.optional) return undefined;
+        const owner = this.engineTypeOf(link.object, true);
+        const read = owner && enginePathRead(owner, link.name, expression.name);
+        if (!read) return undefined;
+        const cpp = read.cpp(this.propertyObjectOperand(link.object, scope).cpp);
+        return this.engineResult(
+            read.value === "number"
+                ? { cpp, primitive: "number" }
+                : { cpp, handle: read.value },
+            held(this.storage.representation(expression)),
+            expression.node,
+        );
+    }
+
+    /**
      * `owner.property?.name` where `owner` is an engine object and its
      * `property` a retag of it that may find nothing (a pick's
      * `pickedMesh`, `optionalRetagRead`): the owner spelled once, the test
@@ -1793,7 +1818,16 @@ class ProgramEmitter {
             ),
         );
         const [kind] = kinds;
-        return kinds.size === 1 ? kind : undefined;
+        if (kinds.size === 1 && kind) return kind;
+        // An engine object's property a helper reads as another engine
+        // object that may be absent (`scene._envTextures`).
+        const owner =
+            read.kind === "property"
+                ? this.engineTypeOf(read.object, true)
+                : undefined;
+        return owner && read.kind === "property"
+            ? helperHandleRead(owner, read.name, "", "")?.handle
+            : undefined;
     }
 
     /**
@@ -3903,6 +3937,8 @@ class ProgramEmitter {
                     );
                 const surface = this.surfaceCanvasRead(expression, scope);
                 if (surface) return surface;
+                const path = this.enginePathRead(expression, scope);
+                if (path) return path;
                 // A lane's component of an engine object (`mesh.position.y`).
                 const lane = this.engineVectorComponentRead(expression, scope);
                 if (lane) return lane;
@@ -5805,6 +5841,11 @@ class ProgramEmitter {
             case "view":
                 return as(this.chainLink(link.value, kind, scope, statements));
             case "property": {
+                // A read the property table spells through both links
+                // (`engine._pbrFallbackTex?.texture`), as the entry compiler
+                // reads it: the link is the engine's, always present.
+                const path = this.enginePathRead(link, scope);
+                if (path) return as(path);
                 const retagged =
                     link.optional &&
                     this.optionalRetagLink(

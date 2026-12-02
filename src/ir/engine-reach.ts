@@ -503,6 +503,7 @@ import {
 import type { PbrTextureSlot } from "../compiler/pbr-texture-slots.js";
 import {
     carriedMaterialFacts,
+    enginePathRead,
     helperDataRead,
     helperNumberRead,
     helperHandleRead,
@@ -11038,6 +11039,18 @@ function reachOnce(
                     helperDataRead(owner, value.name, "", "") ??
                     helperNumberRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
+            // A read through a link only the property table spells whole
+            // (`engine._pbrFallbackTex.texture`).
+            const link = unview(value.object);
+            const linkOwner =
+                link.kind === "property"
+                    ? engineHandleKind(link.object.type)
+                    : undefined;
+            const path =
+                linkOwner &&
+                link.kind === "property" &&
+                enginePathRead(linkOwner, link.name, value.name);
+            if (path) reachFeature(path.feature, value.node);
             if (owner === "scene-node" && value.name === "name")
                 storeSpellings.set(value, { kind: "scene-node-name" });
             // A scene node's lane, which its generated getter answers

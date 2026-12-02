@@ -652,6 +652,55 @@ export function helperNumberRead(
 }
 
 /**
+ * A read of `owner.link.property` whose `link` names no value of its own
+ * (`engine._pbrFallbackTex.texture`, `scene._renderables.length`): what
+ * device recovery rebuilds, read over the owner held as `ownerCpp`. Both
+ * pipelines spell these reads through it.
+ */
+export interface EnginePathRead {
+    readonly owner: ValueKind;
+    readonly link: string;
+    readonly property: string;
+    readonly value: "gpu-texture" | "number";
+    readonly cpp: (ownerCpp: string) => string;
+    readonly feature: Feature;
+}
+
+export const ENGINE_PATH_READS: readonly EnginePathRead[] = [
+    {
+        owner: "engine",
+        link: "_pbrFallbackTex",
+        property: "texture",
+        value: "gpu-texture",
+        cpp: (engine) => `bbl::fallback_texture_identity(${engine})`,
+        feature: "engine:device-recovery",
+    },
+    {
+        owner: "scene",
+        link: "_renderables",
+        property: "length",
+        value: "number",
+        cpp: (scene) =>
+            `static_cast<double>(bbl::scene_renderable_count(${scene}))`,
+        feature: "engine:device-recovery",
+    },
+];
+
+/** The two-link read `owner.link.property` claims, if one does. */
+export function enginePathRead(
+    owner: string,
+    link: string,
+    property: string,
+): EnginePathRead | undefined {
+    return ENGINE_PATH_READS.find(
+        (read) =>
+            read.owner === owner &&
+            read.link === link &&
+            read.property === property,
+    );
+}
+
+/**
  * A retag rule's read of an engine object `owner.property` that may find
  * nothing (a pick's `pickedMesh`): the kind it retags the owner as, and
  * the test that the owner held as `ownerCpp` holds one (`optionalFound`);
@@ -1350,6 +1399,35 @@ export const propertyRules: readonly PropertyRule[] = [
         value: "gpu-device",
         helper: "bbl::gpu_device_identity",
         impure: true,
+    },
+    // The GPU resources device recovery rebuilds, as identities a program
+    // compares across a recovery (scene164).
+    {
+        owner: "scene",
+        property: "_envTextures",
+        value: "gpu-environment",
+        dataType: { kind: "handle", handle: "gpu-environment" },
+        helper: "bbl::environment_identity",
+        impure: true,
+        feature: "engine:device-recovery",
+    },
+    {
+        owner: "gpu-environment",
+        property: "specularCube",
+        value: "gpu-texture",
+        dataType: { kind: "handle", handle: "gpu-texture" },
+        helper: "bbl::environment_texture_identity",
+        impure: true,
+    },
+    {
+        owner: "shadow-generator",
+        property: "_depthTexture",
+        value: "gpu-texture",
+        dataType: { kind: "handle", handle: "gpu-texture" },
+        helper: "bbl::shadow_texture_identity",
+        helperTakesEngine: true,
+        impure: true,
+        feature: "engine:device-recovery",
     },
     // A GPU texture's size, natively known for the textures the program
     // made from its own data: they carry their texels.
@@ -4355,39 +4433,38 @@ export class PropertyAccessLowerer {
                 ...(owner.engineCpp ? { engineCpp: owner.engineCpp } : {}),
             };
         }
-        if (owner.kind === "scene" && property === "_envTextures") {
-            this.context.reachFeature("engine:device-recovery", expression);
-            return {
-                kind: "gpu-environment",
-                cpp: `bbl::environment_identity(${owner.cpp})`,
-                engineCpp: this.context.requireEngine(owner, expression),
-                dataType: { kind: "handle", handle: "gpu-environment" },
-                impure: true,
-            };
-        }
-        if (owner.kind === "gpu-environment" && property === "specularCube") {
-            return {
-                kind: "gpu-texture",
-                cpp: `bbl::environment_texture_identity(${owner.cpp})`,
-                engineCpp: this.context.requireEngine(owner, expression),
-                dataType: { kind: "handle", handle: "gpu-texture" },
-                impure: true,
-            };
-        }
-        if (owner.kind === "engine" && property === "_pbrFallbackTex") {
-            this.context.reachFeature("engine:device-recovery", expression);
+        const links = ENGINE_PATH_READS.filter(
+            (read) => read.owner === owner.kind && read.link === property,
+        );
+        if (links.length > 0) {
+            for (const read of links)
+                this.context.reachFeature(read.feature, expression);
+            const engineCpp =
+                owner.kind === "engine" ? owner.cpp : owner.engineCpp;
             return {
                 kind: "record",
                 cpp: "",
-                recordProperties: {
-                    texture: {
-                        kind: "gpu-texture",
-                        cpp: `bbl::fallback_texture_identity(${owner.cpp})`,
-                        engineCpp: owner.cpp,
-                        dataType: { kind: "handle", handle: "gpu-texture" },
-                        impure: true,
-                    },
-                },
+                recordProperties: Object.fromEntries(
+                    links.map((read): [string, Value] => [
+                        read.property,
+                        read.value === "number"
+                            ? {
+                                  kind: "number",
+                                  cpp: read.cpp(owner.cpp),
+                                  impure: true,
+                              }
+                            : {
+                                  kind: "gpu-texture",
+                                  cpp: read.cpp(owner.cpp),
+                                  ...(engineCpp ? { engineCpp } : {}),
+                                  dataType: {
+                                      kind: "handle",
+                                      handle: "gpu-texture",
+                                  },
+                                  impure: true,
+                              },
+                    ]),
+                ),
             };
         }
         // A render target's Texture2D names the GPUTexture behind it, a new
@@ -4403,30 +4480,6 @@ export class PropertyAccessLowerer {
                 engineCpp: this.context.requireEngine(owner, expression),
                 dataType: { kind: "handle", handle: "gpu-texture" },
                 impure: true,
-            };
-        }
-        if (owner.kind === "shadow-generator" && property === "_depthTexture") {
-            this.context.reachFeature("engine:device-recovery", expression);
-            return {
-                kind: "gpu-texture",
-                cpp: `bbl::shadow_texture_identity(${this.context.requireEngine(owner, expression)}, ${owner.cpp})`,
-                engineCpp: this.context.requireEngine(owner, expression),
-                dataType: { kind: "handle", handle: "gpu-texture" },
-                impure: true,
-            };
-        }
-        if (owner.kind === "scene" && property === "_renderables") {
-            this.context.reachFeature("engine:device-recovery", expression);
-            return {
-                kind: "record",
-                cpp: "",
-                recordProperties: {
-                    length: {
-                        kind: "number",
-                        cpp: `static_cast<double>(bbl::scene_renderable_count(${owner.cpp}))`,
-                        impure: true,
-                    },
-                },
             };
         }
         if (owner.kind === "engine" && property === "gpuFrameTimeMs") {
