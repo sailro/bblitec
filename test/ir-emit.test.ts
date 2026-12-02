@@ -1443,7 +1443,8 @@ try {
         () => {
             runGeneratedProgram(native!, "ir-emit/web-data", cpp, {
                 expectedOutput: "101010256 1347093766 1541 -61 8\nhé!\ntrue\n",
-                flags: OBSERVE_CONSOLE_FLAGS,
+                // The HostObject slot (platform:web-objects).
+                flags: [...OBSERVE_CONSOLE_FLAGS, "/DBBLITE_WEB_OBJECTS=1"],
             });
         },
     );

@@ -2,8 +2,14 @@
 // The web platform's data objects for IR programs, each the native value an
 // object holds (`HostObject`): DataView (`js::DataView`) and TextDecoder
 // (`js::TextDecoder`). Emission includes it where a program reaches one.
+#include <bblite/features/web_objects.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/js_text_codec.hpp>
+
+#if !BBLITE_WEB_OBJECTS
+#error                                                                                             \
+    "ir_web.hpp holds platform objects in the IR runtime's HostObject slot: BBLITE_WEB_OBJECTS (platform:web-objects)."
+#endif
 
 #include <string>
 #include <string_view>

@@ -54,6 +54,8 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_COMPUTE_BINDINGS", anyOf: ["compute:bindings"] },
     { macro: "BBLITE_HAS_ENGINE", anyOf: ["backend:sdl"] },
     { macro: "BBLITE_WORKERS", anyOf: ["platform:workers"] },
+    // The IR runtime's HostObject slot (`ir_runtime.hpp`, `ir_web*.hpp`).
+    { macro: "BBLITE_WEB_OBJECTS", anyOf: ["platform:web-objects"] },
     { macro: "BBLITE_OFFSCREEN_SURFACES", anyOf: ["platform:window"] },
     {
         macro: "BBLITE_MESH_ATTRIBUTE_UPDATE",

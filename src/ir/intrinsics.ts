@@ -1660,13 +1660,24 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
         ),
-        // The Compression Streams' zlib transforms.
-        ["CompressionStream", ["platform:compression"]],
-        ["DecompressionStream", ["platform:compression"]],
-        // A Blob and its object URLs, the entry compiler's file bridge.
-        ["Blob", ["browser:file"]],
-        ["URL.createObjectURL", ["browser:file"]],
-        ["URL.revokeObjectURL", ["browser:file"]],
+        // The web platform objects, each the IR runtime's HostObject
+        // (platform:web-objects): a Compression Stream's zlib transform,
+        // and a Blob and its object URLs the entry compiler's file bridge.
+        ...[...webDataRows(), ...webStreamRows(), ...objectUrlRows()].map(
+            ([name]): [string, readonly Feature[]] => [
+                name,
+                [
+                    "platform:web-objects",
+                    ...(name === "CompressionStream" ||
+                    name === "DecompressionStream"
+                        ? (["platform:compression"] as const)
+                        : []),
+                    ...(name === "Blob" || name.startsWith("URL.")
+                        ? (["browser:file"] as const)
+                        : []),
+                ],
+            ],
+        ),
     ]);
 
 /** Promises, timers and the realm's end. */
@@ -2221,18 +2232,6 @@ function errorConstructor(name: string): Speller {
     };
 }
 
-/** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
-const DATA_VIEW_LANES = [
-    ["Uint8", "uint8"],
-    ["Int8", "int8"],
-    ["Uint16", "uint16"],
-    ["Int16", "int16"],
-    ["Uint32", "uint32"],
-    ["Int32", "int32"],
-    ["Float32", "float32"],
-    ["Float64", "float64"],
-] as const;
-
 /**
  * The web data classes (`ir_web.hpp`): a program reaching one of their
  * rows includes the header.
@@ -2252,6 +2251,17 @@ function optionalValue(
 
 /** `new DataView(...)` and its reads, `new TextDecoder(...)` and its decode (`ir_web.hpp`). */
 function webDataRows(): [string, Speller][] {
+    /** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
+    const lanes = [
+        ["Uint8", "uint8"],
+        ["Int8", "int8"],
+        ["Uint16", "uint16"],
+        ["Int16", "int16"],
+        ["Uint32", "uint32"],
+        ["Int32", "int32"],
+        ["Float32", "float32"],
+        ["Float64", "float64"],
+    ] as const;
     const constructed =
         (name: string, helper: string, max: number): Speller =>
         (call, spelling) => {
@@ -2265,7 +2275,7 @@ function webDataRows(): [string, Speller][] {
         };
     return [
         ["DataView", constructed("DataView", "make_data_view", 3)],
-        ...DATA_VIEW_LANES.map(([method, lane]): [string, Speller] => [
+        ...lanes.map(([method, lane]): [string, Speller] => [
             `DataView.prototype.get${method}`,
             (call, spelling) => {
                 const [offset, little] = plainArguments(call, spelling, 1, 2);

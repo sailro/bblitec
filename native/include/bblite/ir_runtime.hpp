@@ -10,6 +10,7 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/features/web_objects.hpp>
 #include <bblite/js_bigint.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_json.hpp>
@@ -153,6 +154,7 @@ private:
     std::shared_ptr<const Base> held_;
 };
 
+#if BBLITE_WEB_OBJECTS
 /**
  * A platform object's native value (a DataView, a TextDecoder, a Blob): the
  * internal slot of the object holding it, type-erased, which the feature
@@ -182,6 +184,7 @@ private:
     };
     std::shared_ptr<Base> held_;
 };
+#endif
 
 /**
  * The engine's answers to a dynamic read and an `in` test of an engine
@@ -634,9 +637,14 @@ struct GeneratorState {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(iterator); }
 };
 
-using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
-                              IteratorState, js::Promise<Value>, RegExpState, DateState,
-                              SearchParamsState, GeneratorState, HostObject>;
+using Internal =
+    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
+                 js::Promise<Value>, RegExpState, DateState, SearchParamsState, GeneratorState
+#if BBLITE_WEB_OBJECTS
+                 ,
+                 HostObject
+#endif
+                 >;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -2277,6 +2285,7 @@ template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
     return reference ? std::get_if<T>(&(*reference)->internal) : nullptr;
 }
 
+#if BBLITE_WEB_OBJECTS
 /** The platform object's native `T` a value holds (`HostObject`); a TypeError naming `what` otherwise. */
 template <typename T> [[nodiscard]] T& host_of(const Value& value, std::string_view what) {
     if (const auto* host = internal_of<HostObject>(value))
@@ -2284,6 +2293,7 @@ template <typename T> [[nodiscard]] T& host_of(const Value& value, std::string_v
             return *held;
     throw js::NamedError("TypeError", std::string(what) + " called on an incompatible receiver.");
 }
+#endif
 
 [[nodiscard]] inline TypedNumbers* typed_values(const Value& value) {
     auto* typed = internal_of<TypedArrayState>(value);
