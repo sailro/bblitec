@@ -67,6 +67,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     demandMeshWalk,
+    isRecursiveImportedMeshWalk,
     recursiveMeshFlattenFill,
     sourceMeshFlattenWalk,
 } from "../compiler/handle-collections.js";
@@ -207,6 +208,7 @@ import {
     SET_PARENT,
     CHILD_PUSH,
     SPRITE_DEPTH_HOST_REFUSAL,
+    SPRITE_RENDERER_DEPTH_REFUSAL,
     SCENE_REMOVAL,
     SCENE_SKELETON,
     rectAreaLightingCpp,
@@ -976,6 +978,8 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
+    /** A glTF container's `animationGroups`, and one of them: the engine's glTF groups, never a property group. */
+    | { readonly kind: "gltf-animation-groups" | "gltf-animation-group" }
     /** A glTF container's `entities`, and one of them, by its container's asset and load (`container`). */
     | {
           readonly kind: "asset-entities" | "asset-entity";
@@ -1084,6 +1088,8 @@ export type StoreSpelling =
     | { readonly kind: "asset-entities" }
     /** A scene node's `name`, which the engine answers (`scene_node_name_value`). */
     | { readonly kind: "scene-node-name" }
+    /** A material store a recursive walk makes only on a mesh (`recursiveMeshWalkStore`), on that mesh (`scene_node_mesh`). */
+    | { readonly kind: "walked-mesh-material" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
     /** A `Texture2D`'s UV transform property (`TEXTURE_UV_PROPERTIES`): its record field, and its value when generation settles it (`invertY`). */
@@ -4927,7 +4933,9 @@ function reachOnce(
                               call.node,
                               "goToFrame on a property-animation group takes no engine argument.",
                           );
-                if (propertyGroups)
+                // Beside property groups, only a group the reach knows is
+                // a glTF one: emission spells the glTF row on it.
+                if (propertyGroups && args[0]?.kind !== "gltf-animation-group")
                     refuse(
                         call.node,
                         `${name} in a program with property animation groups is not reached yet.`,
@@ -5277,7 +5285,8 @@ function reachOnce(
                     ),
                 };
             }
-            // A mesh's group over a clip generation knows, spelled whole.
+            // A mesh's or a camera's group over a clip generation knows,
+            // spelled whole; a camera it animates replays no build.
             case "createPropertyAnimationGroup": {
                 const [, target, made] = args;
                 if (made?.kind !== "animation-clip")
@@ -5286,8 +5295,10 @@ function reachOnce(
                         "createPropertyAnimationGroup takes a clip generation knows here.",
                     );
                 const { clip } = made;
+                // A plain record's paths, where the target is no engine
+                // object the clip animates (`recordAnimationPaths`).
                 const record =
-                    target?.kind !== "mesh"
+                    target?.kind !== "mesh" && target?.kind !== "camera"
                         ? recordAnimationPaths(
                               checker,
                               argument(call, 1),
@@ -5295,14 +5306,12 @@ function reachOnce(
                               (message) => refuse(call.node, message),
                           )
                         : undefined;
-                if (
-                    !record &&
-                    (target?.kind !== "mesh" || clip.target !== "mesh")
-                )
+                if (!record && target?.kind !== clip.target)
                     return refuse(
                         call.node,
-                        "A property animation group of a target other than a mesh or a plain record is not reached yet.",
+                        "A property animation group of a target other than a mesh or a camera its clip animates, or a plain record, is not reached yet.",
                     );
+                if (target?.kind === "camera") cameraPrograms.set(target, null);
                 const options = argument(call, 3);
                 const spelledOptions = propertyAnimationGroupOptions(
                     options &&
@@ -5341,7 +5350,7 @@ function reachOnce(
                                   )
                                   .join(", ")}}`
                             : propertyAnimationTargetsCpp(
-                                  "mesh",
+                                  clip.target,
                                   spelledTarget.cpp,
                                   clip.paths.length,
                               ),
@@ -5907,7 +5916,7 @@ function reachOnce(
                     if (layer.depth !== "none")
                         refuse(
                             element.value.node,
-                            'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.',
+                            SPRITE_RENDERER_DEPTH_REFUSAL,
                         );
                 }
                 // The entry compiler spells a literal colour the program
@@ -5918,6 +5927,20 @@ function reachOnce(
                     "A sprite clear colour generation does not know is not reached yet.",
                 );
                 sceneManifest.recordPureSpriteVertex();
+                return undefined;
+            }
+            // A standalone renderer's layer, one the reach knows created
+            // without depth.
+            case "addSpriteRendererLayer": {
+                const added = argument(call, 1);
+                const layer = added && expression(added);
+                if (!added || layer?.kind !== "sprite-layer")
+                    return refuse(
+                        added?.node ?? call.node,
+                        "A sprite renderer layer the engine reach does not know.",
+                    );
+                if (layer.depth !== "none")
+                    refuse(added.node, SPRITE_RENDERER_DEPTH_REFUSAL);
                 return undefined;
             }
             // A depth-hosted layer, one the reach knows created with a depth.
@@ -7144,6 +7167,47 @@ function reachOnce(
         Reached,
         { invertY?: boolean; uAng?: number | null }
     >();
+    /**
+     * What a parameter read may hold, out of run order: what the reach
+     * knows of the argument each call of its function passes it
+     * (`callSites`, a function the program takes as a value having none),
+     * through the parameters those arguments read, a recursive call's
+     * passing a parameter on to itself adding nothing; none for another
+     * value.
+     */
+    const passedValues = (
+        value: IrExpression,
+        seen = new Set<IrLocal>(),
+    ): (Reached | undefined)[] => {
+        const read = unview(value);
+        if (read.kind !== "local" || read.local.reassigned) return [];
+        const fn = read.local.function;
+        const index = fn.parameters.findIndex(
+            (parameter) => parameter.local === read.local,
+        );
+        const sites =
+            index < 0 || fn.parameters[index]!.rest || referenced.has(fn)
+                ? undefined
+                : callSites.get(fn);
+        if (!sites) return [];
+        seen.add(read.local);
+        return sites.flatMap((call) => {
+            const argument =
+                call.kind === "call" &&
+                !call.arguments
+                    .slice(0, index + 1)
+                    .some((each) => each.spread)
+                    ? call.arguments[index]?.value
+                    : undefined;
+            if (!argument) return [undefined];
+            const each = unview(argument);
+            if (each.kind === "local" && seen.has(each.local)) return [];
+            const known = runtimeValue(argument);
+            if (known) return [known];
+            const nested = passedValues(argument, seen);
+            return nested.length > 0 ? nested : [undefined];
+        });
+    };
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -7449,16 +7513,24 @@ function reachOnce(
             (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
             name === "material"
         ) {
-            if (value?.kind !== "material")
+            const materials = value ? [value] : passedValues(stored);
+            for (const material of materials) {
+                if (material?.kind !== "material")
+                    return refuse(
+                        node,
+                        "A mesh material the engine reach does not know.",
+                    );
+                recordMeshMaterialStore(
+                    { sceneManifest },
+                    owner.kind === "mesh"
+                        ? { sceneMeshIndex: owner.sceneMeshIndex }
+                        : {},
+                    material.value,
+                    (reason) => refuse(node, reason),
+                );
+            }
+            if (materials.length === 0)
                 refuse(node, "A mesh material the engine reach does not know.");
-            recordMeshMaterialStore(
-                { sceneManifest },
-                owner.kind === "mesh"
-                    ? { sceneMeshIndex: owner.sceneMeshIndex }
-                    : {},
-                value.value,
-                (reason) => refuse(node, reason),
-            );
         } else if (owner?.kind === "runtime-mesh")
             refuse(
                 node,
@@ -7681,6 +7753,32 @@ function reachOnce(
             refuse(store.node, NODE_INPUT_REFUSALS.order);
         reachFeature(NODE_INPUTS_FEATURE, store.node);
     };
+    /**
+     * Whether a store is the material assignment of a recursive walk over a
+     * node's children that reaches it only for a mesh (the entry
+     * compiler's `isRecursiveImportedMeshWalk`): every scene node has
+     * `children` and `rotationQuaternion`, so its arm runs exactly where
+     * the node holds `_gpu`.
+     */
+    const recursiveMeshWalkStore = (node: ts.Node): boolean => {
+        let loop: ts.Node | undefined = node.parent;
+        while (loop && !ts.isForOfStatement(loop) && !ts.isFunctionLike(loop))
+            loop = loop.parent;
+        const binding =
+            loop &&
+            ts.isForOfStatement(loop) &&
+            ts.isVariableDeclarationList(loop.initializer) &&
+            loop.initializer.declarations.length === 1
+                ? loop.initializer.declarations[0]!.name
+                : undefined;
+        return (
+            !!binding &&
+            ts.isIdentifier(binding) &&
+            loop !== undefined &&
+            ts.isForOfStatement(loop) &&
+            isRecursiveImportedMeshWalk(loop, binding) === node
+        );
+    };
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
@@ -7700,10 +7798,13 @@ function reachOnce(
         // its own (`makesOwnMeshes`): a loaded asset's, which takes its
         // material as a mesh generation does not know.
         const loadedMesh: Reached = { kind: "runtime-mesh" };
+        const walked = name === "material" && recursiveMeshWalkStore(stored.node);
+        if (walked)
+            storeSpellings.set(stored.node, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
             (name === "material" &&
-            engineHandleKind(object) === "mesh" &&
+            (engineHandleKind(object) === "mesh" || walked) &&
             !makesOwnMeshes()
                 ? loadedMesh
                 : undefined);
@@ -7871,7 +7972,9 @@ function reachOnce(
                 ? { kind: "ssao-temporal", manifest: owner.manifest }
                 : owner?.kind === "mesh" && name === "material"
                   ? meshMaterial(owner.sceneMeshIndex)
-                  : owner?.kind === "asset" && name === "entities"
+                  : owner?.kind === "asset" && name === "animationGroups"
+                    ? { kind: "gltf-animation-groups" }
+                    : owner?.kind === "asset" && name === "entities"
                     ? {
                           kind: "asset-entities",
                           ...(owner.asset ? { asset: owner.asset } : {}),
@@ -8884,7 +8987,9 @@ function reachOnce(
               }
             : owner?.kind === "asset-entities"
               ? { ...owner, kind: "asset-entity" }
-              : undefined;
+              : owner?.kind === "gltf-animation-groups"
+                ? { kind: "gltf-animation-group" }
+                : undefined;
     /** The reactions the operand of the await being walked registered, run when it has (`then`). */
     let reactions: (() => void)[] | undefined;
 
@@ -10754,6 +10859,12 @@ function reachOnce(
                 runtimeValue(read.then),
                 runtimeValue(read.otherwise),
             );
+        // `list ?? []`: the list's elements, or none.
+        if (read.kind === "logical" && read.operator === "??") {
+            const fallback = unview(read.right);
+            if (fallback.kind === "array" && fallback.elements.length === 0)
+                return runtimeValue(read.left);
+        }
         if (mapCall(read, "get")) return mappedValueOf(read);
         const flattened = flattenedMeshes(read, false);
         if (flattened) return flattened;

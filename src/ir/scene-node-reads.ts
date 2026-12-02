@@ -10,8 +10,11 @@ import {
     valueConsumer,
     type MemberAccess,
 } from "../compiler/syntax.js";
-import { unview } from "./engine.js";
-import type { IrExpression, IrLocal } from "./model.js";
+import { generationValue, unview } from "./engine.js";
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import type { IrExpression, IrLocal, IrProgram } from "./model.js";
+import { engineHandleKind } from "./storage.js";
+import { walkFunction } from "./walk.js";
 
 /** The array methods that change the array they are called on. */
 const MUTATING_ARRAY_METHODS: readonly string[] = [
@@ -94,13 +97,56 @@ export function childrenMutation(
     return undefined;
 }
 
-/** The keys of a scene node whose `in` test the IR runtime answers (`ir_engine.hpp`). */
+/** The keys of a scene node whose `in` test the IR runtime answers (`ir_engine.hpp`'s `scene_node_has_key`). */
 const TESTED_KEYS: ReadonlySet<string> = new Set([
     "children",
     "_gpu",
     "material",
     "name",
+    "rotationQuaternion",
 ]);
+
+/** The handle kinds a `bbl::SceneNodeHandle` holds, whose `in` tests the IR runtime answers. */
+const SCENE_NODE_HANDLES: readonly EngineObjectKind[] = [
+    "mesh",
+    "transform-node",
+    "scene-node",
+];
+
+/**
+ * Whether `key in node` on a scene node held as its handle is one the IR
+ * runtime answers (`bbl::ir::scene_node_in`): `key` a string generation
+ * knows among `TESTED_KEYS`.
+ */
+export function answersSceneNodeIn(
+    handle: EngineObjectKind | undefined,
+    key: unknown,
+): key is string {
+    return (
+        handle !== undefined &&
+        SCENE_NODE_HANDLES.includes(handle) &&
+        typeof key === "string" &&
+        TESTED_KEYS.has(key)
+    );
+}
+
+/** Whether a program tests a key of a scene node held as its handle (`answersSceneNodeIn`). */
+export function testsSceneNodeKeys(program: IrProgram): boolean {
+    let tests = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (
+                value.kind === "binary" &&
+                value.operator === "in" &&
+                answersSceneNodeIn(
+                    engineHandleKind(value.right.type),
+                    generationValue(value.left),
+                )
+            )
+                tests = true;
+        });
+    return tests;
+}
 
 /** The keys of a scene node the IR runtime reads (`ir_engine.hpp`). */
 const READ_KEYS: ReadonlySet<string> = new Set([...TESTED_KEYS, "skeleton"]);

@@ -79,7 +79,7 @@ import {
     unview,
     type EngineFacts,
 } from "./engine.js";
-import { childPush } from "./scene-node-reads.js";
+import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
     CANCELS,
     SCHEDULERS,
@@ -4053,8 +4053,17 @@ class ProgramEmitter {
                     ? { cpp: `(!${test.cpp})`, held: "boolean" }
                     : test;
             }
-            case "in":
-                if (handleOf(right.held))
+            case "in": {
+                const handle = handleOf(right.held);
+                const key = source && generationValue(source.left);
+                // A scene node's key the engine answers, the key a
+                // constant generation knows.
+                if (answersSceneNodeIn(handle, key))
+                    return {
+                        cpp: `bbl::ir::scene_node_in(bbl::SceneNodeHandle(${right.cpp}), ${stringLiteral(key)})`,
+                        held: "boolean",
+                    };
+                if (handle)
                     return refuse(
                         node,
                         `An \`in\` test of an engine object (${right.held}) is not spelled: its properties are the engine's.`,
@@ -4065,6 +4074,7 @@ class ProgramEmitter {
                     "boolean",
                     (l, r) => `bbl::ir::has_property(${r}, ${l})`,
                 );
+            }
             case "instanceof":
                 return this.instanceOf(left, source?.right, node);
         }
