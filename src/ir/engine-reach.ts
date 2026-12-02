@@ -244,6 +244,7 @@ import {
     isGeneratedGltfData,
     settledNullish,
     settledTest,
+    type KnownTruthiness,
     assignedValueRead,
     localCalledFunctions,
     nestedBlocks,
@@ -312,6 +313,12 @@ import {
     type EnvironmentLoadOptions,
     type GltfContainerContext,
 } from "../compiler/intrinsics/asset.js";
+import {
+    PARTICLE_ALIVE_GUARD,
+    particleAliveGuardApplies,
+    recordParticleAliveGuard,
+    recordParticleBufferWrite,
+} from "../compiler/particle-buffer.js";
 import {
     LOCAL_CUBEMAP,
     localCubemapMaxCandidates,
@@ -586,6 +593,11 @@ import {
     recordParticleBillboardSync,
     recordParticleBlendModes,
     recordParticleRegistration,
+    recordParticleSprite2D,
+    particleSprite2DCpp,
+    sprite2dDefaults,
+    SPRITE2D_OPTIONS,
+    type ParticleSprite2DOptions,
     recordParticleScalar,
     recordParticleStep,
     recordParticleTexture,
@@ -609,6 +621,7 @@ import type { StaticTextLayout } from "../pinned-text-data.js";
 import {
     isDeterministicRandomRead,
     recordDeterministicRandomArrow,
+    recordDeterministicRandomRestore,
 } from "../compiler/deterministic-random.js";
 import { libraryGlobal, libraryName } from "../compiler/symbols.js";
 import {
@@ -4553,6 +4566,36 @@ function reachOnce(
                         engine,
                         spelledOperand(call, name, operands)(0).cpp,
                         registration,
+                    ),
+                );
+                return undefined;
+            }
+            // A frozen set's pure-2D binding, its options generation knows.
+            case "registerNodeParticleSet2D":
+            case "registerNodeParticleSet2DWithBlendModes": {
+                const set = args[1];
+                if (set?.kind !== "particle-set")
+                    return refuse(
+                        call.node,
+                        `${name} takes a set a node-particle build made.`,
+                    );
+                const { request, live } = recordParticleSprite2D(
+                    particleBake,
+                    set.set,
+                    name === "registerNodeParticleSet2DWithBlendModes",
+                    sprite2dKnownOptions(argument(call, 2)),
+                    call.node,
+                );
+                if (live)
+                    return refuse(
+                        call.node,
+                        "A pure-2D binding of a set the scene never stepped or froze simulates it natively with the pinned generator; that live set is not reached yet.",
+                    );
+                preparedCalls.set(call, (engine, operands) =>
+                    particleSprite2DCpp(
+                        engine,
+                        spelledOperand(call, name, operands)(0).cpp,
+                        request,
                     ),
                 );
                 return undefined;
@@ -9142,6 +9185,48 @@ function reachOnce(
                     frameGraphTransmission(value);
                     return undefined;
                 }
+                // `system.buffer.<column>[<index>] = <value>`: a bake step.
+                const column =
+                    value.target.kind === "element"
+                        ? unview(value.target.object)
+                        : undefined;
+                const columnOwner =
+                    column?.kind === "property"
+                        ? particleBufferOwner(column.object)
+                        : undefined;
+                if (
+                    value.target.kind === "element" &&
+                    column?.kind === "property" &&
+                    columnOwner
+                ) {
+                    if (value.operator !== undefined)
+                        return refuse(
+                            value.node,
+                            "A particle column takes a plain assignment.",
+                        );
+                    const index = generationValue(value.target.index);
+                    const written = generationValue(value.value);
+                    if (
+                        recordParticleBufferWrite(
+                            particleBake,
+                            columnOwner,
+                            { name: column.name, node: column.node },
+                            {
+                                index:
+                                    typeof index === "number" ? index : undefined,
+                                node: value.target.index.node,
+                            },
+                            typeof written === "number" ? written : undefined,
+                            value.node,
+                        ) === "runtime"
+                    )
+                        return refuse(
+                            value.node,
+                            "A particle column written with a value the run computes, or after one, is not reached yet.",
+                        );
+                    generated.add(value);
+                    return undefined;
+                }
                 // `Math.random = <arrow>`: a frozen bake's seed, which
                 // generation runs before the steps after it; any other
                 // store of it is emission's to refuse.
@@ -9154,6 +9239,25 @@ function reachOnce(
                     ts.isPropertyAccessExpression(value.node.left) &&
                     isDeterministicRandomRead(randomContext, value.node.left)
                 ) {
+                    // `Math.random = original`: the generator a local saved
+                    // before the seed, which generation restores; the local
+                    // holds nothing at run time.
+                    const saved = unview(value.value);
+                    const original =
+                        saved.kind === "local" && !saved.local.reassigned
+                            ? localInitializer(saved.local)?.node
+                            : undefined;
+                    if (
+                        saved.kind === "local" &&
+                        original &&
+                        ts.isPropertyAccessExpression(original) &&
+                        isDeterministicRandomRead(randomContext, original)
+                    ) {
+                        recordDeterministicRandomRestore(randomContext);
+                        generationLocals.add(saved.local);
+                        generated.add(value);
+                        return undefined;
+                    }
                     recordDeterministicRandomArrow(
                         randomContext,
                         value.node,
@@ -9702,6 +9806,12 @@ function reachOnce(
                     return rebuilt && { kind: "expression", value: rebuilt };
                 }
                 if (each.kind === "loop" && unrolled.has(each)) return null;
+                if (each.kind === "if" && reachSettledTests.has(each)) {
+                    const branch = reachSettledTests.get(each)
+                        ? each.then
+                        : each.otherwise;
+                    return branch ? { kind: "block", body: branch } : null;
+                }
                 if (each.kind === "declare") {
                     if (generationLocals.has(each.local)) return null;
                     const rebuilt =
@@ -9825,14 +9935,89 @@ function reachOnce(
                 : stored,
         );
     };
+    /**
+     * A local's truthiness the reach settles: one bound to a node-particle
+     * set, its systems or one of them, which a build made (`settledTest`).
+     */
+    const madeTruthiness: KnownTruthiness = (local) => {
+        const reached = local.reassigned ? undefined : values.get(local);
+        return reached?.kind === "particle-set" ||
+            reached?.kind === "particle-systems" ||
+            reached?.kind === "particle-system"
+            ? true
+            : undefined;
+    };
+    /** The `if` statements a test only the reach settles decides (`madeTruthiness`), by the branch taken. */
+    const reachSettledTests = new Map<IrStatement, boolean>();
+    /** The frozen system a `<system>.buffer` read names. */
+    const particleBufferOwner = (
+        buffer: IrExpression,
+    ): { set: number; system: number } | undefined => {
+        const read = unview(buffer);
+        const system =
+            read.kind === "property" && read.name === "buffer"
+                ? boundValue(read.object)
+                : undefined;
+        return system?.kind === "particle-system"
+            ? { set: system.set, system: system.system }
+            : undefined;
+    };
+    /**
+     * `if (system.buffer.alive <op> <n>) throw new Error(...)`: the bake's
+     * live-count check (`recordParticleAliveGuard`); the statement runs
+     * nothing at run time.
+     */
+    const particleAliveGuard = (each: IrStatement & { kind: "if" }): boolean => {
+        const test = unview(each.test);
+        const alive = test.kind === "binary" ? unview(test.left) : undefined;
+        const owner =
+            alive?.kind === "property" && alive.name === "alive"
+                ? particleBufferOwner(alive.object)
+                : undefined;
+        if (
+            test.kind !== "binary" ||
+            !owner ||
+            !particleAliveGuardApplies(particleBake, owner)
+        )
+            return false;
+        if (test.operator !== "===" && test.operator !== "!==")
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.operator);
+        const value = generationValue(test.right);
+        if (typeof value !== "number")
+            return refuse(test.right.node, PARTICLE_ALIVE_GUARD.value);
+        const [only, ...rest] = each.then.statements;
+        const thrown = only?.kind === "throw" ? unview(only.value) : undefined;
+        if (
+            rest.length > 0 ||
+            thrown?.kind !== "new-intrinsic" ||
+            thrown.name !== "Error"
+        )
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.throws);
+        if (each.otherwise)
+            return refuse(each.test.node, PARTICLE_ALIVE_GUARD.otherwise);
+        recordParticleAliveGuard(particleBake, owner, test.operator, value);
+        return true;
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
     ): { returned: Reached | undefined } | undefined => {
+        if (each.kind === "if" && particleAliveGuard(each)) {
+            reachSettledTests.set(each, false);
+            return undefined;
+        }
         const taken =
             each.kind === "if"
-                ? settledTest(each.test, accessorReads)
+                ? settledTest(each.test, accessorReads, madeTruthiness)
                 : undefined;
+        // A test only what the reach made settles: the run never takes the
+        // other branch, which emission drops (`eraseGenerated`).
+        if (
+            each.kind === "if" &&
+            taken !== undefined &&
+            settledTest(each.test, accessorReads) === undefined
+        )
+            reachSettledTests.set(each, taken);
         if (each.kind === "expression") expression(each.value);
         else if (each.kind === "declare") {
             const reached = each.initializer && expression(each.initializer);
@@ -13306,6 +13491,68 @@ function animationDocument(
 }
 
 /** An object literal's value generation knows. */
+/**
+ * A pure-2D binding's options as generation knows them (`SPRITE2D_OPTIONS`),
+ * over the pin's defaults; an origin the run computes refuses.
+ */
+function sprite2dKnownOptions(
+    options: IrExpression | undefined,
+): ParticleSprite2DOptions {
+    const resolved: ParticleSprite2DOptions = sprite2dDefaults();
+    if (!options) return resolved;
+    const known = generationValue(options);
+    const fail = (message: string): never => refuse(options.node, message);
+    const record = (
+        value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+        keys: readonly string[],
+        refusal: string,
+    ): { readonly [key: string]: GenerationValue } =>
+        isKnownRecord(value) && Object.keys(value).every((key) => keys.includes(key))
+            ? value
+            : fail(refusal);
+    const bag = record(known, SPRITE2D_OPTIONS.keys, SPRITE2D_OPTIONS.keysRefusal);
+    const typed = <T,>(
+        value: GenerationValue,
+        test: (each: GenerationValue) => each is T & GenerationValue,
+        what: string,
+    ): T | undefined =>
+        value === undefined
+            ? undefined
+            : test(value)
+              ? value
+              : fail(`A pure-2D node-particle binding's ${what} is a value generation knows.`);
+    const isBoolean = (each: GenerationValue): each is boolean =>
+        typeof each === "boolean";
+    const isNumber = (each: GenerationValue): each is number =>
+        typeof each === "number";
+    const isPair = (each: GenerationValue): each is readonly [number, number] =>
+        isGenerationList(each) && each.length === 2 && each.every(isNumber);
+    const autoStart = typed(bag["autoStart"], isBoolean, "autoStart");
+    const invertY = typed(bag["invertY"], isBoolean, "invertY");
+    const pixelsPerUnit = typed(bag["pixelsPerUnit"], isNumber, "pixelsPerUnit");
+    const originPx = typed(bag["originPx"], isPair, "originPx");
+    const layer =
+        bag["layer"] === undefined
+            ? {}
+            : record(
+                  bag["layer"],
+                  SPRITE2D_OPTIONS.layerKeys,
+                  SPRITE2D_OPTIONS.layerKeysRefusal,
+              );
+    const opacity = typed(layer["opacity"], isNumber, "layer opacity");
+    const visible = typed(layer["visible"], isBoolean, "layer visible");
+    const order = typed(layer["order"], isNumber, "layer order");
+    return {
+        autoStart: autoStart ?? resolved.autoStart,
+        invertY: invertY ?? resolved.invertY,
+        pixelsPerUnit: pixelsPerUnit ?? resolved.pixelsPerUnit,
+        originPx: originPx ?? resolved.originPx,
+        ...(opacity === undefined ? {} : { opacity }),
+        ...(visible === undefined ? {} : { visible }),
+        ...(order === undefined ? {} : { order }),
+    };
+}
+
 /** A value generation knows as a local cubemap's plan packs it (finite numbers, strings, booleans, lists and records of them). */
 function generationJson(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,

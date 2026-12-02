@@ -81,7 +81,10 @@ import { recordAt } from "./compiler/record-access.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
 import { handleCollectionLocation } from "./compiler/properties.js";
 import { splatContainerByLoader } from "./compiler/assets.js";
-import { PARTICLE_REGISTRATION_FEATURES } from "./compiler/intrinsics/particle.js";
+import {
+    PARTICLE_REGISTRATION_FEATURES,
+    PARTICLE_SPRITE2D_FEATURES,
+} from "./compiler/intrinsics/particle.js";
 import { isPbrMaterialValue } from "./compiler/values/model.js";
 import {
     PBR_LAYER_SETTERS,
@@ -3493,6 +3496,19 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     kind: "handle",
     handle: kind,
 });
+
+/** A frozen set's pure-2D binding, which the engine reach records and spells (`recordParticleSprite2D`). */
+const particleSprite2DRegistration: EngineOperation = {
+    features: [...PARTICLE_SPRITE2D_FEATURES],
+    parameters: [
+        handle("sprite-renderer"),
+        { kind: "absorbed" },
+        { kind: "absorbed" },
+    ],
+    required: 2,
+    spell: () => "",
+    synchronous: true,
+};
 
 /** A container loader's call over its scene and the asset path the reach prepared, by its row (`splatContainerByLoader`). */
 function splatContainerLoad(loader: string): EngineOperation {
@@ -7267,6 +7283,8 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    registerNodeParticleSet2D: particleSprite2DRegistration,
+    registerNodeParticleSet2DWithBlendModes: particleSprite2DRegistration,
     /** Its `.basis` file, transcoded at generation, is the engine reach's (`compressedTextureLoadCpp`). */
     loadBasisTexture2D: {
         features: ["texture:compressed"],
