@@ -1188,7 +1188,7 @@ class ProgramEmitter {
             return read.kind === "property" && this.engineTypeOf(read.object)
                 ? this.engine(expression.node, scope).taskTexture(
                       this.engineOperand(read.object, scope),
-                      read.node,
+                      read,
                   )
                 : undefined;
         };
@@ -1734,7 +1734,7 @@ class ProgramEmitter {
             object,
             value.target.name,
             this.engineOperand(value.value, scope),
-            value.node,
+            value,
             value.operator,
         );
     }
@@ -1774,7 +1774,7 @@ class ProgramEmitter {
             this.propertyObjectOperand(target.object, scope),
             target.name,
             { ...value, cpp: stored },
-            node,
+            expression,
             undefined,
         );
         return {
@@ -1862,7 +1862,7 @@ class ProgramEmitter {
             vector.name,
             value.target.name,
             this.engineOperand(value.value, scope),
-            value.node,
+            value,
             value.operator,
         );
     }
@@ -3060,7 +3060,7 @@ class ProgramEmitter {
             this.engine(entities.node, scope).meshWalkFill(
                 () => this.engineOperand(entities.object, scope),
                 () => this.expression(list, "value", scope),
-                entities.node,
+                entities,
             );
         if (filled) return [filled];
         return this.elementLoop(
@@ -3526,7 +3526,7 @@ class ProgramEmitter {
                                 scope,
                             ),
                             expression.name,
-                            node,
+                            expression,
                         ),
                         held(this.storage.representation(expression)),
                         node,
@@ -3566,7 +3566,7 @@ class ProgramEmitter {
                     undefined,
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
             case "object":
                 return this.objectLiteral(expression, scope);
@@ -4942,7 +4942,7 @@ class ProgramEmitter {
                     callee.name,
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
                 if (timer) return timer;
                 return this.intrinsicCall(
@@ -4951,7 +4951,7 @@ class ProgramEmitter {
                         this.receiverOperand(callee.receiver, scope),
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
             }
         }
@@ -5369,7 +5369,7 @@ class ProgramEmitter {
                                     handle: present,
                                 },
                                 link.name,
-                                node,
+                                link,
                             ),
                             stored,
                             node,
@@ -5539,7 +5539,7 @@ class ProgramEmitter {
                                     object(callee.receiver, callee.optional),
                                 link.arguments,
                                 scope,
-                                node,
+                                link,
                             ),
                         );
                     default:
@@ -5550,10 +5550,14 @@ class ProgramEmitter {
                 return this.spell(link, scope);
         }
     }
-    /** What an intrinsic's row spells with: conversions and refusals at `node`. */
+    /**
+     * What an intrinsic's row spells with: conversions and refusals at
+     * `node`, the reach's records of `call`, the intrinsic's call.
+     */
     private intrinsicSpelling(
         node: ts.Node,
         scope: Scope | undefined,
+        call?: IrExpression,
     ): IntrinsicSpelling {
         const engine = this.engineProgram?.facts.engineLocal;
         return {
@@ -5583,10 +5587,12 @@ class ProgramEmitter {
             realm: () => this.engineProgram?.facts.realm ?? false,
             markupQuery: () =>
                 this.engineProgram &&
-                this.engine(node, scope).markupQuery(node),
+                call &&
+                this.engine(node, scope).markupQuery(call),
             styleAttribute: () =>
                 this.engineProgram &&
-                this.engine(node, scope).styleAttribute(node),
+                call &&
+                this.engine(node, scope).styleAttribute(call),
             servedEventMethod: () =>
                 (this.servedEventCalls ??= servedEventMethodCalls(
                     this.program.functions,
@@ -5610,8 +5616,9 @@ class ProgramEmitter {
         name: string,
         args: readonly IrArgument[],
         scope: Scope,
-        node: ts.Node,
+        site: IrExpression,
     ): Spelled | undefined {
+        const node = site.node;
         const engineLocal = this.engineProgram?.facts.engineLocal;
         const cancel = CANCELS.get(name);
         const kind = cancel ?? SCHEDULERS.get(name);
@@ -5621,7 +5628,7 @@ class ProgramEmitter {
                 undefined,
                 args,
                 scope,
-                node,
+                site,
                 (call, spelling) => {
                     const [id] = call.arguments;
                     if (call.arguments.length !== 1 || id?.spread)
@@ -5648,7 +5655,7 @@ class ProgramEmitter {
                 undefined,
                 args,
                 scope,
-                node,
+                site,
                 (call, spelling) => {
                     const [callback] = call.arguments;
                     if (call.arguments.length !== 1 || callback?.spread)
@@ -5679,7 +5686,7 @@ class ProgramEmitter {
             undefined,
             args,
             scope,
-            node,
+            site,
             (call, spelling) => {
                 const operands = call.arguments;
                 if (
@@ -5747,9 +5754,10 @@ class ProgramEmitter {
         receiver: Operand | undefined,
         args: readonly IrArgument[],
         scope: Scope,
-        node: ts.Node,
+        site: IrExpression,
         speller = IR_INTRINSICS.get(name),
     ): Spelled {
+        const node = site.node;
         if (PROPERTY_READING_INTRINSICS.has(name))
             for (const argument of args)
                 this.dynamicReceiver(
@@ -5773,7 +5781,7 @@ class ProgramEmitter {
                   }
                 : spelled;
         });
-        const spelling = this.intrinsicSpelling(node, scope);
+        const spelling = this.intrinsicSpelling(node, scope, site);
         const intrinsic = (
             operand: Operand,
             cpp: string,
