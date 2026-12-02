@@ -6,6 +6,7 @@ import type {
 } from "./engine-reach.js";
 import { isPlainRecord } from "./engine-reach.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
+import { MEDIA_QUERY } from "../compiler/canvas.js";
 import {
     TEXT_LAYER_SCALARS,
     textDataExtentCpp,
@@ -210,7 +211,6 @@ import {
 } from "../compiler/intrinsics/ssao-options.js";
 import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
 import { holdsOnly, isNullable, nullability } from "../compiler/type-facts.js";
-import { hasEffects } from "./effects.js";
 
 /**
  * Engine emission: how the IR's engine operations, engine object
@@ -459,6 +459,12 @@ export interface EngineOperand {
     readonly renderTexture?: () => string | undefined;
     /** The operand as a `double`, converted from the form it is held in (a number a value holds, checked). */
     readonly asNumber?: () => string;
+    /**
+     * The operand as a `double` a spelling may read several times (an
+     * option several fields default to): one whose read runs code is bound
+     * once before the call; undefined where the call binds nothing.
+     */
+    readonly onceNumber?: () => string | undefined;
     /** A property read's engine object (`light.direction`'s light), spelled when asked; undefined for another operand. */
     readonly owner?: () => EngineOperand | undefined;
     /**
@@ -846,6 +852,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         `${ssaoRecordCpp("task", options.engine, object.cpp)}.normal`,
                     ),
                     value: true,
+                };
+            // A media query list's state, as the entry compiler reads it.
+            if (
+                object.handle === "worker-media-query" &&
+                (MEDIA_QUERY.reads as readonly string[]).includes(name)
+            )
+                return {
+                    cpp: MEDIA_QUERY.read(object.cpp, name),
+                    primitive: name === "matches" ? "boolean" : "string",
                 };
             // A physics viewer's scene, which the native viewer keeps.
             if (object.handle === "physics-viewer" && name === "scene")
@@ -1252,11 +1267,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? `${member} = ${number};`
                     : `{ const double text_previous = ${member}; ${member} = text_previous ${arithmetic(operator, node)} (${number}); }`;
             }
-            if (operator !== undefined)
-                return refuse(
-                    node,
-                    "A compound store to an engine property is not spelled yet.",
-                );
+            // A compound store to a number record field: its previous value
+            // read where it is, then stored again.
+            if (operator !== undefined) {
+                const location =
+                    object.handle &&
+                    fieldLocation(object.handle, name, object.cpp, options.engine);
+                return location &&
+                    object.handle &&
+                    fieldValueKind(object.handle, name) === "number"
+                    ? `${location} = ${location} ${arithmetic(operator, node)} (${spellArgument({ kind: "number", precision: "double" }, value, name)});`
+                    : refuse(
+                          node,
+                          "A compound store to an engine property is not spelled yet.",
+                      );
+            }
             // A texture's UV transform property, on its own record.
             const uv = options.storeSpellings.get(site);
             if (object.handle === "texture" && uv?.kind === "texture-uv")
@@ -1901,6 +1926,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 !transform ||
                 (object.handle !== "mesh" &&
                     object.handle !== "transform-node" &&
+                    object.handle !== "scene-node" &&
                     object.handle !== "splat-mesh") ||
                 !transform.components.some((each) => each === component)
             )
@@ -2895,10 +2921,14 @@ function optionSpellings(
         scalar !== undefined &&
         options.forms[scalar] === "number" &&
         holdsOnly(operand.expression.type, ["number"]) &&
-        operand.asNumber &&
         (options.required ?? []).every((name) => name === scalar)
     ) {
-        const number = operand.asNumber();
+        const number =
+            operand.onceNumber?.() ??
+            refuse(
+                node,
+                `${operation}'s ${scalar}, which runs code, is not spelled here.`,
+            );
         const cpp =
             parameter.precision === "float"
                 ? `static_cast<float>(${number})`
@@ -2906,8 +2936,9 @@ function optionSpellings(
         return (name) => (name === scalar ? cpp : undefined);
     }
     // An object literal some of whose number options only the run knows
-    // (a size a function's parameter gives): those read at run time, each
-    // once, where reading it runs no code; any other generation knows.
+    // (a size a function's parameter gives): those read at run time, one
+    // that runs code bound once before the call (`onceNumber`), as the
+    // builder may read it for several fields; any other generation knows.
     const fields =
         value === UNKNOWN_AT_GENERATION
             ? objectFields(operand.expression)
@@ -2922,9 +2953,8 @@ function optionSpellings(
         }
         const form = options.forms[name];
         const number =
-            (form === "number" || form === "float" || form === "double") &&
-            !hasEffects(field, true)
-                ? operand.field?.(name)?.asNumber?.()
+            form === "number" || form === "float" || form === "double"
+                ? operand.field?.(name)?.onceNumber?.()
                 : undefined;
         if (number === undefined)
             return refuse(

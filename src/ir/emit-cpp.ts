@@ -80,7 +80,11 @@ import type {
     IrUnaryOperator,
 } from "./model.js";
 import { classMethod } from "./model.js";
-import type { EngineReach, KeyedStore } from "./engine-reach.js";
+import {
+    containerLiteralEntity,
+    type EngineReach,
+    type KeyedStore,
+} from "./engine-reach.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
@@ -1381,6 +1385,32 @@ class ProgramEmitter {
                         "number",
                         expression.node,
                     );
+                },
+                // A number the spelling may read several times: an operand
+                // whose read runs code bound once, before the call, where
+                // the call binds.
+                onceNumber: () => {
+                    const spelled = spelledValue();
+                    const number = this.convert(
+                        spelled.cpp,
+                        spelled.held,
+                        "number",
+                        expression.node,
+                    );
+                    if (
+                        !hasEffects(expression, this.accessorsDefined) ||
+                        bindings?.some(
+                            (binding) => binding.expression === expression,
+                        )
+                    )
+                        return number;
+                    if (!bindings) return undefined;
+                    const bound = this.temporary();
+                    bindings.push({
+                        expression,
+                        statements: [`const double ${bound} = ${number};`],
+                    });
+                    return bound;
                 },
                 color4: () => {
                     const read = unview(expression);
@@ -3566,6 +3596,15 @@ class ProgramEmitter {
         target: Held | undefined,
         scope: Scope,
     ): string {
+        // The pin's container of one entity held as an asset container: the
+        // asset the native runtime holds the cloned hierarchy as
+        // (`containerLiteralEntity`).
+        const entity =
+            target && handleOf(target) === "asset"
+                ? containerLiteralEntity(expression)
+                : undefined;
+        if (entity)
+            return `bbl::cloned_asset_container(${this.expression(entity, "handle:scene-node", scope)})`;
         const spelled = this.spell(expression, scope);
         return target
             ? this.convert(spelled.cpp, spelled.held, target, expression.node)
@@ -5773,6 +5812,34 @@ class ProgramEmitter {
                         ),
                     );
                 }
+                // A lane of a vector of an engine object that may be absent
+                // (`body?.position.y`): the engine's read of the present
+                // one's lane.
+                const vector = unview(link.object);
+                const owner =
+                    !link.optional &&
+                    vector.kind === "property" &&
+                    vector.optional
+                        ? this.presentEngineTypeOf(vector.object)
+                        : undefined;
+                if (owner && vector.kind === "property") {
+                    const holder = object(vector.object, true);
+                    const lane = this.engine(node, scope).vectorComponentRead(
+                        {
+                            cpp: this.convert(
+                                holder.cpp,
+                                holder.held,
+                                `handle:${owner}`,
+                                node,
+                            ),
+                            expression: vector.object,
+                            handle: owner,
+                        },
+                        vector.name,
+                        link.name,
+                    );
+                    if (lane) return as(this.engineResult(lane, stored, node));
+                }
                 this.dynamicReceiver(link.object, "An optional read", node);
                 return as(
                     this.propertyRead(
@@ -5982,6 +6049,13 @@ class ProgramEmitter {
             number: (operand) => this.numeric(operand, node),
             refuse: (message) => refuse(node, message),
             realm: () => this.engineProgram?.facts.realm ?? false,
+            receiverInterface: () => {
+                const receiver =
+                    call?.kind === "call" && call.callee.kind === "intrinsic"
+                        ? call.callee.receiver
+                        : undefined;
+                return receiver && libraryName(receiver.type.getSymbol());
+            },
             surfaceClientBox: () => {
                 const facts = this.engineProgram?.facts;
                 const receiver =

@@ -2107,10 +2107,12 @@ function compileSetThinInstanceMatrix(
     );
     return {
         kind: "void",
-        cpp:
-            `bbl::set_thin_instance_matrix(` +
-            `${context.requireEngine(mesh, call)}, ${mesh.cpp}, ` +
-            `${index}, ${matrix})`,
+        cpp: THIN_INSTANCE_UPDATES.matrixCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+            index,
+            matrix,
+        ),
     };
 }
 

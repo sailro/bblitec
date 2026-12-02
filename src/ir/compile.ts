@@ -459,8 +459,8 @@ function engineOriginated(
                 options.location.documentUrl,
             ) ?? engine(() => emission.read(object, name, site)),
         remove: (object, name) => uiElementDelete(object, name, documentEngine),
-        write: (object, name, value, site, operator) =>
-            uiElementWrite({
+        write: (object, name, value, site, operator) => {
+            const written = uiElementWrite({
                 object,
                 name,
                 value,
@@ -476,8 +476,11 @@ function engineOriginated(
                 realm: options.realm,
                 node: site.node,
                 compound: operator !== undefined,
-            }) ||
-            engine(() => emission.write(object, name, value, site, operator)),
+            });
+            return written === false
+                ? engine(() => emission.write(object, name, value, site, operator))
+                : written;
+        },
         vectorComponentRead: (object, vector, component) =>
             engine(() =>
                 emission.vectorComponentRead(object, vector, component),
