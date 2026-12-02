@@ -1886,8 +1886,8 @@ class ProgramEmitter {
         const particle =
             value.kind === "assign" &&
             this.engineProgram &&
-            this.engine(value.node, scope).nativeParticleStore(value, () =>
-                this.engineOperand(value.value, scope),
+            this.engine(value.node, scope).nativeParticleStore(value, (operand) =>
+                this.engineOperand(operand ?? value.value, scope),
             );
         if (particle) return particle;
         // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
@@ -3848,6 +3848,18 @@ class ProgramEmitter {
                     return refuse(
                         node,
                         "An optional link outside its optional chain is not spelled.",
+                    );
+                // A read the engine reach spelled whole, its object unread.
+                const whole =
+                    this.engineProgram &&
+                    this.engine(node, scope).wholeRead(expression, () =>
+                        this.engineOperand(expression.index, scope),
+                    );
+                if (whole)
+                    return this.engineResult(
+                        whole,
+                        held(this.storage.representation(expression)),
+                        node,
                     );
                 this.dynamicReceiver(
                     expression.object,

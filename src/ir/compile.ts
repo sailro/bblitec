@@ -509,7 +509,8 @@ function engineOriginated(
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         nativeParticleStore: (site, value) =>
             engine(() => emission.nativeParticleStore(site, value)),
-        wholeRead: (site) => engine(() => emission.wholeRead(site)),
+        wholeRead: (site, index) =>
+            engine(() => emission.wholeRead(site, index)),
         valueMethod: (object, method, args, node) =>
             engine(() => emission.valueMethod(object, method, args, node)),
         partsTexture: (part, node) =>

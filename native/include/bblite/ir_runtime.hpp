@@ -12,6 +12,7 @@
 
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
+#include <bblite/features/has_node_particles.hpp>
 #include <bblite/js_bigint.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_json.hpp>
@@ -968,6 +969,13 @@ template <std::size_t N>
 [[nodiscard]] Value nullable_tuple(const js::Nullable<js::Tuple<N>>& value) {
     return value.has_value() ? tuple_value(*value) : Value(Null{});
 }
+
+#if BBLITE_HAS_NODE_PARTICLES
+/** A native number a helper may not have (a frozen particle column past its end): undefined, or the number. */
+[[nodiscard]] inline Value optional_number(const js::Nullable<double>& value) {
+    return value.has_value() ? Value(*value) : Value();
+}
+#endif
 
 /**
  * A native list of numbers a helper may not have (`material_color`'s, a
