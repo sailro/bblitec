@@ -271,6 +271,7 @@ import {
     RENDER_TASK_MESH_REFRESH,
     SURFACE_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
+    TYPED_ARRAY_ELEMENTS,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -376,12 +377,21 @@ import {
 } from "../compiler/intrinsics/asset.js";
 import {
     NATIVE_NODE_PARTICLES,
+    requireParticleBakeWritable,
+    observeFrozenParticleColumn,
+    observeFrozenParticleCount,
     PARTICLE_ALIVE_GUARD,
     particleAliveGuardApplies,
     recordParticleAliveGuard,
     recordParticleBufferWrite,
     recordParticleSystemPush,
 } from "../compiler/particle-buffer.js";
+import {
+    frozenParticleSheetFields,
+    PARTICLE_SHEET_INDICES,
+    PARTICLE_SHEET_SIZES,
+    recordFrozenParticleSheet,
+} from "../compiler/particle-sheet.js";
 import {
     UNIFORM_EFFECT,
     uniformEffectManifest,
@@ -479,7 +489,10 @@ import {
     geometryTaskTexture,
     type TaskTexture,
 } from "../compiler/intrinsics/geometry-task-options.js";
-import { pinnedEnumMemberNamed } from "../compiler/option-helpers.js";
+import {
+    pinnedEnumMemberNamed,
+    STATIC_NUMBER_REFUSAL,
+} from "../compiler/option-helpers.js";
 import { reachThinInstanceGpuCulling } from "../compiler/intrinsics/mesh.js";
 import {
     effectBindingKeyCpp,
@@ -668,9 +681,11 @@ import {
 import { definesAccessors, hasEffects } from "./effects.js";
 import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import { INTRINSIC_FEATURES, intrinsicCallFeatures } from "./intrinsics.js";
-import type {
-    NodeParticleCamera,
-    NodeParticleGraphSource,
+import {
+    nodeParticleColumnWidths,
+    type NodeParticleCamera,
+    type NodeParticleColumn,
+    type NodeParticleGraphSource,
 } from "../pinned-node-particle.js";
 import {
     PARTICLE_BUILD_OPTIONS,
@@ -1090,6 +1105,12 @@ type Reached =
           readonly set: number;
           readonly system: number;
       }
+    /** A system's `buffer`: the frozen columns of that set and system. */
+    | {
+          readonly kind: "particle-buffer";
+          readonly set: number;
+          readonly system: number;
+      }
     /** A physics debug viewer: its line material's variant (`reachPhysicsViewerMaterialProgram`) and its scene. */
     | {
           readonly kind: "physics-viewer";
@@ -1209,6 +1230,29 @@ export type StoreSpelling =
           readonly system: number;
           readonly column: string;
           readonly index: number;
+      }
+    /** A frozen system's live count or capacity, read whole (`FROZEN_PARTICLE_READS.countCpp`). */
+    | {
+          readonly kind: "particle-frozen-count";
+          readonly set: number;
+          readonly system: number;
+          readonly field: "alive" | "capacity";
+      }
+    /** A frozen system's column element, its index read at run time (`FROZEN_PARTICLE_READS.columnCpp`). */
+    | {
+          readonly kind: "particle-frozen-column";
+          readonly set: number;
+          readonly system: number;
+          readonly column: string;
+      }
+    /** A frozen system's sprite sheet the run stores (`frozenParticleSheetCpp`), its cell indices `indices`. */
+    | {
+          readonly kind: "particle-sheet";
+          readonly set: number;
+          readonly system: number;
+          readonly width: number;
+          readonly height: number;
+          readonly indices: IrExpression;
       }
     /** A live pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
     | {
@@ -1830,16 +1874,68 @@ function reachOnce(
         return true;
     };
     /**
-     * `bridge.system.buffer.alive` on a live binding's bridge, wherever it
-     * runs: the simulated count the generated registrar keeps
-     * (`particleSprite2DAliveCpp`), read whole, its bridge read at
-     * generation alone. Whether the read is one.
+     * A particle buffer's read the run performs, wherever it runs, read
+     * whole off what generation alone holds: a frozen system's live count
+     * or capacity (`observeFrozenParticleCount`) or a column's element
+     * (`observeFrozenParticleColumn`), its index read at run time; or
+     * `bridge.system.buffer.alive` on a live binding's bridge, the
+     * simulated count the generated registrar keeps
+     * (`particleSprite2DAliveCpp`). Whether the read is one.
      */
-    const particle2DAliveRead = (
+    const particleBufferRead = (
         read: IrExpression,
         reachedOwner: (owner: IrExpression) => Reached | undefined,
     ): boolean => {
-        if (read.kind !== "property" || read.name !== "alive") return false;
+        const column =
+            read.kind === "element" ? unview(read.object) : undefined;
+        const columnBuffer =
+            column?.kind === "property" &&
+            Object.hasOwn(nodeParticleColumnWidths, column.name)
+                ? reachedOwner(column.object)
+                : undefined;
+        if (
+            read.kind === "element" &&
+            column?.kind === "property" &&
+            columnBuffer?.kind === "particle-buffer" &&
+            !sceneManifest.reachedNodeParticles.sets[columnBuffer.set]?.native
+        ) {
+            const owner = { set: columnBuffer.set, system: columnBuffer.system };
+            observeFrozenParticleColumn(
+                particleBake,
+                owner,
+                column.name as NodeParticleColumn,
+                read.node,
+            );
+            reachedOwner(read.index);
+            runtimeConsumed.add(read.object);
+            storeSpellings.set(read, {
+                kind: "particle-frozen-column",
+                ...owner,
+                column: column.name,
+            });
+            return true;
+        }
+        if (
+            read.kind !== "property" ||
+            (read.name !== "alive" && read.name !== "capacity")
+        )
+            return false;
+        const counted = reachedOwner(read.object);
+        if (
+            counted?.kind === "particle-buffer" &&
+            !sceneManifest.reachedNodeParticles.sets[counted.set]?.native
+        ) {
+            const owner = { set: counted.set, system: counted.system };
+            observeFrozenParticleCount(particleBake, owner, read.name, read.node);
+            runtimeConsumed.add(read.object);
+            storeSpellings.set(read, {
+                kind: "particle-frozen-count",
+                ...owner,
+                field: read.name,
+            });
+            return true;
+        }
+        if (read.name !== "alive") return false;
         const buffer = unview(read.object);
         if (buffer.kind !== "property" || buffer.name !== "buffer") return false;
         const system = unview(buffer.object);
@@ -1864,6 +1960,7 @@ function reachOnce(
         reached?.kind === "particle-graph" ||
         reached?.kind === "particle-set" ||
         reached?.kind === "particle-system" ||
+        reached?.kind === "particle-buffer" ||
         reached?.kind === "animation-clip" ||
         reached?.kind === "text-font" ||
         reached?.kind === "node-block-loader" ||
@@ -5736,22 +5833,34 @@ function reachOnce(
                         call.node,
                         `${name} takes a set a node-particle build made.`,
                     );
+                const { options, runtimeOrigin } = sprite2dKnownOptions(
+                    argument(call, 2),
+                );
                 const { request, live } = recordParticleSprite2D(
                     particleBake,
                     set.set,
                     name === "registerNodeParticleSet2DWithBlendModes",
-                    sprite2dKnownOptions(argument(call, 2)),
+                    options,
                     call.node,
                 );
                 // A live set draws from the seeded JS generator, natively.
                 if (live) jsRandomReached = true;
-                preparedCalls.set(call, (engine, operands) =>
-                    particleSprite2DCpp(
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const lanes = runtimeOrigin
+                        ? (at(2).field?.("originPx")?.lanes?.(2) ??
+                          refuse(
+                              call.node,
+                              "A pure-2D binding's run-time originPx is spelled as a pair.",
+                          ))
+                        : undefined;
+                    return particleSprite2DCpp(
                         engine,
-                        spelledOperand(call, name, operands)(0).cpp,
+                        at(0).cpp,
                         request,
-                    ),
-                );
+                        lanes && [lanes[0]!, lanes[1]!],
+                    );
+                });
                 return { kind: "particle-2d-binding", request, live };
             }
             case "createParticleBillboard": {
@@ -9355,6 +9464,65 @@ function reachOnce(
         storeSpellings.set(store, { kind: "random-override", restore });
         nativeParticleStores.add(store);
     };
+    /**
+     * `system._spriteSheet = { cellWidth, cellHeight, cellIndex, update }`
+     * (\`frozenParticleSheetFields\`): static cell sizes, and cell indices
+     * the run shares with the frozen buffer, stored at run time.
+     */
+    const particleSheetStore = (
+        owner: { set: number; system: number },
+        assign: IrExpression & { kind: "assign" },
+    ): void => {
+        const node = assign.node;
+        if (!ts.isBinaryExpression(node))
+            return refuse(node, "A frozen particle sprite sheet takes a plain assignment.");
+        requireParticleBakeWritable(particleBake, owner, node);
+        const fields = frozenParticleSheetFields(
+            {
+                unwrap: unwrapExpression,
+                checker,
+                fail: (at, message) => refuse(at, message),
+            },
+            node,
+        );
+        const literal = unview(assign.value);
+        const field = (name: string): IrExpression =>
+            literal.kind === "object"
+                ? (literal.fields[
+                      literal.layout.fields.findIndex(
+                          (each) => each.name === name,
+                      )
+                  ] ?? refuse(node, `A frozen particle sprite sheet requires '${name}'.`))
+                : refuse(
+                      node,
+                      "A frozen particle sprite sheet is supplied as an object literal; replacing fields through a sheet-object alias is not lowered.",
+                  );
+        const size = (name: keyof typeof PARTICLE_SHEET_SIZES, at: ts.Expression): number => {
+            const value = generationValue(field(name));
+            return typeof value === "number"
+                ? value
+                : refuse(at, STATIC_NUMBER_REFUSAL(PARTICLE_SHEET_SIZES[name]));
+        };
+        const width = size("cellWidth", fields.cellWidth);
+        const height = size("cellHeight", fields.cellHeight);
+        const indices = field("cellIndex");
+        if (
+            checker.getNonNullableType(indices.type).symbol?.name !==
+            TYPED_ARRAY_ELEMENTS.u16.pinned
+        )
+            return refuse(fields.cellIndex, PARTICLE_SHEET_INDICES);
+        recordFrozenParticleSheet(particleBake, owner, node);
+        expression(indices);
+        storeSpellings.set(assign, {
+            kind: "particle-sheet",
+            ...owner,
+            width,
+            height,
+            indices,
+        });
+        nativeParticleStores.add(assign);
+        runtimeConsumed.add(assign.target.kind === "property" ? assign.target.object : assign.value);
+    };
     const particleSystemStore = (
         owner: Reached & { kind: "particle-system" },
         name: string,
@@ -9399,6 +9567,7 @@ function reachOnce(
                 stored?.kind === "texture" ? stored.pixels : undefined,
                 assign.node,
             );
+        else if (name === "_spriteSheet") particleSheetStore(target, assign);
         else
             refuse(
                 assign.node,
@@ -9675,6 +9844,12 @@ function reachOnce(
                       }
                     : owner?.kind === "particle-set" && name === "systems"
                       ? { kind: "particle-systems", set: owner.set }
+                      : owner?.kind === "particle-system" && name === "buffer"
+                        ? {
+                              kind: "particle-buffer",
+                              set: owner.set,
+                              system: owner.system,
+                          }
                       : owner?.kind === "particle-2d-binding" &&
                           owner.live &&
                           name === "bridges"
@@ -10747,7 +10922,7 @@ function reachOnce(
             case "this":
                 return thisInstance(value);
             case "property": {
-                if (particle2DAliveRead(value, expression)) return undefined;
+                if (particleBufferRead(value, expression)) return undefined;
                 const owner = expression(value.object);
                 ssaoRead(owner, value, value.name);
                 // Only an SSAO task publishes temporal settings, which
@@ -11128,6 +11303,7 @@ function reachOnce(
                 return record;
             }
             case "element": {
+                if (particleBufferRead(value, expression)) return undefined;
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
                 if (typeof index !== "number") reachUnordered(value.index);
@@ -12090,17 +12266,13 @@ function reachOnce(
             );
         return exclusive;
     };
-    /** The frozen system a `<system>.buffer` read names. */
+    /** The frozen system a `<system>.buffer` read, or a local holding one, names. */
     const particleBufferOwner = (
         buffer: IrExpression,
     ): { set: number; system: number } | undefined => {
-        const read = unview(buffer);
-        const system =
-            read.kind === "property" && read.name === "buffer"
-                ? boundValue(read.object)
-                : undefined;
-        return system?.kind === "particle-system"
-            ? { set: system.set, system: system.system }
+        const reached = boundValue(buffer);
+        return reached?.kind === "particle-buffer"
+            ? { set: reached.set, system: reached.system }
             : undefined;
     };
     /**
@@ -12962,7 +13134,7 @@ function reachOnce(
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
             if (value.kind === "assign") particle2DOriginStore(value, runtimeValue);
-            particle2DAliveRead(value, runtimeValue);
+            particleBufferRead(value, runtimeValue);
             reachMemberFeature(value);
             assetRootWrite(value, false);
             if (value.kind === "property" && value.name === "entities")
@@ -16242,14 +16414,38 @@ function animationDocument(
 /** An object literal's value generation knows. */
 /**
  * A pure-2D binding's options as generation knows them (`SPRITE2D_OPTIONS`),
- * over the pin's defaults; an origin the run computes refuses.
+ * over the pin's defaults; `runtimeOrigin` where a literal's `originPx`
+ * is a pair the run computes, which the binding then takes at run time
+ * (`particleSprite2DCpp`) as the entry compiler's `sprite2dOptions` does.
  */
-function sprite2dKnownOptions(
-    options: IrExpression | undefined,
-): ParticleSprite2DOptions {
+function sprite2dKnownOptions(options: IrExpression | undefined): {
+    readonly options: ParticleSprite2DOptions;
+    readonly runtimeOrigin: boolean;
+} {
     const resolved: ParticleSprite2DOptions = sprite2dDefaults();
-    if (!options) return resolved;
-    const known = generationValue(options);
+    if (!options) return { options: resolved, runtimeOrigin: false };
+    const literal = unview(options);
+    const originField =
+        literal.kind === "object"
+            ? literal.layout.fields.findIndex((each) => each.name === "originPx")
+            : -1;
+    const runtimeOrigin =
+        literal.kind === "object" &&
+        originField >= 0 &&
+        generationValue(literal.fields[originField]!) === UNKNOWN_AT_GENERATION;
+    // The fields generation knows, the run's origin left out.
+    let known = generationValue(options);
+    if (literal.kind === "object" && runtimeOrigin) {
+        const fields: { [key: string]: GenerationValue } = {};
+        let unknown = false;
+        for (const [index, each] of literal.layout.fields.entries()) {
+            if (index === originField) continue;
+            const value = generationValue(literal.fields[index]!);
+            if (value === UNKNOWN_AT_GENERATION) unknown = true;
+            else fields[each.name] = value;
+        }
+        known = unknown ? UNKNOWN_AT_GENERATION : fields;
+    }
     const fail = (message: string): never => refuse(options.node, message);
     const record = (
         value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
@@ -16292,13 +16488,16 @@ function sprite2dKnownOptions(
     const visible = typed(layer["visible"], isBoolean, "layer visible");
     const order = typed(layer["order"], isNumber, "layer order");
     return {
-        autoStart: autoStart ?? resolved.autoStart,
-        invertY: invertY ?? resolved.invertY,
-        pixelsPerUnit: pixelsPerUnit ?? resolved.pixelsPerUnit,
-        originPx: originPx ?? resolved.originPx,
-        ...(opacity === undefined ? {} : { opacity }),
-        ...(visible === undefined ? {} : { visible }),
-        ...(order === undefined ? {} : { order }),
+        options: {
+            autoStart: autoStart ?? resolved.autoStart,
+            invertY: invertY ?? resolved.invertY,
+            pixelsPerUnit: pixelsPerUnit ?? resolved.pixelsPerUnit,
+            originPx: originPx ?? resolved.originPx,
+            ...(opacity === undefined ? {} : { opacity }),
+            ...(visible === undefined ? {} : { visible }),
+            ...(order === undefined ? {} : { order }),
+        },
+        runtimeOrigin,
     };
 }
 

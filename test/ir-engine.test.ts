@@ -19,6 +19,8 @@ import { SHOWN_BODY_DISCARDED_REFUSAL } from "../src/compiler/physics-viewer-mat
 import { projectCompileResult } from "../src/compiler/compile-result.js";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
+import { LoweringContext } from "../src/lowering/context.js";
+import { NodeParticleLowerer } from "../src/lowering/node-particle-lowerer.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
     optionalNativeFixtureTools,
@@ -772,6 +774,7 @@ async function main(): Promise<void> {
     canvas.height = canvas.width / 2;
     canvas.dataset.box = String(canvas.clientWidth + boxHeight(canvas));
     canvas.dataset.ready = "true";
+    console.log(canvas.dataset.box);
 }
 
 main().catch(console.error);
@@ -5308,6 +5311,36 @@ main().catch(console.error);
         () => compileIrSource(source(""), { fileName: "gpu-timings-page.ts" }),
         /getRenderTaskGpuTimings outside an application realm is not reached/,
     );
+});
+
+test("erases a realm program's canvas dataset writes it never reads back, its ready gate kept", () => {
+    const source = (read: string) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, onBeforeRender, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    await registerScene(scene);
+    const configure = async (): Promise<void> => {
+        await setRenderTaskGpuTimingEnabled(engine, true);
+        canvas.dataset.timingOn = String(getRenderTaskGpuTimings(engine).enabled);
+        canvas.dataset.ready = "true";
+    };
+    let started = false;
+    onBeforeRender(scene, () => {
+        if (started) return;
+        started = true;
+        void configure().catch(console.error);
+    });
+    await startEngine(engine);${read}
+}
+main().catch(console.error);
+`;
+    const erased = compileIrSource(source(""), { fileName: "realm-dataset.ts" }).cpp;
+    assert.doesNotMatch(erased, /timingOn|timing-on|get_render_task_gpu_timings/);
+    assert.match(erased, /ready/);
+    // Read back, the realm's dataset keeps every write.
+    const kept = compileIrSource(source(`\n    console.log(canvas.dataset.timingOn);`), { fileName: "realm-dataset-read.ts" }).cpp;
+    assert.match(kept, /timing-on|timingOn/);
 });
 
 test("runs an async helper awaiting an engine operation from a frame callback and a listener", (t) => {
@@ -10273,6 +10306,77 @@ main().catch(console.error);
     assert.match(cpp, /bbl::js::seed_random\(1u\);/);
     assert.doesNotMatch(cpp, /bridges|originPx/);
     assert.equal(manifest.adaptations.some((each) => each.id === "deterministic-seeded-random"), true);
+});
+
+test("writes a frozen buffer through an alias local, sizes a sprite sheet by its capacity and binds it in 2D at a run-time origin", (t) => {
+    const { cpp, manifest, nodeParticles } = compileIrSource(
+        `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2D, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const buildScene = createSceneContext(engine);
+    const set = await buildNodeParticleSet(engine, buildScene, parseNodeParticleSource(GRAPH));
+    const system = set.systems[0]!;
+    startParticleSystem(system);
+    animateParticleSystem(system, 1);
+    system.updateSpeed = 0;
+    const buffer = system.buffer;
+    if (buffer.alive === 0) {
+        throw new Error("no live particle");
+    }
+    const originPx: [number, number] = [canvas.width * 0.5, canvas.height * 0.72];
+    buffer.posX[0] = originPx[0] / 220;
+    buffer.size[0] = 0.25;
+    const cellIndex = new Uint16Array(buffer.capacity);
+    cellIndex[0] = 1;
+    system._spriteSheet = { cellWidth: 64, cellHeight: 64, cellIndex, update: () => undefined };
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerNodeParticleSet2D(renderer, set, { autoStart: false, pixelsPerUnit: 220, originPx });
+    renderer._beforeUpdate.push(() => {
+        console.log(system.buffer.alive, system.buffer.age[0] ?? 0);
+    });
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "node-particles-frozen-sheet.ts" },
+    );
+    // The alias is generation's: the run writes the column it names, by set and system.
+    assert.doesNotMatch(cpp, /\bv_buffer\b/);
+    assert.match(cpp, /bbl::upstream::write_node_particle_column\(0, 0, "posX", 0, /);
+    // The guard is the bake's; a column after a run-time one is the run's too.
+    assert.doesNotMatch(cpp, /no live particle/);
+    assert.match(cpp, /bbl::upstream::write_node_particle_column\(0, 0, "size", 0, 0\.25\);/);
+    assert.match(cpp, /bbl::upstream::node_particle_frozen_capacity\(0, 0\)/);
+    assert.match(cpp, /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::uint16_t>\(/);
+    assert.match(cpp, /bbl::upstream::register_node_particle_set_2d\([^;]*, 0, std::array<double, 2>\{/);
+    // The listener's reads: the frozen count and a column's element, absent past its end.
+    assert.match(cpp, /bbl::upstream::node_particle_frozen_alive\(0, 0\)/);
+    assert.match(cpp, /bbl::ir::optional_number\(bbl::upstream::node_particle_frozen_column\(0, 0, "age", /);
+    assert.deepEqual(
+        nodeParticles?.buffers.map(({ set, system, sheet, observed, columns }) => ({ set, system, sheet, observed, columns })),
+        [{ set: 0, system: 0, sheet: true, observed: true, columns: ["age"] }],
+    );
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/frozen-sheet");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        // The frozen-set declarations the 2D request reaches, no bake needed for their header.
+        const lowered = new NodeParticleLowerer(new LoweringContext()).lower(
+            [],
+            [{ systems: [{ set: 0, system: 0 }], exact: false, autoStart: false, pixelsPerUnit: 220, originPx: [0, 0], invertY: true, retainFrozen: true }],
+            [],
+        );
+        writeFileSync(resolve(output, "upstream/include/bblite/upstream/node_particles.hpp"), lowered.header);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // The column read's helper is the node-particle feature's (`BBLITE_HAS_NODE_PARTICLES`).
+        assert.ok(manifest.features.includes("particle:node"));
+        runNativeFixtureCompiler(tools, ["/Zs", "/DBBLITE_HAS_NODE_PARTICLES=1", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
