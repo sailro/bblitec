@@ -325,8 +325,10 @@ export function engineStage(
     foldShaderSources(program);
     liftShaderSourceBuilders(program, checker);
     foldModuleRelativeAssets(program, checker);
-    // The folds replaced initializers: what follows reads the folded ones.
+    // The folds replaced initializers and arguments: what follows reads
+    // the folded ones.
     recordLocalInitializers(program);
+    recordParameterArguments(program, checker);
     foldQueries(program);
     eraseUnreadHandleExpandos(program, checker);
     pruneSettledBranches(program);

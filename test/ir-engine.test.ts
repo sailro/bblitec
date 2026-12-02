@@ -21,9 +21,11 @@ import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
+    HEADLESS_REALM_FLAGS,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
+import { featureMacros, featureMacroValue } from "../src/feature-macros.js";
 import {
     DEFAULT_UPSTREAM_EMIT_OPTIONS,
     emitUpstreamGenerated,
@@ -6697,7 +6699,11 @@ main().catch(console.error);
 `,
         { fileName: "runtime-box.ts" },
     );
-    assert.match(cpp, /bbl::create_box\([^;]*random/);
+    // The run's size, which runs code, bound once for the three extents.
+    assert.match(
+        cpp,
+        /\[&\]\(\) \{ const double (\w+) = \(static_cast<double>\(bbl::js::random_js\(\)\) \+ 1\.0\); return bbl::create_box\([^;]*bbl::BoxOptions\{static_cast<float>\(\1\), static_cast<float>\(\1\), static_cast<float>\(\1\)\}\)/,
+    );
 });
 
 test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
@@ -15253,4 +15259,229 @@ main().catch(console.error);
         writeFileSync(file, cpp);
         runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("plays Web Audio through the Lite audio engine in a realm: packaged clips fetched and decoded, a graph of gains and looping sources, its parameters written each frame", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createAudioEngineAsync, createEngine, createSceneContext, createSoundSourceAsync, onBeforeRender, registerScene, startEngine, unlockAudioEngineAsync, type AudioEngine } from "babylon-lite";
+import { demoAssetUrl } from "./demo-asset-url.js";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+interface Urls { engine: string; impact: string }
+async function decode(ctx: BaseAudioContext, url: string): Promise<AudioBuffer | null> {
+    try {
+        const res = await fetch(url);
+        if (!res.ok) {
+            return null;
+        }
+        return await ctx.decodeAudioData(await res.arrayBuffer());
+    } catch {
+        return null;
+    }
+}
+class Sounds {
+    private readonly _engine: AudioEngine | null;
+    private readonly _ctx: BaseAudioContext | null;
+    private readonly _master: GainNode | null;
+    private readonly _engineBuf: AudioBuffer | null;
+    private readonly _impactBuf: AudioBuffer | null;
+    private _gain: GainNode | null = null;
+    private _src: AudioBufferSourceNode | null = null;
+    private _started = false;
+    private constructor(engine: AudioEngine | null, ctx: BaseAudioContext | null, master: GainNode | null, engineBuf: AudioBuffer | null, impactBuf: AudioBuffer | null) {
+        this._engine = engine;
+        this._ctx = ctx;
+        this._master = master;
+        this._engineBuf = engineBuf;
+        this._impactBuf = impactBuf;
+    }
+    static async create(urls: Urls): Promise<Sounds> {
+        try {
+            const engine = await createAudioEngineAsync();
+            const ctx = engine.audioContext;
+            const master = ctx.createGain();
+            master.gain.value = 0.5;
+            await createSoundSourceAsync(engine, master);
+            const [engineBuf, impactBuf] = await Promise.all([decode(ctx, urls.engine), decode(ctx, urls.impact)]);
+            return new Sounds(engine, ctx, master, engineBuf, impactBuf);
+        } catch {
+            return new Sounds(null, null, null, null, null);
+        }
+    }
+    start(): void {
+        if (this._started || !this._engine || !this._ctx || !this._master || !this._engineBuf) {
+            return;
+        }
+        this._started = true;
+        void unlockAudioEngineAsync(this._engine);
+        const src = this._ctx.createBufferSource();
+        src.buffer = this._engineBuf;
+        src.loop = true;
+        const gain = this._ctx.createGain();
+        gain.gain.value = 0;
+        src.connect(gain).connect(this._master);
+        src.start();
+        this._src = src;
+        this._gain = gain;
+    }
+    update(level: number, pitch: number): void {
+        if (this._gain) {
+            this._gain.gain.value = level;
+        }
+        if (this._src) {
+            this._src.playbackRate.value = pitch;
+        }
+    }
+    impact(): void {
+        if (!this._started || !this._ctx || !this._master || !this._impactBuf) {
+            return;
+        }
+        if (this._src) {
+            try {
+                this._src.stop();
+            } catch {
+                // already stopped
+            }
+        }
+        const src = this._ctx.createBufferSource();
+        src.buffer = this._impactBuf;
+        const gain = this._ctx.createGain();
+        src.connect(gain).connect(this._master);
+        src.onended = (): void => {
+            src.disconnect();
+            gain.disconnect();
+        };
+        src.start();
+    }
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const sounds = await Sounds.create({
+        engine: demoAssetUrl("./racer/audio/engine.ogg", import.meta.url),
+        impact: demoAssetUrl("./racer/audio/impact.ogg", import.meta.url),
+    });
+    window.addEventListener("keydown", (event) => {
+        if (event.key === " ") sounds.impact();
+        else sounds.start();
+    });
+    const scene = createSceneContext(engine);
+    onBeforeRender(scene, (deltaMs: number) => sounds.update(deltaMs / 1000, 1.5));
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/demos",
+                        "audio-graph.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /bbl::create_audio_engine_async\(/,
+        /bbl::create_sound_source_async\(/,
+        /bbl::pal::audio_resume\(/,
+        /bbl::pal::fetch_packaged\([^;]*std::array<bbl::pal::PackagedFetchEntry, 2>/,
+        /bbl::pal::audio_decode_async\(/,
+        /bbl::pal::audio_create_gain\(/,
+        /bbl::pal::audio_create_buffer_source\(/,
+        /bbl::pal::audio_set_buffer\(/,
+        /bbl::pal::audio_set_loop\(/,
+        /bbl::pal::audio_connect\(/,
+        /bbl::pal::audio_node_start\(/,
+        /bbl::pal::audio_node_stop\(/,
+        /bbl::pal::audio_param_set_value\(/,
+        /bbl::pal::audio_set_ended_handler\(/,
+        /bbl::pal::audio_disconnect\(/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of [
+        "audio:pinned-engine",
+        "audio:buffer-source",
+        "audio:decode-ogg",
+        "platform:packaged-fetch",
+    ])
+        assert.ok(manifest.features.includes(feature), feature);
+    // Only the decoder of the fetched clips' bytes.
+    assert.ok(!manifest.features.includes("audio:decode-mp3"));
+    assert.deepEqual(manifest.audioLibraryRoots, [
+        "createAudioEngineAsync",
+        "createSoundSourceAsync",
+    ]);
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/audio-graph");
+        mkdirSync(output, { recursive: true });
+        // The audio family's roots join the library header, as the CLI passes them.
+        emitUpstreamGenerated(output, manifest.features, {
+            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+            audioLibraryRoots: manifest.audioLibraryRoots ?? [],
+        });
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        // A realm program, built with the macros its features turn on.
+        const macros = featureMacros
+            .filter((row) => featureMacroValue(row, { features: manifest.features, imageCodecs: [] }))
+            .map((row) => `/D${row.macro}=1`);
+        runNativeFixtureCompiler(tools, [
+            ...new Set([...HEADLESS_REALM_FLAGS, ...macros]),
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("reads the window's size and a canvas's tabIndex, stores a created button's type, and keeps an element's animation the entry compiler's no-op", () => {
+    const { cpp } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    if (canvas.tabIndex < 0) {
+        canvas.tabIndex = 0;
+    }
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(window.innerWidth > window.innerHeight ? 1 : 0, 1, 5, { x: 0, y: 0, z: 0 });
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = "Go";
+    document.body.appendChild(button);
+    button.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 300 });
+    await registerScene(scene);
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        hostUiOptions(
+            { elements: [{ tag: "canvas", attributes: { id: "renderCanvas" } }] },
+            { fileName: "window-dom.ts" },
+        ),
+    );
+    // The window's viewport, a native canvas's tabIndex 0 (its branch
+    // settled), a button's type its attribute, its animation nothing.
+    assert.match(
+        cpp,
+        /bbl::pal::window_viewport_size\(\)\.width > bbl::pal::window_viewport_size\(\)\.height/,
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_set_attribute\([^;]*"type", std::string\("button"\)\)/,
+    );
+    assert.match(cpp, /static_cast<void>\(static_cast<void>\(0\)\);/);
+    assert.doesNotMatch(cpp, /tab_index|tabIndex/);
 });

@@ -10,6 +10,8 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
+#include <bblite/features/has_audio.hpp>
+#include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
@@ -5303,6 +5305,20 @@ template <typename T> [[nodiscard]] Value promise_void(const js::Promise<T>& sou
                    [promise](std::exception_ptr error) { promise.reject(error); });
     return promise_object(std::move(promise));
 }
+
+#if BBLITE_HAS_AUDIO || BBLITE_HAS_BROWSER_FILE
+/**
+ * A native promise of an engine object (an object URL's texture load, an
+ * audio engine, source or decoded buffer) as a promise value: fulfilled
+ * with the object boxed, or rejected with its error.
+ */
+template <typename T> [[nodiscard]] Value promise_boxed(const js::Promise<T>& source) {
+    js::Promise<Value> promise;
+    source.observe([promise](const T& result) { promise.resolve(box_engine(result)); },
+                   [promise](std::exception_ptr error) { promise.reject(error); });
+    return promise_object(std::move(promise));
+}
+#endif
 
 namespace detail {
 /** A rejection's reason as the exception a promise holds. */

@@ -189,6 +189,20 @@ export function windowViewportDimension(
 }
 
 /**
+ * The window's size along `axis`, as both pipelines read it: the Window
+ * host's viewport in an application realm (no `engine`), else the engine's
+ * surface size.
+ */
+export function windowViewportSizeCpp(
+    axis: "width" | "height",
+    engine: string | undefined,
+): string {
+    return engine === undefined
+        ? `bbl::pal::window_viewport_size().${axis}`
+        : canvasSizeCpp(engine, { axis, client: false });
+}
+
+/**
  * A read of the window's size: the Window host's viewport where the program
  * runs in realms, else the default engine's surface size.
  */
@@ -205,16 +219,16 @@ export function windowViewportValue(
     if (!context.options.workers)
         return {
             kind: "number",
-            cpp: canvasSizeCpp(context.requireDefaultEngine(node), {
-                axis: dimension,
-                client: false,
-            }),
+            cpp: windowViewportSizeCpp(
+                dimension,
+                context.requireDefaultEngine(node),
+            ),
             dataType: { kind: "number" },
         };
     requireWindowHost(context, node);
     return {
         kind: "number",
-        cpp: `bbl::pal::window_viewport_size().${dimension}`,
+        cpp: windowViewportSizeCpp(dimension, undefined),
         dataType: { kind: "number" },
     };
 }
