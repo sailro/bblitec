@@ -12418,3 +12418,46 @@ main().catch(console.error);
             ) === true,
     );
 });
+
+test("loads a .basis texture generation transcodes, its texture object's invertY set", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadBasisTexture2D, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = await loadBasisTexture2D(engine, "https://example.com/plane.basis");
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    setStandardEmissiveTexture(material, texture);
+    const box = createBox(engine, 2);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "basis.ts", readAssetBytes: readAssetBytesSync },
+    );
+    assert.match(
+        cpp,
+        /bbl::StoredTexture \w+ = bbl::load_compressed_texture\(\w+, bbl::asset_path\("[^"]+-plane\.ktx"\), true\);/,
+    );
+    assert.ok(manifest.features.includes("texture:compressed"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/basis");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});

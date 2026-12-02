@@ -7267,6 +7267,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    /** Its `.basis` file, transcoded at generation, is the engine reach's (`compressedTextureLoadCpp`). */
+    loadBasisTexture2D: {
+        features: ["texture:compressed"],
+        parameters: [handle("engine"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
     /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
     loadTexture2D: {
         features: ["texture:file"],
