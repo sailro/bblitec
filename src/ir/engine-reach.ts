@@ -107,6 +107,10 @@ import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
 import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { featureRequiresApplicationRealm } from "../feature-activation.js";
+import {
+    packagedFetchCandidate,
+    packagedFetchCpp,
+} from "../compiler/static-fetch.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import {
     constructAtRunTime,
@@ -1173,6 +1177,11 @@ export type StoreSpelling =
           readonly kind: "markup-query";
           readonly nodes: readonly UiMarkupElement[];
           readonly query?: UiMarkupQuery;
+      }
+    /** A run-time fetch's packaged candidates, spelled over the URL it selects by (`packagedFetchCpp`). */
+    | {
+          readonly kind: "packaged-fetch";
+          readonly cpp: (selected: string) => string;
       };
 
 /** A query of an element's known markup (`StoreSpelling`). */
@@ -11428,6 +11437,10 @@ function reachOnce(
     /** The calls and stores that may change a scene node's `children` list (`childrenMutation`), and the locals holding one. */
     const childrenWrites: IrExpression[] = [];
     const childrenAliases = new Map<IrLocal, IrExpression>();
+    /** The strings a fetch's URL may be (`stringAlternatives`), made once. */
+    let fetchAlternatives:
+        | ((expression: IrExpression) => readonly string[] | undefined)
+        | undefined;
     for (const fn of program.functions)
         walkFunction(
             fn,
@@ -11468,13 +11481,55 @@ function reachOnce(
                         expression,
                     ]);
                 }
+                // A library operation called or constructed, or a global read.
                 const name =
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic"
                         ? expression.callee.name
-                        : expression.kind === "global"
+                        : expression.kind === "new-intrinsic" ||
+                            expression.kind === "global"
                           ? expression.name
                           : undefined;
+                // A run-time fetch selects among the packaged files of the
+                // URLs it may fetch (`packagedFetchCandidate`, the entry
+                // compiler's owned response), a missing one rejecting.
+                if (name === "fetch" && expression.kind === "call")
+                    refusalUnit(
+                        expression.node,
+                        () => {
+                            const [url] = expression.arguments;
+                            const urls =
+                                url &&
+                                !url.spread &&
+                                (fetchAlternatives ??=
+                                    stringAlternatives(program))(url.value);
+                            if (!urls)
+                                return refuse(
+                                    expression.node,
+                                    "A fetch of a URL other than one generation knows or chooses among is not reached yet.",
+                                );
+                            const candidates = urls.map((each) =>
+                                packagedFetchCandidate(
+                                    { assetRegistry, options },
+                                    each,
+                                ),
+                            );
+                            reachFeature(
+                                "platform:packaged-fetch",
+                                expression.node,
+                            );
+                            storeSpellings.set(expression.node, {
+                                kind: "packaged-fetch",
+                                cpp: (selected) =>
+                                    packagedFetchCpp(
+                                        { cppString: stringLiteral, options },
+                                        selected,
+                                        candidates,
+                                    ),
+                            });
+                        },
+                        () => undefined,
+                    );
                 // A refusal of one call's features is that call's.
                 refusalUnit(
                     expression.node,

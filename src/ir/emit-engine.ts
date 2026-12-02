@@ -275,6 +275,8 @@ export interface EngineEmission {
     styleAttribute(node: ts.Node): string | undefined;
     /** The elements of known markup the query at `node` finds (the reach's); undefined for another call. */
     markupQuery(node: ts.Node): MarkupQuerySpelling | undefined;
+    /** The fetch at `node` over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
+    packagedFetch(node: ts.Node): ((selected: string) => string) | undefined;
     /** `object.<method>(...)` on a handle-held object, as a statement. */
     method(
         object: EngineOperand,
@@ -2005,6 +2007,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         markupQuery: (node) => {
             const spelling = options.storeSpellings.get(node);
             return spelling?.kind === "markup-query" ? spelling : undefined;
+        },
+        packagedFetch: (node) => {
+            const spelling = options.storeSpellings.get(node);
+            return spelling?.kind === "packaged-fetch"
+                ? spelling.cpp
+                : undefined;
         },
         meshWalkFill: (container, list, site) => {
             const spelling = options.storeSpellings.get(site);

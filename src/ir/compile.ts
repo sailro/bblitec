@@ -452,6 +452,7 @@ function engineOriginated(
         heldTexture: (value) => engine(() => emission.heldTexture(value)),
         styleAttribute: (node) => emission.styleAttribute(node),
         markupQuery: (node) => emission.markupQuery(node),
+        packagedFetch: (node) => emission.packagedFetch(node),
         method: (object, method, args, node) =>
             engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>

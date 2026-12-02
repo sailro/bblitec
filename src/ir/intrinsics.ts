@@ -185,6 +185,11 @@ export interface IntrinsicSpelling {
      */
     markupQuery(): MarkupQuerySpelling | undefined;
     /**
+     * The fetch over the packaged files the reach registered for the call,
+     * by the URL it selects with (`packagedFetchCpp`); undefined for another.
+     */
+    packagedFetch(): ((selected: string) => string) | undefined;
+    /**
      * Whether the call is an event method call a record listener reading
      * its event makes on it during its dispatch, which its record serves
      * (`servedEventMethodCalls`).
@@ -1655,6 +1660,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
         ),
+        // The Compression Streams' zlib transforms.
+        ["CompressionStream", ["platform:compression"]],
+        ["DecompressionStream", ["platform:compression"]],
     ]);
 
 /** Promises, timers and the realm's end. */
@@ -2277,6 +2285,133 @@ function webDataRows(): [string, Speller][] {
     ];
 }
 
+/** The web byte-stream classes (`ir_web_streams.hpp`), in an application realm. */
+export const IR_WEB_STREAM_CLASSES: readonly string[] = [
+    "fetch",
+    "Blob",
+    "ReadableStream",
+    "Response",
+    "Body",
+];
+
+/** The Compression Streams (`ir_web_compression.hpp`, platform:compression). */
+export const IR_WEB_COMPRESSION_CLASSES: readonly string[] = [
+    "CompressionStream",
+    "DecompressionStream",
+];
+
+/**
+ * A Blob and its stream, a stream piped through a (de)compression
+ * transform, a Response over a stream and its `arrayBuffer()`
+ * (`ir_web_streams.hpp`, `ir_web_compression.hpp`): an application realm's.
+ */
+function webStreamRows(): [string, Speller][] {
+    const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
+        if (!spelling.realm())
+            spelling.refuse(
+                `${name} outside an application realm is not spelled yet.`,
+            );
+    };
+    const construct =
+        (
+            name: string,
+            helper: (args: readonly string[]) => string,
+            min: number,
+            max: number,
+        ): Speller =>
+        (call, spelling) => {
+            inRealm(name, spelling);
+            if (!call.construct)
+                spelling.refuse(`${name} called without new is a TypeError.`);
+            const args = plainArguments(call, spelling, min, max);
+            return {
+                cpp: helper(
+                    Array.from({ length: max }, (_, index) =>
+                        optionalValue(spelling, args[index]),
+                    ),
+                ),
+                held: "value",
+            };
+        };
+    const method =
+        (name: string, helper: string, arity: number): Speller =>
+        (call, spelling) => {
+            inRealm(name, spelling);
+            const args = plainArguments(call, spelling, arity, arity);
+            return {
+                cpp: `bbl::ir::${helper}(${[
+                    receiver(call, spelling, "value"),
+                    ...args.map((each) => spelling.convert(each, "value")),
+                ].join(", ")})`,
+                held: "value",
+            };
+        };
+    return [
+        [
+            "Blob",
+            construct(
+                "Blob",
+                ([parts, options]) =>
+                    `bbl::ir::make_blob(${parts}, ${options})`,
+                0,
+                2,
+            ),
+        ],
+        ["Blob.prototype.stream", method("Blob.stream", "blob_stream", 0)],
+        [
+            "ReadableStream.prototype.pipeThrough",
+            method("ReadableStream.pipeThrough", "stream_pipe_through", 1),
+        ],
+        ...(["CompressionStream", "DecompressionStream"] as const).map(
+            (name): [string, Speller] => [
+                name,
+                construct(
+                    name,
+                    ([format]) =>
+                        `bbl::ir::make_byte_transform(${name === "DecompressionStream"}, ${format})`,
+                    1,
+                    1,
+                ),
+            ],
+        ),
+        [
+            "Response",
+            (call, spelling) => {
+                if (call.arguments.length > 1)
+                    spelling.refuse(
+                        "A Response init is not spelled yet: a Response over a stream is.",
+                    );
+                return construct(
+                    "Response",
+                    ([body]) => `bbl::ir::make_response(${body})`,
+                    1,
+                    1,
+                )(call, spelling);
+            },
+        ],
+        [
+            "Body.prototype.arrayBuffer",
+            method("Response.arrayBuffer", "response_array_buffer", 0),
+        ],
+        [
+            "fetch",
+            (call, spelling) => {
+                inRealm("fetch", spelling);
+                const [url] = plainArguments(call, spelling, 1, 1);
+                const fetch =
+                    spelling.packagedFetch() ??
+                    spelling.refuse(
+                        "A fetch of a URL other than one generation knows or chooses among is not spelled yet.",
+                    );
+                return {
+                    cpp: `bbl::ir::fetch_response(${fetch(spelling.string(url!))})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
+}
+
 export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     string,
     Speller
@@ -2862,6 +2997,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...iteratorRows(),
     ...typedArrayRows(),
     ...webDataRows(),
+    ...webStreamRows(),
     [
         "ArrayBuffer",
         (call, spelling) => {

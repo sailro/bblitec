@@ -9693,6 +9693,64 @@ void run();
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
 });
+test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function inflate(bytes: Uint8Array): Promise<number> {
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+    return new Uint8Array(await new Response(stream).arrayBuffer()).length;
+}
+async function fetchBytes(url: string): Promise<Uint8Array> {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error(String(response.status));
+    return new Uint8Array(await response.arrayBuffer());
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const packed = await fetchBytes("/textures/a.bin");
+    const inflated = await inflate(packed);
+    const other = await fetchBytes("/textures/b.bin");
+    console.log(inflated, other.length);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "web-streams.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /#include <bblite\/ir_web_streams\.hpp>/,
+        /#include <bblite\/ir_web_compression\.hpp>/,
+        // The URL's two alternatives, selected at run time.
+        /bbl::ir::fetch_response\(bbl::pal::fetch_packaged\([^;]*std::array<bbl::pal::PackagedFetchEntry, 2>/,
+        /bbl::ir::make_blob\(/,
+        /bbl::ir::blob_stream\(/,
+        /bbl::ir::make_byte_transform\(true, /,
+        /bbl::ir::stream_pipe_through\(/,
+        /bbl::ir::make_response\(/,
+        /bbl::ir::response_array_buffer\(/,
+    ])
+        assert.match(cpp, pattern);
+    for (const feature of ["platform:compression", "platform:packaged-fetch"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
 test("replaces a material's occlusion texture its presence test guards, a rebuildMaterial before the start doing nothing", () => {
     const source = (
         swap: string,
