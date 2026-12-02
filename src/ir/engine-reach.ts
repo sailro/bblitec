@@ -675,6 +675,7 @@ import type {
 } from "../pinned-node-particle.js";
 import {
     PARTICLE_BUILD_OPTIONS,
+    PARTICLE_2D_BRIDGE_REFUSALS,
     PARTICLE_BUILD_OPTIONS_REFUSAL,
     PARTICLE_SCALARS,
     particleBillboardCpp,
@@ -823,6 +824,8 @@ export interface EngineReach {
     >;
     /** The stores by a key of several names, each name's (`keyedStore`), which emission selects by the key. */
     readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
+    /** Whether a live pure-2D binding draws from the seeded JS generator (`seed_random`, `js_data.hpp`). */
+    readonly jsRandomReached: boolean;
     /** The program's adaptations for its ordered features. */
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
@@ -1119,6 +1122,19 @@ type Reached =
           readonly kind: "text-font";
           readonly font: Exclude<ReturnType<typeof loadTextFont>, string>;
       }
+    /** A pure-2D binding (`recordParticleSprite2D`), its request; a live one's bridges the scene names. */
+    | {
+          readonly kind: "particle-2d-binding";
+          readonly request: number;
+          readonly live: boolean;
+      }
+    /** A live binding's `bridges`, and one of them by index. */
+    | { readonly kind: "particle-2d-bridges"; readonly request: number }
+    | {
+          readonly kind: "particle-2d-bridge";
+          readonly request: number;
+          readonly bridge: number;
+      }
     /** A CSG solid of either version: generation's plan (`csg-sources.ts`), which an output's bake replays. */
     | { readonly kind: "csg-solid"; readonly plan: CsgSolidPlan }
     | { readonly kind: "csg2-solid"; readonly plan: Csg2SolidPlan }
@@ -1250,6 +1266,19 @@ export type StoreSpelling =
           readonly system: number;
           readonly column: string;
           readonly index: number;
+      }
+    /** A live pure-2D bridge's simulated count, read whole (`particleSprite2DAliveCpp`). */
+    | {
+          readonly kind: "particle-2d-alive";
+          readonly request: number;
+          readonly bridge: number;
+      }
+    /** A live pure-2D bridge's origin lane (`particleSprite2DOriginCpp`). */
+    | {
+          readonly kind: "particle-2d-origin";
+          readonly request: number;
+          readonly bridge: number;
+          readonly axis: 0 | 1;
       }
     /** `Math.random`'s override where native sets draw from it, or the built-in generator back (`restore`). */
     | { readonly kind: "random-override"; readonly restore: boolean }
@@ -1822,6 +1851,85 @@ function reachOnce(
     const taskTextures = new Map<IrExpression, TaskTexture>();
     const taskTargets = new Map<IrExpression, TaskTarget>();
     const keyedStores = new Map<IrExpression, readonly KeyedStore[]>();
+    /** Whether a live pure-2D binding draws from the seeded JS generator (the entry compiler's `reachJsRandom`). */
+    let jsRandomReached = false;
+    /**
+     * `bridge.originPx[axis] = value` on a live binding's bridge, wherever
+     * it runs: the mapping the generated registrar's per-frame sync reads
+     * (`particleSprite2DOriginCpp`), its bridge read at generation alone.
+     * Whether the store is one.
+     */
+    const particle2DOriginStore = (
+        stored: IrExpression & { kind: "assign" },
+        reachedOwner: (owner: IrExpression) => Reached | undefined,
+    ): boolean => {
+        if (stored.target.kind !== "element") return false;
+        const origin = unview(stored.target.object);
+        if (origin.kind !== "property" || origin.name !== "originPx")
+            return false;
+        const bridge = reachedOwner(origin.object);
+        if (bridge?.kind !== "particle-2d-bridge") return false;
+        if (stored.operator !== undefined)
+            refuse(stored.node, PARTICLE_2D_BRIDGE_REFUSALS.operator);
+        const axis = generationValue(stored.target.index);
+        if (axis !== 0 && axis !== 1)
+            return refuse(
+                stored.target.index.node,
+                PARTICLE_2D_BRIDGE_REFUSALS.axis,
+            );
+        runtimeConsumed.add(stored.target.object);
+        storeSpellings.set(stored, {
+            kind: "particle-2d-origin",
+            request: bridge.request,
+            bridge: bridge.bridge,
+            axis,
+        });
+        return true;
+    };
+    /**
+     * `bridge.system.buffer.alive` on a live binding's bridge, wherever it
+     * runs: the simulated count the generated registrar keeps
+     * (`particleSprite2DAliveCpp`), read whole, its bridge read at
+     * generation alone. Whether the read is one.
+     */
+    const particle2DAliveRead = (
+        read: IrExpression,
+        reachedOwner: (owner: IrExpression) => Reached | undefined,
+    ): boolean => {
+        if (read.kind !== "property" || read.name !== "alive") return false;
+        const buffer = unview(read.object);
+        if (buffer.kind !== "property" || buffer.name !== "buffer") return false;
+        const system = unview(buffer.object);
+        if (system.kind !== "property" || system.name !== "system") return false;
+        const bridge = reachedOwner(system.object);
+        if (bridge?.kind !== "particle-2d-bridge") return false;
+        runtimeConsumed.add(read.object);
+        storeSpellings.set(read, {
+            kind: "particle-2d-alive",
+            request: bridge.request,
+            bridge: bridge.bridge,
+        });
+        return true;
+    };
+    /**
+     * Whether a value is one only generation holds (a parsed graph, a set a
+     * bake built, a CSG2 solid, a live binding and its bridges): a local
+     * holding it, declared with it or written with it, is generation's
+     * alone (`generationLocals`).
+     */
+    const heldByGeneration = (reached: Reached | undefined): boolean =>
+        reached?.kind === "particle-graph" ||
+        reached?.kind === "particle-set" ||
+        reached?.kind === "particle-system" ||
+        reached?.kind === "animation-clip" ||
+        reached?.kind === "text-font" ||
+        reached?.kind === "node-block-loader" ||
+        reached?.kind === "csg-solid" ||
+        reached?.kind === "csg2-solid" ||
+        (reached?.kind === "particle-2d-binding" && reached.live) ||
+        reached?.kind === "particle-2d-bridge";
+    /** The writes of a local only generation holds (`heldByGeneration`), which erasure drops but for the operation the run still performs. */
+    const generationAssigns = new Set<IrExpression>();
     /** Whether run order passed `initializeCsg2Async`. */
     let csg2Ready = false;
     /** The CSG2 solids `disposeCsg2` disposed. */
@@ -5692,11 +5800,8 @@ function reachOnce(
                     sprite2dKnownOptions(argument(call, 2)),
                     call.node,
                 );
-                if (live)
-                    return refuse(
-                        call.node,
-                        "A pure-2D binding of a set the scene never stepped or froze simulates it natively with the pinned generator; that live set is not reached yet.",
-                    );
+                // A live set draws from the seeded JS generator, natively.
+                if (live) jsRandomReached = true;
                 preparedCalls.set(call, (engine, operands) =>
                     particleSprite2DCpp(
                         engine,
@@ -5704,7 +5809,7 @@ function reachOnce(
                         request,
                     ),
                 );
-                return undefined;
+                return { kind: "particle-2d-binding", request, live };
             }
             case "createParticleBillboard": {
                 const [system] = args;
@@ -9627,6 +9732,10 @@ function reachOnce(
                       }
                     : owner?.kind === "particle-set" && name === "systems"
                       ? { kind: "particle-systems", set: owner.set }
+                      : owner?.kind === "particle-2d-binding" &&
+                          owner.live &&
+                          name === "bridges"
+                        ? { kind: "particle-2d-bridges", request: owner.request }
                       : owner?.kind === "light" && name === "shadowGenerator"
                         ? lightShadowGenerator(owner.value)
                         : owner?.kind === "runtime-mesh" && name === "material"
@@ -10695,6 +10804,7 @@ function reachOnce(
             case "this":
                 return thisInstance(value);
             case "property": {
+                if (particle2DAliveRead(value, expression)) return undefined;
                 const owner = expression(value.object);
                 ssaoRead(owner, value, value.name);
                 // Only an SSAO task publishes temporal settings, which
@@ -11087,6 +11197,16 @@ function reachOnce(
                         set: owner.set,
                         system: index,
                     };
+                // One bridge of a live binding: the generated registrar
+                // throws for an index it has no mapping for.
+                if (owner?.kind === "particle-2d-bridges")
+                    return Number.isInteger(index) && typeof index === "number" && index >= 0
+                        ? {
+                              kind: "particle-2d-bridge",
+                              request: owner.request,
+                              bridge: index,
+                          }
+                        : refuse(value.index.node, PARTICLE_2D_BRIDGE_REFUSALS.index);
                 // An index past the literal's elements reads what the list
                 // grew by after it (a push, a proven fill).
                 return owner?.kind === "tuple" &&
@@ -11134,6 +11254,11 @@ function reachOnce(
                     )
                 ) {
                     frameGraphTransmission(value);
+                    return undefined;
+                }
+                // A live pure-2D bridge's origin lane, spelled at run time.
+                if (particle2DOriginStore(value, expression)) {
+                    expression(value.value);
                     return undefined;
                 }
                 // `system.buffer.<column>[<index>] = <value>`: a bake step.
@@ -11332,14 +11457,12 @@ function reachOnce(
                     );
                 else if (value.target.kind === "local" && stored) {
                     values.set(value.target.local, stored);
-                    // A CSG solid held in a local written later: generation's
-                    // alone, as one declared with it (`generationLocals`).
-                    if (
-                        stored.kind === "csg-solid" ||
-                        stored.kind === "csg2-solid"
-                    ) {
+                    // A value only generation holds, in a local written
+                    // later: generation's alone, as one declared with it
+                    // (`generationAssigns`).
+                    if (heldByGeneration(stored)) {
                         generationLocals.add(value.target.local);
-                        generated.add(value);
+                        generationAssigns.add(value);
                     }
                 } else if (
                     value.target.kind === "element" &&
@@ -11754,6 +11877,19 @@ function reachOnce(
      * leaves no run-time Math.random read behind.
      */
     const eraseGenerated = (): void => {
+        /**
+         * What stays of a value a local only generation holds is given (its
+         * declaration's initializer, a later write's value): the operation
+         * the run still performs (a native set's build), as a statement.
+         */
+        const performed = (value: IrExpression): IrStatement | null => {
+            const operation = value.kind === "await" ? value.value : value;
+            return operation.kind === "call" &&
+                preparedCalls.has(operation) &&
+                !generated.has(operation)
+                ? { kind: "expression", value }
+                : null;
+        };
         const consumed = (value: IrExpression): boolean => {
             const read = unview(value);
             return read.kind === "local" && generationLocals.has(read.local);
@@ -11787,6 +11923,8 @@ function reachOnce(
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
                     if (generated.has(each.value)) return null;
+                    if (each.value.kind === "assign" && generationAssigns.has(each.value))
+                        return performed(each.value.value);
                     const transmission = transmissionStores.get(each.value);
                     return transmission
                         ? { kind: "expression", value: transmission }
@@ -11803,20 +11941,10 @@ function reachOnce(
                     // A local only generation reads, its initializer an
                     // operation the run performs still (a native set's
                     // build): the operation stays, as a statement.
-                    if (generationLocals.has(each.local)) {
-                        const initializer = each.initializer;
-                        const performed =
-                            initializer &&
-                            (initializer.kind === "await"
-                                ? initializer.value
-                                : initializer);
-                        return performed &&
-                            performed.kind === "call" &&
-                            preparedCalls.has(performed) &&
-                            !generated.has(performed)
-                            ? { kind: "expression", value: initializer }
+                    if (generationLocals.has(each.local))
+                        return each.initializer
+                            ? performed(each.initializer)
                             : null;
-                    }
                 }
                 return undefined;
             });
@@ -11853,7 +11981,7 @@ function reachOnce(
                     value.kind === "assign" &&
                     value.target.kind === "local" &&
                     generationLocals.has(value.target.local) &&
-                    !generated.has(value)
+                    !generationAssigns.has(value)
                 )
                     refuse(
                         value.node,
@@ -12135,14 +12263,7 @@ function reachOnce(
                 (each.initializer &&
                     (isDecodedDocument(each.initializer) ||
                         isDocumentPart(each.initializer))) ||
-                reached?.kind === "particle-graph" ||
-                reached?.kind === "particle-set" ||
-                reached?.kind === "particle-system" ||
-                reached?.kind === "animation-clip" ||
-                reached?.kind === "text-font" ||
-                reached?.kind === "node-block-loader" ||
-                reached?.kind === "csg-solid" ||
-                reached?.kind === "csg2-solid"
+                heldByGeneration(reached)
             )
                 generationLocals.add(each.local);
         } else if (each.kind === "block")
@@ -12897,6 +13018,8 @@ function reachOnce(
         const pushes: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
+            if (value.kind === "assign") particle2DOriginStore(value, runtimeValue);
+            particle2DAliveRead(value, runtimeValue);
             reachMemberFeature(value);
             assetRootWrite(value, false);
             if (value.kind === "property" && value.name === "entities")
@@ -13739,6 +13862,7 @@ function reachOnce(
         nodeParameterKinds,
         passedHandleParameters,
         keyedStores,
+        jsRandomReached,
         adaptations: (ordered) =>
             compileAdaptations(
                 {
@@ -13748,7 +13872,7 @@ function reachOnce(
                     unwrappedAwaitExpressions: positions(facts.settledAwaits),
                     jsDataReached: false,
                     fileReaderReached: false,
-                    jsRandomReached: false,
+                    jsRandomReached,
                     browserTextureFunctions: new Set(),
                     executedVideoFunctions: new Set(),
                     canvasReadbackFunctions: new Set(),

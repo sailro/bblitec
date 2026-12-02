@@ -158,6 +158,10 @@ import {
     NATIVE_NODE_PARTICLES,
     nodeParticleColumnWriteCpp,
 } from "../compiler/particle-buffer.js";
+import {
+    particleSprite2DAliveCpp,
+    particleSprite2DOriginCpp,
+} from "../compiler/intrinsics/particle.js";
 import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
 import {
     deviceSamplerCpp,
@@ -235,6 +239,12 @@ export interface EngineEmission {
     ): EngineSpelled | undefined;
     /** A property read on a handle-held object, `site` the read. */
     read(object: EngineOperand, name: string, site: IrExpression): EngineSpelled;
+    /**
+     * A read the engine reach spelled whole (a live pure-2D bridge's
+     * `system.buffer.alive`), its object never evaluated; undefined for
+     * another read.
+     */
+    wholeRead(site: IrExpression): EngineSpelled | undefined;
     /**
      * A property store on a handle-held object (`site`, the store), as a
      * statement; a compound one (`+=`) applies `operator` to the property
@@ -1102,8 +1112,28 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
+        wholeRead: (site) => {
+            const spelling = options.storeSpellings.get(site);
+            return spelling?.kind === "particle-2d-alive"
+                ? {
+                      cpp: particleSprite2DAliveCpp(spelling.request, spelling.bridge),
+                      primitive: "number",
+                  }
+                : undefined;
+        },
         nativeParticleStore: (site, value) => {
             const spelling = options.storeSpellings.get(site);
+            if (spelling?.kind === "particle-2d-origin")
+                return `${particleSprite2DOriginCpp(
+                    spelling.request,
+                    spelling.bridge,
+                    spelling.axis,
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value(),
+                        "originPx",
+                    ),
+                )};`;
             if (spelling?.kind === "random-override") {
                 const operand = spelling.restore ? undefined : value();
                 return `${NATIVE_NODE_PARTICLES.randomOverrideCpp(

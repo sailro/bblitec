@@ -1246,6 +1246,9 @@ export function windowApplicationMainCpp(options: {
     return `int main() {\n    return bbl::pal::run_window_application([]([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${options.waitForCanvasReady ? "        bbl::pal::window_defer_capture_until_canvas_ready();\n" : ""}${options.body}\n    }, ${options.windowOptions});\n}\n`;
 }
 
+/** The seed of the JS generator a program drawing from it starts with (`jsRandomReached`). */
+export const JS_RANDOM_SEED_CPP = "bbl::js::seed_random(1u);";
+
 export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
     const { jsRandomReached, renderDataPreamble, staticNativeDeclarations } =
         projection;
@@ -1299,7 +1302,7 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
             ? `\n${preambleSections.join("\n\n")}\n`
             : "";
     const seedRandom = jsRandomReached
-        ? "        bbl::js::seed_random(1u);\n"
+        ? `        ${JS_RANDOM_SEED_CPP}\n`
         : "";
     const workerNamespace = projection.workers?.namespace;
     // A module's initialization returns before timers and native completions.

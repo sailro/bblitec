@@ -3808,6 +3808,16 @@ class ProgramEmitter {
                         cpp: this.localName(field),
                         held: this.localHeld(field),
                     };
+                // A read the engine reach spelled whole, its object unread.
+                const whole =
+                    this.engineProgram &&
+                    this.engine(node, scope).wholeRead(expression);
+                if (whole)
+                    return this.engineResult(
+                        whole,
+                        held(this.storage.representation(expression)),
+                        node,
+                    );
                 const surface = this.surfaceCanvasRead(expression, scope);
                 if (surface) return surface;
                 // A lane's component of an engine object (`mesh.position.y`).
