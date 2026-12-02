@@ -310,6 +310,10 @@ export function engineStage(
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
+    if (inlinePassedCallbacks(program, checker)) {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
     // A canvas helper's data URL is generation's, each unrolled or inlined
     // call's its own; the helper then goes.
     if (foldBrowserGeneratedStrings(program, checker)) {
@@ -1215,25 +1219,78 @@ export function localCalledFunctions(
     return called;
 }
 
-/** The call sites of each function the program only calls directly, never taking it as a value. */
+/**
+ * The call sites of each function the program only calls directly, never
+ * taking it as a value. A static method's definition, the class's static
+ * local declared with it where the class is declared, takes no value where
+ * nothing reads that local or writes it, and no member access names it (a
+ * method call or a read of that name, any keyed call): `C.m()` calls the
+ * function itself.
+ */
 export function directCalls(
     program: IrProgram,
 ): Map<IrFunction, IrExpression[]> {
     const calls = new Map<IrFunction, IrExpression[]>();
-    const values = new Set<IrFunction>();
+    const closures: (IrExpression & { kind: "closure" })[] = [];
+    const statics = new Set(
+        program.classes.flatMap((each) => [...each.statics.values()]),
+    );
+    const definitions = new Map<IrExpression, IrLocal>();
+    const readStatics = new Set<IrLocal>();
+    // The member names any access may reach at run time; a keyed call any.
+    const named = new Set<string>();
+    let keyed = false;
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (expression.kind === "closure") values.add(expression.function);
-            else if (
-                expression.kind === "call" &&
-                expression.callee.kind === "function"
-            ) {
-                const list = calls.get(expression.callee.function) ?? [];
-                list.push(expression);
-                calls.set(expression.callee.function, list);
-            }
-        });
-    for (const fn of values) calls.delete(fn);
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "property") named.add(expression.name);
+                if (expression.kind === "call" && expression.callee.kind === "method")
+                    named.add(expression.callee.name);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "keyed-method"
+                )
+                    keyed = true;
+                if (expression.kind === "closure") closures.push(expression);
+                else if (expression.kind === "local" && statics.has(expression.local))
+                    readStatics.add(expression.local);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                ) {
+                    const list = calls.get(expression.callee.function) ?? [];
+                    list.push(expression);
+                    calls.set(expression.callee.function, list);
+                }
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare" ? statement.initializer : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    initializer?.kind === "closure" &&
+                    statics.has(statement.local) &&
+                    !statement.local.reassigned
+                )
+                    definitions.set(initializer, statement.local);
+            },
+        );
+    const staticNames = new Map(
+        program.classes.flatMap((each) =>
+            [...each.statics].map(([name, local]) => [local, name] as const),
+        ),
+    );
+    for (const closure of closures) {
+        const local = definitions.get(closure);
+        if (
+            !local ||
+            keyed ||
+            readStatics.has(local) ||
+            named.has(staticNames.get(local) ?? "")
+        )
+            calls.delete(closure.function);
+    }
     return calls;
 }
 
@@ -2812,6 +2869,21 @@ function unrollDocumentLoops(
                 ? null
                 : undefined,
         );
+    dropUnreadArguments(program, checker, readBefore, isDocumentPart);
+    return true;
+}
+
+/**
+ * Each argument a direct call passes a parameter `readBefore` held a read
+ * of and nothing reads any more, where `droppable` says its evaluation
+ * runs no code: undefined in its place, so what only it reached goes.
+ */
+function dropUnreadArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    readBefore: ReadonlySet<IrLocal>,
+    droppable: (argument: IrExpression) => boolean,
+): void {
     const readLast = localReads(program);
     const unread = (local: IrLocal) =>
         readBefore.has(local) && !readLast.has(local);
@@ -2830,7 +2902,7 @@ function unrollDocumentLoops(
                               (argument, index) =>
                                   dropped.includes(index) &&
                                   !argument.spread &&
-                                  isDocumentPart(argument.value)
+                                  droppable(argument.value)
                                       ? {
                                             spread: false,
                                             value: {
@@ -2846,7 +2918,6 @@ function unrollDocumentLoops(
                     : undefined,
             );
     }
-    return true;
 }
 
 /**
@@ -3304,22 +3375,9 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                         })
                     )
                         return field;
-                    const passed = new Map(
-                        helper.parameters.map((parameter, index) => [
-                            parameter.local,
-                            call.arguments[index]!.value,
-                        ]),
-                    );
-                    const copy = rewriter((each) =>
-                        each.kind === "local" && passed.has(each.local)
-                            ? passed.get(each.local)
-                            : each.kind === "call"
-                              ? copiedCall(each, copy.expression)
-                              : undefined,
-                    );
                     inlined.push({ call, from: helper });
                     changed = grew = true;
-                    return copy.expression(only.returned);
+                    return returnedFor(helper, only.returned, call.arguments);
                 });
                 return changed ? { ...expression, fields } : undefined;
             });
@@ -3450,6 +3508,108 @@ function holdsEngineRecord(type: ts.Type, checker: ts.TypeChecker): boolean {
                     ) !== undefined,
             )
     );
+}
+
+/**
+ * A function's one returned value for a call's arguments (each a constant
+ * or a local nothing reassigns, read again at each use): each parameter
+ * read as its argument, each call in it the call site's own (`copiedCall`).
+ */
+function returnedFor(
+    fn: IrFunction,
+    returned: IrExpression,
+    args: readonly IrArgument[],
+): IrExpression {
+    const passed = new Map(
+        fn.parameters.map((parameter, index) => [
+            parameter.local,
+            args[index]!.value,
+        ]),
+    );
+    const copy = rewriter((each) =>
+        each.kind === "local" && passed.has(each.local)
+            ? passed.get(each.local)
+            : each.kind === "call"
+              ? copiedCall(each, copy.expression)
+              : undefined,
+    );
+    return copy.expression(returned);
+}
+
+/**
+ * Each call of a parameter nothing reassigns that every call site passes
+ * the same function literal (`passedArguments`), one capturing no local
+ * and returning one value, every argument a constant or a local nothing
+ * reassigns: that value for the call's arguments (`returnedFor`), as the
+ * entry compiler inlines a callback it is handed; a call site then passes
+ * the parameter nothing (`dropUnreadArguments`). Generation folds what it
+ * folds of the value (a module-relative asset URL,
+ * `foldModuleRelativeAssets`). Whether one was.
+ */
+function inlinePassedCallbacks(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const readBefore = localReads(program);
+    let inlined = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (call) => {
+            const callee =
+                call.kind === "call" && call.callee.kind === "value"
+                    ? unview(call.callee.value)
+                    : undefined;
+            if (
+                call.kind !== "call" ||
+                callee?.kind !== "local" ||
+                callee.local.reassigned
+            )
+                return undefined;
+            const passed = (passedArguments(callee.local) ?? []).map(unview);
+            const [first] = passed;
+            const callback = first?.kind === "closure" ? first.function : undefined;
+            const only = callback && returnedLast(callback);
+            if (
+                !callback ||
+                !only ||
+                only.before.length > 0 ||
+                !passed.every(
+                    (each) =>
+                        each.kind === "closure" && each.function === callback,
+                ) ||
+                callback.async ||
+                callback.generator ||
+                callback.captures.length > 0 ||
+                holdsFunction(callback) ||
+                callback.parameters.some(
+                    (parameter) =>
+                        parameter.rest ||
+                        parameter.initializer ||
+                        parameter.local.reassigned,
+                ) ||
+                call.arguments.length !== callback.parameters.length ||
+                !call.arguments.every(({ spread, value }) => {
+                    const read = unview(value);
+                    return (
+                        !spread &&
+                        (read.kind === "constant" ||
+                            (read.kind === "local" && !read.local.reassigned))
+                    );
+                })
+            )
+                return undefined;
+            inlined = true;
+            return returnedFor(callback, only.returned, call.arguments);
+        });
+    // A callback every call of whose parameter was inlined is passed no
+    // more: a function literal's evaluation runs no code.
+    if (inlined)
+        dropUnreadArguments(
+            program,
+            checker,
+            readBefore,
+            (argument) => unview(argument).kind === "closure",
+        );
+    return inlined;
 }
 
 /**

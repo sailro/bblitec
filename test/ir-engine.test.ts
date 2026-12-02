@@ -8095,6 +8095,60 @@ main().catch(console.error);
     );
 });
 
+test("inlines the callback a static method is handed where every call passes it, its module-relative URL folded and the literal passed no more", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-static-callback-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    for (const name of ["a", "b"])
+        writeFileSync(
+            join(directory, `${name}.glb`),
+            buildGlb({
+                asset: { version: "2.0" },
+                scene: 0,
+                scenes: [{ nodes: [0] }],
+                nodes: [{ name }],
+            }),
+        );
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, SceneContext, TransformNode } from "babylon-lite";
+function assetUrl(path: string, moduleUrl: string): string {
+    const url = new URL(path, moduleUrl);
+    url.pathname = url.pathname.replace("/bundle/", "/");
+    return url.href;
+}
+const DEFS: readonly { url: string }[] = [{ url: "./a.glb" }, { url: "./b.glb" }];
+interface Loaded { readonly root: TransformNode }
+async function loadOne(engine: EngineContext, scene: SceneContext, url: string): Promise<Loaded> {
+    const container = await loadGltf(engine, url);
+    addToScene(scene, container);
+    return { root: container.entities[0] as TransformNode };
+}
+class Garage {
+    static async load(engine: EngineContext, scene: SceneContext, resolve: (url: string) => string): Promise<readonly Loaded[]> {
+        const all = await Promise.all(DEFS.map((def) => loadOne(engine, scene, resolve(def.url))));
+        return all;
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const loaded = await Garage.load(engine, scene, (url) => assetUrl(url, import.meta.url));
+    loaded[0]!.root.position.set(1, 0, 0);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: join(directory, "main.ts"), readAssetBytes: readAssetBytesSync },
+    );
+    // Each element its own load of its packaged file; the helper is gone.
+    assert.equal(cpp.match(/bbl::load_gltf\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /\bURL\b|_assetUrl\(/);
+});
+
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
