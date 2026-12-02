@@ -6132,6 +6132,20 @@ function reachOnce(
                 );
                 return { kind: "texture", storage: "file" };
             }
+            // The `.basis` file generation transcodes, packaged as the entry
+            // compiler's: `basis-loader.ts` sets the texture object's invertY.
+            case "loadBasisTexture2D": {
+                const { url } = knownString(call, 1, name);
+                const path = assetPathCpp(
+                    assetRegistry.registerAsset(url, "basis").output,
+                );
+                preparedCalls.set(call, (engine) =>
+                    compressedTextureLoadCpp(engine, [path], true),
+                );
+                const loaded: Reached = { kind: "texture", storage: "file" };
+                textureObjectFacts.set(loaded, { invertY: true });
+                return loaded;
+            }
             // A line system of polylines generation knows, drawn by the line
             // variant its flags settle.
             case "createLineSystem": {
