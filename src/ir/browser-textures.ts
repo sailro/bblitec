@@ -37,7 +37,6 @@ export function bakeBrowserTextureCalls(
 ): BakedTextureCalls {
     const textures = new Map<IrExpression, BakedBrowserTexture>();
     const producers = new Set<string>();
-    const root = findRepositoryRoot(dirname(resolve(fileName)));
     /** The producer a call runs, with its one argument, the engine. */
     const producerCall = (value: IrExpression) => {
         const call = unview(value);
@@ -59,7 +58,10 @@ export function bakeBrowserTextureCalls(
         const { call, fn, shape, engine } = found;
         let bake;
         try {
-            bake = bakeBrowserTextureFunction(shape, root);
+            bake = bakeBrowserTextureFunction(
+                shape,
+                findRepositoryRoot(dirname(resolve(fileName))),
+            );
         } catch (error) {
             return refuse(call.node, (error as Error).message);
         }
