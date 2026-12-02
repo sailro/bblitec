@@ -45,6 +45,8 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     PickingInfo: "picking-info",
     Mesh: "mesh",
     EffectWrapper: "effect-wrapper",
+    // `createUniformEffectWrapper`'s: the same native wrapper, one uniform binding.
+    UniformEffectWrapper: "effect-wrapper",
     AnimationGroup: "animation-group",
     VatBakeResult: "vat-bake",
     // A container's declared KHR_interactivity graphs and the runtimes

@@ -323,6 +323,10 @@ import {
     recordParticleBufferWrite,
 } from "../compiler/particle-buffer.js";
 import {
+    UNIFORM_EFFECT,
+    uniformEffectManifest,
+} from "../compiler/intrinsics/effect.js";
+import {
     LOCAL_CUBEMAP,
     localCubemapMaxCandidates,
     localCubemapOptions,
@@ -5550,6 +5554,43 @@ function reachOnce(
                 prepared.set(options, `${index}u`);
                 return undefined;
             }
+            // One uniform binding over its fragment (`uniformEffectManifest`).
+            case "createUniformEffectWrapper": {
+                const options = argument(call, 1);
+                const known = options && generationValue(options);
+                if (
+                    !options ||
+                    !isKnownRecord(known) ||
+                    Object.keys(known).some(
+                        (key) =>
+                            !(UNIFORM_EFFECT.options as readonly string[]).includes(
+                                key,
+                            ),
+                    )
+                )
+                    return refuse(
+                        options?.node ?? call.node,
+                        UNIFORM_EFFECT.optionsRefusal,
+                    );
+                const { name: effectName, fragmentWGSL, uniformByteLength } =
+                    known;
+                if (
+                    typeof fragmentWGSL !== "string" ||
+                    typeof uniformByteLength !== "number" ||
+                    (effectName !== undefined && typeof effectName !== "string")
+                )
+                    return refuse(options.node, UNIFORM_EFFECT.required);
+                const index = sceneManifest.recordEffect(
+                    uniformEffectManifest(
+                        effectName,
+                        fragmentWGSL,
+                        uniformByteLength,
+                        (_option, message) => refuse(options.node, message),
+                    ),
+                );
+                prepared.set(options, `${index}u`);
+                return undefined;
+            }
             // The pool's sampler: its descriptor generation knows, each
             // member a GPUSamplerDescriptor's, as the entry compiler reads it.
             case "getOrCreateSampler": {
@@ -5996,7 +6037,8 @@ function reachOnce(
                     refuse(argumentLayer.node, SPRITE_DEPTH_HOST_REFUSAL);
                 return undefined;
             }
-            case "createEffectRenderTask": {
+            case "createEffectRenderTask":
+            case "createUniformEffectRenderTask": {
                 const options = argument(call, 0);
                 retainedClearColor(
                     options && objectField(options, "clearColor"),

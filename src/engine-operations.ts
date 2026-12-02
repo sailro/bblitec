@@ -3625,6 +3625,45 @@ const handle = (kind: EngineObjectKind): EngineArgument => ({
     handle: kind,
 });
 
+/** An effect wrapper of the effect the engine reach records, by its index (prepared). */
+const effectWrapperCreation: EngineOperation = {
+    features: ["effect:wrapper"],
+    parameters: [handle("engine"), { kind: "prepared" }],
+    required: 2,
+    spell: (_engine, [engine, index]) =>
+        `bbl::create_effect_wrapper(${engine}, ${index})`,
+    result: "effect-wrapper",
+    synchronous: true,
+};
+
+/** An effect wrapper's frame-graph task (`effectTaskOptionsFromBag`). */
+const effectRenderTask: EngineOperation = {
+    features: ["effect:wrapper", "effect:task", "renderer:scene"],
+    parameters: [
+        { kind: "bag", spell: effectTaskOptionsFromBag },
+        handle("engine"),
+        handle("scene"),
+    ],
+    required: 3,
+    spell: (_engine, [options, engine]) =>
+        `bbl::create_effect_render_task(${engine}, ${options})`,
+    result: "task",
+    synchronous: true,
+};
+
+/** The pin's single-payload arm: its Float32Array writes the wrapper's first uniform slot. */
+const effectUniforms: EngineOperation = {
+    features: [],
+    parameters: [
+        handle("effect-wrapper"),
+        { kind: "typed-array", element: "f32" },
+    ],
+    required: 2,
+    spell: (engine, [effect, data]) =>
+        `bbl::set_effect_uniforms(${engine}, ${effect}, ${data})`,
+    synchronous: true,
+};
+
 /** A frozen set's pure-2D binding, which the engine reach records and spells (`recordParticleSprite2D`). */
 const particleSprite2DRegistration: EngineOperation = {
     features: [...PARTICLE_SPRITE2D_FEATURES],
@@ -6727,31 +6766,10 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** Its options a bag (`effectTaskOptionsFromBag`); it renders into a scene's frame graph. */
-    createEffectRenderTask: {
-        features: ["effect:wrapper", "effect:task", "renderer:scene"],
-        parameters: [
-            { kind: "bag", spell: effectTaskOptionsFromBag },
-            handle("engine"),
-            handle("scene"),
-        ],
-        required: 3,
-        spell: (_engine, [options, engine]) =>
-            `bbl::create_effect_render_task(${engine}, ${options})`,
-        result: "task",
-        synchronous: true,
-    },
-    /** The pin's single-payload arm: its Float32Array writes the wrapper's first uniform slot. */
-    setEffectUniforms: {
-        features: [],
-        parameters: [
-            handle("effect-wrapper"),
-            { kind: "typed-array", element: "f32" },
-        ],
-        required: 2,
-        spell: (engine, [effect, data]) =>
-            `bbl::set_effect_uniforms(${engine}, ${effect}, ${data})`,
-        synchronous: true,
-    },
+    createEffectRenderTask: effectRenderTask,
+    createUniformEffectRenderTask: effectRenderTask,
+    setEffectUniforms: effectUniforms,
+    setUniformEffectUniforms: effectUniforms,
     /**
      * Its binding a name or number generation knows (`effectBindingKeyCpp`,
      * prepared); its texture held as Texture2D storage, whose solid or
@@ -8439,15 +8457,9 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** Its descriptor, which generation records, is prepared as its index (`recordEffect`). */
-    createEffectWrapper: {
-        features: ["effect:wrapper"],
-        parameters: [handle("engine"), { kind: "prepared" }],
-        required: 2,
-        spell: (_engine, [engine, index]) =>
-            `bbl::create_effect_wrapper(${engine}, ${index})`,
-        result: "effect-wrapper",
-        synchronous: true,
-    },
+    createEffectWrapper: effectWrapperCreation,
+    /** Its effect, one uniform binding, is `uniformEffectManifest`'s. */
+    createUniformEffectWrapper: effectWrapperCreation,
     /** Its options, known at generation, are `effectRendererOptionsCpp`'s; without any, the pin's. */
     createEffectRenderer: {
         features: ["effect:wrapper", "renderer:effect"],
