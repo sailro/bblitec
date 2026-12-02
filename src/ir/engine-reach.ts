@@ -319,6 +319,7 @@ import {
     type IrEntryOptions,
     passedArguments,
 } from "./engine.js";
+import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
@@ -2078,14 +2079,27 @@ function reachOnce(
         }
         const read = unview(source);
         // A factory's arguments, the static JSON generation knows of each
-        // (the entry compiler's `staticArgumentJson`).
+        // (the entry compiler's `staticArgumentJson`); a URL a producer
+        // draws travels as the producer, which the driver runs in the same
+        // page before the build (`executedUrlLocal`).
+        const urlArguments: {
+            index: number;
+            module: string;
+            exportName: string;
+        }[] = [];
         const args =
             read.kind === "call"
-                ? read.arguments.map((argument) =>
-                      argument.spread
+                ? read.arguments.map((argument, index) => {
+                      const produced =
+                          !argument.spread && executedUrlLocal(argument.value);
+                      if (produced) {
+                          urlArguments.push({ index, ...produced.reference });
+                          return null;
+                      }
+                      return argument.spread
                           ? UNKNOWN_AT_GENERATION
-                          : generationValue(argument.value),
-                  )
+                          : generationValue(argument.value);
+                  })
                 : undefined;
         const reference =
             read.kind === "call"
@@ -2100,12 +2114,53 @@ function reachOnce(
                 source.node,
                 "A node-particle graph must be a static JSON literal or a module export this compiler can run at generation.",
             );
+        // A produced URL is generation's alone: so is the call passing it.
+        if (urlArguments.length > 0) consumedOptions.add(source);
         return {
             kind: "module",
             module: reference.module,
             exportName: reference.exportName,
             ...(args ? { args } : {}),
+            ...(urlArguments.length > 0 ? { urlArguments } : {}),
         };
+    };
+    /**
+     * A local a bounded URL producer's call initializes (`const url = await
+     * producer()`, `executedUrlReference`): the producer, which the bake
+     * driver runs; the local is generation's, its call and a revocation of
+     * it erased (`executedUrlUses`).
+     */
+    const executedUrlLocal = (
+        value: IrExpression,
+    ):
+        | {
+              local: IrLocal;
+              reference: {
+                  readonly module: string;
+                  readonly exportName: string;
+              };
+          }
+        | undefined => {
+        const read = unview(value);
+        if (read.kind !== "local" || read.local.reassigned) return undefined;
+        const initializer = localInitializer(read.local);
+        const held = initializer && unview(initializer);
+        const call = held?.kind === "await" ? unview(held.value) : held;
+        if (
+            call?.kind !== "call" ||
+            !ts.isCallExpression(call.node) ||
+            !ts.isIdentifier(call.node.expression)
+        )
+            return undefined;
+        const reference = executedUrlReference(
+            checker,
+            call.node,
+            call.node.expression,
+        );
+        if (typeof reference === "string") return refuse(call.node, reference);
+        if (!reference) return undefined;
+        generationLocals.add(read.local);
+        return { local: read.local, reference };
     };
     /** A build's emitter and texture base URL, values generation knows. */
     const particleBuildOptions = (
@@ -12654,6 +12709,20 @@ function reachOnce(
                             expression.kind === "global"
                           ? expression.name
                           : undefined;
+                // A produced URL's revocation is generation's: the bake
+                // driver's page held the URL (`executedUrlLocal`).
+                const [revoked] =
+                    name === "URL.revokeObjectURL" && expression.kind === "call"
+                        ? expression.arguments
+                        : [];
+                if (
+                    revoked &&
+                    !revoked.spread &&
+                    executedUrlLocal(revoked.value)
+                ) {
+                    generated.add(expression);
+                    return;
+                }
                 // A run-time fetch selects among the packaged files of the
                 // URLs it may fetch (`packagedFetchCandidate`, the entry
                 // compiler's owned response), a missing one rejecting.

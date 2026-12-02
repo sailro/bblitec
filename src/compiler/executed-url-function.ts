@@ -79,49 +79,56 @@ function isExecutedUrlFunction(
 /** The verdict per declaration, as the texture producer gate caches its shape. */
 const urlProducers = new EmissionWeakMap<ts.Node, boolean>();
 
-export function compileExecutedUrlFunctionCall(
-    context: ExecutedUrlCallContext,
+/**
+ * The module and export a call of a bounded URL producer
+ * (`isExecutedUrlFunction`) runs as, in the bake driver's page; a message
+ * saying why the call cannot be one; undefined for another callee. Both
+ * pipelines bind the call to it.
+ */
+export function executedUrlReference(
+    checker: ts.TypeChecker,
     call: ts.CallExpression,
     callee: ts.Identifier,
-): Value | undefined {
-    const declaration = tryResolveFunctionDeclaration(context.checker, callee);
+):
+    | { readonly module: string; readonly exportName: string }
+    | string
+    | undefined {
+    const declaration = tryResolveFunctionDeclaration(checker, callee);
     if (!declaration || !ts.isFunctionDeclaration(declaration))
         return undefined;
     let qualifies = urlProducers.get(declaration);
     if (qualifies === undefined) {
-        qualifies = isExecutedUrlFunction(context.checker, declaration);
+        qualifies = isExecutedUrlFunction(checker, declaration);
         urlProducers.set(declaration, qualifies);
     }
     if (!qualifies) return undefined;
     const name = declaration.name!.text;
-    if (call.arguments.length !== 0) {
-        context.fail(
-            call,
-            `'${name}' produces its URL in a browser canvas at generation and takes no arguments.`,
-        );
-    }
+    if (call.arguments.length !== 0)
+        return `'${name}' produces its URL in a browser canvas at generation and takes no arguments.`;
     if (
         (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export) ===
         0
-    ) {
-        context.fail(
-            call,
-            `'${name}' is run by the bake driver in the browser, so it must be exported.`,
-        );
-    }
+    )
+        return `'${name}' is run by the bake driver in the browser, so it must be exported.`;
     const sourceFile = declaration.getSourceFile();
     const root = enclosingRepositoryRoot(sourceFile.fileName);
     const module =
         root === undefined
             ? undefined
             : repositoryRelativePath(root, sourceFile.fileName);
-    if (module === undefined || module.startsWith("..")) {
-        context.fail(call, `'${name}' lives outside the repository.`);
-    }
-    context.browserTextureFunctions.add(name);
-    return {
-        kind: "executed-url",
-        cpp: "",
-        executedUrl: { module, exportName: name },
-    };
+    if (module === undefined || module.startsWith(".."))
+        return `'${name}' lives outside the repository.`;
+    return { module, exportName: name };
+}
+
+export function compileExecutedUrlFunctionCall(
+    context: ExecutedUrlCallContext,
+    call: ts.CallExpression,
+    callee: ts.Identifier,
+): Value | undefined {
+    const reference = executedUrlReference(context.checker, call, callee);
+    if (reference === undefined) return undefined;
+    if (typeof reference === "string") return context.fail(call, reference);
+    context.browserTextureFunctions.add(reference.exportName);
+    return { kind: "executed-url", cpp: "", executedUrl: reference };
 }
