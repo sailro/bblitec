@@ -10864,7 +10864,9 @@ function reachOnce(
             : owner?.kind === "instance"
               ? constructorField(program, owner.owner, name)
                   ? owner.fields.get(name)
-                  : undefined
+                  : getterField(owner.owner, name) !== undefined
+                    ? member(owner, getterField(owner.owner, name)!)
+                    : undefined
               : owner?.kind === "ssao-task" && name === "temporal"
                 ? { kind: "ssao-temporal", manifest: owner.manifest }
                 : owner?.kind === "mesh" && name === "material"
@@ -12984,14 +12986,21 @@ function reachOnce(
                     recordEntry(value.target, stored);
                 return stored;
             }
-            // A program class's constructor running engine operations,
-            // at its one `new` in run order: followed as a call is, its
-            // `this` the one instance (`instances`).
+            // A program class's constructor running engine operations, or
+            // a class's whose methods do (their `this` the instance it
+            // makes), at its one `new` in run order: followed as a call
+            // is, its `this` the one instance (`instances`).
             case "new": {
                 const fn = value.class.construct;
+                const methodsRun = [
+                    ...value.class.methods.values(),
+                    ...[...value.class.accessors.values()].flatMap(
+                        (accessor) => [accessor.get, accessor.set],
+                    ),
+                ].some((method) => method && engineFunctions.running.has(method));
                 if (
                     !fn ||
-                    !engineFunctions.running.has(fn) ||
+                    !(engineFunctions.running.has(fn) || methodsRun) ||
                     !calledOnce(fn) ||
                     value.arguments.some((argument) => argument.spread)
                 ) {
@@ -18871,6 +18880,28 @@ function writesCameraType(expression: IrExpression): boolean {
                 : undefined;
     }
     return false;
+}
+
+/**
+ * The field a class's getter `name` returns, its body only
+ * `return this.<field>` (`get opaqueMaterial() { return this.matOpaque; }`),
+ * the class's or its nearest base's; undefined for another member.
+ */
+function getterField(owner: IrClass, name: string): string | undefined {
+    for (let cls: IrClass | undefined = owner; cls; cls = cls.base) {
+        const accessor = cls.accessors.get(name);
+        if (!accessor) continue;
+        const [only, ...rest] = accessor.get?.body.statements ?? [];
+        const returned =
+            only?.kind === "return" && only.value && rest.length === 0
+                ? unview(only.value)
+                : undefined;
+        return returned?.kind === "property" &&
+            unview(returned.object).kind === "this"
+            ? returned.name
+            : undefined;
+    }
+    return undefined;
 }
 
 /** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
