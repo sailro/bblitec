@@ -31,6 +31,8 @@ import {
     type TaskDescriptor,
 } from "./post-process-options.js";
 import { stringLiteral } from "../../cpp-literals.js";
+import type { TaskTexture } from "./geometry-task-options.js";
+import { unionMembers } from "../type-facts.js";
 import type { SceneManifestRecorder } from "../scene-manifest.js";
 
 /** The config members the task reads as handles, or compiles itself. */
@@ -144,6 +146,59 @@ export function ssaoRecordCpp(
         ? `${recordAt(`${engine}.frame_tasks`, owner)}.ssao`
         : `bbl::ssao_record(${engine}, ${owner})`;
 }
+
+/**
+ * `record[key] = value` (`emitComputedKeyAssignment`, the IR's
+ * `keyedStore`): a store by a computed key is one on an SSAO record held
+ * by name; a key generation knows makes that name's store, any other key
+ * one store per name its string-literal type allows
+ * (`for (const name of ["radius", "intensity"] as const)`), the one it
+ * names chosen at run time. The key evaluates once, before the value.
+ */
+export const SSAO_COMPUTED_KEY_STORE = {
+    /**
+     * The names the store makes and whether generation knows the key (one
+     * name); undefined for a receiver other than an SSAO record held by
+     * name. Fails for a key of another type.
+     */
+    names(
+        receiver: {
+            readonly record: SsaoRecord | undefined;
+            readonly byName: boolean;
+        },
+        key: () => { readonly known: string | undefined; readonly type: ts.Type },
+        fail: (message: string) => never,
+    ): { readonly names: readonly string[]; readonly known: boolean } | undefined {
+        if (!receiver.byName || receiver.record === undefined) return undefined;
+        const { known, type } = key();
+        if (known !== undefined) return { names: [known], known: true };
+        const names: string[] = [];
+        for (const member of unionMembers(type)) {
+            if (!member.isStringLiteral())
+                return fail(
+                    "A member written by a computed key needs a key of string-literal type.",
+                );
+            names.push(member.value);
+        }
+        return names.length > 0
+            ? { names, known: false }
+            : fail(
+                  "A member written by a computed key needs a key of string-literal type.",
+              );
+    },
+    /** The test selecting `name`'s store by the key held in `key`; the names are distinct, so at most one runs. */
+    armTest: (key: string, name: string): string =>
+        `${key} == ${stringLiteral(name)}`,
+};
+
+/**
+ * `task.outputTexture`: the pin's output target aliases the texture the
+ * task's last pass writes, which the backend resolves per frame.
+ */
+export const SSAO_OUTPUT_TEXTURE: TaskTexture = {
+    cpp: (task) => `bbl::ssao_output_texture(${task})`,
+    facts: { renderTextureSource: "task-output" },
+};
 
 /** `task.temporal`: the reference naming the task's temporal settings. */
 export function ssaoTemporalCpp(task: string): string {

@@ -3947,6 +3947,66 @@ export const FRAME_GRAPH_CONTEXT_UPDATE = {
 } as const satisfies BagCallback;
 
 /**
+ * A task's gate store over the native value it takes: `executionEnabled`,
+ * the Task's optional gate (absent runs it), or a render task's `enabled`,
+ * the app's own gate beside it (absent reads as on). Both pipelines spell
+ * it here.
+ */
+export function taskGateStoreCpp(
+    engine: string,
+    task: string,
+    gate: "execution" | "render",
+    value: string,
+): string {
+    return `${recordAt(`${engine}.frame_tasks`, task)}.${gate === "render" ? "render_enabled" : "execution_enabled"} = ${value};`;
+}
+
+/**
+ * `setLightIntensity(light, value)` / `setLightDiffuseColor(light, rgb)`:
+ * the light record's setter; both pipelines spell it here.
+ */
+export function lightParameterSetCpp(
+    engine: string,
+    light: string,
+    color: boolean,
+    value: string,
+): string {
+    return `bbl::${color ? "set_light_diffuse_color" : "set_light_intensity"}(${recordAt(`${engine}.lights`, light)},${value})`;
+}
+
+/** The light setters' rows (`lightParameterSetCpp`). */
+function lightParameterSet(color: boolean): EngineOperation {
+    return {
+        features: ["light:parameters"],
+        parameters: [
+            handle("light"),
+            color
+                ? { kind: "vec3", precision: "double" }
+                : { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [light, value]) =>
+            lightParameterSetCpp(engine, light ?? "", color, value ?? ""),
+        synchronous: true,
+    };
+}
+
+/**
+ * `buildFrameGraphTask(graph, task)`: one task already in a live graph
+ * recorded again, of the kinds its native record lowers; both pipelines
+ * spell and refuse it here.
+ */
+export const FRAME_GRAPH_TASK_BUILD: {
+    readonly feature: Feature;
+    readonly refusal: string;
+    readonly cpp: (graph: string, task: string) => string;
+} = {
+    feature: "frame-graph:task-build",
+    refusal: "buildFrameGraphTask lowers render, effect render, SSAO and copy tasks.",
+    cpp: (graph, task) => `bbl::build_frame_graph_task(${graph}, ${task})`,
+};
+
+/**
  * `createFrameGraphContext(surface, options)`: a scene-less frame graph,
  * its options' `update` registered on it. The pin reads its name and
  * clear colour nowhere else, and its `frameGraph` is natively the context
@@ -5401,7 +5461,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: false,
     },
     setRenderTaskGpuTimingEnabled: {
-        ordered: true,
         features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
         parameters: [
             handle("engine"),
@@ -6558,6 +6617,17 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [scene]) => scene ?? "",
         result: "frame-graph",
+        synchronous: true,
+    },
+    setLightIntensity: lightParameterSet(false),
+    setLightDiffuseColor: lightParameterSet(true),
+    /** A task of the kinds its record lowers (`FRAME_GRAPH_TASK_BUILD`); the engine reach checks the task's kind. */
+    buildFrameGraphTask: {
+        features: [FRAME_GRAPH_TASK_BUILD.feature],
+        parameters: [handle("frame-graph"), handle("task")],
+        required: 2,
+        spell: (_engine, [graph, task]) =>
+            FRAME_GRAPH_TASK_BUILD.cpp(graph ?? "", task ?? ""),
         synchronous: true,
     },
     /**

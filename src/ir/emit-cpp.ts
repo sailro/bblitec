@@ -78,6 +78,8 @@ import type {
     IrStorage,
     IrUnaryOperator,
 } from "./model.js";
+import type { KeyedStore } from "./engine-reach.js";
+import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     callbackFunction,
@@ -137,6 +139,8 @@ export interface EngineProgram {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters every call passes one kind of node (`EngineReach.nodeParameterKinds`): read as that node's handle. */
     readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    /** The stores by a key of several names, each name's (`EngineReach.keyedStores`). */
+    readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
@@ -1860,6 +1864,17 @@ class ProgramEmitter {
                 this.engineOperand(value.value, scope),
             );
         if (particle) return particle;
+        // A store by a computed key (`SSAO_COMPUTED_KEY_STORE`): the key
+        // once, then the store its name makes (`EngineReach.keyedStores`).
+        const keyed = this.engineProgram?.keyedStores.get(value);
+        if (keyed && value.kind === "assign" && value.target.kind === "element") {
+            const key = this.temporary();
+            const arms = keyed.map(
+                (store) =>
+                    `if (${SSAO_COMPUTED_KEY_STORE.armTest(key, store.target.name)}) { ${this.engineStore(store, scope)!} }`,
+            );
+            return `{ const std::string ${key} = ${this.stringOf(this.unconverted(value.target.index, scope), value.node)}; ${arms.join(" ")} }`;
+        }
         if (
             value.kind !== "assign" ||
             value.target.kind !== "property" ||
@@ -4824,6 +4839,18 @@ class ProgramEmitter {
         return cells;
     }
 
+    /**
+     * A defaulted parameter's dynamic argument (`bbl::ir::present`):
+     * absent where it is undefined, else held as the parameter is, a value
+     * held other than unboxed converted as an undefaulted one is.
+     */
+    private presentArgument(value: string, kind: Held, node: ts.Node): string {
+        const type = this.heldType(kind);
+        return kind === "value" || unboxedTypes.has(kind)
+            ? `bbl::ir::present<${type}>(${value})`
+            : `bbl::ir::present<${type}>(${value}, [&](const bbl::ir::Value& given) { return ${this.convert("given", "value", kind, node)}; })`;
+    }
+
     /** A call of `fn`'s definition with dynamic arguments: each unboxed to its parameter. */
     private dynamicArguments(
         parameters: readonly IrParameter[],
@@ -4835,7 +4862,7 @@ class ProgramEmitter {
             const kind = this.localHeld(parameter.local);
             const value = `bbl::ir::argument(${values}, ${index})`;
             return parameter.initializer
-                ? `bbl::ir::present<${this.heldType(kind)}>(${value})`
+                ? this.presentArgument(value, kind, parameter.local.declaration)
                 : this.convert(
                       value,
                       "value",
@@ -4955,7 +4982,7 @@ class ProgramEmitter {
                 !parameter.initializer
                     ? values[index]!
                     : dynamic
-                      ? `bbl::ir::present<${type}>(${values[index]!})`
+                      ? this.presentArgument(values[index]!, kind, node)
                       : `std::optional<${type}>(${values[index]!})`,
             );
         }

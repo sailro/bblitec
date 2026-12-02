@@ -47,10 +47,11 @@ import {
 } from "./emit-engine.js";
 import {
     engineReach,
+    type KeyedStore,
     type StoreSpelling,
     type TaskTarget,
 } from "./engine-reach.js";
-import type { GeometryTaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
+import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineCallName,
     engineSamples,
@@ -102,7 +103,7 @@ export interface IrCompilation {
     readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
     readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
     /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<IrExpression, GeometryTaskTexture>;
+    readonly taskTextures: ReadonlyMap<IrExpression, TaskTexture>;
     /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
     readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation. */
@@ -113,6 +114,8 @@ export interface IrCompilation {
     readonly absorbed: ReadonlySet<IrFunction>;
     /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
     readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
+    /** The stores by a key of several names (`EngineReach.keyedStores`). */
+    readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
     /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
@@ -284,6 +287,7 @@ function lowerIr(
         pageSurface: reach.pageSurface,
         absorbed: reach.absorbed,
         nodeParameterKinds: reach.nodeParameterKinds,
+        keyedStores: reach.keyedStores,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
         screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
@@ -518,6 +522,7 @@ function engineProgram(
         facts: lowered.facts,
         absorbed: lowered.absorbed,
         nodeParameterKinds: lowered.nodeParameterKinds,
+        keyedStores: lowered.keyedStores,
         native,
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.hostUi,

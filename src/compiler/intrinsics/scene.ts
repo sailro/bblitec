@@ -6,6 +6,7 @@ import {
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
     FRAME_GRAPH_CONTEXT,
+    FRAME_GRAPH_TASK_BUILD,
     liveTaskAddCpp,
     SCENE_CLIP_PLANE,
     SCENE_REGISTRATION,
@@ -676,20 +677,17 @@ export function compileSceneIntrinsic(
                 !task.ssaoTask &&
                 !task.copyTask
             )
-                context.fail(
-                    argumentAt(call, 1),
-                    "buildFrameGraphTask lowers render, effect render, SSAO and copy tasks.",
-                );
+                context.fail(argumentAt(call, 1), FRAME_GRAPH_TASK_BUILD.refusal);
             context.expectSameEngine(frameGraph, task, call);
             context.admissions.noteTemporalRecordBoundary(
                 call,
                 importedName,
                 "always",
             );
-            context.reachFeature("frame-graph:task-build", call);
+            context.reachFeature(FRAME_GRAPH_TASK_BUILD.feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::build_frame_graph_task(${frameGraph.cpp}, ${task.cpp})`,
+                cpp: FRAME_GRAPH_TASK_BUILD.cpp(frameGraph.cpp, task.cpp),
             };
         }
 

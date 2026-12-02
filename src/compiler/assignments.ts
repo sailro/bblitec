@@ -5,6 +5,7 @@ import {
     renderTextureSamplerCpp,
     SCENE_SKELETON,
     sceneCameraAssignmentCpp,
+    taskGateStoreCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
@@ -1327,32 +1328,27 @@ function emitComputedKeyAssignment(
     expression: ts.BinaryExpression,
 ): boolean {
     const left = context.unwrap(expression.left);
-    if (
-        !ts.isElementAccessExpression(left) ||
-        !ts.isIdentifier(left.expression)
-    )
-        return false;
-    const owner = context.bindings.lookupOptional(left.expression);
-    if (!owner || ssaoRecordOf(owner) === undefined) return false;
-    const known = context.compileValue(left.argumentExpression).staticString;
-    if (known !== undefined)
+    if (!ts.isElementAccessExpression(left)) return false;
+    const owner = ts.isIdentifier(left.expression)
+        ? context.bindings.lookupOptional(left.expression)
+        : undefined;
+    const store = SSAO_COMPUTED_KEY_STORE.names(
+        { record: owner && ssaoRecordOf(owner), byName: owner !== undefined },
+        () => ({
+            known: context.compileValue(left.argumentExpression).staticString,
+            type: context.checker.getTypeAtLocation(left.argumentExpression),
+        }),
+        (message) => context.fail(left.argumentExpression, message),
+    );
+    if (!store || !owner) return false;
+    if (store.known)
         return emitNamedMemberAssignment(
             context,
             expression,
-            known,
+            store.names[0]!,
             left,
             owner,
         );
-    const type = context.checker.getTypeAtLocation(left.argumentExpression);
-    const names = unionMembers(type).map((member) =>
-        member.isStringLiteral() ? member.value : undefined,
-    );
-    if (names.length === 0 || names.some((name) => name === undefined)) {
-        return context.fail(
-            left.argumentExpression,
-            "A member written by a computed key needs a key of string-literal type.",
-        );
-    }
     const key = context.allocateTemporaryCppName("member_key");
     context.emit({
         kind: "declaration",
@@ -1365,14 +1361,13 @@ function emitComputedKeyAssignment(
     });
     context.enterRuntimeControlFlow();
     try {
-        // The names are distinct, so at most one arm runs.
-        for (const name of names) {
+        for (const name of store.names) {
             context.emit({
                 kind: "open",
-                code: `if (${key} == ${context.cppString(name!)}) {`,
+                code: `if (${SSAO_COMPUTED_KEY_STORE.armTest(key, name)}) {`,
             });
             context.increaseIndent();
-            emitNamedMemberAssignment(context, expression, name!, left, owner);
+            emitNamedMemberAssignment(context, expression, name, left, owner);
             context.decreaseIndent();
             context.emit({ kind: "close", code: "}" });
         }
@@ -3041,7 +3036,6 @@ import { surfaceResizeFunction } from "./surface-pixel-ratio.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { PINNED_ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
 import { unwrappedIdentifier } from "./syntax.js";
-import { unionMembers } from "./type-facts.js";
 import { ERROR_CLASS_FIELDS } from "./error-values.js";
 import {
     declaredIn,
@@ -3068,6 +3062,7 @@ import {
 import { compileRenderTextureValue } from "./intrinsics/engine-options.js";
 import {
     compileNormalInput,
+    SSAO_COMPUTED_KEY_STORE,
     ssaoRecordCpp,
     ssaoNormalAttachmentConflict,
     ssaoRecordOf,
@@ -3319,7 +3314,12 @@ function emitTargetPropertyAssignment(
         const gate = `bbl::js::Nullable<bool>(${context.dataLowerer.compileForSink(expression.right, { kind: "optional", inner: { kind: "boolean" } })})`;
         context.emit({
             kind: "expression",
-            code: `${recordAt(`${context.requireEngine(target, expression)}.frame_tasks`, target.cpp)}.${renderGate ? `render_enabled = ${gate}.value_or(true)` : `execution_enabled = ${gate}.to_optional()`};`,
+            code: taskGateStoreCpp(
+                context.requireEngine(target, expression),
+                target.cpp,
+                renderGate ? "render" : "execution",
+                renderGate ? `${gate}.value_or(true)` : `${gate}.to_optional()`,
+            ),
         });
         return true;
     }
@@ -3733,11 +3733,11 @@ function emitTargetPropertyAssignment(
                         values,
                     ),
                 });
-                // The pin composes a PBR factor's presence.
-                if (property === "baseColorFactor")
-                    context.sceneManifest.recordPbrStateWrite(target, {
-                        baseColorFactor: true,
-                    });
+                recordMaterialColorArrayStore(
+                    context.sceneManifest,
+                    target,
+                    property,
+                );
                 return true;
             }
         }
@@ -5024,6 +5024,22 @@ export function pbrTextureSlotProp(property: string):
       }
     | undefined {
     return PBR_TEXTURE_SLOT_PROPS.get(property);
+}
+
+/**
+ * What a store of a material's colour array (`materialColorArray`) records
+ * of composition: the pin composes a PBR `baseColorFactor`'s presence.
+ */
+export function recordMaterialColorArrayStore(
+    sceneManifest: Pick<SceneManifestRecorder, "recordPbrStateWrite">,
+    target: Pick<
+        Value,
+        "scenePbrMaterialIndex" | "assetPbrMaterial" | "assetWholeMeshList"
+    >,
+    property: string,
+): void {
+    if (property === "baseColorFactor")
+        sceneManifest.recordPbrStateWrite(target, { baseColorFactor: true });
 }
 
 /**

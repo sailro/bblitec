@@ -1,6 +1,7 @@
 import { assetPathCpp } from "../assets.js";
 import {
     ENGINE_OPERATIONS,
+    lightParameterSetCpp,
     processedAreaLightImageCpp,
     rectAreaLightingCpp,
     rectAreaLtcTables,
@@ -10,7 +11,6 @@ import ts from "typescript";
 import { argumentAt } from "../syntax.js";
 import type { Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
-import { recordAt } from "../record-access.js";
 import { areaLightImageSource } from "../../pinned-rect-area-lights.js";
 
 export interface LightIntrinsicContext
@@ -48,11 +48,14 @@ export function compileLightIntrinsic(
                 ? context.compileVec3(argumentAt(call, 1), "double")
                 : context.compileNumber(argumentAt(call, 1), "double");
             context.reachFeature("light:parameters", call);
-            const engine = context.requireEngine(light, call);
-            const setter = `bbl::${color ? "set_light_diffuse_color" : "set_light_intensity"}`;
             return {
                 kind: "void",
-                cpp: `${setter}(${recordAt(`${engine}.lights`, light.cpp)},${value})`,
+                cpp: lightParameterSetCpp(
+                    context.requireEngine(light, call),
+                    light.cpp,
+                    color,
+                    value,
+                ),
             };
         }
         case "createHemisphericLight": {
