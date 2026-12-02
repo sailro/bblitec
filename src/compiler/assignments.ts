@@ -1086,7 +1086,7 @@ function emitNodeParticleScalarAssignment(
     if (context.sceneManifest.reachedNodeParticles.sets[set]?.native) {
         context.emit({
             kind: "expression",
-            code: `bbl::upstream::set_native_node_particle_scalar(${set}, ${system}, "${property}", ${context.compileNumber(expression.right, "double")});`,
+            code: `${NATIVE_NODE_PARTICLES.scalarCpp(set, system, property, context.compileNumber(expression.right, "double"))};`,
         });
         return;
     }
@@ -2985,7 +2985,10 @@ import {
     TEXTURE_UV_REFUSALS,
 } from "../lowering/standard-uv-transform-lowerer.js";
 import { requireGltfGroupSource } from "./intrinsics/animation.js";
-import { emitParticleBufferWrite } from "./particle-buffer.js";
+import {
+    emitParticleBufferWrite,
+    NATIVE_NODE_PARTICLES,
+} from "./particle-buffer.js";
 import {
     PARTICLE_SCALARS,
     recordParticleScalar,

@@ -1840,7 +1840,7 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "clearColor takes an { r, g, b, a } colour generation knows here.",
+                "clearColor takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.",
     );
 });
 
@@ -13522,6 +13522,127 @@ test("refuses a run-time test selecting a CSM option that decides generated reso
                 },
             ),
         /Option 'forceRefreshEveryFrame' decides generated resources: a run-time condition cannot select it\./,
+    );
+});
+
+test("runs a provider-backed node-particle set natively, its frozen or live registration chosen at run time", () => {
+    const { cpp, nodeParticles } = compileIrSource(
+        `import { animateParticleSystem, buildNodeParticleSet, composeMat4, createArcRotateCamera, createEngine, createSceneContext, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine, startParticleSystem, withNodeParticleEmitterProvider } from "babylon-lite";
+import { createScene302NpeGraph, createScene302SeededRandom } from "../shared/scene302-npe-moving-emitter.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(1, 1, 8, { x: 0, y: 0, z: 0 });
+    const matrix = composeMat4(0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+    let calls = 0;
+    const provider = () => {
+        calls++;
+        return matrix;
+    };
+    const originalRandom = Math.random;
+    try {
+        const set = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(createScene302NpeGraph()), withNodeParticleEmitterProvider(provider, { emitter: { x: 0, y: 0, z: 0 } }));
+        const system = set.systems[0]!;
+        // A test only the run answers.
+        if (canvas.width > 0) {
+            Math.random = createScene302SeededRandom();
+            startParticleSystem(system);
+            animateParticleSystem(system, 1);
+            system.updateSpeed = 0;
+            registerNodeParticleSet(scene, set, { autoStart: false });
+        } else {
+            registerNodeParticleSet(scene, set);
+        }
+        await registerScene(scene);
+        await startEngine(engine);
+        canvas.dataset.ready = "true";
+    } finally {
+        Math.random = originalRandom;
+    }
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "native-particles.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    // Built at run time over the provider, sampled at once.
+    assert.match(cpp, /bbl::upstream::initialize_native_node_particle_set\(0, provider, bbl::upstream::sample_node_particle_emitter\(provider\)\); return bbl::ir::Value\(\); \}\(bbl::ir::f32_array_callback\(/);
+    // Each step, scalar and the override the run takes, natively.
+    assert.match(cpp, /bbl::js::set_random_override\(bbl::ir::random_callback\(/);
+    assert.match(cpp, /bbl::upstream::start_native_node_particle_system\(0, 0\)/);
+    assert.match(cpp, /bbl::upstream::animate_native_node_particle_system\(0, 0, /);
+    assert.match(cpp, /bbl::upstream::set_native_node_particle_scalar\(0, 0, "updateSpeed", /);
+    // One request per arm, which never run together.
+    assert.match(cpp, /bbl::upstream::register_node_particle_set\([^;]*, 0\)/);
+    assert.match(cpp, /bbl::upstream::register_node_particle_set\([^;]*, 1\)/);
+    assert.deepEqual(nodeParticles?.registrations, [
+        { set: 0, autoStart: false },
+        { set: 0, autoStart: true },
+    ]);
+    // The finalizer a guard the start's continuation runs at its end.
+    assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{\s*bbl::js::set_random_override\(bbl::js::Callback<double\(\)>\{\}\);/);
+    assert.match(cpp, /auto \w+ = bbl::js::finally\(\[&\]\(\) \{ \w+\.run\(\); \}\);/);
+    assert.equal(nodeParticles?.sets[0]?.native, true);
+});
+
+const VAT_PREPARED_PROGRAM = (extra: string): string => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createVatBakeResults, registerScene, startEngine } from "babylon-lite";
+import type { PreparedVatBakeResult } from "babylon-lite";
+function payload(): PreparedVatBakeResult {
+    const data = new Float32Array(4 * 4 * 2 * 4);
+    for (let texel = 0; texel < 32; texel++) data[texel * 4 + 3] = 1;
+    return { boneCount: 4, frameCount: 2, data, clips: { idle: { fromRow: 0, frameCount: 2, fps: 30 } }${extra} };
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const [first, second] = createVatBakeResults(engine, [payload(), payload()]);
+    if (!first || !second) throw new Error("No bakes.");
+    const shared = first.texture === second.texture ? 1 : 0;
+    scene.clearColor = { r: 0.4 - 0.3 * shared, g: 0.05 + 0.1 * shared, b: first.boneCount / 40, a: 1 };
+    addToScene(scene, createPlane(engine));
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("bakes prepared VAT payloads the run builds, their textures and counts read off their records", (t) => {
+    const { cpp, manifest } = compileIrSource(VAT_PREPARED_PROGRAM(""), {
+        fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "vat-prepared.ts"),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    // Each record copied into the native payload at run time.
+    assert.match(cpp, /#include <bblite\/ir_vat\.hpp>/);
+    assert.match(cpp, /bbl::ir::vat_bakes\(/);
+    // A bake's texture and count, off its record; a colour the run computes, lane by lane.
+    assert.match(cpp, /bbl::handle_at\(\(?\*?\w+\)?\.vat_bakes, [^)]*\)\.texture/);
+    assert.match(cpp, /static_cast<double>\(bbl::handle_at\([^;]*\.vat_bakes, [^;]*\)\.bone_count\)/);
+    assert.match(cpp, /bbl::Color4\{static_cast<float>\(/);
+    assert.ok(manifest.features.includes("mesh:vat-prepared"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/vat-prepared");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features, DEFAULT_UPSTREAM_EMIT_OPTIONS);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+});
+
+test("refuses a prepared VAT record carrying bone captures", () => {
+    assert.throws(
+        () =>
+            compileIrSource(VAT_PREPARED_PROGRAM(", boneOrigins: new Map<number, Float32Array>()"), {
+                fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "vat-prepared.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A prepared VAT record's boneOrigins is not reached yet\./,
     );
 });
 

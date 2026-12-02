@@ -6199,6 +6199,32 @@ export const ENGINE_OPERATIONS = operations({
      * generation consumes spells nothing (the engine reach erases it).
      */
     parseNodeParticleSource: generationStep(1),
+    /**
+     * Prepared VAT payloads the program builds, each record copied into
+     * the native payload at run time (`bbl::ir::vat_bakes`); the engine
+     * reach proves no record carries bone captures.
+     */
+    createVatBakeResults: {
+        features: ["mesh:vat", "mesh:vat-prepared"],
+        parameters: [handle("engine"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    /**
+     * A native set's emitter provider (the engine reach's): its function
+     * value, which the build it is passed to samples
+     * (`bbl::ir::f32_array_callback`); its options are the build's.
+     */
+    withNodeParticleEmitterProvider: {
+        features: ["particle:node"],
+        parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
     buildNodeParticleSet: generationStep(4, 3),
     buildNodeParticleSetWithBlendModes: generationStep(4, 3),
     buildNodeParticleSetWithFlowMaps: generationStep(4, 3),
