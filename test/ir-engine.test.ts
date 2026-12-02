@@ -12721,3 +12721,50 @@ main().catch(console.error);
         runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
+
+test("samples a colorless render target's depth through a no-color view and shows it as an emissive texture", (t) => {
+    const source = (provider: string) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPbrNoColorMaterialView, createPlane, createRenderTargetTexture, createSceneContext, createStandardMaterial, createStandardNoColorMaterialView, createTorus, registerScene, setStandardEmissiveTexture, startEngine, withSampledDepthTexture } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const { texture } = createRenderTargetTexture(engine, { lbl: "depth", dFormat: "depth24plus-stencil8", samples: 1, size: { width: 256, height: 256 } }${provider});
+    const material = createStandardMaterial();
+    const torus = createTorus(engine, {});
+    torus.material = material;
+    addToScene(scene, torus);
+    createStandardNoColorMaterialView(material);
+    createPbrNoColorMaterialView(createPbrMaterial({}));
+    const display = createPlane(engine, { width: 2, height: 2 });
+    const shown = createStandardMaterial();
+    setStandardEmissiveTexture(shown, texture);
+    display.material = shown;
+    addToScene(scene, display);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(", withSampledDepthTexture"), { fileName: "sampled-depth.ts" });
+    assert.match(cpp, /options\.sampled_depth = true;/);
+    assert.match(cpp, /bbl::create_standard_no_color_material_view\(/);
+    assert.match(cpp, /bbl::create_pbr_no_color_material_view\(/);
+    assert.match(cpp, /bbl::set_standard_emissive_texture\(\w+, \w+, \*bbl::stored_render_texture\(bbl::StoredTexture\{\w+\}\)\)/);
+    assert.ok(manifest.features.includes("material:standard-emissive-render-texture"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/sampled-depth");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, ["/Zs", "/I", resolve(output, "upstream/include"), file]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    assert.throws(
+        () => compileIrSource(source(""), { fileName: "sampled-depth.ts" }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A colorless render-target texture requires withSampledDepthTexture.",
+    );
+});

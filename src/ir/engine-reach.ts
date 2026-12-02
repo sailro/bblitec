@@ -523,6 +523,7 @@ import {
 import { positiveCountLiteral } from "../compiler/option-helpers.js";
 import { writable } from "../compiler/emission-transaction.js";
 import {
+    RENDER_TARGET_DEPTH_SAMPLING,
     RENDER_TARGET_OPTION_NAMES,
     RENDER_TARGET_OPTIONS_REFUSAL,
     renderTargetColorFormat,
@@ -3546,6 +3547,23 @@ function reachOnce(
                 reachFeature("frame-graph:task-material-override", call.node);
                 return undefined;
             }
+            // A no-color view: a Standard material's a slot of its own, a
+            // scene-code PBR material's a copy of its record.
+            case "createStandardNoColorMaterialView":
+                sceneManifest.recordSceneMaterialSlot();
+                return { kind: "material", value: { kind: "material", cpp: "" } };
+            case "createPbrNoColorMaterialView":
+                return {
+                    kind: "material",
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        scenePbrMaterialIndex:
+                            sceneManifest.recordScenePbrNoColorView(
+                                scenePbrMaterialOf(name, call, args),
+                            ),
+                    },
+                };
             // A stamp on a created PBR material's composition row (the pin's
             // skybox and gamma albedo setters).
             case "setPbrSkybox":
@@ -3578,12 +3596,33 @@ function reachOnce(
                         "createRenderTargetTexture takes its descriptor.",
                     );
                 const descriptor = renderTargetDescriptor(options);
-                if (!descriptor.signature.hasColor)
-                    refuse(
-                        call.node,
-                        "A colorless render-target texture requires withSampledDepthTexture.",
-                    );
-                prepared.set(options, descriptor.cpp);
+                // The depth provider: `withSampledDepthTexture`, or none.
+                const provider = argument(call, 2);
+                const providerValue = provider && generationValue(provider);
+                const sampled =
+                    provider !== undefined &&
+                    engineConstantName(provider) === "withSampledDepthTexture";
+                if (
+                    provider &&
+                    !sampled &&
+                    providerValue !== null &&
+                    providerValue !== undefined
+                )
+                    refuse(provider.node, RENDER_TARGET_DEPTH_SAMPLING.provider);
+                if (
+                    sampled &&
+                    (!descriptor.signature.depthFormat ||
+                        descriptor.signature.samples !== 1)
+                )
+                    refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.singleSample);
+                if (!descriptor.signature.hasColor && !sampled)
+                    refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.colorless);
+                prepared.set(
+                    options,
+                    sampled
+                        ? RENDER_TARGET_DEPTH_SAMPLING.cpp(descriptor.cpp)
+                        : descriptor.cpp,
+                );
                 return {
                     kind: "render-target-texture",
                     signature: descriptor.signature,
@@ -6133,40 +6172,43 @@ function reachOnce(
             // A file texture's arm or a render texture's.
             case "setStandardEmissiveTexture": {
                 const texture = args[1];
-                if (texture?.kind !== "texture" || texture.storage !== "file")
+                if (
+                    texture?.kind !== "texture" ||
+                    (texture.storage !== "file" && texture.storage !== "render")
+                )
                     return refuse(
                         call.node,
-                        "setStandardEmissiveTexture of a texture other than a loaded file's is not reached yet.",
+                        "setStandardEmissiveTexture of a texture other than a loaded file's or a render target's is not reached yet.",
                     );
+                const file = texture.storage === "file";
                 reachFeature(
-                    standardEmissiveTexture("", "", "", true).feature,
+                    standardEmissiveTexture("", "", "", file).feature,
                     call.node,
                 );
-                preparedCalls.set(
-                    call,
-                    (engine, [material, file]) =>
-                        standardEmissiveTexture(
-                            engine,
-                            material?.cpp ??
-                                refuse(
-                                    call.node,
-                                    "setStandardEmissiveTexture takes its material.",
-                                ),
-                            // The IR holds a texture as a
-                            // `bbl::StoredTexture`, whose file one this is.
-                            storedDiffuseOperand(
-                                "file",
-                                `bbl::StoredTexture{${
-                                    file?.cpp ??
-                                    refuse(
-                                        call.node,
-                                        "setStandardEmissiveTexture takes its texture.",
-                                    )
-                                }}`,
+                preparedCalls.set(call, (engine, [material, held]) => {
+                    // The IR holds a texture as a `bbl::StoredTexture`: a
+                    // file one, or a render target's facade, whose reference
+                    // it keeps (`retainedRenderTextureCpp`).
+                    const stored = `bbl::StoredTexture{${
+                        held?.cpp ??
+                        refuse(
+                            call.node,
+                            "setStandardEmissiveTexture takes its texture.",
+                        )
+                    }}`;
+                    return standardEmissiveTexture(
+                        engine,
+                        material?.cpp ??
+                            refuse(
+                                call.node,
+                                "setStandardEmissiveTexture takes its material.",
                             ),
-                            true,
-                        ).cpp,
-                );
+                        file
+                            ? storedDiffuseOperand("file", stored)
+                            : `*bbl::stored_render_texture(${stored})`,
+                        file,
+                    ).cpp;
+                });
                 return undefined;
             }
             case "processAreaLightTexture": {
