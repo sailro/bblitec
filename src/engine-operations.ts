@@ -113,6 +113,7 @@ import {
     lightKindFacts,
     type Feature,
     type LightKind,
+    type ScenePbrMaterialManifest,
     type Value,
 } from "./compiler/types.js";
 
@@ -161,6 +162,8 @@ export interface SpelledField {
         check?: (size: string) => string,
     ) => readonly string[] | undefined;
     readonly field?: (name: string) => SpelledField | undefined;
+    /** A dictionary's value at a key, read at run time (`EngineOperand.entry`). */
+    readonly entry?: (name: string) => SpelledField | undefined;
     /** The value's first `count` number lanes, read once (`EngineOperand.numberList`). */
     readonly numberList?: (count: number) => string | undefined;
     /** The value as a `bbl::ir::Value` (`EngineOperand.boxed`). */
@@ -2716,6 +2719,109 @@ function bagLanes(
     );
 }
 
+/**
+ * `createGridSpriteAtlas`'s options, each spelled: only those the scene
+ * named, each carrying its presence; an absent one takes the pin's own
+ * `??` in the lowered partition (pinned-grid-atlas.ts).
+ */
+export interface GridSpriteAtlasSpelling {
+    readonly cellWidthPx: string;
+    readonly cellHeightPx: string;
+    readonly columns?: string;
+    readonly rows?: string;
+    readonly marginPx?: string;
+    readonly spacingPx?: string;
+    readonly pivot?: readonly [string, string];
+    readonly premultipliedAlpha?: string;
+}
+
+/** The options `createGridSpriteAtlas` names. */
+const GRID_SPRITE_ATLAS_OPTIONS: ReadonlySet<string> = new Set([
+    "cellWidthPx",
+    "cellHeightPx",
+    "columns",
+    "rows",
+    "marginPx",
+    "spacingPx",
+    "pivot",
+    "premultipliedAlpha",
+]);
+
+/** `createGridSpriteAtlas`'s native call over a texture and its options struct (`gridSpriteAtlasOptionsCpp`). */
+export function gridSpriteAtlasCpp(
+    engine: string,
+    texture: string,
+    options: string,
+): string {
+    return `bbl::create_grid_sprite_atlas(${engine}, ${texture}, ${options})`;
+}
+
+/** `bbl::GridSpriteAtlasOptions` of the options the scene named. */
+export function gridSpriteAtlasOptionsCpp(
+    options: GridSpriteAtlasSpelling,
+): string {
+    const named: string[] = [
+        `.cell_width_px = ${options.cellWidthPx}`,
+        `.cell_height_px = ${options.cellHeightPx}`,
+    ];
+    const present = (member: string, value: string | undefined): void => {
+        if (value !== undefined)
+            named.push(`.has_${member} = true`, `.${member} = ${value}`);
+    };
+    present("columns", options.columns);
+    present("rows", options.rows);
+    present("margin_px", options.marginPx);
+    present("spacing_px", options.spacingPx);
+    present(
+        "pivot",
+        options.pivot &&
+            `bbl::Vec2{static_cast<float>(${options.pivot[0]}), static_cast<float>(${options.pivot[1]})}`,
+    );
+    present("premultiplied_alpha", options.premultipliedAlpha);
+    return `bbl::GridSpriteAtlasOptions{${named.join(", ")}}`;
+}
+
+/** `createGridSpriteAtlas`'s options from a bag spelled at run time. */
+function gridSpriteAtlasFromBag(options: SpelledField): GridSpriteAtlasSpelling {
+    if (!options.names)
+        return options.fail(
+            "createGridSpriteAtlas options are spelled from an object literal only.",
+        );
+    for (const name of options.names)
+        if (!GRID_SPRITE_ATLAS_OPTIONS.has(name))
+            options.fail(`createGridSpriteAtlas option '${name}' is not lowered.`);
+    const number = (name: string): string | undefined => {
+        const field = options.field?.(name);
+        return field && spelledNumber(field, `createGridSpriteAtlas ${name}`);
+    };
+    const cellWidthPx = number("cellWidthPx");
+    const cellHeightPx = number("cellHeightPx");
+    if (cellWidthPx === undefined || cellHeightPx === undefined)
+        return options.fail(
+            "createGridSpriteAtlas requires cellWidthPx and cellHeightPx.",
+        );
+    const pivotField = options.field?.("pivot");
+    const pivot = pivotField && bagLanes(pivotField, "pivot", 2);
+    const premultiplied = options.field?.("premultipliedAlpha");
+    const columns = number("columns");
+    const rows = number("rows");
+    const marginPx = number("marginPx");
+    const spacingPx = number("spacingPx");
+    const premultipliedAlpha =
+        premultiplied &&
+        spelledBoolean(premultiplied, "createGridSpriteAtlas premultipliedAlpha");
+    return {
+        cellWidthPx,
+        cellHeightPx,
+        ...(columns === undefined ? {} : { columns }),
+        ...(rows === undefined ? {} : { rows }),
+        ...(marginPx === undefined ? {} : { marginPx }),
+        ...(spacingPx === undefined ? {} : { spacingPx }),
+        ...(pivot ? { pivot: [pivot[0]!, pivot[1]!] as const } : {}),
+        ...(premultipliedAlpha === undefined ? {} : { premultipliedAlpha }),
+    };
+}
+
 /** `BillboardSpriteProps` for an add from an options bag spelled at run time. */
 function billboardPropsFromBag(props: SpelledField, operation: string): string {
     if (!props.names)
@@ -3289,6 +3395,23 @@ export function retainedMeshFromDataCpp(
  */
 export function runtimeStreamsMeshCpp(engine: string, factory: string): string {
     return `([&] { auto mesh = ${factory}; ${recordAt(`${engine}.meshes`, "mesh")}.runtime_attribute_features = true; return mesh; }())`;
+}
+
+/** What `updateTexture2DFromPixels` reaches (`pixels-texture-writes.ts`). */
+export const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
+
+/**
+ * `updateTexture2DFromPixels`'s native call: the texture, the texels and
+ * the four region lanes, each a `std::optional<double>` (`std::nullopt`
+ * for the pin's default).
+ */
+export function updateTexture2DFromPixelsCpp(
+    engine: string,
+    texture: string,
+    data: string,
+    region: readonly string[],
+): string {
+    return `bbl::update_texture_2d_from_pixels(${[engine, texture, data, ...region].join(", ")})`;
 }
 
 /** A Standard material opt-in generation consumes, reaching `feature`. */
@@ -4394,6 +4517,45 @@ export const ENVIRONMENT_ROTATION = {
 } as const;
 
 /** The engine operations by pinned export name (`createSphere`). */
+/**
+ * A shadow generator's deformable-bounds registration, a flag its caster
+ * fit reads where it fills a caster's bounds (the pin's bounds provider):
+ * its feature and its native call, for both pipelines.
+ */
+export const DEFORMABLE_SHADOW_BOUNDS = {
+    enableMorphTargetShadows: {
+        feature: "shadow:morph-bounds",
+        cpp: (engine: string, generator: string): string =>
+            `bbl::enable_morph_target_shadows(${engine}, ${generator})`,
+    },
+    enableSkeletonShadows: {
+        feature: "shadow:skeleton-bounds",
+        cpp: (engine: string, generator: string): string =>
+            `bbl::enable_skeleton_shadows(${engine}, ${generator})`,
+    },
+} as const satisfies Record<
+    string,
+    {
+        readonly feature: Feature;
+        readonly cpp: (engine: string, generator: string) => string;
+    }
+>;
+
+/** The engine operation registering a shadow generator's deformable bounds (`DEFORMABLE_SHADOW_BOUNDS`). */
+function deformableShadowBounds(
+    name: keyof typeof DEFORMABLE_SHADOW_BOUNDS,
+): EngineOperation {
+    const bounds = DEFORMABLE_SHADOW_BOUNDS[name];
+    return {
+        ordered: true,
+        features: [bounds.feature],
+        parameters: [handle("shadow-generator")],
+        required: 1,
+        spell: (engine, [generator]) => bounds.cpp(engine, generator ?? ""),
+        synchronous: true,
+    };
+}
+
 export const ENGINE_OPERATIONS = operations({
     /**
      * The engine the program opens is the window the entry creates
@@ -6438,6 +6600,34 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
+    // A region of the texture's shared texels (pixels-texture.ts): each
+    // region argument omitted takes the pin's default in the lowered body.
+    updateTexture2DFromPixels: {
+        features: [PIXELS_TEXTURE_WRITES_FEATURE],
+        parameters: [
+            handle("engine"),
+            handle("texture"),
+            { kind: "pixels" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, texture, data, ...region]) =>
+            updateTexture2DFromPixelsCpp(
+                engine ?? "",
+                texture ?? "",
+                data ?? "",
+                [0, 1, 2, 3].map((index) => {
+                    const lane = region[index];
+                    return lane === undefined
+                        ? "std::nullopt"
+                        : `std::optional<double>(${lane})`;
+                }),
+            ),
+        synchronous: true,
+    },
     /** Its mesh arrives through `create_mesh_from_data`: no primitive of its own, no UV2, tangents or colours. */
     createTorusKnot: {
         sceneMesh: "from-data",
@@ -7417,6 +7607,95 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * The PBR lightmap extension's registration, which generation performs
+     * before it composes: what it selects natively is the material record's
+     * lightmap lanes, its texture slot and the composed arm.
+     */
+    enablePbrLightmap: {
+        ...generationStep(0),
+        features: ["material:pbr", "material:lightmap", "renderer:scene"],
+    },
+    /** The loader's bone-control chunk, which generation selects: nothing runs (`BONE_CONTROL.order`). */
+    enableBoneControl: {
+        ...generationStep(0),
+        features: ["loader:gltf-bone-control"],
+    },
+    /** The bone, or undefined for a miss (`box_engine` of an invalid handle). */
+    getBoneByName: {
+        features: [],
+        parameters: [
+            handle("skeleton"),
+            {
+                kind: "bag",
+                spell: (name) =>
+                    name.text?.() ??
+                    name.fail("getBoneByName's name is a string here."),
+            },
+        ],
+        required: 2,
+        spell: (engine, [skeleton, name]) =>
+            `bbl::ir::box_engine(${BONE_CONTROL.boneByName(engine, skeleton ?? "", name ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    setBoneVisible: {
+        features: [],
+        parameters: [
+            handle("skeleton"),
+            handle("bone"),
+            {
+                kind: "bag",
+                spell: (visible) =>
+                    visible.boolean?.() ??
+                    visible.fail("setBoneVisible's visibility is a boolean here."),
+            },
+        ],
+        required: 3,
+        spell: (engine, [skeleton, bone, visible]) =>
+            BONE_CONTROL.visible(engine, skeleton ?? "", bone ?? "", visible ?? ""),
+        synchronous: true,
+    },
+    /** `SHADOW_ONLY`: its writes over the material, which the engine reach prepares. */
+    setShadowOnly: {
+        features: [],
+        parameters: [handle("material"), { kind: "prepared" }],
+        required: 1,
+        spell: (_engine, [, writes]) => writes ?? "",
+        synchronous: true,
+    },
+    /**
+     * A PBR material's lightmap: composition input the engine reach records
+     * (`ScenePbrLightmapManifest`), and the run-time level the call writes.
+     */
+    setPbrLightmap: {
+        features: ["material:pbr"],
+        parameters: [
+            handle("material"),
+            { kind: "prepared" },
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: (engine, [material, texture, level]) =>
+            pbrLightmapCpp(engine, material ?? "", texture ?? "", level ?? "1.0f"),
+        synchronous: true,
+    },
+    /**
+     * The material's mark that `stdUvTransformExt._meshFeatures` reads back;
+     * the pin's preload of the extension module has no native counterpart.
+     */
+    enableMaterialUvTransform: {
+        features: [
+            "material:standard",
+            "material:standard-uv-transform",
+            "renderer:scene",
+        ],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::enable_material_uv_transform(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /**
      * A Standard material's lightmap: a loaded file texture, or null to clear
      * it (`bbl::FileTexture{}`), bound ahead of registration
      * (`STANDARD_LIGHTMAP_REFUSALS`).
@@ -7477,6 +7756,23 @@ export const ENGINE_OPERATIONS = operations({
                 options ?? "",
             ),
         result: "billboard-system",
+        synchronous: true,
+    },
+    /** A grid atlas over a texture: the pin's partition, lowered (pinned-grid-atlas.ts). */
+    createGridSpriteAtlas: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("texture"),
+            {
+                kind: "bag",
+                spell: (bag) =>
+                    gridSpriteAtlasOptionsCpp(gridSpriteAtlasFromBag(bag)),
+            },
+        ],
+        required: 2,
+        spell: (engine, [texture, options]) =>
+            gridSpriteAtlasCpp(engine, texture ?? "", options ?? ""),
+        result: "sprite-atlas",
         synchronous: true,
     },
     addBillboardSpriteIndex: {
@@ -7984,6 +8280,8 @@ export const ENGINE_OPERATIONS = operations({
      * decides is which materials compose a no-colour view: the caster
      * pass draws each mesh through its material's own one.
      */
+    enableMorphTargetShadows: deformableShadowBounds("enableMorphTargetShadows"),
+    enableSkeletonShadows: deformableShadowBounds("enableSkeletonShadows"),
     setShadowTaskCasterMeshes: {
         features: ["material:no-color-view"],
         parameters: [handle("shadow-generator"), { kind: "prepared" }],
@@ -8228,6 +8526,77 @@ export const BENT_NORMALS_ORDER_REFUSAL =
     "enableBentNormals is lowered as an unconditional call before " +
     "scene registration: a material built before it composes " +
     "without the bent-normal arm.";
+
+/**
+ * `setShadowOnly`: composition input the scene PBR material's row records,
+ * before registration, and the material record's writes.
+ */
+export const SHADOW_ONLY = {
+    order: "Shadow-only composition requires unconditional construction before scene registration.",
+    options: ["color", "opacity", "falloff"],
+    /** The record writes, as statements over the material `material` names. */
+    statements: (
+        engine: string,
+        material: string,
+        options: NonNullable<ScenePbrMaterialManifest["shadowOnly"]>,
+    ): string => {
+        const record = recordAt(`${engine}.materials`, material);
+        return `${record}.shadow_only = true; ${record}.shadow_only_color = {${options.color.map(floatLiteral).join(", ")}}; ${record}.shadow_only_opacity = ${floatLiteral(options.opacity)}; ${record}.shadow_only_falloff = ${floatLiteral(options.falloff)}; ${record}.alpha_mode = bbl::MaterialAlphaMode::blend`;
+    },
+} as const;
+
+/**
+ * Bone control (`enableBoneControl`): its order, and the bone reads and
+ * writes over a loaded skeleton.
+ */
+export const BONE_CONTROL = {
+    order:
+        "enableBoneControl installs the pin's builder hook, so " +
+        "only a glTF loaded after it carries skeletons. This " +
+        "port emits one loader for every load and cannot give " +
+        "two assets different builders, so call it before the " +
+        "first load.",
+    /** The skin's first joint of the name; an invalid handle for a miss. */
+    boneByName: (engine: string, skeleton: string, name: string): string =>
+        `bbl::get_bone_by_name(${engine}, ${skeleton}, ${name})`,
+    visible: (
+        engine: string,
+        skeleton: string,
+        bone: string,
+        visible: string,
+    ): string =>
+        `bbl::set_bone_visible(${engine}, ${skeleton}, ${bone}, ${visible})`,
+} as const;
+
+/** `setPbrLightmap`'s refusals, in either pipeline. */
+export const PBR_LIGHTMAP_REFUSALS = {
+    texture:
+        "A reached lightmap is a `loadTexture2D` image: the " +
+        "extension binds the texture's own view and sampler, " +
+        "and its V-flip arm folds the texture-object " +
+        "`invertY` this port only records for a loaded one.",
+    order:
+        "setPbrLightmap is reached before `enablePbrLightmap()`. " +
+        "Upstream that setter stamps a material no registered " +
+        "extension detects, so nothing composes and nothing " +
+        "renders; composition is settled where the call sits " +
+        "here, so the opt-in has to precede it.",
+    options:
+        "Reached lightmap options support level, coordIndex, useAsShadowmap, and gamma.",
+    coordIndex:
+        "A lightmap samples TEXCOORD_0 or TEXCOORD_1; the pinned " +
+        "extension declares no other UV set.",
+} as const;
+
+/** `setPbrLightmap`'s native call: the material, its file texture and its run-time level. */
+export function pbrLightmapCpp(
+    engine: string,
+    material: string,
+    texture: string,
+    level: string,
+): string {
+    return `bbl::set_pbr_lightmap(${engine}, ${material}, ${texture}, ${level})`;
+}
 
 /** `setStandardLightmapTexture`'s refusals: its run order and its texture. */
 export const STANDARD_LIGHTMAP_REFUSALS = {

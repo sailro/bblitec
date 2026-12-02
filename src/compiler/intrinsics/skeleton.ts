@@ -1,6 +1,10 @@
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
-import { SCENE_SKELETON } from "../../engine-operations.js";
+import {
+    BONE_CONTROL,
+    ENGINE_OPERATIONS,
+    SCENE_SKELETON,
+} from "../../engine-operations.js";
 import { argumentAt } from "../syntax.js";
 import { handleCppType } from "../data-types.js";
 import type { Value } from "../types.js";
@@ -170,17 +174,10 @@ export function compileSkeletonIntrinsic(
             // the call creates nothing, so it emits no statement; what it
             // does is decide which loader is generated.
             context.expectArgumentCount(call, 0, 0);
-            if (context.assetRegistry.gltfAlreadyLoaded()) {
-                context.fail(
-                    call,
-                    "enableBoneControl installs the pin's builder hook, so " +
-                        "only a glTF loaded after it carries skeletons. This " +
-                        "port emits one loader for every load and cannot give " +
-                        "two assets different builders, so call it before the " +
-                        "first load.",
-                );
-            }
-            context.reachFeature("loader:gltf-bone-control", call);
+            if (context.assetRegistry.gltfAlreadyLoaded())
+                context.fail(call, BONE_CONTROL.order);
+            for (const feature of ENGINE_OPERATIONS.enableBoneControl.features)
+                context.reachFeature(feature, call);
             return { kind: "void", cpp: "" };
         }
 
@@ -203,7 +200,7 @@ export function compileSkeletonIntrinsic(
                 kind: "declaration",
                 type: `const ${handleCppType("bone")}`,
                 name: bone,
-                initializer: `bbl::get_bone_by_name(${engine}, ${skeleton.cpp}, ${name})`,
+                initializer: BONE_CONTROL.boneByName(engine, skeleton.cpp, name),
             });
             return {
                 kind: "bone",
@@ -228,10 +225,12 @@ export function compileSkeletonIntrinsic(
             );
             return {
                 kind: "void",
-                cpp:
-                    `bbl::set_bone_visible(` +
-                    `${context.requireEngine(skeleton, call)}, ` +
-                    `${skeleton.cpp}, ${bone.cpp}, ${visible})`,
+                cpp: BONE_CONTROL.visible(
+                    context.requireEngine(skeleton, call),
+                    skeleton.cpp,
+                    bone.cpp,
+                    visible,
+                ),
             };
         }
 

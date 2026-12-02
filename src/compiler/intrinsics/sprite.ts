@@ -37,6 +37,9 @@ import {
     spriteCustomShaderOptionRefusal,
     spriteCustomShaderRefusals,
     type SpriteCustomShaderFactory,
+    updateTexture2DFromPixelsCpp,
+    gridSpriteAtlasCpp,
+    gridSpriteAtlasOptionsCpp,
 } from "../../engine-operations.js";
 import { retainedOptions, emitPresentOption } from "./retained-options.js";
 import {
@@ -1080,33 +1083,32 @@ function compileCreateGridSpriteAtlas(
         }
         return value.cpp;
     };
-    context.reachFeature("sprite:2d", call);
-    // Only the options the scene named: each carries its presence, and an
-    // absent one takes createGridSpriteAtlas's own `??` in the lowered
-    // partition (pinned-grid-atlas.ts), which is where the pin resolves it.
-    const named: string[] = [
-        `.cell_width_px = ${numberValue(cellWidth, "cellWidthPx")}`,
-        `.cell_height_px = ${numberValue(cellHeight, "cellHeightPx")}`,
-    ];
-    const present = (member: string, value: string): void => {
-        named.push(`.has_${member} = true`, `.${member} = ${value}`);
-    };
-    if (columns) present("columns", numberValue(columns, "columns"));
-    if (rows) present("rows", numberValue(rows, "rows"));
-    if (margin) present("margin_px", numberValue(margin, "marginPx"));
-    if (spacing) present("spacing_px", numberValue(spacing, "spacingPx"));
-    if (pivot) {
-        present(
-            "pivot",
-            `bbl::Vec2{static_cast<float>(${pivot[0]}), static_cast<float>(${pivot[1]})}`,
-        );
-    }
-    if (premultiplied) present("premultiplied_alpha", premultiplied.cpp);
+    for (const feature of ENGINE_OPERATIONS.createGridSpriteAtlas.features)
+        context.reachFeature(feature, call);
     return {
         kind: "sprite-atlas",
-        cpp:
-            `bbl::create_grid_sprite_atlas(${engine}, ${texture.cpp}, ` +
-            `bbl::GridSpriteAtlasOptions{${named.join(", ")}})`,
+        cpp: gridSpriteAtlasCpp(
+            engine,
+            texture.cpp,
+            gridSpriteAtlasOptionsCpp({
+                cellWidthPx: numberValue(cellWidth, "cellWidthPx"),
+                cellHeightPx: numberValue(cellHeight, "cellHeightPx"),
+                ...(columns
+                    ? { columns: numberValue(columns, "columns") }
+                    : {}),
+                ...(rows ? { rows: numberValue(rows, "rows") } : {}),
+                ...(margin
+                    ? { marginPx: numberValue(margin, "marginPx") }
+                    : {}),
+                ...(spacing
+                    ? { spacingPx: numberValue(spacing, "spacingPx") }
+                    : {}),
+                ...(pivot ? { pivot: [pivot[0]!, pivot[1]!] as const } : {}),
+                ...(premultiplied
+                    ? { premultipliedAlpha: premultiplied.cpp }
+                    : {}),
+            }),
+        ),
         engineCpp: engine,
     };
 }
@@ -2121,17 +2123,15 @@ function compileUpdateTexture2DFromPixels(
             ).cpp + ".to_optional()"
         );
     });
-    context.reachFeature("texture:pixels-writes", call);
+    for (const feature of ENGINE_OPERATIONS.updateTexture2DFromPixels.features)
+        context.reachFeature(feature, call);
     context.admissions.noteNodeInputAdmissionFailure(
         call,
         "Node input bindings do not represent later GPU writes to a texture producer.",
     );
     return {
         kind: "void",
-        cpp:
-            "bbl::update_texture_2d_from_pixels(" +
-            [engineCpp, textureCpp, dataCpp, ...region].join(", ") +
-            ")",
+        cpp: updateTexture2DFromPixelsCpp(engineCpp, textureCpp, dataCpp, region),
     };
 }
 

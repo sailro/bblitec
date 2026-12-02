@@ -52,6 +52,11 @@ import {
 } from "../compiler/material-plugin.js";
 import { materialPluginFold } from "./material-plugins.js";
 import {
+    enclosingWalk,
+    foldedLightmapMeshWalk,
+    iteratesSceneMeshes,
+} from "../compiler/lightmap-mesh-walk.js";
+import {
     arrayElementType,
     fixedTupleElements,
     holdsOnly,
@@ -105,6 +110,7 @@ import type {
     Feature,
     GeometryOutputTaskManifest,
     NodeShadowLight,
+    ScenePbrLightmapManifest,
     SsaoTaskManifest,
     GeometryTextureTypeName,
     PixelsTextureSource,
@@ -141,6 +147,9 @@ import {
     scenePbrMaterialIndexOf,
     SHADER_UNIFORM_WRITE_LANES,
     STANDARD_LIGHTMAP_REFUSALS,
+    PBR_LIGHTMAP_REFUSALS,
+    SHADOW_ONLY,
+    BONE_CONTROL,
     BENT_NORMALS_ORDER_REFUSAL,
     SPRITE_CUSTOM_SHADER_FAMILIES,
     spriteCustomShaderCpp,
@@ -219,6 +228,7 @@ import {
     engineConstantName,
     generationDocument,
     isDecodedDocument,
+    isDocumentPart,
     objectField,
     localInitializer,
     loopIterable,
@@ -230,6 +240,7 @@ import {
     programCallee,
     isFetchedGltfData,
     isGeneratedGltfData,
+    settledNullish,
     settledTest,
     assignedValueRead,
     localCalledFunctions,
@@ -566,6 +577,10 @@ import {
     type ParticleScalar,
 } from "../compiler/intrinsics/particle.js";
 import { pinnedDefaultFlag } from "../lowering/pinned-material-defaults.js";
+import {
+    TEXTURE_UV_PROPERTIES,
+    TEXTURE_UV_REFUSALS,
+} from "../lowering/standard-uv-transform-lowerer.js";
 import {
     isTextLayoutNumber,
     loadTextFont,
@@ -1016,6 +1031,12 @@ export type StoreSpelling =
     | { readonly kind: "scene-node-name" }
     /** A tracked material's PBR layer field (`PBR_TRACKED_LAYER_FIELDS`), its record field. */
     | { readonly kind: "tracked-layer-field"; readonly field: string }
+    /** A `Texture2D`'s UV transform property (`TEXTURE_UV_PROPERTIES`): its record field, and its value when generation settles it (`invertY`). */
+    | {
+          readonly kind: "texture-uv";
+          readonly record: string;
+          readonly known?: boolean;
+      }
     /** A material's `plugins` list folded at generation: the signature or index its attach names (`recordMaterialPluginList`). */
     | { readonly kind: "material-plugins"; readonly signature: number }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
@@ -1564,6 +1585,11 @@ function reachOnce(
         );
     };
     let registered = false;
+    /** Whether run order reached `enablePbrLightmap` (`PBR_LIGHTMAP_REFUSALS.order`). */
+    let pbrLightmapEnabled = false;
+    /** Whether an identifier holds a scene, by its type (a lightmap walk's `scene.meshes`). */
+    const holdsScene = (identifier: ts.Identifier): boolean =>
+        engineHandleKind(checker.getTypeAtLocation(identifier)) === "scene";
     /** The `registerScene` calls, which a page canvas surface registers through the default render task. */
     const sceneRegistrations: ts.Node[] = [];
     let started = false;
@@ -2581,14 +2607,24 @@ function reachOnce(
         const object = unview(textures);
         const record =
             object.kind === "object" ? undefined : runtimeValue(textures);
+        if (record?.kind === "record" && recordEntries.get(record.fields)?.open)
+            return refuse(
+                textures.node,
+                "A node material's textures record a store at a key generation does not know fills.",
+            );
         if (record?.kind === "record")
             return [...record.fields].map(([name, texture]) =>
-                texture?.kind === "texture" && texture.storage === "file"
-                    ? name
-                    : refuse(
+                recordEntries.get(record.fields)?.unset.has(name)
+                    ? refuse(
                           textures.node,
-                          "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
-                      ),
+                          `A node material's texture '${name}' a run may leave unset.`,
+                      )
+                    : texture?.kind === "texture" && texture.storage === "file"
+                      ? name
+                      : refuse(
+                            textures.node,
+                            "Reached node-material textures come from loadTexture2D or createSolidTexture2D.",
+                        ),
             );
         if (object.kind !== "object")
             return refuse(
@@ -3083,6 +3119,12 @@ function reachOnce(
                     );
                 return undefined;
             }
+            // The loader's bone-control chunk, which a load before it would
+            // not take (`BONE_CONTROL.order`).
+            case "enableBoneControl":
+                if (atRunTime || assetRegistry.gltfAlreadyLoaded())
+                    refuse(call.node, BONE_CONTROL.order);
+                return undefined;
             // The loader's camera activation, in run order as the entry
             // compiler records it; the call spells nothing.
             case "enableGltfCameras":
@@ -3526,6 +3568,178 @@ function reachOnce(
                 );
                 return undefined;
             }
+            // The shadow-only composition of the scene-code PBR material the
+            // reach knows, its options generation knows, in run order before
+            // registration; the call writes the material's record.
+            case "setShadowOnly": {
+                if (atRunTime || registered || started)
+                    return refuse(call.node, SHADOW_ONLY.order);
+                const bag = argument(call, 1);
+                const fields = bag
+                    ? (objectFields(bag) ??
+                      refuse(
+                          bag.node,
+                          "setShadowOnly's options are reached as an object literal only.",
+                      ))
+                    : new Map<string, IrExpression>();
+                const number = (key: string): number => {
+                    const field = fields.get(key);
+                    const value = field && generationValue(field);
+                    if (!field) return 1;
+                    return typeof value === "number"
+                        ? value
+                        : refuse(
+                              field.node,
+                              `Shadow-only ${key} is a number generation knows.`,
+                          );
+                };
+                for (const [key, value] of fields)
+                    if (!(SHADOW_ONLY.options as readonly string[]).includes(key))
+                        refuse(
+                            value.node,
+                            `setShadowOnly's option '${key}' is not reached.`,
+                        );
+                const colorField = fields.get("color");
+                const shadowOnly = {
+                    color: colorField
+                        ? (knownColor3(colorField) ??
+                          refuse(
+                              colorField.node,
+                              "Shadow-only color is a colour generation knows.",
+                          ))
+                        : ([0, 0, 0] as const),
+                    opacity: number("opacity"),
+                    falloff: number("falloff"),
+                };
+                sceneManifest.recordScenePbrShadowOnly(
+                    scenePbrMaterialOf(name, call, args),
+                    shadowOnly,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    return `[&](const auto& material) { ${SHADOW_ONLY.statements(engine, "material", shadowOnly)}; }(${at(0).cpp})`;
+                });
+                return undefined;
+            }
+            // The lightmap extension's registration (`setPbrLightmap` reads it).
+            case "enablePbrLightmap":
+                pbrLightmapEnabled = true;
+                return undefined;
+            // A lightmap's composition input on the scene-code PBR material
+            // the reach knows, or on each loaded material a `scene.meshes`
+            // walk's name filter selects (`foldedLightmapMeshWalk`); its
+            // level the run's.
+            case "setPbrLightmap": {
+                if (!pbrLightmapEnabled)
+                    return refuse(call.node, PBR_LIGHTMAP_REFUSALS.order);
+                const [material, texture] = args;
+                const textureArgument = argument(call, 1);
+                if (
+                    !textureArgument ||
+                    texture?.kind !== "texture" ||
+                    texture.storage !== "file"
+                )
+                    return refuse(
+                        textureArgument?.node ?? call.node,
+                        PBR_LIGHTMAP_REFUSALS.texture,
+                    );
+                const facts = textureObjectFacts.get(texture);
+                if (
+                    facts?.invertY === undefined ||
+                    facts.uAng === null
+                )
+                    return refuse(
+                        textureArgument.node,
+                        "A lightmap texture whose invertY or uAng generation does not know is not reached: both pick the extension's V-flip arm.",
+                    );
+                const bag = argument(call, 2);
+                const fields = bag
+                    ? (objectFields(bag) ??
+                      refuse(bag.node, PBR_LIGHTMAP_REFUSALS.options))
+                    : new Map<string, IrExpression>();
+                for (const [key, value] of fields)
+                    if (
+                        !["level", "coordIndex", "useAsShadowmap", "gamma"].includes(
+                            key,
+                        )
+                    )
+                        refuse(value.node, PBR_LIGHTMAP_REFUSALS.options);
+                const known = <T>(
+                    key: string,
+                    fallback: T,
+                    test: (value: unknown) => value is T,
+                ): T => {
+                    const field = fields.get(key);
+                    if (!field) return fallback;
+                    const value = generationValue(field);
+                    return test(value)
+                        ? value
+                        : refuse(
+                              field.node,
+                              `A lightmap's ${key} is a value generation knows.`,
+                          );
+                };
+                const coordIndex = known(
+                    "coordIndex",
+                    1,
+                    (value): value is number => typeof value === "number",
+                );
+                if (coordIndex !== 0 && coordIndex !== 1)
+                    return refuse(
+                        fields.get("coordIndex")?.node ?? call.node,
+                        PBR_LIGHTMAP_REFUSALS.coordIndex,
+                    );
+                const isBoolean = (value: unknown): value is boolean =>
+                    typeof value === "boolean";
+                const lightmap: ScenePbrLightmapManifest = {
+                    coordIndex,
+                    useAsShadowmap: known("useAsShadowmap", false, isBoolean),
+                    gamma: known("gamma", false, isBoolean),
+                    textureInvertY: facts.invertY,
+                    textureUAng: facts.uAng ?? 0,
+                };
+                // The material's record takes a copy of the texture.
+                boundTextures.add(texture);
+                if (
+                    material?.kind === "material" &&
+                    material.value.scenePbrMaterialIndex !== undefined
+                )
+                    sceneManifest.recordScenePbrLightmap(
+                        lightmap,
+                        scenePbrMaterialOf(name, call, args),
+                    );
+                else if (ts.isCallExpression(call.node))
+                    sceneManifest.recordAssetSceneLightmap(
+                        foldedLightmapMeshWalk(
+                            {
+                                checker,
+                                resolveStaticExpression: unwrapExpression,
+                                fail: (node, message) => refuse(node, message),
+                                holdsScene,
+                            },
+                            call.node,
+                        ),
+                        lightmap,
+                        call.node,
+                    );
+                const spellTexture = storedTexture(
+                    textureArgument,
+                    "file",
+                    PBR_LIGHTMAP_REFUSALS.texture,
+                );
+                preparedCalls.set(call, (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const level = at(2).field?.("level");
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        spellTexture(at(1).cpp),
+                        level
+                            ? `static_cast<float>(${spelledNumber(level, "A lightmap's level")})`
+                            : "1.0f",
+                    ]);
+                });
+                return undefined;
+            }
             // The unlit stamp, its tint a colour generation knows: on the
             // scene-code PBR material the reach knows, or on a loaded
             // material each mesh of a proven walk holds, its container's
@@ -3643,13 +3857,6 @@ function reachOnce(
                 const property = (field: PbrSubsurfaceField) =>
                     groups.get(field.group)?.get(field.name);
                 const texture = groups.get("thickness")?.get("texture");
-                const textureCpp =
-                    texture &&
-                    storedTexture(
-                        texture,
-                        "file",
-                        PBR_SUBSURFACE.textureRefusal,
-                    );
                 const resolve = {
                     number: (field: PbrSubsurfaceField) => {
                         const option = property(field);
@@ -3679,10 +3886,18 @@ function reachOnce(
                               );
                     },
                 };
+                // The values refuse first, then the thickness map.
                 const subsurface = pbrSubsurfaceCall(
                     resolve,
                     texture !== undefined,
                 );
+                const textureCpp =
+                    texture &&
+                    storedTexture(
+                        texture,
+                        "file",
+                        PBR_SUBSURFACE.textureRefusal,
+                    );
                 sceneManifest.recordScenePbrSubsurface(
                     subsurface.manifest,
                     index,
@@ -4925,7 +5140,7 @@ function reachOnce(
                     for (const element of literal.elements)
                         if (
                             !element.spread &&
-                            pinnedHandleKind(element.value.type) !== "mesh"
+                            engineHandleKind(element.value.type) !== "mesh"
                         )
                             refuse(
                                 element.value.node,
@@ -5159,9 +5374,14 @@ function reachOnce(
                                 .map(
                                     (texture) =>
                                         `bbl::node_material_texture(${stringLiteral(texture)}, ${
-                                            options
-                                                ?.field?.("textures")
-                                                ?.field?.(texture)?.cpp ??
+                                            (() => {
+                                                const textures =
+                                                    options?.field?.("textures");
+                                                return (
+                                                    textures?.field?.(texture) ??
+                                                    textures?.entry?.(texture)
+                                                );
+                                            })()?.cpp ??
                                             refuse(
                                                 call.node,
                                                 `${name}'s texture '${texture}' is not spelled.`,
@@ -5532,7 +5752,7 @@ function reachOnce(
                     value,
                     texture2DLoadSpelling(assetPathCpp(asset.output), settings),
                 );
-                return {
+                const loaded: Reached = {
                     kind: "texture",
                     storage: "file",
                     ...(loaderOptions
@@ -5546,6 +5766,10 @@ function reachOnce(
                           }
                         : {}),
                 };
+                // The loaded texture object's own `invertY` (asset.ts's
+                // `textureObjectInvertY`): false, whatever the load decoded.
+                textureObjectFacts.set(loaded, { invertY: false });
+                return loaded;
             }
             // The pin's processor run at generation over the same load
             // (`packagedAreaLightImage`), its levels packaged; a light's
@@ -6466,6 +6690,22 @@ function reachOnce(
             storeSpellings.set(node, { kind: "ssao-normal", input: "read" });
     };
     /** A store to an engine object's property; `plain` for `=`, not a compound one. */
+    /**
+     * The textures a material slot took a copy of, in run order, which a
+     * later write of a UV transform property would not reach
+     * (`TEXTURE_UV_REFUSALS.bound`).
+     */
+    const boundTextures = new Set<Reached>();
+    /**
+     * The texture-object properties composition reads of a texture (the
+     * lightmap's V-flip arm): its `invertY` as made or written, its `uAng`
+     * as written, null where a write generation does not know replaced it
+     * (`ScenePbrLightmapManifest`).
+     */
+    const textureObjectFacts = new WeakMap<
+        Reached,
+        { invertY?: boolean; uAng?: number | null }
+    >();
     const store = (
         owner: Reached | undefined,
         name: string,
@@ -6632,6 +6872,32 @@ function reachOnce(
             });
             return;
         }
+        // A texture's UV transform property, written on the texture before
+        // a material slot takes its copy (`boundTextures`); its `invertY`
+        // is composition input, which generation settles.
+        const uv = owner?.kind === "texture" ? TEXTURE_UV_PROPERTIES[name] : undefined;
+        if (uv && owner?.kind === "texture") {
+            if (!plain)
+                refuse(node, `A texture's ${name} takes a plain store.`);
+            if (owner.storage !== "pixels" && owner.storage !== "file")
+                refuse(node, TEXTURE_UV_REFUSALS.storage(name));
+            if (boundTextures.has(owner))
+                refuse(node, TEXTURE_UV_REFUSALS.bound(name));
+            const known = generationValue(stored);
+            if (uv.value === "boolean" && typeof known !== "boolean")
+                refuse(node, TEXTURE_UV_REFUSALS.invertY);
+            const facts = textureObjectFacts.get(owner) ?? {};
+            if (typeof known === "boolean") facts.invertY = known;
+            if (name === "uAng")
+                facts.uAng = typeof known === "number" ? known : null;
+            textureObjectFacts.set(owner, facts);
+            storeSpellings.set(node, {
+                kind: "texture-uv",
+                record: uv.record,
+                ...(typeof known === "boolean" ? { known } : {}),
+            });
+            return;
+        }
         // A Standard material's diffuse slot takes the texture through the
         // setter of its storage, which emission spells (`storeSpellings`).
         if (owner?.kind === "material" && name === "diffuseTexture") {
@@ -6640,6 +6906,7 @@ function reachOnce(
                     node,
                     "A diffuse texture the engine reach does not know.",
                 );
+            boundTextures.add(value);
             // The pin clears the slot for undefined, which the setter does not take.
             if (checker.getNonNullableType(stored.type) !== stored.type)
                 refuse(
@@ -6683,6 +6950,7 @@ function reachOnce(
                     `A PBR ${name} other than a loaded file texture is not reached yet.`,
                 );
             reachFeature("material:pbr", node);
+            boundTextures.add(value);
             recordPbrTextureSlotWrite(
                 sceneManifest,
                 owner.value,
@@ -8439,6 +8707,28 @@ function reachOnce(
                 }
                 expression(value.operand);
                 return undefined;
+            // A left operand generation settles decides, as the branch of
+            // a conditional does: whether the right one runs, and which
+            // is the value. One the run settles walks out of run order.
+            case "logical": {
+                const leftOnly =
+                    value.operator === "??"
+                        ? settledNullish(value.left, accessorReads) === false
+                        : settledTest(value.left, accessorReads) ===
+                          (value.operator === "||");
+                const rightToo =
+                    value.operator === "??"
+                        ? settledNullish(value.left, accessorReads) === true
+                        : settledTest(value.left, accessorReads) ===
+                          (value.operator === "&&");
+                if (leftOnly) return expression(value.left, awaited);
+                if (rightToo) {
+                    expression(value.left);
+                    return expression(value.right, awaited);
+                }
+                reachUnordered(value);
+                return undefined;
+            }
             // The branch a test generation settles on this path takes (a
             // followed call's argument, `withPathValues`): the other does
             // not run here. A test the run settles walks out of run order.
@@ -8471,16 +8761,63 @@ function reachOnce(
             // texture a task publishes is held there as an engine value
             // (`taskTextures`).
             case "object":
-                return {
-                    kind: "record",
-                    fields: new Map(
-                        value.fields.map((field, index) => {
-                            const reached = expression(field);
-                            taskTexture(field);
-                            return [value.layout.fields[index]!.name, reached];
-                        }),
-                    ),
-                };
+                return filledRecord(
+                    value.fields.map((field, index) => {
+                        const reached = expression(field);
+                        taskTexture(field);
+                        return [value.layout.fields[index]!.name, reached];
+                    }),
+                );
+            // An object literal of data members and spreads of records the
+            // reach knows: their fields in order, a later one setting a
+            // name again; a name a spread may leave unset keeps what came
+            // before it where it is the same, and a spread's open names
+            // leave its own open (`recordEntries`).
+            case "object-members": {
+                if (
+                    value.members.some(
+                        (member) =>
+                            member.kind !== "field" && member.kind !== "spread",
+                    )
+                ) {
+                    reachUnordered(value);
+                    return undefined;
+                }
+                const members = value.members.flatMap((member) =>
+                    member.kind === "field" || member.kind === "spread"
+                        ? [{ member, reached: expression(member.value) }]
+                        : [],
+                );
+                const fields = new Map<string, Reached | undefined>();
+                const unset = new Set<string>();
+                let open = false;
+                for (const { member, reached: spread } of members) {
+                    if (member.kind === "field") {
+                        const name = value.layout.fields[member.field]?.name;
+                        if (name === undefined) return undefined;
+                        fields.set(name, spread);
+                        unset.delete(name);
+                        continue;
+                    }
+                    if (spread?.kind !== "record") return undefined;
+                    const spreadEntries = recordEntries.get(spread.fields);
+                    if (spreadEntries?.open) open = true;
+                    const spreadUnset = spreadEntries?.unset;
+                    for (const [name, reached] of spread.fields) {
+                        const maybe = spreadUnset?.has(name) ?? false;
+                        if (!maybe || !fields.has(name)) {
+                            fields.set(name, reached);
+                            if (maybe) unset.add(name);
+                            else unset.delete(name);
+                        } else if (!sameReached(fields.get(name), reached))
+                            fields.set(name, undefined);
+                    }
+                }
+                const record = filledRecord([...fields], open);
+                for (const name of unset)
+                    recordEntries.get(record.fields)?.unset.add(name);
+                return record;
+            }
             case "element": {
                 const owner = expression(value.object);
                 const index = generationValue(value.index);
@@ -8635,6 +8972,11 @@ function reachOnce(
                     );
                 else if (value.target.kind === "local" && stored)
                     values.set(value.target.local, stored);
+                else if (
+                    value.target.kind === "element" &&
+                    value.operator === undefined
+                )
+                    recordEntry(value.target, stored);
                 return stored;
             }
             // A program class's constructor running engine operations,
@@ -9125,6 +9467,73 @@ function reachOnce(
                         );
                 });
     };
+    /**
+     * The fields of each record the reach made (`filledRecord`), which a
+     * store at a key generation knows sets in run order (`recordEntry`),
+     * the names a store in a `try` may have left unset, and whether a
+     * store at a key generation does not know left its names open.
+     */
+    const recordEntries = new WeakMap<
+        ReadonlyMap<string, Reached | undefined>,
+        {
+            readonly fields: Map<string, Reached | undefined>;
+            readonly unset: Set<string>;
+            open: boolean;
+        }
+    >();
+    const filledRecord = (
+        entries: readonly (readonly [string, Reached | undefined])[],
+        open = false,
+    ): Reached & { kind: "record" } => {
+        const fields = new Map(entries);
+        recordEntries.set(fields, { fields, unset: new Set(), open });
+        return { kind: "record", fields };
+    };
+    /** Whether two reached values are the same engine value (a texture of one storage). */
+    const sameReached = (
+        left: Reached | undefined,
+        right: Reached | undefined,
+    ): boolean =>
+        left === right ||
+        (left?.kind === "texture" &&
+            right?.kind === "texture" &&
+            left.storage === right.storage);
+    /** How many `try` blocks with a handler run order is in. */
+    let handledTries = 0;
+    /**
+     * `record[key] = value` in run order, on a record a local never
+     * reassigned holds, at a key generation knows: the record has the key
+     * from there, unless the store is in a `try` with a handler, where a
+     * throw may leave it unset. At any other key, its names are open.
+     */
+    const recordEntry = (
+        target: IrPlace & { kind: "element" },
+        stored: Reached | undefined,
+    ): void => {
+        const object = unview(target.object);
+        const owner =
+            object.kind === "local" && !object.local.reassigned
+                ? values.get(object.local)
+                : undefined;
+        const entries =
+            owner?.kind === "record" ? recordEntries.get(owner.fields) : undefined;
+        if (!entries) return;
+        const key = generationValue(target.index);
+        if (typeof key !== "string") {
+            entries.open = true;
+            return;
+        }
+        if (handledTries > 0 && !entries.fields.has(key)) entries.unset.add(key);
+        else if (handledTries === 0) entries.unset.delete(key);
+        entries.fields.set(
+            key,
+            handledTries > 0 &&
+                entries.fields.has(key) &&
+                !sameReached(entries.fields.get(key), stored)
+                ? undefined
+                : stored,
+        );
+    };
     /** A statement in run order; a `return`'s value is what it returns. */
     const statement = (
         each: IrStatement,
@@ -9138,7 +9547,9 @@ function reachOnce(
             const reached = each.initializer && expression(each.initializer);
             if (reached) values.set(each.local, reached);
             if (
-                (each.initializer && isDecodedDocument(each.initializer)) ||
+                (each.initializer &&
+                    (isDecodedDocument(each.initializer) ||
+                        isDocumentPart(each.initializer))) ||
                 reached?.kind === "particle-graph" ||
                 reached?.kind === "particle-set" ||
                 reached?.kind === "particle-system" ||
@@ -9162,9 +9573,14 @@ function reachOnce(
         // it stands.
         else if (each.kind === "try") {
             let result: { returned: Reached | undefined } | undefined;
-            for (const inner of each.body.statements) {
-                result = statement(inner);
-                if (result) break;
+            if (each.handler) handledTries++;
+            try {
+                for (const inner of each.body.statements) {
+                    result = statement(inner);
+                    if (result) break;
+                }
+            } finally {
+                if (each.handler) handledTries--;
             }
             const handler = each.handler;
             if (handler) inPlace(handler, () => reachUnordered(handler));
@@ -9434,18 +9850,39 @@ function reachOnce(
         }
     };
     /**
+     * What every call site passes a parameter, joined: the one value they
+     * all pass, or a texture of the one storage they all pass one of, its
+     * own source no longer known; undefined otherwise.
+     */
+    const joinedArgument = (
+        passed: readonly (Reached | undefined)[],
+    ): Reached | undefined => {
+        const [first] = passed;
+        if (!first) return undefined;
+        if (passed.every((each) => each === first)) return first;
+        return first.kind === "texture" &&
+            passed.every(
+                (each) =>
+                    each?.kind === "texture" && each.storage === first.storage,
+            )
+            ? { kind: "texture", storage: first.storage }
+            : undefined;
+    };
+    /**
      * A function walked out of run order, once: each parameter but a rest
-     * one bound to what every call site passes it when they all pass the
-     * same; its initializers run at a time generation does not know.
+     * one bound to what every call site passes it, joined
+     * (`joinedArgument`); its initializers run at a time generation does
+     * not know.
      */
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
         const sites = bindings.get(fn) ?? [];
         for (const [index, parameter] of fn.parameters.entries()) {
-            const first = parameter.rest ? undefined : sites[0]?.[index];
-            if (first && sites.every((site) => site[index] === first))
-                values.set(parameter.local, first);
+            const joined = parameter.rest
+                ? undefined
+                : joinedArgument(sites.map((site) => site[index]));
+            if (joined) values.set(parameter.local, joined);
             else values.delete(parameter.local);
             if (parameter.initializer) reachUnordered(parameter.initializer);
         }
@@ -9523,8 +9960,13 @@ function reachOnce(
         const added = argument(call, 1);
         const entity = added && boundValue(added);
         const addedKind = added && pinnedHandleKind(added.type);
+        // A lightmap a `scene.meshes` walk's every visit stamps records the
+        // walk's selection, the same at every call (`foldedLightmapMeshWalk`).
+        const walk =
+            name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
         if (
             recordsNothingPerCall(operation) ||
+            (walk !== undefined && iteratesSceneMeshes(walk, holdsScene)) ||
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
                 unview(added).kind !== "array") ||

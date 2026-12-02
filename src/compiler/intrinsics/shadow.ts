@@ -6,6 +6,7 @@ import type { Value } from "../types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import {
     CSM_STATIC_CACHE,
+    DEFORMABLE_SHADOW_BOUNDS,
     ENGINE_OPERATIONS,
 } from "../../engine-operations.js";
 import {
@@ -340,17 +341,14 @@ export function compileShadowIntrinsic(
                 "shadow-generator",
                 argumentAt(call, 0),
             );
-            const morph = importedName === "enableMorphTargetShadows";
-            context.reachFeature(
-                morph ? "shadow:morph-bounds" : "shadow:skeleton-bounds",
-                call,
-            );
+            const bounds = DEFORMABLE_SHADOW_BOUNDS[importedName];
+            context.reachFeature(bounds.feature, call);
             return {
                 kind: "void",
-                cpp:
-                    `bbl::${morph ? "enable_morph_target_shadows" : "enable_skeleton_shadows"}(` +
-                    `${context.requireEngine(generator, call)}, ` +
-                    `${generator.cpp})`,
+                cpp: bounds.cpp(
+                    context.requireEngine(generator, call),
+                    generator.cpp,
+                ),
             };
         }
 

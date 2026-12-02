@@ -546,12 +546,14 @@ function engineProgram(
                 }),
                 meshProfileFallbackCpp(includes),
                 // The engine's reads of the scene nodes a container's
-                // entities lead to (`bbl::ir::asset_entities`), and a scene
-                // node's name (`bbl::ir::scene_node_name_value`).
+                // entities lead to (`bbl::ir::asset_entities`), a scene
+                // node's name (`bbl::ir::scene_node_name_value`), and a
+                // texture's UV transform record (`bbl::ir::texture_uv_record`).
                 ...([...lowered.storeSpellings.values()].some(
                     (spelling) =>
                         spelling.kind === "asset-entities" ||
-                        spelling.kind === "scene-node-name",
+                        spelling.kind === "scene-node-name" ||
+                        spelling.kind === "texture-uv",
                 )
                     ? ["#include <bblite/ir_engine.hpp>"]
                     : []),

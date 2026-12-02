@@ -535,7 +535,6 @@ test("equality operators and nullish comparisons have one owner", () => {
         [
             "src/compiler/comparisons.ts",
             "src/compiler/compressed-json.ts",
-            "src/compiler/intrinsics/material.ts",
             "src/compiler/particle-buffer.ts",
             "src/compiler/syntax.ts",
             "src/lowering/babylon-camera.ts",

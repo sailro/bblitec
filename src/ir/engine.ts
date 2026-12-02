@@ -19,7 +19,7 @@ import {
 } from "../compiler/module-relative-assets.js";
 import { definesAccessors, hasEffects } from "./effects.js";
 import { splitCreationCases } from "./case-split.js";
-import { liftShaderSourceBuilders } from "./shader-builders.js";
+import { closedRunContext, liftShaderSourceBuilders } from "./shader-builders.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import {
     isEffectFunction,
@@ -60,6 +60,7 @@ import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import type {
     IrArgument,
     IrBlock,
+    IrCallee,
     IrClass,
     IrExpression,
     IrFunction,
@@ -68,7 +69,7 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import { rewriteFunction, rewriter, walkFunction, walker } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
@@ -82,7 +83,10 @@ import {
     gltfProducerStandIn,
     producedGltfDocument,
 } from "../compiler/executed-gltf-function.js";
-import { executeApplicationFunction } from "../compiler/executed-application-function.js";
+import {
+    executeApplicationFunction,
+    type ExecutedArgument,
+} from "../compiler/executed-application-function.js";
 import {
     decodedGzipBase64Json,
     isGzipBase64JsonDecoder,
@@ -257,6 +261,10 @@ export function engineStage(
     inlineEngineAliases(program);
     recordLocalInitializers(program);
     recordParameterArguments(program, checker);
+    if (unrollDocumentLoops(program, checker)) {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    }
     const engine_ = engineLocal(program);
     foldShaderSources(program);
     liftShaderSourceBuilders(program, checker);
@@ -604,8 +612,9 @@ let wholeLiterals = new WeakSet<IrLocal>();
 /**
  * A local's value from the expression it holds from its start (its
  * initializer, or the literal a followed call passes it): a primitive's,
- * or, for an object or an array the program may mutate after, a literal
- * of primitives no read changes (`readOnlyLiterals`, `wholeLiterals`).
+ * a decoded document's (which no run reads, so none changes), or, for an
+ * object or an array the program may mutate after, a literal of
+ * primitives no read changes (`readOnlyLiterals`, `wholeLiterals`).
  */
 function readOnlyValue(
     local: IrLocal,
@@ -618,6 +627,7 @@ function readOnlyValue(
         return typeof value !== "object" ||
             value === null ||
             wholeLiterals.has(local) ||
+            documentObjects.has(value) ||
             (readOnlyLiterals.has(local) &&
                 Object.values(value).every(
                     (field) => typeof field !== "object" || field === null,
@@ -1218,10 +1228,19 @@ export function generationValue(
             if (onPath) return recordMember(onPath.value, expression.name);
             // A primitive of a literal no read changes (`INFO.cellWidthPx`).
             const literal = literalOf(expression.object);
-            return literal
-                ? literalProperty(literal, expression.name)
+            if (literal) return literalProperty(literal, expression.name);
+            // A member of a decoded document (`json.blocks`), at any depth.
+            const owner = generationValue(object);
+            return typeof owner === "object" &&
+                owner !== null &&
+                documentObjects.has(owner)
+                ? documentMember(owner, expression.name)
                 : UNKNOWN_AT_GENERATION;
         }
+        // A chain whose links generation knows: none is null or undefined
+        // where it knows the whole.
+        case "optional-chain":
+            return generationValue(expression.value);
         // The pin's `wgsl` tag (src/shader/wgsl.ts) joins the cooked
         // strings with `String` of each value.
         case "tagged-template": {
@@ -1381,11 +1400,13 @@ export function isGenerationList(
     return Array.isArray(value);
 }
 
-/** A record's own property generation knows. */
+/** A record's own property generation knows; a decoded document's member (`documentMember`). */
 export function recordMember(
     record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (typeof record === "object" && record !== null && documentObjects.has(record))
+        return documentMember(record, name);
     return typeof record === "object" &&
         record !== null &&
         !Array.isArray(record) &&
@@ -1562,11 +1583,16 @@ function generationCall(
         called && holdsOnly(called.returnType, ["number", "string", "boolean"])
             ? withFormattedMath(arguments_)
             : arguments_();
+    // A regular expression literal a string method takes (`replace`).
+    const first_ = call.arguments[0] && unview(call.arguments[0].value);
+    const pattern =
+        first_?.kind === "regexp" ? regExpOf(first_) : undefined;
     if (call.callee.kind === "method" && call.callee.receiver)
         return knownMethodCall(
             receiverValue(call.callee.receiver, call.callee.name),
             call.callee.name,
             values,
+            pattern,
         );
     if (called) return returnedValue(called, call.arguments, values);
     if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
@@ -1579,6 +1605,7 @@ function generationCall(
             receiverValue(call.callee.receiver, method[1]!),
             method[1]!,
             values,
+            pattern,
         );
     // A `Math` member of numbers generation knows, as the entry compiler
     // folds it (`foldMathCall`, the one table).
@@ -1644,9 +1671,20 @@ function knownMethodCall(
     receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
     name: string,
     values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+    pattern?: RegExp,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const [first, second] = values;
     try {
+        if (
+            typeof receiver === "string" &&
+            pattern &&
+            values.length === 2 &&
+            typeof second === "string"
+        ) {
+            if (name === "replace") return receiver.replace(pattern, second);
+            if (name === "replaceAll")
+                return receiver.replaceAll(pattern, second);
+        }
         if (
             typeof receiver === "number" &&
             values.length <= 1 &&
@@ -1682,6 +1720,17 @@ function knownMethodCall(
         return UNKNOWN_AT_GENERATION;
     }
     return UNKNOWN_AT_GENERATION;
+}
+
+/** A regular expression literal's object (a fresh one, as each evaluation makes); undefined for one generation cannot make. */
+function regExpOf(
+    literal: IrExpression & { kind: "regexp" },
+): RegExp | undefined {
+    try {
+        return new RegExp(literal.pattern, literal.flags);
+    } catch {
+        return undefined;
+    }
 }
 
 /**
@@ -1903,34 +1952,96 @@ export function isDecodedDocument(expression: IrExpression): boolean {
 }
 
 /**
+ * The objects and arrays of the decoded documents (`isDecodedDocument`),
+ * nested ones included: no run reads them, so none changes, and
+ * generation reads them wherever it knows a value is one.
+ */
+const documentObjects = new WeakSet<object>();
+
+/** Records a decoded document's objects (`documentObjects`). */
+function recordDocumentObjects(value: GenerationValue): void {
+    if (typeof value !== "object" || value === null) return;
+    documentObjects.add(value);
+    for (const member of Object.values(value)) recordDocumentObjects(member);
+}
+
+/**
+ * A member of a decoded document's object or array (`documentObjects`),
+ * a plain JSON value: its own, an array's `length`, undefined for a name
+ * it lacks that no object has (`Object.prototype`'s).
+ */
+function documentMember(
+    owner: readonly GenerationValue[] | { readonly [key: string]: GenerationValue },
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (isGenerationList(owner))
+        return name === "length" ? owner.length : UNKNOWN_AT_GENERATION;
+    return Object.hasOwn(owner, name)
+        ? owner[name]
+        : name in Object.prototype
+          ? UNKNOWN_AT_GENERATION
+          : undefined;
+}
+
+/** Whether generation knows a value as part of a decoded document (`documentObjects`). */
+export function isDocumentPart(expression: IrExpression): boolean {
+    const value = generationValue(expression);
+    return typeof value === "object" && value !== null && documentObjects.has(value);
+}
+
+/**
  * An await of a compressed JSON document, decoded at generation as the
  * entry compiler's `compileCompressedJsonCall` decodes it: a call of a
  * gzip/base64 JSON decoder (`isGzipBase64JsonDecoder`) over a string
  * generation knows, its `then` of an input-name alias restorer
  * (`isInputNameAliasRestorer`), or a call without arguments of a function
- * returning one. The await becomes the document (`isDecodedDocument`);
- * a function no other call reaches goes, and so does the declaration of a
+ * returning one, or returning what it builds of documents
+ * (`settledDocument`); and a pass over documents (`documentPass`). Each
+ * becomes the document (`isDecodedDocument`), until none is left; a
+ * function no other call reaches goes, and so does the declaration of a
  * local only what went read (the encoded text, the restorer's binding),
  * its initializer running no code.
  */
 function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
     const readBefore = localReads(program);
     const folded: IrExpression[] = [];
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (expression.kind !== "await") return undefined;
-            const document = settledDocument(checker, expression.value);
-            if (document === undefined) return undefined;
-            folded.push(expression.value);
-            const value: IrExpression = {
-                node: expression.node,
-                type: expression.type,
-                kind: "constant",
-                value: undefined,
-            };
-            decodedDocuments.set(value, document);
-            return value;
-        });
+    const entryFile = program.entry.declaration.getSourceFile();
+    const documentConstant = (
+        expression: IrExpression,
+        document: GenerationValue,
+    ): IrExpression => {
+        const value: IrExpression = {
+            node: expression.node,
+            type: expression.type,
+            kind: "constant",
+            value: undefined,
+        };
+        decodedDocuments.set(value, document);
+        recordDocumentObjects(document);
+        return value;
+    };
+    for (let changed = true; changed; ) {
+        changed = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                const settled =
+                    expression.kind === "await"
+                        ? settledDocument(checker, expression.value)
+                        : undefined;
+                if (settled !== undefined && expression.kind === "await") {
+                    folded.push(expression.value);
+                    changed = true;
+                    return documentConstant(expression, settled);
+                }
+                const passed = documentPass(checker, entryFile, expression);
+                if (passed === undefined) return undefined;
+                folded.push(expression);
+                changed = true;
+                return documentConstant(expression, passed);
+            });
+        // What a fold replaced, locals were declared with.
+        if (changed) recordLocalInitializers(program);
+    }
     if (folded.length === 0) return;
     for (const awaited of folded) dropUnreachedFunctions(program, awaited);
     const readAfter = localReads(program);
@@ -1956,6 +2067,430 @@ function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
     }
     for (const initializer of dropped.values())
         if (initializer) dropUnreachedFunctions(program, initializer);
+}
+
+/** At most this many elements a loop over a decoded document unrolls into (`unrollDocumentLoops`). */
+const MAX_UNROLLED_ELEMENTS = 256;
+
+/** Whether a statement holds a jump (`break`, `continue`, `return`). */
+function holdsJump(statement: IrStatement): boolean {
+    let jumps = false;
+    walker(
+        () => undefined,
+        (each) => {
+            if (
+                each.kind === "break" ||
+                each.kind === "continue" ||
+                each.kind === "return"
+            )
+                jumps = true;
+        },
+    ).block({ statements: [statement] });
+    return jumps;
+}
+
+/** One element's statements of an unrolled loop, and the jump that ended them. */
+interface FoldedIteration {
+    readonly statements: IrStatement[];
+    readonly jump?: "break" | "continue";
+}
+
+/**
+ * A loop body's statements for one element (`unrollDocumentLoops`), with
+ * generation's values: the loop's local at the element, each local the
+ * body declares at the value generation knows of its initializer (its
+ * declaration gone), each primitive generation knows a constant, each test
+ * it settles its branch alone, and the loop's own unlabeled `continue` or
+ * `break` the end of the element's statements. Undefined where a local
+ * generation bound is still read, a jump stands under a test it does not
+ * settle or in a `try`, or the body holds a `return` or a statement
+ * other than an expression, a declaration, an `if`, a block, a `try`
+ * or a `throw`.
+ */
+function foldIteration(
+    body: IrBlock,
+    local: IrLocal,
+    element: GenerationValue,
+): FoldedIteration | undefined {
+    const bound = new Map<IrLocal, GenerationValue>([[local, element]]);
+    const primitive = (
+        value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    ): value is Exclude<GenerationValue, object> | null =>
+        value === null ||
+        (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
+    // Each call is the element's own, a creation the engine reach walks
+    // once per element.
+    const foldCallee = (callee: IrCallee): IrCallee =>
+        callee.kind === "value"
+            ? { ...callee, value: fold(callee.value) }
+            : callee.kind === "keyed-method"
+              ? {
+                    ...callee,
+                    receiver: fold(callee.receiver),
+                    key: fold(callee.key),
+                }
+              : "receiver" in callee && callee.receiver
+                ? { ...callee, receiver: fold(callee.receiver) }
+                : callee;
+    const rewrite = rewriter((each) => {
+        const value = generationValue(each);
+        if (primitive(value))
+            return {
+                node: each.node,
+                type: each.type,
+                kind: "constant",
+                value,
+            };
+        return each.kind === "call"
+            ? {
+                  ...each,
+                  callee: foldCallee(each.callee),
+                  arguments: each.arguments.map((argument) => ({
+                      ...argument,
+                      value: fold(argument.value),
+                  })),
+              }
+            : undefined;
+    });
+    const fold = (value: IrExpression): IrExpression =>
+        withPathValues(bound, () => rewrite.expression(value));
+    const branch = (block: IrBlock): IrBlock | undefined => {
+        const folded = statements(block.statements);
+        return folded && !folded.jump
+            ? { statements: folded.statements }
+            : undefined;
+    };
+    const statement = (each: IrStatement): FoldedIteration | undefined => {
+        switch (each.kind) {
+            case "expression":
+            case "throw":
+                return { statements: [{ ...each, value: fold(each.value) }] };
+            case "declare": {
+                const known =
+                    each.initializer && !each.local.reassigned
+                        ? withPathValues(bound, () =>
+                              generationValue(each.initializer!),
+                          )
+                        : UNKNOWN_AT_GENERATION;
+                if (known !== UNKNOWN_AT_GENERATION) {
+                    bound.set(each.local, known);
+                    return { statements: [] };
+                }
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            ...(each.initializer && {
+                                initializer: fold(each.initializer),
+                            }),
+                        },
+                    ],
+                };
+            }
+            case "block": {
+                const inner = statements(each.body.statements);
+                return (
+                    inner && {
+                        ...inner,
+                        statements: [
+                            { kind: "block", body: { statements: inner.statements } },
+                        ],
+                    }
+                );
+            }
+            case "if": {
+                const test = withPathValues(bound, () =>
+                    generationValue(each.test),
+                );
+                if (test !== UNKNOWN_AT_GENERATION) {
+                    const taken = generationTruthy(test)
+                        ? each.then
+                        : each.otherwise;
+                    const inner = statements(taken?.statements ?? []);
+                    return (
+                        inner && {
+                            ...inner,
+                            statements:
+                                inner.statements.length > 0
+                                    ? [
+                                          {
+                                              kind: "block",
+                                              body: { statements: inner.statements },
+                                          },
+                                      ]
+                                    : [],
+                        }
+                    );
+                }
+                if (holdsJump(each)) return undefined;
+                const then = branch(each.then);
+                const otherwise = each.otherwise && branch(each.otherwise);
+                if (!then || (each.otherwise && !otherwise)) return undefined;
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            test: fold(each.test),
+                            then,
+                            ...(otherwise && { otherwise }),
+                        },
+                    ],
+                };
+            }
+            case "try": {
+                if (holdsJump(each)) return undefined;
+                const body_ = branch(each.body);
+                const handler = each.handler && branch(each.handler);
+                const finalizer = each.finalizer && branch(each.finalizer);
+                if (
+                    !body_ ||
+                    (each.handler && !handler) ||
+                    (each.finalizer && !finalizer)
+                )
+                    return undefined;
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            body: body_,
+                            ...(handler && { handler }),
+                            ...(finalizer && { finalizer }),
+                        },
+                    ],
+                };
+            }
+            case "break":
+            case "continue":
+                return each.label === undefined
+                    ? { statements: [], jump: each.kind }
+                    : undefined;
+            default:
+                return undefined;
+        }
+    };
+    const statements = (
+        list: readonly IrStatement[],
+    ): FoldedIteration | undefined => {
+        const kept: IrStatement[] = [];
+        for (const each of list) {
+            const folded = statement(each);
+            if (!folded) return undefined;
+            kept.push(...folded.statements);
+            if (folded.jump) return { statements: kept, jump: folded.jump };
+        }
+        return { statements: kept };
+    };
+    const folded = statements(body.statements);
+    if (!folded) return undefined;
+    let unfolded = false;
+    walker((each) => {
+        if (each.kind === "local" && bound.has(each.local)) unfolded = true;
+    }).block({ statements: folded.statements });
+    return unfolded ? undefined : folded;
+}
+
+/**
+ * Each `for...of` over a list a decoded document holds, which no run
+ * reads: unrolled at generation, as the entry compiler expands a loop over
+ * static data, into one block per element of its body as generation knows
+ * it there (`foldIteration`), an element a jump leaves before anything
+ * runs leaving none. A loop it cannot unroll stays, and a run reading the
+ * document refuses. What only such a loop read goes after: a declaration
+ * of a local its initializer runs no code for, and a parameter's argument,
+ * which each call passes undefined instead. Whether a loop unrolled.
+ */
+function unrollDocumentLoops(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const readBefore = localReads(program);
+    let unrolled = false;
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "for-of" ||
+                statement.await ||
+                statement.local.reassigned
+            )
+                return undefined;
+            const elements = generationValue(statement.iterable);
+            if (
+                !isGenerationList(elements) ||
+                !documentObjects.has(elements) ||
+                elements.length > MAX_UNROLLED_ELEMENTS
+            )
+                return undefined;
+            const blocks: IrStatement[] = [];
+            for (const element of elements) {
+                const folded = foldIteration(
+                    statement.body,
+                    statement.local,
+                    element,
+                );
+                if (!folded) return undefined;
+                if (folded.statements.length > 0)
+                    blocks.push({
+                        kind: "block",
+                        body: { statements: folded.statements },
+                    });
+                if (folded.jump === "break") break;
+            }
+            unrolled = true;
+            return { kind: "block", body: { statements: blocks } };
+        });
+    if (!unrolled) return false;
+    const readAfter = localReads(program);
+    const accessors = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" &&
+            readBefore.has(statement.local) &&
+            !readAfter.has(statement.local) &&
+            statement.initializer &&
+            isDocumentPart(statement.initializer) &&
+            !hasEffects(statement.initializer, accessors)
+                ? null
+                : undefined,
+        );
+    const readLast = localReads(program);
+    const unread = (local: IrLocal) =>
+        readBefore.has(local) && !readLast.has(local);
+    for (const [fn, calls] of directCalls(program)) {
+        const dropped = fn.parameters.flatMap((parameter, index) =>
+            !parameter.rest && unread(parameter.local) ? [index] : [],
+        );
+        if (dropped.length === 0) continue;
+        const sites = new Set(calls);
+        for (const caller of program.functions)
+            rewriteFunction(caller, (expression) =>
+                sites.has(expression) && expression.kind === "call"
+                    ? {
+                          ...expression,
+                          arguments: expression.arguments.map(
+                              (argument, index) =>
+                                  dropped.includes(index) &&
+                                  !argument.spread &&
+                                  isDocumentPart(argument.value)
+                                      ? {
+                                            spread: false,
+                                            value: {
+                                                node: argument.value.node,
+                                                type: checker.getUndefinedType(),
+                                                kind: "constant" as const,
+                                                value: undefined,
+                                            },
+                                        }
+                                      : argument,
+                          ),
+                      }
+                    : undefined,
+            );
+    }
+    return true;
+}
+
+/** Data generation knows as JSON, crossing into a run (`ExecutedArgument`); undefined for anything else. */
+function jsonArgument(
+    value: GenerationValue,
+): { readonly argument: ExecutedArgument } | undefined {
+    if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+    )
+        return { argument: value };
+    if (isGenerationList(value)) {
+        const elements: ExecutedArgument[] = [];
+        for (const element of value) {
+            const crossed = jsonArgument(element);
+            if (!crossed) return undefined;
+            elements.push(crossed.argument);
+        }
+        return { argument: elements };
+    }
+    if (typeof value !== "object") return undefined;
+    const record: Record<string, ExecutedArgument> = {};
+    for (const [key, member] of Object.entries(value)) {
+        if (member === undefined) continue;
+        const crossed = jsonArgument(member);
+        if (!crossed) return undefined;
+        record[key] = crossed.argument;
+    }
+    return { argument: record };
+}
+
+/**
+ * A pass over decoded documents, as the entry compiler's
+ * `compileCompressedJsonCall` folds one: the input-name alias restorer
+ * over a document (`restoreInputNameAliases`), or a function a module
+ * other than the entry's declares, called with a document and data
+ * generation knows, run at generation (`executeApplicationFunction`, the
+ * entry compiler's `derivedJsonPass`) without writing through its
+ * arguments: what it returns. Undefined for any other call.
+ */
+function documentPass(
+    checker: ts.TypeChecker,
+    entryFile: ts.SourceFile,
+    expression: IrExpression,
+): GenerationValue | undefined {
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "function" ||
+        expression.arguments.some((each) => each.spread)
+    )
+        return undefined;
+    const declaration = expression.callee.function.declaration;
+    if (
+        !ts.isFunctionDeclaration(declaration) ||
+        declaration.getSourceFile() === entryFile
+    )
+        return undefined;
+    const values = expression.arguments.map((each) =>
+        generationValue(each.value),
+    );
+    if (
+        !values.some(
+            (value) =>
+                typeof value === "object" &&
+                value !== null &&
+                documentObjects.has(value),
+        )
+    )
+        return undefined;
+    if (isInputNameAliasRestorer(checker, declaration)) {
+        const [document] = expression.arguments;
+        // The restorer writes the document it restores: only one no
+        // other read holds.
+        return document &&
+            expression.arguments.length === 1 &&
+            isDecodedDocument(unview(document.value))
+            ? jsonDocument(
+                  restoreInputNameAliases(values[0]),
+                  expression.node,
+              )
+            : undefined;
+    }
+    const args: (ExecutedArgument | undefined)[] = [];
+    for (const value of values) {
+        if (value === UNKNOWN_AT_GENERATION) return undefined;
+        if (value === undefined) {
+            args.push(undefined);
+            continue;
+        }
+        const crossed = jsonArgument(value);
+        if (!crossed) return undefined;
+        args.push(crossed.argument);
+    }
+    return jsonDocument(
+        executeApplicationFunction(
+            { ...closedRunContext(checker), readOnlyArguments: true },
+            declaration,
+            args,
+            declaration.name?.text ?? "A document pass",
+        ),
+        expression.node,
+    );
 }
 
 /** The document a promise of a compressed JSON document settles with (`foldCompressedJson`). */
@@ -2015,21 +2550,55 @@ function settledDocument(
     if (
         call.arguments.length !== 0 ||
         fn.parameters.length !== 0 ||
-        fn.async ||
         fn.generator ||
         fn.owner ||
-        fn.body.statements.length !== 1 ||
-        only?.kind !== "return" ||
-        !only.value ||
         visiting.has(fn)
     )
         return undefined;
-    visiting.add(fn);
-    try {
-        return settledDocument(checker, only.value, visiting);
-    } finally {
-        visiting.delete(fn);
+    if (
+        !fn.async &&
+        fn.body.statements.length === 1 &&
+        only?.kind === "return" &&
+        only.value
+    ) {
+        visiting.add(fn);
+        try {
+            return settledDocument(checker, only.value, visiting);
+        } finally {
+            visiting.delete(fn);
+        }
     }
+    return builtDocument(fn);
+}
+
+/**
+ * What a function returns, where its body declares locals generation knows
+ * and returns data generation knows that holds a decoded document
+ * (`documentObjects`), as `getGraph`'s `{ json, textures }`: its run
+ * reads nothing else and writes nothing. Undefined otherwise.
+ */
+function builtDocument(fn: IrFunction): GenerationValue | undefined {
+    const statements = fn.body.statements;
+    let returned: IrExpression | undefined;
+    for (const [index, each] of statements.entries()) {
+        if (each.kind === "return" && index === statements.length - 1)
+            returned = each.value;
+        else if (
+            each.kind !== "declare" ||
+            each.local.reassigned ||
+            !each.initializer ||
+            generationValue(each.initializer) === UNKNOWN_AT_GENERATION
+        )
+            return undefined;
+    }
+    if (!returned) return undefined;
+    const value = generationValue(returned);
+    if (typeof value !== "object" || value === null) return undefined;
+    const holdsDocument = (held: GenerationValue): boolean =>
+        typeof held === "object" &&
+        held !== null &&
+        (documentObjects.has(held) || Object.values(held).some(holdsDocument));
+    return holdsDocument(value) ? value : undefined;
 }
 
 /** A `JSON.parse` result, as the generation value it is. */
@@ -2424,9 +2993,53 @@ export function settledTest(
 ): boolean | undefined {
     if (hasEffects(test, reads)) return undefined;
     const value = generationValue(test);
-    return value === UNKNOWN_AT_GENERATION
-        ? undefined
-        : generationTruthy(value);
+    return value !== UNKNOWN_AT_GENERATION
+        ? generationTruthy(value)
+        : madeEngineObject(test)
+          ? true
+          : undefined;
+}
+
+/**
+ * Whether a value is null or undefined where generation settles it (a
+ * `??`'s left, `settledTest`'s conditions); undefined where the run does.
+ */
+export function settledNullish(
+    value: IrExpression,
+    reads: boolean,
+): boolean | undefined {
+    if (hasEffects(value, reads)) return undefined;
+    const known = generationValue(value);
+    return known !== UNKNOWN_AT_GENERATION
+        ? known === null || known === undefined
+        : madeEngineObject(value)
+          ? false
+          : undefined;
+}
+
+/**
+ * Whether a value is an engine object an engine operation made: its call,
+ * through views and awaits and the locals never reassigned declared with
+ * it, typed one engine object kind (`engineHandleKind`) that is never null
+ * or undefined. Such a value is truthy wherever it is read.
+ */
+function madeEngineObject(
+    expression: IrExpression,
+    seen = new Set<IrLocal>(),
+): boolean {
+    const read = unview(expression);
+    if (read.kind === "await") return madeEngineObject(read.value, seen);
+    if (read.kind === "local") {
+        if (read.local.reassigned || seen.has(read.local)) return false;
+        seen.add(read.local);
+        const initializer = localInitializers.get(read.local);
+        return initializer !== undefined && madeEngineObject(initializer, seen);
+    }
+    return (
+        engineCallName(read) !== undefined &&
+        !read.type.isUnion() &&
+        engineHandleKind(read.type) !== undefined
+    );
 }
 
 /**
@@ -2577,8 +3190,9 @@ export function passedArguments(
 
 /**
  * The argument every call site passes a parameter (`parameterArguments`),
- * where generation knows them all to have the same primitive value: the
- * first of them; undefined otherwise.
+ * where generation knows them all to have the same primitive value, or to
+ * be the same part of a decoded document (`documentObjects`): the first
+ * of them; undefined otherwise.
  */
 export function knownArgument(parameter: IrLocal): IrExpression | undefined {
     const passed = passedArguments(parameter);
@@ -2588,7 +3202,9 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
     try {
         const [first, ...rest] = passed.map(generationValue);
         return first !== UNKNOWN_AT_GENERATION &&
-            (typeof first !== "object" || first === null) &&
+            (typeof first !== "object" ||
+                first === null ||
+                documentObjects.has(first)) &&
             rest.every((value) => Object.is(value, first))
             ? passed[0]
             : undefined;

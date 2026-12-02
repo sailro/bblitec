@@ -2500,6 +2500,255 @@ test("refuses a run-time read of a compressed graph generation decoded", () => {
     );
 });
 
+/**
+ * A node-material scene loading the textures its compressed graph's blocks
+ * name, in a loop over the decoded blocks (`continue` past the others, a
+ * `try` around each load), into a record; `textures` the material takes.
+ */
+const graphTexturesSource = (textures: string): string =>
+    `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, loadTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+const GRAPH = "${gzipSync(
+        JSON.stringify({
+            blocks: [
+                { id: 1, customType: "BABYLON.InputBlock", name: "a" },
+                {
+                    id: 2,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Bump texture",
+                    texture: { url: "/textures/bump.png", invertY: false },
+                },
+                {
+                    id: 3,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Albedo texture",
+                    texture: { url: "" },
+                },
+                {
+                    id: 4,
+                    customType: "BABYLON.TextureBlock",
+                    name: "Albedo texture",
+                    texture: { url: "/textures/albedo.png" },
+                },
+            ],
+        }),
+    ).toString("base64")}";
+async function decode<T>(encoded: string): Promise<T> {
+    const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return (await new Response(stream).json()) as T;
+}
+function sanitize(name: string): string {
+    return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+async function loadGraphTextures(engine: Parameters<typeof loadTexture2D>[0], json: unknown): Promise<Record<string, Texture2D>> {
+    const blocks = (json as { blocks?: Array<Record<string, unknown>> }).blocks ?? [];
+    const out: Record<string, Texture2D> = {};
+    for (const b of blocks) {
+        if (b.customType !== "BABYLON.TextureBlock") continue;
+        const tex = b.texture as { url?: string; invertY?: boolean } | undefined;
+        const url = tex?.url && tex.url.length > 0 ? tex.url : undefined;
+        if (!url) continue;
+        const key = sanitize(b.name as string);
+        try {
+            out[key] = await loadTexture2D(engine, url, { invertY: tex?.invertY ?? true });
+        } catch (e) {
+            console.warn("failed to load", key, e);
+        }
+    }
+    return out;
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const json = await decode<Record<string, unknown>>(GRAPH);
+    const loaded = await loadGraphTextures(engine, json);
+    const white = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const fallback: Record<string, Texture2D> = { Bump_texture: white, Albedo_texture: white };
+    const textures = ${textures};
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json, textures });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+
+test("unrolls a loop over a decoded graph's blocks at generation, one load per texture block", () => {
+    const { cpp, manifest } = compileIrSource(
+        graphTexturesSource("{ ...fallback, ...loaded }"),
+        { fileName: "node-graph-textures.ts", publicUrl: pinnedLabPublicUrl() },
+    );
+    assert.doesNotMatch(cpp, /customType|sanitize|BABYLON/);
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    for (const name of ["Bump_texture", "Albedo_texture"]) {
+        assert.match(cpp, new RegExp(`bbl::ir::box\\(std::string\\("${name}"\\)\\)`));
+        assert.match(
+            cpp,
+            new RegExp(
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
+            ),
+        );
+    }
+    assert.deepEqual(manifest.nodeMaterials?.[0]?.textureNames, [
+        "Bump_texture",
+        "Albedo_texture",
+    ]);
+});
+
+test("refuses a node material's texture a load in a try may leave unset", () => {
+    assert.throws(
+        () =>
+            compileIrSource(graphTexturesSource("loaded"), {
+                fileName: "node-graph-textures-unset.ts",
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /A node material's texture 'Bump_texture' a run may leave unset/,
+    );
+});
+
+/**
+ * A scene whose shared graph module decodes its node-material graph, lists
+ * its texture blocks in a pass over it, returns both, and derives a second
+ * graph from the first (`pass`: the derivation the scene calls); casters of
+ * a generator the page may leave out, morph bounds enabled.
+ */
+const sharedGraphEntry = (pass: string): string => {
+    const directory = resolve("artifacts/ir-engine-shared-graph");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(
+        join(directory, "graph.ts"),
+        `const GRAPH = "${gzipSync(
+            JSON.stringify({
+                blocks: [
+                    { id: 1, customType: "BABYLON.InputBlock", name: "a" },
+                    {
+                        id: 2,
+                        customType: "BABYLON.TextureBlock",
+                        name: "Albedo texture",
+                        texture: { url: "/textures/albedo.png" },
+                    },
+                ],
+            }),
+        ).toString("base64")}";
+async function decode<T>(encoded: string): Promise<T> {
+    const bytes = Uint8Array.from(atob(encoded), (char) => char.charCodeAt(0));
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
+    return (await new Response(stream).json()) as T;
+}
+export interface TextureInfo { readonly name: string; readonly url: string }
+function textureInfos(json: Record<string, unknown>): TextureInfo[] {
+    const infos: TextureInfo[] = [];
+    for (const b of (json as { blocks?: Array<Record<string, unknown>> }).blocks ?? []) {
+        const tex = b["texture"] as { url?: string } | undefined;
+        if (b["customType"] !== "BABYLON.TextureBlock" || !tex?.url) continue;
+        infos.push({ name: b["name"] as string, url: tex.url });
+    }
+    return infos;
+}
+export function sanitize(name: string): string {
+    return name.replace(/[^A-Za-z0-9_]/g, "_");
+}
+export async function getGraph(): Promise<{ json: Record<string, unknown>; textures: TextureInfo[] }> {
+    const json = await decode<Record<string, unknown>>(GRAPH);
+    return { json, textures: textureInfos(json) };
+}
+export function derive(json: Record<string, unknown>): Record<string, unknown> {
+    const clone = JSON.parse(JSON.stringify(json)) as Record<string, unknown>;
+    clone.derived = true;
+    return clone;
+}
+export function mark(json: Record<string, unknown>): Record<string, unknown> {
+    json.marked = true;
+    return json;
+}
+`,
+    );
+    return `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createPcfDirectionalShadowGenerator, createPlane, createSceneContext, enableMorphTargetShadows, loadTexture2D, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, setShadowTaskCasterMeshes, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+import { getGraph, sanitize, derive, mark } from "./graph.js";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const noShadows = new URLSearchParams(location.search).has("noShadows");
+    const light = createDirectionalLight([1, -1, 1], 0.7);
+    addToScene(scene, light);
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    const sg = noShadows ? null : createPcfDirectionalShadowGenerator(engine, light, { mapSize: 512 });
+    if (sg) {
+        enableMorphTargetShadows(sg);
+        setShadowTaskCasterMeshes(sg, [plane]);
+    }
+    light.shadowGenerator = sg ?? undefined;
+    const { json, textures } = await getGraph();
+    const overrides: Record<string, Texture2D> = {};
+    for (const t of textures) overrides[sanitize(t.name)] = await loadTexture2D(engine, t.url, { invertY: false });
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${pass}(json), textures: overrides });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+};
+
+test("runs a shared module's passes over a decoded graph at generation, a helper's result built of them", () => {
+    const { cpp, manifest } = compileIrSource(sharedGraphEntry("derive"), {
+        fileName: resolve("artifacts/ir-engine-shared-graph/entry.ts"),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    assert.doesNotMatch(cpp, /getGraph|textureInfos|derive|sanitize|BABYLON/);
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 1);
+    const [material] = manifest.nodeMaterials ?? [];
+    assert.equal(material?.kind === "literal" && material.graph.derived, true);
+    assert.deepEqual(material?.textureNames, ["Albedo_texture"]);
+    assert.match(cpp, /bbl::enable_morph_target_shadows\(\w+, /);
+    assert.match(cpp, /bbl::set_shadow_task_caster_meshes\(/);
+});
+
+test("refuses a pass at generation that writes the decoded graph it takes", () => {
+    assert.throws(
+        () =>
+            compileIrSource(sharedGraphEntry("mark"), {
+                fileName: resolve("artifacts/ir-engine-shared-graph/entry-mark.ts"),
+                publicUrl: pinnedLabPublicUrl(),
+            }),
+        /mark threw at generation/,
+    );
+});
+
+test("refuses a node material's textures record a store at a key generation does not know fills", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
+import type { Texture2D } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("c") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const textures: Record<string, Texture2D> = {};
+    textures[location.hash] = createSolidTexture2D(engine, 1, 1, 1, 1);
+    const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, textures });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+                { fileName: "node-open-textures.ts" },
+            ),
+        /A node material's textures record a store at a key generation does not know fills/,
+    );
+});
+
 test("erases a store of an engine object's member its pinned type does not declare, which nothing reads", () => {
     const source = (read: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createGround, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -7804,6 +8053,308 @@ main().catch(console.error);
             error instanceof CompileError &&
             error.detail ===
                 "A MaterialPlugin member read as a value (a bound texture, a factory's argument, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.",
+    );
+});
+
+test("writes regions of a pixels texture, makes a grid atlas, and stores the textures a helper is passed by their one storage", (t) => {
+    const source = (second: string) => `import { addToScene, createArcRotateCamera, createEngine, createGridSpriteAtlas, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, loadTexture2D, onBeforeRender, registerScene, startEngine, updateTexture2DFromPixels } from "babylon-lite";
+import type { StandardMaterial, Texture2D } from "babylon-lite";
+function panel(texture: Texture2D): StandardMaterial {
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    return material;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const first = createTexture2DFromPixels(engine, new Uint8Array(16).fill(255), 2, 2);
+    updateTexture2DFromPixels(engine, first, new Uint8Array(4), 1, 1, 1, 1);
+    updateTexture2DFromPixels(engine, first, new Uint8Array(16), 0);
+    const atlas = createGridSpriteAtlas(first, { cellWidthPx: 2, cellHeightPx: 2 });
+    console.log(atlas !== undefined);
+    const left = panel(first);
+    const right = panel(${second});
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = left;
+    addToScene(scene, plane);
+    const other = createPlane(engine, { width: 1, height: 1 });
+    other.material = right;
+    other.position.x = 1;
+    addToScene(scene, other);
+    let frame = 0;
+    onBeforeRender(scene, () => {
+        frame++;
+        updateTexture2DFromPixels(engine, first, new Uint8Array(4), frame % 2, 0, 1, 1);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(
+        source("createTexture2DFromPixels(engine, new Uint8Array(16), 2, 2)"),
+        { fileName: "pixels-writes.ts" },
+    );
+    // An omitted region lane takes the pin's default in the lowered body.
+    assert.match(
+        cpp,
+        /bbl::update_texture_2d_from_pixels\([^;]*std::optional<double>\(1\.0\), std::optional<double>\(1\.0\), std::optional<double>\(1\.0\), std::optional<double>\(1\.0\)\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::update_texture_2d_from_pixels\([^;]*std::optional<double>\(0\.0\), std::nullopt, std::nullopt, std::nullopt\)/,
+    );
+    assert.match(
+        cpp,
+        /bbl::create_grid_sprite_atlas\([^;]*bbl::GridSpriteAtlasOptions\{\.cell_width_px = 2\.0, \.cell_height_px = 2\.0\}\)/,
+    );
+    // Both calls pass a pixels texture: the helper's store takes that setter.
+    assert.match(cpp, /bbl::set_standard_diffuse_pixels_texture\(/);
+    assert.ok(manifest.features.includes("texture:pixels-writes"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/pixels-writes");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // Textures of two storages: the store's setter is the run's to choose.
+    assert.throws(
+        () =>
+            compileIrSource(source('await loadTexture2D(engine, "a.png")'), {
+                fileName: "pixels-writes.ts",
+            }),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail === "A diffuse texture the engine reach does not know.",
+    );
+});
+
+test("writes a texture's UV transform before a material takes it, and marks the material's per-texture transform", (t) => {
+    const source = (after: string, invert = "true") => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialUvTransform, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = createTexture2DFromPixels(engine, new Uint8Array(16).fill(255), 2, 2);
+    texture.uScale = 2;
+    texture.uAng = 0.5;
+    texture.invertY = ${invert};
+    const material = createStandardMaterial();
+    material.diffuseTexture = texture;
+    ${after}
+    enableMaterialUvTransform(material);
+    const plane = createPlane(engine, { width: 1, height: 1 });
+    plane.material = material;
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source(""), {
+        fileName: "texture-uv.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::ir::texture_uv_record\(\w+\)\.uv_transform\.u_scale = 2\.0;/,
+    );
+    assert.match(cpp, /bbl::ir::texture_uv_record\(\w+\)\.uv_invert_y = true;/);
+    assert.match(cpp, /bbl::enable_material_uv_transform\(/);
+    assert.ok(manifest.features.includes("material:standard-uv-transform"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/texture-uv");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    const refuses = (detail: string, after: string, invert?: string) =>
+        assert.throws(
+            () =>
+                compileIrSource(source(after, invert), {
+                    fileName: "texture-uv.ts",
+                }),
+            (error: unknown) =>
+                error instanceof CompileError && error.detail === detail,
+        );
+    // The material's slot took a copy: a later write would not reach it.
+    refuses(
+        "'vScale' is written after this texture was bound to a material, where the slot already took its copy. Upstream binds one object, so the write would reach the material there and not here.",
+        "texture.vScale = 3;",
+    );
+    // invertY is composition input.
+    refuses(
+        "A texture's `invertY` is composition input — the lightmap extension folds it against `uAng` — so it settles at generation.",
+        "",
+        "Math.random() < 0.5",
+    );
+});
+
+test("stamps a PBR lightmap on a scene material and on each mesh a scene walk's name filter selects", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-lightmap-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "level.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "level" }],
+        }),
+    );
+    const source = (enable: string) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, enablePbrLightmap, loadGltf, loadTexture2D, registerScene, setPbrLightmap, startEngine } from "babylon-lite";
+import type { PbrMaterialProps } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${enable}
+    const lightmap = await loadTexture2D(engine, "lightmap.png");
+    lightmap.uAng = Math.PI;
+    addToScene(scene, await loadGltf(engine, "level.glb"));
+    for (const mesh of scene.meshes) {
+        if (mesh.name !== "level") continue;
+        const mat = mesh.material as PbrMaterialProps | undefined;
+        if (mat) setPbrLightmap(mat, lightmap, { coordIndex: 1, level: 3.2, useAsShadowmap: true });
+    }
+    const material = createPbrMaterial({});
+    setPbrLightmap(material, lightmap, { coordIndex: 0, gamma: true });
+    const other = createBox(engine, 1);
+    other.material = material;
+    addToScene(scene, other);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (enable: string) =>
+        compileIrSource(source(enable), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("await enablePbrLightmap();");
+    assert.match(
+        cpp,
+        /bbl::ir::texture_uv_record\(\w+\)\.uv_transform\.u_ang = 3\.14159/,
+    );
+    // The walk's call and the scene material's: each the run's level.
+    assert.equal(cpp.match(/bbl::set_pbr_lightmap\(/g)?.length, 2);
+    assert.match(cpp, /static_cast<float>\(3\.2\)\)/);
+    assert.ok(manifest.features.includes("material:lightmap"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/pbr-lightmap");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // Without the opt-in no extension detects the stamp.
+    assert.throws(
+        () => compile(""),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "setPbrLightmap is reached before `enablePbrLightmap()`.",
+            ) === true,
+    );
+});
+
+test("hides a loaded skeleton's bone by name after bone control, and composes a shadow-only PBR material", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-bones-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "bot.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "bot" }],
+        }),
+    );
+    const source = (before: string, after: string) => `import { addToScene, createArcRotateCamera, createEngine, createGround, createPbrMaterial, createSceneContext, enableBoneControl, getBoneByName, loadGltf, registerScene, setBoneVisible, setShadowOnly, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${before}
+    const bot = await loadGltf(engine, "bot.glb");
+    ${after}
+    addToScene(scene, bot);
+    const skeleton = bot.skeletons?.[0];
+    const arm = skeleton ? getBoneByName(skeleton, "arm") : undefined;
+    if (skeleton && arm) setBoneVisible(skeleton, arm, false);
+    const ground = createGround(engine, { width: 4, height: 4 });
+    ground.material = createPbrMaterial({});
+    setShadowOnly(ground.material, { color: [0, 0, 0], opacity: 0.5 });
+    addToScene(scene, ground);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const compile = (before: string, after: string) =>
+        compileIrSource(source(before, after), {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        });
+    const { cpp, manifest } = compile("enableBoneControl();", "");
+    // A miss is undefined: the invalid handle boxes as none.
+    assert.match(cpp, /bbl::ir::box_engine\(bbl::get_bone_by_name\(/);
+    assert.match(cpp, /bbl::set_bone_visible\([^;]*, false\)/);
+    assert.match(
+        cpp,
+        /\.shadow_only = true; [^;]*\.shadow_only_color = \{0\.0f, 0\.0f, 0\.0f\}; [^;]*\.shadow_only_opacity = 0\.5f; [^;]*\.shadow_only_falloff = 1\.0f;/,
+    );
+    assert.ok(manifest.features.includes("loader:gltf-bone-control"));
+    const tools = optionalNativeFixtureTools(false);
+    if (tools) {
+        const output = resolve("artifacts/ir-engine-native/bone-control");
+        mkdirSync(output, { recursive: true });
+        emitUpstreamGenerated(output, manifest.features);
+        const file = resolve(output, "main.cpp");
+        writeFileSync(file, cpp);
+        runNativeFixtureCompiler(tools, [
+            "/Zs",
+            "/I",
+            resolve(output, "upstream/include"),
+            file,
+        ]);
+    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A load before the opt-in carries no skeletons.
+    assert.throws(
+        () => compile("", "enableBoneControl();"),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail?.startsWith(
+                "enableBoneControl installs the pin's builder hook",
+            ) === true,
     );
 });
 

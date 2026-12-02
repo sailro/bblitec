@@ -1106,6 +1106,27 @@ class ProgramEmitter {
                   )
                 : undefined;
         };
+        // A dictionary a local holds: its value at a key, read off it.
+        const entryType =
+            object.kind === "local" &&
+            expression.type.getProperties().length === 0
+                ? expression.type.getStringIndexType()
+                : undefined;
+        const entry: EngineOperand["entry"] =
+            entryType &&
+            ((name: string) =>
+                this.engineOperand(
+                    {
+                        kind: "property",
+                        object: expression,
+                        name,
+                        optional: false,
+                        node: expression.node,
+                        type: entryType,
+                    },
+                    scope,
+                    bindings,
+                ));
         if (!handle)
             return {
                 get cpp() {
@@ -1113,6 +1134,7 @@ class ProgramEmitter {
                 },
                 expression,
                 ...(record ? { record } : {}),
+                ...(entry ? { entry } : {}),
                 typedArray: (element, what) => {
                     const spelled = spelledValue();
                     return spelled.held === "value"

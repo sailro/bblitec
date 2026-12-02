@@ -2989,7 +2989,10 @@ import { yieldsFreshObject } from "./fresh-records.js";
 import { emitAudioPropertyAssignment } from "./audio-surface.js";
 import { emitMediaStreamAssignment } from "./media-streams.js";
 import { emitBrowserFileAssignment } from "./browser-file.js";
-import { TEXTURE_UV_PROPERTIES } from "../lowering/standard-uv-transform-lowerer.js";
+import {
+    TEXTURE_UV_PROPERTIES,
+    TEXTURE_UV_REFUSALS,
+} from "../lowering/standard-uv-transform-lowerer.js";
 import { requireGltfGroupSource } from "./intrinsics/animation.js";
 import { emitParticleBufferWrite } from "./particle-buffer.js";
 import {
@@ -3443,24 +3446,10 @@ function emitTargetPropertyAssignment(
             : target.textureStorage === "file"
               ? `${target.cpp}.data`
               : undefined;
-        if (owner === undefined) {
-            context.fail(
-                left,
-                `Reached '${property}' writes land on a ` +
-                    "createTexture2DFromPixels or loadTexture2D texture; a solid " +
-                    "colour and a render attachment carry no transform this port " +
-                    "reads back.",
-            );
-        }
-        if (context.boundPixelsTextures.has(target.cpp)) {
-            context.fail(
-                left,
-                `'${property}' is written after this texture was bound ` +
-                    "to a material, where the slot already took its " +
-                    "copy. Upstream binds one object, so the write " +
-                    "would reach the material there and not here.",
-            );
-        }
+        if (owner === undefined)
+            context.fail(left, TEXTURE_UV_REFUSALS.storage(property));
+        if (context.boundPixelsTextures.has(target.cpp))
+            context.fail(left, TEXTURE_UV_REFUSALS.bound(property));
         // Compiled once and reused by the record store below: asking a
         // second time would emit the value's own lowering twice.
         const rendered =
@@ -3470,14 +3459,8 @@ function emitTargetPropertyAssignment(
         if (property === "invertY") {
             // The one boolean in `TEXTURE_UV_PROPERTIES`, which is why the
             // refusal below can name it.
-            if (knownCondition(rendered) === undefined) {
-                context.fail(
-                    expression.right,
-                    "A texture's `invertY` is composition input — the lightmap " +
-                        "extension folds it against `uAng` — so it settles at " +
-                        "generation.",
-                );
-            }
+            if (knownCondition(rendered) === undefined)
+                context.fail(expression.right, TEXTURE_UV_REFUSALS.invertY);
             writable(target).textureObjectInvertY =
                 knownCondition(rendered) === true;
         } else if (property === "uAng") {
