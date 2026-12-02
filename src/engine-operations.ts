@@ -6402,6 +6402,8 @@ export const ENGINE_OPERATIONS = operations({
      * generation consumes spells nothing (the engine reach erases it).
      */
     parseNodeParticleSource: generationStep(1),
+    /** The parsed graph marked for the pin's own normalizer, which the bake runs where the scene ran it. */
+    normalizeNodeParticleGraph: generationStep(1),
     /**
      * Prepared VAT payloads the program builds, each record copied into
      * the native payload at run time (`bbl::ir::vat_bakes`); the engine

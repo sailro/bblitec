@@ -4,7 +4,12 @@
  * style's `cssText`) lowers, one lowering per alternative chosen at run
  * time (the entry compiler's closed markup alternatives).
  */
-import { generationValue, passedArguments, unview } from "./engine.js";
+import {
+    generationValue,
+    literalOf,
+    passedArguments,
+    unview,
+} from "./engine.js";
 import type { IrExpression, IrLocal, IrProgram } from "./model.js";
 import { walkFunction } from "./walk.js";
 
@@ -104,6 +109,22 @@ export function stringAlternatives(
                     strings(value.then, bound),
                     strings(value.otherwise, bound),
                 ]);
+            // A field of each record literal the object may be.
+            case "property": {
+                const each = records(value.object, bound);
+                return (
+                    each &&
+                    union(
+                        each.map((record) => {
+                            const index = record.layout.fields.findIndex(
+                                (field) => field.name === value.name,
+                            );
+                            const field = record.fields[index];
+                            return field && strings(field, bound);
+                        }),
+                    )
+                );
+            }
             case "call": {
                 // A program function returning one expression of its parameters.
                 const fn =
@@ -140,8 +161,59 @@ export function stringAlternatives(
                 return undefined;
         }
     };
+    /**
+     * The read-only record literals (`literalOf`) an expression may be: the
+     * one it is, any a local is written, or the entries of one a key reads
+     * (`TABLE[key]`), those it may name, every entry where generation does
+     * not know it.
+     */
+    const records = (
+        expression: IrExpression,
+        bound: ReadonlyMap<IrLocal, readonly string[]>,
+    ): readonly RecordLiteral[] | undefined => {
+        const literal = literalOf(expression);
+        if (literal) return literal.kind === "object" ? [literal] : undefined;
+        const value = unview(expression);
+        if (value.kind === "local") {
+            const written = writes.has(value.local)
+                ? writes.get(value.local)
+                : [];
+            if (
+                !written ||
+                written.length === 0 ||
+                parameters.has(value.local) ||
+                reading.has(value.local)
+            )
+                return undefined;
+            reading.add(value.local);
+            try {
+                const each = written.map((source) => records(source, bound));
+                return each.some((set) => set === undefined)
+                    ? undefined
+                    : [...new Set(each.flatMap((set) => set ?? []))];
+            } finally {
+                reading.delete(value.local);
+            }
+        }
+        if (value.kind !== "element") return undefined;
+        const table = literalOf(value.object);
+        if (table?.kind !== "object") return undefined;
+        const keys = strings(value.index, bound);
+        const entries = table.layout.fields.flatMap((field, index) =>
+            !keys || keys.includes(field.name) ? [table.fields[index]] : [],
+        );
+        const each = entries.flatMap((entry) => {
+            const record = entry && literalOf(entry);
+            return record?.kind === "object" ? [record] : [];
+        });
+        return entries.length > 0 && each.length === entries.length
+            ? each
+            : undefined;
+    };
     return (expression) => strings(expression, new Map());
 }
+
+type RecordLiteral = IrExpression & { kind: "object" };
 
 /** Every string of the sets, each once; undefined where one is unknown or past the bound. */
 function union(

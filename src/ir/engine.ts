@@ -963,7 +963,7 @@ function readOnlyValue(
  * local's (its initializer, or the argument its parameter is passed), or
  * the element literal at an index generation knows of one of those.
  */
-function literalOf(
+export function literalOf(
     expression: IrExpression,
 ): (IrExpression & { kind: "array" | "object" }) | undefined {
     const read = unview(expression);
@@ -6921,6 +6921,7 @@ function isInstrumentation(expression: IrExpression): boolean {
             case "constant":
             case "local":
             case "property":
+            case "element":
             case "binary":
             case "unary":
             case "template":

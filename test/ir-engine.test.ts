@@ -7873,6 +7873,44 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /\b\w+_label\(/);
 });
 
+test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+const ASSETS = {
+    stone: { color: "https://example.com/stone.png" },
+    wall: { color: "https://example.com/wall.png" },
+} as const;
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const load = (asset: keyof typeof ASSETS) => {
+        const urls = ASSETS[asset];
+        return Promise.all([loadTexture2D(engine, urls.color, { srgb: false })]);
+    };
+    const [color] = await load("stone");
+    const material = createStandardMaterial();
+    material.diffuseTexture = color;
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    canvas.addEventListener("pointerdown", (event) => {
+        void load(event.button === 0 ? "stone" : "wall");
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "selected-textures.ts" },
+    );
+    // One load, its URL looked up among both packaged files at run time.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 1);
+    assert.match(cpp, /for \(const auto& \[source, output\] : std::array<std::pair<std::string_view, std::string_view>, 2>\{\{\{"https:\/\/example\.com\/stone\.png", "[^"]+"\}, \{"https:\/\/example\.com\/wall\.png", "[^"]+"\}\}\}\)/);
+});
+
 test("inlines per call site the helpers that carry records of engine objects, and a record's field calls of a material helper", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
@@ -10128,6 +10166,69 @@ main().catch(console.error);
     assert.deepEqual(
         nodeParticles?.steps.map((step) => step.op),
         ["random", "start", "animate", "animate", "animate"],
+    );
+});
+
+test("marks an awaited normalized node-particle graph for the bake, which runs the pin's normalizer", () => {
+    const source = (graph: string) => `import { addBillboardSystemToScene, buildNodeParticleSet, createArcRotateCamera, createEngine, createParticleBillboard, createSceneContext, normalizeNodeParticleGraph, parseNodeParticleSource, registerScene, startEngine, startParticleSystem, syncParticleBillboard } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const graph = await normalizeNodeParticleGraph(${graph});
+    const set = await buildNodeParticleSet(engine, scene, graph, { emitter: { x: 0, y: 0, z: 0 } });
+    const system = set.systems[0]!;
+    startParticleSystem(system);
+    const billboard = createParticleBillboard(system);
+    syncParticleBillboard(system, billboard);
+    addBillboardSystemToScene(scene, billboard);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("parseNodeParticleSource(GRAPH)"), { fileName: "node-particles-normalized.ts" });
+    assert.doesNotMatch(cpp, /normalizeNodeParticleGraph|parseNodeParticleSource/);
+    const graph = nodeParticles?.sets[0]?.graph;
+    assert.equal(graph && "normalized" in graph ? graph.normalized : undefined, true);
+    assert.throws(
+        () => compileIrSource(source("GRAPH as never"), { fileName: "node-particles-unparsed.ts" }),
+        /normalizeNodeParticleGraph takes a graph parseNodeParticleSource parsed\./,
+    );
+});
+
+test("composes one built set's system into another's as a step the bake replays before the 2D registration", () => {
+    const source = (pushed: string) => `import { animateParticleSystem, buildNodeParticleSet, createEngine, createSceneContext, createSpriteRenderer, parseNodeParticleSource, registerNodeParticleSet2DWithBlendModes, registerSpriteRenderer, startEngine, startParticleSystem } from "babylon-lite";
+const GRAPH = { customType: "BABYLON.NodeParticleSystemSet", blocks: [] };
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    const first = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH));
+    const second = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(GRAPH));
+    const a = first.systems[0]!;
+    const b = second.systems[0]!;
+    startParticleSystem(a);
+    animateParticleSystem(a, 1);
+    startParticleSystem(b);
+    animateParticleSystem(b, 1);
+    first.systems.push(${pushed});
+    const renderer = createSpriteRenderer(engine, { layers: [] });
+    registerNodeParticleSet2DWithBlendModes(renderer, first, { autoStart: false, invertY: false });
+    registerSpriteRenderer(renderer);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, nodeParticles } = compileIrSource(source("b"), { fileName: "node-particles-push.ts" });
+    assert.doesNotMatch(cpp, /push/);
+    assert.deepEqual(
+        nodeParticles?.steps.filter((step) => step.op === "push-system"),
+        [{ op: "push-system", set: 0, fromSet: 1, fromSystem: 0 }],
+    );
+    assert.throws(
+        () => compileIrSource(source("first"), { fileName: "node-particles-push-set.ts" }),
+        /A pushed particle system comes from a built set\./,
     );
 });
 
