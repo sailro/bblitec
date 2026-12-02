@@ -13319,14 +13319,17 @@ main().catch(console.error);
         opacity: 0.5,
         order: 10,
     });
-    assert.throws(
-        () =>
-            compileIrSource(source("canvas.width"), {
-                fileName: "node-particles-2d.ts",
-            }),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail?.startsWith("A particle column written with a value the run computes") === true,
+    // A value the run computes: the run writes the column natively, by the
+    // set and system it names, as the entry compiler does.
+    const runtime = compileIrSource(source("Math.round(canvas.width * 0.3)"), {
+        fileName: "node-particles-2d.ts",
+    });
+    assert.match(
+        runtime.cpp,
+        /bbl::upstream::write_node_particle_column\(0, 0, "posX", 0, [^;]*\);/,
+    );
+    assert.ok(
+        !runtime.nodeParticles?.steps.some((step) => step.op === "buffer-write"),
     );
 });
 

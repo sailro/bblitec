@@ -2902,6 +2902,18 @@ class ProgramEmitter {
             case "expression": {
                 const store = this.engineStore(statement.value, scope);
                 if (store !== undefined) return [store];
+                // A frozen particle system's column the run writes.
+                const value = statement.value;
+                const column =
+                    value.kind === "assign" &&
+                    value.target.kind === "element" &&
+                    this.engineProgram
+                        ? this.engine(value.node, scope).particleColumnWrite(
+                              value,
+                              () => this.engineOperand(value.value, scope),
+                          )
+                        : undefined;
+                if (column !== undefined) return [column];
                 const component = this.engineVectorComponentStore(
                     statement.value,
                     scope,
