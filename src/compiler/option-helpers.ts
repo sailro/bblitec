@@ -756,6 +756,10 @@ export function compileOptionalStaticBoolean(
  * before any native code exists. Anything `staticNumberValue` cannot fold is
  * refused rather than defaulted.
  */
+/** A value an option needs static that is not, by its `label`, in either pipeline. */
+export const STATIC_NUMBER_REFUSAL = (label: string): string =>
+    `${label} must be a static number.`;
+
 export function compileStaticNumber(
     context: StaticFoldContext,
     expression: ts.Expression,
@@ -765,7 +769,7 @@ export function compileStaticNumber(
     if (value === undefined) {
         context.fail(
             context.resolveStaticExpression(expression),
-            `${label} must be a static number.`,
+            STATIC_NUMBER_REFUSAL(label),
         );
     }
     return value;

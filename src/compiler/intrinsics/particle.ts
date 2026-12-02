@@ -749,17 +749,15 @@ export function recordParticleSprite2D(
     return { request: program.sprite2d.length - 1, live };
 }
 
-/** The native pure-2D binding of request `request` (`recordParticleSprite2D`), its origin a run-time pair where `originCpp` names one. */
+/** The native pure-2D binding of request `request` (`recordParticleSprite2D`), its origin the run's two lanes where `origin` spells them. */
 export function particleSprite2DCpp(
     engine: string,
     renderer: string,
     request: number,
-    originCpp?: string,
+    origin?: readonly [string, string],
 ): string {
     return `bbl::upstream::register_node_particle_set_2d(${engine}, ${renderer}, ${request}${
-        originCpp
-            ? `, std::array<double, 2>{${originCpp}[0], ${originCpp}[1]}`
-            : ""
+        origin ? `, std::array<double, 2>{${origin[0]}, ${origin[1]}}` : ""
     })`;
 }
 
@@ -1226,7 +1224,7 @@ export function compileParticleIntrinsic(
                     renderer.engineCpp ?? context.requireDefaultEngine(call),
                     renderer.cpp,
                     request,
-                    originCpp,
+                    originCpp ? [`${originCpp}[0]`, `${originCpp}[1]`] : undefined,
                 )};`,
             });
             // The binding upstream owns the hook and the layers it attached,

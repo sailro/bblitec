@@ -155,9 +155,14 @@ import {
     VAT_HANDLE,
 } from "../engine-operations.js";
 import {
+    FROZEN_PARTICLE_READS,
     NATIVE_NODE_PARTICLES,
     nodeParticleColumnWriteCpp,
 } from "../compiler/particle-buffer.js";
+import {
+    frozenParticleSheetCpp,
+    PARTICLE_SHEET_INDICES,
+} from "../compiler/particle-sheet.js";
 import {
     particleSprite2DAliveCpp,
     particleSprite2DOriginCpp,
@@ -226,7 +231,7 @@ export interface EngineEmission {
      */
     nativeParticleStore(
         site: IrExpression,
-        value: () => EngineOperand,
+        value: (operand?: IrExpression) => EngineOperand,
     ): string | undefined;
     /**
      * An engine operation's call, its operands spelled; undefined when
@@ -242,10 +247,14 @@ export interface EngineEmission {
     read(object: EngineOperand, name: string, site: IrExpression): EngineSpelled;
     /**
      * A read the engine reach spelled whole (a live pure-2D bridge's
-     * `system.buffer.alive`), its object never evaluated; undefined for
-     * another read.
+     * `system.buffer.alive`, a frozen buffer's count or column element,
+     * `index` its element's index), its object never evaluated; undefined
+     * for another read.
      */
-    wholeRead(site: IrExpression): EngineSpelled | undefined;
+    wholeRead(
+        site: IrExpression,
+        index?: () => EngineOperand,
+    ): EngineSpelled | undefined;
     /**
      * A property store on a handle-held object (`site`, the store), as a
      * statement; a compound one (`+=`) applies `operator` to the property
@@ -1110,8 +1119,26 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const primitive = fieldPrimitive(object.handle, name);
             return primitive ? { cpp: location, primitive } : { cpp: location };
         },
-        wholeRead: (site) => {
+        wholeRead: (site, index) => {
             const spelling = options.storeSpellings.get(site);
+            if (spelling?.kind === "particle-frozen-count")
+                return {
+                    cpp: FROZEN_PARTICLE_READS.countCpp(spelling.field, spelling),
+                    primitive: "number",
+                };
+            if (spelling?.kind === "particle-frozen-column")
+                return {
+                    cpp: `bbl::ir::optional_number(${FROZEN_PARTICLE_READS.columnCpp(
+                        spelling,
+                        spelling.column,
+                        spellArgument(
+                            { kind: "number", precision: "double" },
+                            index?.() ?? refuse(site.node, "A particle column's element read is spelled with its index."),
+                            "index",
+                        ),
+                    )})`,
+                    value: true,
+                };
             return spelling?.kind === "particle-2d-alive"
                 ? {
                       cpp: particleSprite2DAliveCpp(spelling.request, spelling.bridge),
@@ -1121,6 +1148,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         },
         nativeParticleStore: (site, value) => {
             const spelling = options.storeSpellings.get(site);
+            if (spelling?.kind === "particle-sheet")
+                return frozenParticleSheetCpp(
+                    spelling,
+                    spelling.width,
+                    spelling.height,
+                    value(spelling.indices).typedArray?.("u16", "_spriteSheet.cellIndex") ??
+                        refuse(site.node, PARTICLE_SHEET_INDICES),
+                );
             if (spelling?.kind === "particle-2d-origin")
                 return `${particleSprite2DOriginCpp(
                     spelling.request,

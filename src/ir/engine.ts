@@ -119,7 +119,8 @@ import {
  *   so is the canvas itself, and the timings
  *   (`performance.now()`), once nothing else reads them. A realm
  *   program's canvas is the window document's primary canvas instead:
- *   `createEngine` keeps it, and so do its `dataset` writes. Outside a
+ *   `createEngine` keeps it, and so do its `dataset` writes where the
+ *   program reads its dataset back, and its ready gate. Outside a
  *   realm, the canvas an engine operation takes as its surface, and a
  *   parameter every call site passes it to, is the surface itself
  *   (`EngineFacts.surfaceCanvases`): the parameter and its arguments go,
@@ -6058,12 +6059,12 @@ function eraseBrowserHost(
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
                 if (
-                    (!realm &&
-                        isInstrumentationWrite(
-                            statement.value,
-                            canvases,
-                            datasetRead,
-                        )) ||
+                    isInstrumentationWrite(
+                        statement.value,
+                        canvases,
+                        datasetRead,
+                        realm,
+                    ) ||
                     isUnreadGlobalExpando(statement.value, expandoReads)
                 ) {
                     erased.push(statement.value.node);
@@ -6613,14 +6614,25 @@ function readsCanvasDataset(
 /**
  * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`:
  * erased where its values are instrumentation, and, as the entry compiler
- * erases write-only dataset instrumentation, wherever the program reads no
- * member of a canvas's dataset back (`datasetRead`).
+ * erases write-only dataset instrumentation (`erasesByContract`), wherever
+ * the program reads no member of a canvas's dataset back (`datasetRead`).
+ * A realm's document keeps a dataset the program reads back, and the
+ * ready gate its capture waits for (`writesCanvasReady`).
  */
 function isInstrumentationWrite(
     value: IrExpression,
     canvases: ReadonlySet<IrLocal>,
     datasetRead: boolean,
+    realm: boolean,
 ): boolean {
+    if (
+        realm &&
+        (datasetRead ||
+            canvasDatasetWrites(value, canvases).some((key) =>
+                opensCanvasReadyGate("canvas", key),
+            ))
+    )
+        return false;
     const erasable = (written: IrExpression): boolean =>
         !datasetRead || isInstrumentation(written);
     if (

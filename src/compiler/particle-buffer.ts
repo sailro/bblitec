@@ -248,12 +248,11 @@ export function readFrozenParticleProperty(
             (name === "alive" || name === "capacity")) ||
         (owner.kind === "node-particle-column" && name === "length")
     ) {
-        const request = frozenParticleBuffer(context, buffer, node);
         const field = name === "alive" ? "alive" : "capacity";
-        if (field === "alive") writable(request).observed = true;
+        observeFrozenParticleCount(context, buffer, field, node);
         return {
             kind: "number",
-            cpp: `bbl::upstream::node_particle_frozen_${field}(${buffer.set}, ${buffer.system})`,
+            cpp: FROZEN_PARTICLE_READS.countCpp(field, buffer),
             dataType: { kind: "number" },
         };
     }
@@ -270,16 +269,49 @@ export function readFrozenParticleElement(
     node: ts.Node,
 ): Value {
     const buffer = identity(owner)!;
-    const request = frozenParticleBuffer(context, buffer, node);
     const column = owner.nodeParticleColumn!;
+    observeFrozenParticleColumn(context, buffer, column, node);
+    return {
+        kind: "data",
+        cpp: FROZEN_PARTICLE_READS.columnCpp(buffer, column, indexCpp),
+        dataType: { kind: "optional", inner: { kind: "number" } },
+    };
+}
+
+/**
+ * A frozen system's native reads after the bake: its live count or
+ * capacity, and one column's element (absent past the column). The entry
+ * compiler and the IR's engine reach spell them here.
+ */
+export const FROZEN_PARTICLE_READS = {
+    countCpp: (field: "alive" | "capacity", owner: BufferIdentity): string =>
+        `bbl::upstream::node_particle_frozen_${field}(${owner.set}, ${owner.system})`,
+    columnCpp: (owner: BufferIdentity, column: string, index: string): string =>
+        `bbl::upstream::node_particle_frozen_column(${owner.set}, ${owner.system}, "${column}", ${index})`,
+} as const;
+
+/** A count read joins its system's frozen buffer request; reading `alive` observes the bake. */
+export function observeFrozenParticleCount(
+    context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
+    owner: BufferIdentity,
+    field: "alive" | "capacity",
+    node: ts.Node,
+): void {
+    const request = frozenParticleBuffer(context, owner, node);
+    if (field === "alive") writable(request).observed = true;
+}
+
+/** A column element read joins its system's frozen buffer request with its column, observing the bake. */
+export function observeFrozenParticleColumn(
+    context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
+    owner: BufferIdentity,
+    column: NodeParticleColumn,
+    node: ts.Node,
+): void {
+    const request = frozenParticleBuffer(context, owner, node);
     if (!request.columns.includes(column))
         writable(request.columns).push(column);
     writable(request).observed = true;
-    return {
-        kind: "data",
-        cpp: `bbl::upstream::node_particle_frozen_column(${buffer.set}, ${buffer.system}, "${column}", ${indexCpp})`,
-        dataType: { kind: "optional", inner: { kind: "number" } },
-    };
 }
 
 /** The system a `<local>.buffer` path names, or undefined. */

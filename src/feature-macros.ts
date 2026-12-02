@@ -202,6 +202,7 @@ export const featureMacros: readonly FeatureMacro[] = [
     },
     { macro: "BBLITE_PHYSICS_VIEWER", anyOf: ["physics:viewer"] },
     { macro: "BBLITE_HAS_PHYSICS_QUERIES", anyOf: ["physics:queries"] },
+    { macro: "BBLITE_HAS_NODE_PARTICLES", anyOf: ["particle:node"] },
     { macro: "BBLITE_HAS_PHYSICS_CONSTRAINTS", anyOf: ["physics:constraints"] },
     { macro: "BBLITE_HAS_PHYSICS_TRIGGER", anyOf: ["physics:trigger"] },
     { macro: "BBLITE_HAS_PHYSICS_HEIGHTFIELD", anyOf: ["physics:heightfield"] },

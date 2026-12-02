@@ -9,19 +9,25 @@ import {
     frozenParticleBuffer,
     requireParticleBakeWritable,
 } from "./particle-buffer.js";
-import { functionKind } from "./syntax.js";
+import { functionKind, propertyKey } from "./syntax.js";
 
-/** The manually supplied sheet is native shared storage, independent of the baked graph. */
-export function emitFrozenParticleSheetAssignment(
-    context: AssignmentContext,
+/** What the sheet rule reads of a pipeline: unwrapping, the checker, refusal. */
+export interface ParticleSheetContext {
+    unwrap(expression: ts.Expression): ts.Expression;
+    readonly checker: ts.TypeChecker;
+    fail(node: ts.Node, message: string): never;
+}
+
+/**
+ * `system._spriteSheet = { cellWidth, cellHeight, cellIndex, update }`:
+ * the object literal's three value fields, after checking its shape and
+ * its no-op `update` callback. The entry compiler and the IR's engine
+ * reach read the sheet here.
+ */
+export function frozenParticleSheetFields(
+    context: ParticleSheetContext,
     expression: ts.BinaryExpression,
-    target: Value,
-): void {
-    const owner = {
-        set: target.nodeParticleSetIndex!,
-        system: target.nodeParticleSystemIndex!,
-    };
-    requireParticleBakeWritable(context, owner, expression);
+): { cellWidth: ts.Expression; cellHeight: ts.Expression; cellIndex: ts.Expression } {
     if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
         context.fail(
             expression.operatorToken,
@@ -47,7 +53,7 @@ export function emitFrozenParticleSheetAssignment(
                 "A frozen particle sprite sheet requires named, non-computed fields.",
             );
         }
-        const name = context.propertyName(property.name);
+        const name = propertyKey(property.name);
         if (
             !name ||
             !["cellWidth", "cellHeight", "cellIndex", "update"].includes(name)
@@ -79,16 +85,8 @@ export function emitFrozenParticleSheetAssignment(
             );
         return value;
     };
-    const width = compileStaticNumber(
-        context,
-        field("cellWidth"),
-        "Sprite-sheet cell width",
-    );
-    const height = compileStaticNumber(
-        context,
-        field("cellHeight"),
-        "Sprite-sheet cell height",
-    );
+    const cellWidth = field("cellWidth");
+    const cellHeight = field("cellHeight");
     const update = context.unwrap(field("update"));
     if (
         (!ts.isArrowFunction(update) && !ts.isFunctionExpression(update)) ||
@@ -121,13 +119,28 @@ export function emitFrozenParticleSheetAssignment(
             "A frozen particle sprite sheet requires a no-op update callback.",
         );
     }
-    const indices = context.compileValue(field("cellIndex"));
-    if (indices.dataType?.kind !== "u16array") {
-        context.fail(
-            field("cellIndex"),
-            "Particle sprite-sheet cellIndex requires shared Uint16Array storage.",
-        );
-    }
+    return { cellWidth, cellHeight, cellIndex: field("cellIndex") };
+}
+
+/** What a sheet's static cell sizes are called where they are not static. */
+export const PARTICLE_SHEET_SIZES = {
+    cellWidth: "Sprite-sheet cell width",
+    cellHeight: "Sprite-sheet cell height",
+} as const;
+
+/** A sheet's cellIndex that is not a Uint16Array. */
+export const PARTICLE_SHEET_INDICES =
+    "Particle sprite-sheet cellIndex requires shared Uint16Array storage.";
+
+/**
+ * The sheet joins its system's frozen buffer request (`sheet`), once; in
+ * either pipeline.
+ */
+export function recordFrozenParticleSheet(
+    context: Pick<AssignmentContext, "sceneManifest" | "fail">,
+    owner: { set: number; system: number },
+    expression: ts.BinaryExpression,
+): void {
     const request = frozenParticleBuffer(context, owner, expression);
     if (request.sheet) {
         context.fail(
@@ -136,8 +149,46 @@ export function emitFrozenParticleSheetAssignment(
         );
     }
     writable(request).sheet = true;
+}
+
+/** The run's sheet store: shared Uint16Array cell indices over static cell sizes. */
+export function frozenParticleSheetCpp(
+    owner: { set: number; system: number },
+    width: number,
+    height: number,
+    indices: string,
+): string {
+    return `bbl::upstream::set_frozen_node_particle_sheet(${owner.set}, ${owner.system}, ${doubleLiteral(width)}, ${doubleLiteral(height)}, ${indices});`;
+}
+
+/** The manually supplied sheet is native shared storage, independent of the baked graph. */
+export function emitFrozenParticleSheetAssignment(
+    context: AssignmentContext,
+    expression: ts.BinaryExpression,
+    target: Value,
+): void {
+    const owner = {
+        set: target.nodeParticleSetIndex!,
+        system: target.nodeParticleSystemIndex!,
+    };
+    requireParticleBakeWritable(context, owner, expression);
+    const fields = frozenParticleSheetFields(context, expression);
+    const width = compileStaticNumber(
+        context,
+        fields.cellWidth,
+        PARTICLE_SHEET_SIZES.cellWidth,
+    );
+    const height = compileStaticNumber(
+        context,
+        fields.cellHeight,
+        PARTICLE_SHEET_SIZES.cellHeight,
+    );
+    const indices = context.compileValue(fields.cellIndex);
+    if (indices.dataType?.kind !== "u16array")
+        context.fail(fields.cellIndex, PARTICLE_SHEET_INDICES);
+    recordFrozenParticleSheet(context, owner, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::upstream::set_frozen_node_particle_sheet(${owner.set}, ${owner.system}, ${doubleLiteral(width)}, ${doubleLiteral(height)}, ${indices.cpp});`,
+        code: frozenParticleSheetCpp(owner, width, height, indices.cpp),
     });
 }
