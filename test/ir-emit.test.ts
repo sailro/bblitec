@@ -1421,6 +1421,34 @@ try {
     );
 });
 
+test("reads a buffer through a DataView and decodes its bytes through a TextDecoder", (t) => {
+    const source = `
+const bytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0x68, 0xc3, 0xa9, 0x21]);
+const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+console.log(view.getUint32(0, true), view.getUint32(0), view.getUint16(2, true), view.getInt8(5), view.byteLength);
+const decoder = new TextDecoder();
+console.log(decoder.decode(bytes.subarray(4, 8)));
+try {
+    view.getUint32(6, true);
+} catch (error) {
+    console.log(error instanceof RangeError);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "web-data.ts" });
+    assert.match(cpp, /#include <bblite\/ir_web\.hpp>/);
+    // A fresh Node context has no TextDecoder: what Node prints, written out.
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/web-data", cpp, {
+                expectedOutput: "101010256 1347093766 1541 -61 8\nhé!\ntrue\n",
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("a frozen object or array refuses every write path with a TypeError, as the compiled (strict) code runs", (t) => {
     const source = `
 const object = Object.freeze({ a: 1 });

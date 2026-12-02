@@ -154,6 +154,36 @@ private:
 };
 
 /**
+ * A platform object's native value (a DataView, a TextDecoder, a Blob): the
+ * internal slot of the object holding it, type-erased, which the feature
+ * header making it reads back (`detail::host_of`). The object is its
+ * identity, never this value.
+ */
+class HostObject {
+public:
+    template <typename T>
+    explicit HostObject(T value) : held_(std::make_shared<Held<T>>(std::move(value))) {}
+    /** Its native value, where it is a `T`. */
+    template <typename T> [[nodiscard]] T* get_if() const {
+        auto* held = dynamic_cast<Held<T>*>(held_.get());
+        return held ? &held->value : nullptr;
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { held_->trace(visitor); }
+
+private:
+    struct Base {
+        virtual ~Base() = default;
+        virtual void trace(const js::TraceVisitor& visitor) const = 0;
+    };
+    template <typename T> struct Held final : Base {
+        explicit Held(T held) : value(std::move(held)) {}
+        T value;
+        void trace(const js::TraceVisitor& visitor) const override { visitor(value); }
+    };
+    std::shared_ptr<Base> held_;
+};
+
+/**
  * The engine's answers to a dynamic read and an `in` test of an engine
  * object, where it gives one (`ir_engine.hpp` installs them); without one,
  * the access is `Unsupported`.
@@ -604,9 +634,9 @@ struct GeneratorState {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(iterator); }
 };
 
-using Internal =
-    std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer, IteratorState,
-                 js::Promise<Value>, RegExpState, DateState, SearchParamsState, GeneratorState>;
+using Internal = std::variant<std::monostate, Collection, TypedArrayState, js::ArrayBuffer,
+                              IteratorState, js::Promise<Value>, RegExpState, DateState,
+                              SearchParamsState, GeneratorState, HostObject>;
 
 namespace detail {
 /** A typed array's elements, where `internal` holds a typed array. */
@@ -2245,6 +2275,14 @@ BBL_IR_TYPED_CLASS(double, "Float64Array")
 template <typename T> [[nodiscard]] T* internal_of(const Value& value) {
     const auto* reference = value.get_if<ObjectRef>();
     return reference ? std::get_if<T>(&(*reference)->internal) : nullptr;
+}
+
+/** The platform object's native `T` a value holds (`HostObject`); a TypeError naming `what` otherwise. */
+template <typename T> [[nodiscard]] T& host_of(const Value& value, std::string_view what) {
+    if (const auto* host = internal_of<HostObject>(value))
+        if (auto* held = host->get_if<T>())
+            return *held;
+    throw js::NamedError("TypeError", std::string(what) + " called on an incompatible receiver.");
 }
 
 [[nodiscard]] inline TypedNumbers* typed_values(const Value& value) {

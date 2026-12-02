@@ -2209,6 +2209,74 @@ function errorConstructor(name: string): Speller {
     };
 }
 
+/** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
+const DATA_VIEW_LANES = [
+    ["Uint8", "uint8"],
+    ["Int8", "int8"],
+    ["Uint16", "uint16"],
+    ["Int16", "int16"],
+    ["Uint32", "uint32"],
+    ["Int32", "int32"],
+    ["Float32", "float32"],
+    ["Float64", "float64"],
+] as const;
+
+/**
+ * The web data classes (`ir_web.hpp`): a program reaching one of their
+ * rows includes the header.
+ */
+export const IR_WEB_DATA_CLASSES: readonly string[] = [
+    "DataView",
+    "TextDecoder",
+];
+
+/** An optional argument as a value, undefined where it is not passed. */
+function optionalValue(
+    spelling: IntrinsicSpelling,
+    argument: IntrinsicOperand | undefined,
+): string {
+    return argument ? spelling.convert(argument, "value") : "bbl::ir::Value()";
+}
+
+/** `new DataView(...)` and its reads, `new TextDecoder(...)` and its decode (`ir_web.hpp`). */
+function webDataRows(): [string, Speller][] {
+    const constructed =
+        (name: string, helper: string, max: number): Speller =>
+        (call, spelling) => {
+            if (!call.construct)
+                spelling.refuse(`${name} called without new is a TypeError.`);
+            const args = plainArguments(call, spelling, 0, max);
+            return {
+                cpp: `bbl::ir::${helper}(${Array.from({ length: max }, (_, index) => optionalValue(spelling, args[index])).join(", ")})`,
+                held: "value",
+            };
+        };
+    return [
+        ["DataView", constructed("DataView", "make_data_view", 3)],
+        ...DATA_VIEW_LANES.map(([method, lane]): [string, Speller] => [
+            `DataView.prototype.get${method}`,
+            (call, spelling) => {
+                const [offset, little] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
+                    held: "number",
+                };
+            },
+        ]),
+        ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
+        [
+            "TextDecoder.prototype.decode",
+            (call, spelling) => {
+                const [input, options] = plainArguments(call, spelling, 0, 2);
+                return {
+                    cpp: `bbl::ir::text_decoder_decode(${receiver(call, spelling, "value")}, ${optionalValue(spelling, input)}, ${optionalValue(spelling, options)})`,
+                    held: "string",
+                };
+            },
+        ],
+    ];
+}
+
 export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     string,
     Speller
@@ -2793,6 +2861,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...searchParamsRows(),
     ...iteratorRows(),
     ...typedArrayRows(),
+    ...webDataRows(),
     [
         "ArrayBuffer",
         (call, spelling) => {
