@@ -3020,6 +3020,21 @@ export function thinInstanceGpuCullingDefault(): boolean {
     );
 }
 
+/**
+ * A scene node's physics reference (`physics_node`): a mesh's or a
+ * transform node's handle, or a `SceneNodeHandle` (`sceneNode`) the
+ * reach proved holds one of them, never an imported root.
+ */
+export function physicsNodeCpp(node: string, sceneNode = false): string {
+    return sceneNode
+        ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { if constexpr (std::is_same_v<std::decay_t<decltype(held)>, bbl::AssetHandle>) throw std::logic_error("A physics node is a mesh or a transform node."); else return bbl::upstream::physics_node(held); }, ${node})`
+        : `bbl::upstream::physics_node(${node})`;
+}
+
+/** Why `addPhysicsShapeChildFromParent` refuses a node, both pipelines' words. */
+export const PHYSICS_CHILD_PLACEMENT_REFUSAL =
+    "Physics child placement requires a mesh or transform node.";
+
 /** A `PhysicsShapeType` member, by its pinned name, as the generated factories take it. */
 export function physicsShapeTypeCpp(member: string): string {
     return `bbl::upstream::PhysicsShapeType::${member}`;
@@ -5068,6 +5083,15 @@ export const ENVIRONMENT_ROTATION = {
 } as const;
 
 /** The engine operations by pinned export name (`createSphere`). */
+/** The features a body's debug geometry shown as a mesh reaches (`showPhysicsBodyCpp`). */
+export const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
+    "physics:viewer",
+    "mesh:from-data",
+    "material:shader",
+    "renderer:scene",
+    "scene:remove",
+];
+
 /**
  * A shadow generator's deformable-bounds registration, a flag its caster
  * fit reads where it fills a caster's bounds (the pin's bounds provider):
@@ -6639,12 +6663,38 @@ export const ENGINE_OPERATIONS = operations({
         result: "physics-shape",
         synchronous: true,
     },
-    /** A body bound to a scene node: a mesh or a transform node. */
+    /** The physics debug viewer over its line material's variant, which the engine reach prepares (`physicsViewerCpp`). */
+    createPhysicsViewer: {
+        features: ["physics:viewer"],
+        parameters: [
+            handle("scene"),
+            handle("physics-world"),
+            { kind: "absorbed" },
+        ],
+        required: 2,
+        spell: () => "",
+        result: "physics-viewer",
+        synchronous: true,
+    },
+    /** A body's debug mesh, its profile the engine reach records (`recordPhysicsDebugMesh`). */
+    showPhysicsBody: {
+        ordered: true,
+        features: [...PHYSICS_DEBUG_MESH_FEATURES],
+        parameters: [handle("physics-viewer"), handle("physics-body")],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    /** A body bound to a scene node: a mesh or a transform node (`physicsNodeCpp`). */
     createPhysicsBody: {
         features: ["physics:aggregate"],
         parameters: [
             handle("physics-world"),
-            { kind: "bag", spell: (node) => node.cpp },
+            {
+                kind: "bag",
+                spell: (node) =>
+                    physicsNodeCpp(node.cpp, node.handle === "scene-node"),
+            },
             {
                 kind: "bag",
                 spell: (value) =>
@@ -6657,8 +6707,31 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (_engine, [world, node, motion, startsAsleep]) =>
-            `bbl::upstream::create_physics_body(${world}, bbl::upstream::physics_node(${node}), ${motion}, ${startsAsleep ?? "false"})`,
+            `bbl::upstream::create_physics_body(${world}, ${node}, ${motion}, ${startsAsleep ?? "false"})`,
         result: "physics-body",
+        synchronous: true,
+    },
+    /** A child shape placed in a container by a node's pose relative to its parent's (`physicsNodeCpp` each). */
+    addPhysicsShapeChildFromParent: {
+        features: ["physics:container"],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            {
+                kind: "bag",
+                spell: (node) =>
+                    physicsNodeCpp(node.cpp, node.handle === "scene-node"),
+            },
+            handle("physics-shape"),
+            {
+                kind: "bag",
+                spell: (node) =>
+                    physicsNodeCpp(node.cpp, node.handle === "scene-node"),
+            },
+        ],
+        required: 5,
+        spell: (_engine, [world, container, parent, child, node]) =>
+            `bbl::upstream::add_physics_shape_child_from_parent(${world}, ${container}, ${parent}, ${child}, ${node})`,
         synchronous: true,
     },
     setPhysicsBodyMotionType: {

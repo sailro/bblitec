@@ -36,6 +36,16 @@ public:
     PhysicsDebugExtractionScope& operator=(const PhysicsDebugExtractionScope&) = delete;
     void write(const char* output_path) const;
 };
+/**
+ * Where an extraction run starts its engine: the construction it extracts
+ * is complete (an entry that runs to `startEngine`, the IR's).
+ */
+struct ConstructionComplete {};
+/** Ends an extraction run's construction (`ConstructionComplete`); nothing otherwise. */
+inline void complete_construction() {
+    if (extracting_constructor_inputs)
+        throw ConstructionComplete{};
+}
 /** Returns true only in the compiler-generated construction entry. */
 bool collect_physics_debug_descriptor(const PhysicsDebugShapeDescriptor& descriptor);
 

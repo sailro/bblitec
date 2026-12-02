@@ -119,6 +119,8 @@ export interface EngineProgram {
     readonly facts: EngineFacts;
     /** The functions only generation runs (`absorbedFunctions`): not spelled. */
     readonly absorbed: ReadonlySet<IrFunction>;
+    /** The scene-node parameters every call passes one kind of node (`EngineReach.nodeParameterKinds`): read as that node's handle. */
+    readonly nodeParameterKinds: ReadonlyMap<IrLocal, "mesh" | "transform-node">;
     /** The native functions its operations reached, defined at namespace scope. */
     readonly native: NativeDefinitions;
     readonly emission: (engine: string) => EngineEmission;
@@ -1354,6 +1356,18 @@ class ProgramEmitter {
             spelled.held === "value" && handle === "render-target"
                 ? this.engine(expression.node, scope).heldTexture(spelled.cpp)
                 : undefined;
+        // A scene-node parameter every call passes one kind of node: that
+        // node's handle, which the union holds.
+        const narrowed =
+            handle === "scene-node" && read.kind === "local"
+                ? this.engineProgram?.nodeParameterKinds.get(read.local)
+                : undefined;
+        if (narrowed)
+            return {
+                cpp: `std::get<${this.heldType(`handle:${narrowed}`)}>(${cpp})`,
+                expression,
+                handle: narrowed,
+            };
         // An engine value is a `bbl::StoredEngine`; an operation takes the engine.
         return {
             cpp: handle === "engine" ? `(*${cpp})` : cpp,
@@ -2981,6 +2995,23 @@ class ProgramEmitter {
     ): string[] {
         if (statement.await)
             refuse(statement.iterable.node, "for await is not spelled yet.");
+        // A proven recursive fill the reach folded into a packaged walk:
+        // the loop over a container's `entities` whose body is the one
+        // visit of each entity and the list.
+        const entities = unview(statement.iterable);
+        const [visit] = statement.body.statements;
+        const call = visit?.kind === "expression" ? unview(visit.value) : undefined;
+        const list = call?.kind === "call" ? call.arguments[1]?.value : undefined;
+        const filled =
+            this.engineProgram?.facts.engine &&
+            entities.kind === "property" &&
+            list &&
+            this.engine(entities.node, scope).meshWalkFill(
+                () => this.engineOperand(entities.object, scope),
+                () => this.expression(list, "value", scope),
+                entities.node,
+            );
+        if (filled) return [filled];
         return this.elementLoop(
             this.expression(statement.iterable, "value", scope),
             statement.local,
