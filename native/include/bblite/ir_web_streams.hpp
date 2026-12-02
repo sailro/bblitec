@@ -3,15 +3,17 @@
 // each the native value an object holds (`HostObject`): a Blob (`js::Blob`),
 // its stream (`pal::BodyStream`), piped through a transform
 // (`pal::ByteTransformStream`, `ir_web_compression.hpp`) and a Response over
-// a stream (`pal::HttpResponse`), whose arrayBuffer() reads it. Emission
-// includes it where a program reaches one.
+// a stream (`pal::HttpResponse`), whose arrayBuffer(), text() and json()
+// read it. Emission includes it where a program reaches one.
 #include <bblite/ir_web.hpp>
 #include <bblite/js_blob.hpp>
+#include <bblite/js_encoding.hpp>
 #include <bblite/pal_fetch_response.hpp>
 #include <bblite/pal_packaged_fetch.hpp>
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace bbl::ir {
@@ -25,6 +27,8 @@ namespace detail {
 [[nodiscard]] inline Value stream_locked(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_response(Array<Value> arguments);
 [[nodiscard]] inline Value response_array_buffer_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value response_text_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value response_json_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value response_ok(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value response_status(const Value& self, Array<Value> arguments);
 } // namespace detail
@@ -45,7 +49,9 @@ inline const Class readable_stream_class{"ReadableStream",
 inline const Class response_class{
     "Response",
     nullptr,
-    {{"arrayBuffer", &detail::response_array_buffer_method}},
+    {{"arrayBuffer", &detail::response_array_buffer_method},
+     {"text", &detail::response_text_method},
+     {"json", &detail::response_json_method}},
     {{"ok", &detail::response_ok, nullptr}, {"status", &detail::response_status, nullptr}},
     &detail::construct_response,
     {}};
@@ -155,6 +161,41 @@ inline const Class response_class{
 }
 
 namespace detail {
+/**
+ * A promise of what `read` makes of a response's body decoded as UTF-8, a
+ * leading BOM removed (`Body`'s text), rejected as the read or `read` throws.
+ */
+template <typename Read>
+[[nodiscard]] Value response_body_text(const Value& response, const char* operation, Read read) {
+    const auto& held = host_of<pal::HttpResponse>(response, operation);
+    js::Promise<Value> promise;
+    pal::http_response_buffer(held).observe(
+        [promise, read](const js::ArrayBuffer& buffer) {
+            try {
+                promise.resolve(read(js::decode_utf8_removing_bom(std::string_view(
+                    reinterpret_cast<const char*>(buffer.data()), buffer.byte_length()))));
+            } catch (...) {
+                promise.reject(std::current_exception());
+            }
+        },
+        [promise](std::exception_ptr error) { promise.reject(error); });
+    return promise_object(std::move(promise));
+}
+} // namespace detail
+
+/** `response.text()`: a promise of its body's text. */
+[[nodiscard]] inline Value response_text(const Value& response) {
+    return detail::response_body_text(response, "Body.prototype.text",
+                                      [](std::string text) { return Value(std::move(text)); });
+}
+
+/** `response.json()`: a promise of its body's text parsed as JSON, rejected as the parse throws. */
+[[nodiscard]] inline Value response_json(const Value& response) {
+    return detail::response_body_text(response, "Body.prototype.json",
+                                      [](const std::string& text) { return json_parse(text); });
+}
+
+namespace detail {
 inline Value construct_blob(Array<Value> arguments) {
     return make_blob(argument(arguments, 0), argument(arguments, 1));
 }
@@ -179,6 +220,8 @@ inline Value construct_response(Array<Value> arguments) {
 inline Value response_array_buffer_method(const Value& self, Array<Value>) {
     return response_array_buffer(self);
 }
+inline Value response_text_method(const Value& self, Array<Value>) { return response_text(self); }
+inline Value response_json_method(const Value& self, Array<Value>) { return response_json(self); }
 /** `response.status`, and `ok`: whether it is in 200-299. */
 inline Value response_status(const Value& self, Array<Value>) {
     return Value(host_of<pal::HttpResponse>(self, "Response.prototype.status")->status);

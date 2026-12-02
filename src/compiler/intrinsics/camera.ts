@@ -1,4 +1,7 @@
 import {
+    CAMERA_MATRIX_FEATURE,
+    CAMERA_MATRIX_GETTERS,
+    cameraMatrixCpp,
     cameraPositionCpp,
     ENGINE_OPERATIONS,
     GEOSPATIAL_CAMERA,
@@ -555,7 +558,7 @@ export function compileCameraIntrinsic(
         case "getViewMatrix":
         case "getProjectionMatrix":
         case "getViewProjectionMatrix": {
-            const hasAspect = importedName !== "getViewMatrix";
+            const hasAspect = CAMERA_MATRIX_GETTERS[importedName].aspect;
             context.expectArgumentCount(
                 call,
                 hasAspect ? 2 : 1,
@@ -579,8 +582,8 @@ export function compileCameraIntrinsic(
             }
             const engine = context.requireEngine(camera, call);
             context.reachJsData();
-            context.reachFeature("camera:view-projection", call);
-            let aspect = "";
+            context.reachFeature(CAMERA_MATRIX_FEATURE, call);
+            let aspect: string | undefined;
             if (hasAspect) {
                 const captured = context.bindings.pinValueToTemporary(
                     {
@@ -592,20 +595,19 @@ export function compileCameraIntrinsic(
                     },
                     "camera_aspect",
                 );
-                aspect = `, ${captured.cpp}`;
+                aspect = captured.cpp;
             }
-            const getter =
-                importedName === "getViewMatrix"
-                    ? "get_camera_view_matrix"
-                    : importedName === "getProjectionMatrix"
-                      ? "get_camera_projection_matrix"
-                      : "get_camera_view_projection_matrix";
             const result = context.allocateTemporaryCppName("camera_matrix");
             context.emit({
                 kind: "declaration",
                 type: "bbl::js::F32Array",
                 name: result,
-                initializer: `bbl::upstream::${getter}(${recordAt(`${engine}.cameras`, camera.cpp)}${aspect})`,
+                initializer: cameraMatrixCpp(
+                    importedName,
+                    engine,
+                    camera.cpp,
+                    aspect,
+                ),
                 attributes: "[[maybe_unused]] ",
             });
             return {

@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
@@ -23,6 +23,8 @@ import { LoweringContext } from "../src/lowering/context.js";
 import { NodeParticleLowerer } from "../src/lowering/node-particle-lowerer.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
+    HEADLESS_REALM_FLAGS,
+    irRuntimeMacroFlags,
     optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
@@ -2034,6 +2036,42 @@ main().catch(console.error);
             ),
         /'window\.__hook' is not spelled yet/,
     );
+});
+
+test("reads a camera's view, projection and view-projection matrices as the entry compiler does, each a Float32Array copy", () => {
+    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, getProjectionMatrix, getViewMatrix, getViewProjectionMatrix, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    scene.camera = camera;
+    addToScene(scene, createSphere(engine, { diameter: 1 }));
+    await registerScene(scene);
+    await startEngine(engine);
+    const aspect = canvas.width / canvas.height;
+    const view = getViewMatrix(camera);
+    const projection = getProjectionMatrix(camera, aspect);
+    const both = getViewProjectionMatrix(camera, aspect);
+    canvas.dataset.matrix = String(view[0]! + projection[5]! + both[15]!);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: resolve(
+            "corpus/babylon-lite/lab/lite/src/lite",
+            "camera-matrices.ts",
+        ),
+        publicUrl: pinnedLabPublicUrl(),
+    });
+    for (const pattern of [
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_view_matrix\(bbl::handle_at\(\w+\.cameras, \w+\)\)\)/,
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_projection_matrix\(bbl::handle_at\(\w+\.cameras, \w+\), \w+aspect\)\)/,
+        /bbl::ir::typed_copy\(bbl::upstream::get_camera_view_projection_matrix\(bbl::handle_at\(\w+\.cameras, \w+\), \w+aspect\)\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("camera:view-projection"));
 });
 
 test("picks a billboard sprite as its hit record and reads a camera's position", () => {
@@ -4312,6 +4350,8 @@ for (const node of nodes) {
     const clone = cloneTransformNode(node);
     clone.position.set(2, 0, 0);
     clone.scaling.set(0.5, 0.5, 0.5);
+    clone.position.y = clone.position.x + 1;
+    clone.position.z += 0.25;
     clone.parent = holder;
     holder.children.push(clone);
     addToScene(scene, clone);
@@ -4324,6 +4364,16 @@ await startEngine(engine);
     assert.match(cpp, /bbl::clone_scene_node\(/);
     assert.match(cpp, /bbl::set_scene_node_position\(/);
     assert.match(cpp, /bbl::set_scene_node_scaling\(/);
+    // A lane's component read, whole or under a compound store, through its
+    // generated getter.
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*, 1u, [^;]*bbl::scene_node_position\([^;]*\)\.x/,
+    );
+    assert.match(
+        cpp,
+        /bbl::set_scene_node_position_component\([^;]*, 2u, [^;]*static_cast<double>\(bbl::scene_node_position\([^;]*\)\.z\) \+ /,
+    );
     // The clone, a scene node only the run knows the kind of, hangs under
     // the holder and joins its children as the node it is.
     assert.match(cpp, /bbl::set_scene_node_parent\(/);
@@ -6683,6 +6733,123 @@ main().catch(console.error);
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
     assert.ok(!manifest.features.includes("animation:gltf-groups"));
+});
+
+test("holds a record of property groups as property groups, read by name and at a run-time key", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, onBeforeRender, playAnimation, registerScene, setAnimationWeight, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
+import type { AnimationGroup, AnimationManager } from "babylon-lite";
+type State = "rest" | "walk";
+class Controller {
+    private readonly manager: AnimationManager;
+    private readonly groups: Record<State, AnimationGroup>;
+    private current: State = "rest";
+    constructor(target: { angle: number }) {
+        this.manager = createAnimationManager();
+        enablePropertyAnimationBlending(this.manager);
+        const clip = createPropertyAnimationClip("swing", [{ path: "angle", frameRate: 30, keys: [{ frame: 0, value: 0 }, { frame: 30, value: 1 }] }]);
+        this.groups = {
+            rest: createPropertyAnimationGroup(this.manager, target, clip, { loop: true }),
+            walk: createPropertyAnimationGroup(this.manager, target, clip, { loop: false }),
+        };
+        stopAnimation(this.groups.walk);
+        setAnimationWeight(this.groups.walk, 0);
+    }
+    fadeTo(state: State): void {
+        if (state === this.current) return;
+        const from = this.groups[this.current];
+        const to = this.groups[state];
+        if (!to.loopAnimation) to.currentTime = 0;
+        playAnimation(to);
+        crossFadeAnimationGroups(this.manager, from, to, { durationMs: 150 });
+        this.current = state;
+    }
+    tick(deltaMs: number): void {
+        updateAnimationManager(this.manager, deltaMs);
+    }
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createBox(engine));
+    const controller = new Controller({ angle: 0 });
+    let frames = 0;
+    onBeforeRender(scene, (deltaMs) => {
+        frames += 1;
+        controller.fadeTo(frames % 60 < 30 ? "walk" : "rest");
+        controller.tick(deltaMs);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: "property-group-record.ts" },
+    );
+    // Each read unboxes the group record its field holds.
+    assert.doesNotMatch(cpp, /AnimationGroupHandle/);
+    assert.match(
+        cpp,
+        /bbl::PropertyAnimationGroup \w+ = bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::element\(/,
+    );
+    assert.match(
+        cpp,
+        /bbl::stop_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::get\(/,
+    );
+    assert.match(cpp, /\w+->loop\b/);
+    assert.match(cpp, /\w+->current_time = 0(?:\.0)?;/);
+    buildIrNative(t, "property-group-record", cpp, manifest.features);
+});
+
+test("bakes a bounded browser texture producer's textures as the entry compiler packages them", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
+import { createFaceMaterialThroughParameter, createTilePair } from "./fixtures/browser-texture/tiles.js";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const tiles = await createTilePair(engine);
+    const box = createBox(engine, { size: 1 });
+    box.material = createFaceMaterialThroughParameter(engine);
+    addToScene(scene, box);
+    const floor = createBox(engine, { size: 2 });
+    const tile = createStandardMaterial();
+    tile.diffuseTexture = tiles.baseColor;
+    floor.material = tile;
+    addToScene(scene, floor);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        { fileName: resolve("test/browser-texture-ir.ts") },
+    );
+    // The record's two textures, the browser's PNGs; the face, its pixels.
+    assert.equal(cpp.match(/bbl::load_file_texture\(/g)?.length, 2);
+    assert.match(
+        cpp,
+        /bbl::create_texture_2d_from_pixels\([^;]*bbl::asset_path\("[^"]+\.rgba"\), 2\.0, 2\.0, bbl::PixelsTextureOptions\{/,
+    );
+    assert.match(cpp, /bbl::set_standard_diffuse_pixels_texture\(/);
+    // The producers run at generation only: no canvas of theirs is drawn.
+    assert.doesNotMatch(cpp, /ui_canvas|offscreen/i);
+    assert.deepEqual(manifest.assets.map((asset) => asset.kind).sort(), [
+        "pixels",
+        "texture",
+        "texture",
+    ]);
+    assert.ok(
+        manifest.adaptations.some(
+            (adaptation) =>
+                adaptation.id === "browser-produced-textures" &&
+                adaptation.sourceSemantics.includes("makeFaceTexture"),
+        ),
+    );
+    buildIrNative(t, "browser-texture-producers", cpp, manifest.features);
 });
 
 test("reads a camera's world matrix and its target's lanes", () => {
@@ -11179,7 +11346,38 @@ void run();
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
 });
-test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", () => {
+/**
+ * A program's C++ built natively (`/Zs`) with its features' runtime macros
+ * and `flags` (a realm's `HEADLESS_REALM_FLAGS`), where a native compiler
+ * is available.
+ */
+function buildIrNative(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    features: string[],
+    flags: readonly string[] = [],
+): void {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        return;
+    }
+    const directory = resolve("artifacts/ir-engine-native", name);
+    mkdirSync(directory, { recursive: true });
+    emitUpstreamGenerated(directory, features);
+    const file = resolve(directory, "main.cpp");
+    writeFileSync(file, cpp);
+    runNativeFixtureCompiler(tools, [
+        ...flags,
+        ...irRuntimeMacroFlags(features),
+        "/Zs",
+        "/I",
+        resolve(directory, "upstream/include"),
+        file,
+    ]);
+}
+test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -11236,6 +11434,64 @@ void main();
         assert.match(cpp, pattern);
     for (const feature of ["platform:compression", "platform:packaged-fetch"])
         assert.ok(manifest.features.includes(feature), feature);
+    // A scene a call creates is registered as the temporary it is.
+    assert.match(
+        cpp,
+        /bbl_register_scene\(bbl::ir::as_lvalue\(bbl::create_scene_context\(/,
+    );
+    buildIrNative(
+        t,
+        "packaged-fetch-streams",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
+test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const map = await (await fetch("/textures/a.bin")).json();
+    const text = await (await fetch("/textures/b.bin")).text();
+    console.log(map, text.length);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "web-body.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /#include <bblite\/ir_web_streams\.hpp>/,
+        /bbl::ir::response_json\(/,
+        /bbl::ir::response_text\(/,
+    ])
+        assert.match(cpp, pattern);
+    buildIrNative(
+        t,
+        "packaged-fetch-body",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
 });
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(

@@ -2828,6 +2828,56 @@ export function cameraPositionCpp(engine: string, camera: string): string {
     return `bbl::upstream::camera_position(${recordAt(`${engine}.cameras`, camera)})`;
 }
 
+/** The pin's camera matrix getters: each its native getter, and whether it takes an aspect ratio. */
+export const CAMERA_MATRIX_GETTERS = {
+    getViewMatrix: { native: "get_camera_view_matrix", aspect: false },
+    getProjectionMatrix: {
+        native: "get_camera_projection_matrix",
+        aspect: true,
+    },
+    getViewProjectionMatrix: {
+        native: "get_camera_view_projection_matrix",
+        aspect: true,
+    },
+} as const;
+
+/** The feature a camera matrix getter's call reaches. */
+export const CAMERA_MATRIX_FEATURE = "camera:view-projection";
+
+/**
+ * A camera matrix getter's call (`CAMERA_MATRIX_GETTERS`): the pin's
+ * Float32Array of the camera's matrix, at `aspect` where it takes one.
+ */
+export function cameraMatrixCpp(
+    name: keyof typeof CAMERA_MATRIX_GETTERS,
+    engine: string,
+    camera: string,
+    aspect: string | undefined,
+): string {
+    return `bbl::upstream::${CAMERA_MATRIX_GETTERS[name].native}(${recordAt(`${engine}.cameras`, camera)}${aspect === undefined ? "" : `, ${aspect}`})`;
+}
+
+/** A camera matrix getter as a row: its result the program's Float32Array value, a copy. */
+function cameraMatrixOperation(
+    name: keyof typeof CAMERA_MATRIX_GETTERS,
+): EngineOperation {
+    const { aspect } = CAMERA_MATRIX_GETTERS[name];
+    return {
+        features: [CAMERA_MATRIX_FEATURE],
+        parameters: [
+            handle("camera"),
+            ...(aspect
+                ? [{ kind: "number", precision: "double" } as const]
+                : []),
+        ],
+        required: aspect ? 2 : 1,
+        spell: (engine, [camera, ratio]) =>
+            `bbl::ir::typed_copy(${cameraMatrixCpp(name, engine, camera ?? "", aspect ? (ratio ?? "") : undefined)})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
 export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
     const names = hit.fields.map(([name]) => `"${name}"`);
@@ -3833,6 +3883,32 @@ export function propertyGroupCurrentTimeCpp(
     time: string,
 ): string {
     return `${group}->current_time = ${time};`;
+}
+
+/** A property group's public fields a read takes: the record's native member and the value's kind. */
+const PROPERTY_GROUP_FIELDS: Readonly<
+    Record<
+        string,
+        { readonly member: string; readonly kind: "boolean" | "number" }
+    >
+> = {
+    loopAnimation: { member: "loop", kind: "boolean" },
+    isPlaying: { member: "playing", kind: "boolean" },
+    currentTime: { member: "current_time", kind: "number" },
+    duration: { member: "clip.duration", kind: "number" },
+    frameRate: { member: "clip.frame_rate", kind: "number" },
+    speedRatio: { member: "speed_ratio", kind: "number" },
+    weight: { member: "weight", kind: "number" },
+};
+
+/** `group.<name>` on a property group, where its record publishes the field. */
+export function propertyGroupReadCpp(
+    group: string,
+    name: string,
+): { readonly cpp: string; readonly kind: "boolean" | "number" } | undefined {
+    if (!Object.hasOwn(PROPERTY_GROUP_FIELDS, name)) return undefined;
+    const field = PROPERTY_GROUP_FIELDS[name]!;
+    return { cpp: `${group}->${field.member}`, kind: field.kind };
 }
 
 /** A cross-fade's group, as the weight fade takes a property or a glTF one. */
@@ -9092,6 +9168,9 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    getViewMatrix: cameraMatrixOperation("getViewMatrix"),
+    getProjectionMatrix: cameraMatrixOperation("getProjectionMatrix"),
+    getViewProjectionMatrix: cameraMatrixOperation("getViewProjectionMatrix"),
     /** A plain value: the pin's `{ x, y, z }` record (`cameraPositionCpp`). */
     getCameraPosition: {
         features: [],
@@ -9371,6 +9450,21 @@ export const ENGINE_OPERATIONS = operations({
      * names it: the engine stage rewrites the push to this operation
      * (`spriteRendererHookPushes`), as the entry compiler recognizes it.
      */
+    /**
+     * A bounded browser texture producer's texture
+     * (`browserTextureFunctionShape`): no export names it; the IR rewrites
+     * each producer call to one call per texture it returns
+     * (`bakeBrowserTextureCalls`), which the engine reach spells as the
+     * entry compiler binds it (`bakedTextureCreation`).
+     */
+    bakedBrowserTexture: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
     spriteRendererBeforeUpdate: {
         features: [],
         parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],

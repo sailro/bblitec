@@ -1422,6 +1422,34 @@ try {
     );
 });
 
+test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
+    const source = `
+const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+console.log(colors.copyWithin(0, 4, 8).join());
+const bytes = new Uint8Array([1, 2, 3, 4, 5]);
+bytes.copyWithin(1, 0);
+console.log(bytes.join());
+bytes.copyWithin(0, 2, 4);
+console.log(bytes.join());
+console.log(new Int16Array([1, 2, 3, 4]).copyWithin(-1, -3, -2).join());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "typed-copy-within.ts",
+    });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/typed-copy-within", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("reads a buffer through a DataView and decodes its bytes through a TextDecoder", (t) => {
     const source = `
 const bytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0x68, 0xc3, 0xa9, 0x21]);

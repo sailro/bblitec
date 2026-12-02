@@ -18,6 +18,7 @@ import { nativeFunctionValue } from "./native-function-values.js";
 import { resolvedBuiltinConstructor } from "./builtin-constructors.js";
 import { receiverType } from "./dynamic-binding-storage.js";
 import { parseMediaQuery } from "../media-query.js";
+import { uiCanvasClientSizeCpp } from "./ui-operations.js";
 import {
     createMutationObserverCpp,
     MUTATION_OBSERVER_REFUSALS,
@@ -633,7 +634,10 @@ export function compileCanvasValue(
             return {
                 kind: "number",
                 dataType: { kind: "number" },
-                cpp: `bbl::pal::window_element_size(${owner.cpp}).${node.name.text === "clientWidth" ? "width" : "height"}`,
+                cpp: uiCanvasClientSizeCpp(
+                    owner.cpp,
+                    node.name.text === "clientWidth" ? "width" : "height",
+                ),
             };
     }
     if (
