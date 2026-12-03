@@ -3,6 +3,7 @@ import {
     cameraControlOptionsCpp,
     CONFIGURABLE_FREE_CONTROL,
     ENGINE_OPERATIONS,
+    freeControlCpp,
     ENGINE_SIZE_REFUSAL,
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
@@ -414,11 +415,7 @@ export function compileSceneIntrinsic(
                           fields,
                       )
                     : importedName === "attachFreeControl"
-                      ? ENGINE_OPERATIONS.attachFreeControl.spell(engine, [
-                            camera.cpp,
-                            undefined,
-                            scene.cpp,
-                        ])
+                      ? freeControlCpp(engine, camera.cpp, scene.cpp)
                       : attachControlCpp(
                             engine,
                             camera.cpp,

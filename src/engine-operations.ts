@@ -4465,6 +4465,15 @@ export const CONFIGURABLE_FREE_CONTROL = {
         `bbl::attach_configurable_free_control(${engine}, ${camera}, ${scene}, bbl::ConfigurableFreeControlOptions{${fields ?? ""}})`,
 } as const;
 
+/** `attachFreeControl(camera, canvas, scene)`: the native attachment, its detach callback the result. */
+export function freeControlCpp(
+    engine: string,
+    camera: string,
+    scene: string,
+): string {
+    return `bbl::attach_free_control(${engine}, ${camera}, ${scene})`;
+}
+
 /** A material record's local environment, assigned (`LOCAL_CUBEMAP`). */
 function localEnvironmentCpp(
     engine: string,
@@ -8862,7 +8871,11 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [handle("camera"), { kind: "surface" }, handle("scene")],
         required: 3,
         spell: (engine, [camera, , scene]) =>
-            `bbl::attach_free_control(${engine}, ${camera}, ${scene})`,
+            detachFunctionCpp(
+                freeControlCpp(engine, camera ?? "", scene ?? ""),
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     /**

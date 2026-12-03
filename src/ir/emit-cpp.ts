@@ -28,7 +28,12 @@ import {
     isTopLevelWindow,
     libraryName,
 } from "../compiler/symbols.js";
-import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
+import {
+    equalityOperator,
+    outermostWrapper,
+    unwrapExpression,
+} from "../compiler/syntax.js";
+import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
 import type { WorkerCompilation } from "../compiler/types.js";
 import {
     domInstanceOfCpp,
@@ -229,13 +234,18 @@ export interface EngineProgram {
     };
 }
 
-/** The C++ translation unit that runs `program.entry`, as `storage` decided. */
+/**
+ * The C++ translation unit that runs `program.entry`, as `storage` decided;
+ * `import.meta.url` (analyzed as `nativeModuleUrl`) spelled `moduleUrl`, the
+ * URL the package serves its modules' public root at.
+ */
 export function emitProgram(
     program: IrProgram,
     storage: IrStorage,
+    moduleUrl: string,
     engine?: EngineProgram,
 ): string {
-    return new ProgramEmitter(program, storage, engine).emit();
+    return new ProgramEmitter(program, storage, moduleUrl, engine).emit();
 }
 
 type Representation = IrRepresentation;
@@ -728,6 +738,7 @@ class ProgramEmitter {
     public constructor(
         private readonly program: IrProgram,
         private readonly storage: IrStorage,
+        private readonly moduleUrl: string,
         private readonly engineProgram: EngineProgram | undefined,
     ) {
         // Literal layouts of one key list share one shape, as
@@ -4311,7 +4322,12 @@ class ProgramEmitter {
                         node,
                         "A JSON document generation decoded is read at run time.",
                     );
-                return this.constant(expression.value);
+                return this.constant(
+                    ts.isExpression(node) &&
+                        isImportMetaUrlSyntax(unwrapExpression(node))
+                        ? this.moduleUrl
+                        : expression.value,
+                );
             case "local":
                 return {
                     cpp: this.localReference(expression.local, scope, node),

@@ -1272,6 +1272,9 @@ namespace detail {
                 if (std::holds_alternative<DateState>(held->internal))
                     throw Unsupported("A Date's string form is in local time, which this runtime "
                                       "does not represent.");
+                // ToPrimitive's string hint: its class's `toString` (a URL's href).
+                if (const auto* method = find_method(held->shape->owner(), "toString"))
+                    return to_string(method->thunk(value, Array<Value>{}));
                 return "[object Object]";
             } else if constexpr (std::is_same_v<Held, EngineObject>)
                 return "[object Object]";
@@ -1975,6 +1978,15 @@ inline std::map<std::size_t, Value>& function_properties() {
                                   key);
 }
 
+/**
+ * `object.key` read where no site's cache serves: a cache keeps one key's
+ * slot, so the members of an options bag read here, each by its own key.
+ */
+[[nodiscard]] inline Value get(const Value& object, std::string_view key) {
+    PropertyCache cache;
+    return get(object, key, cache);
+}
+
 namespace detail {
 /** Adds a data property: a transition of a shared shape, or in place in a dictionary. */
 inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
@@ -2039,7 +2051,7 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
         return;
     }
     if (object.is<EngineObject>())
-        detail::dynamic_engine_object("property write");
+        detail::dynamic_engine_object("property write of '" + std::string(key) + "'");
     if (is_nullish(object))
         detail::nullish_property(object, key, "set");
     if (const auto* values = object.get_if<Array<Value>>()) {
@@ -2898,10 +2910,8 @@ namespace detail {
     if (!is_nullish(entries)) {
         auto& collection = *detail::internal_of<Collection>(map);
         Iteration iteration(entries);
-        while (auto entry = iteration.next()) {
-            PropertyCache cache;
-            collection.put(get(*entry, "0", cache), get(*entry, "1", cache));
-        }
+        while (auto entry = iteration.next())
+            collection.put(get(*entry, "0"), get(*entry, "1"));
     }
     return map;
 }

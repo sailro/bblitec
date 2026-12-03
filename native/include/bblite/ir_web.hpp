@@ -540,8 +540,7 @@ namespace detail {
         return {false, *capture};
     if (is_nullish(options))
         return {false, false};
-    PropertyCache cache;
-    return {truthy(get(options, "once", cache)), truthy(get(options, "capture", cache))};
+    return {truthy(get(options, "once")), truthy(get(options, "capture"))};
 }
 } // namespace detail
 

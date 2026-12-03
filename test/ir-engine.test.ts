@@ -379,6 +379,7 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
         pageSurface: false,
         engineSamples: 4,
         realm: false,
+        workers: false,
         native: new NativeDefinitions(),
         location: {
             documentUrl: '"http://localhost/"',
@@ -3600,6 +3601,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         pageSurface: false,
         engineSamples: 4,
         realm: false,
+        workers: false,
         native: new NativeDefinitions(),
         location: {
             documentUrl: '"http://localhost/"',

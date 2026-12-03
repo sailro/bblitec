@@ -125,6 +125,13 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
     detail::engine_canvases()[&engine] = canvas;
 }
 
+/** As above, for a canvas held as a value: an element is kept, an OffscreenCanvas is none. */
+inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
+    if (const auto* object = canvas.get_if<EngineObject>())
+        if (const auto* element = object->get_if<UiElementHandle>())
+            remember_engine_canvas(engine, *element);
+}
+
 /** `engine.canvas`: the canvas element the realm engine was created on. */
 [[nodiscard]] inline UiElementHandle engine_canvas(const Engine& engine) {
     const auto found = detail::engine_canvases().find(&engine);

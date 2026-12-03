@@ -25,7 +25,10 @@ import {
     compileWorkerApplication,
     usesWorkers,
 } from "../compiler/worker-modules.js";
-import { deploymentLocation } from "../compiler/deployment.js";
+import {
+    deploymentLocation,
+    packagedResponseUrl,
+} from "../compiler/deployment.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
     documentUrlCpp,
@@ -507,6 +510,9 @@ function compileLowered(lowered: IrCompilation): CompileResult {
             const cpp = emitProgram(
                 lowered.ir,
                 lowered.storage,
+                // A module's own URL as the deployment serves the package's
+                // public root, where its module-relative files are.
+                packagedResponseUrl(lowered.options, "/"),
                 // A realm program without an engine (a page) runs in the
                 // window application all the same, on its document.
                 lowered.facts.engine || lowered.facts.realm
@@ -735,6 +741,7 @@ function engineProgram(
                     ),
 
                     realm: lowered.facts.realm,
+                    workers: lowered.workers !== undefined,
                     native,
                 },
                 lowered.storage,

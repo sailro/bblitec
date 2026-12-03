@@ -189,12 +189,11 @@ inline const Class response_class{"Response",
     const auto& stream = detail::host_of<pal::BodyStream>(body, "Response");
     pal::HttpResponseInit init;
     if (!is_nullish(options)) {
-        PropertyCache cache;
-        if (const Value status = get(options, "status", cache); !status.is<Undefined>())
+        if (const Value status = get(options, "status"); !status.is<Undefined>())
             init.status = to_number(status);
-        if (const Value text = get(options, "statusText", cache); !text.is<Undefined>())
+        if (const Value text = get(options, "statusText"); !text.is<Undefined>())
             init.status_text = to_string(text);
-        if (const Value headers = get(options, "headers", cache); !headers.is<Undefined>())
+        if (const Value headers = get(options, "headers"); !headers.is<Undefined>())
             init.headers = detail::host_of<pal::HttpHeaders>(headers, "Response");
     }
     return detail::make_builtin(response_class,
@@ -203,9 +202,8 @@ inline const Class response_class{"Response",
 
 /** `new ReadableStream({ pull, cancel })` over byte chunks: the program's source (`pal::make_pull_stream`). */
 [[nodiscard]] inline Value make_readable_stream(const Value& source) {
-    PropertyCache cache;
-    const Value pull = is_nullish(source) ? Value() : get(source, "pull", cache);
-    const Value cancel = is_nullish(source) ? Value() : get(source, "cancel", cache);
+    const Value pull = is_nullish(source) ? Value() : get(source, "pull");
+    const Value cancel = is_nullish(source) ? Value() : get(source, "cancel");
     // What a source member returns, settled as the promise the stream waits on.
     const auto settled = [](const Value& returned) {
         js::Promise<js::PromiseVoid> done;
@@ -273,13 +271,12 @@ inline const Class response_class{"Response",
         if (const auto* held = host->get_if<web_platform::RequestInit>())
             return *held;
     web_platform::RequestInit native;
-    PropertyCache cache;
     for (const char* member : {"method", "body", "credentials", "mode", "cache", "redirect"})
-        if (!get(init, member, cache).is<Undefined>())
+        if (!get(init, member).is<Undefined>())
             throw Unsupported("A fetch init's " + std::string(member) + " is not represented.");
-    if (const Value signal = get(init, "signal", cache); !is_nullish(signal))
+    if (const Value signal = get(init, "signal"); !is_nullish(signal))
         native.signal = detail::host_of<js::AbortSignal>(signal, "fetch");
-    if (const Value headers = get(init, "headers", cache); !is_nullish(headers))
+    if (const Value headers = get(init, "headers"); !is_nullish(headers))
         native.headers = detail::host_of<pal::HttpHeaders>(headers, "fetch");
     return native;
 }

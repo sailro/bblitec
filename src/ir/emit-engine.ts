@@ -168,6 +168,7 @@ import {
     requiredLimitsCpp,
     SPRITE_LAYER_VIEW,
     type EngineCreationOptions,
+    engineOptionsCpp,
     realmEngineCreationCpp,
     realmEngineStartCpp,
     engineOperation,
@@ -663,6 +664,11 @@ export interface EngineEmissionOptions {
      * engine is created on the window's canvas and started as a promise.
      */
     readonly realm: boolean;
+    /**
+     * Whether the program belongs to a worker application (`ir_worker.hpp`):
+     * a canvas it holds as a value may be an OffscreenCanvas.
+     */
+    readonly workers: boolean;
     /** The program's native definitions, which its operations add to. */
     readonly native: NativeDefinitions;
     /**
@@ -717,18 +723,42 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
-                // A canvas held as a value (a `RenderCanvas` parameter): the
-                // element it is, checked at run time.
+                // In a worker application, the canvas as a value: an element
+                // or an OffscreenCanvas, which `bbl::ir::create_realm_engine`
+                // tells apart at run time. Otherwise the element; one held as
+                // a value (a `RenderCanvas` parameter) checked at run time.
+                const held =
+                    options.workers && canvas
+                        ? canvas.handle === undefined
+                            ? canvas.cpp
+                            : `bbl::ir::box_engine(${canvas.cpp})`
+                        : undefined;
                 const element =
-                    canvas?.handle === "ui-element"
+                    held === undefined && canvas?.handle === "ui-element"
                         ? canvas.cpp
-                        : canvas && canvas.handle === undefined
-                          ? spelledField(canvas, name).asHandle?.("ui-element")
+                        : held === undefined && canvas?.handle === undefined
+                          ? canvas &&
+                            spelledField(canvas, name).asHandle?.("ui-element")
                           : undefined;
-                if (!element)
+                const created = held
+                    ? `bbl::ir::create_realm_engine(${engineOptionsCpp(
+                          options.title,
+                          options.width,
+                          options.height,
+                          engineCreation(),
+                      )}, canvas)`
+                    : element &&
+                      realmEngineCreationCpp(
+                          options.title,
+                          options.width,
+                          options.height,
+                          "canvas",
+                          engineCreation(),
+                      );
+                if (!created)
                     return refuse(
                         node,
-                        "A realm engine is created on a canvas element of the window.",
+                        "A realm engine is created on a canvas element of the window or, in a worker, on an OffscreenCanvas.",
                     );
                 const resize = options.native.define(
                     "native_resize_surface",
@@ -736,13 +766,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 // Its canvas element kept for `engine.canvas`.
                 return {
-                    cpp: `[&]() { const auto canvas = ${element}; auto engine = ${realmEngineCreationCpp(
-                        options.title,
-                        options.width,
-                        options.height,
-                        "canvas",
-                        engineCreation(),
-                    )}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+                    cpp: `[&]() { const auto canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
             }

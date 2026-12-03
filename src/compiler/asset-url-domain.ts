@@ -1,5 +1,5 @@
 import { readdirSync } from "node:fs";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type ts from "typescript";
 import { resolveBundledAsset } from "./assets.js";
 import { deploymentUrl } from "./deployment.js";
@@ -14,7 +14,7 @@ type Context = StringDomainContext & Pick<LoweringServices, "options">;
 /**
  * Fetch-local discovery follows the selected value's closed string domain
  * (`stringDomain`). Unknown filename fragments can select only existing files
- * matching an authored pattern in one fixed, non-root local directory. This is
+ * matching an authored pattern below one fixed, non-root local directory. This is
  * a package inventory, not a constant value: the original expression still
  * runs and the response lookup rejects every key outside that inventory.
  */
@@ -181,10 +181,12 @@ export function packagedFiles(
         path.startsWith("../")
     )
         return undefined;
+    // An unknown fragment may hold a path (`${base}/${spec.gfx}.png` with
+    // `gfx = "amplio2/terrain1"`): the files below the directory too.
     const pattern = parts
         .map((part) =>
             part === undefined
-                ? "[^/?#\\\\]*"
+                ? "[^?#\\\\]*"
                 : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
         )
         .join("");
@@ -202,7 +204,10 @@ export function packagedFiles(
     const match = new RegExp(`^${pattern}$`);
     let files;
     try {
-        files = readdirSync(directory, { withFileTypes: true });
+        files = readdirSync(directory, {
+            withFileTypes: true,
+            recursive: true,
+        });
     } catch {
         return undefined;
     }
@@ -214,10 +219,16 @@ export function packagedFiles(
     // The domain's union bounds and deduplicates the candidates.
     return files
         .filter((file) => file.isFile())
-        .flatMap((file) =>
-            [
-                logicalDirectory + file.name + query,
-                logicalDirectory + encodeURIComponent(file.name) + query,
-            ].filter((value) => match.test(value)),
-        );
+        .flatMap((file) => {
+            const segments = relative(
+                directory,
+                join(file.parentPath, file.name),
+            ).split(sep);
+            return [
+                logicalDirectory + segments.join("/") + query,
+                logicalDirectory +
+                    segments.map(encodeURIComponent).join("/") +
+                    query,
+            ].filter((value) => match.test(value));
+        });
 }
