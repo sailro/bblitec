@@ -1202,10 +1202,10 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
     const bool has_bones = draw.item.mesh.value < engine.meshes.size() &&
                            !handle_at(engine.meshes, draw.item.mesh).bone_matrices.empty();
     const PinnedVariantKey key = pinned_variant_key(scene, engine, draw);
-    if (!key.resolved)
-        return npos;
     if (key_out)
         *key_out = key;
+    if (!key.resolved)
+        return npos;
     // Every light mode. All three read the same lights block, whose writers index
     // the pin's own light world matrix; the block itself was diffed against the
     // browser's (`artifacts/capture/scene7/buffers.json`, 1040 bytes beside the

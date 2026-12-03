@@ -798,15 +798,26 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : held
                       ? { handle: held }
                       : engineCallResult(operation);
+            // A mesh a creation site makes at run time begins the profile it
+            // draws through (`runtimeMeshCreationCpp`).
+            const profile = options.runtimeMeshes.get(expression);
+            const profiled = (cpp: string): string =>
+                profile === undefined
+                    ? cpp
+                    : runtimeMeshCreationCpp(engine, profile, cpp);
             const preparedCall =
                 options.preparedCalls.get(expression) ??
                 operation.spellOperands;
             if (preparedCall)
                 return {
-                    cpp: spelledCall(
-                        preparedCall(
-                            engine,
-                            args.map((operand) => spelledField(operand, name)),
+                    cpp: profiled(
+                        spelledCall(
+                            preparedCall(
+                                engine,
+                                args.map((operand) =>
+                                    spelledField(operand, name),
+                                ),
+                            ),
                         ),
                     ),
                     ...result,
@@ -939,12 +950,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ? prepared(engine)
                     : prepared;
             });
-            const cpp = spelledCall(operation.spell(engine, spelled));
-            const profile = options.runtimeMeshes.get(expression);
-            const finished =
-                profile === undefined
-                    ? cpp
-                    : runtimeMeshCreationCpp(engine, profile, cpp);
+            const finished = profiled(
+                spelledCall(operation.spell(engine, spelled)),
+            );
             return {
                 cpp: operation.held ? operation.held(finished) : finished,
                 ...engineCallResult(operation),
