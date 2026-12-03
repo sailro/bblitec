@@ -1736,7 +1736,9 @@ function authoredMarkupNodes(
  * (`bbl::ui_query_markup`), as the entry compiler finds them: they are not
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
- * another element query refuses in a program storing markup.
+ * another element query refuses in a program storing markup. A link's
+ * href or a store to the window's location navigates: the page then reads
+ * its location at run time.
  */
 function reachInnerMarkup(
     program: IrProgram,
@@ -1776,18 +1778,25 @@ function reachInnerMarkup(
                 isUiElement(checker, expression.target.object.type)
             )
                 stores.push(expression);
-            // A link's href store installs its navigation (`uiElementWrite`).
+            // A link's href store installs its navigation (`uiElementWrite`),
+            // as `location.search` and `location.href` stores navigate.
             const link = libraryName(
                 checker.getNonNullableType(expression.target.object.type),
             );
+            const owner = unview(expression.target.object);
             if (
-                expression.target.name === "href" &&
-                (link === "HTMLAnchorElement" || link === "HTMLAreaElement")
+                (expression.target.name === "href" &&
+                    (link === "HTMLAnchorElement" ||
+                        link === "HTMLAreaElement")) ||
+                (owner.kind === "global" &&
+                    owner.name === "location" &&
+                    (expression.target.name === "search" ||
+                        expression.target.name === "href"))
             ) {
                 if (!location.realm)
                     refuse(
                         expression.node,
-                        "A link's href, which navigates the window, outside a window application is not reached yet.",
+                        "A navigation of the window (a link's href, a store to its location) outside a window application is not reached yet.",
                     );
                 if (!location.runtime)
                     throw new RuntimeSearchParamsRequired(true);
@@ -15227,7 +15236,10 @@ function reachOnce(
                 ssaoRead(runtimeValue(value.object), value, value.name);
             // A composite's scalar read wherever it runs.
             const composite =
-                value.kind === "property" ? runtimeValue(value.object) : undefined;
+                value.kind === "property" &&
+                engineHandleKind(value.object.type) === "task"
+                    ? runtimeValue(value.object)
+                    : undefined;
             if (
                 value.kind === "property" &&
                 composite?.kind === "post-process-task" &&
@@ -15252,8 +15264,9 @@ function reachOnce(
                         "rebuilt" ||
                     nativeParticleSystem(value.target.object) ||
                     nativeRandomStore(value) ||
-                    runtimeValue(value.target.object)?.kind ===
-                        "post-process-task")
+                    (engineHandleKind(value.target.object.type) === "task" &&
+                        runtimeValue(value.target.object)?.kind ===
+                            "post-process-task"))
             )
                 stores.push(value);
         };

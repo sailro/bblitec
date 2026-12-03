@@ -73,16 +73,19 @@ export function emitWindowLocationAssignment(
 ): boolean {
     const context = lowerer.context;
     const left = context.unwrap(expression.left);
+    const member = ts.isPropertyAccessExpression(left)
+        ? left.name.text
+        : undefined;
     if (
         !ts.isPropertyAccessExpression(left) ||
-        (left.name.text !== "search" && left.name.text !== "href") ||
+        (member !== "search" && member !== "href") ||
         context.libraryGlobal(left.expression) !== "location"
     )
         return false;
     if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
         context.fail(
             expression,
-            `Location ${left.name.text} supports direct assignment only.`,
+            `Location ${member} supports direct assignment only.`,
         );
     requireWindowHost(context, expression);
     if (!context.options.runtimeLocationSearch)
@@ -90,12 +93,27 @@ export function emitWindowLocationAssignment(
     const value = lowerer.compileForSink(expression.right, { kind: "string" });
     context.emit({
         kind: "expression",
-        code:
-            left.name.text === "search"
-                ? `bbl::pal::window_location_set_search(${value});`
-                : `bbl::pal::window_location_assign(${value}, ${runtimeLocationHrefCpp(context.options)});`,
+        code: windowLocationStoreCpp(
+            member,
+            value,
+            runtimeLocationHrefCpp(context.options),
+        ),
     });
     return true;
+}
+
+/**
+ * `location.search = query` or `location.href = url` (`member`) of
+ * `value`, the document's live href `href`, as both pipelines spell it.
+ */
+export function windowLocationStoreCpp(
+    member: "search" | "href",
+    value: string,
+    href: string,
+): string {
+    return member === "search"
+        ? `bbl::pal::window_location_set_search(${value});`
+        : `bbl::pal::window_location_assign(${value}, ${href});`;
 }
 
 /**

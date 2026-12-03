@@ -109,7 +109,10 @@ import {
 } from "./engine.js";
 import { CONDITIONAL_OPTIONS } from "../conditional-options.js";
 import { hostAccessorCpp } from "../compiler/host-globals.js";
-import { documentVisibilityCpp } from "../compiler/window-events.js";
+import {
+    documentVisibilityCpp,
+    windowLocationStoreCpp,
+} from "../compiler/window-events.js";
 import { texture2DParts } from "../compiler/data-sinks/resources.js";
 import { answersSceneNodeIn, childPush } from "./scene-node-reads.js";
 import {
@@ -4405,6 +4408,25 @@ class ProgramEmitter {
                 // node-particle seed, a browser helper's erasure) consumes
                 // the store before emission.
                 const library = unview(target.object);
+                // A navigating page's location (the reach required its
+                // run-time location): this document with another query, or
+                // another URL.
+                const location = this.engineProgram?.runtimeLocation;
+                if (
+                    library.kind === "global" &&
+                    library.name === "location" &&
+                    (target.name === "search" || target.name === "href") &&
+                    location
+                ) {
+                    const member = target.name;
+                    return {
+                        prelude: [],
+                        read: location[member],
+                        write: (value) =>
+                            windowLocationStoreCpp(member, value, location.href),
+                        held: "string",
+                    };
+                }
                 if (library.kind === "global")
                     return refuse(
                         node,
