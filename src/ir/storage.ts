@@ -3,6 +3,7 @@ import {
     arrayElementType,
     inheritsFrom,
     callSignatures,
+    presentMembers,
     unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
@@ -28,6 +29,7 @@ import {
     pinnedResourceValueKind,
 } from "../compiler/data-types/pinned-handles.js";
 import type { HandleKind } from "../compiler/data-types/model.js";
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     DOM_PLATFORM_HANDLES,
     isHandleKind,
@@ -1309,6 +1311,23 @@ function nativeHandleKind(
  * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
  * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
  */
+/**
+ * The one engine object kind a type's present members name, a handle's or
+ * a resource value's (`SpriteRenderer | null`), if one.
+ */
+export function presentEngineHandleKind(
+    type: ts.Type,
+): EngineObjectKind | undefined {
+    const kinds = new Set(
+        presentMembers(type).map(
+            (member) =>
+                engineHandleKind(member) ?? pinnedResourceValueKind(member),
+        ),
+    );
+    const [kind] = kinds;
+    return kinds.size === 1 ? kind : undefined;
+}
+
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
     if (type.isIntersection()) {
         const kinds = new Set(

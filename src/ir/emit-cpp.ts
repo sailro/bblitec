@@ -97,7 +97,13 @@ import {
     type KeyedStore,
 } from "./engine-reach.js";
 import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js";
-import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
+import {
+    IrRefusal,
+    refuse,
+    refuseEngine,
+    refusalUnit,
+    statementUnit,
+} from "./refusal.js";
 import {
     callbackFunction,
     callbackFunctions,
@@ -157,10 +163,9 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
-import { engineHandleKind } from "./storage.js";
+import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import {
     enginePathRead,
-    hasPropertyRule,
     helperDataRead,
     helperHandleRead,
     optionalRetagRead,
@@ -2052,28 +2057,27 @@ class ProgramEmitter {
     }
 
     /**
-     * A read off a value storage holds dynamic whose type names an engine
-     * object with a property rule for it (`const mesh = body.node as Mesh`,
-     * then `mesh.worldMatrix`): the engine's read where the value holds that
-     * object at run time (`engine_handle_if`), else the dynamic read.
+     * A read off a value whose type's present members name one engine
+     * object the engine reads the property of, which no other read spelled
+     * (`const mesh = body.node as Mesh`, then `mesh.worldMatrix`; a
+     * `SpriteRenderer | null`'s `layers`): the engine's read where the
+     * value holds that object at run time (`engine_handle_if`), else the
+     * dynamic read.
      */
     private engineKindRead(
         expression: IrExpression & { kind: "property" },
         scope: Scope,
     ): Spelled | undefined {
         const object = unview(expression.object);
-        const kind = engineHandleKind(object.type);
-        if (
-            !kind ||
-            this.storage.representation(object).kind !== "dynamic" ||
-            !hasPropertyRule(kind, expression.name)
-        )
-            return undefined;
+        const kind = presentEngineHandleKind(object.type);
+        if (!kind) return undefined;
         const node = expression.node;
         const value = this.temporary();
         const handle = this.temporary();
-        const read = this.engineResult(
-            this.engine(node, scope).read(
+        // A property the engine does not spell stays the dynamic read.
+        let spelled: EngineSpelled;
+        try {
+            spelled = this.engine(node, scope).read(
                 {
                     cpp: `(*${handle})`,
                     expression: expression.object,
@@ -2081,7 +2085,13 @@ class ProgramEmitter {
                 },
                 expression.name,
                 expression,
-            ),
+            );
+        } catch (error) {
+            if (error instanceof IrRefusal) return undefined;
+            throw error;
+        }
+        const read = this.engineResult(
+            spelled,
             held(this.storage.representation(expression)),
             node,
         );

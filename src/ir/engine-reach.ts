@@ -772,7 +772,7 @@ import {
 } from "./refusal.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
 import { closedCallValue, liftedUniformName } from "./shader-builders.js";
-import { engineHandleKind } from "./storage.js";
+import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
 import {
     recordAnimationPaths,
     recordAnimationTargetCpp,
@@ -3122,6 +3122,12 @@ function reachOnce(
         scene?.kind === "scene" ? scene.value : undefined;
     /** Each registered scene's light topology, in registration order (`registerSceneTopology`). */
     const registeredTopologies: Array<Value["sceneTopologyState"]> = [];
+    /**
+     * How deep the reach walks code out of run order (`reachUnordered`):
+     * there a record may be one of several the run makes (a mesh's
+     * material in a loop's branches), which the manifest keeps together.
+     */
+    let unorderedDepth = 0;
     const sceneManifest = new SceneManifestRecorder({
         fail: (node, message) => refuse(node, message),
         failAtFile: (message) => refuse(sourceFile, message),
@@ -3130,7 +3136,7 @@ function reachOnce(
         hasRegisteredScene: () => registered,
         isInFrameCallback: () => false,
         isRuntimeCallback: () => false,
-        isInRuntimeControlFlow: () => false,
+        isInRuntimeControlFlow: () => unorderedDepth > 0,
         sourceFile,
         admissions: { temporalRegisteredScenes: registeredTopologies },
         assets,
@@ -12574,10 +12580,12 @@ function reachOnce(
                 : undefined;
         if (value.kind === "property") {
             // The engine object a view names, or the one it views (a view
-            // of a material the engine stage inlined).
+            // of a material the engine stage inlined), else the one its
+            // present members name (`SpriteRenderer | null`).
             const owner =
                 engineHandleKind(value.object.type) ??
-                engineHandleKind(unview(value.object).type);
+                engineHandleKind(unview(value.object).type) ??
+                presentEngineHandleKind(value.object.type);
             const feature = owner && helperReadFeature(owner, value.name);
             if (feature) reachFeature(feature, value.node);
             // A read through a link only the property table spells whole
@@ -16629,15 +16637,21 @@ function reachOnce(
             return holds;
         });
     /** Out of run order, once for every path: no path's values (`withoutPathValues`). */
-    const reachUnordered = (at: IrExpression | IrBlock): void =>
-        withoutPathValues(() =>
-            inWalk(
-                () => reachUnorderedOnce(at),
-                "node" in at
-                    ? { statements: [{ kind: "expression", value: at }] }
-                    : at,
-            ),
-        );
+    const reachUnordered = (at: IrExpression | IrBlock): void => {
+        unorderedDepth++;
+        try {
+            withoutPathValues(() =>
+                inWalk(
+                    () => reachUnorderedOnce(at),
+                    "node" in at
+                        ? { statements: [{ kind: "expression", value: at }] }
+                        : at,
+                ),
+            );
+        } finally {
+            unorderedDepth--;
+        }
+    };
     const reachUnorderedOnce = (at: IrExpression | IrBlock): void => {
         const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] =
             [];
