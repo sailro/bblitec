@@ -9788,12 +9788,14 @@ function reachOnce(
                     ? call.arguments[index]?.value
                     : undefined;
             if (!argument) return [undefined];
-            const each = unview(argument);
-            if (each.kind === "local" && seen.has(each.local)) return [];
-            const known = know(argument);
-            if (known) return [known];
-            const nested = passedKnown(argument, know, seen);
-            return nested.length > 0 ? nested : [undefined];
+            return argumentChoices(argument).flatMap((choice) => {
+                const each = unview(choice);
+                if (each.kind === "local" && seen.has(each.local)) return [];
+                const known = know(choice);
+                if (known) return [known];
+                const nested = passedKnown(choice, know, seen);
+                return nested.length > 0 ? nested : [undefined];
+            });
         });
     };
     const guardedSlotStores = presenceGuardedSlotStores(program);
@@ -18982,6 +18984,39 @@ function writesCameraType(expression: IrExpression): boolean {
                 : undefined;
     }
     return false;
+}
+
+/**
+ * The values an argument may be, each as written: a test's arms, and a
+ * member of a `for...of` local over an array literal of object literals,
+ * each element's field (`bar.material`); else the argument itself.
+ */
+function argumentChoices(argument: IrExpression): IrExpression[] {
+    const value = unview(argument);
+    if (value.kind === "conditional")
+        return [
+            ...argumentChoices(value.then),
+            ...argumentChoices(value.otherwise),
+        ];
+    const owner = value.kind === "property" ? unview(value.object) : undefined;
+    const iterable =
+        owner?.kind === "local" ? loopIterable(owner.local) : undefined;
+    const held = iterable && unview(iterable);
+    // Through a local declared with the list, never reassigned.
+    const list =
+        held?.kind === "local" && !held.local.reassigned
+            ? unview(localInitializer(held.local) ?? held)
+            : held;
+    if (value.kind === "property" && list?.kind === "array") {
+        const fields = list.elements.map((element) =>
+            element.spread
+                ? undefined
+                : objectFields(element.value)?.get(value.name),
+        );
+        if (fields.every((field) => field !== undefined))
+            return fields.flatMap((field) => argumentChoices(field!));
+    }
+    return [argument];
 }
 
 /**
