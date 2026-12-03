@@ -186,13 +186,17 @@ type ElementInterfaceTest =
 type WindowInterface =
     | { readonly kind: "observer" }
     | { readonly kind: "element"; readonly test: ElementInterfaceTest }
-    | { readonly kind: "platform"; readonly typeOf: "function" | "object" };
+    | {
+          readonly kind: "platform";
+          readonly typeOf: "function" | "object" | "undefined";
+      };
 
 /**
  * The Window interfaces and objects native represents: node and element
  * interfaces `instanceof` answers by target kind, tag or namespace,
  * observers an application realm builds, and platform objects any non-worker
- * realm has (`media-streams.ts`, `web-storage.ts`).
+ * realm has (`media-streams.ts`, `web-storage.ts`), or lacks (`Request`:
+ * no native call makes one, so no value is one).
  */
 const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     string,
@@ -227,6 +231,7 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     ["MediaRecorder", { kind: "platform", typeOf: "function" }],
     ["MediaStream", { kind: "platform", typeOf: "function" }],
     ["sessionStorage", { kind: "platform", typeOf: "object" }],
+    ["Request", { kind: "platform", typeOf: "undefined" }],
 ]);
 
 export function isWindowObserver(name: string | undefined): boolean {

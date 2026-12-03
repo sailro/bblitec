@@ -512,21 +512,42 @@ function uiRows(): [string, Speller][] {
             ? value
             : spelling.refuse(`${what} is a string generation knows.`);
     };
+    /**
+     * A retained element: its tag one generation knows, or read at run
+     * time where every tag a run may pass is one, each written lowercase.
+     */
     const createElement: Speller = (call, spelling) => {
         const [tag] = plainArguments(call, spelling, 1, 1);
-        const name = known(tag, spelling, "A created element's tag");
-        const refusal = uiElementTagRefusal(name, "Native UI element");
-        if (refusal) spelling.refuse(refusal);
-        const lower = name.toLowerCase();
-        if (lower === "video")
-            spelling.refuse("A created video element is not spelled yet.");
-        if (lower === "caption") spelling.refuse(CAPTION_ELEMENT_REFUSAL);
-        // Its text is a script, which does not run natively; a style
-        // element's sheet is its text's store (`uiStyleSheetCpp`).
-        if (lower === "script")
-            spelling.refuse("A created <script> element is not spelled yet.");
+        const tags = tag?.possible?.() ?? [];
+        if (tags.length === 0 || tags.some((each) => typeof each !== "string"))
+            spelling.refuse(
+                "A created element's tag is a string generation knows, or one of strings it knows.",
+            );
+        const names = tags as readonly string[];
+        for (const name of names) {
+            const refusal = uiElementTagRefusal(name, "Native UI element");
+            if (refusal) spelling.refuse(refusal);
+            const lower = name.toLowerCase();
+            if (lower === "video")
+                spelling.refuse("A created video element is not spelled yet.");
+            if (lower === "caption") spelling.refuse(CAPTION_ELEMENT_REFUSAL);
+            // Its text is a script, which does not run natively; a style
+            // element's sheet is its text's store (`uiStyleSheetCpp`).
+            if (lower === "script")
+                spelling.refuse("A created <script> element is not spelled yet.");
+        }
+        const [only] = names;
+        if (names.length > 1 && names.some((name) => name !== name.toLowerCase()))
+            spelling.refuse(
+                "A created element's tag chosen at run time is written lowercase.",
+            );
         return {
-            cpp: uiCreateElementCpp(engine(spelling), cppStringLiteral(lower)),
+            cpp: uiCreateElementCpp(
+                engine(spelling),
+                names.length === 1 && only !== undefined
+                    ? cppStringLiteral(only.toLowerCase())
+                    : spelling.convert(tag!, "string"),
+            ),
             held: "handle:ui-element",
         };
     };
@@ -3003,6 +3024,9 @@ export const IR_WEB_STREAM_CLASSES: readonly string[] = [
     "fetch",
     "Blob",
     "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "ReadableStreamGenericReader",
+    "ReadableStreamDefaultController",
     "Response",
     "Body",
 ];
@@ -3291,6 +3315,20 @@ function webStreamRows(): [string, Speller][] {
                 held: "value",
             };
         };
+    // A method whose trailing arguments may be left out.
+    const optionalMethod =
+        (name: string, helper: string, most: number): Speller =>
+        (call, spelling) => {
+            inRealm(name, spelling);
+            const args = plainArguments(call, spelling, 0, most);
+            return {
+                cpp: `bbl::ir::${helper}(${[
+                    receiver(call, spelling, "value"),
+                    ...args.map((each) => spelling.convert(each, "value")),
+                ].join(", ")})`,
+                held: "value",
+            };
+        };
     return [
         [
             "Blob",
@@ -3313,6 +3351,48 @@ function webStreamRows(): [string, Speller][] {
             "ReadableStream.prototype.pipeThrough",
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),
         ],
+        // A program's underlying source, its reader and its controller.
+        [
+            "ReadableStream",
+            construct(
+                "ReadableStream",
+                ([source]) => `bbl::ir::make_readable_stream(${source})`,
+                0,
+                1,
+            ),
+        ],
+        [
+            "ReadableStream.prototype.getReader",
+            method("ReadableStream.getReader", "stream_get_reader", 0),
+        ],
+        [
+            "ReadableStream.prototype.cancel",
+            optionalMethod("ReadableStream.cancel", "stream_cancel", 1),
+        ],
+        [
+            "ReadableStreamDefaultReader.prototype.read",
+            method("ReadableStreamDefaultReader.read", "reader_read", 0),
+        ],
+        [
+            "ReadableStreamGenericReader.prototype.cancel",
+            optionalMethod("ReadableStreamGenericReader.cancel", "reader_cancel", 1),
+        ],
+        [
+            "ReadableStreamDefaultReader.prototype.releaseLock",
+            method("ReadableStreamDefaultReader.releaseLock", "reader_release_lock", 0),
+        ],
+        [
+            "ReadableStreamDefaultController.prototype.enqueue",
+            method("ReadableStreamDefaultController.enqueue", "controller_enqueue", 1),
+        ],
+        [
+            "ReadableStreamDefaultController.prototype.close",
+            method("ReadableStreamDefaultController.close", "controller_close", 0),
+        ],
+        [
+            "ReadableStreamDefaultController.prototype.error",
+            optionalMethod("ReadableStreamDefaultController.error", "controller_error", 1),
+        ],
         ...(["CompressionStream", "DecompressionStream"] as const).map(
             (name): [string, Speller] => [
                 name,
@@ -3327,18 +3407,12 @@ function webStreamRows(): [string, Speller][] {
         ),
         [
             "Response",
-            (call, spelling) => {
-                if (call.arguments.length > 1)
-                    spelling.refuse(
-                        "A Response init is not spelled yet: a Response over a stream is.",
-                    );
-                return construct(
-                    "Response",
-                    ([body]) => `bbl::ir::make_response(${body})`,
-                    1,
-                    1,
-                )(call, spelling);
-            },
+            construct(
+                "Response",
+                ([body, init]) => `bbl::ir::make_response(${body}, ${init})`,
+                1,
+                2,
+            ),
         ],
         [
             "Body.prototype.arrayBuffer",
@@ -4068,6 +4142,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["Error", errorConstructor("Error")],
     ["TypeError", errorConstructor("TypeError")],
     ["RangeError", errorConstructor("RangeError")],
+    // An Error of its own name, "Error" where none is passed.
+    [
+        "DOMException",
+        (call, spelling) => {
+            const [message, name] = plainArguments(call, spelling, 0, 2);
+            return {
+                cpp: `bbl::ir::make_named_error(${message ? spelling.convert(message, "string") : "std::string()"}, ${name ? spelling.convert(name, "string") : 'std::string("Error")'})`,
+                held: "value",
+            };
+        },
+    ],
     [
         "AggregateError",
         (call, spelling) => {
@@ -4134,6 +4219,8 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             (value) => `bbl::ir::instance_of(${value}, ${table})`,
         ]),
         ["Array", (value) => `bbl::ir::is_array(${value})`],
+        // A class the native platform lacks (`windowInterfaceTypeof`): no value is one.
+        ["Request", (value) => `(static_cast<void>(${value}), false)`],
         ...[
             ["Map", "bbl::ir::map_class"],
             ["Promise", "bbl::ir::promise_class"],
@@ -4141,6 +4228,7 @@ export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
             ["RegExp", "bbl::ir::regexp_class"],
             ["Date", "bbl::ir::date_class"],
             ["URLSearchParams", "bbl::ir::search_params_class"],
+            ["URL", "bbl::ir::url_class"],
             ["WeakMap", "bbl::ir::weak_map_class"],
             ["WeakSet", "bbl::ir::weak_set_class"],
             ["ArrayBuffer", "bbl::ir::array_buffer_class"],

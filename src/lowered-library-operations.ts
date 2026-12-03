@@ -265,6 +265,10 @@ export function loweredRecordRead(
             if (numberTuple(shape) !== undefined)
                 return { cpp: `bbl::ir::tuple_value(${read})`, value: true };
             break;
+        // A typed array the record holds: the program's typed array over
+        // the same buffer.
+        case "typed":
+            return { cpp: `bbl::ir::typed_value(${read})`, value: true };
         // A promise of nothing (a stream's `firstFrameReady`): each read
         // wraps the record's native promise anew.
         case "promise":

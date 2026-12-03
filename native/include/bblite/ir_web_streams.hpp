@@ -2,9 +2,11 @@
 // The web platform's byte streams for IR programs in an application realm,
 // each the native value an object holds (`HostObject`): a Blob (`js::Blob`),
 // its stream (`pal::BodyStream`), piped through a transform
-// (`pal::ByteTransformStream`, `ir_web_compression.hpp`) and a Response over
-// a stream (`pal::HttpResponse`), whose arrayBuffer(), text() and json()
-// read it. Emission includes it where a program reaches one.
+// (`pal::ByteTransformStream`, `ir_web_compression.hpp`), a program's own
+// pull stream (`pal::make_pull_stream`) and its controller, a stream's reader
+// (`pal::BodyReader`) and a Response over a stream (`pal::HttpResponse`),
+// whose arrayBuffer(), text() and json() read it. Emission includes it where
+// a program reaches one.
 #include <bblite/ir_web.hpp>
 #include <bblite/js_blob.hpp>
 #include <bblite/js_encoding.hpp>
@@ -31,6 +33,18 @@ namespace detail {
 [[nodiscard]] inline Value response_json_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value response_ok(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value response_status(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value response_status_text(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value response_headers(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value response_body(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value stream_get_reader_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value stream_cancel_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value construct_readable_stream(Array<Value> arguments);
+[[nodiscard]] inline Value reader_read_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value reader_cancel_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value reader_release_lock_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value controller_enqueue_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value controller_close_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value controller_error_method(const Value& self, Array<Value> arguments);
 } // namespace detail
 
 inline const Class blob_class{
@@ -42,17 +56,43 @@ inline const Class blob_class{
     {}};
 inline const Class readable_stream_class{"ReadableStream",
                                          nullptr,
-                                         {{"pipeThrough", &detail::stream_pipe_through_method}},
+                                         {{"pipeThrough", &detail::stream_pipe_through_method},
+                                          {"getReader", &detail::stream_get_reader_method},
+                                          {"cancel", &detail::stream_cancel_method}},
                                          {{"locked", &detail::stream_locked, nullptr}},
-                                         nullptr,
+                                         &detail::construct_readable_stream,
                                          {}};
+inline const Class readable_stream_reader_class{
+    "ReadableStreamDefaultReader",
+    nullptr,
+    {{"read", &detail::reader_read_method},
+     {"cancel", &detail::reader_cancel_method},
+     {"releaseLock", &detail::reader_release_lock_method}},
+    {},
+    nullptr,
+    {}};
+inline const Class readable_stream_controller_class{
+    "ReadableStreamDefaultController",
+    nullptr,
+    {{"enqueue", &detail::controller_enqueue_method},
+     {"close", &detail::controller_close_method},
+     {"error", &detail::controller_error_method}},
+    {},
+    nullptr,
+    {}};
+/** A response's Headers, which a Response init copies. */
+inline const Class headers_class{"Headers", nullptr, {}, {}, nullptr, {}};
 inline const Class response_class{
     "Response",
     nullptr,
     {{"arrayBuffer", &detail::response_array_buffer_method},
      {"text", &detail::response_text_method},
      {"json", &detail::response_json_method}},
-    {{"ok", &detail::response_ok, nullptr}, {"status", &detail::response_status, nullptr}},
+    {{"ok", &detail::response_ok, nullptr},
+     {"status", &detail::response_status, nullptr},
+     {"statusText", &detail::response_status_text, nullptr},
+     {"headers", &detail::response_headers, nullptr},
+     {"body", &detail::response_body, nullptr}},
     &detail::construct_response,
     {}};
 
@@ -130,10 +170,69 @@ inline const Class response_class{
     return detail::make_builtin(readable_stream_class, HostObject(source.pipe_through(through)));
 }
 
-/** `new Response(stream)`: a 200 response whose body is the stream itself. */
-[[nodiscard]] inline Value make_response(const Value& body) {
+/**
+ * `new Response(stream, init)`: a response whose body is the stream itself,
+ * of the init's `status` (200), `statusText` and a copy of its `headers`
+ * (a response's Headers).
+ */
+[[nodiscard]] inline Value make_response(const Value& body, const Value& options = Value()) {
     const auto& stream = detail::host_of<pal::BodyStream>(body, "Response");
-    return detail::make_builtin(response_class, HostObject(pal::make_stream_response(stream)));
+    pal::HttpResponseInit init;
+    if (!is_nullish(options)) {
+        PropertyCache cache;
+        if (const Value status = get(options, "status", cache); !status.is<Undefined>())
+            init.status = to_number(status);
+        if (const Value text = get(options, "statusText", cache); !text.is<Undefined>())
+            init.status_text = to_string(text);
+        if (const Value headers = get(options, "headers", cache); !headers.is<Undefined>())
+            init.headers = detail::host_of<pal::HttpHeaders>(headers, "Response");
+    }
+    return detail::make_builtin(response_class,
+                                HostObject(pal::make_stream_response(stream, std::move(init))));
+}
+
+/** `new ReadableStream({ pull, cancel })` over byte chunks: the program's source (`pal::make_pull_stream`). */
+[[nodiscard]] inline Value make_readable_stream(const Value& source) {
+    PropertyCache cache;
+    const Value pull = is_nullish(source) ? Value() : get(source, "pull", cache);
+    const Value cancel = is_nullish(source) ? Value() : get(source, "cancel", cache);
+    // What a source member returns, settled as the promise the stream waits on.
+    const auto settled = [](const Value& returned) {
+        js::Promise<js::PromiseVoid> done;
+        detail::promise_of(returned).observe(
+            [done](const Value&) { done.resolve(js::PromiseVoid{}); },
+            [done](std::exception_ptr error) { done.reject(error); });
+        return done;
+    };
+    return detail::make_builtin(
+        readable_stream_class,
+        HostObject(pal::make_pull_stream(
+            [pull, settled](pal::BodyStreamController controller) {
+                if (pull.is<Undefined>())
+                    return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
+                return settled(call(pull, Value(),
+                                    Array<Value>{detail::make_builtin(
+                                        readable_stream_controller_class,
+                                        HostObject(std::move(controller)))}));
+            },
+            [cancel, settled](js::Nullable<js::Error> reason) {
+                if (cancel.is<Undefined>())
+                    return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
+                return settled(call(cancel, Value(), Array<Value>{nullable_error(reason)}));
+            })));
+}
+
+/** A stream's or a reader's `cancel(reason)`: a promise of undefined. */
+[[nodiscard]] inline Value cancelled(const js::Promise<js::PromiseVoid>& cancel) {
+    js::Promise<Value> promise;
+    cancel.observe([promise](const js::PromiseVoid&) { promise.resolve(Value()); },
+                   [promise](std::exception_ptr error) { promise.reject(error); });
+    return promise_object(std::move(promise));
+}
+
+/** A reason a program passes on (`cancel(reason)`, `controller.error(reason)`), as the native error. */
+[[nodiscard]] inline js::Error native_reason(const Value& reason) {
+    return js::Error(detail::rejection(reason));
 }
 
 /**
@@ -195,6 +294,67 @@ template <typename Read>
                                       [](const std::string& text) { return json_parse(text); });
 }
 
+/** `stream.getReader()`: its reader, the stream locked. */
+[[nodiscard]] inline Value stream_get_reader(const Value& stream) {
+    return detail::make_builtin(
+        readable_stream_reader_class,
+        HostObject(detail::host_of<pal::BodyStream>(stream, "ReadableStream.prototype.getReader")
+                       .get_reader()));
+}
+/** `stream.cancel(reason)`. */
+[[nodiscard]] inline Value stream_cancel(const Value& stream, const Value& reason = Value()) {
+    return cancelled(
+        detail::host_of<pal::BodyStream>(stream, "ReadableStream.prototype.cancel")
+            .cancel(native_reason(reason)));
+}
+/** `reader.read()`: a promise of `{ done, value }`, the chunk a Uint8Array. */
+[[nodiscard]] inline Value reader_read(const Value& reader) {
+    js::Promise<Value> promise;
+    detail::host_of<pal::BodyReader>(reader, "ReadableStreamDefaultReader.prototype.read")
+        .read()
+        .observe(
+            [promise](const pal::BodyReadResult& result) {
+                static const Shape& shape = Shape::literal({"done", "value"});
+                promise.resolve(make_object(
+                    shape, {Value(result.done), result.done ? Value() : u8_value(result.value)}));
+            },
+            [promise](std::exception_ptr error) { promise.reject(error); });
+    return promise_object(std::move(promise));
+}
+/** `reader.cancel(reason)`. */
+[[nodiscard]] inline Value reader_cancel(const Value& reader, const Value& reason = Value()) {
+    return cancelled(
+        detail::host_of<pal::BodyReader>(reader, "ReadableStreamDefaultReader.prototype.cancel")
+            .cancel(native_reason(reason)));
+}
+/** `reader.releaseLock()`. */
+inline Value reader_release_lock(const Value& reader) {
+    detail::host_of<pal::BodyReader>(reader, "ReadableStreamDefaultReader.prototype.releaseLock")
+        .release_lock();
+    return Value();
+}
+/** `controller.enqueue(chunk)`: a Uint8Array. */
+inline Value controller_enqueue(const Value& controller, const Value& chunk) {
+    detail::host_of<pal::BodyStreamController>(controller,
+                                               "ReadableStreamDefaultController.prototype.enqueue")
+        .enqueue(u8_array(chunk, "ReadableStreamDefaultController.prototype.enqueue"));
+    return Value();
+}
+/** `controller.close()`. */
+inline Value controller_close(const Value& controller) {
+    detail::host_of<pal::BodyStreamController>(controller,
+                                               "ReadableStreamDefaultController.prototype.close")
+        .close();
+    return Value();
+}
+/** `controller.error(reason)`. */
+inline Value controller_error(const Value& controller, const Value& reason = Value()) {
+    detail::host_of<pal::BodyStreamController>(controller,
+                                               "ReadableStreamDefaultController.prototype.error")
+        .error(native_reason(reason));
+    return Value();
+}
+
 namespace detail {
 inline Value construct_blob(Array<Value> arguments) {
     return make_blob(argument(arguments, 0), argument(arguments, 1));
@@ -213,9 +373,45 @@ inline Value stream_locked(const Value& self, Array<Value>) {
     return Value(host_of<pal::BodyStream>(self, "ReadableStream.prototype.locked").locked());
 }
 inline Value construct_response(Array<Value> arguments) {
-    if (!argument(arguments, 1).is<Undefined>())
-        throw Unsupported("A Response init is not spelled yet.");
-    return make_response(argument(arguments, 0));
+    return make_response(argument(arguments, 0), argument(arguments, 1));
+}
+inline Value construct_readable_stream(Array<Value> arguments) {
+    return make_readable_stream(argument(arguments, 0));
+}
+inline Value response_status_text(const Value& self, Array<Value>) {
+    return Value(host_of<pal::HttpResponse>(self, "Response.prototype.statusText")->status_text);
+}
+inline Value response_headers(const Value& self, Array<Value>) {
+    return make_builtin(headers_class,
+                        HostObject(host_of<pal::HttpResponse>(self, "Response.prototype.headers")
+                                       ->headers));
+}
+/** `response.body`: its stream, null for a response of none. */
+inline Value response_body(const Value& self, Array<Value>) {
+    const auto& body = host_of<pal::HttpResponse>(self, "Response.prototype.body")->body;
+    return body ? make_builtin(readable_stream_class, HostObject(*body)) : Value(Null{});
+}
+inline Value stream_get_reader_method(const Value& self, Array<Value>) {
+    return stream_get_reader(self);
+}
+inline Value stream_cancel_method(const Value& self, Array<Value> arguments) {
+    return stream_cancel(self, argument(arguments, 0));
+}
+inline Value reader_read_method(const Value& self, Array<Value>) { return reader_read(self); }
+inline Value reader_cancel_method(const Value& self, Array<Value> arguments) {
+    return reader_cancel(self, argument(arguments, 0));
+}
+inline Value reader_release_lock_method(const Value& self, Array<Value>) {
+    return reader_release_lock(self);
+}
+inline Value controller_enqueue_method(const Value& self, Array<Value> arguments) {
+    return controller_enqueue(self, argument(arguments, 0));
+}
+inline Value controller_close_method(const Value& self, Array<Value>) {
+    return controller_close(self);
+}
+inline Value controller_error_method(const Value& self, Array<Value> arguments) {
+    return controller_error(self, argument(arguments, 0));
 }
 inline Value response_array_buffer_method(const Value& self, Array<Value>) {
     return response_array_buffer(self);

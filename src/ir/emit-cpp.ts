@@ -612,6 +612,13 @@ function webHeaders(
                     expression.name === "files"
                 )
                     names.add("HTMLInputElement.prototype.files");
+                // An `instanceof` of a web class reads its table.
+                else if (
+                    expression.kind === "binary" &&
+                    expression.operator === "instanceof" &&
+                    expression.right.kind === "global"
+                )
+                    names.add(expression.right.name);
             });
     return WEB_HEADERS.filter(([, classes]) =>
         classes.some((each) => names.has(each)),

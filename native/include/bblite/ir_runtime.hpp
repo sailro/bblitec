@@ -744,20 +744,29 @@ inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr
 inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
 
 /**
+ * An Error holding its `name` as its own property, as a DOMException
+ * (`new DOMException(message, name)`) does: own `message` and `name`,
+ * neither enumerable.
+ */
+[[nodiscard]] inline Value make_named_error(std::string message, std::string name) {
+    const Shape& shape = Shape::root(&error_class).with("message", false).with("name", false);
+    return Value(js::make_gc_shared<Object>(
+        shape, std::vector<Value>{Value(std::move(message)), Value(std::move(name))}));
+}
+
+/**
  * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
  * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
- * its own property.
+ * its own property (`make_named_error`).
  */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
     const Class& cls = name == "TypeError"        ? type_error_class
                        : name == "RangeError"     ? range_error_class
                        : name == "AggregateError" ? aggregate_error_class
                                                   : error_class;
-    const Shape& shape = Shape::root(&cls).with("message", false);
     if (&cls == &error_class && name != "Error")
-        return Value(js::make_gc_shared<Object>(
-            shape.with("name", false),
-            std::vector<Value>{Value(std::move(message)), Value(std::string(name))}));
+        return make_named_error(std::move(message), std::string(name));
+    const Shape& shape = Shape::root(&cls).with("message", false);
     return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
 
@@ -2963,6 +2972,11 @@ template <typename T> [[nodiscard]] Value typed_of(std::initializer_list<Value> 
 /** A typed array a native call made fresh (`composeMat4`'s), as the program's value, not copied. */
 template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
     return detail::make_typed_object(detail::TypedClass<T>::table, std::move(typed));
+}
+
+/** A native `js::U8Array` view (a stream's chunk) as the program's Uint8Array, sharing its bytes. */
+[[nodiscard]] inline Value u8_value(const js::U8Array& bytes) {
+    return typed_value(js::TypedArray<std::uint8_t>(bytes.buffer(), bytes.byte_offset(), bytes.size()));
 }
 
 /**

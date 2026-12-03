@@ -12093,6 +12093,92 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("pipes a fetch's body through a program's own pull stream, reader and Response init in a realm", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+function abortError(): DOMException {
+    return new DOMException("The operation was aborted.", "AbortError");
+}
+function requestUrl(input: RequestInfo | URL): string {
+    if (typeof input === "string") return input;
+    if (input instanceof URL) return input.href;
+    return typeof Request !== "undefined" && input instanceof Request ? input.url : String(input);
+}
+function throttle(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+    const reader = source.getReader();
+    return new ReadableStream<Uint8Array>({
+        async pull(controller) {
+            try {
+                const { done, value } = await reader.read();
+                if (done) {
+                    controller.close();
+                    return;
+                }
+                controller.enqueue(value.subarray(0, value.byteLength));
+            } catch (err) {
+                await reader.cancel(err).catch(() => undefined);
+                controller.error(err);
+            }
+        },
+        cancel(reason) {
+            return reader.cancel(reason);
+        },
+    });
+}
+function el(tag: "div" | "span"): HTMLElement {
+    return document.createElement(tag);
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    console.log(requestUrl(location.href));
+    const response = await fetch("/textures/a.bin");
+    if (!response.body) throw abortError();
+    const copy = new Response(throttle(response.body), { status: response.status, statusText: response.statusText, headers: response.headers });
+    console.log(new Uint8Array(await copy.arrayBuffer()).length);
+    document.body.append(el("div"), el("span"));
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "program-streams.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /bbl::ir::make_named_error\(/,
+        /bbl::ir::instance_of\([^;]*bbl::ir::url_class\)/,
+        /bbl::ir::stream_get_reader\(/,
+        /bbl::ir::make_readable_stream\(/,
+        /bbl::ir::reader_read\(/,
+        /bbl::ir::controller_enqueue\(/,
+        /bbl::ir::make_response\([^;]*, /,
+        /#include <bblite\/ir_web\.hpp>/,
+    ])
+        assert.match(cpp, pattern);
+    buildIrNative(
+        t,
+        "program-streams",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
