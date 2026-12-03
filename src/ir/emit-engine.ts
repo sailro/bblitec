@@ -1305,7 +1305,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 helperHandleRead(object.handle, name, "owner", options.engine);
             if (optional?.found)
                 return {
-                    cpp: `[&](const auto& owner) { return ${optional.found} ? bbl::ir::box_engine(${optional.cpp}) : bbl::ir::Value(); }(${object.cpp})`,
+                    cpp: `[&](const auto& owner) -> bbl::ir::Value { if (!(${optional.found})) return bbl::ir::Value(); return bbl::ir::box_engine(${optional.cpp}); }(${object.cpp})`,
                     value: true,
                 };
             // A helper's engine object (`engine.scRT`); the reach reached

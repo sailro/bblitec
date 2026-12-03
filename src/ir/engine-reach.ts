@@ -386,7 +386,11 @@ import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
 import type { BakedTextureCalls } from "./browser-textures.js";
 import type { BakedReadbacks } from "./canvas-readbacks.js";
-import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
+import {
+    evaluatedOnceCpp,
+    functionCppName,
+    STORED_ENGINE_CPP,
+} from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { HIERARCHY_POOL_ROOT_REFUSAL } from "../compiler/intrinsics/mesh.js";
 import { GLTF_CPU_TANGENTS_ORDER_REFUSAL } from "../compiler/intrinsics/asset.js";
@@ -3956,7 +3960,14 @@ function reachOnce(
             bindings.push({
                 field: "plugins",
                 statement: (value) =>
-                    `const bbl::ir::Value ${held} = ${value.boxed?.() ?? value.fail("createPbrMaterial's plugins are not held as a value here.")};`,
+                    evaluatedOnceCpp(
+                        "const bbl::ir::Value",
+                        held,
+                        value.boxed?.() ??
+                            value.fail(
+                                "createPbrMaterial's plugins are not held as a value here.",
+                            ),
+                    ),
             });
         return {
             options,
@@ -19530,7 +19541,14 @@ function pbrBaseColorFactor(
                     .join(" ");
             const chosen = `${local}_value`;
             return [
-                `const bbl::ir::Value ${chosen} = ${value.boxed?.() ?? value.fail("The base colour factor is not held as a value here.")};`,
+                evaluatedOnceCpp(
+                    "const bbl::ir::Value",
+                    chosen,
+                    value.boxed?.() ??
+                        value.fail(
+                            "The base colour factor is not held as a value here.",
+                        ),
+                ),
                 ...[0, 1, 2, 3].map(
                     (index) =>
                         `const double ${local}_${index} = bbl::ir::to_number(bbl::ir::element(${chosen}, ${index}.0));`,

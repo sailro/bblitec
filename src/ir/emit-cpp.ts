@@ -359,6 +359,33 @@ function utf8(point: number): number[] {
     ];
 }
 
+/**
+ * `name`, declared as `type`, holding `cpp` evaluated once: by reference
+ * where `cpp` names storage that keeps its value (`unchanging`); a local
+ * that may change before `name`'s last use, copied as read
+ * (`bbl::ir::read_now`); another value, as it is.
+ */
+export function evaluatedOnceCpp(
+    type: string,
+    name: string,
+    cpp: string,
+    unchanging = false,
+): string {
+    const attribute = type.startsWith("[[maybe_unused]] ")
+        ? "[[maybe_unused]] "
+        : "";
+    if (unchanging)
+        return `${attribute}const ${type.slice(attribute.length).replace(/^const /, "")}& ${name} = ${cpp};`;
+    return /^[A-Za-z_]\w*$/.test(cpp) && !/^(true|false|nullptr)$/.test(cpp)
+        ? `${type} ${name} = bbl::ir::read_now(${cpp});`
+        : `${type} ${name} = ${cpp};`;
+}
+
+/** A coroutine's input, passed on by its function: moved, the receiver copied. */
+function movedInput(input: string): string {
+    return input === "self" ? input : `bbl::js::take_temporary(${input})`;
+}
+
 /** A C++ string literal of a JavaScript string. */
 function stringLiteral(value: string): string {
     let body = "";
@@ -642,6 +669,12 @@ function webHeaders(
 
 class ProgramEmitter {
     private readonly shapeNames = new Map<IrLayout, string>();
+    private readonly shapeDefinitions: string[] = [];
+    /**
+     * The C++ names whose value nothing changes once declared: the
+     * receiver, the temporaries, the plain locals nothing reassigns.
+     */
+    private readonly unchanging = new Set<string>(["self"]);
     private readonly classNames = new Map<IrClass, string>();
     private readonly functionNames = new Map<IrFunction, string>();
     private readonly constructorNames = new Map<IrClass, string>();
@@ -691,9 +724,26 @@ class ProgramEmitter {
         private readonly storage: IrStorage,
         private readonly engineProgram: EngineProgram | undefined,
     ) {
+        // Literal layouts of one key list share one shape, as
+        // `Shape::literal` does.
+        const shapesByKeys = new Map<string, string>();
         for (const layout of program.layouts)
-            if (layout.kind === "literal")
-                this.shapeNames.set(layout, `shape_${layout.id}`);
+            if (layout.kind === "literal") {
+                const keys = layout.fields
+                    .map((field) => stringLiteral(field.name))
+                    .join(", ");
+                let name = shapesByKeys.get(keys);
+                if (name === undefined) {
+                    name = `shape_${layout.id}`;
+                    shapesByKeys.set(keys, name);
+                    this.shapeDefinitions.push(
+                        // A function-local static: built at its first use,
+                        // where an allocation failure is the caller's.
+                        `inline const bbl::ir::Shape& ${name}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys}}); return shape; }`,
+                    );
+                }
+                this.shapeNames.set(layout, name);
+            }
         for (const cls of program.classes) {
             this.classNames.set(cls, `class_${cls.id}_${identifier(cls.name)}`);
             this.constructorNames.set(
@@ -787,12 +837,7 @@ class ProgramEmitter {
             ...(frame ? [frame.scene] : []),
             "namespace bbl_program {",
             "",
-            ...[...this.shapeNames].map(
-                ([layout, name]) =>
-                    `inline const bbl::ir::Shape& ${name} = bbl::ir::Shape::literal({${layout.fields
-                        .map((field) => stringLiteral(field.name))
-                        .join(", ")}});`,
-            ),
+            ...this.shapeDefinitions,
             ...[...this.globals].flatMap((local) =>
                 this.lines(local, () => [
                     this.statics.has(local)
@@ -1437,7 +1482,9 @@ class ProgramEmitter {
             const held = this.temporary();
             bindings.push({
                 expression,
-                statements: [`const auto ${held} = ${spelled.cpp};`],
+                statements: [
+                    this.evaluatedOnce("const auto", held, spelled.cpp),
+                ],
             });
             return (spelledOnce = { ...spelled, cpp: held });
         };
@@ -1580,7 +1627,11 @@ class ProgramEmitter {
                         bindings.push({
                             expression,
                             statements: [
-                                `const bbl::ir::Value ${bound} = ${object};`,
+                                this.evaluatedOnce(
+                                    "const bbl::ir::Value",
+                                    bound,
+                                    object,
+                                ),
                             ],
                         });
                         object = bound;
@@ -1660,7 +1711,11 @@ class ProgramEmitter {
                               bindings.push({
                                   expression,
                                   statements: [
-                                      `const bbl::ir::Value ${tuple} = ${spelled.cpp};`,
+                                      this.evaluatedOnce(
+                                          "const bbl::ir::Value",
+                                          tuple,
+                                          spelled.cpp,
+                                      ),
                                       ...(check
                                           ? [
                                                 check(
@@ -2748,13 +2803,21 @@ class ProgramEmitter {
                 node,
                 `'${local.name}' is read outside the functions that declare or capture it.`,
             );
-        return this.celled(local)
-            ? `${name}->ref(${stringLiteral(local.name)})`
-            : name;
+        if (this.celled(local))
+            return `${name}->ref(${stringLiteral(local.name)})`;
+        if (!local.reassigned) this.unchanging.add(name);
+        return name;
     }
 
     private temporary(): string {
-        return `t${++this.temporaries}`;
+        const name = `t${++this.temporaries}`;
+        this.unchanging.add(name);
+        return name;
+    }
+
+    /** `evaluatedOnceCpp`, storage that keeps its value known (`unchanging`). */
+    private evaluatedOnce(type: string, name: string, cpp: string): string {
+        return evaluatedOnceCpp(type, name, cpp, this.unchanging.has(cpp));
     }
 
     /** A new inline cache for an access site, declared at namespace scope. */
@@ -2994,8 +3057,8 @@ class ProgramEmitter {
             const kind = parameter.rest ? "value" : this.localHeld(local);
             const input = this.parameterName(parameter);
             const value = parameter.initializer
-                ? `${input}.has_value() ? std::move(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
-                : `std::move(${input})`;
+                ? `${input}.has_value() ? bbl::js::take_temporary(*${input}) : ${this.heldType(kind)}(${this.expression(parameter.initializer, kind, scope)})`
+                : `bbl::js::take_temporary(${input})`;
             return [this.declaration(local, value)];
         });
     }
@@ -3028,7 +3091,17 @@ class ProgramEmitter {
                 : `${name}.init(${value ?? `${type}{}`});`;
         if (this.celled(local))
             return `auto ${name} = bbl::js::make_ref<bbl::ir::Binding<${type}>>(${value ?? ""});`;
-        return `[[maybe_unused]] ${type} ${name}${value === undefined ? "{}" : ` = ${value}`};`;
+        if (value === undefined) return `[[maybe_unused]] ${type} ${name}{};`;
+        // A value nothing reassigns, named by storage that keeps it: that
+        // storage, by reference.
+        return evaluatedOnceCpp(
+            `[[maybe_unused]] ${type}`,
+            name,
+            value,
+            !local.reassigned &&
+                type === "bbl::ir::Value" &&
+                this.unchanging.has(value),
+        );
     }
 
     private functionBody(fn: IrFunction, scope: Scope): string[] {
@@ -3086,7 +3159,7 @@ class ProgramEmitter {
             "}",
             "",
             `${this.functionHead(fn)} {`,
-            `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map((input) => `std::move(${input})`).join(", ")}));`,
+            `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map(movedInput).join(", ")}));`,
             "}",
             "",
         ];
@@ -3145,7 +3218,7 @@ class ProgramEmitter {
             `${this.functionHead(fn)} {`,
             ...indent([
                 ...this.parameterPrologue(fn, scope),
-                `return bbl::ir::make_generator(${coroutine}(${inputs.map((input) => `std::move(${input})`).join(", ")}));`,
+                `return bbl::ir::make_generator(${coroutine}(${inputs.map(movedInput).join(", ")}));`,
             ]),
             "}",
             "",
@@ -3739,12 +3812,16 @@ class ProgramEmitter {
                         ...(skip ? [`if (${skip(`*${next}`)}) continue;`] : []),
                         this.declaration(
                             local,
-                            this.convert(
-                                `*${next}`,
-                                "value",
-                                this.localHeld(local),
-                                local.declaration,
-                            ),
+                            // The element moves into a local holding a
+                            // value; another converts it.
+                            this.localHeld(local) === "value"
+                                ? `std::move(*${next})`
+                                : this.convert(
+                                      `*${next}`,
+                                      "value",
+                                      this.localHeld(local),
+                                      local.declaration,
+                                  ),
                         ),
                         ...this.loopBody(this.block(body, scope), target),
                     ]),
@@ -3829,9 +3906,7 @@ class ProgramEmitter {
             statement.body,
             statement.label,
             scope,
-            [
-                `const bbl::ir::Value ${object} = ${this.expression(statement.object, "value", scope)};`,
-            ],
+            [this.heldOperand(object, statement.object, scope)],
             (value) => `!bbl::ir::still_enumerable(${object}, ${value})`,
         );
     }
@@ -4005,9 +4080,7 @@ class ProgramEmitter {
         }
         if (scope.generator) return ["co_return;"];
         if (scope.async)
-            return [
-                `co_return bbl::ir::settlement(std::move(*${frame.returned}));`,
-            ];
+            return [`co_return bbl::ir::settlement(*${frame.returned});`];
         return [
             kind === "void"
                 ? "return;"
@@ -4142,7 +4215,13 @@ class ProgramEmitter {
         const declarations = operands.flatMap((operand, index) =>
             stable(operand, index)
                 ? []
-                : [`[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`],
+                : [
+                      this.evaluatedOnce(
+                          "[[maybe_unused]] auto",
+                          names[index]!,
+                          operand.cpp,
+                      ),
+                  ],
         );
         const combined = combine(names);
         return {
@@ -4478,11 +4557,39 @@ class ProgramEmitter {
                     kind,
                     node,
                 );
-            case "conditional":
+            case "conditional": {
+                const test = this.truthy(this.spell(expression.test, scope));
+                const then = this.expression(expression.then, kind, scope);
+                const otherwise = this.expression(
+                    expression.otherwise,
+                    kind,
+                    scope,
+                );
+                // A value of a class type is returned from an `if`: the static
+                // analyzer loses the destruction of a `?:`'s class prvalue
+                // and reports its allocation leaked
+                // (clang-analyzer-cplusplus.NewDeleteLeaks). A branch that
+                // awaits stays in the coroutine, as a `?:`.
+                const classType =
+                    kind === "value" || kind === "string" || kind === "bigint";
+                if (
+                    classType &&
+                    ![test, then, otherwise].some((cpp) =>
+                        cpp.includes("co_await "),
+                    )
+                )
+                    return {
+                        cpp: this.immediate(
+                            this.heldType(kind),
+                            `if (${condition(test)}) return ${then}; return ${otherwise};`,
+                        ),
+                        held: kind,
+                    };
                 return {
-                    cpp: `(${this.truthy(this.spell(expression.test, scope))} ? ${this.expression(expression.then, kind, scope)} : ${this.expression(expression.otherwise, kind, scope)})`,
+                    cpp: `(${test} ? ${then} : ${otherwise})`,
                     held: kind,
                 };
+            }
             case "assign":
                 return this.assignment(expression, kind, scope);
             case "update":
@@ -4703,9 +4810,7 @@ class ProgramEmitter {
                 this.dynamicReceiver(target.object, "A property store", node);
                 const holder = this.temporary();
                 return {
-                    prelude: [
-                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
-                    ],
+                    prelude: [this.heldOperand(holder, target.object, scope)],
                     read: this.propertyRead(
                         { cpp: holder, held: "value" },
                         target.name,
@@ -4743,9 +4848,7 @@ class ProgramEmitter {
                     return `static_cast<void>(${value}); bbl::ir::private_unusable(${holder}, ${spelled}, true);`;
                 };
                 return {
-                    prelude: [
-                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
-                    ],
+                    prelude: [this.heldOperand(holder, target.object, scope)],
                     read: this.privateRead(holder, name, scope, node).cpp,
                     write,
                     held: "value",
@@ -4760,7 +4863,7 @@ class ProgramEmitter {
                     index.held === "number" ? "number" : "value";
                 return {
                     prelude: [
-                        `const bbl::ir::Value ${holder} = ${this.expression(target.object, "value", scope)};`,
+                        this.heldOperand(holder, target.object, scope),
                         `const ${this.heldType(keyHeld)} ${key} = ${this.convert(index.cpp, index.held, keyHeld, node)};`,
                     ],
                     read: `bbl::ir::element(${holder}, ${key})`,
@@ -4770,6 +4873,22 @@ class ProgramEmitter {
                 };
             }
         }
+    }
+
+    /**
+     * An operand evaluated once, before what follows it runs, as `name`: a
+     * local nothing reassigns is held by reference, the value it keeps.
+     */
+    private heldOperand(
+        name: string,
+        expression: IrExpression,
+        scope: Scope,
+    ): string {
+        return this.evaluatedOnce(
+            "const bbl::ir::Value",
+            name,
+            this.expression(expression, "value", scope),
+        );
     }
 
     /** A place's operands, then `body`, as a lambda returning `kind`. */
@@ -4823,7 +4942,7 @@ class ProgramEmitter {
             effects: false,
             constant: false,
         };
-        const read = `auto ${old} = ${place.read};`;
+        const read = this.evaluatedOnce("auto", old, place.read);
         if (operator === "&&" || operator === "||" || operator === "??") {
             const keep =
                 operator === "&&"
@@ -5221,7 +5340,7 @@ class ProgramEmitter {
         return {
             cpp: this.immediate(
                 this.heldType(kind),
-                `auto ${name} = ${left.cpp}; ${decided}`,
+                `${this.evaluatedOnce("auto", name, left.cpp)} ${decided}`,
             ),
             held: kind,
         };
@@ -5498,7 +5617,7 @@ class ProgramEmitter {
             this.expression(field, "value", scope),
         );
         return {
-            cpp: `bbl::ir::make_object(${shape}, {${values.join(", ")}})`,
+            cpp: `bbl::ir::make_object(${shape}(), {${values.join(", ")}})`,
             held: "value",
         };
     }
@@ -6295,7 +6414,13 @@ class ProgramEmitter {
             (object) => `bbl::ir::keyed_method(${object}, ${value})`,
             operands,
             array,
-            [`const bbl::ir::Value ${value} = ${this.boxed(name, node)};`],
+            [
+                this.evaluatedOnce(
+                    "const bbl::ir::Value",
+                    value,
+                    this.boxed(name, node),
+                ),
+            ],
         );
     }
 
@@ -6318,12 +6443,19 @@ class ProgramEmitter {
             cpp: this.immediate(
                 "bbl::ir::Value",
                 [
-                    `const bbl::ir::Value ${object} = ${receiver};`,
+                    this.evaluatedOnce(
+                        "const bbl::ir::Value",
+                        object,
+                        receiver,
+                    ),
                     ...prelude,
                     `const bbl::ir::Value ${method} = ${read(object)};`,
-                    ...operands.map(
-                        (operand, index) =>
-                            `const bbl::ir::Value ${values[index]!} = ${operand.cpp};`,
+                    ...operands.map((operand, index) =>
+                        this.evaluatedOnce(
+                            "const bbl::ir::Value",
+                            values[index]!,
+                            operand.cpp,
+                        ),
                     ),
                     `return bbl::ir::call(${method}, ${object}, ${array(values)});`,
                 ].join(" "),
@@ -6508,7 +6640,7 @@ class ProgramEmitter {
         const node = link.node;
         const hold = (value: Spelled): Operand => {
             const name = this.temporary();
-            statements.push(`auto ${name} = ${value.cpp};`);
+            statements.push(this.evaluatedOnce("auto", name, value.cpp));
             return {
                 cpp: name,
                 held: value.held,
@@ -7210,9 +7342,12 @@ class ProgramEmitter {
             cpp: this.immediate(
                 "bbl::ir::Value",
                 `${operands
-                    .map(
-                        (operand, index) =>
-                            `[[maybe_unused]] auto ${names[index]!} = ${operand.cpp};`,
+                    .map((operand, index) =>
+                        this.evaluatedOnce(
+                            "[[maybe_unused]] auto",
+                            names[index]!,
+                            operand.cpp,
+                        ),
                     )
                     .join(
                         " ",

@@ -39,6 +39,19 @@ inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
 }
 } // namespace detail
 
+/**
+ * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
+ * null for a miss and for a billboard sprite (the pin hangs that on
+ * `_spritePick` instead).
+ */
+[[nodiscard]] inline Value picked_node(const PickingInfo& info) {
+    if (info.picked_kind == PickedNodeKind::mesh)
+        return box_engine(picked_mesh(info));
+    if (info.picked_kind == PickedNodeKind::splat_mesh)
+        return box_engine(SplatMeshHandle{info.picked_index});
+    return Value(js::Null{});
+}
+
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
 inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas) {
     detail::engine_canvases()[&engine] = canvas;
@@ -70,7 +83,7 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
 }
 
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
-template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return value; }
+template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value; }
 
 /**
  * A uniform's value held dynamically: a number, or a list of numbers, as

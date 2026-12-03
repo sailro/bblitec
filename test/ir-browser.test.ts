@@ -970,7 +970,7 @@ test("reads and writes an element's dataset as its data attributes", () => {
     );
     for (const pattern of [
         /bbl::ui_set_attribute\(\w+, \w+card, "data-player-name", std::string\("ada"\)\);/,
-        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); return found\.has_value\(\) \? bbl::ir::Value\(std::move\(found\.value\(\)\)\) : bbl::ir::Value\(\);/,
+        /bbl::ui_dataset_value\(\w+, \w+card, "data-player-name"\); if \(!found\.has_value\(\)\) return bbl::ir::Value\(\); return bbl::ir::Value\(\*found\);/,
     ])
         assert.match(cpp, pattern);
 });

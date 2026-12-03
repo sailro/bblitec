@@ -321,17 +321,26 @@ struct Accessor {
 using ConstructThunk = Value (*)(Array<Value> arguments);
 
 /**
+ * `value` as read now: the copy an evaluation keeps while the storage it
+ * was read from (a local a later operand or the call itself can reassign)
+ * may change before its last use.
+ */
+template <class T> [[nodiscard]] T read_now(const T& value) { return value; }
+
+/**
  * A class: its instances' prototype chain, as the methods and accessors
  * each class defines; its construction (none for a class `new` cannot
- * create) and the static methods its value answers.
+ * create) and the static methods its value answers. Its lists are the
+ * arrays its braced definition holds, as long-lived as the class: a class
+ * is constant-initialized, never built at startup.
  */
 struct Class {
     std::string_view name;
     const Class* base;
-    std::vector<Method> methods;
-    std::vector<Accessor> accessors;
+    std::initializer_list<Method> methods;
+    std::initializer_list<Accessor> accessors;
     ConstructThunk construct;
-    std::vector<Method> statics;
+    std::initializer_list<Method> statics;
 };
 
 /** The accessor `key` an instance of `cls` runs: its class's or the nearest base's. */
@@ -452,7 +461,7 @@ private:
 namespace detail {
 /** SameValueZero's hash: a number by its value (-0 as 0, every NaN one), an object by its identity. */
 struct KeyHash {
-    std::size_t operator()(const Value& key) const noexcept {
+    std::size_t operator()(const Value& key) const {
         return std::visit(
             [&](const auto& held) -> std::size_t {
                 using Held = std::decay_t<decltype(held)>;
@@ -550,13 +559,18 @@ struct Collection {
     void compact() {
         if (iterations > 0 || entries.size() < 32 || index.size() * 2 > entries.size())
             return;
+        // The index's positions renumbered in place: no key is hashed or
+        // compared again.
+        std::vector<std::size_t> moved(entries.size());
         std::vector<std::pair<Value, Value>> kept;
         kept.reserve(index.size());
-        for (auto& entry : entries)
-            if (!entry.first.is<Hole>()) {
-                index[entry.first] = kept.size();
-                kept.push_back(std::move(entry));
+        for (std::size_t at = 0; at < entries.size(); ++at)
+            if (!entries[at].first.is<Hole>()) {
+                moved[at] = kept.size();
+                kept.push_back(std::move(entries[at]));
             }
+        for (auto& entry : index)
+            entry.second = moved[entry.second];
         entries = std::move(kept);
     }
     void gc_trace(const js::TraceVisitor& visitor) const {
@@ -925,9 +939,23 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
  * gave none) holds the handle type's default, `bbl::invalid_handle` (the
  * largest id), which names no engine object: undefined.
  */
+template <typename T> [[nodiscard]] Value box_engine(T handle);
+
+namespace detail {
+/** The handle a union holds, boxed: each alternative tested in turn. */
+template <typename... Handles>
+[[nodiscard]] Value box_engine_union(const std::variant<Handles...>& handle) {
+    Value boxed;
+    static_cast<void>(((std::holds_alternative<Handles>(handle) &&
+                        (boxed = box_engine(*std::get_if<Handles>(&handle)), true)) ||
+                       ...));
+    return boxed;
+}
+} // namespace detail
+
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
     if constexpr (detail::is_handle_union<T>) {
-        return std::visit([](auto held) { return box_engine(std::move(held)); }, std::move(handle));
+        return detail::box_engine_union(handle);
     } else {
         if constexpr (requires { handle.value == T{}.value; }) {
             using Id = decltype(handle.value);
@@ -1008,7 +1036,9 @@ template <typename... T> [[nodiscard]] Value data_value(const js::Product<T...>&
 
 /** A native result that may be absent (`js::Nullable<T>`): null, or its handle boxed. */
 template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>& value) {
-    return value.has_value() ? box_engine(*value) : Value(Null{});
+    if (!value.has_value())
+        return Value(Null{});
+    return box_engine(*value);
 }
 
 /** A native tuple of numbers (`js::Tuple<N>`) a helper built, as a fresh array of its lanes. */
@@ -4118,7 +4148,7 @@ inline void private_define(const Value& object, const PrivateName& name, const V
 }
 
 /** A private method's or accessor's receiver, checked: its class's instance (the class, static). */
-inline const Value& private_brand(const Value& object, const PrivateName& name) {
+inline Value private_brand(const Value& object, const PrivateName& name) {
     if (!detail::private_branded(object, name))
         throw js::NamedError("TypeError", std::string(name.is_static ? "Receiver must be class "
                                                                      : "Receiver must be an "
@@ -4254,6 +4284,7 @@ template <typename Visit> void each_element(const Value& array, Visit visit) {
         if (index >= values.size() || values[index].is<Hole>())
             continue;
         // The element as read: the callback may rewrite its slot.
+        // NOLINTNEXTLINE(performance-unnecessary-copy-initialization): that copy is the read.
         const Value element = values[index];
         visit(index, element, Array<Value>{element, Value(static_cast<double>(index)), array});
     }

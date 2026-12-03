@@ -291,6 +291,19 @@ async function runBuffered(
 /** The compiler pipeline a registry compile runs (`--pipeline`, the compiler's own flag). */
 type CompilePipeline = "current" | "ir";
 
+/** A command's `--pipeline`: the current pipeline unless it names the IR. */
+function compilePipeline(
+    command: string,
+    parsed: ParsedFlags,
+): CompilePipeline {
+    const pipeline = parsed.values.get("--pipeline") ?? "current";
+    if (pipeline !== "current" && pipeline !== "ir")
+        throw new Error(
+            `${command}: --pipeline is current or ir, not ${pipeline}.`,
+        );
+    return pipeline;
+}
+
 function compilerArguments(
     scene: SceneDefinition,
     pipeline: CompilePipeline = "current",
@@ -1672,7 +1685,10 @@ function shaderStage(selected: readonly SceneDefinition[]): Stage {
     };
 }
 
-async function processScene(idOrSource: string): Promise<void> {
+async function processScene(
+    idOrSource: string,
+    pipeline: CompilePipeline,
+): Promise<void> {
     requireDevelopmentPreflight({
         browser: true,
         labSound: idOrSource === "all",
@@ -1680,7 +1696,7 @@ async function processScene(idOrSource: string): Promise<void> {
         shaders: true,
     });
     const selected = idOrSource === "all" ? scenes : [resolveScene(idOrSource)];
-    await compile(idOrSource);
+    await compile(idOrSource, pipeline);
     await shaderStage(selected).body();
     if (idOrSource === "all") {
         await buildScenes(scenes);
@@ -3206,12 +3222,13 @@ const COMMANDS: readonly CommandSpec[] = [
                 "--backend",
                 "--compiler",
                 "--shader",
+                "--pipeline",
                 ...AD_HOC_SOURCE_FLAGS,
             ],
             boolean: ["--cold"],
         },
         summary:
-            "compile, compile shaders (--shader d3d12|vulkan|metal|all|reflection) and build",
+            "compile (--pipeline current|ir), compile shaders (--shader d3d12|vulkan|metal|all|reflection) and build",
         lock: true,
     },
     {
@@ -3442,11 +3459,7 @@ async function main(): Promise<void> {
                 process.exitCode = 1;
             return;
         case "compile": {
-            const pipeline = parsed.values.get("--pipeline") ?? "current";
-            if (pipeline !== "current" && pipeline !== "ir")
-                throw new Error(
-                    `compile: --pipeline is current or ir, not ${pipeline}.`,
-                );
+            const pipeline = compilePipeline(command, parsed);
             await withColdBuild(parsed, () => compile(id!, pipeline));
             return;
         }
@@ -3454,7 +3467,9 @@ async function main(): Promise<void> {
             await withBuildOptions("build", parsed, () => build(id!));
             return;
         case "process":
-            await withBuildOptions("process", parsed, () => processScene(id!));
+            await withBuildOptions("process", parsed, () =>
+                processScene(id!, compilePipeline(command, parsed)),
+            );
             return;
         case "validate":
             await withColdBuild(parsed, () => runValidate(id!));

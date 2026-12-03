@@ -1265,13 +1265,8 @@ export const GPU_PICKING = {
     /** A pick's surface normal (picking-helpers.ts), world or local, null where none: the detailed pipeline's. */
     normal: (info: string, world: string): string =>
         `bbl::picked_normal(${info}, ${world})`,
-    /**
-     * A pick's `pickedMesh` as a program value: the mesh or splat mesh it
-     * hit, null for a miss and for a billboard sprite (the pin hangs that
-     * on `_spritePick` instead).
-     */
-    pickedNode: (info: string): string =>
-        `[](const bbl::PickingInfo& info) -> bbl::ir::Value { switch (info.picked_kind) { case bbl::PickedNodeKind::mesh: return bbl::ir::box_engine(bbl::picked_mesh(info)); case bbl::PickedNodeKind::splat_mesh: return bbl::ir::box_engine(bbl::SplatMeshHandle{info.picked_index}); default: return bbl::ir::Value(bbl::js::Null{}); } }(${info})`,
+    /** A pick's `pickedMesh` as a program value (`bbl::ir::picked_node`). */
+    pickedNode: (info: string): string => `bbl::ir::picked_node(${info})`,
     /**
      * A pick's `ray` as a program value: the pin's `{ origin, direction,
      * length }` a detailed pick made, null for a basic one
@@ -6215,7 +6210,7 @@ export const PHYSICS_PRIVATE_OPERATIONS: Readonly<
         ],
         required: 3,
         spell: (_engine, [world, body, index]) =>
-            `[&](const auto& world, const auto& body, double index) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) throw bbl::js::NamedError("TypeError", "Cannot read properties of undefined (reading 'instance')"); const auto native = ${PHYSICS_PRIVATE.thinCall("instance", "world", "body", "index")}; return native ? bbl::ir::box_engine(*native) : bbl::ir::Value(); }(${world}, ${body}, ${index})`,
+            `[&](const auto& world, const auto& body, double index) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) throw bbl::js::NamedError("TypeError", "Cannot read properties of undefined (reading 'instance')"); const auto native = ${PHYSICS_PRIVATE.thinCall("instance", "world", "body", "index")}; if (!native) return bbl::ir::Value(); return bbl::ir::box_engine(*native); }(${world}, ${body}, ${index})`,
         value: true,
         synchronous: true,
     },

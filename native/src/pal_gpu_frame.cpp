@@ -12,6 +12,8 @@
 
 #include <bblite/pal_texture_texels.hpp>
 
+#include <iostream>
+
 #if BBLITE_SOURCE_PROFILE
 #include <bblite/source_profile.hpp>
 #endif

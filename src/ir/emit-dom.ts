@@ -450,7 +450,7 @@ export function uiElementRead(
         if (!realm && isCanvasDataset(object))
             refuseDom(node, "A canvas's dataset is not spelled yet.");
         return {
-            cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; return found.has_value() ? bbl::ir::Value(std::move(found.value())) : bbl::ir::Value(); }()`,
+            cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; if (!found.has_value()) return bbl::ir::Value(); return bbl::ir::Value(*found); }()`,
         };
     }
     // A reflected string attribute, its content attribute's value, as the

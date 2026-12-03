@@ -2,7 +2,6 @@
 
 #include <cstdio>
 #include <cstdlib>
-#include <iostream>
 #include <string>
 
 namespace bbl::pal {
@@ -53,9 +52,9 @@ inline constexpr CaptureOutputVariables capture_output_variables{};
 inline void end_capture_run_on_uncaught_error() noexcept {
     if (!capture_run())
         return;
-    // Without the teardown a window or a pending task could hold up.
-    std::cerr.flush();
-    std::fflush(stdout);
+    // Without the teardown a window or a pending task could hold up; the
+    // standard streams write through C's (`sync_with_stdio`).
+    std::fflush(nullptr);
     std::_Exit(1);
 }
 

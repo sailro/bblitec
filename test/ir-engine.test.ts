@@ -1407,7 +1407,7 @@ main().catch(console.error);
     // reads the count the frame's call raised.
     assert.match(
         cpp,
-        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*bbl::ir::tuple_number\(\3, 0\)/,
+        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value& (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*bbl::ir::tuple_number\(\3, 0\)/,
     );
 });
 
@@ -6260,7 +6260,7 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     // One bake per row, chosen by the row's operation; no solid reaches the run.
     assert.match(
         cpp,
-        /bbl::ir::get\(\w+, "op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) \? bbl::ir::engine_array\(/,
+        /bbl::ir::get\(\w+, "op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) return bbl::ir::engine_array\(/,
     );
     assert.match(cpp, /"csg-subtract/);
     assert.match(cpp, /"csg-union/);
@@ -7615,7 +7615,7 @@ main().catch(console.error);
     );
     assert.match(
         sourced.cpp,
-        /bbl::ir::truthy\(\[&\]\(const auto& owner\) \{ return bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\) \? bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\) : bbl::ir::Value\(\); \}\(\w+\)\)/,
+        /bbl::ir::truthy\(\[&\]\(const auto& owner\) -> bbl::ir::Value \{ if \(!\(bbl::material_texture_present\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\)\) return bbl::ir::Value\(\); return bbl::ir::box_engine\(bbl::material_source_texture\(\w+, owner, bbl::MaterialTextureSlot::base_color\)\); \}\(\w+\)\)/,
     );
     assert.match(
         sourced.cpp,
@@ -10957,7 +10957,7 @@ main().catch(console.error);
     for (const pattern of [
         /bbl::set_light_rotation_quaternion\(\w+, \w+, bbl::Vec4\{/,
         // The chosen array bound once, read channel by channel.
-        /const bbl::ir::Value (pbr_props_\d+_baseColorFactor_value) = \(l\d+_tinted \? [^;]*\); const double pbr_props_\d+_baseColorFactor_0 = bbl::ir::to_number\(bbl::ir::element\(\1, 0\.0\)\);/,
+        /const bbl::ir::Value (pbr_props_\d+_baseColorFactor_value) = \[&\]\(\) -> bbl::ir::Value \{ if \(l\d+_tinted\) return [^;]*; return [^;]*; \}\(\); const double pbr_props_\d+_baseColorFactor_0 = bbl::ir::to_number\(bbl::ir::element\(\1, 0\.0\)\);/,
         // A metallic factor the run chooses, bound from its field.
         /const double (pbr_props_\d+_metallicFactor) = [^;]*;[^\n]*static_cast<float>\(\1\)/,
     ])
@@ -11160,7 +11160,7 @@ main().catch(console.error);
     // the scene the field declares, which would throw.
     assert.match(
         cpp,
-        /-> bbl::ir::Value \{ const bbl::ir::Value t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set\([^;]*"scene", \1, [^;]*\); return \1; \}/,
+        /-> bbl::ir::Value \{ const bbl::ir::Value& t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set\([^;]*"scene", \1, [^;]*\); return \1; \}/,
     );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
@@ -16299,10 +16299,7 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
         { fileName: "pick-mesh.ts" },
     );
     // The pick's node as the engine object it is, and its ray, null for a basic pick.
-    assert.match(
-        cpp,
-        /case bbl::PickedNodeKind::mesh: return bbl::ir::box_engine\(bbl::picked_mesh\(info\)\);/,
-    );
+    assert.match(cpp, /bbl::ir::picked_node\(/);
     assert.match(
         cpp,
         /if \(!info\.ray\) return bbl::ir::Value\(bbl::js::Null\{\}\);/,
