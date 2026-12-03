@@ -9050,9 +9050,13 @@ void add_material_plugin_file_texture(Engine& engine, MaterialHandle material,
 inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
                                         const StoredTexture& texture, std::string texture_name,
                                         std::string sampler_name) {
-    // Generation refuses a render target's texture it knows of; one held as
-    // data (its facade) refuses here.
-    if (stored_render_texture(texture))
+    // A PBR material's plugin bindings sample a render target's texture at
+    // draw time (`pinned_resource_for`); a Standard material's bind texels
+    // of their own only. Generation refuses a render target's texture it
+    // knows of; one held as data (its facade) refuses here.
+    if (stored_render_texture(texture) &&
+        (material.value >= engine.materials.size() ||
+         material_family_bit(handle_at(engine.materials, material)) != material_family_pbr))
         throw std::runtime_error("MaterialPlugin texture " + texture_name +
                                  " binds a texture of its own texels; a render target's "
                                  "texture does not bind there.");

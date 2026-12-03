@@ -610,8 +610,8 @@ function uiRows(): [string, Speller][] {
     /**
      * `append`, or `replaceChildren` (`replace`): the parent once, its
      * children removed first where it replaces them, then its new nodes in
-     * order. Spread nodes come as one array of values: each a string, a
-     * text node's, or an element, unboxed checked.
+     * order. Spread nodes come as one array of values: each, as a node held
+     * as a value, a string, a text node's, or an element, unboxed checked.
      */
     const appendNodes =
         (replace: boolean): Speller =>
@@ -625,9 +625,11 @@ function uiRows(): [string, Speller][] {
             const cleared = replace
                 ? `static_cast<void>(${uiReplaceChildrenCpp(native, "parent")}); `
                 : "";
+            // A value `node`: a string's text, else an element.
+            const appendValue = `if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')});`;
             if (call.arguments.some((argument) => argument.spread))
                 return {
-                    cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { if (const auto* text = node.get_if<std::string>()) ${uiAppendTextCpp(native, "parent", "*text")}; else static_cast<void>(${uiAppendChildCpp(native, "parent", 'bbl::ir::unbox_engine<bbl::UiElementHandle>(node, "a DOM node")')}); } }(${parent})`,
+                    cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}for (const auto& node : ${spelling.array(call.arguments)}) { ${appendValue} } }(${parent})`,
                     held: "void",
                 };
             const nodes = plainArguments(
@@ -637,15 +639,17 @@ function uiRows(): [string, Speller][] {
                 Number.POSITIVE_INFINITY,
             ).map((node) =>
                 node.held === "string"
-                    ? uiAppendTextCpp(native, "parent", node.cpp)
-                    : uiAppendChildCpp(
-                          native,
-                          "parent",
-                          element(node, spelling, "An appended node"),
-                      ),
+                    ? `static_cast<void>(${uiAppendTextCpp(native, "parent", node.cpp)});`
+                    : node.held === "value"
+                      ? `{ const bbl::ir::Value& node = ${node.cpp}; ${appendValue} }`
+                      : `static_cast<void>(${uiAppendChildCpp(
+                            native,
+                            "parent",
+                            element(node, spelling, "An appended node"),
+                        )});`,
             );
             return {
-                cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}${nodes.map((node) => `static_cast<void>(${node});`).join(" ")} }(${parent})`,
+                cpp: `[&](const bbl::UiElementHandle parent) { ${cleared}${nodes.join(" ")} }(${parent})`,
                 held: "void",
             };
         };
@@ -1062,15 +1066,17 @@ function uiRows(): [string, Speller][] {
             },
         ],
         // The canvas the engine draws to takes keyboard focus natively; a
-        // retained UI element through the UI's focus (`focusVisible` not
-        // spelled yet).
+        // retained UI element, a realm application's canvas included,
+        // through the UI's focus (`focusVisible` not spelled yet), as the
+        // entry compiler focuses it.
         [
             "HTMLOrSVGElement.prototype.focus",
             (call, spelling) => {
                 plainArguments(call, spelling, 0, 0);
                 return {
                     cpp:
-                        spelling.receiverInterface() === "HTMLCanvasElement"
+                        spelling.receiverInterface() === "HTMLCanvasElement" &&
+                        !spelling.realm()
                             ? canvasFocusCpp(engine(spelling))
                             : uiFocusCpp(
                                   engine(spelling),

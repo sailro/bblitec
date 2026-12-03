@@ -135,8 +135,7 @@ import {
  *   so is the canvas itself, and the timings
  *   (`performance.now()`), once nothing else reads them. A realm
  *   program's canvas is the window document's primary canvas instead:
- *   `createEngine` keeps it, and so do its `dataset` writes where the
- *   program reads its dataset back, and its ready gate. Outside a
+ *   `createEngine` keeps it, and so do its `dataset` writes. Outside a
  *   realm, the canvas an engine operation takes as its surface, and a
  *   parameter every call site passes it to, is the surface itself
  *   (`EngineFacts.surfaceCanvases`): the parameter and its arguments go,
@@ -2144,6 +2143,7 @@ function recordLocalInitializers(program: IrProgram): void {
     // `Object.assign` of a source other than an object literal may write
     // any name: no field is unchanged then.
     let assignsAny = false;
+    const assignedSources: IrLocal[] = [];
     const count = <K>(counts: Map<K, number>, key: K) =>
         counts.set(key, (counts.get(key) ?? 0) + 1);
     const calls: (IrExpression & { kind: "call" })[] = [];
@@ -2174,6 +2174,8 @@ function recordLocalInitializers(program: IrProgram): void {
                 )
                     for (const source of expression.arguments.slice(1)) {
                         const object = unview(source.value);
+                        if (!source.spread && object.kind === "local")
+                            assignedSources.push(object.local);
                         if (source.spread || object.kind !== "object")
                             assignsAny = true;
                         else
@@ -2397,6 +2399,22 @@ function recordLocalInitializers(program: IrProgram): void {
             count(literalReads, local);
             count(operandReads, local);
         }
+    // `Object.assign` copies its sources' fields, leaving them as they
+    // are: an object literal of primitives, of which the target aliases
+    // nothing, is read so.
+    for (const local of assignedSources) {
+        const initializer = localInitializers.get(local);
+        const literal = initializer && unview(initializer);
+        if (
+            literal?.kind === "object" &&
+            literal.fields.every(
+                (field) =>
+                    !field ||
+                    holdsOnly(field.type, ["number", "string", "boolean"]),
+            )
+        )
+            count(literalReads, local);
+    }
     for (const local of unchangingReads.keys())
         if (unchangedRead(local)) unchangedLocals.add(local);
     // The greatest set of locals whose every read reads a literal of them
@@ -4302,7 +4320,9 @@ function unrollLiteralMap(program: IrProgram): boolean {
  * - A call that is a statement or a declaration's value, of a helper
  *   passing or returning a record of engine objects (`holdsEngineRecord`)
  *   or loading a texture whose URL a parameter names
- *   (`preparesFromParameters`):
+ *   (`preparesFromParameters`), or copying a parameter onto an object
+ *   (`assignsParameter`, whose calls inside a statement are declared
+ *   first, `hoistCalls`):
  *   each argument a fresh local of the caller declared at its parameter's
  *   place in order (of the argument's type where nothing reassigns it),
  *   or, for a local of the caller both leave unreassigned, that local,
@@ -4320,6 +4340,7 @@ function unrollLiteralMap(program: IrProgram): boolean {
  */
 function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
     let nextId = freshLocalId(program);
+    const reads = definesAccessors(program);
     const inlined: { call: IrExpression; from: IrFunction }[] = [];
     for (let pass = 0, grew = true; grew && pass < MAX_INLINE_PASSES; pass++) {
         grew = false;
@@ -4353,7 +4374,9 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             return helper &&
                 helper !== caller &&
                 (helper.async ? awaited : !awaited) &&
-                (sites.get(helper) ?? 0) > 1 &&
+                // A copying helper's last call too: its argument is the
+                // literal its stores spell.
+                ((sites.get(helper) ?? 0) > 1 || assignsParameter(helper)) &&
                 call?.kind === "call" &&
                 passesEach(call, helper) &&
                 inlinedHelper(
@@ -4383,8 +4406,13 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
         const records = (type: ts.Type) => holdsEngineRecord(type, checker);
         const engineObject = (type: ts.Type) =>
             engineHandleKind(checker.getNonNullableType(type)) !== undefined;
-        // A helper a statement's call inlines: one carrying records, or
-        // preparing an operation's argument from a parameter.
+        // A helper a statement's call inlines: one carrying records,
+        // preparing an operation's argument from a parameter, or copying a
+        // parameter onto an object (`assignsParameter`).
+        const assigning = (call: IrExpression | undefined): boolean =>
+            call?.kind === "call" &&
+            call.callee.kind === "function" &&
+            assignsParameter(call.callee.function);
         const statementHelper = (
             call: IrExpression | undefined,
             caller: IrFunction,
@@ -4393,11 +4421,22 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             helperOf(call, caller, records, awaited) ??
             (call?.kind === "call" &&
             call.callee.kind === "function" &&
-            preparesFromParameters(call.callee.function)
+            (preparesFromParameters(call.callee.function) || assigning(call))
                 ? helperOf(call, caller, () => true, awaited)
                 : undefined);
         let running: Set<IrFunction> | undefined;
         for (const fn of program.functions) {
+            // A copying helper's call inside a statement, its own
+            // declaration first, which the statement then reads.
+            const hoisted = hoistCalls(
+                fn,
+                (call) =>
+                    assigning(call) &&
+                    statementHelper(call, fn, false) !== undefined,
+                () => nextId++,
+                reads,
+            );
+            if (hoisted) grew = true;
             rewriteBlocks(fn.body, (statement) => {
                 // An array literal, or an awaited `Promise.all` of one, one
                 // of whose elements such a call is: each element a
@@ -4750,6 +4789,133 @@ function preparesFromParameters(fn: IrFunction): boolean {
 }
 
 /**
+ * Whether a helper copies one of its parameters onto an object
+ * (`Object.assign(node, props)`, an element builder's properties): each
+ * call's are then its own argument's, an object literal whose stores
+ * emission spells one by one (`engineObjectAssign`), once the call is
+ * inlined.
+ */
+function assignsParameter(fn: IrFunction): boolean {
+    const parameters = new Set(fn.parameters.map(({ local }) => local));
+    let assigns = false;
+    walkFunction(fn, (expression) => {
+        if (
+            expression.kind !== "call" ||
+            expression.callee.kind !== "intrinsic" ||
+            expression.callee.name !== "Object.assign"
+        )
+            return;
+        const source = expression.arguments[1];
+        const read =
+            source && !source.spread ? unview(source.value) : undefined;
+        if (read?.kind === "local" && parameters.has(read.local))
+            assigns = true;
+    });
+    return assigns;
+}
+
+/**
+ * Each call `hoists` answers for inside a statement of `fn` (an argument,
+ * an array element, an object field, the value returned) declared by a
+ * fresh local just before the statement, which reads the local instead, as
+ * long as nothing the statement evaluates before the call runs code: the
+ * calls keep their run order. Whether one was.
+ */
+function hoistCalls(
+    fn: IrFunction,
+    hoists: (call: IrExpression) => boolean,
+    nextId: () => number,
+    reads: boolean,
+): boolean {
+    let any = false;
+    rewriteBlocks(fn.body, (statement) => {
+        const declared: IrStatement[] = [];
+        // Once a part the statement evaluates runs code, a later call
+        // moved before the statement would run before it.
+        let ordered = true;
+        const visit = (value: IrExpression): IrExpression => {
+            if (ordered && hoists(unview(value))) {
+                const local: IrLocal = {
+                    id: nextId(),
+                    name: "element",
+                    type: value.type,
+                    declaration: value.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                declared.push({ kind: "declare", local, initializer: value });
+                return {
+                    node: value.node,
+                    type: value.type,
+                    kind: "local",
+                    local,
+                };
+            }
+            if (value.kind === "call") {
+                const callee = value.callee;
+                if (
+                    "receiver" in callee &&
+                    callee.receiver &&
+                    hasEffects(callee.receiver, reads)
+                )
+                    ordered = false;
+                const args = value.arguments.map((argument) => ({
+                    ...argument,
+                    value: visit(argument.value),
+                }));
+                // The call runs after its arguments, before what follows.
+                ordered = false;
+                return args.some(
+                    (argument, index) =>
+                        argument.value !== value.arguments[index]!.value,
+                )
+                    ? { ...value, arguments: args }
+                    : value;
+            }
+            if (value.kind === "array") {
+                const elements = value.elements.map((element) => ({
+                    ...element,
+                    value: visit(element.value),
+                }));
+                return elements.some(
+                    (element, index) =>
+                        element.value !== value.elements[index]!.value,
+                )
+                    ? { ...value, elements }
+                    : value;
+            }
+            if (value.kind === "object") {
+                const fields = value.fields.map(visit);
+                return fields.some(
+                    (field, index) => field !== value.fields[index],
+                )
+                    ? { ...value, fields }
+                    : value;
+            }
+            if (hasEffects(value, reads)) ordered = false;
+            return value;
+        };
+        // A statement that is the call itself is inlined where it is.
+        const top = (value: IrExpression): IrExpression =>
+            hoists(unview(value)) ? value : visit(value);
+        const rewritten: IrStatement | undefined =
+            statement.kind === "expression"
+                ? { ...statement, value: top(statement.value) }
+                : statement.kind === "declare" && statement.initializer
+                  ? { ...statement, initializer: top(statement.initializer) }
+                  : statement.kind === "return" && statement.value
+                    ? { ...statement, value: visit(statement.value) }
+                    : undefined;
+        if (!rewritten || declared.length === 0) return undefined;
+        any = true;
+        return [...declared, rewritten];
+    });
+    return any;
+}
+
+/**
  * Whether a type is a record (no engine object itself, no array) with a
  * property holding an engine object, or a dictionary of them
  * (`Record<string, Texture2D>`).
@@ -5029,6 +5195,8 @@ function ownedStatements(
         const inner = list(body.statements);
         return inner && { statements: inner };
     };
+    // The moved loops a statement is in.
+    let loops = 0;
     const statement = (each: IrStatement): IrStatement | undefined => {
         switch (each.kind) {
             case "expression":
@@ -5046,6 +5214,24 @@ function ownedStatements(
                 const body = block(each.body);
                 return body && { kind: "block", body };
             }
+            // A loop moves whole: its breaks and continues its own.
+            case "for-of": {
+                if (each.label) return undefined;
+                loops++;
+                const body = block(each.body);
+                loops--;
+                return body
+                    ? {
+                          ...each,
+                          local: local(each.local),
+                          iterable: rewrite.expression(each.iterable),
+                          body,
+                      }
+                    : undefined;
+            }
+            case "break":
+            case "continue":
+                return loops > 0 && !each.label ? each : undefined;
             case "if": {
                 const then = block(each.then);
                 const otherwise = each.otherwise && block(each.otherwise);
@@ -8703,8 +8889,9 @@ function readsCanvasDataset(
  * erased where its values are instrumentation, and, as the entry compiler
  * erases write-only dataset instrumentation (`erasesByContract`), wherever
  * the program reads no member of a canvas's dataset back (`datasetRead`).
- * A realm's document keeps a dataset the program reads back, and the
- * ready gate its capture waits for (`writesCanvasReady`).
+ * A realm's document keeps its canvas's dataset whole, as the entry
+ * compiler's window application does: the ready gate its capture waits for
+ * (`writesCanvasReady`) and the state a capture settles on.
  */
 function isInstrumentationWrite(
     value: IrExpression,
@@ -8712,14 +8899,7 @@ function isInstrumentationWrite(
     datasetRead: boolean,
     realm: boolean,
 ): boolean {
-    if (
-        realm &&
-        (datasetRead ||
-            canvasDatasetWrites(value, canvases).some((key) =>
-                opensCanvasReadyGate("canvas", key),
-            ))
-    )
-        return false;
+    if (realm) return false;
     const erasable = (written: IrExpression): boolean =>
         !datasetRead || isInstrumentation(written);
     if (

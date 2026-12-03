@@ -2,9 +2,9 @@
 
 // The engine's answers to the IR program's dynamic reads of engine objects
 // (`EngineObjectReads`): a scene node's `children`, `_gpu`, `material`,
-// `skeleton` and `name`, and the `in` tests of all but `skeleton`, as the
-// pin's objects carry them, a loaded punctual light's included. The first read that hands scene nodes to the
-// program (`asset_entities`, `scene_node_children_value`) installs them; any
+// `skeleton`, `name` and transform lanes, and the `in` tests of all but
+// `skeleton`, as the pin's objects carry them, a loaded punctual light's
+// included. The program's engine installs them where it is created; any
 // other key, or another engine object, stays `Unsupported`. Engine records
 // the pin holds as plain objects (`vat_clips`) are made here too, and the
 // record a texture's UV transform properties write (`texture_uv_record`).
@@ -15,6 +15,7 @@
 
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/has_image_decoder.hpp>
+#include <bblite/features/scene_node_transforms.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/pal_texture_texels.hpp>
@@ -278,10 +279,76 @@ struct MeshSkeleton {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(mesh); }
 };
 
+#if BBLITE_SCENE_NODE_TRANSFORMS
+namespace detail {
+/** A lane's component `axis` (`x`, `y`, `z`, then a quaternion's `w`), as a number. */
+template <typename Lane> [[nodiscard]] double lane_component(const Lane& lane, std::size_t axis) {
+    if constexpr (requires { lane.w; })
+        if (axis == 3)
+            return static_cast<double>(lane.w);
+    return static_cast<double>(axis == 0 ? lane.x : axis == 1 ? lane.y : lane.z);
+}
+
+/**
+ * The program's object for a node's lane: its components (`x`, `y`, `z`, a quaternion's
+ * `w`) accessors reading the lane through `Read` and writing it through `Write`.
+ */
+template <auto Read, auto Write>
+[[nodiscard]] Value lane_object(Engine& engine, const SceneNodeHandle& node) {
+    using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
+    using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
+    using Environment = std::tuple<Engine*, SceneNodeHandle, std::size_t>;
+    constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
+    constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
+    Value lane = make_literal();
+    for (std::size_t axis = 0; axis < count; ++axis)
+        define_accessor(lane, axes[axis],
+                        Value(Function(js::make_closure(
+                            Environment{&engine, node, axis},
+                            [](auto& environment, Value, Array<Value>) -> Value {
+                                const auto& [owner, at, index] = environment;
+                                return Value(lane_component(Read(*owner, at), index));
+                            }))),
+                        Value(Function(js::make_closure(
+                            Environment{&engine, node, axis},
+                            [](auto& environment, Value, Array<Value> arguments) -> Value {
+                                const auto& [owner, at, index] = environment;
+                                Write(*owner, at, index,
+                                      static_cast<Component>(to_number(argument(arguments, 0))));
+                                return Value();
+                            }))));
+    return lane;
+}
+} // namespace detail
+
+/**
+ * A scene node's lane `key` read whole (`const q = node.rotationQuaternion`): the program's
+ * object whose components read and write the node's own lane through its generated helpers
+ * (`scene:node-transforms`), as the pin hands out the node's own vector; none for another key.
+ */
+[[nodiscard]] inline std::optional<Value>
+scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view key) {
+    if (key == "position")
+        return detail::lane_object<&scene_node_position, &set_scene_node_position_component>(engine,
+                                                                                             node);
+    if (key == "rotation")
+        return detail::lane_object<&scene_node_rotation, &set_scene_node_rotation_component>(engine,
+                                                                                             node);
+    if (key == "rotationQuaternion")
+        return detail::lane_object<&scene_node_rotation_quaternion,
+                                   &set_scene_node_rotation_quaternion_component>(engine, node);
+    if (key == "scaling")
+        return detail::lane_object<&scene_node_scaling, &set_scene_node_scaling_component>(engine,
+                                                                                           node);
+    return std::nullopt;
+}
+#endif
+
 namespace detail {
 
 [[nodiscard]] inline Engine*& reads_engine() {
-    static Engine* engine = nullptr;
+    // Each realm's thread runs its own engine.
+    static thread_local Engine* engine = nullptr;
     return engine;
 }
 
@@ -360,8 +427,13 @@ namespace detail {
     if (!engine || !node)
         return std::nullopt;
     const auto* mesh = std::get_if<MeshHandle>(&*node);
+#if BBLITE_SCENE_NODE_TRANSFORMS
+    // The traversal the node helpers generate (`scene:node-hierarchy`).
     if (key == "children")
         return scene_node_children_array(*engine, *node);
+    if (auto lane = scene_node_lane(*engine, *node, key))
+        return lane;
+#endif
     if (key == "_gpu")
         return mesh ? box_engine(MeshGpu{*mesh}) : Value();
     if (key == "material")
@@ -415,8 +487,9 @@ namespace detail {
 /**
  * Installs the engine's answers to the dynamic reads of the engine objects
  * the program holds as values (scene nodes, loaded lights, thin-instance
- * pools), where a read hands scene nodes: the scene-node reads use the
- * node helpers only a program reaching those reads generates.
+ * pools), where the program creates its engine; a node's children and lanes
+ * are answered where the program generates the node helpers
+ * (`BBLITE_SCENE_NODE_TRANSFORMS`).
  */
 inline void install_engine_object_reads(Engine& engine) {
     detail::reads_engine() = &engine;
@@ -426,11 +499,9 @@ inline void install_engine_object_reads(Engine& engine) {
 /**
  * A glTF container's `entities`, as the program's array: its synthetic root,
  * then each punctual light the loader appended, in node order
- * (load-gltf.ts, gltf-feature-lights-punctual.ts). It installs the engine's
- * reads of the scene nodes the program reaches from it.
+ * (load-gltf.ts, gltf-feature-lights-punctual.ts).
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
-    install_engine_object_reads(engine);
     Array<Value> entities{box_engine(asset)};
     for (const LightHandle light : engine.assets.at(asset.value).lights)
         entities.push_back(box_engine(light));
@@ -501,49 +572,6 @@ struct TextureUvRecord {
     throw Unsupported("A walked mesh material store on a scene node that is no mesh.");
 }
 
-namespace detail {
-/** A lane's component `axis` (`x`, `y`, `z`, then a quaternion's `w`), as a number. */
-template <typename Lane> [[nodiscard]] double lane_component(const Lane& lane, std::size_t axis) {
-    if constexpr (requires { lane.w; })
-        if (axis == 3)
-            return static_cast<double>(lane.w);
-    return static_cast<double>(axis == 0 ? lane.x : axis == 1 ? lane.y : lane.z);
-}
-} // namespace detail
-
-/**
- * A scene node's lane read whole (`const q = node.rotationQuaternion`): the program's object whose
- * components (`x`, `y`, `z`, a quaternion's `w`) are accessors reading the node's lane through
- * `Read` and writing it through `Write`, its generated helpers (`scene:node-transforms`), as the
- * pin hands out the node's own vector.
- */
-template <auto Read, auto Write>
-[[nodiscard]] Value scene_node_lane(Engine& engine, const SceneNodeHandle& node) {
-    using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
-    using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
-    using Environment = std::tuple<Engine*, SceneNodeHandle, std::size_t>;
-    constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
-    constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
-    Value lane = make_literal();
-    for (std::size_t axis = 0; axis < count; ++axis)
-        define_accessor(lane, axes[axis],
-                        Value(Function(js::make_closure(
-                            Environment{&engine, node, axis},
-                            [](auto& environment, Value, Array<Value>) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                return Value(detail::lane_component(Read(*owner, at), index));
-                            }))),
-                        Value(Function(js::make_closure(
-                            Environment{&engine, node, axis},
-                            [](auto& environment, Value, Array<Value> arguments) -> Value {
-                                const auto& [owner, at, index] = environment;
-                                Write(*owner, at, index,
-                                      static_cast<Component>(to_number(argument(arguments, 0))));
-                                return Value();
-                            }))));
-    return lane;
-}
-
 /** A scene node's name read off its handle (`scene_node_name`). */
 [[nodiscard]] inline Value scene_node_name_value(Engine& engine, const SceneNodeHandle& node) {
     if (auto name = detail::scene_node_name(engine, node))
@@ -552,11 +580,9 @@ template <auto Read, auto Write>
 }
 
 /**
- * A scene node's `children` read off its handle, as the program's array; it
- * installs the engine's reads of the nodes it hands, as `asset_entities`.
+ * A scene node's `children` read off its handle, as the program's array.
  */
 [[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
-    install_engine_object_reads(engine);
     return detail::scene_node_children_array(engine, node);
 }
 

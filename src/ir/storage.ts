@@ -1206,6 +1206,19 @@ export function representationOf(
     type: ts.Type,
     bakedVideos = false,
 ): IrRepresentation {
+    // A generic type (`HTMLElementTagNameMap[K]`) is held as its constraint
+    // is where that is an engine object, an element of whichever tag.
+    if (
+        type.flags &
+        (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)
+    ) {
+        const constraint = checker.getBaseConstraintOfType(type);
+        const held =
+            constraint && constraint !== type
+                ? representationOf(checker, constraint, bakedVideos)
+                : undefined;
+        if (held?.kind === "handle") return held;
+    }
     let hasNull = false;
     let hasUndefined = false;
     const present: ts.Type[] = [];

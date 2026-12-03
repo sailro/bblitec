@@ -514,6 +514,8 @@ interface SpelledPlace {
     readonly read: string;
     readonly write: (value: string) => string;
     readonly held: Held;
+    /** Whether `read` is the C++ lvalue `write` assigns. */
+    readonly lvalue: boolean;
 }
 
 const indentUnit = "    ";
@@ -685,6 +687,8 @@ class ProgramEmitter {
     private readonly functionNames = new Map<IrFunction, string>();
     private readonly constructorNames = new Map<IrClass, string>();
     private readonly constructors = new Set<IrFunction>();
+    /** The locals declared holding a closure nothing replaces: their closure's function. */
+    private readonly closureLocals = new Map<IrLocal, IrFunction>();
     /** The top level's own locals and the classes' statics, at namespace scope. */
     private readonly globals = new Set<IrLocal>();
     /** The classes' statics: globals no declaration initializes. */
@@ -3146,7 +3150,9 @@ class ProgramEmitter {
                 );
             this.engineDeclared = true;
             this.engineBlock = this.openBlocks.at(-1);
-            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
+            // The engine answers the dynamic reads of the engine objects the
+            // program holds as values (`install_engine_object_reads`).
+            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name}); bbl::ir::install_engine_object_reads(*${storedEngine});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -3565,6 +3571,8 @@ class ProgramEmitter {
                 // its call's type says.
                 const created =
                     statement.initializer && unview(statement.initializer);
+                if (created?.kind === "closure" && !local.reassigned)
+                    this.closureLocals.set(local, created.function);
                 const creation =
                     local === this.engineProgram?.facts.engineLocal &&
                     created?.kind === "await"
@@ -4827,6 +4835,7 @@ class ProgramEmitter {
                     read: name,
                     write: (value) => `${name} = ${value};`,
                     held: this.localHeld(target.local),
+                    lvalue: true,
                 };
             }
             case "property": {
@@ -4852,6 +4861,7 @@ class ProgramEmitter {
                         write: (value) =>
                             `${windowLocationStoreCpp(member, value, location.href)};`,
                         held: "string",
+                        lvalue: false,
                     };
                 }
                 if (library.kind === "global")
@@ -4871,6 +4881,7 @@ class ProgramEmitter {
                         read: name,
                         write: (value) => `${name} = ${value};`,
                         held: this.localHeld(field),
+                        lvalue: true,
                     };
                 }
                 this.dynamicReceiver(target.object, "A property store", node);
@@ -4885,6 +4896,7 @@ class ProgramEmitter {
                     write: (value) =>
                         this.propertyWrite(holder, target.name, value, scope),
                     held: "value",
+                    lvalue: false,
                 };
             }
             case "private": {
@@ -4918,6 +4930,7 @@ class ProgramEmitter {
                     read: this.privateRead(holder, name, scope, node).cpp,
                     write,
                     held: "value",
+                    lvalue: false,
                 };
             }
             case "element": {
@@ -4936,6 +4949,7 @@ class ProgramEmitter {
                     write: (value) =>
                         `bbl::ir::set_element(${holder}, ${key}, ${value}${scope.strictness});`,
                     held: "value",
+                    lvalue: false,
                 };
             }
         }
@@ -4985,6 +4999,7 @@ class ProgramEmitter {
         if (operator === undefined) {
             const value = this.spell(expression.value, scope);
             if (
+                place.lvalue &&
                 place.prelude.length === 0 &&
                 value.held === place.held &&
                 value.held === kind
@@ -6181,13 +6196,30 @@ class ProgramEmitter {
                     node,
                 );
             }
-            case "value":
+            case "value": {
+                // A local the function declares holding a closure it never
+                // replaces: that closure's definition, called directly.
+                const local = unview(callee.value);
+                const closure =
+                    local.kind === "local" &&
+                    local.local.function === scope.function
+                        ? this.closureLocals.get(local.local)
+                        : undefined;
+                if (closure)
+                    return this.call(
+                        {
+                            ...expression,
+                            callee: { kind: "function", function: closure },
+                        },
+                        scope,
+                    );
                 return this.valueCall(
                     this.operand(callee.value, scope),
                     expression.arguments,
                     scope,
                     node,
                 );
+            }
             case "intrinsic": {
                 const engineName = engineCallName(expression);
                 if (engineName !== undefined)
@@ -6435,6 +6467,15 @@ class ProgramEmitter {
                 operands,
                 array,
             );
+        const direct = this.classMethodCall(
+            receiver,
+            receiverExpression,
+            name,
+            args,
+            scope,
+            node,
+        );
+        if (direct) return direct;
         const cache = this.cache("MethodCache");
         return this.sequenced(
             [
@@ -6450,6 +6491,61 @@ class ProgramEmitter {
                 held: "value",
             }),
         );
+    }
+
+    /**
+     * `receiver.name(...)` on an instance of a program class (its static
+     * type) whose `name` is a method taking each argument as passed: its
+     * typed body called with the arguments as they are where the site's
+     * cache finds that method (`calls_method`), else `call_method`'s
+     * boxed call, as an override or an own property of the receiver
+     * answers. Undefined for another call.
+     */
+    private classMethodCall(
+        receiver: Operand,
+        receiverExpression: IrExpression,
+        name: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled | undefined {
+        const declarations =
+            receiverExpression.type.getSymbol()?.getDeclarations() ?? [];
+        const cls = this.program.classes.find((candidate) =>
+            declarations.includes(candidate.declaration),
+        );
+        const method = cls && classMethod(cls, name);
+        if (
+            !method ||
+            args.length !== method.parameters.length ||
+            args.some((argument) => argument.spread) ||
+            method.parameters.some((parameter) => parameter.rest) ||
+            this.cellCaptures(method).length > 0
+        )
+            return undefined;
+        const { operands, spell } = this.callArguments(
+            method.parameters,
+            args,
+            scope,
+            node,
+        );
+        if (
+            operands.length !== args.length ||
+            operands.some((operand) => operand.effects)
+        )
+            return undefined;
+        const values = spell(operands.map((operand) => operand.cpp));
+        const key = stringLiteral(name);
+        const cache = this.cache("MethodCache");
+        const fn = this.functionNames.get(method)!;
+        const result = held(this.resultRepresentation(method));
+        const boxed = operands.map((operand) =>
+            this.convert(operand.cpp, operand.held, "value", node),
+        );
+        return {
+            cpp: `[&](const bbl::ir::Value& object) -> bbl::ir::Value { if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)) return ${this.convert(`${fn}(${["object", ...values].join(", ")})`, result, "value", node)}; return bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${boxed.join(", ")}}); }(bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key}))`,
+            held: "value",
+        };
     }
 
     /**

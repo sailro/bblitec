@@ -40,6 +40,10 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_SCREENSHOT_CAPTURE", anyOf: ["engine:screenshot"] },
     { macro: "BBLITE_GPU_RETIREMENT", anyOf: ["engine:gpu-retirement"] },
     { macro: "BBLITE_THIN_INSTANCES", anyOf: ["mesh:thin-instances"] },
+    {
+        macro: "BBLITE_SCENE_NODE_TRANSFORMS",
+        anyOf: ["scene:node-transforms", "scene:node-hierarchy"],
+    },
     { macro: "BBLITE_MESH_OPACITY", anyOf: ["mesh:opacity"] },
     { macro: "BBLITE_SOURCE_PROFILE", anyOf: ["profile:source"] },
     { macro: "BBLITE_COMPUTE_TEXTURES", anyOf: ["compute:storage-texture"] },

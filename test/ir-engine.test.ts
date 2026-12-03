@@ -495,7 +495,7 @@ main().catch(console.error);
     for (const expected of [
         "bbl::StoredEngine stored_engine;",
         // The function creating the engine owns it; the others reach it stored.
-        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine);',
+        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); bbl::ir::install_engine_object_reads(*stored_engine);',
         "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
         "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
         "static_cast<void>(bbl::start_engine(l2_engine));",
@@ -5421,7 +5421,7 @@ main().catch(console.error);
     );
 });
 
-test("erases a realm program's canvas dataset writes it never reads back, its ready gate kept", () => {
+test("keeps a realm program's canvas dataset writes, read back or not, as the entry compiler's window application does", () => {
     const source = (
         read: string,
     ) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, onBeforeRender, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
@@ -5445,20 +5445,14 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    const erased = compileIrSource(source(""), {
-        fileName: "realm-dataset.ts",
-    }).cpp;
-    assert.doesNotMatch(
-        erased,
-        /timingOn|timing-on|get_render_task_gpu_timings/,
-    );
-    assert.match(erased, /ready/);
-    // Read back, the realm's dataset keeps every write.
-    const kept = compileIrSource(
-        source(`\n    console.log(canvas.dataset.timingOn);`),
-        { fileName: "realm-dataset-read.ts" },
-    ).cpp;
-    assert.match(kept, /timing-on|timingOn/);
+    // The document's dataset is what a capture settles on, read back or not.
+    for (const read of ["", `\n    console.log(canvas.dataset.timingOn);`]) {
+        const kept = compileIrSource(source(read), {
+            fileName: "realm-dataset.ts",
+        }).cpp;
+        assert.match(kept, /timing-on|timingOn/);
+        assert.match(kept, /ready/);
+    }
 });
 
 test("runs an async helper awaiting an engine operation from a frame callback and a listener", (t) => {
@@ -9127,8 +9121,44 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::pal::create_media_query\(/);
     assert.match(cpp, /\)->matches\(\)/);
-    assert.match(cpp, /bbl::focus_canvas\(/);
+    // The window's canvas is a retained element: the UI focuses it.
+    assert.match(cpp, /bbl::ui_focus\(/);
+    assert.doesNotMatch(cpp, /bbl::focus_canvas\(/);
     assert.doesNotMatch(cpp, /tabIndex|tab_index/);
+});
+
+test("navigates to another query by storing location.search, in a timer's callback", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const query = new URLSearchParams(location.search);
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    window.addEventListener("keydown", () => {
+        query.set("resolution", "128");
+        window.setTimeout(() => {
+            location.search = query.toString();
+        }, 250);
+    });
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "navigate-search.ts" },
+        ),
+    );
+    // The store navigates; the live search is no C++ lvalue.
+    assert.match(cpp, /bbl::pal::window_location_set_search\(/);
+    assert.doesNotMatch(cpp, /window_location_search\([^)]*\) = /);
 });
 
 test("adds and removes a media query list's change listener by the function's identity", () => {
@@ -12992,6 +13022,70 @@ void main();
         /bbl::ir::nullable_engine\(bbl::library::nullable_handle\(\(l\d+_points\)->get_progress\(\)\)\)/,
     ])
         assert.match(cpp, pattern);
+});
+
+test("inlines an element builder copying its properties with Object.assign at each call, nested ones in their run order", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, children: (Node | string)[] = []): HTMLElementTagNameMap[K] {
+    const node = document.createElement(tag);
+    Object.assign(node, props);
+    for (const child of children) {
+        node.append(child);
+    }
+    return node;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const container = document.getElementById("hud") as HTMLDivElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    const input = el("input", { type: "range", id: "size", value: String(3) });
+    container.append(el("label", { className: "row" }, [el("span", { textContent: "Size" }), input]));
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "element-builder.ts" },
+    );
+    // Each call's literal spells its stores; the builder goes.
+    assert.doesNotMatch(cpp, /f\d+_el\(/);
+    assert.match(cpp, /bbl::ui_set_attribute\([^;]*, "type", "range"\);/);
+    const created = [
+        ...cpp.matchAll(/bbl::ui_create_element\([^;]*?"(\w+)"\)/g),
+    ].map((match) => match[1]);
+    // The label's children are its arguments: created before it.
+    assert.deepEqual(created, ["input", "span", "label"]);
+});
+
+test("calls a program class's method body where the site's cache finds that method, and a local closure's definition directly", () => {
+    const { cpp } = compileIrSource(
+        `class Grid {
+    private readonly cells = new Uint8Array(16);
+    at(x: number, y: number): number {
+        return this.cells[y * 4 + x]!;
+    }
+    sum(): number {
+        const read = (x: number, y: number): number => this.at(x, y);
+        let total = 0;
+        for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) total += read(x, y);
+        return total;
+    }
+}
+console.log(new Grid().sum());
+`,
+        { fileName: "direct-calls.ts" },
+    );
+    // The method's typed body where the cache finds it, else the boxed call.
+    assert.match(
+        cpp,
+        /bbl::ir::calls_method\(object, "at", cache_\d+, &(f\d+_Grid_at)_thunk\)\) return bbl::ir::box\(\1\(object, /,
+    );
+    assert.match(cpp, /return bbl::ir::call_method\(object, "at", cache_\d+, /);
+    // The closure's definition, its captured receiver passed.
+    assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);
+    assert.doesNotMatch(cpp, /bbl::ir::call\(l\d+_read/);
 });
 
 test("calls a lowered library's functions, its options filled from a literal, and reads and writes its records' members", () => {

@@ -10,8 +10,6 @@
 // Arrays, function objects, thrown errors, strings and cycle collection are
 // bbl::js's own.
 
-#include <bblite/features/has_audio.hpp>
-#include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_physics_queries.hpp>
 #include <bblite/features/json_to_json.hpp>
 #include <bblite/features/web_objects.hpp>
@@ -2094,12 +2092,58 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
 /** A property key: its string. */
 [[nodiscard]] inline std::string property_key(const Value& key) { return to_string(key); }
 
-/** `object[index]` for a number index: an array's element directly. */
+namespace detail {
+/** A typed array's element `index` as a number; out of range, undefined. */
+[[nodiscard]] inline Value typed_element(const TypedNumbers& numbers, double index) {
+    return std::visit(
+        [&](const auto& values) -> Value {
+            if (!js::array_has_index(values, index))
+                return Value();
+            return Value(static_cast<double>(values.load(js::array_index(index))));
+        },
+        numbers);
+}
+
+/** The numbers of a typed array `object` is; null for another value. */
+[[nodiscard]] inline TypedNumbers* typed_numbers(const Value& object) {
+    const auto* reference = object.get_if<ObjectRef>();
+    return reference ? typed_numbers_of((*reference)->internal) : nullptr;
+}
+
+/**
+ * `use` of a number index's property key: a small array index's from a
+ * table spelled once (an object keyed by ids reads it in a hot loop),
+ * another's formatted.
+ */
+template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
+    constexpr std::size_t small = 1024;
+    if (index >= 0 && index < static_cast<double>(small) && index == std::floor(index)) {
+        static const std::array<std::string, small> keys = [] {
+            std::array<std::string, small> spelled;
+            for (std::size_t each = 0; each < small; ++each)
+                spelled[each] = std::to_string(each);
+            return spelled;
+        }();
+        return use(std::string_view(keys[static_cast<std::size_t>(index)]));
+    }
+    const std::string key = js::number_to_string(index);
+    return use(std::string_view(key));
+}
+} // namespace detail
+
+/**
+ * `object[index]` for a number index: an array's or a typed array's element
+ * directly, as its canonical numeric key reads it.
+ */
 [[nodiscard]] inline Value element(const Value& object, double index) {
     if (const auto* values = object.get_if<Array<Value>>())
         return detail::array_element(*values, index);
-    PropertyCache cache;
-    return get(object, js::number_to_string(index), cache);
+    if (const auto* numbers = detail::typed_numbers(object))
+        return detail::typed_element(*numbers, index);
+    return detail::with_index_key(index, [&](std::string_view key) {
+        PropertyCache cache;
+        return get(object, key, cache);
+    });
 }
 
 /** `object[key]`. */
@@ -2110,15 +2154,22 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     return get(object, property_key(key), cache);
 }
 
-/** `object[index] = value` for a number index. */
+/** `object[index] = value` for a number index: an array's or a typed array's element directly. */
 inline void set_element(const Value& object, double index, const Value& value,
                         Strictness strictness = Strictness::strict) {
     if (const auto* values = object.get_if<Array<Value>>()) {
         detail::store_element(*values, index, value, strictness);
         return;
     }
-    PropertyCache cache;
-    set(object, js::number_to_string(index), value, cache, strictness);
+    if (auto* numbers = detail::typed_numbers(object)) {
+        const double number = to_number(value);
+        std::visit([&](auto& values) { js::typed_array_write(values, index, number); }, *numbers);
+        return;
+    }
+    detail::with_index_key(index, [&](std::string_view key) {
+        PropertyCache cache;
+        set(object, key, value, cache, strictness);
+    });
 }
 
 /** `object[key] = value`. */
@@ -2245,26 +2296,61 @@ inline constexpr std::size_t short_text = 64;
                : std::numeric_limits<double>::quiet_NaN();
 }
 
+namespace detail {
+/**
+ * The method `key` names on `target`, a shape the site's cache has not
+ * seen, cached: false where an accessor (a class's or the object's own)
+ * gives the function to call, which no cache keeps.
+ */
+[[nodiscard]] inline bool resolve_method(const Object& target, std::string_view key,
+                                         MethodCache& cache) {
+    const auto slot = target.shape->find(key);
+    const bool data = slot && !target.shape->properties()[*slot].accessor;
+    if (find_accessor(target.shape->owner(), key) || (slot && !data))
+        return false;
+    if (data)
+        cache = {target.shape, nullptr, *slot};
+    else if (const auto* method = find_method(target.shape->owner(), key))
+        cache = {target.shape, method->thunk, 0};
+    else
+        throw js::NamedError("TypeError", "object." + std::string(key) + " is not a function");
+    return true;
+}
+} // namespace detail
+
+/**
+ * Whether `object.key` is, through the site's cache, the class method whose
+ * entry is `thunk`: the site then calls its typed body itself, else
+ * `call_method`.
+ */
+[[nodiscard]] inline bool calls_method(const Value& object, std::string_view key,
+                                       MethodCache& cache, MethodThunk thunk) {
+    const auto* reference = object.get_if<ObjectRef>();
+    if (!reference)
+        return false;
+    const Object& target = **reference;
+    if (target.shape != cache.shape) {
+        if (!detail::resolve_method(target, key, cache))
+            return false;
+        if (target.shape->is_dictionary()) {
+            const bool same = cache.thunk == thunk;
+            cache = {};
+            return same;
+        }
+    }
+    return cache.thunk == thunk;
+}
+
 /** `object.key(...arguments)`: a class method or an own property holding a function, through the site's cache. */
 [[nodiscard]] inline Value call_method(const Value& object, std::string_view key,
                                        MethodCache& cache, Array<Value> arguments) {
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
         if (target.shape != cache.shape) {
-            const auto slot = target.shape->find(key);
-            const bool data = slot && !target.shape->properties()[*slot].accessor;
-            // An accessor (a class's or the object's own) gives the function to call.
-            if (find_accessor(target.shape->owner(), key) || (slot && !data)) {
+            if (!detail::resolve_method(target, key, cache)) {
                 PropertyCache property;
                 return call(get(object, key, property), object, std::move(arguments));
             }
-            if (data)
-                cache = {target.shape, nullptr, *slot};
-            else if (const auto* method = find_method(target.shape->owner(), key))
-                cache = {target.shape, method->thunk, 0};
-            else
-                throw js::NamedError("TypeError",
-                                     "object." + std::string(key) + " is not a function");
             if (target.shape->is_dictionary()) {
                 const MethodCache once = cache;
                 cache = {};
@@ -2511,17 +2597,6 @@ template <typename T> [[nodiscard]] T& receiver_of(const Value& value, const cha
         return *held;
     throw js::NamedError("TypeError",
                          std::string("Method ") + method + " called on an incompatible receiver");
-}
-
-/** A typed array's element `index` as a number; out of range, undefined. */
-[[nodiscard]] inline Value typed_element(const TypedNumbers& numbers, double index) {
-    return std::visit(
-        [&](const auto& values) -> Value {
-            if (!js::array_has_index(values, index))
-                return Value();
-            return Value(static_cast<double>(values.load(js::array_index(index))));
-        },
-        numbers);
 }
 
 [[nodiscard]] inline std::size_t typed_length(const TypedNumbers& numbers) {
@@ -5621,10 +5696,16 @@ template <typename T, typename Convert>
 /**
  * A native promise of an engine object (an object URL's texture load, an
  * audio engine, a compute storage texture) as a promise value of the
- * object boxed.
+ * object boxed; of a number, a string or a boolean (a Blob's text), as one
+ * of that value.
  */
 template <typename T> [[nodiscard]] Value promise_boxed(const js::Promise<T>& source) {
-    return promise_value(source, [](const T& result) { return box_engine(result); });
+    return promise_value(source, [](const T& result) {
+        if constexpr (HeldUnboxed<T>)
+            return Value(result);
+        else
+            return box_engine(result);
+    });
 }
 
 namespace detail {

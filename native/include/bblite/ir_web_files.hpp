@@ -3,6 +3,7 @@
 // string `js::object_url_string` writes over the Window document engine's
 // registry (`js_file.hpp`, browser:file), which a revocation and a texture
 // load of the URL read back. Emission includes it where a program reaches one.
+#include <bblite/features/has_ui.hpp>
 #include <bblite/ir_web_streams.hpp>
 #include <bblite/js_file.hpp>
 #include <bblite/pal_async_engine.hpp>
@@ -38,7 +39,7 @@ inline void revoke_object_url(const Value& url) {
     return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
 }
 
-#if defined(BBLITE_HAS_UI) && BBLITE_HAS_UI
+#if BBLITE_HAS_UI
 /**
  * `input.files` of a file input: a list of the file it selected, a Blob of
  * its bytes, or an empty list before a selection.

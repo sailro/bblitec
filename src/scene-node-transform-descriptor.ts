@@ -145,7 +145,7 @@ export function sceneNodeLaneCpp(
     engine: string,
     node: string,
 ): string {
-    return `bbl::ir::scene_node_lane<&bbl::scene_node_${transform.nativeField}, &bbl::${transform.sceneNodeComponentSetter}>(${engine}, ${node})`;
+    return `bbl::ir::scene_node_lane(${engine}, ${node}, ${JSON.stringify(transform.sourceProperty)}).value()`;
 }
 
 /**
