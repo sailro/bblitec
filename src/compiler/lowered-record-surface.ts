@@ -268,8 +268,15 @@ type LoweredRecordStoreContext = Pick<
 export function heldRecord(
     owner: Value,
 ): { library: LoweredLibrary; record: string } | undefined {
-    const handle =
-        owner.dataType?.kind === "handle" ? owner.dataType.handle : owner.kind;
+    return loweredRecordOfHandle(
+        owner.dataType?.kind === "handle" ? owner.dataType.handle : owner.kind,
+    );
+}
+
+/** The lowered library record a handle kind names, with its library. */
+export function loweredRecordOfHandle(
+    handle: string,
+): { library: LoweredLibrary; record: string } | undefined {
     for (const { library } of LOWERED_LIBRARIES) {
         const record = library.records.find(
             (name) => pinnedRecordHandleKind(name) === handle,

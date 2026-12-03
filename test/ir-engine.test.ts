@@ -11759,6 +11759,51 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("calls a lowered library's functions, its options filled from a literal, and reads and writes its records' members", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { attachGaussianSplatStream, createArcRotateCamera, createEngine, createSceneContext, loadGaussianSplatStream, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const limits = { maxSplats: 1000, maxGpuBytes: 1 << 20 };
+    const stream = await loadGaussianSplatStream(engine, "https://example.com/stream/meta.json", { ...limits, screenError: 2 });
+    stream.rotation.z = Math.PI;
+    stream.screenError = 3;
+    attachGaussianSplatStream(scene, stream);
+    onBeforeRender(scene, () => {
+        const stats = stream.stats;
+        console.log(stats.phase, stats.firstFrameMs === null ? 0 : stats.firstFrameMs, stats.error ? stats.error.message : "");
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "splat-stream-library.ts" },
+        ),
+    );
+    assert.ok(manifest.features.includes("loader:splat-stream"));
+    for (const pattern of [
+        // The promise of a record, its options' copied fields read off the
+        // record once, then the literal's own.
+        /bbl::ir::promise_value\(bbl::load_gaussian_splat_stream\(bbl::StoredEngine\(\(\*l\d+_engine\)\), std::string\("https:\/\/example\.com\/stream\/meta\.json"\), \[&\]\(\) \{ bbl::GaussianSplatStreamOptions options\{\}; \[&\]\(const bbl::ir::Value& t\d+\) \{ return \[&\]\(\) \{ options\.max_splats = bbl::ir::to_number\(bbl::ir::get\(t\d+, "maxSplats"[^;]*; options\.max_gpu_bytes = [^;]*; \}\(\); \}\([^;]*; options\.screen_error = 2\.0; return options; \}\(\)\), \[\]\(std::shared_ptr<bbl::GaussianSplatStream> value\) \{ return bbl::ir::box_engine\(std::move\(value\)\); \}\)/,
+        /bbl::library::node_euler_write\(\*[^,]+, 2, 3\.141592653589793\);/,
+        /->screen_error = 3\.0;/,
+        /bbl::attach_gaussian_splat_stream\(l\d+_scene\.state, /,
+        /->get_phase\(\)/,
+        /bbl::ir::nullable_number\(\(l\d+_stats\)->get_first_frame_ms\(\)\)/,
+        /bbl::ir::nullable_error\(bbl::library::nullable_error\(\(l\d+_stats\)->get_error\(\)\)\)/,
+    ])
+        assert.match(cpp, pattern);
+});
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, loadKtx2Texture2D, loadTexture2D, registerScene, startEngine } from "babylon-lite";

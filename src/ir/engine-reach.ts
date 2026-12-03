@@ -300,6 +300,11 @@ import {
     storageBufferUpdateCpp,
 } from "../engine-operations.js";
 import {
+    loweredLibraryCall,
+    loweredLibraryOperation,
+    loweredLibraryOptions,
+} from "../lowered-library-operations.js";
+import {
     NODE_INPUT_REFUSALS,
     NODE_INPUTS_FEATURE,
 } from "../compiler/node-input-surface.js";
@@ -4632,6 +4637,18 @@ function reachOnce(
                 ]),
             );
         reachCallbacks(name, call, reached);
+        // A lowered library's call, its options read off its arguments' types.
+        if (call.kind === "call" && loweredLibraryOperation(name))
+            preparedCalls.set(
+                call,
+                loweredLibraryCall(
+                    name,
+                    loweredLibraryOptions(
+                        name,
+                        call.arguments.map((argument) => argument.value.type),
+                    ),
+                ),
+            );
         // A step generation consumes whole spells nothing at run time.
         if (reached.generation) generated.add(call);
         // A height map's packaged texture, which the ground displaces by.

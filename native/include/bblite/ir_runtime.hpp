@@ -976,6 +976,11 @@ template <std::size_t N> [[nodiscard]] Value tuple_value(const js::Tuple<N>& tup
     return Value(std::move(lanes));
 }
 
+/** A native number that may be null (`js::Nullable<double>`, a library record's `number | null`): null, or the number. */
+[[nodiscard]] inline Value nullable_number(const js::Nullable<double>& value) {
+    return value.has_value() ? Value(*value) : Value(Null{});
+}
+
 /** A native tuple that may be absent (`js::Nullable<js::Tuple<N>>`): null, or its lanes (`tuple_value`). */
 template <std::size_t N>
 [[nodiscard]] Value nullable_tuple(const js::Nullable<js::Tuple<N>>& value) {
@@ -5418,6 +5423,11 @@ private:
     } catch (const std::exception& native) {
         return make_error("Error", native.what());
     }
+}
+
+/** A native error that may be absent (`js::Nullable<js::Error>`, a library record's `Error | null`): null, or the error as a `catch` binds it. */
+[[nodiscard]] inline Value nullable_error(const js::Nullable<js::Error>& error) {
+    return error.has_value() ? caught(*error) : Value(Null{});
 }
 
 // ── promises, async functions, timers ─────────────────────────────────

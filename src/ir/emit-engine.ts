@@ -188,6 +188,11 @@ import {
     VAT_HANDLE,
 } from "../engine-operations.js";
 import {
+    loweredNodeRotationWrite,
+    loweredRecordRead,
+    loweredRecordWrite,
+} from "../lowered-library-operations.js";
+import {
     FROZEN_PARTICLE_READS,
     NATIVE_NODE_PARTICLES,
     nodeParticleColumnWriteCpp,
@@ -1207,6 +1212,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 object.handle &&
                 helperNumberRead(object.handle, name, object.cpp, options.engine);
             if (number) return { cpp: number.cpp, primitive: "number" };
+            // A lowered library record's member, by its record model.
+            const libraryRead =
+                object.handle &&
+                loweredRecordRead(object.handle, object.cpp, name, (message) =>
+                    refuse(node, message),
+                );
+            if (libraryRead) return libraryRead;
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -2213,6 +2225,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             )
                           : `std::optional<bool>(${recordBoolean(value, name, node)})`,
                 );
+            // A lowered library record's member, by its record model.
+            const libraryStore =
+                object.handle &&
+                loweredRecordWrite(
+                    object.handle,
+                    object.cpp,
+                    name,
+                    spelledField(value, name),
+                );
+            if (libraryStore) return libraryStore;
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
@@ -2510,6 +2532,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     return refuse(node, SCENE_LIGHT_LIST_CLEAR_ONLY);
                 return [sceneLightListClearCpp(object.cpp)];
             }
+            // A lowered library node's Euler proxy.
+            const rotation =
+                object.handle && operator === undefined
+                    ? loweredNodeRotationWrite(
+                          object.handle,
+                          object.cpp,
+                          vector,
+                          component,
+                          () =>
+                              spellArgument(
+                                  { kind: "number", precision: "double" },
+                                  value,
+                                  vector,
+                              ),
+                      )
+                    : undefined;
+            if (rotation) return [rotation];
             return refuse(
                 node,
                 `A store to '${vector}.${component}' of an engine object (${object.handle ?? "value"}) is not spelled yet.`,

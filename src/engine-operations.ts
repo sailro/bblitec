@@ -72,6 +72,7 @@ import {
     pooledSamplerStateCpp,
 } from "./compiler/intrinsics/sampler.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import { loweredLibraryOperation } from "./lowered-library-operations.js";
 import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
 import {
@@ -11650,7 +11651,7 @@ export function engineOperation(name: string): EngineOperation | undefined {
             ? POST_PROCESS_TASK
             : isScreenSpaceIntrinsic(name)
               ? SCREEN_SPACE_TASK_OPERATION
-              : undefined)
+              : loweredLibraryOperation(name))
     );
 }
 

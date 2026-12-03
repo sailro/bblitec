@@ -12,6 +12,7 @@ import {
     LOWERED_LIBRARIES,
     storeLoweredRecordProperty,
 } from "./lowered-record-surface.js";
+import { loweredNodeRotationWrite } from "../lowered-library-operations.js";
 
 interface SplatStreamSurfaceContext extends Pick<
     LoweringServices,
@@ -23,9 +24,6 @@ interface SplatStreamSurfaceContext extends Pick<
     | "emit"
     | "fail"
 > {}
-
-/** The Euler proxy's axes, in its setter's lane order. */
-const EULER_AXES = ["x", "y", "z"];
 
 /**
  * `record.<member> = v` of a lowered library record's public member
@@ -57,12 +55,6 @@ export function emitSplatStreamAssignment(
             "A library record member takes a simple assignment natively.",
         );
     if (rotation) {
-        const axis = EULER_AXES.indexOf(left.name.text);
-        if (axis < 0)
-            context.fail(
-                left.name,
-                `GaussianSplatStream.rotation has no axis '${left.name.text}'.`,
-            );
         const stream = context.bindings.pinValueToTemporary(
             context.compileValue(left.expression.expression),
             "stream",
@@ -70,7 +62,18 @@ export function emitSplatStreamAssignment(
         );
         context.emit({
             kind: "expression",
-            code: `bbl::library::node_euler_write(*${stream.cpp}, ${axis}, ${context.compileNumber(expression.right, "double")});`,
+            code:
+                loweredNodeRotationWrite(
+                    "gaussian-splat-stream",
+                    stream.cpp,
+                    "rotation",
+                    left.name.text,
+                    () => context.compileNumber(expression.right, "double"),
+                ) ??
+                context.fail(
+                    left.name,
+                    `GaussianSplatStream.rotation has no axis '${left.name.text}'.`,
+                ),
         });
         return true;
     }
