@@ -11831,7 +11831,7 @@ void main();
     // Past the try block, the engine is the stored one: none until made.
     assert.match(
         cpp,
-        /if \(bbl::ir::truthy\(bbl::ir::box_engine<bbl::StoredEngine>\(stored_engine\)\)\) \{\s*static_cast<void>\(bbl::dispose_engine\(\(\*stored_engine\)\)\);/,
+        /if \(bbl::ir::truthy\(bbl::ir::box_engine<bbl::StoredEngine>\(bbl::StoredEngine\(stored_engine\)\)\)\) \{\s*static_cast<void>\(bbl::dispose_engine\(\(\*stored_engine\)\)\);/,
     );
     buildIrNative(
         t,
