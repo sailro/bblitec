@@ -239,6 +239,8 @@ export function engineStage(
     canvas: IrPrimaryCanvasContext,
     location?: (property: LocationProperty) => string | undefined,
     order?: ReactionOrderContext,
+    /** Whether the program is a worker module, whose realm no window capture waits on. */
+    workerModule = false,
 ): EngineFacts {
     if (order)
         reactionsAtOnce.set(checker, (call) =>
@@ -405,7 +407,7 @@ export function engineStage(
     // program is one only where the entry compiler's is too (the engine
     // reach's `ungatedAwait` check).
     let ungatedAwait: ts.Node | undefined;
-    if (realm && !canvasReadyGate) {
+    if (realm && !canvasReadyGate && !workerModule) {
         const kept = program.functions.find(
             (fn) => fn.async && !generationOnly.has(fn),
         );

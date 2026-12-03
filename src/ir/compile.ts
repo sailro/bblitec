@@ -310,6 +310,7 @@ function lowerIr(
             ),
             (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
+            workers?.namespace !== undefined,
         ),
     );
     // What closed producers' Canvas2D readbacks read, baked at generation,

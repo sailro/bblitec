@@ -16492,6 +16492,11 @@ function reachOnce(
                 );
         }
         const name = engineCallName(read);
+        // The program's one engine, which run order created: the engine a
+        // function out of run order gets back from its creation (an async
+        // helper's return).
+        if (name === "createEngine" && engineCreation !== undefined)
+            return { kind: "engine" };
         return name === undefined ? undefined : constructAt(name, read);
     };
     /**
@@ -17019,6 +17024,29 @@ function reachOnce(
         realmFrame = false;
     }
     body(program.entry);
+    // A worker module's message listeners on its global (`self`), each a
+    // function literal: the worker's run once its parent posts, followed
+    // in order after the module's own code, as the entry compiler
+    // activates them.
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (
+                value.kind !== "call" ||
+                value.callee.kind !== "intrinsic" ||
+                value.callee.name !== "EventTarget.prototype.addEventListener" ||
+                !value.callee.receiver ||
+                !isWorkerGlobal(value.callee.receiver) ||
+                generationValue(value.arguments[0]?.value ?? value) !==
+                    "message"
+            )
+                return;
+            const listener =
+                value.arguments[1] && !value.arguments[1].spread
+                    ? unview(value.arguments[1].value)
+                    : undefined;
+            if (listener?.kind === "closure")
+                follow(listener.function, [], [], value.node);
+        });
     // A function followed per call path ran in order at each call it
     // followed; one also called out of run order is walked out of run
     // order at every call (`engineReach` runs again).
@@ -18309,6 +18337,17 @@ const LIST_READS: ReadonlySet<string> = new Set(
         "slice",
     ].map((name) => `Array.prototype.${name}`),
 );
+
+/** Whether a value is a worker module's global (`self`), in place or through the local it initializes. */
+function isWorkerGlobal(value: IrExpression): boolean {
+    const read = unview(value);
+    const held =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : read;
+    const global = held && unview(held);
+    return global?.kind === "global" && global.name === "self";
+}
 
 /** The values a program function's `return` statements return. */
 function returnedValues(fn: IrFunction): IrExpression[] {
