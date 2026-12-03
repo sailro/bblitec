@@ -112,6 +112,7 @@ import {
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import {
     assetPathCpp,
+    registerUiImageAsset,
     executedModuleReference,
     resolveBundledAsset,
     splatContainerByLoader,
@@ -354,6 +355,7 @@ import {
 import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
 import type { BakedTextureCalls } from "./browser-textures.js";
+import type { BakedReadbacks } from "./canvas-readbacks.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { domViewOf } from "./emit-dom.js";
@@ -2068,6 +2070,7 @@ export function engineReach(
     checker: ts.TypeChecker,
     compilerProgram: ts.Program,
     bakedTextures: BakedTextureCalls,
+    bakedReadbacks: BakedReadbacks,
 ): EngineReach {
     const unorderedFunctions = new Set<IrFunction>();
     for (;;) {
@@ -2083,6 +2086,7 @@ export function engineReach(
                 unorderedFunctions,
                 mixed,
                 bakedTextures,
+                bakedReadbacks,
             ),
         );
         if (mixed.length === 0) {
@@ -2104,6 +2108,7 @@ function reachOnce(
     unorderedFunctions: ReadonlySet<IrFunction>,
     mixed: IrFunction[],
     bakedTextures: BakedTextureCalls,
+    bakedReadbacks: BakedReadbacks,
 ): EngineReach {
     const fileName = options.fileName;
     const features = new Set<Feature>(["core"]);
@@ -2839,23 +2844,24 @@ function reachOnce(
     };
     const fail = (node: ts.Node, message: string): never =>
         refuse(node, message);
-    const assetRegistry = new AssetRegistry({
+    const assetContext = {
         assets,
         assetOutputs: new Map(),
         assetPayloads,
         cppString: stringLiteral,
         fail,
         options,
-        hasFeature: (feature) => features.has(feature),
+        hasFeature: (feature: Feature) => features.has(feature),
         isInRuntimeControlFlow: () => false,
-        reachFeature: (feature, site) =>
+        reachFeature: (feature: Feature, site: ts.Node | string | undefined) =>
             reachFeature(feature, typeof site === "object" ? site : sourceFile),
         sceneManifest,
         definiteCollectionMutation: () => true,
         features,
         frameCallbackDepth: 0,
         runtimeControlFlowDepth: 0,
-    });
+    };
+    const assetRegistry = new AssetRegistry(assetContext);
     /** What the text records read of the compilation (`TextRecordContext`). */
     // A font's URL resolves against the program's public root as a glTF's
     // does: the options carry it.
@@ -4415,6 +4421,28 @@ function reachOnce(
             : { kind: "texture", storage: "file" };
     };
     /**
+     * A baked Canvas2D readback (`bakeCanvasReadbackCalls`): its pixels
+     * packaged, and the images its producer's directory held packaged at
+     * their logical paths, which a retained style may name at run time
+     * (`registerUiImageAsset`), as the entry compiler packages them.
+     */
+    const bakedPixels = (call: IrExpression): undefined => {
+        const baked =
+            bakedReadbacks.calls.get(call) ??
+            refuse(call.node, "A Canvas2D readback the IR did not bake.");
+        for (const image of baked.images)
+            registerUiImageAsset(assetContext, image.source, image.logicalPath);
+        const asset = assetRegistry.registerAsset(
+            `data:application/octet-stream;base64,${Buffer.from(baked.pixels).toString("base64")}`,
+            "pixels",
+        );
+        preparedCalls.set(
+            call,
+            () => `bbl::ir::baked_image_data(${assetPathCpp(asset.output)})`,
+        );
+        return undefined;
+    };
+    /**
      * An application's thin-instance upload helper's call
      * (`foldThinInstanceUploads`): the pin's upload of the pool the mesh
      * holds, as the entry compiler lowers the helper
@@ -4466,6 +4494,7 @@ function reachOnce(
         atRunTime = false,
     ): Reached | undefined => {
         if (name === "bakedBrowserTexture") return bakedTexture(call);
+        if (name === "bakedCanvasPixels") return bakedPixels(call);
         if (name === "uploadThinInstanceMatrices")
             return thinInstanceUpload(call, args[0]);
         const reached = engineOperation(name);
@@ -8255,20 +8284,19 @@ function reachOnce(
                         "createSpriteRenderer's layers are an array literal here.",
                     );
                 for (const element of listed.elements) {
-                    // A spread's layers, a list the reach knows each of, or
-                    // a list of layers of a program none of whose layers
-                    // has depth (`depthLayers`); out of run order, what
-                    // the run holds.
+                    // A layer, or a spread's list, the reach knows each of;
+                    // or one only the run knows, of a program none of
+                    // whose layers has depth (`depthLayers`); out of run
+                    // order, what the run holds.
                     const reached = atRunTime
                         ? runtimeValue(element.value)
                         : expression(element.value);
-                    const layers = element.spread
-                        ? reached?.kind === "tuple"
+                    const layers =
+                        reached?.kind === "tuple" && element.spread
                             ? reached.values
-                            : !depthLayers()
+                            : reached === undefined && !depthLayers()
                               ? []
-                              : [undefined]
-                        : [reached];
+                              : [reached];
                     for (const layer of layers) {
                         if (layer?.kind !== "sprite-layer")
                             return refuse(
@@ -16001,7 +16029,7 @@ function reachOnce(
                     jsRandomReached,
                     browserTextureFunctions: new Set(bakedTextures.producers),
                     executedVideoFunctions: bakedVideoProducers,
-                    canvasReadbackFunctions: new Set(),
+                    canvasReadbackFunctions: new Set(bakedReadbacks.producers),
                     defaultRenderTaskAdapted: false,
                     options: {},
                     assets,

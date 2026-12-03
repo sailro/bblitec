@@ -2859,6 +2859,15 @@ inline void collection_for_each(const Value collection, const Value callback) {
     return detail::make_builtin(array_buffer_class, std::move(buffer));
 }
 
+/** `buffer.slice(begin, end)`: a new buffer of a copy of the relative byte range; a TypeError for another receiver. */
+[[nodiscard]] inline Value array_buffer_slice(const Value& buffer, double begin, double end) {
+    const auto* held = detail::internal_of<js::ArrayBuffer>(buffer);
+    if (!held)
+        throw js::NamedError("TypeError", "Method ArrayBuffer.prototype.slice called on incompatible receiver " +
+                                              to_string(buffer));
+    return array_buffer_value(js::array_buffer_slice(*held, begin, end));
+}
+
 /**
  * An engine operation's ArrayBuffer argument (`splat.updateData(buffer)`):
  * the value's buffer, sharing its bytes; a TypeError naming `what` for

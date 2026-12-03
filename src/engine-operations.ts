@@ -255,6 +255,8 @@ export interface SpelledField {
     readonly handle?: EngineObjectKind;
     /** A value that may be an engine object of `kind` or undefined, as its handle or the one naming none. */
     readonly optionalHandle?: (kind: EngineObjectKind) => string;
+    /** The value as the handle of `kind` (`EngineOperand.asHandle`): a dynamic one unboxed, checked. */
+    readonly asHandle?: (kind: EngineObjectKind) => string;
     readonly fail: (message: string) => never;
 }
 
@@ -3061,7 +3063,7 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
     const clearValue = options.field?.("clearValue");
     return spriteRendererOptionsCpp(
         layers
-            ? `{${layers.map((layer) => layer.cpp).join(", ")}}`
+            ? `{${layers.map((layer) => layer.asHandle?.("sprite-layer") ?? layer.cpp).join(", ")}}`
             : `bbl::ir::engine_handles<${engineObjectCppType("sprite-layer")}>(${field.cpp}, "a sprite layer")`,
         options.field?.("clear")?.cpp ?? "true",
         {
@@ -9691,6 +9693,15 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: () => "",
         result: "texture",
+        synchronous: true,
+    },
+    /** A baked Canvas2D readback's `{ data }` (`bakeCanvasReadbackCalls`), the engine reach's to spell. */
+    bakedCanvasPixels: {
+        features: [],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        value: true,
         synchronous: true,
     },
     /**

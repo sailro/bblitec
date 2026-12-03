@@ -63,6 +63,7 @@ import {
 } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
+import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineCallName,
@@ -292,6 +293,11 @@ function lowerIr(
             irReactionOrderContext(program, checker, sourceFile, resolved),
         ),
     );
+    // What closed producers' Canvas2D readbacks read, baked at generation,
+    // their arguments what the stage folded (a module-relative URL).
+    const bakedReadbacks = refusalOrigin("engine", () =>
+        bakeCanvasReadbackCalls(ir, checker, resolved),
+    );
     const reach = refusalOrigin("engine", () =>
         engineReach(
             ir,
@@ -301,6 +307,7 @@ function lowerIr(
             checker,
             program,
             bakedTextures,
+            bakedReadbacks,
         ),
     );
     return {

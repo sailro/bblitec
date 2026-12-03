@@ -18,6 +18,19 @@
 namespace bbl::ir {
 
 /**
+ * A baked Canvas2D readback (`bakedCanvasPixels`): `{ data }`, its pixels
+ * a fresh Uint8ClampedArray of the packaged bytes at `path`.
+ */
+[[nodiscard]] inline Value baked_image_data(const std::string& path) {
+    const auto bytes = pal::read_binary_file(path);
+    js::TypedArray<js::ClampedByte> pixels(bytes.size());
+    for (std::size_t index = 0; index < bytes.size(); ++index)
+        js::typed_array_write(pixels, static_cast<double>(index), static_cast<double>(bytes[index]));
+    static const Shape& shape = Shape::literal({"data"});
+    return make_object(shape, {typed_value(std::move(pixels))});
+}
+
+/**
  * `createRenderTexture2D(engine, width, height)`: a sprite renderer's
  * target texture, held as the IR holds a texture (a file texture whose
  * `sprite_render_source` is its handle), its size the target's.

@@ -6477,7 +6477,7 @@ function settleEntryWrapper(
  * function (the entry, a method, an accessor, an arrow) stands for itself,
  * and keeps what it reaches.
  */
-function dropUncalledDeclarations(program: IrProgram): void {
+export function dropUncalledDeclarations(program: IrProgram): void {
     const declarations = program.functions.filter(
         (fn) =>
             fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),

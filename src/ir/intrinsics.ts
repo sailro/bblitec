@@ -3849,6 +3849,17 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     ["ArrayBuffer.isView", valueFunction("is_view", "boolean")],
+    // An absent end is the buffer's length (`relative_slice_bounds`'s +inf).
+    [
+        "ArrayBuffer.prototype.slice",
+        (call, spelling) => {
+            const [begin, end] = plainArguments(call, spelling, 0, 2);
+            return {
+                cpp: `bbl::ir::array_buffer_slice(${receiver(call, spelling, "value")}, ${begin ? spelling.number(begin) : "0.0"}, ${end ? spelling.number(end) : "std::numeric_limits<double>::infinity()"})`,
+                held: "value",
+            };
+        },
+    ],
     [
         "Array.from",
         (call, spelling) => {

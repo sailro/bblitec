@@ -3023,6 +3023,7 @@ function spelledField(
         ...(operand.asOptionalHandle
             ? { optionalHandle: operand.asOptionalHandle }
             : {}),
+        ...(operand.asHandle ? { asHandle: operand.asHandle } : {}),
         ...(operand.asNumber ? { number: operand.asNumber } : {}),
         ...(operand.asBoolean ? { boolean: operand.asBoolean } : {}),
         ...(operand.text ? { text: operand.text } : {}),
