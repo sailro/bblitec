@@ -3292,6 +3292,22 @@ inline Value construct_array_buffer(Array<Value> arguments) {
     return detail::regexp_of(regexp, "test").regexp.test(text);
 }
 
+/**
+ * `regexp.exec(text)`: null, or its match and captures (an unmatched one
+ * undefined), a global one's lastIndex advanced; its index, input and
+ * groups are not held, which the frontend refuses to read.
+ */
+[[nodiscard]] inline Value regexp_exec(const Value& regexp, const std::string& text) {
+    const auto match =
+        detail::regexp_of(regexp, "exec").regexp.exec<js::Nullable<std::string>>(text);
+    if (!match)
+        return Value(Null{});
+    Array<Value> groups;
+    for (const auto& group : *match)
+        groups.push_back(group.has_value() ? Value(*group) : Value());
+    return Value(std::move(groups));
+}
+
 // ── Date ─────────────────────────────────────────────────────────────
 
 /** A Date of a time value, clipped (`new Date(milliseconds)`). */

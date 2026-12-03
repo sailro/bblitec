@@ -1003,11 +1003,11 @@ export function analyzeStorage(
                 );
             case "local":
                 return unchecked.has(value.local);
+            // The checker types `a ?? b` as `a`'s type where it deems `a`
+            // never nullish, which an unchecked read of `a` may be: `b`,
+            // which that type omits, is the result then.
             case "logical":
-                return (
-                    forced(value.right) ||
-                    (value.operator === "&&" && forced(value.left))
-                );
+                return forced(value.right) || forced(value.left);
             case "conditional":
                 return forced(value.then) || forced(value.otherwise);
             case "assign":

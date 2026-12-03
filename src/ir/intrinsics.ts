@@ -2266,6 +2266,16 @@ function regexpRows(): [string, Speller][] {
                 };
             },
         ],
+        [
+            "RegExp.prototype.exec",
+            (call, spelling) => {
+                const [text] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::ir::regexp_exec(${receiver(call, spelling, "value")}, ${spelling.string(text!)})`,
+                    held: "value",
+                };
+            },
+        ],
     ];
 }
 

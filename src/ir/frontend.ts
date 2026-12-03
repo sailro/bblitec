@@ -2962,6 +2962,19 @@ class Frontend {
                 receiver: this.thisExpression(node.expression),
             });
         }
+        // A RegExp match's index, input and groups, which the IR's match
+        // (`regexp_exec`, a list of its captures) does not hold.
+        const match = this.checker
+            .getNonNullableType(this.checker.getTypeAtLocation(node.expression))
+            .getSymbol();
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ["index", "input", "groups", "indices"].includes(node.name.text) &&
+            (match?.name === "RegExpExecArray" ||
+                match?.name === "RegExpMatchArray") &&
+            declaredInDefaultLibrary(match)
+        )
+            this.fail(node, "a RegExp match's index, input or groups", node.name.text);
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
         const members = (at: ts.Node) => namedMember(this.checker, at);

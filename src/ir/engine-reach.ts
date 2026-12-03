@@ -14161,8 +14161,24 @@ function reachOnce(
             }
             if (reached) values.set(parameter.local, reached);
             else values.delete(parameter.local);
-            // An absent argument's parameter is undefined on this path.
-            if (
+            // A defaulted parameter whose argument is absent or undefined
+            // holds its initializer on this path; an absent argument's
+            // other parameter is undefined.
+            const initializer =
+                parameter.initializer &&
+                !parameter.local.reassigned &&
+                (argument === undefined || known === undefined)
+                    ? parameter.initializer
+                    : undefined;
+            const initial = initializer && generationValue(initializer);
+            if (initializer)
+                if (
+                    initial !== UNKNOWN_AT_GENERATION &&
+                    (initial === null || typeof initial !== "object")
+                )
+                    onPath.set(parameter.local, initial);
+                else literals.set(parameter.local, initializer);
+            else if (
                 !parameter.rest &&
                 !parameter.initializer &&
                 !parameter.local.reassigned &&
