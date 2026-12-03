@@ -2597,6 +2597,16 @@ class ProgramEmitter {
         // The program's engine read as a value: its stored engine, set at its creation.
         if (local === this.engineProgram?.facts.engineLocal)
             return storedEngine;
+        // A realm's local holding the engine's surface canvas, whose
+        // declaration went (`eraseSurfaceCanvases`): the canvas element the
+        // engine renders into, which its size reads read.
+        const facts = this.engineProgram?.facts;
+        if (
+            facts?.realm &&
+            facts.engineLocal &&
+            facts.surfaceCanvases.has(local)
+        )
+            return `bbl::ir::engine_canvas(${this.hostEngineReference(facts.engineLocal, scope, node)})`;
         const name = this.localName(local);
         if (this.globals.has(local))
             return this.statics.has(local)

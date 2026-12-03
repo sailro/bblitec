@@ -111,9 +111,16 @@ function packagedText(context: Context, url: string): string | undefined {
     }
 }
 
-/** The packaged files a URL with unknown fragments (undefined parts) can name. */
-function packagedFiles(
-    context: Context,
+/**
+ * The packaged files a URL with unknown fragments (undefined parts) can
+ * name: the files of the one local directory its known prefix names that
+ * its known parts frame. Both pipelines read it.
+ */
+export function packagedFiles(
+    context: {
+        readonly options: LoweringServices["options"];
+        fail(node: ts.Node, message: string): never;
+    },
     site: ts.Node,
     parts: readonly (string | undefined)[],
 ): readonly string[] | undefined {

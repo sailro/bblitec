@@ -153,6 +153,7 @@ import {
     packagedFetchCpp,
     packagedFetchedFile,
 } from "../compiler/static-fetch.js";
+import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
 import { domInstanceOfCpp } from "../compiler/dom-targets.js";
@@ -4208,6 +4209,33 @@ function reachOnce(
         if (!found) return undefined;
         if ("refusal" in found) return refuse(node, found.refusal);
         return found.files.map((file) => file.logicalSource);
+    };
+    /**
+     * The packaged files a URL whose unknown parts the known ones frame
+     * may name (`${BASE}/${name}.png`): those of the one directory its
+     * known prefix names matching the frame (`packagedFiles`, the entry
+     * compiler's); undefined for another URL.
+     */
+    const patternUrls = (url: IrExpression): readonly string[] | undefined => {
+        const read = unview(url);
+        const value =
+            read.kind === "local" && !read.local.reassigned
+                ? unview(localInitializer(read.local) ?? read)
+                : read;
+        if (value.kind !== "template") return undefined;
+        const parts: (string | undefined)[] = [value.strings[0] ?? ""];
+        for (const [index, each] of value.values.entries()) {
+            const known = generationValue(each);
+            parts.push(
+                typeof known === "string" || typeof known === "number"
+                    ? String(known)
+                    : undefined,
+                value.strings[index + 1] ?? "",
+            );
+        }
+        return parts.includes(undefined)
+            ? packagedFiles({ options, fail: refuse }, url.node, parts)
+            : undefined;
     };
     /** The strings an expression may be (`stringAlternatives`), made once. */
     let alternatives: ReturnType<typeof stringAlternatives> | undefined;
@@ -8688,7 +8716,14 @@ function reachOnce(
                 // A URL the run selects among packaged files (`selectedUrls`),
                 // each packaged: the load the same on every path, over the
                 // run's URL (the entry compiler's `compileDynamicPackagedAsset`).
-                const urls = selectedUrls(argument(call, 1));
+                // Else the packaged files a URL framed around what the run
+                // fills in may name (`patternUrls`).
+                const url = argument(call, 1);
+                const urls =
+                    selectedUrls(url) ??
+                    (url && typeof generationValue(url) !== "string"
+                        ? patternUrls(url)
+                        : undefined);
                 const known = urls ? undefined : knownString(call, 1, name);
                 const asset =
                     known && assetRegistry.registerAsset(known.url, "texture");

@@ -8576,6 +8576,89 @@ main().catch(console.error);
     );
 });
 
+test("reads the size of the engine's surface canvas a realm helper holds in a local", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine, type EngineContext } from "babylon-lite";
+function pixelRatio(engine: EngineContext): number {
+    const canvas = engine.canvas as HTMLCanvasElement;
+    return (canvas.width || 1) / (canvas.clientWidth || 1);
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    window.addEventListener("resize", () => console.log(pixelRatio(engine)));
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "surface-helper.ts" },
+        ),
+    );
+    assert.match(
+        cpp,
+        /bbl::ui_canvas_width\(bbl::pal::window_document_engine\(\), bbl::ir::engine_canvas\(/,
+    );
+    buildIrNative(
+        t,
+        "surface-helper",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
+
+test("loads a texture whose URL frames a run-time name among the packaged files the frame matches", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-sheet-pattern-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const png = Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+        "base64",
+    );
+    mkdirSync(join(directory, "sheets"));
+    writeFileSync(join(directory, "sheets", "terrain.png"), png);
+    writeFileSync(join(directory, "sheets", "units.png"), png);
+    writeFileSync(join(directory, "sheets", "units.spec"), "[file]\n");
+    const { cpp } = compileIrSource(
+        `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, loadTexture2D, registerSpriteRenderer, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const name = localStorage.getItem("sheet") ?? "terrain";
+    const texture = await loadTexture2D(engine, \`sheets/\${name}.png\`);
+    const atlas = createGridSpriteAtlas(texture, { cellWidthPx: 1, cellHeightPx: 1 });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [createSprite2DLayer(atlas, { capacity: 1 })] }));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                { fileName: join(directory, "main.ts") },
+            ),
+            readAssetBytes: readAssetBytesSync,
+        },
+    );
+    // The two PNGs the frame matches, selected by the URL the run spells.
+    assert.match(cpp, /"sheets\/terrain\.png"/);
+    assert.match(cpp, /"sheets\/units\.png"/);
+    assert.doesNotMatch(cpp, /units\.spec/);
+});
+
 test("uploads a pixels texture's texels a queue write on the engine's device names", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine, type Texture2D } from "babylon-lite";
