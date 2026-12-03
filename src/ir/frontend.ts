@@ -1,4 +1,7 @@
 import ts from "typescript";
+import { openEvaluationSite } from "./module-evaluation.js";
+import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
+import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
 import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
 import {
     PAGE_ENTRY_IMPORT_MISPLACED,
@@ -516,6 +519,50 @@ class Frontend {
         const visit = (file: ts.SourceFile): void => {
             if (seen.has(file)) return;
             seen.add(file);
+            // A module a dynamic import loads, which evaluates closed
+            // (`openEvaluationSite`): with the program's, before this one;
+            // the import a settled promise of its namespace (`namespace`).
+            for (const node of sourceFileNodes(file)) {
+                const specifier = dynamicImportSpecifier(node);
+                const module =
+                    specifier &&
+                    declaredSymbol(this.checker, specifier)?.valueDeclaration;
+                if (
+                    !module ||
+                    !ts.isSourceFile(module) ||
+                    seen.has(module) ||
+                    !loweredSourceFile(module) ||
+                    !this.program.getSourceFile(module.fileName)
+                )
+                    continue;
+                const before = order.length;
+                visit(module);
+                const site = openEvaluationSite(
+                    this.checker,
+                    order.slice(before),
+                );
+                if (site)
+                    refusalUnit(
+                        node,
+                        () =>
+                            this.fail(
+                                site,
+                                "a dynamically imported module whose evaluation reaches the document, the engine or code the program does not declare",
+                            ),
+                        () => undefined,
+                    );
+                for (const exported of this.checker.getExportsOfModule(
+                    declaredSymbol(this.checker, specifier)!,
+                )) {
+                    const target =
+                        exported.flags & ts.SymbolFlags.Alias
+                            ? this.checker.getAliasedSymbol(exported)
+                            : exported;
+                    const declaration = target.valueDeclaration;
+                    if (declaration && ts.isFunctionDeclaration(declaration))
+                        this.functionValues.add(declaration);
+                }
+            }
             for (const statement of file.statements)
                 if (
                     (ts.isImportDeclaration(statement) ||
@@ -564,6 +611,12 @@ class Frontend {
         if (!module || !ts.isSourceFile(module))
             this.fail(specifier, "an import of an unresolved module");
         if (declarationOrigin(module) === "babylon") return undefined;
+        // A declaration-only module exporting no value evaluates nothing.
+        if (
+            module.isDeclarationFile &&
+            declarationEvaluatesNothing(this.checker, module)
+        )
+            return undefined;
         if (
             !loweredSourceFile(module) ||
             !this.program.getSourceFile(module.fileName)
@@ -607,9 +660,89 @@ class Frontend {
         });
     }
 
+    /**
+     * Whether an expression names a program module's namespace: a namespace
+     * import (`import * as vec3`), or a binding a re-export of one names
+     * (`import { vec3 } from "mathcat"`).
+     */
+    private namespaceImport(expression: ts.Expression): boolean {
+        if (!ts.isIdentifier(expression)) return false;
+        const symbol = this.checker.getSymbolAtLocation(expression);
+        const module =
+            symbol && symbol.flags & ts.SymbolFlags.Alias
+                ? this.checker.getAliasedSymbol(symbol).valueDeclaration
+                : undefined;
+        return (
+            module !== undefined &&
+            ts.isSourceFile(module) &&
+            loweredSourceFile(module)
+        );
+    }
+
+    /**
+     * The namespace object of the module a dynamic import loads, which the
+     * program evaluates with its own (`moduleOrder`): each value it
+     * exports, read where the import runs; undefined for another import.
+     */
+    private namespace(node: ts.CallExpression): IrExpression | undefined {
+        const specifier = dynamicImportSpecifier(node);
+        const symbol = specifier && declaredSymbol(this.checker, specifier);
+        const module = symbol?.valueDeclaration;
+        if (
+            !symbol ||
+            !module ||
+            !ts.isSourceFile(module) ||
+            !loweredSourceFile(module) ||
+            !this.program.getSourceFile(module.fileName)
+        )
+            return undefined;
+        const fields: IrField[] = [];
+        const values: IrExpression[] = [];
+        for (const exported of this.checker.getExportsOfModule(symbol)) {
+            const target =
+                exported.flags & ts.SymbolFlags.Alias
+                    ? this.checker.getAliasedSymbol(exported)
+                    : exported;
+            if (!(target.flags & ts.SymbolFlags.Value)) continue;
+            const name =
+                target.valueDeclaration &&
+                ts.getNameOfDeclaration(target.valueDeclaration);
+            if (!name || !ts.isIdentifier(name))
+                this.fail(node, "a module export that is no named binding", exported.name);
+            fields.push({
+                name: exported.name,
+                type: this.checker.getTypeOfSymbol(target),
+            });
+            values.push(this.identifier(name));
+        }
+        return this.at(
+            node,
+            {
+                kind: "object",
+                layout: this.literalLayout(node, fields),
+                fields: values,
+            },
+            this.checker.getTypeOfSymbol(symbol),
+        );
+    }
+
     /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
     private findFunctionValues(file: ts.SourceFile): void {
         for (const node of sourceFileNodes(file)) {
+            // A namespace's member read as a value (`export const clone =
+            // vec4.clone`) reads the function it names.
+            if (
+                ts.isPropertyAccessExpression(node) &&
+                this.namespaceImport(node.expression) &&
+                !directCallOf(node.name)
+            ) {
+                const declaration = resolvedSymbol(
+                    this.checker,
+                    node.name,
+                )?.valueDeclaration;
+                if (declaration && ts.isFunctionDeclaration(declaration))
+                    this.functionValues.add(declaration);
+            }
             if (
                 !ts.isIdentifier(node) ||
                 !isValueReference(node) ||
@@ -2975,6 +3108,13 @@ class Frontend {
             declaredInDefaultLibrary(match)
         )
             this.fail(node, "a RegExp match's index, input or groups", node.name.text);
+        // A namespace import's member is the binding it names.
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isIdentifier(node.name) &&
+            this.namespaceImport(node.expression)
+        )
+            return this.identifier(node.name);
         const globals = (expression: ts.Expression): string | undefined =>
             libraryGlobal(this.checker, expression);
         const members = (at: ts.Node) => namedMember(this.checker, at);
@@ -3184,6 +3324,18 @@ class Frontend {
             const [specifier, ...options] = node.arguments;
             if (!specifier || options.length > 0)
                 this.fail(node, "a dynamic import with import options");
+            const namespace = this.namespace(node);
+            if (namespace)
+                return this.at(node, {
+                    kind: "call",
+                    callee: {
+                        kind: "intrinsic",
+                        name: "Promise.resolve",
+                        optional: false,
+                    },
+                    arguments: [{ value: namespace, spread: false }],
+                    optional: false,
+                });
             return this.at(node, {
                 kind: "dynamic-import",
                 specifier: this.expression(specifier),
@@ -3272,6 +3424,12 @@ class Frontend {
         callee: ts.Expression,
     ): { callee: IrCallee; optional: boolean } {
         const optional = call.questionDotToken !== undefined;
+        // A namespace import's member (`vec3.create()`) is the binding it names.
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            this.namespaceImport(callee.expression)
+        )
+            return this.callee(call, callee.name as ts.Identifier);
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
             const engine = symbol && pinnedApiName(symbol);

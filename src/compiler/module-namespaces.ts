@@ -35,7 +35,7 @@ import { readableLazyBindings } from "./lazy-module-reach.js";
  * the pin's own (its calls lower natively), or one that exports no value
  * (a module of types a re-export names, whose emitted module is empty).
  */
-function declarationEvaluatesNothing(
+export function declarationEvaluatesNothing(
     checker: ts.TypeChecker,
     file: ts.SourceFile,
 ): boolean {
