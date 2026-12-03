@@ -246,7 +246,12 @@ export function compileSkeletonIntrinsic(
                 .map((argument) => context.compileNumber(argument, "double"));
             return {
                 kind: "void",
-                cpp: `bbl::set_bone_world_pose_deferred(${context.requireEngine(skeleton, call)}, ${skeleton.cpp}, ${bone.cpp}, ${lanes.join(", ")})`,
+                cpp: BONE_CONTROL.worldPoseDeferred(
+                    context.requireEngine(skeleton, call),
+                    skeleton.cpp,
+                    bone.cpp,
+                    lanes,
+                ),
             };
         }
         case "bakeSkeleton": {
@@ -255,7 +260,10 @@ export function compileSkeletonIntrinsic(
             context.expectKind(skeleton, "skeleton", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::bake_skeleton(${context.requireEngine(skeleton, call)}, ${skeleton.cpp})`,
+                cpp: BONE_CONTROL.bake(
+                    context.requireEngine(skeleton, call),
+                    skeleton.cpp,
+                ),
             };
         }
 

@@ -1077,6 +1077,11 @@ export function unchangedField(program: IrProgram, name: string): boolean {
     );
 }
 const loopIterables = new WeakMap<IrLocal, IrExpression>();
+/**
+ * The list each local taking its elements in turn iterates: a `for...of`
+ * local's, a `forEach` or `map` callback's element (`unchangedElements`).
+ */
+const iteratedLists = new WeakMap<IrLocal, IrExpression>();
 /** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
 export function loopIterable(local: IrLocal): IrExpression | undefined {
     return loopIterables.get(local);
@@ -1186,6 +1191,11 @@ let readOnlyLiterals = new WeakSet<IrLocal>();
  * knows the whole literal, nested records included.
  */
 let wholeLiterals = new WeakSet<IrLocal>();
+
+/** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
+export function isReadOnlyLiteral(local: IrLocal): boolean {
+    return readOnlyLiterals.has(local);
+}
 
 /**
  * A local's value from the expression it holds from its start (its
@@ -1326,8 +1336,9 @@ function literalElement(
  * cannot change: primitives generation knows, or object literals of them
  * none of whose fields a store of the program names (`written`, every
  * field name the program stores; undefined where one may store any). Its
- * initializer, or what every call site passes a parameter
- * (`parameterArguments`).
+ * initializer, what every call site passes a parameter
+ * (`parameterArguments`), or each element of the array literal a local
+ * iterating one takes (`iteratedLists`).
  */
 function unchangedElements(
     local: IrLocal,
@@ -1335,8 +1346,19 @@ function unchangedElements(
     seen = new Set<IrLocal>(),
 ): boolean {
     const passed = parameterArguments.get(local);
-    const sources =
-        passed && passed.length > 0 ? passed : [recordInitializer(local)];
+    const iterated = iteratedLists.get(local);
+    const list = iterated && unview(iterated);
+    const literal =
+        list?.kind === "local" ? recordInitializer(list.local) : list;
+    const listed = literal && unview(literal);
+    const sources = iterated
+        ? listed?.kind === "array" &&
+          !listed.elements.some((element) => element.spread)
+            ? listed.elements.map((element) => element.value)
+            : [undefined]
+        : passed && passed.length > 0
+          ? passed
+          : [recordInitializer(local)];
     seen.add(local);
     const primitive = (value: IrExpression): boolean => {
         const known = generationValue(value);
@@ -2143,6 +2165,7 @@ function recordLocalInitializers(program: IrProgram): void {
                 } else if (taker) {
                     unchanging(taker.receiver);
                     takenBy(taker.receiver, taker.element);
+                    iteratedLists.set(taker.element, taker.receiver);
                 } else if (expression.kind === "call") calls.push(expression);
                 else if (
                     expression.kind === "assign" &&
@@ -2167,7 +2190,16 @@ function recordLocalInitializers(program: IrProgram): void {
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
                     const element = unview(statement.initializer);
-                    if (element.kind === "element") {
+                    // A primitive element aliases nothing: a read of the
+                    // element on its own.
+                    if (
+                        element.kind === "element" &&
+                        !holdsOnly(statement.local.type, [
+                            "number",
+                            "string",
+                            "boolean",
+                        ])
+                    ) {
                         takenBy(element.object, statement.local);
                         readElements.add(element);
                     } else if (element.kind === "local")
@@ -2189,6 +2221,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     unchanging(statement.iterable);
                     if (!statement.local.reassigned) {
                         loopIterables.set(statement.local, statement.iterable);
+                        iteratedLists.set(statement.local, statement.iterable);
                         takenBy(statement.iterable, statement.local);
                     }
                 }
@@ -3986,18 +4019,39 @@ function unrollLiteralForEach(program: IrProgram): boolean {
 /**
  * Each `list.map(callback)` over a read-only array literal
  * (`literalElements`) whose callback (`iterationElementTaker`), an arrow
- * function holding no function of its own and returning one value,
- * reaches an engine operation: unrolled at generation, as the entry
- * compiler unrolls a static iteration (`staticIterationCall`), into the
- * array literal of each element's value as generation knows it there
+ * function holding no function of its own and returning one value, the
+ * declarations before it ones generation folds (a destructured element's
+ * parts), reaches an engine operation: unrolled at generation, as the
+ * entry compiler unrolls a static iteration (`staticIterationCall`), into
+ * the array literal of each element's value as generation knows it there
  * (`foldIteration`), each call in it the element's own. Each element's
  * operations are then expressions of their own (an awaited
- * `Promise.all`'s, which `inlineHelpers` takes per call). A call it
- * cannot unroll stays. Whether one unrolled.
+ * `Promise.all`'s, which `inlineHelpers` takes per call). An async
+ * callback's, where an async function's awaited `Promise.all` takes the
+ * list, as the entry compiler runs that ordered setup input: each
+ * element's awaits run in the caller's, in order. A call it cannot unroll
+ * stays. Whether one unrolled.
  */
 function unrollLiteralMap(program: IrProgram): boolean {
     let nextId = freshLocalId(program);
     const unrolled: { call: IrExpression; from: IrFunction }[] = [];
+    // The lists an async function's awaited `Promise.all` takes whole.
+    const awaitedLists = new Set<IrExpression>();
+    for (const fn of program.functions)
+        if (fn.async)
+            walkFunction(fn, (expression) => {
+                const awaited = unview(expression);
+                const all =
+                    awaited.kind === "await" ? unview(awaited.value) : undefined;
+                const [list] =
+                    all?.kind === "call" &&
+                    all.callee.kind === "intrinsic" &&
+                    all.callee.name === "Promise.all" &&
+                    all.arguments.length === 1
+                        ? all.arguments
+                        : [];
+                if (list && !list.spread) awaitedLists.add(unview(list.value));
+            });
     for (const fn of program.functions)
         rewriteFunction(fn, (call) => {
             const taker = iterationElementTaker(call, "map");
@@ -4013,13 +4067,12 @@ function unrollLiteralMap(program: IrProgram): boolean {
             if (
                 !elements ||
                 elements.length > MAX_UNROLLED_ELEMENTS ||
-                callback.async ||
+                (callback.async && !awaitedLists.has(call)) ||
                 callback.generator ||
                 !ts.isArrowFunction(callback.declaration) ||
                 holdsFunction(callback) ||
                 !reachesEngineOperation(callback) ||
-                !only ||
-                only.before.length > 0
+                !only
             )
                 return undefined;
             const [, index] = callback.parameters;
@@ -4027,7 +4080,12 @@ function unrollLiteralMap(program: IrProgram): boolean {
             const values: IrExpression[] = [];
             for (const [at, element] of elements.entries()) {
                 const folded = foldIteration(
-                    { statements: [{ kind: "expression", value: only.returned }] },
+                    {
+                        statements: [
+                            ...only.before,
+                            { kind: "expression", value: only.returned },
+                        ],
+                    },
                     new Map(index ? [[index.local, at]] : []),
                     new Map([[taker.element, element]]),
                 );
@@ -8674,8 +8732,11 @@ function foldSpriteRenderTargets(program: IrProgram): void {
  * A pinned engine operation read as a value (`own(resource,
  * disposeComputeShader)`): a function of the program calling it with its
  * parameters, one per operation, as an arrow would, which the engine reach
- * and emission take as any program function. A rest parameter's, or an
- * operation the engine reach does not know, stays as it is.
+ * and emission take as any program function. Its optional parameters past
+ * those the operation requires are the ones a call of a value of its type
+ * passes: one no call passes is the operation's absent argument. A rest
+ * parameter's, or an operation the engine reach does not know, stays as
+ * it is.
  */
 function wrapPinnedOperationValues(
     program: IrProgram,
@@ -8683,6 +8744,37 @@ function wrapPinnedOperationValues(
 ): void {
     const wrappers = new Map<string, IrFunction>();
     let nextId = freshLocalId(program);
+    // The most arguments a call of a function value passes, by the
+    // declaration of its type's one signature; any call of another value
+    // (no signature, or several) may pass every parameter.
+    const passedCounts = new Map<ts.Declaration, number>();
+    let anyArity = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "call" || expression.callee.kind !== "value")
+                return;
+            const signatures = checker
+                .getNonNullableType(expression.callee.value.type)
+                .getCallSignatures();
+            const declaration =
+                signatures.length === 1
+                    ? signatures[0]!.getDeclaration()
+                    : undefined;
+            if (
+                !declaration ||
+                expression.arguments.some((argument) => argument.spread)
+            ) {
+                anyArity = true;
+                return;
+            }
+            passedCounts.set(
+                declaration,
+                Math.max(
+                    passedCounts.get(declaration) ?? 0,
+                    expression.arguments.length,
+                ),
+            );
+        });
     const wrapper = (
         name: string,
         type: ts.Type,
@@ -8692,10 +8784,11 @@ function wrapPinnedOperationValues(
         const signature = type.getCallSignatures()[0];
         const declaration = signature?.getDeclaration();
         const operation = name.slice(PINNED_PACKAGE.length + 1);
+        const reached = engineOperation(operation);
         if (
             !signature ||
             !declaration ||
-            !engineOperation(operation) ||
+            !reached ||
             signature.getParameters().some((parameter) =>
                 parameter.valueDeclaration &&
                 ts.isParameter(parameter.valueDeclaration) &&
@@ -8715,7 +8808,11 @@ function wrapPinnedOperationValues(
             async: false,
             generator: false,
         };
-        for (const parameter of signature.getParameters()) {
+        const parameters = signature.getParameters();
+        const passed = anyArity
+            ? parameters.length
+            : Math.max(reached.required, passedCounts.get(declaration) ?? 0);
+        for (const parameter of parameters.slice(0, passed)) {
             const at = parameter.valueDeclaration ?? declaration;
             fn.parameters.push({
                 local: {

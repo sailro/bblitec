@@ -526,18 +526,8 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
     for (const [name, native] of PHYSICS_CONSTRAINT_VECTORS) {
         const vector = options.field?.(name);
         if (!vector) continue;
-        const lanes = vector.isNull
-            ? undefined
-            : ["x", "y", "z"].map((lane) => {
-                  const field =
-                      vector.field?.(lane) ??
-                      vector.fail(
-                          `${name} is an { x, y, z } object literal here.`,
-                      );
-                  return number(field, `${name}.${lane}`);
-              });
         fields.push(
-            `.${native} = ${nullablePhysicsLaneCpp("vec3", lanes && `bbl::Vec3d{${lanes.join(", ")}}`)}`,
+            `.${native} = ${nullablePhysicsLaneCpp("vec3", vector.isNull ? undefined : physicsVectorCpp(vector, name))}`,
         );
     }
     const maximum = options.field?.("maxDistance");
@@ -2972,9 +2962,30 @@ export interface HitRecord {
     readonly fields: readonly (readonly [
         name: string,
         read: string,
-        form: "handle" | "number" | "point",
+        form: "handle" | "number" | "point" | "tuple",
     ])[];
 }
+
+/** A lane triple of the pin's ray, as the tuple it holds. */
+function pickingRayLanes(ray: string, member: "origin" | "direction"): string {
+    return `bbl::js::Tuple<3>{${ray}->${member}}`;
+}
+
+/** `createPickingRay`: the pin's ray (`create_picking_ray_array`), or null where none passes. */
+export const PICKING_RAY = {
+    create: (args: readonly string[]): string =>
+        `bbl::upstream::picking_ray::create_picking_ray_array(${args.join(", ")})`,
+    lanes: pickingRayLanes,
+    hit: {
+        result: "ray",
+        miss: "!ray",
+        fields: [
+            ["origin", pickingRayLanes("ray", "origin"), "tuple"],
+            ["direction", pickingRayLanes("ray", "direction"), "tuple"],
+            ["length", "ray->length", "number"],
+        ],
+    } satisfies HitRecord,
+} as const;
 
 /** `pickSprite2D`'s hit, off its `std::optional<bbl::Sprite2DPickResult>`. */
 export const SPRITE_2D_HIT: HitRecord = {
@@ -3067,7 +3078,9 @@ export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
             ? `bbl::ir::box_engine(${read})`
             : form === "point"
               ? `bbl::ir::nullable_tuple(${read})`
-              : `bbl::ir::Value(${read})`,
+              : form === "tuple"
+                ? `bbl::ir::tuple_value(${read})`
+                : `bbl::ir::Value(${read})`,
     );
     return `[&](const auto& ${hit.result}) -> bbl::ir::Value { if (${hit.miss}) return bbl::ir::Value(bbl::ir::Null{}); static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${values.join(", ")}}); }(${pick})`;
 }
@@ -5161,6 +5174,11 @@ export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
  * engine opened on the program's audio session, each promise boxed. Their
  * options are not spelled yet.
  */
+/** `disposeSoundSource`: the source's nodes released. */
+export function soundSourceDisposalCpp(source: string): string {
+    return `bbl::dispose_sound_source(${source})`;
+}
+
 function audioEngineOperations(): Record<string, EngineOperation> {
     return {
         createAudioEngineAsync: {
@@ -5191,6 +5209,14 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             required: 1,
             spell: (_engine, [engine]) =>
                 audioEngineDisposalCpp(AUDIO_ENGINE_DISPOSAL, engine ?? ""),
+            synchronous: true,
+        },
+        disposeSoundSource: {
+            features: ["audio:pinned-engine"],
+            audioLibraryRoot: true,
+            parameters: [handle("audio-source")],
+            required: 1,
+            spell: (_engine, [source]) => soundSourceDisposalCpp(source ?? ""),
             synchronous: true,
         },
         // The resume runs at the call; its promise is already settled.
@@ -5919,7 +5945,11 @@ export function nullablePhysicsFieldCpp(
             shape,
             field && spelledNumber(field, what),
         );
-    // An object literal's lanes, else those of an object the run holds.
+    return nullablePhysicsLaneCpp(shape, physicsVectorCpp(field, what));
+}
+
+/** A physics vector, `bbl::Vec3d`: an object literal's lanes, else those of an object the run holds. */
+function physicsVectorCpp(field: SpelledField, what: string): string {
     const components = ["x", "y", "z"].map((lane) => field.field?.(lane));
     const lanes = components.every((component) => component !== undefined)
         ? components.map((component, index) =>
@@ -5927,7 +5957,7 @@ export function nullablePhysicsFieldCpp(
           )
         : (field.numberFields?.(["x", "y", "z"]) ??
           field.fail(`${what} is an { x, y, z } object here.`));
-    return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
+    return `bbl::Vec3d{${lanes.join(", ")}}`;
 }
 
 /** A physics rotation's quaternion lanes (`{ x, y, z, w }`), as `bbl::Vec4d`. */
@@ -7864,6 +7894,22 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (_engine, [world]) =>
             `bbl::upstream::enable_havok_thin_instance_physics(${world})`,
+        synchronous: true,
+    },
+    releasePhysicsConstraint: {
+        features: ["physics:constraints"],
+        parameters: [handle("physics-world"), handle("physics-constraint")],
+        required: 2,
+        spell: (_engine, [world, constraint]) =>
+            `bbl::upstream::release_physics_constraint(${world}, ${constraint})`,
+        synchronous: true,
+    },
+    enableHavokThinInstanceAdvancedPhysics: {
+        features: ["physics:thin-instances"],
+        parameters: [handle("physics-world")],
+        required: 1,
+        spell: (_engine, [world]) =>
+            `bbl::upstream::enable_havok_thin_instance_advanced_physics(${world})`,
         synchronous: true,
     },
     /** Its radius the pin's own parameter default where omitted. */
@@ -9886,6 +9932,28 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    createPickingRay: {
+        features: ["picking:ray"],
+        parameters: [
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (matrix) =>
+                    `bbl::ir::typed_array<float>(${matrix.cpp}, "createPickingRay")`,
+            },
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 5,
+        spell: (_engine, args) =>
+            hitRecordValueCpp(
+                PICKING_RAY.hit,
+                PICKING_RAY.create(args.map((each) => each ?? "")),
+            ),
+        value: true,
+        synchronous: true,
+    },
     getViewMatrix: cameraMatrixOperation("getViewMatrix"),
     getProjectionMatrix: cameraMatrixOperation("getProjectionMatrix"),
     getViewProjectionMatrix: cameraMatrixOperation("getViewProjectionMatrix"),
@@ -10459,6 +10527,33 @@ export const ENGINE_OPERATIONS = operations({
                 bone ?? "",
                 visible ?? "",
             ),
+        synchronous: true,
+    },
+    setBoneWorldPoseDeferred: {
+        features: [],
+        parameters: [
+            handle("skeleton"),
+            handle("bone"),
+            ...Array.from({ length: 7 }, () => ({
+                kind: "number" as const,
+                precision: "double" as const,
+            })),
+        ],
+        required: 9,
+        spell: (engine, [skeleton, bone, ...lanes]) =>
+            BONE_CONTROL.worldPoseDeferred(
+                engine,
+                skeleton ?? "",
+                bone ?? "",
+                lanes.map((lane) => lane ?? ""),
+            ),
+        synchronous: true,
+    },
+    bakeSkeleton: {
+        features: [],
+        parameters: [handle("skeleton")],
+        required: 1,
+        spell: (engine, [skeleton]) => BONE_CONTROL.bake(engine, skeleton ?? ""),
         synchronous: true,
     },
     /** `SHADOW_ONLY`: its writes over the material, which the engine reach prepares. */
@@ -12012,6 +12107,16 @@ export const BONE_CONTROL = {
         visible: string,
     ): string =>
         `bbl::set_bone_visible(${engine}, ${skeleton}, ${bone}, ${visible})`,
+    /** A bone's world pose, position then rotation lanes, applied at the next bake. */
+    worldPoseDeferred: (
+        engine: string,
+        skeleton: string,
+        bone: string,
+        lanes: readonly string[],
+    ): string =>
+        `bbl::set_bone_world_pose_deferred(${engine}, ${skeleton}, ${bone}, ${lanes.join(", ")})`,
+    bake: (engine: string, skeleton: string): string =>
+        `bbl::bake_skeleton(${engine}, ${skeleton})`,
 } as const;
 
 /** `setPbrLightmap`'s refusals, in either pipeline. */

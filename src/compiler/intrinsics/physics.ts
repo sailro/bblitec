@@ -2102,6 +2102,26 @@ function compilePhysicsBodyTransform(
     };
 }
 
+/** A thin-instance physics mode's switch over its world (`ENGINE_OPERATIONS`). */
+function compileEnableThinInstancePhysics(
+    name:
+        | "enableHavokThinInstancePhysics"
+        | "enableHavokThinInstanceAdvancedPhysics",
+): (context: PhysicsIntrinsicContext, call: ts.CallExpression) => Value {
+    return (context, call) => {
+        context.expectArgumentCount(call, 1, 1);
+        const world = context.compileValue(argumentAt(call, 0));
+        context.expectKind(world, "physics-world", argumentAt(call, 0));
+        const operation = ENGINE_OPERATIONS[name];
+        for (const feature of operation.features)
+            context.reachFeature(feature, call);
+        return {
+            kind: "void",
+            cpp: operation.spell(world.cpp, [world.cpp]),
+        };
+    };
+}
+
 const physicsIntrinsicHandlers = new EmissionMap<
     string,
     (
@@ -2111,31 +2131,13 @@ const physicsIntrinsicHandlers = new EmissionMap<
 >([
     [
         "enableHavokThinInstancePhysics",
-        (context, call) => {
-            context.expectArgumentCount(call, 1, 1);
-            const world = context.compileValue(argumentAt(call, 0));
-            context.expectKind(world, "physics-world", argumentAt(call, 0));
-            const operation = ENGINE_OPERATIONS.enableHavokThinInstancePhysics;
-            for (const feature of operation.features)
-                context.reachFeature(feature, call);
-            return {
-                kind: "void",
-                cpp: operation.spell(world.cpp, [world.cpp]),
-            };
-        },
+        compileEnableThinInstancePhysics("enableHavokThinInstancePhysics"),
     ],
     [
         "enableHavokThinInstanceAdvancedPhysics",
-        (context, call) => {
-            context.expectArgumentCount(call, 1, 1);
-            const world = context.compileValue(argumentAt(call, 0));
-            context.expectKind(world, "physics-world", call);
-            context.reachFeature("physics:thin-instances", call);
-            return {
-                kind: "void",
-                cpp: `bbl::upstream::enable_havok_thin_instance_advanced_physics(${world.cpp})`,
-            };
-        },
+        compileEnableThinInstancePhysics(
+            "enableHavokThinInstanceAdvancedPhysics",
+        ),
     ],
     [
         "getPhysicsBodyInstanceCount",
@@ -2159,10 +2161,12 @@ const physicsIntrinsicHandlers = new EmissionMap<
             const constraint = context.compileValue(argumentAt(call, 1));
             context.expectKind(world, "physics-world", call);
             context.expectKind(constraint, "physics-constraint", call);
-            context.reachFeature("physics:constraints", call);
+            const operation = ENGINE_OPERATIONS.releasePhysicsConstraint;
+            for (const feature of operation.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "void",
-                cpp: `bbl::upstream::release_physics_constraint(${world.cpp}, ${constraint.cpp})`,
+                cpp: operation.spell(world.cpp, [world.cpp, constraint.cpp]),
             };
         },
     ],

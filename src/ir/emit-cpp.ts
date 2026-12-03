@@ -1344,6 +1344,38 @@ class ProgramEmitter {
                     },
                 },
             };
+        // An engine object's vector (`camera.target`), each lane read where
+        // it is: an operation taking its lanes copies them. Its owner is
+        // read once per lane, so one whose read runs no code.
+        if (
+            object.kind === "property" &&
+            this.engineTypeOf(object.object, true) &&
+            !hasEffects(object.object, this.accessorsDefined)
+        ) {
+            const owner = object.object;
+            const lane = (name: string) =>
+                this.engine(expression.node, scope).vectorComponentRead(
+                    this.propertyObjectOperand(owner, scope),
+                    object.name,
+                    name,
+                );
+            if (lane("x"))
+                return {
+                    get cpp() {
+                        return spell();
+                    },
+                    expression,
+                    boxed,
+                    numberFields: (keys) => {
+                        const reads = keys.map((key) =>
+                            typeof key === "string" ? lane(key) : undefined,
+                        );
+                        return reads.every((read) => read !== undefined)
+                            ? reads.map((read) => read!.cpp)
+                            : undefined;
+                    },
+                };
+        }
         // A record a local holds (options a parameter takes), every object
         // of which literals of one shape made: an options bag reads its
         // fields off it.

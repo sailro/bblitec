@@ -154,9 +154,21 @@ export function readsOnlyAnsweredSceneNodes(
 ): boolean {
     const nodes = new Set<ts.Symbol>();
     const lists = new Set<ts.Symbol>();
-    const held = (expression: ts.Expression): boolean =>
-        !lights &&
-        pinnedHandleKind(checker.getTypeAtLocation(expression)) !== undefined;
+    // The type a use holds a node as: its own, or the declared type of the
+    // object literal property it initializes (`root: c.entities[0]` where
+    // the object's type declares `root: SceneNode`).
+    const held = (expression: ts.Expression): boolean => {
+        if (lights) return false;
+        const declared =
+            valueConsumer(expression).kind === "property"
+                ? checker.getContextualType(expression)
+                : undefined;
+        return (
+            pinnedHandleKind(
+                declared ?? checker.getTypeAtLocation(expression),
+            ) !== undefined
+        );
+    };
     /** The expression an operand's value passes to, past its wrappers. */
     const outer = (expression: ts.Expression): ts.Expression => {
         let current: ts.Expression = expression;

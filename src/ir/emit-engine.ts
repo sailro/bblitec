@@ -73,6 +73,7 @@ import { physicsViewerSceneCpp } from "../compiler/physics-viewer-material.js";
 import { assetMeshWalkCpp } from "../compiler/handle-collections.js";
 import {
     nodeMaterialInputsCpp,
+    setNodeInputScalarCpp,
     setNodeInputTextureCpp,
 } from "../compiler/node-input-surface.js";
 import {
@@ -1953,6 +1954,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         value,
                         "a node input's texture",
                     ),
+                )};`;
+            // A scalar node input's value, the uniform the run writes.
+            if (object.handle === "node-input" && name === "value")
+                return `${setNodeInputScalarCpp(
+                    object.cpp,
+                    value.asNumber?.() ??
+                        refuse(node, "A node input's value is a number here."),
                 )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
             // knows (the entry compiler's `emitCameraViewportAssignment`):

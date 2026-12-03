@@ -1,3 +1,4 @@
+import { soundSourceDisposalCpp } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 // Babylon Lite's audio functions call the pin's lowered family
 // (static-sound-library.ts); the engine's disposal of what it holds is
@@ -903,7 +904,14 @@ function compileLibraryCall(
             );
             return {
                 kind: "void",
-                cpp: `bbl::dispose_sound_source(${receiverArgument(context, call, "audio-source", "audio_source")})`,
+                cpp: soundSourceDisposalCpp(
+                    receiverArgument(
+                        context,
+                        call,
+                        "audio-source",
+                        "audio_source",
+                    ),
+                ),
             };
         }
         case "createStreamingSoundAsync": {

@@ -1,4 +1,8 @@
-import { BILLBOARD_SPRITE_HIT, GPU_PICKING } from "../../engine-operations.js";
+import {
+    BILLBOARD_SPRITE_HIT,
+    GPU_PICKING,
+    PICKING_RAY,
+} from "../../engine-operations.js";
 import { EmissionSet } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -118,7 +122,7 @@ export function compilePickingIntrinsic(
             );
             const ray = context.allocateTemporaryCppName("ray");
             const tupleField = (member: "origin" | "direction") => ({
-                cpp: `bbl::js::Tuple<3>{${ray}->${member}}`,
+                cpp: PICKING_RAY.lanes(ray, member),
                 accepts: (type: DataType) =>
                     type.kind === "tuple" && type.arity === 3,
             });
@@ -140,7 +144,7 @@ export function compilePickingIntrinsic(
                                 `const auto${index === 2 ? "&" : ""} ${names[index]} = ${cpp};`,
                         )
                         .join(" ") +
-                    ` const auto ${ray} = bbl::upstream::picking_ray::create_picking_ray_array(${names.join(", ")});`,
+                    ` const auto ${ray} = ${PICKING_RAY.create(names)};`,
                 miss: `!${ray}`,
             });
         }

@@ -332,6 +332,7 @@ import {
     possibleExpressions,
     possibleObjectFields,
     literalOf,
+    isReadOnlyLiteral,
     localInitializer,
     loopIterable,
     unchangedField,
@@ -2718,9 +2719,19 @@ function reachOnce(
                 visible.node,
                 "setSubtreeVisible's visibility is reached as a boolean only.",
             );
-        const kind = pinnedHandleKind(node.type);
-        if (kind === "mesh") return;
-        if (kind === undefined || !isSubtreeNodeKind(kind))
+        // A mesh, or a scene node: a union of them (`Mesh | SceneNode`)
+        // is a scene node, whose subtree the pin's call takes as well.
+        const kinds = unionMembers(checker.getNonNullableType(node.type)).map(
+            pinnedHandleKind,
+        );
+        if (kinds.every((kind) => kind === "mesh")) return;
+        if (
+            !kinds.every(
+                (kind) =>
+                    kind !== undefined &&
+                    (kind === "mesh" || isSubtreeNodeKind(kind)),
+            )
+        )
             refuse(
                 node.node,
                 "setSubtreeVisible takes a mesh or a scene node the engine reach knows.",
@@ -2997,17 +3008,22 @@ function reachOnce(
     const values = new Map<IrLocal, Reached>();
     /** Whether a property read may run a getter's code (`definesAccessors`). */
     const accessorReads = definesAccessors(program);
-    let scenes = 0;
+    /** The scenes the program creates, in run order. */
+    const scenes: (Reached & { kind: "scene" })[] = [];
     /** A scene the program creates (`createSceneContext`, `createOverlayScene`). */
-    const newScene = (surface = false): Reached => ({
-        kind: "scene",
-        value: {
+    const newScene = (surface = false): Reached => {
+        const scene: Reached & { kind: "scene" } = {
             kind: "scene",
-            cpp: `scene${scenes++}`,
-            sceneTopologyState: { lights: [] },
-        },
-        ...(surface ? { surface: true as const } : {}),
-    });
+            value: {
+                kind: "scene",
+                cpp: `scene${scenes.length}`,
+                sceneTopologyState: { lights: [] },
+            },
+            ...(surface ? { surface: true as const } : {}),
+        };
+        scenes.push(scene);
+        return scene;
+    };
     /** What `executedModuleReference` reads: the program's symbols and its file. */
     const moduleReferences: ExecutedModuleReferenceContext = {
         symbols: new CompilerSymbols(checker),
@@ -4690,6 +4706,27 @@ function reachOnce(
      * An engine operation, its arguments reached first; `atRunTime` where
      * the reach does not walk it once in run order (`constructAt`).
      */
+    /** The scene mesh each clone out of run order records (`recordMeshClone`), by its call. */
+    const runTimeClones = new Map<IrExpression, number>();
+    /**
+     * Whether a mesh is a local of a synchronous function, never
+     * reassigned, an engine operation made, read in that function: the
+     * read runs in the segment that made the mesh, before any frame
+     * draws it (the entry compiler's `creationInSegment`).
+     */
+    const madeInSegment = (mesh: IrExpression | undefined): boolean => {
+        const read = mesh && unview(mesh);
+        if (
+            read?.kind !== "local" ||
+            read.local.reassigned ||
+            read.local.captured
+        )
+            return false;
+        const fn = read.local.function;
+        const made = localInitializer(read.local);
+        if (fn.async || fn.generator || !made) return false;
+        return engineCallName(unview(made)) !== undefined;
+    };
     /** `enablePbrLocalCubemap`'s candidate count, once it ran. */
     let localCubemapCandidates: number | undefined;
     /**
@@ -5100,21 +5137,42 @@ function reachOnce(
                 ),
             );
         }
-        // A scene mesh's clone, or a loaded one's, in run order, a mesh of
-        // its own (`EngineOperation.cloneOf`, the entry compiler's rule).
+        // A scene mesh's clone, or a loaded one's, a mesh of its own
+        // (`EngineOperation.cloneOf`, the entry compiler's rule); a mesh
+        // the program types as one where the reach knows none, a clone of
+        // any thin-instance owner. Out of run order, one record for the
+        // site, a clone of any owner, as the entry compiler records a
+        // callback's.
+        const clonedArgument =
+            reached.cloneOf === undefined
+                ? undefined
+                : argument(call, reached.cloneOf);
         const cloned =
             reached.cloneOf === undefined ? undefined : args[reached.cloneOf];
         if (
-            !atRunTime &&
-            (cloned?.kind === "mesh" ||
-                (cloned?.kind === "runtime-mesh" && !cloned.whole))
-        )
-            return {
-                kind: "mesh",
-                sceneMeshIndex: sceneManifest.recordMeshClone(
-                    cloned.kind === "mesh" ? cloned.sceneMeshIndex : undefined,
-                ),
-            };
+            cloned?.kind === "mesh" ||
+            (cloned?.kind === "runtime-mesh" && !cloned.whole) ||
+            (cloned === undefined &&
+                clonedArgument !== undefined &&
+                pinnedHandleKind(clonedArgument.type) === "mesh")
+        ) {
+            if (!atRunTime)
+                return {
+                    kind: "mesh",
+                    sceneMeshIndex: sceneManifest.recordMeshClone(
+                        cloned?.kind === "mesh"
+                            ? cloned.sceneMeshIndex
+                            : undefined,
+                    ),
+                };
+            let sceneMeshIndex = runTimeClones.get(call);
+            if (sceneMeshIndex === undefined)
+                runTimeClones.set(
+                    call,
+                    (sceneMeshIndex = sceneManifest.recordMeshClone(undefined)),
+                );
+            return { kind: "mesh", sceneMeshIndex };
+        }
         if (reached.sceneMesh !== undefined)
             return {
                 kind: "mesh",
@@ -7720,7 +7778,9 @@ function reachOnce(
                         `${name} takes a mesh the engine reach knows.`,
                     );
                 if (name === "setThinInstances") {
-                    if (atRunTime)
+                    // Out of run order, on a mesh its synchronous function
+                    // made before: no frame draws the mesh without it.
+                    if (atRunTime && !madeInSegment(args[0] && argument(call, 0)))
                         refuse(
                             call.node,
                             "A thin-instance pool attached out of run order is not reached yet.",
@@ -9962,12 +10022,30 @@ function reachOnce(
             case "removeFromScene": {
                 const [scene, resource] = args;
                 const removed = argument(call, 1);
-                if (
-                    resource === undefined &&
-                    removed &&
-                    pinnedHandleKind(removed.type) === "mesh"
-                )
+                const kinds =
+                    resource === undefined && removed
+                        ? unionMembers(
+                              checker.getNonNullableType(removed.type),
+                          ).map(pinnedHandleKind)
+                        : [];
+                if (kinds.length > 0 && kinds.every((kind) => kind === "mesh"))
                     return undefined;
+                // A node handle only the run knows, or a mesh (its type's
+                // union of them).
+                if (
+                    kinds.length > 0 &&
+                    kinds.every(
+                        (kind) =>
+                            kind === "mesh" ||
+                            (kind !== undefined &&
+                                (
+                                    SCENE_REMOVAL.nodeKinds as readonly string[]
+                                ).includes(kind)),
+                    )
+                ) {
+                    reachFeature(SCENE_REMOVAL.nodeFeature, call.node);
+                    return undefined;
+                }
                 if (resource?.kind === "light") {
                     if (scene?.kind !== "scene")
                         return refuse(
@@ -9975,7 +10053,10 @@ function reachOnce(
                             "A light removed from a scene the engine reach does not know.",
                         );
                     sceneManifest.removeSceneLight(scene.value, resource.value);
-                } else if (resource?.kind === "asset")
+                } else if (
+                    resource?.kind === "asset" ||
+                    resource?.kind === "node-clone"
+                )
                     reachFeature(SCENE_REMOVAL.nodeFeature, call.node);
                 else if (
                     resource?.kind !== "mesh" &&
@@ -11348,25 +11429,31 @@ function reachOnce(
             );
     };
     /**
-     * `material.inputs.name.texture = texture` (the entry compiler's
-     * `compileNodeInputMutation`): a plain store, before scene registration
-     * and the engine's start, in run order or where an in-place block
-     * stands (`runsInPlace`), which the material's binding then holds.
+     * `material.inputs.name.texture = texture` or `.value = number` (the
+     * entry compiler's `compileNodeInputMutation`): a plain store; a
+     * texture's before scene registration and the engine's start, in run
+     * order or where an in-place block stands (`runsInPlace`), which the
+     * material's binding then holds, a scalar's wherever the run writes
+     * its uniform.
      */
-    const isNodeInputTextureStore = (
+    const isNodeInputStore = (
         target: IrPlace & { kind: "property" },
     ): boolean =>
-        target.name === "texture" &&
+        (target.name === "texture" || target.name === "value") &&
         engineHandleKind(
             checker.getNonNullableType(unview(target.object).type),
         ) === "node-input";
-    const nodeInputTextureStore = (
+    const nodeInputStore = (
         store: IrExpression & { kind: "assign" },
         ordered: boolean,
     ): void => {
         if (store.operator !== undefined)
             refuse(store.node, NODE_INPUT_REFUSALS.computed);
-        if ((!ordered && !runsInPlace(store)) || registered || started)
+        if (
+            store.target.kind === "property" &&
+            store.target.name === "texture" &&
+            ((!ordered && !runsInPlace(store)) || registered || started)
+        )
             refuse(store.node, NODE_INPUT_REFUSALS.order);
         reachFeature(NODE_INPUTS_FEATURE, store.node);
     };
@@ -11421,6 +11508,22 @@ function reachOnce(
         const walked = name === "material" && recursiveMeshWalkStore(stored.node);
         if (walked)
             storeSpellings.set(stored, { kind: "walked-mesh-material" });
+        // A scene's camera stored out of run order, on any scene the
+        // program made where the reach knows none, is the run's: a
+        // flow-map build cannot replay it (`unorderedCameraWrite`).
+        if (
+            !ordered &&
+            name === "camera" &&
+            (reachedOwner?.kind === "scene" ||
+                (!reachedOwner && engineHandleKind(object) === "scene"))
+        ) {
+            unorderedCameraWrite(stored.node);
+            for (const scene of reachedOwner?.kind === "scene"
+                ? [reachedOwner]
+                : scenes)
+                delete scene.camera;
+            return;
+        }
         const owner =
             reachedOwner ??
             (name === "material" ? chosenMesh(target.object) : undefined) ??
@@ -11489,6 +11592,7 @@ function reachOnce(
                 stored.node,
                 "A mesh material stored out of run order, on one of several paths the reach walks, is not reached yet.",
             );
+
         if (
             !ordered &&
             MESH_DEFORMATIONS.some((each) => each.property === name)
@@ -11496,11 +11600,6 @@ function reachOnce(
             refuse(
                 stored.node,
                 `A mesh's ${name} attached out of run order is not reached yet: composition reads the attachment.`,
-            );
-        if (!ordered && name === "camera")
-            refuse(
-                stored.node,
-                "A store the engine reach records, on an object it does not know or where run order settles it, is not reached yet out of run order.",
             );
         // A mesh's id and a light's include set join when the set is
         // stored (`includedMeshesDefinition`); the pin joins them at each
@@ -13705,9 +13804,9 @@ function reachOnce(
                     recordedStore(value, value.target, owner, stored, true);
                 else if (
                     value.target.kind === "property" &&
-                    isNodeInputTextureStore(value.target)
+                    isNodeInputStore(value.target)
                 )
-                    nodeInputTextureStore(value, true);
+                    nodeInputStore(value, true);
                 else if (value.target.kind === "property")
                     store(
                         owner,
@@ -14956,7 +15055,10 @@ function reachOnce(
                 (parameter.kind === "bag" && parameter.callbacks)
             ) {
                 const bag = argument(call, index);
-                if (bag) reachBag(name, bag, parameter);
+                // An absent bag passes undefined (a function value's call
+                // of the operation spells each parameter it leaves).
+                if (bag && generationValue(bag) !== undefined)
+                    reachBag(name, bag, parameter);
                 continue;
             }
             if (
@@ -15311,8 +15413,8 @@ function reachOnce(
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
         // alone (`gltfEntitiesSoleRoot`), or such a container, each one a
-        // run-time choice may be (`containerOwners`), nor a node added (a
-        // scene node handle, a clone's, holds no light); a light joins or leaves the
+        // run-time choice may be (`containerOwners`), nor a node added or
+        // removed (a scene node handle, a clone's, holds no light); a light joins or leaves the
         // scene's lights, which run order counts. A caster list the run
         // builds (a list, or a literal spreading one) makes its generator's
         // casters dynamic, at every call alike (`recordShadowTaskCasters`).
@@ -15325,7 +15427,21 @@ function reachOnce(
             );
         };
         const entity = added && boundValue(added);
-        const addedKind = added && pinnedHandleKind(added.type);
+        // A mesh or a scene node handle, or a union of them (a scene node
+        // handle, a clone's, holds no light).
+        const addedKinds = added
+            ? unionMembers(checker.getNonNullableType(added.type)).map(
+                  pinnedHandleKind,
+              )
+            : [];
+        const addedNode =
+            addedKinds.length > 0 &&
+            addedKinds.every(
+                (kind) =>
+                    kind === "mesh" ||
+                    kind === "transform-node" ||
+                    kind === "scene-node",
+            );
         const soleRoot = (asset: CompileAsset | undefined): boolean =>
             asset?.kind === "gltf" &&
             gltfEntitiesSoleRoot(gltf, call.node, asset) === true;
@@ -15382,12 +15498,9 @@ function reachOnce(
             (name === "setShadowTaskCasterMeshes" &&
                 added !== undefined &&
                 runBuiltList(added)) ||
-            (name === "addToScene" &&
-                (addedKind === "transform-node" ||
-                    addedKind === "scene-node")) ||
             ((name === "addToScene" || name === "removeFromScene") &&
                 added !== undefined &&
-                (addedKind === "mesh" ||
+                (addedNode ||
                     (entity?.kind === "asset-entity" &&
                         soleRoot(entity.asset)) ||
                     soleRootContainers(added)))
@@ -15851,7 +15964,7 @@ function reachOnce(
                 value.target.kind === "property" &&
                 (RECORDED_STORES.includes(value.target.name) ||
                     ssaoMember(value.target) ||
-                    isNodeInputTextureStore(value.target) ||
+                    isNodeInputStore(value.target) ||
                     guardedSlotStores.has(value.node) ||
                     pbrTextureSlotProp(value.target.name)?.setup ===
                         "rebuilt" ||
@@ -15916,8 +16029,8 @@ function reachOnce(
                     stored.target.kind !== "property"
                 )
                     return;
-                if (isNodeInputTextureStore(stored.target))
-                    return nodeInputTextureStore(stored, false);
+                if (isNodeInputStore(stored.target))
+                    return nodeInputStore(stored, false);
                 if (nativeRandomStore(stored)) return randomOverride(stored);
                 const owner = runtimeValue(stored.target.object);
                 // A native set's system scalar, written at run time wherever.
@@ -18451,10 +18564,11 @@ interface PbrRunTimeProps {
 /**
  * `createPbrMaterial`'s `baseColorFactor`: four channels generation knows,
  * or a fresh array's four channels, each bound at run time: an array
- * literal's, or the one a conditional of two array literals chooses. The
- * pin keeps the array by identity; a fresh literal is reachable only
- * through the material, so its channels are the factor. Another array,
- * which the program may go on writing, is not reached yet.
+ * literal's, or the one a conditional of two array literals chooses,
+ * directly or through a local no read changes. The pin keeps the array by
+ * identity; a fresh literal no one writes keeps its channels, so they are
+ * the factor. Another array, which the program may go on writing, is not
+ * reached yet.
  */
 function pbrBaseColorFactor(
     factor: IrExpression | undefined,
@@ -18471,12 +18585,21 @@ function pbrBaseColorFactor(
         );
     };
     const chosen = unview(factor);
+    // A local never reassigned declared with one, which no read changes
+    // (`isReadOnlyLiteral`): the array the pin keeps holds its channels.
+    const declared =
+        chosen.kind === "local" &&
+        !chosen.local.reassigned &&
+        isReadOnlyLiteral(chosen.local)
+            ? localInitializer(chosen.local)
+            : undefined;
+    const literal = declared ? unview(declared) : chosen;
     if (
-        !fresh(factor) &&
+        !fresh(literal) &&
         !(
-            chosen.kind === "conditional" &&
-            fresh(chosen.then) &&
-            fresh(chosen.otherwise)
+            literal.kind === "conditional" &&
+            fresh(literal.then) &&
+            fresh(literal.otherwise)
         )
     )
         return refuse(

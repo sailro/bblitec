@@ -22,6 +22,11 @@ export function setNodeInputTextureCpp(input: string, texture: string): string {
     return `bbl::set_node_input_texture(${input}, ${texture})`;
 }
 
+/** `input.value = number` on a scalar node input; it yields the number. */
+export function setNodeInputScalarCpp(input: string, value: string): string {
+    return `bbl::set_node_input_scalar(${input}, ${value})`;
+}
+
 /** Why a node input store refuses: a computed one, or one after scene registration. */
 export const NODE_INPUT_REFUSALS = {
     computed:
@@ -215,7 +220,7 @@ export function compileNodeInputMutation(
         });
         return {
             kind: "number",
-            cpp: `bbl::set_node_input_scalar(${owner}, ${value})`,
+            cpp: setNodeInputScalarCpp(owner, value),
             freshData: true,
         };
     }
