@@ -2934,6 +2934,9 @@ export function sprite2DPropsFromBag(
         return field && `static_cast<double>(${field.cpp})`;
     };
     const flag = (name: string) => bag.field?.(name)?.cpp;
+    // A test between two literals: each arm's props, as the test chooses.
+    if (bag.arms)
+        return `(${bag.arms.condition.boolean?.() ?? bag.fail("Sprite props' test is a boolean here.")} ? ${sprite2DPropsFromBag(bag.arms.then, positionRequired)} : ${sprite2DPropsFromBag(bag.arms.otherwise, positionRequired)})`;
     if (!bag.names)
         bag.fail("Sprite props are spelled from an object literal only.");
     for (const name of bag.names)
@@ -3049,14 +3052,16 @@ export function spriteClearColorCpp(
  * it needs no reader.
  */
 function spriteRendererOptionsFromBag(options: SpelledField): string {
-    const layers = options.field?.("layers")?.elements?.();
-    if (!layers)
-        return options.fail(
-            "createSpriteRenderer's layers are spelled from an array literal only.",
-        );
+    const field =
+        options.field?.("layers") ??
+        options.fail("createSpriteRenderer takes its layers.");
+    // A list with spreads, held as a value: its layers unboxed at run time.
+    const layers = field.elements?.();
     const clearValue = options.field?.("clearValue");
     return spriteRendererOptionsCpp(
-        `{${layers.map((layer) => layer.cpp).join(", ")}}`,
+        layers
+            ? `{${layers.map((layer) => layer.cpp).join(", ")}}`
+            : `bbl::ir::engine_handles<${engineObjectCppType("sprite-layer")}>(${field.cpp}, "a sprite layer")`,
         options.field?.("clear")?.cpp ?? "true",
         {
             color: clearValue
@@ -9972,9 +9977,10 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** The `params` vec4 a custom shader reads, as a `bbl::Vec4` (prepared by the engine reach). */
+    /** Its params' lanes, known or the run's, prepared wherever it runs. */
     setSprite2DShaderParams: {
         features: [],
-        parameters: [handle("sprite-layer"), { kind: "prepared" }],
+        parameters: [handle("sprite-layer"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (engine, [layer, params]) =>
             `bbl::set_sprite_2d_shader_params(${engine}, ${layer}, ${params})`,
@@ -9982,7 +9988,10 @@ export const ENGINE_OPERATIONS = operations({
     },
     setBillboardShaderParams: {
         features: [],
-        parameters: [handle("billboard-system"), { kind: "prepared" }],
+        parameters: [
+            handle("billboard-system"),
+            { kind: "prepared", anywhere: true },
+        ],
         required: 2,
         spell: (engine, [system, params]) =>
             `bbl::set_billboard_shader_params(${engine}, ${system}, ${params})`,

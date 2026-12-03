@@ -4147,6 +4147,27 @@ function reachOnce(
             return makes;
         }));
     /**
+     * Whether a sprite layer the program creates may have depth: its
+     * options name a `depth` other than a known "none".
+     */
+    let depth: boolean | undefined;
+    const depthLayers = (): boolean =>
+        (depth ??= program.functions.some((fn) => {
+            let found = false;
+            walkFunction(fn, (each) => {
+                if (engineCallName(each) !== "createSprite2DLayer") return;
+                const options = argument(each, 1);
+                const field = options && objectField(options, "depth");
+                if (
+                    !options ||
+                    unview(options).kind !== "object" ||
+                    (field && generationValue(field) !== "none")
+                )
+                    found = true;
+            });
+            return found;
+        }));
+    /**
      * Whether the program attaches a thin-instance pool (`setThinInstances`):
      * a pool operation on a mesh only the run knows (one a runtime record
      * selects) then names a mesh owning one, as the entry compiler takes it
@@ -8190,12 +8211,18 @@ function reachOnce(
                         : undefined;
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
+                    // An array literal's lanes, else a held list's first four.
+                    const fail = (): never =>
+                        at(1).fail(`${name}'s params take four numbers.`);
+                    const literal = at(1)
+                        .elements?.()
+                        .map((lane) => lane.number?.() ?? fail());
+                    if (literal && literal.length !== 4) fail();
                     const params =
                         lanes ??
-                        (
-                            at(1).lanes?.(4) ??
-                            at(1).fail(`${name}'s params take four numbers.`)
-                        ).map((lane) => `static_cast<float>(${lane})`);
+                        (literal ?? at(1).lanes?.(4) ?? fail()).map(
+                            (lane) => `static_cast<float>(${lane})`,
+                        );
                     return reached.spell(engine, [
                         at(0).cpp,
                         `bbl::Vec4{${params.join(", ")}}`,
@@ -8227,19 +8254,29 @@ function reachOnce(
                         "createSpriteRenderer's layers are an array literal here.",
                     );
                 for (const element of listed.elements) {
-                    const layer = element.spread
-                        ? undefined
-                        : expression(element.value);
-                    if (layer?.kind !== "sprite-layer")
-                        refuse(
-                            element.value.node,
-                            "A sprite renderer layer the engine reach does not know.",
-                        );
-                    if (layer.depth !== "none")
-                        refuse(
-                            element.value.node,
-                            SPRITE_RENDERER_DEPTH_REFUSAL,
-                        );
+                    // A spread's layers, a list the reach knows each of, or
+                    // a list of layers of a program none of whose layers
+                    // has depth (`depthLayers`).
+                    const reached = expression(element.value);
+                    const layers = element.spread
+                        ? reached?.kind === "tuple"
+                            ? reached.values
+                            : !depthLayers()
+                              ? []
+                              : [undefined]
+                        : [reached];
+                    for (const layer of layers) {
+                        if (layer?.kind !== "sprite-layer")
+                            return refuse(
+                                element.value.node,
+                                "A sprite renderer layer the engine reach does not know.",
+                            );
+                        if (layer.depth !== "none")
+                            refuse(
+                                element.value.node,
+                                SPRITE_RENDERER_DEPTH_REFUSAL,
+                            );
+                    }
                 }
                 // The entry compiler spells a literal colour the program
                 // retains with a reader: generation knows its channels too.
@@ -11485,34 +11522,52 @@ function reachOnce(
         family: "sprite" | "billboard",
         options: IrExpression,
         built: {
-            readonly cpp: (descriptor: string | undefined) => string;
+            readonly cpp: (
+                descriptor: string | undefined,
+                field: (name: string) => string,
+            ) => string;
             readonly customShader?: IrExpression;
+            /** The options only the run knows, read off the value it holds. */
+            readonly runtime?: readonly string[];
         },
     ): void => {
         const shader = built.customShader;
-        if (!shader) {
-            prepared.set(options, built.cpp(undefined));
+        const unknown = (field: string): never =>
+            refuse(options.node, `${name}'s ${field} has no spelling here.`);
+        if (!shader && !built.runtime?.length) {
+            prepared.set(options, built.cpp(undefined, unknown));
             sceneManifest.recordPlainSpriteProgram(family);
             return;
         }
-        const held = unview(shader);
-        const descriptor = held.kind === "local" ? expression(held) : undefined;
-        if (
-            descriptor?.kind !== "sprite-custom-shader" ||
-            descriptor.family !== family
-        )
-            return refuse(shader.node, spriteCustomShaderOptionRefusal(family));
+        if (shader) {
+            const held = unview(shader);
+            const descriptor =
+                held.kind === "local" ? expression(held) : undefined;
+            if (
+                descriptor?.kind !== "sprite-custom-shader" ||
+                descriptor.family !== family
+            )
+                return refuse(
+                    shader.node,
+                    spriteCustomShaderOptionRefusal(family),
+                );
+        } else sceneManifest.recordPlainSpriteProgram(family);
         const operation = engineOperation(name);
         if (!operation) return refuseUnknownOperation(name, call);
         preparedCalls.set(call, (engine, operands) => {
             const at = spelledOperand(call, name, operands);
-            const value =
-                at(1).field?.("customShader")?.cpp ??
-                refuse(
-                    shader.node,
-                    `${name}'s customShader has no spelling here.`,
-                );
-            return operation.spell(engine, [at(0).cpp, built.cpp(value)]);
+            const field = (each: string): string =>
+                at(1).field?.(each)?.number?.() ??
+                at(1).field?.(each)?.cpp ??
+                unknown(each);
+            const value = shader
+                ? (at(1).field?.("customShader")?.cpp ??
+                  unknown("customShader"))
+                : undefined;
+            return operation.spell(engine, [
+                at(0).cpp,
+                built.cpp(value, field),
+            ]);
         });
     };
     /** `xs.push(v)` on a local, one value pushed: the local and the value. */
@@ -15906,31 +15961,45 @@ function reachOnce(
  * where the run holds it (`spriteCustomShaderFields`); a view refuses.
  */
 function sprite2DLayerOptions(value: IrExpression): {
-    readonly cpp: (descriptor: string | undefined) => string;
+    readonly cpp: (
+        descriptor: string | undefined,
+        field: (name: string) => string,
+    ) => string;
     readonly depth: string;
     readonly customShader?: IrExpression;
+    readonly runtime: readonly string[];
 } {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const { known, blend, customShader } = spriteFactoryOptions(
+    const { known, blend, customShader, runtime } = spriteFactoryOptions(
         value,
         "createSprite2DLayer",
         "sprite",
         ["capacity", "opacity", "visible", "order", "depth", "layerZ", "pivot"],
+        ["capacity", "opacity", "order", "layerZ"],
     );
     const number = (
         name: "capacity" | "opacity" | "order" | "layerZ",
         precision: "float" | "double",
+        field: (name: string) => string,
     ) => {
-        const field = known[name];
-        if (field === undefined) return {};
-        if (typeof field !== "number")
+        // A number only the run knows, converted as the pin's field holds it.
+        if (runtime.includes(name))
+            return {
+                [name]:
+                    precision === "float"
+                        ? `static_cast<float>(${field(name)})`
+                        : field(name),
+            };
+        const value = known[name];
+        if (value === undefined) return {};
+        if (typeof value !== "number")
             return fail(`createSprite2DLayer's ${name} takes a number.`);
         return {
             [name]:
                 precision === "float"
-                    ? floatLiteral(field)
-                    : doubleLiteral(field),
+                    ? floatLiteral(value)
+                    : doubleLiteral(value),
         };
     };
     const visible = known.visible;
@@ -15952,23 +16021,27 @@ function sprite2DLayerOptions(value: IrExpression): {
         depth,
         site,
     );
-    const cpp = (descriptor: string | undefined) =>
+    const cpp = (
+        descriptor: string | undefined,
+        field: (name: string) => string,
+    ) =>
         sprite2DLayerOptionsCpp({
-            ...number("capacity", "double"),
+            ...number("capacity", "double", field),
             blend: blendCpp,
-            ...number("opacity", "float"),
+            ...number("opacity", "float", field),
             ...(typeof visible === "boolean"
                 ? { visible: String(visible) }
                 : {}),
-            ...number("order", "float"),
+            ...number("order", "float", field),
             depth: depthCpp,
-            ...number("layerZ", "double"),
+            ...number("layerZ", "double", field),
             ...(pivot ? { pivot: pivot.map(doubleLiteral) } : {}),
             ...spriteCustomShaderFields(descriptor),
         });
     return {
         cpp,
         depth,
+        runtime,
         ...(customShader === undefined ? {} : { customShader }),
     };
 }
@@ -15984,8 +16057,11 @@ function spriteFactoryOptions(
     operation: string,
     family: "sprite" | "billboard",
     names: readonly string[],
+    runtimeNumbers: readonly string[] = [],
 ): {
     known: Record<string, GenerationValue>;
+    /** The `runtimeNumbers` options only the run knows, each a number. */
+    runtime: string[];
     blend?: string;
     feature?: Feature;
     customShader?: IrExpression;
@@ -16002,6 +16078,7 @@ function spriteFactoryOptions(
     let feature: Feature | undefined;
     let customShader: IrExpression | undefined;
     const known: Record<string, GenerationValue> = {};
+    const runtime: string[] = [];
     for (const [index, field] of object.layout.fields.entries()) {
         const part = object.fields[index];
         if (!part) continue;
@@ -16024,6 +16101,14 @@ function spriteFactoryOptions(
         if (!names.includes(field.name))
             fail(`${operation}'s '${field.name}' is not reached yet.`);
         const knownPart = generationValue(part);
+        if (
+            knownPart === UNKNOWN_AT_GENERATION &&
+            runtimeNumbers.includes(field.name) &&
+            holdsOnly(part.type, ["number"])
+        ) {
+            runtime.push(field.name);
+            continue;
+        }
         if (knownPart === UNKNOWN_AT_GENERATION)
             return fail(
                 `${operation}'s ${field.name} is not a value generation knows here.`,
@@ -16032,6 +16117,7 @@ function spriteFactoryOptions(
     }
     return {
         known,
+        runtime,
         ...(blend === undefined ? {} : { blend }),
         ...(feature === undefined ? {} : { feature }),
         ...(customShader === undefined ? {} : { customShader }),

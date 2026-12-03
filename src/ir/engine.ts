@@ -5668,13 +5668,25 @@ export type OptionLiteral =
 
 /**
  * An options literal of plain fields and spreads of a test between two
- * plain literals, as its arms (`OptionLiteral`); undefined for another
- * expression, and for a plain literal (`objectFields`).
+ * plain literals, or a test between two plain literals itself
+ * (`c ? { a } : { b }`), as its arms (`OptionLiteral`); undefined for
+ * another expression, and for a plain literal (`objectFields`).
  */
 export function conditionalOptionLiteral(
     expression: IrExpression,
 ): OptionLiteral | undefined {
     const object = unview(expression);
+    if (object.kind === "conditional") {
+        const then = objectFields(object.then);
+        const otherwise = objectFields(object.otherwise);
+        return then && otherwise
+            ? {
+                  condition: object.test,
+                  then: { fields: then },
+                  otherwise: { fields: otherwise },
+              }
+            : undefined;
+    }
     if (
         object.kind !== "object-members" ||
         !object.members.some((member) => member.kind === "spread")
