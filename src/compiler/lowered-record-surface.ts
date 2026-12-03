@@ -9,6 +9,7 @@ import ts from "typescript";
 import { cppIdentifier, snakeCase } from "../cpp-literals.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import type { LoweredLibrary } from "../lowering/library-runtime.js";
+import type { EngineObjectKind } from "./data-types/handles.js";
 import { MESH_LOD_LIBRARY } from "../lowering/mesh-lod-library.js";
 import type { PinnedRecordModel } from "../lowering/pinned-record-lowerer.js";
 import {
@@ -375,8 +376,24 @@ const LIBRARY_NODES = LOWERED_LIBRARIES.map(({ library }) => library.node);
 /**
  * `node.parent = mesh` or `= null` on a lowered library's scene node: the
  * node composes its world under the native mesh's
- * (`library::set_node_parent`), read when the node's world is.
+ * (`library::set_node_parent`), read when the node's world is; the
+ * feature its mesh's world read reaches.
  */
+export const LIBRARY_NODE_PARENT = {
+    feature: "mesh:geometry-access",
+    cpp: (node: string, parent: { readonly engine: string; readonly mesh: string } | null): string =>
+        parent
+            ? `bbl::library::set_node_parent(*${node}, bbl::StoredEngine(${parent.engine}), ${parent.mesh});`
+            : `bbl::library::clear_node_parent(*${node});`,
+} as const;
+
+/** Whether a handle kind holds a lowered library's scene node. */
+export function isLibraryNodeHandle(handle: EngineObjectKind): boolean {
+    const held = loweredRecordOfHandle(handle);
+    return held !== undefined && held.record === held.library.node;
+}
+
+/** `node.parent = ...` on a lowered library's scene node (`LIBRARY_NODE_PARENT`). */
 export function emitLibraryNodeParent(
     context: Pick<
         LoweringServices,
@@ -413,7 +430,7 @@ export function emitLibraryNodeParent(
     if (expression.right.kind === ts.SyntaxKind.NullKeyword) {
         context.emit({
             kind: "expression",
-            code: `bbl::library::clear_node_parent(*${node.cpp});`,
+            code: LIBRARY_NODE_PARENT.cpp(node.cpp, null),
         });
         return true;
     }
@@ -423,10 +440,13 @@ export function emitLibraryNodeParent(
             expression.right,
             "A library node's parent is a mesh natively.",
         );
-    context.reachFeature("mesh:geometry-access", expression);
+    context.reachFeature(LIBRARY_NODE_PARENT.feature, expression);
     context.emit({
         kind: "expression",
-        code: `bbl::library::set_node_parent(*${node.cpp}, bbl::StoredEngine(${context.requireEngine(parent, expression.right)}), ${parent.cpp});`,
+        code: LIBRARY_NODE_PARENT.cpp(node.cpp, {
+            engine: context.requireEngine(parent, expression.right),
+            mesh: parent.cpp,
+        }),
     });
     return true;
 }

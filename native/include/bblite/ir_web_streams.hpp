@@ -12,6 +12,7 @@
 #include <bblite/js_encoding.hpp>
 #include <bblite/pal_fetch_response.hpp>
 #include <bblite/pal_packaged_fetch.hpp>
+#include <bblite/web_platform.hpp>
 
 #include <cstdint>
 #include <string>
@@ -45,6 +46,8 @@ namespace detail {
 [[nodiscard]] inline Value controller_enqueue_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value controller_close_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value controller_error_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_signal(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value request_init_headers(const Value& self, Array<Value> arguments);
 } // namespace detail
 
 inline const Class blob_class{
@@ -82,6 +85,14 @@ inline const Class readable_stream_controller_class{
     {}};
 /** A response's Headers, which a Response init copies. */
 inline const Class headers_class{"Headers", nullptr, {}, {}, nullptr, {}};
+/** A library's request init (`web_platform::RequestInit`), handed to a program's fetch. */
+inline const Class request_init_class{"RequestInit",
+                                      nullptr,
+                                      {},
+                                      {{"signal", &detail::request_init_signal, nullptr},
+                                       {"headers", &detail::request_init_headers, nullptr}},
+                                      nullptr,
+                                      {}};
 inline const Class response_class{
     "Response",
     nullptr,
@@ -249,6 +260,85 @@ inline const Class response_class{
     return promise_object(std::move(promise));
 }
 
+/** A fetch's input as its URL: a string, or a URL object's `href`. */
+[[nodiscard]] inline std::string request_url(const Value& input) {
+    return to_string(input);
+}
+
+/**
+ * A fetch's init as the native one: a library's (`request_init_class`), or
+ * a record of a `signal` and `headers`; another member is not represented.
+ */
+[[nodiscard]] inline js::Nullable<web_platform::RequestInit> request_init(const Value& init) {
+    if (is_nullish(init))
+        return std::nullopt;
+    if (const auto* host = detail::internal_of<HostObject>(init))
+        if (const auto* held = host->get_if<web_platform::RequestInit>())
+            return *held;
+    web_platform::RequestInit native;
+    PropertyCache cache;
+    for (const char* member : {"method", "body", "credentials", "mode", "cache", "redirect"})
+        if (!get(init, member, cache).is<Undefined>())
+            throw Unsupported("A fetch init's " + std::string(member) + " is not represented.");
+    if (const Value signal = get(init, "signal", cache); !is_nullish(signal))
+        native.signal = detail::host_of<js::AbortSignal>(signal, "fetch");
+    if (const Value headers = get(init, "headers", cache); !is_nullish(headers))
+        native.headers = detail::host_of<pal::HttpHeaders>(headers, "fetch");
+    return native;
+}
+
+/**
+ * `fetch` read as a value: a function fetching its input's URL with its
+ * init (`web_platform::fetch_response`), a packaged file where the program
+ * packaged one.
+ */
+[[nodiscard]] inline Value fetch_function_value() {
+    return Value(Function(js::make_closure(
+        std::tuple<>{}, [](auto&, Value, Array<Value> arguments) -> Value {
+            return fetch_response(web_platform::fetch_response(
+                request_url(argument(arguments, 0)), request_init(argument(arguments, 1))));
+        })));
+}
+
+/**
+ * A program's function of `typeof fetch`'s signature as a library's fetch
+ * (`web_platform::ApplicationFetch`): called with the URL and the library's
+ * init, its result the Response it settles with.
+ */
+struct ProgramFetch {
+    Value fetch;
+    js::Promise<pal::HttpResponse> operator()(std::string url,
+                                              js::Nullable<web_platform::RequestInit> init) const {
+        js::Promise<pal::HttpResponse> response;
+        try {
+            const Value result = call(
+                fetch, Value(),
+                Array<Value>{Value(std::move(url)),
+                             init ? detail::make_builtin(request_init_class, HostObject(*init))
+                                  : Value()});
+            detail::promise_of(result).observe(
+                [response](const Value& settled) {
+                    try {
+                        response.resolve(detail::host_of<pal::HttpResponse>(settled, "fetch"));
+                    } catch (...) {
+                        response.reject(std::current_exception());
+                    }
+                },
+                [response](std::exception_ptr error) { response.reject(error); });
+        } catch (...) {
+            response.reject(std::current_exception());
+        }
+        return response;
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(fetch); }
+};
+
+/** A program's fetch function as a library's (`web_platform::fetch_function`). */
+[[nodiscard]] inline auto library_fetch(Value fetch) {
+    return web_platform::fetch_function(
+        web_platform::ApplicationFetch(ProgramFetch{std::move(fetch)}));
+}
+
 /** `response.arrayBuffer()`: a promise of its body's bytes as an ArrayBuffer object. */
 [[nodiscard]] inline Value response_array_buffer(const Value& response) {
     const auto& held = detail::host_of<pal::HttpResponse>(response, "Body.prototype.arrayBuffer");
@@ -374,6 +464,14 @@ inline Value stream_locked(const Value& self, Array<Value>) {
 }
 inline Value construct_response(Array<Value> arguments) {
     return make_response(argument(arguments, 0), argument(arguments, 1));
+}
+inline Value request_init_signal(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.signal");
+    return init.signal ? make_builtin(abort_signal_class, HostObject(init.signal)) : Value();
+}
+inline Value request_init_headers(const Value& self, Array<Value>) {
+    const auto& init = host_of<web_platform::RequestInit>(self, "RequestInit.headers");
+    return init.headers ? make_builtin(headers_class, HostObject(*init.headers)) : Value();
 }
 inline Value construct_readable_stream(Array<Value> arguments) {
     return make_readable_stream(argument(arguments, 0));

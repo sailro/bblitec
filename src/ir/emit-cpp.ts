@@ -612,6 +612,9 @@ function webHeaders(
                     expression.name === "files"
                 )
                     names.add("HTMLInputElement.prototype.files");
+                // A web global read as a value (`fetch`).
+                else if (expression.kind === "global")
+                    names.add(expression.name);
                 // An `instanceof` of a web class reads its table.
                 else if (
                     expression.kind === "binary" &&

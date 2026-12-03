@@ -16,6 +16,10 @@ import type {
 } from "./engine-reach.js";
 import { isPlainRecord } from "./engine-reach.js";
 import { pluginListAttachCpp } from "./material-plugins.js";
+import {
+    isLibraryNodeHandle,
+    LIBRARY_NODE_PARENT,
+} from "../compiler/lowered-record-surface.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
 import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
@@ -2268,6 +2272,31 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             )
                           : `std::optional<bool>(${recordBoolean(value, name, node)})`,
                 );
+            // A lowered library node's parent (`LIBRARY_NODE_PARENT`): a
+            // mesh, or null.
+            if (
+                object.handle &&
+                name === "parent" &&
+                isLibraryNodeHandle(object.handle)
+            ) {
+                const parent = spelledField(value, name);
+                return LIBRARY_NODE_PARENT.cpp(
+                    object.cpp,
+                    generationValue(value.expression) === null
+                        ? null
+                        : {
+                              engine: options.engine,
+                              mesh:
+                                  value.handle === "mesh"
+                                      ? value.cpp
+                                      : (parent.asHandle?.("mesh") ??
+                                        refuse(
+                                            node,
+                                            "A library node's parent is a mesh natively.",
+                                        )),
+                          },
+                );
+            }
             // A lowered library record's member, by its record model.
             const libraryStore =
                 object.handle &&

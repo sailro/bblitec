@@ -214,8 +214,7 @@ function builtText(node: ts.Node, label: string, value: unknown): string {
 /**
  * A shader source's value at generation: what generation knows of it, or
  * else the text a closed builder (`closedBuilder`) returns over arguments
- * generation knows, run once per builder and arguments;
- * `UNKNOWN_AT_GENERATION` otherwise.
+ * generation knows (`closedCallValue`); `UNKNOWN_AT_GENERATION` otherwise.
  */
 export function shaderSourceValue(
     source: IrExpression,
@@ -223,6 +222,22 @@ export function shaderSourceValue(
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const known = generationValue(source);
     if (known !== UNKNOWN_AT_GENERATION) return known;
+    const value = closedCallValue(source, checker);
+    const builder = closedBuilder(source);
+    return value === UNKNOWN_AT_GENERATION || !builder
+        ? UNKNOWN_AT_GENERATION
+        : builtText(builder.call, builder.label, value);
+}
+
+/**
+ * What a closed builder (`closedBuilder`) returns over arguments generation
+ * knows, run once per builder and arguments; `UNKNOWN_AT_GENERATION` for
+ * another expression.
+ */
+export function closedCallValue(
+    source: IrExpression,
+    checker: ts.TypeChecker,
+): unknown {
     const builder = closedBuilder(source);
     if (!builder) return UNKNOWN_AT_GENERATION;
     const args: (ExecutedArgument | undefined)[] = [];
@@ -236,12 +251,10 @@ export function shaderSourceValue(
     const key = JSON.stringify(args);
     let runs = builderRuns.get(builder.declaration);
     if (!runs)
-        builderRuns.set(builder.declaration, (runs = new Map<string, string>()));
-    let text = runs.get(key);
-    if (text === undefined) {
-        text = builtText(
-            builder.call,
-            builder.label,
+        builderRuns.set(builder.declaration, (runs = new Map<string, unknown>()));
+    if (!runs.has(key))
+        runs.set(
+            key,
             executeApplicationFunction(
                 builderContext(checker).run(),
                 builder.declaration,
@@ -249,13 +262,11 @@ export function shaderSourceValue(
                 builder.label,
             ),
         );
-        runs.set(key, text);
-    }
-    return text;
+    return runs.get(key);
 }
 
-/** A closed builder's text, by declaration and arguments: the realm is fresh, so one run is every run. */
-const builderRuns = new WeakMap<ts.Node, Map<string, string>>();
+/** A closed builder's result, by declaration and arguments: the realm is fresh, so one run is every run. */
+const builderRuns = new WeakMap<ts.Node, Map<string, unknown>>();
 
 /**
  * Each `createShaderMaterial` stage that is a closed builder's call

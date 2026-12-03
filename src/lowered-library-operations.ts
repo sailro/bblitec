@@ -21,6 +21,11 @@ import type {
 import { sharedPinnedContext } from "./lowering/context.js";
 import type { PinnedRecordModel } from "./lowering/pinned-record-lowerer.js";
 import type { RecordShape } from "./lowering/record-shapes.js";
+import { webPlatformValues } from "./lowering/web-platform-schema.js";
+import {
+    declaredName,
+    LIBRARY_URL_SOURCES,
+} from "./compiler/intrinsics/lowered-library.js";
 
 /** A lowered library's public function, read off its pinned declaration. */
 interface LoweredLibraryFunction {
@@ -31,7 +36,11 @@ interface LoweredLibraryFunction {
     readonly required: number;
     readonly result: RecordShape;
     readonly native: string;
+    /** The parameters a URL is (`LIBRARY_URL_SOURCES`), by index. */
+    readonly urlSources: ReadonlyMap<number, LibraryUrlSource>;
 }
+
+type LibraryUrlSource = typeof LIBRARY_URL_SOURCES extends ReadonlyMap<string, infer V> ? V : never;
 
 const functions = new Map<string, LoweredLibraryFunction | undefined>();
 
@@ -60,11 +69,26 @@ function loweredLibraryFunction(
                       ).length,
                       result: shape.result,
                       native: `bbl::${cppIdentifier(snakeCase(name))}`,
+                      urlSources: new Map(
+                          declaration!.parameters.flatMap((parameter, index) => {
+                              const source = LIBRARY_URL_SOURCES.get(
+                                  declaredName(parameter.type) ?? "",
+                              );
+                              return source ? [[index, source] as const] : [];
+                          }),
+                      ),
                   }
                 : undefined,
         );
     }
     return functions.get(name);
+}
+
+/** The parameters of a lowered library function a URL is (`LIBRARY_URL_SOURCES`), by index. */
+export function loweredLibraryUrlSources(
+    name: string,
+): ReadonlyMap<number, LibraryUrlSource> | undefined {
+    return loweredLibraryFunction(name)?.urlSources;
 }
 
 /** A shape present: an optional's value, else itself. */
@@ -145,6 +169,10 @@ function loweredLibraryCall(fn: LoweredLibraryFunction): PreparedCall {
     return (engine, operands) => {
         const args = fn.parameters.map((shape, index) => {
             const operand = operands[index];
+            // A URL source, a string the engine reach proved, whose
+            // packaged responses it registers (`LIBRARY_URL_SOURCES`).
+            if (operand && fn.urlSources.has(index))
+                return `${fn.model.cppType(present(shape))}(${operand.text?.() ?? operand.fail("A library URL is not held as a string here.")})`;
             return operand && argumentCpp(fn, shape, operand, engine);
         });
         while (args.length > 0 && args.at(-1) === undefined) args.pop();
@@ -378,8 +406,19 @@ function valueCpp(
                 .join("")}${type}(${valueCpp(model, { kind: last }, { cpp: "value", fail: field.fail })}); }(${field.boxed()})`;
         }
         case "record":
-            return shape.name === "AbortSignal"
-                ? `bbl::ir::abort_signal_of(${field.boxed?.() ?? field.cpp})`
+            if (shape.name === "AbortSignal")
+                return `bbl::ir::abort_signal_of(${field.boxed?.() ?? field.cpp})`;
+            // A nested options record of the library's own, filled likewise.
+            return model.isRecordName(shape.name) &&
+                !pinnedRecordHandleKind(shape.name)
+                ? optionsCpp(model, shape.name, field)
+                : undefined;
+        // A program's function of `typeof fetch`'s signature, as the
+        // library's fetch (`bbl::ir::library_fetch`).
+        case "function":
+            return JSON.stringify(shape) ===
+                JSON.stringify(webPlatformValues.get("fetch")) && field.boxed
+                ? `bbl::ir::library_fetch(${field.boxed()})`
                 : undefined;
         case "number":
             return field.number?.() ?? `bbl::ir::to_number(${field.cpp})`;

@@ -155,7 +155,11 @@ import {
     packagedFetchCandidate,
     packagedFetchCpp,
     packagedFetchedFile,
+    packagedResponseEntries,
+    packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
+import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
+import { moduleRelativeUrl } from "../compiler/deployment.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
@@ -372,6 +376,10 @@ import type { BakedReadbacks } from "./canvas-readbacks.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { HIERARCHY_POOL_ROOT_REFUSAL } from "../compiler/intrinsics/mesh.js";
+import {
+    isLibraryNodeHandle,
+    LIBRARY_NODE_PARENT,
+} from "../compiler/lowered-record-surface.js";
 import { domViewOf } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
@@ -740,7 +748,7 @@ import {
     trialRefusals,
 } from "./refusal.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
-import { liftedUniformName } from "./shader-builders.js";
+import { closedCallValue, liftedUniformName } from "./shader-builders.js";
 import { engineHandleKind } from "./storage.js";
 import {
     recordAnimationPaths,
@@ -4312,7 +4320,9 @@ function reachOnce(
     /** The strings an expression may be (`stringAlternatives`), made once. */
     let alternatives: ReturnType<typeof stringAlternatives> | undefined;
     const stringsOf = (expression: IrExpression) =>
-        (alternatives ??= stringAlternatives(program))(expression);
+        (alternatives ??= stringAlternatives(program, (call) =>
+            closedCallValue(call, checker),
+        ))(expression);
     /**
      * The packaged URLs a texture load's URL selects among at run time: the
      * strings it may be (`stringsOf`), where generation knows no one on
@@ -4683,6 +4693,56 @@ function reachOnce(
         });
         return undefined;
     };
+    /**
+     * A lowered library's URL sources (`LIBRARY_URL_SOURCES`): the strings
+     * a run may pass, each packaged file it selects registered with the
+     * realm before the call, so the library's requests read the package; an
+     * absolute HTTP(S) URL no package holds is fetched over HTTP.
+     */
+    const libraryUrlSources = (
+        name: string,
+        call: IrExpression,
+        reached: EngineOperation,
+    ): void => {
+        for (const [index, source] of loweredLibraryUrlSources(name) ?? []) {
+            const url = argument(call, index);
+            if (!url) continue;
+            const known = generationValue(url);
+            const urls = holdsOnly(url.type, ["string"])
+                ? typeof known === "string"
+                    ? [known]
+                    : (selectedUrls(url) ??
+                      patternUrls(url) ??
+                      directoryUrls(url, url.node))
+                : undefined;
+            if (!urls) return refuse(url.node, source.refusal);
+            // A URL a module built against its own (a closed builder's
+            // `new URL(path, import.meta.url)`) as the package names it.
+            const named = urls.map((each) => moduleRelativeUrl(each) ?? each);
+            const assets = named
+                .filter(source.accepts)
+                .map((each) =>
+                    packagedFetchCandidate({ assetRegistry, options }, each),
+                )
+                .filter((candidate) => candidate.output !== "");
+            if (assets.length === 0) {
+                if (named.every((each) => /^https?:\/\//i.test(each))) continue;
+                return refuse(url.node, source.refusal);
+            }
+            reachFeature("platform:packaged-fetch", call.node);
+            const context = { cppString: stringLiteral, options };
+            const entries = packagedResponseEntries(context, assets);
+            const registration = `[] { static const std::array<bbl::pal::PackagedFetchEntry, ${entries.length}> table{{${entries.join(", ")}}}; static thread_local const bool registered = ${packagedResponsesRegistrationCpp(context, "table")}; return registered; }()`;
+            const spell =
+                reached.spellOperands ??
+                refuse(call.node, `${name} is spelled over its operands.`);
+            preparedCalls.set(
+                call,
+                (engine, operands) =>
+                    `(static_cast<void>(${registration}), ${spell(engine, operands)})`,
+            );
+        }
+    };
     const operation = (
         name: string,
         call: IrExpression,
@@ -4695,6 +4755,7 @@ function reachOnce(
             return thinInstanceUpload(call, args[0]);
         const reached = engineOperation(name);
         if (!reached) return refuseUnknownOperation(name, call);
+        libraryUrlSources(name, call, reached);
         // A group operation on a property group runs the property one in
         // place of the glTF one its row spells (`PROPERTY_GROUP_OPERATIONS`).
         const propertyVariant =
@@ -11502,6 +11563,18 @@ function reachOnce(
         });
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A lowered library node's parent store (`LIBRARY_NODE_PARENT`).
+        if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.name === "parent"
+        ) {
+            const holder = engineHandleKind(
+                checker.getNonNullableType(unview(value.target.object).type),
+            );
+            if (holder && isLibraryNodeHandle(holder))
+                reachFeature(LIBRARY_NODE_PARENT.feature, value.node);
+        }
         // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
         if (pixelsTextureUpload(value))
             for (const feature of PIXELS_TEXTURE_UPLOAD.features)

@@ -463,18 +463,39 @@ export function registeredPackagedUrl(
     const table = context.dataTypes.registerSharedConstantArray(
         `${stem}_responses`,
         "bbl::pal::PackagedFetchEntry",
-        packaged.assets.map(({ logicalSource, output }) => {
-            const requested = spell(logicalSource);
-            return packagedFetchEntry(context, requested, requested, output);
-        }),
+        packagedResponseEntries(context, packaged.assets, spell),
         false,
         site,
     );
     const registered = context.allocateTemporaryCppName(`${stem}_registered`);
     context.emit(
-        `[[maybe_unused]] static thread_local const bool ${registered} = bbl::pal::register_packaged_responses(${context.cppString(deploymentUrl(context.options).href)}, &bbl::asset_path, ${table});`,
+        `[[maybe_unused]] static thread_local const bool ${registered} = ${packagedResponsesRegistrationCpp(context, table)};`,
     );
     return { url: `std::string(${url.cpp})`, assets: packaged.assets };
+}
+
+/** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
+export function packagedResponseEntries(
+    context: Pick<StaticFetchContext, "cppString" | "options">,
+    assets: readonly { readonly logicalSource: string; readonly output: string }[],
+    spell: (url: string) => string = (url) => url,
+): string[] {
+    return assets.map(({ logicalSource, output }) => {
+        const requested = spell(logicalSource);
+        return packagedFetchEntry(context, requested, requested, output);
+    });
+}
+
+/**
+ * The realm's registration of a packaged-responses table, `table` naming a
+ * static array of `PackagedFetchEntry` (the realm keeps a view of it), so
+ * the fetches of its URLs read the package.
+ */
+export function packagedResponsesRegistrationCpp(
+    context: Pick<StaticFetchContext, "cppString" | "options">,
+    table: string,
+): string {
+    return `bbl::pal::register_packaged_responses(${context.cppString(deploymentUrl(context.options).href)}, &bbl::asset_path, ${table})`;
 }
 
 /**

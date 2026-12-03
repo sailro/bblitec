@@ -275,6 +275,9 @@ const COMPOUND_OPERATORS: ReadonlyMap<
 
 const UNARY_OPERATORS: readonly IrUnaryOperator[] = ["-", "+", "!", "~"];
 
+/** The library functions that read no receiver: one bound to the Window is itself. */
+const RECEIVERLESS_LIBRARY_FUNCTIONS: ReadonlySet<string> = new Set(["fetch"]);
+
 /** The pinned package, as engine intrinsics name it (`babylon-lite#createEngine`). */
 export const PINNED_PACKAGE = "babylon-lite";
 
@@ -3346,6 +3349,20 @@ class Frontend {
 
     private call(node: ts.CallExpression): IrExpression {
         const callee = unwrapExpression(node.expression);
+        // `fetch.bind(globalThis)`: a library function reading no receiver,
+        // bound to the Window, is the function itself.
+        const [bound, ...more] = node.arguments;
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            callee.name.text === "bind" &&
+            bound &&
+            more.length === 0 &&
+            RECEIVERLESS_LIBRARY_FUNCTIONS.has(
+                libraryGlobal(this.checker, callee.expression) ?? "",
+            ) &&
+            isTopLevelWindow(libraryGlobal(this.checker, bound) ?? "")
+        )
+            return this.expression(callee.expression);
         if (callee.kind === ts.SyntaxKind.SuperKeyword) {
             const owner = this.current.ir.owner;
             const superCallee = owner && this.superConstructor(owner);

@@ -1259,6 +1259,19 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                 "performance.timeOrigin",
                 () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
             ],
+            // `fetch` as a function value: the platform's whole fetch, its
+            // input's URL and its init's signal and headers read at run
+            // time (`bbl::ir::fetch_function_value`).
+            [
+                "fetch",
+                (spelling) => {
+                    if (!spelling.realm())
+                        spelling.refuse(
+                            "fetch read as a value outside an application realm is not spelled yet.",
+                        );
+                    return { cpp: "bbl::ir::fetch_function_value()", held: "value" };
+                },
+            ],
             ...(["innerWidth", "innerHeight"] as const).map(
                 (name): [string, (spelling: IntrinsicSpelling) => SpelledIntrinsic] => [
                     name,
@@ -1453,6 +1466,17 @@ function domListenerRows(): [string, Speller][] {
                       );
             if (spelling.receiverInterface() === "MediaQueryList")
                 return mediaQueryListener(call, name, removing, spelling);
+            // An abort listener (`abort_signal_add_listener`).
+            if (spelling.receiverInterface() === "AbortSignal")
+                return {
+                    cpp: `bbl::ir::abort_signal_${removing ? "remove" : "add"}_listener(${[
+                        receiver(call, spelling, "value"),
+                        spelling.convert(type!, "value"),
+                        spelling.convert(listener!, "value"),
+                        optionalValue(spelling, options),
+                    ].join(", ")})`,
+                    held: "value",
+                };
             const family =
                 elementListenerFamily(name) ??
                 spelling.refuse(
@@ -2875,6 +2899,7 @@ export const IR_WEB_DATA_CLASSES: readonly string[] = [
     "URL",
     "FormData",
     "AbortController",
+    "AbortSignal",
 ];
 
 /** An optional argument as a value, undefined where it is not passed. */

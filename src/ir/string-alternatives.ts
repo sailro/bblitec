@@ -12,9 +12,18 @@ import {
     unchangedLocal,
     unview,
     unwrittenField,
+    UNKNOWN_AT_GENERATION,
 } from "./engine.js";
 import type { IrExpression, IrLocal, IrProgram } from "./model.js";
+import { CompileError } from "../compiler/compile-error.js";
 import { walkFunction } from "./walk.js";
+
+/** The array methods that read a list and leave it as it is. */
+const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
+    "Array.prototype.join",
+    "Array.prototype.map",
+    "Array.prototype.forEach",
+]);
 
 /** The most alternatives one store lowers (the entry compiler's bound). */
 export const STRING_ALTERNATIVE_LIMIT = 32;
@@ -28,7 +37,21 @@ export const STRING_ALTERNATIVE_LIMIT = 32;
  */
 export function stringAlternatives(
     program: IrProgram,
+    /** What a closed builder's call returns at generation (`closedCallValue`). */
+    closed?: (expression: IrExpression) => unknown,
 ): (expression: IrExpression) => readonly string[] | undefined {
+    /** A closed builder's result, where its run is possible; undefined otherwise. */
+    const built = (expression: IrExpression): unknown => {
+        if (!closed) return undefined;
+        try {
+            const value = closed(expression);
+            return value === UNKNOWN_AT_GENERATION ? undefined : value;
+        } catch (error) {
+            // A builder generation cannot run is one it does not know.
+            if (error instanceof CompileError) return undefined;
+            throw error;
+        }
+    };
     // Each local's writes; undefined for one written another way, or
     // declared with no value.
     const writes = new Map<IrLocal, IrExpression[] | undefined>();
@@ -51,7 +74,7 @@ export function stringAlternatives(
     const setReads = new Map<IrLocal, number>();
     const setUses = new Set<IrExpression>();
     // A local's reads that leave the array it holds as it is: an element
-    // read, its `length`, a `join` of it.
+    // read, its `length`, a `join`, `map` or `forEach` of it.
     const listReads = new Map<IrLocal, number>();
     const readsList = (holder: IrExpression | undefined): void => {
         const read = holder && unview(holder);
@@ -71,7 +94,7 @@ export function stringAlternatives(
                 if (
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic" &&
-                    expression.callee.name === "Array.prototype.join"
+                    READING_ARRAY_METHODS.has(expression.callee.name)
                 )
                     readsList(expression.callee.receiver);
                 if (
@@ -178,12 +201,54 @@ export function stringAlternatives(
             (setAdds.get(set) ?? []).map((value) => strings(value, bound)),
         );
     };
-    /** The strings an array literal's elements may be, a spread set's each. */
+    /**
+     * What a local holds from its start, where every read of it leaves the
+     * list it holds as it is (`listReads`) and nothing else writes it.
+     */
+    const heldList = (local: IrLocal): IrExpression | undefined => {
+        const [made, ...others] = writes.get(local) ?? [];
+        return !local.reassigned &&
+            made &&
+            others.length === 0 &&
+            listReads.get(local) === setReads.get(local)
+            ? made
+            : undefined;
+    };
+    /**
+     * The strings an array literal's elements may be, a spread set's each;
+     * a record field's list, each record's; or the list of strings a closed
+     * builder returns (`built`).
+     */
     const listStrings = (
         list: IrExpression,
         bound: ReadonlyMap<IrLocal, readonly string[]>,
     ): readonly string[] | undefined => {
         const value = unview(list);
+        if (value.kind === "property") {
+            const each = records(value.object, bound, unwrittenField(program, value.name));
+            return (
+                each &&
+                union(
+                    each.map((record) => {
+                        const index = record.layout.fields.findIndex(
+                            (field) => field.name === value.name,
+                        );
+                        const field = record.fields[index];
+                        return field && listStrings(field, bound);
+                    }),
+                )
+            );
+        }
+        if (value.kind === "call") {
+            const result = built(value);
+            return Array.isArray(result) &&
+                result.every((each) => typeof each === "string")
+                ? union([result as string[]])
+                : undefined;
+        }
+        // A local holding a list no read changes (`heldList`).
+        const held = value.kind === "local" ? heldList(value.local) : undefined;
+        if (held) return listStrings(held, bound);
         if (value.kind !== "array") return undefined;
         return union(
             value.elements.map((element) => {
@@ -266,17 +331,9 @@ export function stringAlternatives(
             // the callback mapping a list to it, may make.
             case "element": {
                 const holder = unview(value.object);
-                const local = holder.kind === "local" ? holder.local : undefined;
-                const [made, ...others] =
-                    (local && writes.get(local)) ?? [];
-                if (
-                    !local ||
-                    local.reassigned ||
-                    !made ||
-                    others.length > 0 ||
-                    listReads.get(local) !== setReads.get(local)
-                )
-                    return undefined;
+                const made =
+                    holder.kind === "local" ? heldList(holder.local) : undefined;
+                if (!made) return undefined;
                 const list = unview(made);
                 if (list.kind === "array") return listStrings(list, bound);
                 const callback =
@@ -347,6 +404,9 @@ export function stringAlternatives(
                     );
                 }
                 // A program function returning one expression of its parameters.
+                // A closed builder's text.
+                const result = built(value);
+                if (typeof result === "string") return [result];
                 const fn =
                     value.callee.kind === "function"
                         ? value.callee.function

@@ -533,4 +533,43 @@ inline Value abort_signal_throw_if_aborted_method(const Value& self, Array<Value
 inline Value construct_abort_controller(Array<Value>) { return make_abort_controller(); }
 } // namespace detail
 
+namespace detail {
+/** An event listener's options: `{ once, capture }`, or a capture flag. */
+[[nodiscard]] inline std::pair<bool, bool> listener_once_capture(const Value& options) {
+    if (const auto* capture = options.get_if<bool>())
+        return {false, *capture};
+    if (is_nullish(options))
+        return {false, false};
+    PropertyCache cache;
+    return {truthy(get(options, "once", cache)), truthy(get(options, "capture", cache))};
+}
+} // namespace detail
+
+/**
+ * `signal.addEventListener(type, listener, options)`: an "abort" listener,
+ * called once the signal aborts; a listener of another type, an event no
+ * AbortSignal fires, is never called.
+ */
+inline Value abort_signal_add_listener(const Value& signal, const Value& type,
+                                       const Value& listener, const Value& options = Value()) {
+    const auto& held =
+        detail::host_of<js::AbortSignal>(signal, "AbortSignal.prototype.addEventListener");
+    if (to_string(type) != "abort")
+        return Value();
+    const auto [once, capture] = detail::listener_once_capture(options);
+    held.add_abort_listener(listener_identity(listener), void_callback(listener), once, capture);
+    return Value();
+}
+
+/** `signal.removeEventListener(type, listener, options)`. */
+inline Value abort_signal_remove_listener(const Value& signal, const Value& type,
+                                          const Value& listener, const Value& options = Value()) {
+    const auto& held =
+        detail::host_of<js::AbortSignal>(signal, "AbortSignal.prototype.removeEventListener");
+    if (to_string(type) == "abort")
+        held.remove_abort_listener(listener_identity(listener),
+                                   detail::listener_once_capture(options).second);
+    return Value();
+}
+
 } // namespace bbl::ir

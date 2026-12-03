@@ -12179,6 +12179,58 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("hands a MeshLoD load a program's own fetch and registers the packaged files its run-time URL selects", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createSceneContext, loadMeshLoD, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const FILES = ["harvard-yenching_institute_statue.mesh000.prim000.mlod"] as const;
+function base(moduleUrl: string): string {
+    return new URL("./mesh-lod/", moduleUrl).href;
+}
+function wrap(baseFetch: typeof fetch): typeof fetch {
+    return async (input, init) => {
+        if (init?.signal?.aborted) throw new DOMException("The operation was aborted.", "AbortError");
+        return baseFetch(input, init);
+    };
+}
+async function main(): Promise<void> {
+    const raw: typeof fetch = globalThis.fetch.bind(globalThis);
+    const fetcher = wrap(raw);
+    const engine = await createEngine(canvas);
+    const root = base(import.meta.url);
+    const assets = await Promise.all(FILES.map((file) => loadMeshLoD(engine, \`\${root}\${file}\`, { request: { fetch: fetcher } })));
+    console.log(assets.length);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/demos",
+                        "mesh-lod-fetch.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /harvard-yenching_institute_statue\.mesh000\.prim000\.mlod"[^\n]*bbl::pal::register_packaged_responses\(/,
+        /bbl::ir::library_fetch\(/,
+        /bbl::ir::fetch_function_value\(\)/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("platform:packaged-fetch"));
+});
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
