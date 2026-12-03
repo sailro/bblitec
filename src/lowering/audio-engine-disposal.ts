@@ -10,10 +10,10 @@ import {
  * `disposeAudioEngine`'s disposal of the sounds, sources and buses the engine
  * holds, from the pin's own statements over the native handle's sets.
  */
-export function lowerEngineSoundsDisposal(name: string): Array<{
+export function lowerEngineSoundsDisposal(name: string): {
     prototype: string;
     lines: string[];
-}> {
+} {
     const context = sharedPinnedContext();
     const engine = context.functionDeclaration(
         "src/audio/audio-engine.ts",
@@ -73,10 +73,20 @@ export function lowerEngineSoundsDisposal(name: string): Array<{
         ]),
     });
     const engineDeclaration = `void ${name}(bbl::AudioEngineHandle engine)`;
-    return [
-        {
-            prototype: `${engineDeclaration};`,
-            lines: [`${engineDeclaration} {`, engineBody, "}"],
-        },
-    ];
+    return {
+        prototype: `${engineDeclaration};`,
+        lines: [`${engineDeclaration} {`, engineBody, "}"],
+    };
+}
+
+/**
+ * `disposeAudioEngine(engine)`: what the engine holds disposed by the
+ * disposal `disposer` names (`lowerEngineSoundsDisposal`), then its
+ * context closed, as both pipelines spell it.
+ */
+export function audioEngineDisposalCpp(
+    disposer: string,
+    engine: string,
+): string {
+    return `[&](bbl::AudioEngineHandle disposed) { ${disposer}(disposed); bbl::pal::audio_close_context(disposed.context); }(${engine})`;
 }

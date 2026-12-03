@@ -8615,11 +8615,11 @@ export function callbackFunction(
     if (value.kind === "closure") return value.function;
     if (value.kind === "property" && program)
         return fieldClosure(program, value.name, fieldOwner(value.object.type));
-    // A call of a synchronous program helper that ends returning a closure,
-    // no other statement returning: the function each call's closure runs
-    // (`onBeforeRender(scene, installSync(camera))`).
-    if (value.kind === "call" && value.callee.kind === "function") {
-        const helper = value.callee.function;
+    // A call of a synchronous program helper (a local's closure too) that
+    // ends returning a closure, no other statement returning: the function
+    // each call's closure runs (`onBeforeRender(scene, installSync(camera))`).
+    const helper = programCallee(value);
+    if (helper) {
         const last =
             !helper.async && !helper.generator
                 ? returnedLast(helper)
@@ -8640,8 +8640,13 @@ export function callbackFunction(
         value.kind === "local"
             ? (literalBound(value.local) ?? localInitializers.get(value.local))
             : undefined;
+    // A local declared with a closure, or with a helper's call making one.
     const closure = initializer && unview(initializer);
-    return closure?.kind === "closure" ? closure.function : undefined;
+    return closure?.kind === "closure"
+        ? closure.function
+        : closure?.kind === "call"
+          ? callbackFunction(closure, program)
+          : undefined;
 }
 
 /** The class a field's object is: its type's, through a class's polymorphic `this`. */

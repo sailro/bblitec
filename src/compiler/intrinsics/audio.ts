@@ -15,7 +15,10 @@ import {
 import type { DataType } from "../data-types.js";
 import type { IntrinsicCallContext } from "./context.js";
 import { packagedAudioUrl, refuseAudioName } from "../audio-surface.js";
-import { lowerEngineSoundsDisposal } from "../../lowering/audio-engine-disposal.js";
+import {
+    audioEngineDisposalCpp,
+    lowerEngineSoundsDisposal,
+} from "../../lowering/audio-engine-disposal.js";
 import { isNullable, valueKindOf } from "../type-facts.js";
 import {
     emitPresentOption,
@@ -1386,10 +1389,12 @@ export function compileAudioIntrinsic(
             context.expectArgumentCount(call, 1, 1);
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "audio-engine", argumentAt(call, 0));
-            context.emit(`${engineSoundsDisposer(context)}(${engine.cpp});`);
             return {
                 kind: "void",
-                cpp: `bbl::pal::audio_close_context((${engine.cpp}).context)`,
+                cpp: audioEngineDisposalCpp(
+                    engineSoundsDisposer(context),
+                    engine.cpp,
+                ),
             };
         }
 

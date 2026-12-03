@@ -30,6 +30,7 @@ import {
     NAVIGATION_FEATURE,
 } from "./navigation-shapes.js";
 import { NAV_MESH_BUILD_PARAM_FIELDS } from "./lowering/navigation-build-plan.js";
+import { audioEngineDisposalCpp } from "./lowering/audio-engine-disposal.js";
 import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";
 import {
     BOUNDING_BOX_GIZMO,
@@ -4907,6 +4908,9 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
     );
 }
 
+/** The native disposal of what an audio engine holds (`lowerEngineSoundsDisposal`), which engine emission defines. */
+export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
+
 /**
  * The Lite audio engine a realm program opens, a source over a node it
  * built, and the engine's unlock, as the entry compiler spells them
@@ -4935,6 +4939,16 @@ function audioEngineOperations(): Record<string, EngineOperation> {
                 `bbl::ir::promise_boxed(${soundSourceCpp(engine ?? "", node ?? "", "bbl::SoundSourceOptions{}")})`,
             value: true,
             synchronous: false,
+        },
+        // What it holds disposed and its context closed
+        // (`audioEngineDisposalCpp`); engine emission defines the disposal.
+        disposeAudioEngine: {
+            features: [],
+            parameters: [handle("audio-engine")],
+            required: 1,
+            spell: (_engine, [engine]) =>
+                audioEngineDisposalCpp(AUDIO_ENGINE_DISPOSAL, engine ?? ""),
+            synchronous: true,
         },
         // The resume runs at the call; its promise is already settled.
         unlockAudioEngineAsync: {

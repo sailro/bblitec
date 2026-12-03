@@ -1,4 +1,5 @@
 import type ts from "typescript";
+import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
 import type {
     MarkupQuerySpelling,
     StoreSpelling,
@@ -166,6 +167,7 @@ import {
     type SpelledField,
     type BagCallback,
     SURFACE_SCENE_REGISTRATION,
+    AUDIO_ENGINE_DISPOSAL,
     FRAME_GRAPH_CONTEXT,
     taskGateStoreCpp,
     SCREEN_SPACE_TASK,
@@ -670,6 +672,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 return { cpp: SURFACE_SCENE_REGISTRATION.cpp(args[0].cpp) };
             }
+            // An audio engine's disposal, its native disposal defined once.
+            if (name === "disposeAudioEngine")
+                options.native.define(AUDIO_ENGINE_DISPOSAL, lowerEngineSoundsDisposal);
             // A realm engine's start is a promise of its first frame, awaited.
             if (options.realm && name === "startEngine" && args[0])
                 return {
