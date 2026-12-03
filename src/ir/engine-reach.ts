@@ -5302,21 +5302,34 @@ function reachOnce(
                 : undefined;
             if (!urls) return refuse(url.node, source.refusal);
             // A URL a module built against its own (a closed builder's
-            // `new URL(path, import.meta.url)`) as the package names it.
-            const named = urls.map(packagedModuleUrl);
-            const assets = named
-                .filter(source.accepts)
-                .map((each) =>
-                    packagedFetchCandidate({ assetRegistry, options }, each),
-                )
+            // `new URL(path, import.meta.url)`) as the package names it; its
+            // response keyed by the URL the run requests.
+            const candidates = urls
+                .map((requested) => ({
+                    requested,
+                    named: packagedModuleUrl(requested),
+                }))
+                .filter(({ named }) => source.accepts(named))
+                .map(({ requested, named }) => ({
+                    logicalSource: requested,
+                    output: packagedFetchCandidate(
+                        { assetRegistry, options },
+                        named,
+                    ).output,
+                }))
                 .filter((candidate) => candidate.output !== "");
-            if (assets.length === 0) {
-                if (named.every((each) => /^https?:\/\//i.test(each))) continue;
+            if (candidates.length === 0) {
+                if (
+                    urls.every((each) =>
+                        /^https?:\/\//i.test(packagedModuleUrl(each)),
+                    )
+                )
+                    continue;
                 return refuse(url.node, source.refusal);
             }
             reachFeature("platform:packaged-fetch", call.node);
             const context = { cppString: stringLiteral, options };
-            const entries = packagedResponseEntries(context, assets);
+            const entries = packagedResponseEntries(context, candidates);
             const registration = `[] { static const std::array<bbl::pal::PackagedFetchEntry, ${entries.length}> table{{${entries.join(", ")}}}; static thread_local const bool registered = ${packagedResponsesRegistrationCpp(context, "table")}; return registered; }()`;
             const spell =
                 reached.spellOperands ??
@@ -12648,6 +12661,16 @@ function reachOnce(
             engineHandleKind(value.callee.receiver.object.type) === "scene-node"
         )
             reachFeature("scene:node-transforms", value.node);
+        // `"thinInstances" in node` on a scene node (`EngineEmission.inTest`).
+        else if (
+            value.kind === "binary" &&
+            value.operator === "in" &&
+            generationValue(value.left) === "thinInstances" &&
+            ["mesh", "transform-node", "scene-node"].includes(
+                engineHandleKind(value.right.type) ?? "",
+            )
+        )
+            reachFeature("scene:node-transforms", value.node);
         // A light's lane with a light setter, set whole: the light's
         // hierarchy composes it (\`nodeTransformSetCpp\`).
         else if (
@@ -17738,6 +17761,17 @@ function reachOnce(
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
         new Set(nodes.map((node) => node.pos));
+    // A program drawing from `Math.random` draws from the seeded JS
+    // generator (`random_js`), as a live pure-2D binding does.
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            if (
+                value.kind === "call" &&
+                value.callee.kind === "intrinsic" &&
+                value.callee.name === "Math.random"
+            )
+                jsRandomReached = true;
+        });
     return {
         features,
         featureSites,

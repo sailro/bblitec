@@ -7480,11 +7480,11 @@ function unpackDestructuredArrays(program: IrProgram): void {
  * property read itself:
  * - `const p = mesh.position` (a scene node's transform vector, which the
  *   pin hands out live), so `p.x`, `p.x = v` and `p.set(...)` reach the
- *   engine object's vector as written in place. Only where the node
- *   expression reads the same object at every use: locals, elements and
- *   non-null views, whose locals nothing in the declaring block assigns,
- *   writes through or mutates, in a block that calls nothing but engine
- *   operations, engine objects' methods and intrinsics on other values.
+ *   engine object's vector as written in place. The node is the one the
+ *   declaration reads (a local of its own where it is not a local), which
+ *   nothing in the declaring block assigns, writes through or mutates, in
+ *   a block that calls nothing but engine operations, engine objects'
+ *   methods and intrinsics on other values.
  * - `const { rt, rst } = task.config`'s temporary, read only for those
  *   targets by the declarations right after it (the pattern's own), which
  *   emission reads off the task (`renderTaskTargetRead`); the config's
@@ -7495,6 +7495,7 @@ function unpackDestructuredArrays(program: IrProgram): void {
 const VECTOR_COMPONENTS: readonly string[] = ["x", "y", "z", "w"];
 
 function inlineEngineAliases(program: IrProgram): void {
+    let nextId = freshLocalId(program);
     // A local's reads, the ones that read a component or call `set`, and
     // the ones that read a task config's target.
     const reads = new Map<IrLocal, number>();
@@ -7548,20 +7549,6 @@ function inlineEngineAliases(program: IrProgram): void {
                     : undefined;
             return read?.kind === "property" && aliasOf(read.object) === alias;
         });
-    // The locals a stable node expression reads, or undefined for another:
-    // a field it reads is one nothing writes.
-    const stableLocals = (value: IrExpression): IrLocal[] | undefined => {
-        const read = unview(value);
-        if (read.kind === "local") return [read.local];
-        if (read.kind === "property" && !read.optional)
-            return unwrittenField(program, read.name)
-                ? stableLocals(read.object)
-                : undefined;
-        if (read.kind !== "element") return undefined;
-        const object = stableLocals(read.object);
-        const index = stableLocals(read.index);
-        return object && index ? [...object, ...index] : undefined;
-    };
     // Whether a value is an engine object's transform vector: a method of
     // it writes the vector, which changes no object a local holds.
     const nodeVector = (value: IrExpression): boolean => {
@@ -7718,6 +7705,10 @@ function inlineEngineAliases(program: IrProgram): void {
                 if (vector.kind !== "property") continue;
                 const alias = statement.local;
                 const read = reads.get(alias) ?? 0;
+                // What each read of the alias becomes, and the declaration
+                // that takes the alias's place.
+                let aliased: IrExpression = vector;
+                let hoisted: (IrStatement & { kind: "declare" }) | undefined;
                 // The task as written (`scene.defaultRenderTask!`'s non-null view).
                 if (
                     vector.name === "config" &&
@@ -7734,23 +7725,62 @@ function inlineEngineAliases(program: IrProgram): void {
                         !engineHandleKind(unview(vector.object).type)
                     )
                         continue;
-                    const locals = stableLocals(vector.object);
+                    // A node expression other than a local (`state.root.mesh`):
+                    // the node read once where the declaration reads it, into
+                    // a local of its own, whose vector the alias reads live.
+                    const held = unview(vector.object);
+                    const node: IrLocal | undefined =
+                        held.kind === "local"
+                            ? undefined
+                            : {
+                                  id: nextId++,
+                                  name: "node",
+                                  type: vector.object.type,
+                                  declaration: vector.object.node,
+                                  function: fn,
+                                  captured: false,
+                                  reassigned: false,
+                              };
+                    const local = held.kind === "local" ? held.local : node!;
                     if (
-                        !locals ||
-                        locals.some(
-                            (local) => local.captured && local.reassigned,
-                        ) ||
+                        (local.captured && local.reassigned) ||
                         read !== (componentReads.get(alias) ?? 0) ||
-                        !settled(block, new Set(locals), alias)
+                        !settled(block, new Set([local]), alias)
                     )
                         continue;
+                    if (node) {
+                        hoisted = {
+                            kind: "declare",
+                            local: node,
+                            initializer: vector.object,
+                        };
+                        aliased = {
+                            ...vector,
+                            object: {
+                                node: vector.object.node,
+                                type: vector.object.type,
+                                kind: "local",
+                                local: node,
+                            },
+                        };
+                    }
                 }
-                // The declaration reads only: it goes with the alias.
-                statements.splice(at--, 1);
-                fn.locals.splice(fn.locals.indexOf(alias), 1);
+                // The declaration reads only: it goes with the alias, the
+                // node's own declaration in its place.
+                if (hoisted) {
+                    statements.splice(at, 1, hoisted);
+                    fn.locals.splice(
+                        fn.locals.indexOf(alias),
+                        1,
+                        hoisted.local,
+                    );
+                } else {
+                    statements.splice(at--, 1);
+                    fn.locals.splice(fn.locals.indexOf(alias), 1);
+                }
                 rewriteFunction(fn, (expression) =>
                     expression.kind === "local" && expression.local === alias
-                        ? vector
+                        ? aliased
                         : undefined,
                 );
             }

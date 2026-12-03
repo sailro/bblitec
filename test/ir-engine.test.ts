@@ -4662,9 +4662,10 @@ await startEngine(engine);
 `,
         { fileName: "vector-alias.ts" },
     );
-    // `p` and `q` are the live vectors, read where they are (`inlineEngineAliases`).
+    // `p` and `q` are the live vectors of the node read once into a local of
+    // its own, read where they are (`inlineEngineAliases`).
     assert.match(cpp, /\.rotation_quaternion\.w\)/);
-    assert.match(cpp, /"mesh", cache_\d+\), "a mesh"\)\)\.position\.x\)/);
+    assert.match(cpp, /\w+_node\)\.position\.x\)/);
     assert.doesNotMatch(cpp, /\w+_p = /);
 });
 
@@ -7793,7 +7794,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a mesh's transform vector held in a local as the mesh's own, where nothing can change which mesh", () => {
+test("reads a mesh's transform vector held in a local as the mesh's own, the mesh read once where the local is declared", () => {
     const source = (
         body: string,
     ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
@@ -7827,16 +7828,19 @@ main().catch(console.error);
 `;
     const compile = (body: string) =>
         compileIrSource(source(body), { fileName: "transform-alias.ts" });
-    const { cpp } = compile("\n            p.set(p.x + 0.01, 0, p.z);");
-    assert.match(
-        cpp,
-        /bbl::handle_at\([^;]*\.meshes, [^;]*element\([^;]*\)\)\.position = bbl::Vec3d\{[^;]*\.position\.x\)/,
-    );
+    for (const body of [
+        "\n            p.set(p.x + 0.01, 0, p.z);",
+        // The mesh `p` is the vector of is the one read at its declaration.
+        "\n            boxes[0] = boxes[1]!;\n            p.set(p.x + 0.01, 0, p.z);",
+    ])
+        assert.match(
+            compile(body).cpp,
+            /bbl::handle_at\([^;]*\.meshes, \w+_node\)\.position = bbl::Vec3d\{[^;]*\w+_node\)\.position\.x\)/,
+        );
     const refusal =
         /The engine property position of a mesh is not spelled yet\./;
     for (const body of [
         "\n            nudge(boxes);\n            p.x = 1;",
-        "\n            boxes[0] = boxes[1]!;\n            p.x = 1;",
         "\n            keep(p);",
     ])
         assert.throws(

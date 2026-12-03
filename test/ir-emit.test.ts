@@ -669,11 +669,7 @@ function check(
     builder: IrBuilder,
 ): Promise<void> {
     const program = builder.program();
-    const cpp = emitProgram(
-        program,
-        analyzeStorage(program, builder.checker),
-        "http://localhost/",
-    );
+    const cpp = emitProgram(program, analyzeStorage(program, builder.checker));
     const expected = nodeRun(builder.source);
     return t.test(
         "generated C++ prints what Node prints",
@@ -765,11 +761,7 @@ console.log(a.size + b.id, all.length);
         ),
     );
     const program = b.program();
-    const cpp = emitProgram(
-        program,
-        analyzeStorage(program, b.checker),
-        "http://localhost/",
-    );
+    const cpp = emitProgram(program, analyzeStorage(program, b.checker));
     // Objects are shaped at run time: each property site reads through its inline cache.
     assert.match(cpp, /bbl::ir::get\(g\d+_a\.ref\("a"\), "size", cache_\d+\)/);
     assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
@@ -2109,7 +2101,7 @@ const later = Date();
     );
     const storage = analyzeStorage(b.program(), b.checker);
     assert.throws(
-        () => emitProgram(b.program(), storage, "http://localhost/"),
+        () => emitProgram(b.program(), storage),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
@@ -2120,7 +2112,7 @@ const later = Date();
     b.entry.body.statements.length = 0;
     b.named("wait");
     assert.throws(
-        () => emitProgram(b.program(), storage, "http://localhost/"),
+        () => emitProgram(b.program(), storage),
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===

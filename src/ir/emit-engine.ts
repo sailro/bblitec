@@ -136,6 +136,8 @@ import {
 } from "../compiler/assignments.js";
 import {
     meshTransformComponentCpp,
+    sceneNodeLaneCpp,
+    sceneNodeThinInstancesInCpp,
     sceneNodeVectorCpp,
     SPLAT_TRANSFORM_LANES,
     meshTransformSetCpp,
@@ -313,6 +315,11 @@ export interface EngineEmission {
         node: ts.Node,
         expression: IrExpression,
     ): EngineSpelled | undefined;
+    /**
+     * `key in object` on a handle-held object, where the engine answers
+     * it (a scene node's `thinInstances`); undefined for another key.
+     */
+    inTest(object: EngineOperand, key: string): string | undefined;
     /** A property read on a handle-held object, `site` the read. */
     read(
         object: EngineOperand,
@@ -982,6 +989,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ...engineCallResult(operation),
             };
         },
+        inTest: (object, key) =>
+            key === "thinInstances" &&
+            (object.handle === "mesh" ||
+                object.handle === "transform-node" ||
+                object.handle === "scene-node")
+                ? sceneNodeThinInstancesInCpp(
+                      options.engine,
+                      `bbl::SceneNodeHandle(${object.cpp})`,
+                  )
+                : undefined,
         read: (object, name, site) => {
             const node = site.node;
             // An SSAO record's setting, or a task's normal input, off the
@@ -1437,6 +1454,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const location =
                 object.handle &&
                 fieldLocation(object.handle, name, object.cpp, options.engine);
+            // A scene node's lane read whole: its live object.
+            const lane =
+                object.handle === "scene-node"
+                    ? sceneNodeTransformDescriptor(name)
+                    : undefined;
+            if (!location && lane)
+                return {
+                    cpp: sceneNodeLaneCpp(lane, options.engine, object.cpp),
+                    value: true,
+                };
             if (!location)
                 return refuse(
                     node,

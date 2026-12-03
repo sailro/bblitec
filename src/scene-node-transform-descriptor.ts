@@ -124,6 +124,31 @@ export function sceneNodeVectorCpp(
 }
 
 /**
+ * `"thinInstances" in node` on a scene node (`scene:node-transforms`):
+ * whether the node is a mesh `setThinInstances` gave a pool.
+ */
+export function sceneNodeThinInstancesInCpp(
+    engine: string,
+    node: string,
+): string {
+    return `bbl::scene_node_has_thin_instance_property(${engine}, ${node})`;
+}
+
+/**
+ * A scene node's lane read whole (`const q = node.rotationQuaternion`,
+ * `scene:node-transforms`): the program's object whose components read and
+ * write the node's own lane, live, as the pin hands it out
+ * (`bbl::ir::scene_node_lane`).
+ */
+export function sceneNodeLaneCpp(
+    transform: SceneNodeTransformDescriptor,
+    engine: string,
+    node: string,
+): string {
+    return `bbl::ir::scene_node_lane<&bbl::scene_node_${transform.nativeField}, &bbl::${transform.sceneNodeComponentSetter}>(${engine}, ${node})`;
+}
+
+/**
  * A scene node's `<lane>.<component> = value` (`scene:node-transforms`):
  * its generated component setter over the axis and the value at the
  * lane's precision.

@@ -33,6 +33,7 @@ import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
     DOM_PLATFORM_HANDLES,
     isHandleKind,
+    SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
 import { engineCallName, unview } from "./engine.js";
@@ -1331,6 +1332,22 @@ export function presentEngineHandleKind(
 }
 
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
+    // them (`SCENE_NODE_HANDLES`); a union with another member is none.
+    if (type.isUnion()) {
+        const kinds = new Set(type.types.map(engineHandleKind));
+        const [only] = kinds;
+        return kinds.size === 1
+            ? only
+            : [...kinds].every(
+                    (kind) =>
+                        kind === "scene-node" ||
+                        (kind !== undefined &&
+                            SCENE_NODE_HANDLES.includes(kind)),
+                )
+              ? "scene-node"
+              : undefined;
+    }
     if (type.isIntersection()) {
         const kinds = new Set(
             type.types.flatMap((each) => engineHandleKind(each) ?? []),

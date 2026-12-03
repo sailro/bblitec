@@ -1,4 +1,5 @@
 import { elementChildrenSnapshot } from "./element-children.js";
+import { sceneNodeThinInstancesInCpp } from "../scene-node-transform-descriptor.js";
 import { uiDatasetAttribute, uiRemoveAttributeCpp } from "./ui-operations.js";
 import { filledLengthGrowth } from "./array-length-growth.js";
 import {
@@ -17113,7 +17114,7 @@ ${selectedLines.map((line) => `    ${line}\n`).join("")}    return ${resultCpp};
         if (nativeNode && key.staticString === "thinInstances") {
             this.context.reachFeature("scene:node-transforms", ownerNode);
             const engine = this.context.requireEngine(narrowed, ownerNode);
-            return `bbl::scene_node_has_thin_instance_property(${engine}, ${narrowed.cpp})`;
+            return sceneNodeThinInstancesInCpp(engine, narrowed.cpp);
         }
         // LightBase's discriminator: a native node is never a light.
         if (operator === "in" && key.staticString === "lightType") {

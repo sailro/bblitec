@@ -501,6 +501,49 @@ struct TextureUvRecord {
     throw Unsupported("A walked mesh material store on a scene node that is no mesh.");
 }
 
+namespace detail {
+/** A lane's component `axis` (`x`, `y`, `z`, then a quaternion's `w`), as a number. */
+template <typename Lane> [[nodiscard]] double lane_component(const Lane& lane, std::size_t axis) {
+    if constexpr (requires { lane.w; })
+        if (axis == 3)
+            return static_cast<double>(lane.w);
+    return static_cast<double>(axis == 0 ? lane.x : axis == 1 ? lane.y : lane.z);
+}
+} // namespace detail
+
+/**
+ * A scene node's lane read whole (`const q = node.rotationQuaternion`): the program's object whose
+ * components (`x`, `y`, `z`, a quaternion's `w`) are accessors reading the node's lane through
+ * `Read` and writing it through `Write`, its generated helpers (`scene:node-transforms`), as the
+ * pin hands out the node's own vector.
+ */
+template <auto Read, auto Write>
+[[nodiscard]] Value scene_node_lane(Engine& engine, const SceneNodeHandle& node) {
+    using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
+    using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
+    using Environment = std::tuple<Engine*, SceneNodeHandle, std::size_t>;
+    constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
+    constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
+    Value lane = make_literal();
+    for (std::size_t axis = 0; axis < count; ++axis)
+        define_accessor(lane, axes[axis],
+                        Value(Function(js::make_closure(
+                            Environment{&engine, node, axis},
+                            [](auto& environment, Value, Array<Value>) -> Value {
+                                const auto& [owner, at, index] = environment;
+                                return Value(detail::lane_component(Read(*owner, at), index));
+                            }))),
+                        Value(Function(js::make_closure(
+                            Environment{&engine, node, axis},
+                            [](auto& environment, Value, Array<Value> arguments) -> Value {
+                                const auto& [owner, at, index] = environment;
+                                Write(*owner, at, index,
+                                      static_cast<Component>(to_number(argument(arguments, 0))));
+                                return Value();
+                            }))));
+    return lane;
+}
+
 /** A scene node's name read off its handle (`scene_node_name`). */
 [[nodiscard]] inline Value scene_node_name_value(Engine& engine, const SceneNodeHandle& node) {
     if (auto name = detail::scene_node_name(engine, node))
