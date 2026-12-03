@@ -9698,7 +9698,8 @@ export function callbackFunction(
  * (`callbackFunction`), or, for a local taking each element of a
  * read-only array literal a loop iterates (`literalElements`), directly
  * or as one lane of each (a destructured `[id, handler]`), each
- * element's; undefined where one is not known.
+ * element's; for a parameter, those its call sites pass; undefined where
+ * one is not known.
  */
 export function callbackFunctions(
     expression: IrExpression,
@@ -9715,6 +9716,17 @@ export function callbackFunctions(
     const closure = assigned && callbackFunction(assigned, program);
     if (closure) return [closure];
     if (value.kind !== "local" || value.local.reassigned) return undefined;
+    // A parameter: the functions its call sites pass.
+    const passed = parameterArguments.get(value.local);
+    if (passed) {
+        const functions: IrFunction[] = [];
+        for (const argument of passed) {
+            const found = callbackFunction(argument, program);
+            if (!found) return undefined;
+            functions.push(found);
+        }
+        return functions;
+    }
     const initializer = localInitializers.get(value.local);
     const lane = initializer && unview(initializer);
     const index =

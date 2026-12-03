@@ -2064,6 +2064,14 @@ class ProgramEmitter {
             const bound = new Set(current.map((binding) => binding.expression));
             const runsCodeOutside = (value: IrExpression): boolean => {
                 if (bound.has(value)) return false;
+                // A primitive generation knows is spelled as it, read
+                // through nothing that runs.
+                const known = generationValue(value);
+                if (
+                    known !== UNKNOWN_AT_GENERATION &&
+                    (known === null || typeof known !== "object")
+                )
+                    return false;
                 const read = unview(value);
                 if (read.kind === "object")
                     return read.fields.some(runsCodeOutside);

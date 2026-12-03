@@ -1372,12 +1372,13 @@ function isUiElement(checker: ts.TypeChecker, type: ts.Type): boolean {
 /**
  * Whether an element's subtree is all retained elements, which a run-time
  * query walks: the element a never-reassigned local holds from its
- * creation, a field whose every store creates one (or stores none), or a
- * page element (`pageElementId`), where every element whose markup is
- * lowered (`holders`) is known, not it, and not inside it or inside an
- * element other than these. Its parents follow the program's child
- * insertions (`CHILD_INSERTIONS`), each element they insert, and each
- * they insert into other than a document root.
+ * creation, a local or a field whose every store creates one (or stores
+ * none), or a page element (`pageElementId`), where every element whose
+ * markup is lowered (`holders`), or the element a query finds it in, is
+ * known, not it, and not inside it or inside an element other than these.
+ * Its parents follow the program's child insertions (`CHILD_INSERTIONS`),
+ * each element they insert, and each they insert into other than a
+ * document root.
  */
 function retainedSubtrees(
     program: IrProgram,
@@ -1394,48 +1395,59 @@ function retainedSubtrees(
             type.isTypeParameter() ? (type.getConstraint() ?? type) : type
         ).getProperty(name);
     };
-    // A field's every store creates an element or stores none.
-    const createdFields = new Map<ts.Symbol, boolean>();
+    // A field's or a local's every store creates an element or stores none.
+    const created = new Map<Identity, boolean>();
+    const store = (holder: Identity, value: IrExpression | undefined) => {
+        const stored = value && unview(value);
+        const creates =
+            stored === undefined ||
+            (stored.kind === "constant" &&
+                (stored.value === null || stored.value === undefined)) ||
+            creationTag(stored) !== undefined;
+        created.set(holder, (created.get(holder) ?? true) && creates);
+    };
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                (expression.kind !== "assign" &&
-                    expression.kind !== "update") ||
-                expression.target.kind !== "property"
-            )
-                return;
-            const symbol = fieldSymbol(
-                expression.target.object,
-                expression.target.name,
-            );
-            if (!symbol) return;
-            const stored =
-                expression.kind === "assign" &&
-                expression.operator === undefined
-                    ? unview(expression.value)
-                    : undefined;
-            const creates =
-                stored !== undefined &&
-                ((stored.kind === "constant" &&
-                    (stored.value === null || stored.value === undefined)) ||
-                    creationTag(stored) !== undefined);
-            createdFields.set(
-                symbol,
-                (createdFields.get(symbol) ?? true) && creates,
-            );
-        });
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind !== "assign" &&
+                    expression.kind !== "update"
+                )
+                    return;
+                const target = expression.target;
+                const holder =
+                    target.kind === "local"
+                        ? target.local
+                        : target.kind === "property"
+                          ? fieldSymbol(target.object, target.name)
+                          : undefined;
+                if (!holder) return;
+                if (
+                    expression.kind === "assign" &&
+                    expression.operator === undefined
+                )
+                    store(holder, expression.value);
+                else created.set(holder, false);
+            },
+            (statement) => {
+                if (statement.kind === "declare")
+                    store(statement.local, statement.initializer);
+            },
+        );
     const identity = (element: IrExpression): Identity | undefined => {
         const read = unview(element);
         if (read.kind === "local")
-            return !read.local.reassigned &&
-                createdElementTag(read) !== undefined
+            return (!read.local.reassigned &&
+                createdElementTag(read) !== undefined) ||
+                created.get(read.local)
                 ? read.local
                 : undefined;
         const symbol =
             read.kind === "property"
                 ? fieldSymbol(read.object, read.name)
                 : undefined;
-        return symbol && createdFields.get(symbol) ? symbol : undefined;
+        return symbol && created.get(symbol) ? symbol : undefined;
     };
     // Each element's parents, "unknown" for one other than such an element
     // or a document root.
@@ -2077,10 +2089,18 @@ function reachInnerMarkup(
                 { fn: walked, node: value.node },
             ]);
     };
-    // Whether a query still sees an owner's markup: every change of the
-    // owner comes after it in the function declaring the owner, outside a
-    // loop the owner outlives.
+    // An object literal's field holds an owner where the program may get
+    // it back: a read of an element through a field of its name, or
+    // through a key of an object other than an array.
+    const fields: { name: string; value: IrExpression; fn: IrFunction }[] = [];
+    const elementFieldReads = new Set<string>();
+    let elementKeyReads = false;
+    // Whether a query still sees an owner's markup: nothing changes the
+    // owner, or every change comes after it in the function declaring the
+    // owner, outside a loop the owner outlives.
     const unchangedAt = (owner: IrLocal, fn: IrFunction, query: ts.Node) => {
+        const sites = changed.get(owner) ?? [];
+        if (sites.length === 0) return true;
         if (fn !== owner.function) return false;
         const loop = ts.findAncestor(
             query,
@@ -2094,7 +2114,7 @@ function reachInnerMarkup(
                 owner.declaration.end > loop.end)
         )
             return false;
-        return (changed.get(owner) ?? []).every(
+        return sites.every(
             (site) => site.fn === fn && site.node.getStart() >= query.getEnd(),
         );
     };
@@ -2135,7 +2155,26 @@ function reachInnerMarkup(
                     for (const argument of expression.arguments)
                         escapes(argument.value);
                 else if (expression.kind === "object")
-                    for (const field of expression.fields) escapes(field);
+                    expression.fields.forEach((value, index) =>
+                        fields.push({
+                            name: expression.layout.fields[index]!.name,
+                            value,
+                            fn,
+                        }),
+                    );
+                else if (
+                    expression.kind === "property" &&
+                    isUiElement(checker, expression.type)
+                )
+                    elementFieldReads.add(expression.name);
+                else if (
+                    expression.kind === "element" &&
+                    isUiElement(checker, expression.type) &&
+                    !checker.isArrayLikeType(
+                        checker.getNonNullableType(expression.object.type),
+                    )
+                )
+                    elementKeyReads = true;
             },
             (statement) => {
                 if (statement.kind === "declare")
@@ -2144,6 +2183,11 @@ function reachInnerMarkup(
             },
         );
     }
+    for (const field of fields)
+        if (elementKeyReads || elementFieldReads.has(field.name)) {
+            walked = field.fn;
+            escapes(field.value);
+        }
     let retainedSubtree: ((element: IrExpression) => boolean) | undefined;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
