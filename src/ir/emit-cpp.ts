@@ -100,6 +100,7 @@ import {
     callbackFunction,
     engineCallName,
     generationValue,
+    pinnedWgslTemplate,
     possibleValues,
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
@@ -4122,8 +4123,20 @@ class ProgramEmitter {
                     ),
                     held: "value",
                 };
+            // The pin's `wgsl` tag is a template literal's join (`pinnedWgslTemplate`).
             case "tagged-template":
-                return refuse(node, "A tagged template is not spelled yet.");
+                return pinnedWgslTemplate(expression)
+                    ? this.template(
+                          {
+                              node: expression.node,
+                              type: expression.type,
+                              kind: "template",
+                              strings: expression.strings,
+                              values: expression.values,
+                          },
+                          scope,
+                      )
+                    : refuse(node, "A tagged template is not spelled yet.");
             // A yield is a statement (`yieldStatement`): its value is what `next(v)` passes in.
             case "yield":
                 return refuse(

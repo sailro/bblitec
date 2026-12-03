@@ -8534,6 +8534,48 @@ main().catch(console.error);
     assert.match(cpp, /bbl::remove_billboard_sprite\(/);
 });
 
+test("folds a wgsl template of a helper-returned record's members into a sprite shader, and spells the template the run joins", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createGridSpriteAtlas, createSprite2DCustomShader, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine, type EngineContext } from "babylon-lite";
+import { wgsl } from "babylon-lite/shader/wgsl.js";
+interface GameMap { width: number; height: number; tiles: Uint8Array; seen?: number }
+function generateWorld(opts: { width?: number; height?: number } = {}): GameMap {
+    const width = opts.width ?? 48;
+    const height = opts.height ?? 48;
+    const tiles = new Uint8Array(width * height);
+    const map: GameMap = { width, height, tiles };
+    map.seen = 0;
+    return map;
+}
+const FRAGMENT = "fn shade() -> vec4<f32> { return vec4<f32>(FOG_W / FOG_H, 0.0, 0.0, 1.0); }";
+function createFog(engine: EngineContext, world: GameMap) {
+    const { width, height } = world;
+    const white = createTexture2DFromPixels(engine, new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const atlas = createGridSpriteAtlas(white, { cellWidthPx: 1, cellHeightPx: 1 });
+    const fragment = wgsl\`const FOG_W = \${width}.0;\\nconst FOG_H = \${height}.0;\\n\${FRAGMENT}\`;
+    const shader = createSprite2DCustomShader({ fragment });
+    return createSprite2DLayer(atlas, { capacity: 1, customShader: shader });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const world = generateWorld({ width: 96, height: 64 });
+    const layer = createFog(engine, world);
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [layer] }));
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "wgsl-fog.ts" },
+    );
+    // The shader's text generation knows (96 by 64), its template still
+    // spelled where the run joins it.
+    assert.ok(JSON.stringify(manifest).includes("const FOG_W = 96.0;\\nconst FOG_H = 64.0;"));
+    assert.match(
+        cpp,
+        /std::string l\d+_fragment = bbl::js::concat\(std::string_view\("const FOG_W = "\), bbl::ir::to_string\(l\d+_width\)/,
+    );
+});
+
 test("writes a sprite layer's view zoom and position lanes", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine } from "babylon-lite";

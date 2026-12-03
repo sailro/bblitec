@@ -1962,8 +1962,22 @@ export function storedInputTypes(
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
     storedTypes = new Map();
+    storedMembers = new Map();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
+            const target =
+                expression.kind === "assign" ||
+                expression.kind === "update" ||
+                expression.kind === "delete"
+                    ? expression.target
+                    : undefined;
+            if (target?.kind === "property") {
+                const owner = fieldOwner(target.object.type);
+                storedMembers.set(
+                    owner,
+                    new Set([...(storedMembers.get(owner) ?? []), target.name]),
+                );
+            }
             const owner =
                 expression.kind === "assign" &&
                 expression.target.kind === "property" &&
@@ -2379,11 +2393,13 @@ export function generationValue(
             if (literal) return literalProperty(literal, expression.name);
             // A member of a decoded document (`json.blocks`), at any depth.
             const owner = generationValue(object);
-            return typeof owner === "object" &&
+            if (
+                typeof owner === "object" &&
                 owner !== null &&
                 documentObjects.has(owner)
-                ? documentMember(owner, expression.name)
-                : UNKNOWN_AT_GENERATION;
+            )
+                return documentMember(owner, expression.name);
+            return returnedRecordMember(object, expression.name);
         }
         // A chain whose links generation knows: none is null or undefined
         // where it knows the whole.
@@ -2391,19 +2407,10 @@ export function generationValue(
             return generationValue(expression.value);
         // The pin's `wgsl` tag (src/shader/wgsl.ts) joins the cooked
         // strings with `String` of each value.
-        case "tagged-template": {
-            const callee = expression.callee;
-            const read =
-                callee.kind === "value" ? unview(callee.value) : undefined;
-            const tag =
-                callee.kind === "intrinsic"
-                    ? callee.name
-                    : read?.kind === "global"
-                      ? read.name
-                      : undefined;
-            if (tag !== PINNED_WGSL_TAG) return UNKNOWN_AT_GENERATION;
-            return generationTemplate(expression.strings, expression.values);
-        }
+        case "tagged-template":
+            return pinnedWgslTemplate(expression)
+                ? generationTemplate(expression.strings, expression.values)
+                : UNKNOWN_AT_GENERATION;
         // A template literal joins its strings with `String` of each value.
         case "template":
             return generationTemplate(expression.strings, expression.values);
@@ -2560,6 +2567,107 @@ export function isGenerationList(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): value is readonly GenerationValue[] {
     return Array.isArray(value);
+}
+
+/**
+ * Whether a tagged template's tag is the pin's `wgsl` (src/shader/wgsl.ts),
+ * which joins the cooked strings with `String` of each value, as a
+ * template literal does.
+ */
+export function pinnedWgslTemplate(
+    expression: IrExpression & { kind: "tagged-template" },
+): boolean {
+    const callee = expression.callee;
+    const read = callee.kind === "value" ? unview(callee.value) : undefined;
+    const tag =
+        callee.kind === "intrinsic"
+            ? callee.name
+            : read?.kind === "global"
+              ? read.name
+              : undefined;
+    return tag === PINNED_WGSL_TAG;
+}
+
+/**
+ * The names of the properties the program stores, deletes or updates on
+ * values of each owner type (`fieldOwner`), found once per pass
+ * (`recordLocalInitializers`).
+ */
+let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
+
+/**
+ * A primitive member of the record a synchronous program helper returns,
+ * an object literal ending it or the one a local it returns was declared
+ * with (`generateWorld({ width: 96 }).width`), read
+ * through the locals and parameters holding the call: the field's value
+ * with the helper's parameters at what the call passes (their defaults
+ * where it passes none), where the program stores that member on no value
+ * of the record's type; `UNKNOWN_AT_GENERATION` otherwise.
+ */
+function returnedRecordMember(
+    object: IrExpression,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const read = unview(object);
+    if (read.kind === "local") {
+        if (readingLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
+        const source =
+            literalBound(read.local) ??
+            (read.local.reassigned
+                ? undefined
+                : localInitializers.get(read.local));
+        if (!source) return UNKNOWN_AT_GENERATION;
+        readingLocals.add(read.local);
+        try {
+            return returnedRecordMember(source, name);
+        } finally {
+            readingLocals.delete(read.local);
+        }
+    }
+    const fn =
+        read.kind === "call" && read.callee.kind === "function"
+            ? read.callee.function
+            : undefined;
+    if (
+        read.kind !== "call" ||
+        !fn ||
+        fn.async ||
+        fn.generator ||
+        storedMembers.get(fieldOwner(read.type))?.has(name)
+    )
+        return UNKNOWN_AT_GENERATION;
+    const last = returnedLast(fn);
+    // The literal returned, or the one a local it returns was declared with.
+    const returned = last && unview(last.returned);
+    const record =
+        returned?.kind === "local" && !returned.local.reassigned
+            ? localInitializers.get(returned.local)
+            : returned;
+    const field = record && objectField(record, name);
+    if (!field) return UNKNOWN_AT_GENERATION;
+    // Each parameter at its argument, or its default where the call
+    // passes none: a primitive generation knows by value, another as the
+    // literal generation reads it at (`withPathValues`).
+    const bound = new Map<IrLocal, GenerationValue>();
+    const literals = new Map<IrLocal, IrExpression>();
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const argument = read.arguments[index];
+        if (parameter.rest || parameter.local.reassigned || argument?.spread)
+            return UNKNOWN_AT_GENERATION;
+        const source = argument?.value ?? parameter.initializer;
+        if (!source) continue;
+        const value = generationValue(source);
+        if (
+            value !== UNKNOWN_AT_GENERATION &&
+            (value === null || typeof value !== "object")
+        )
+            bound.set(parameter.local, value);
+        else literals.set(parameter.local, source);
+    }
+    const value = withPathValues(bound, () => generationValue(field), literals);
+    return value === null || typeof value !== "object"
+        ? value
+        : UNKNOWN_AT_GENERATION;
 }
 
 /** A record's own property generation knows; a decoded document's member (`documentMember`). */
