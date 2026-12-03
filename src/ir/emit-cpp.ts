@@ -18,6 +18,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     engineOperation,
+    SCENE_BEFORE_RENDER_LIST,
     type SpelledField,
     TYPED_ARRAY_ELEMENTS,
 } from "../engine-operations.js";
@@ -5703,6 +5704,13 @@ class ProgramEmitter {
                     node,
                 );
             case "method": {
+                const beforeRender = this.sceneBeforeRenderCall(
+                    callee.receiver,
+                    callee.name,
+                    expression.arguments,
+                    scope,
+                );
+                if (beforeRender) return beforeRender;
                 // An engine object's method yielding a value (a GPU
                 // texture's view, a device's sampler).
                 const engineValue =
@@ -5762,6 +5770,17 @@ class ProgramEmitter {
                     expression,
                 );
                 if (timer) return timer;
+                const beforeRender =
+                    callee.receiver &&
+                    callee.name.startsWith("Array.prototype.")
+                        ? this.sceneBeforeRenderCall(
+                              callee.receiver,
+                              callee.name.slice("Array.prototype.".length),
+                              expression.arguments,
+                              scope,
+                          )
+                        : undefined;
+                if (beforeRender) return beforeRender;
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver &&
@@ -5771,6 +5790,69 @@ class ProgramEmitter {
                     expression,
                 );
             }
+        }
+    }
+
+    /**
+     * `scene._beforeRender.push(fn)`, `.indexOf(fn)` and
+     * `.splice(start, count)`: the scene's before-render list
+     * (`SCENE_BEFORE_RENDER_LIST`), its entries keyed by the function's
+     * listener identity; undefined for another call.
+     */
+    private sceneBeforeRenderCall(
+        receiver: IrExpression,
+        method: string,
+        args: readonly IrArgument[],
+        scope: Scope,
+    ): Spelled | undefined {
+        const list = unview(receiver);
+        if (
+            list.kind !== "property" ||
+            list.name !== "_beforeRender" ||
+            this.engineTypeOf(list.object) !== "scene"
+        )
+            return undefined;
+        const node = list.node;
+        const scene = this.engineOperand(list.object, scope).cpp;
+        const operands = args.map((argument) =>
+            argument.spread
+                ? refuse(node, "A spread argument of scene._beforeRender's methods is not spelled.")
+                : argument.value,
+        );
+        const only = (count: number): void => {
+            if (operands.length !== count)
+                refuse(node, `scene._beforeRender.${method} takes ${count} argument(s) here.`);
+        };
+        switch (method) {
+            case "push": {
+                only(1);
+                const fn = this.temporary();
+                return {
+                    cpp: `[&](const bbl::ir::Value& ${fn}) { return ${SCENE_BEFORE_RENDER_LIST.push(scene, `bbl::ir::listener_identity(${fn})`, `bbl::ir::ProgramCallback<double>{${fn}}`)}; }(${this.expression(operands[0]!, "value", scope)})`,
+                    held: "number",
+                };
+            }
+            case "indexOf":
+                only(1);
+                return {
+                    cpp: SCENE_BEFORE_RENDER_LIST.indexOf(
+                        scene,
+                        `bbl::ir::listener_identity(${this.expression(operands[0]!, "value", scope)})`,
+                    ),
+                    held: "number",
+                };
+            case "splice":
+                only(2);
+                return {
+                    cpp: SCENE_BEFORE_RENDER_LIST.splice(
+                        scene,
+                        this.expression(operands[0]!, "number", scope),
+                        this.expression(operands[1]!, "number", scope),
+                    ),
+                    held: "void",
+                };
+            default:
+                return refuse(node, `scene._beforeRender.${method} is not spelled yet.`);
         }
     }
 

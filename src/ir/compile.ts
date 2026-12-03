@@ -37,7 +37,6 @@ import {
 import {
     engineOptionsCpp,
     sceneRegistrationDefinition,
-    type EngineCreationOptions,
     type PreparedCall,
     type PreparedSpelling,
 } from "../engine-operations.js";
@@ -57,6 +56,7 @@ import {
 import {
     engineReach,
     type EngineReach,
+    type IrEngineCreation,
     type KeyedStore,
     type StoreSpelling,
     type TaskTarget,
@@ -119,7 +119,7 @@ export interface IrCompilation {
     /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
     readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation. */
-    readonly engineCreation: EngineCreationOptions;
+    readonly engineCreation: IrEngineCreation;
     /** The functions the engine reach walked as callbacks the engine calls. */
     readonly callbacks: ReadonlySet<IrFunction>;
     /** The functions only prepared arguments reach, which emission spells none of. */

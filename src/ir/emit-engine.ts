@@ -9,6 +9,7 @@ import {
     representedPrimitiveFeatures,
 } from "../compiler/mesh-primitive.js";
 import type {
+    IrEngineCreation,
     MarkupQuerySpelling,
     StoreSpelling,
     TaskTarget,
@@ -140,6 +141,7 @@ import {
 } from "../cpp-literals.js";
 import {
     engineCreationCpp,
+    requiredLimitsCpp,
     type EngineCreationOptions,
     realmEngineCreationCpp,
     realmEngineStartCpp,
@@ -611,7 +613,7 @@ export interface EngineEmissionOptions {
     /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
     readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
     /** What `createEngine`'s options set of the native engine's creation (`EngineReach.engineCreation`). */
-    readonly engineCreation: EngineCreationOptions;
+    readonly engineCreation: IrEngineCreation;
     /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
     readonly pageSurface: boolean;
     /** The engine's sample count (`knownEngineSampleCount`), which `engine.msaaSamples` reads. */
@@ -653,6 +655,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     node,
                     `${name} takes at most ${operation.parameters.length} argument(s).`,
                 );
+            // The creation's limits the run reads off the record the
+            // options hold (`IrEngineCreation.limitsAtRunTime`).
+            const engineCreation = (): EngineCreationOptions => {
+                const { limitsAtRunTime, ...known } = options.engineCreation;
+                if (!limitsAtRunTime) return known;
+                const limits = args[1]?.field?.("requiredLimits");
+                const read =
+                    (limits && spelledField(limits, name).readOnce) ??
+                    refuse(node, "createEngine's requiredLimits are not read here.");
+                return {
+                    ...known,
+                    requiredLimits: read((property) =>
+                        requiredLimitsCpp(
+                            limitsAtRunTime.map((limit) => [
+                                stringLiteral(limit),
+                                `bbl::ir::to_number(${property(limit).cpp})`,
+                            ]),
+                        ),
+                    ),
+                };
+            };
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
                 if (canvas?.handle !== "ui-element")
@@ -671,7 +694,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         options.width,
                         options.height,
                         "canvas",
-                        options.engineCreation,
+                        engineCreation(),
                     )}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
@@ -706,7 +729,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           options.title,
                           options.width,
                           options.height,
-                          options.engineCreation,
+                          engineCreation(),
                       )
                     : options.engine;
             // An operation spelling nothing is generation's, whose call the

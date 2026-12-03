@@ -11759,6 +11759,75 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("pushes a function onto a scene's before-render list, finds it by identity and splices it out", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine, type SceneContext } from "babylon-lite";
+function attach(scene: SceneContext): () => void {
+    let frames = 0;
+    const tick = (): void => {
+        frames++;
+        console.log(frames);
+    };
+    scene._beforeRender.push(tick);
+    return () => {
+        const index = scene._beforeRender.indexOf(tick);
+        if (index >= 0) {
+            scene._beforeRender.splice(index, 1);
+        }
+    };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const detach = attach(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+    detach();
+}
+main().catch(console.error);
+`,
+        { fileName: "scene-before-render.ts" },
+    );
+    for (const pattern of [
+        /bbl::scene_list_push\([^;]*\.state->before_render, bbl::js::Callback<void\(double\)>\(static_cast<std::size_t>\(bbl::ir::listener_identity\((t\d+)\)\), bbl::ir::ProgramCallback<double>\{\1\}\)\)/,
+        /bbl::scene_list_index_of\([^;]*\.state->before_render, static_cast<std::size_t>\(bbl::ir::listener_identity\(/,
+        /bbl::scene_list_splice\([^;]*\.state->before_render, [^;]*, 1\.0\)/,
+    ])
+        assert.match(cpp, pattern);
+    buildIrNative(t, "scene-before-render", cpp, manifest.features);
+});
+
+test("requests an engine's limits the run reads off the record its options hold", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+function limitsFor(high: boolean) {
+    const size = high ? 4096 : 1024;
+    return { maxBufferSize: size * 64, maxStorageBufferBindingSize: size * 64 };
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas, { requiredLimits: limitsFor(location.search === "?high") });
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "runtime-limits.ts" },
+        ),
+    );
+    assert.match(
+        cpp,
+        /bbl::create_engine\(bbl::EngineOptions\{[^}]*, 0, std::numeric_limits<double>::infinity\(\), \[&\]\(const bbl::ir::Value& t\d+\) \{ return std::vector<std::pair<std::string, double>>\{\{"maxBufferSize", bbl::ir::to_number\(bbl::ir::get\(t\d+, "maxBufferSize"[^}]*\}, \{"maxStorageBufferBindingSize", /,
+    );
+});
+
 test("calls a lowered library's functions, its options filled from a literal, and reads and writes its records' members", () => {
     const { cpp, manifest } = compileIrSource(
         `import { attachGaussianSplatStream, createArcRotateCamera, createEngine, createSceneContext, loadGaussianSplatStream, onBeforeRender, registerScene, startEngine } from "babylon-lite";

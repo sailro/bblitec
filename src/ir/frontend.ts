@@ -3797,7 +3797,14 @@ class Frontend {
     private construction(node: ts.NewExpression): IrExpression {
         const target = unwrapExpression(node.expression);
         const args = this.arguments(node.arguments ?? []);
-        const library = libraryGlobal(this.checker, target);
+        // A library global's constructor, or a library namespace's
+        // (`Intl.NumberFormat`).
+        const global = libraryGlobal(this.checker, target);
+        const member =
+            global === undefined
+                ? libraryStaticMember(this.checker, target)
+                : undefined;
+        const library = global ?? (member && `${member.owner}.${member.name}`);
         if (library !== undefined)
             return this.at(node, {
                 kind: "new-intrinsic",

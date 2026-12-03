@@ -19,7 +19,10 @@ import {
     unrepresentedComputedStyle,
 } from "./properties.js";
 import { compileSyntheticEventDispatch } from "./synthetic-events.js";
-import { GPU_ERROR_LISTENER } from "../engine-operations.js";
+import {
+    GPU_ERROR_LISTENER,
+    SCENE_BEFORE_RENDER_LIST,
+} from "../engine-operations.js";
 import { assetPathCpp, registerUiImageAsset } from "./assets.js";
 import {
     bakeCanvasReadback,
@@ -477,7 +480,11 @@ export class PlatformCalls {
         const sceneNode = hooks.expression;
         const scene = this.context.compileValue(sceneNode);
         this.context.expectKind(scene, "scene", sceneNode);
-        const list = `${this.context.bindings.pinValueToTemporary(scene, "scene", sceneNode).cpp}.state->before_render`;
+        const held = this.context.bindings.pinValueToTemporary(
+            scene,
+            "scene",
+            sceneNode,
+        ).cpp;
         switch (callee.name) {
             case "push": {
                 this.context.expectArgumentCount(call, 1, 1);
@@ -490,7 +497,11 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "number",
-                    cpp: `bbl::scene_list_push(${list}, bbl::js::Callback<void(double)>(static_cast<std::size_t>(${compiled.identity}), ${compiled.cpp}))`,
+                    cpp: SCENE_BEFORE_RENDER_LIST.push(
+                        held,
+                        String(compiled.identity),
+                        compiled.cpp,
+                    ),
                     impure: true,
                 };
             }
@@ -502,7 +513,7 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "number",
-                    cpp: `bbl::scene_list_index_of(${list}, static_cast<std::size_t>(${identity}))`,
+                    cpp: SCENE_BEFORE_RENDER_LIST.indexOf(held, String(identity)),
                     impure: true,
                 };
             }
@@ -518,7 +529,7 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "void",
-                    cpp: `bbl::scene_list_splice(${list}, ${start}, ${count})`,
+                    cpp: SCENE_BEFORE_RENDER_LIST.splice(held, start, count),
                 };
             }
             default:

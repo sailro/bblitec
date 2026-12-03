@@ -873,7 +873,7 @@ export interface EngineReach {
     /** The engine's sample count `createEngine` names, the manifest's (`engineMsaaSamples`). */
     readonly engineMsaaSamples: 1 | 4 | undefined;
     /** What `createEngine`'s options set of the native engine's creation. */
-    readonly engineCreation: EngineCreationOptions;
+    readonly engineCreation: IrEngineCreation;
     /**
      * The host page's markup and surface binding (`hostUiCpp`): a realm's,
      * before its entry; a scene engine's, once it is created.
@@ -2544,7 +2544,7 @@ function reachOnce(
         return stores;
     };
     let engineMsaaSamples: 1 | 4 | undefined;
-    let engineCreation: EngineCreationOptions = {};
+    let engineCreation: IrEngineCreation = {};
     /**
      * What generation consumes whole (a node-particle build or step, the
      * Math.random seed of a bake, a block loader's function): the
@@ -18051,17 +18051,28 @@ function createdPbrMaterialCpp(
 }
 
 /**
+ * What `createEngine`'s options set of the native engine's creation: the
+ * entry compiler's (`EngineCreationOptions`), and the names of the
+ * `requiredLimits` the run reads off the record the options hold, where
+ * generation does not know them.
+ */
+export interface IrEngineCreation extends EngineCreationOptions {
+    readonly limitsAtRunTime?: readonly string[];
+}
+
+/**
  * `createEngine`'s options, an object literal of values generation knows:
  * its precision policy (`enginePrecisionPolicy`), its sample count
  * (`engineSampleCount`, the manifest's), and what the native engine's
  * creation takes (`EngineCreationOptions`): the window's pixel ratio cap
  * (`windowPixelRatioCapCpp`) and the `requiredLimits` it names, an
- * undefined member requesting nothing.
+ * undefined member requesting nothing; limits generation does not know
+ * are read at run time (`IrEngineCreation.limitsAtRunTime`).
  */
 function engineOptions(options: IrExpression): {
     precision: ReturnType<typeof enginePrecisionPolicy>;
     samples: 1 | 4 | undefined;
-    creation: EngineCreationOptions;
+    creation: IrEngineCreation;
 } {
     const object = unview(options);
     const names: readonly string[] = ENGINE_OPTIONS;
@@ -18119,13 +18130,16 @@ function engineOptions(options: IrExpression): {
         );
     const limits = objectField(options, "requiredLimits");
     const limitsObject = limits && unview(limits);
-    if (limits && limitsObject?.kind !== "object")
-        refuse(
-            limits.node,
-            "createEngine's requiredLimits are an object literal here.",
-        );
+    // Limits generation knows, else the ones the run reads off the record
+    // its type names, each present.
+    const known =
+        limitsObject?.kind === "object" &&
+        limitsObject.layout.fields.every(({ name }) => {
+            const value = generationValue(objectField(limitsObject, name)!);
+            return value === undefined || typeof value === "number";
+        });
     const requiredLimits =
-        limits && limitsObject?.kind === "object"
+        limits && known && limitsObject?.kind === "object"
             ? limitsObject.layout.fields.flatMap(({ name }) => {
                   const field = objectField(limits, name);
                   if (field && generationValue(field) === undefined) return [];
@@ -18135,6 +18149,17 @@ function engineOptions(options: IrExpression): {
                       : [[stringLiteral(name), doubleLiteral(value)] as const];
               })
             : [];
+    const limitsAtRunTime =
+        limits && !known
+            ? limits.type.getProperties().map((property) =>
+                  property.flags & ts.SymbolFlags.Optional
+                      ? refuse(
+                            limits.node,
+                            `createEngine's requiredLimits.${property.name} the run may leave absent is not spelled yet.`,
+                        )
+                      : property.name,
+              )
+            : undefined;
     return {
         precision,
         samples,
@@ -18143,6 +18168,7 @@ function engineOptions(options: IrExpression): {
             ...(requiredLimits.length > 0
                 ? { requiredLimits: requiredLimitsCpp(requiredLimits) }
                 : {}),
+            ...(limitsAtRunTime ? { limitsAtRunTime } : {}),
         },
     };
 }

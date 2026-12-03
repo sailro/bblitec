@@ -1546,6 +1546,22 @@ console.log(empty.width, empty.bottom);
     );
 });
 
+test("formats a number through an Intl.NumberFormat of a locale, the platform's formatter", () => {
+    const { cpp, manifest } = compileIrSource(
+        `function formatCount(value: number): string {
+    return new Intl.NumberFormat("en-US").format(value);
+}
+console.log(formatCount(1234567));
+`,
+        { fileName: "intl-number-format.ts" },
+    );
+    assert.ok(manifest.features.includes("data:locale"));
+    assert.match(
+        cpp,
+        /bbl::pal::number_format_format\(bbl::ir::unbox_engine<bbl::pal::NumberFormat>\(bbl::ir::box_engine\(bbl::pal::make_number_format\(bbl::pal::requested_locales\(std::string\("en-US"\)\), bbl::pal::NumberFormatOptions\{\}\)\), "an Intl\.NumberFormat"\), l\d+_value\)/,
+    );
+});
+
 test("aborts an AbortController's signal, one object on every read, its reason the AbortError", (t) => {
     const source = `
 const abort = new AbortController();

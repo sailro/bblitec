@@ -2585,6 +2585,21 @@ export interface EngineCreationOptions {
     readonly requiredLimits?: string;
 }
 
+/**
+ * `scene._beforeRender`'s array methods a program calls (`push`,
+ * `indexOf`, `splice`): the scene's before-render list
+ * (`SceneState::before_render`), its entries keyed by callback identity,
+ * through the scene-list helpers (`runtime.hpp`).
+ */
+export const SCENE_BEFORE_RENDER_LIST = {
+    push: (scene: string, identity: string, callback: string): string =>
+        `bbl::scene_list_push(${scene}.state->before_render, bbl::js::Callback<void(double)>(static_cast<std::size_t>(${identity}), ${callback}))`,
+    indexOf: (scene: string, identity: string): string =>
+        `bbl::scene_list_index_of(${scene}.state->before_render, static_cast<std::size_t>(${identity}))`,
+    splice: (scene: string, start: string, count: string): string =>
+        `bbl::scene_list_splice(${scene}.state->before_render, ${start}, ${count})`,
+} as const;
+
 /** `bbl::EngineOptions`: a window's title and size, and its creation options, in declaration order. */
 export function engineOptionsCpp(
     title: string,

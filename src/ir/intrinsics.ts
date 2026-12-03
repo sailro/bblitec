@@ -2172,6 +2172,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             webAudioFeatures(name),
         ]),
+        ...localeRows().map(([name]): [string, readonly Feature[]] => [
+            name,
+            ["data:locale"],
+        ]),
         ...[...webDataRows(), ...webStreamRows(), ...objectUrlRows()].map(
             ([name]): [string, readonly Feature[]] => [
                 name,
@@ -2191,6 +2195,42 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             ],
         ),
     ]);
+
+/**
+ * `new Intl.NumberFormat(locale)` and its `format`: the platform ICU
+ * formatter (`pal_locale.hpp`), held as a value (`box_engine`).
+ */
+function localeRows(): [string, Speller][] {
+    return [
+        [
+            "Intl.NumberFormat",
+            (call, spelling) => {
+                const [locale] = plainArguments(
+                    call,
+                    spelling,
+                    0,
+                    1,
+                );
+                if (call.arguments.length > 1)
+                    spelling.refuse("Intl.NumberFormat options are not spelled yet.");
+                return {
+                    cpp: `bbl::ir::box_engine(bbl::pal::make_number_format(${locale ? `bbl::pal::requested_locales(${spelling.string(locale)})` : "std::vector<std::string>{}"}, bbl::pal::NumberFormatOptions{}))`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "NumberFormat.prototype.format",
+            (call, spelling) => {
+                const [value] = plainArguments(call, spelling, 1, 1);
+                return {
+                    cpp: `bbl::pal::number_format_format(bbl::ir::unbox_engine<bbl::pal::NumberFormat>(${receiver(call, spelling, "value")}, "an Intl.NumberFormat"), ${spelling.number(value!)})`,
+                    held: "string",
+                };
+            },
+        ],
+    ];
+}
 
 /** Promises, timers and the realm's end. */
 function promiseRows(): [string, Speller][] {
@@ -3959,6 +3999,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...webStreamRows(),
     ...objectUrlRows(),
     ...webAudioRows(),
+    ...localeRows(),
     [
         "ArrayBuffer",
         (call, spelling) => {
