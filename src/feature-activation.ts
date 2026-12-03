@@ -1898,7 +1898,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "platform:web-objects": {
         provenance:
             "the web platform objects an IR program holds as dynamic values (DataView, TextDecoder, Blob, streams, Response, object URLs): the IR runtime's HostObject slot",
-        consumers: INVENTORY,
+        consumers: CMAKE,
     },
     "platform:compression": {
         provenance:
@@ -1981,7 +1981,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "data:json-to-json": {
         provenance:
             "the ECMAScript SerializeJSONProperty's toJSON step, in the IR runtime's JSON.stringify",
-        consumers: INVENTORY,
+        consumers: CMAKE,
     },
     "data:bigint": {
         provenance:
