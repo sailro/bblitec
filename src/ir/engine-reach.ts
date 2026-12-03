@@ -348,6 +348,8 @@ import {
     type GenerationValue,
     type IrEntryOptions,
     passedArguments,
+    engineStore,
+    functionsRunningEngine,
 } from "./engine.js";
 import { executedUrlReference } from "../compiler/executed-url-function.js";
 import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
@@ -18938,15 +18940,6 @@ function flatString(
         : undefined;
 }
 
-/** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
-function engineStore(expression: IrExpression): boolean {
-    return (
-        expression.kind === "assign" &&
-        expression.target.kind === "property" &&
-        engineHandleKind(unview(expression.target.object).type) !== undefined
-    );
-}
-
 /**
  * A store whose place in run order the engine's state reads: a mesh's id
  * or a light's include set, which join when the set is stored
@@ -18960,38 +18953,6 @@ function joinedStore(expression: IrExpression): boolean {
         (expression.target.name === "id" ||
             expression.target.name === "includedOnlyMeshIds")
     );
-}
-
-function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
-    const callees = new Map<IrFunction, Set<IrFunction>>();
-    const running = new Set<IrFunction>();
-    for (const fn of program.functions) {
-        const called = new Set<IrFunction>();
-        walkFunction(fn, (expression) => {
-            if (
-                engineCallName(expression) !== undefined ||
-                engineStore(expression)
-            )
-                running.add(fn);
-            else if (programCallee(expression))
-                called.add(programCallee(expression)!);
-            else if (expression.kind === "new" && expression.class.construct)
-                called.add(expression.class.construct);
-        });
-        callees.set(fn, called);
-    }
-    for (let grew = true; grew;) {
-        grew = false;
-        for (const [fn, called] of callees)
-            if (
-                !running.has(fn) &&
-                [...called].some((each) => running.has(each))
-            ) {
-                running.add(fn);
-                grew = true;
-            }
-    }
-    return running;
 }
 
 /**

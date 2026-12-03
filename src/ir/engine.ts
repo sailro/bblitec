@@ -3886,6 +3886,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             preparesFromParameters(call.callee.function)
                 ? helperOf(call, caller, () => true, awaited)
                 : undefined);
+        let running: Set<IrFunction> | undefined;
         for (const fn of program.functions) {
             rewriteBlocks(fn.body, (statement) => {
                 // An array literal, or an awaited `Promise.all` of one, one
@@ -3913,13 +3914,22 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                     list &&
                     list.elements.some((element) => {
                         const value = unview(element.value);
-                        return statementHelper(
-                            value,
-                            fn,
+                        const asyncCall =
                             awaitedList !== undefined &&
+                            value.kind === "call" &&
+                            value.callee.kind === "function" &&
+                            value.callee.function.async;
+                        // An asynchronous function running engine
+                        // operations is that input too.
+                        return (
+                            statementHelper(value, fn, asyncCall) !==
+                                undefined ||
+                            (asyncCall &&
                                 value.kind === "call" &&
                                 value.callee.kind === "function" &&
-                                value.callee.function.async,
+                                (running ??= functionsRunningEngine(
+                                    program,
+                                )).has(value.callee.function))
                         );
                     })
                 ) {
@@ -6196,6 +6206,52 @@ function settleAwaitedHelpers(
         }
     }
     return settled;
+}
+
+/** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
+export function engineStore(expression: IrExpression): boolean {
+    return (
+        expression.kind === "assign" &&
+        expression.target.kind === "property" &&
+        engineHandleKind(unview(expression.target.object).type) !== undefined
+    );
+}
+
+/**
+ * The functions running engine operations: calling one, storing on an
+ * engine object (`engineStore`), or calling or constructing a function
+ * that does.
+ */
+export function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
+    const callees = new Map<IrFunction, Set<IrFunction>>();
+    const running = new Set<IrFunction>();
+    for (const fn of program.functions) {
+        const called = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (
+                engineCallName(expression) !== undefined ||
+                engineStore(expression)
+            )
+                running.add(fn);
+            else if (programCallee(expression))
+                called.add(programCallee(expression)!);
+            else if (expression.kind === "new" && expression.class.construct)
+                called.add(expression.class.construct);
+        });
+        callees.set(fn, called);
+    }
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [fn, called] of callees)
+            if (
+                !running.has(fn) &&
+                [...called].some((each) => running.has(each))
+            ) {
+                running.add(fn);
+                grew = true;
+            }
+    }
+    return running;
 }
 
 /**
