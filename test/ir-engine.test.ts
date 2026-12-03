@@ -16339,6 +16339,32 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
 
+test("reads and writes a composite post-process task's scalar through its generated accessors", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createBloomPostProcessTask, createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+const target = createRenderTarget({ lbl: "scene", format: engine.format, dFormat: "depth24plus-stencil8", samples: 1, size: engine });
+const bloom = createBloomPostProcessTask({ name: "bloom", sourceTexture: target, targetTexture: engine.scRT, threshold: 0.78, exposure: 1, weight: 0, kernel: 48, bloomScale: 0.5 }, engine, scene);
+registerScene(scene);
+await startEngine(engine);
+window.addEventListener("keydown", () => {
+    if (bloom.weight !== 0.32) {
+        bloom.weight = 0.32;
+        bloom.updateUniforms();
+    }
+});
+`,
+        { fileName: "composite-scalar.ts" },
+    );
+    assert.match(cpp, /bbl::get_composite_post_process_0_weight\(/);
+    assert.match(cpp, /bbl::set_composite_post_process_0_weight\(/);
+    assert.deepEqual(manifest.postProcessComposites[0]?.scalarAccesses, [
+        "weight",
+    ]);
+});
+
 test("reaches the compute family, each resource the kind its types prove, through wrappers' call sites", (t) => {
     const { cpp, manifest } = compileIrSource(COMPUTE_PROGRAM("samples"), { fileName: "compute.ts" });
     // Both programs recorded, the run's WGSL selecting the one artifact.

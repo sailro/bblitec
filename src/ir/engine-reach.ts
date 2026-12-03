@@ -15189,6 +15189,15 @@ function reachOnce(
             // An SSAO record's setting read wherever it runs.
             if (value.kind === "property" && ssaoMember(value))
                 ssaoRead(runtimeValue(value.object), value, value.name);
+            // A composite's scalar read wherever it runs.
+            const composite =
+                value.kind === "property" ? runtimeValue(value.object) : undefined;
+            if (
+                value.kind === "property" &&
+                composite?.kind === "post-process-task" &&
+                composite.composite
+            )
+                compositeScalar(composite.composite, value.name, value);
             const name = engineCallName(value);
             const fn = programCallee(value);
             const keyed = keyedStore(value);
@@ -15206,7 +15215,9 @@ function reachOnce(
                     pbrTextureSlotProp(value.target.name)?.setup ===
                         "rebuilt" ||
                     nativeParticleSystem(value.target.object) ||
-                    nativeRandomStore(value))
+                    nativeRandomStore(value) ||
+                    runtimeValue(value.target.object)?.kind ===
+                        "post-process-task")
             )
                 stores.push(value);
         };
@@ -15285,6 +15296,7 @@ function reachOnce(
                 if (
                     guardedSlotStores.has(stored.node) ||
                     owner?.kind === "screen-space-task" ||
+                    owner?.kind === "post-process-task" ||
                     pbrTextureSlotProp(stored.target.name)?.setup === "rebuilt"
                 )
                     return store(
