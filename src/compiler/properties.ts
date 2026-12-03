@@ -844,6 +844,26 @@ export function optionalRetagRead(
     return undefined;
 }
 
+/**
+ * The test that an optional field `owner.property` a rule claims holds a
+ * value (`optionalFound`), for an owner held as `ownerCpp`; undefined
+ * where no rule makes it optional.
+ */
+export function optionalFieldFound(
+    owner: string,
+    property: string,
+): ((ownerCpp: string, engineCpp: string) => string) | undefined {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            "optionalFound" in rule &&
+            rule.optionalFound
+        )
+            return rule.optionalFound;
+    return undefined;
+}
+
 /** The helper rule that claims `owner.property`, if one does. */
 function helperRule(
     owner: string,

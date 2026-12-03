@@ -4803,7 +4803,7 @@ function ownedStatements(
 }
 
 /** Data generation knows as JSON, crossing into a run (`ExecutedArgument`); undefined for anything else. */
-function jsonArgument(
+export function jsonArgument(
     value: GenerationValue,
 ): { readonly argument: ExecutedArgument } | undefined {
     if (

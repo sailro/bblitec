@@ -270,20 +270,23 @@ namespace detail {
  * (the pin's `SceneNode`) has its `children`, `name` and
  * `rotationQuaternion`; only a mesh carries geometry and a material slot
  * (load-gltf.ts's `buildTightGltfMesh`), a transform node, the imported
- * root and a loaded light (`createLightBase`) neither.
+ * root and a loaded light (`createLightBase`) neither; only a light has
+ * its `lightType`.
  */
 [[nodiscard]] inline std::optional<bool> scene_node_has_key(bool mesh, std::string_view key) {
     if (key == "children" || key == "name" || key == "rotationQuaternion")
         return true;
     if (key == "_gpu" || key == "material")
         return mesh;
+    if (key == "lightType")
+        return false;
     return std::nullopt;
 }
 
 [[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
                                                         std::string_view key) {
     if (reads_engine() && object.get_if<LightHandle>())
-        return scene_node_has_key(false, key);
+        return key == "lightType" ? std::optional<bool>(true) : scene_node_has_key(false, key);
     const auto node = scene_node_of(object);
     if (!reads_engine() || !node)
         return std::nullopt;
@@ -391,6 +394,59 @@ struct TextureUvRecord {
 [[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
     detail::install_scene_node_reads(engine);
     return detail::scene_node_children_array(engine, node);
+}
+
+/** A sampler pair a material plugin declares: its texture's and its sampler's names. */
+struct PluginSamplerNames {
+    const char* texture;
+    const char* sampler;
+};
+
+/**
+ * The textures a material plugin binds, added to `material` after its list's
+ * attach (`set_material_plugins`): the plugin's `bindTextures(out)` called
+ * once, as the pin calls it to build the bind group, each binding's texture
+ * filling the sampler pair declared at its position.
+ */
+inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle material,
+                                               const Value& plugin,
+                                               std::initializer_list<PluginSamplerNames> samplers) {
+    const Value out = make_array({});
+    MethodCache method;
+    static_cast<void>(call_method(plugin, "bindTextures", method, Array<Value>{out}));
+    PropertyCache length;
+    if (to_number(get(out, "length", length)) != static_cast<double>(samplers.size()))
+        throw js::NamedError("TypeError", "A material plugin binds another count of textures than "
+                                          "it declares samplers.");
+    double index = 0;
+    for (const auto& names : samplers) {
+        PropertyCache cache;
+        add_material_plugin_texture(
+            engine, material,
+            unbox_engine<StoredTexture>(get(element(out, index++), "texture", cache), "a texture"),
+            names.texture, names.sampler);
+    }
+}
+
+/** A material plugin's `writeUbo`, called at each upload of its material's block. */
+struct PluginUniformWriter {
+    Value plugin;
+    void operator()(js::F32Array data, js::Map<std::string, double> offsets) const {
+        const Value map = make_map();
+        for (const auto& [name, offset] : offsets)
+            static_cast<void>(map_set(map, Value(name), Value(offset)));
+        MethodCache method;
+        static_cast<void>(call_method(plugin, "writeUbo", method,
+                                      Array<Value>{typed_value(std::move(data)), map}));
+    }
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(plugin); }
+};
+
+/** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */
+inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin) {
+    add_material_plugin_uniform_writer(engine, material,
+                                       MaterialRecord::PluginUniformWriter(
+                                           PluginUniformWriter{std::move(plugin)}));
 }
 
 } // namespace bbl::ir

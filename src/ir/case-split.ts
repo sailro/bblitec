@@ -35,6 +35,7 @@ import {
     knownLoopElements,
     localCalledFunctions,
     localsStoredThrough,
+    objectField,
     passedArguments,
     settledTest,
     unview,
@@ -131,6 +132,21 @@ export function splitCreationCases(
 /** The selections `splitCallSites` made: one creation per call site of their function. */
 const callSiteSelections = new WeakSet<IrExpression>();
 
+/** What each call site passes the parameters of a creation's function, by the creation `splitCallSites` made for the site. */
+const siteArguments = new WeakMap<IrExpression, ReadonlyMap<IrLocal, IrExpression>>();
+
+/**
+ * The argument the call site a creation was made for (`splitCallSites`)
+ * passes a parameter of its function; undefined for another creation, or
+ * a parameter the site leaves out.
+ */
+export function callSiteArgument(
+    creation: IrExpression,
+    parameter: IrLocal,
+): IrExpression | undefined {
+    return siteArguments.get(creation)?.get(parameter);
+}
+
 /** Whether an expression is a selection of one creation per call site of its function (`splitCallSites`). */
 export function selectsPerCallSite(expression: IrExpression): boolean {
     return callSiteSelections.has(expression);
@@ -180,7 +196,8 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
         const setters = materialSetters(fn, creations);
         if (
             !calls.some((call) => taken.has(call)) &&
-            !setters.some((setter) => readsParameters(setter, fn))
+            !setters.some((setter) => readsParameters(setter, fn)) &&
+            !creations.some((creation) => pluginsReadParameters(creation, fn))
         )
             continue;
         const number = checker.getNumberType();
@@ -209,6 +226,7 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
         // Each call passes its index, after an undefined for each
         // parameter it leaves out.
         const index = new Map(calls.map((call, at) => [call, at]));
+        const parameters = fn.parameters.map((each) => each.local);
         for (const caller of program.functions)
             rewriteFunction(caller, (expression) => {
                 const at = index.get(expression);
@@ -247,7 +265,21 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             const selected = selection(
                 expression,
                 arms,
-                arms.map(() => ({ ...expression })),
+                arms.map((_, at) => {
+                    const copy = { ...expression };
+                    const call = calls[at];
+                    if (call?.kind === "call")
+                        siteArguments.set(
+                            copy,
+                            new Map(
+                                parameters.flatMap((parameter, position) => {
+                                    const passed = call.arguments[position];
+                                    return passed ? [[parameter, passed.value]] : [];
+                                }),
+                            ),
+                        );
+                    return copy;
+                }),
                 checker,
             );
             callSiteSelections.add(selected);
@@ -334,20 +366,33 @@ function materialSetters(
     return setters;
 }
 
+/**
+ * Whether a creation's `plugins` option reads a parameter of `fn`: a list
+ * generation folds (`materialPluginFold`), so each call site's own.
+ */
+function pluginsReadParameters(creation: IrExpression, fn: IrFunction): boolean {
+    const options = creation.kind === "call" ? creation.arguments[0] : undefined;
+    const plugins =
+        options && !options.spread ? objectField(options.value, "plugins") : undefined;
+    return plugins !== undefined && readsParameter(plugins, fn);
+}
+
 /** Whether an engine call's prepared arguments read a parameter of `fn`: what each call passes. */
 function readsParameters(call: IrExpression, fn: IrFunction): boolean {
     if (call.kind !== "call") return false;
-    const parameters = new Set(fn.parameters.map((each) => each.local));
-    const prepared = preparedIndices(engineCallName(call) ?? "");
-    let reads = false;
-    for (const index of prepared) {
+    return preparedIndices(engineCallName(call) ?? "").some((index) => {
         const argument = call.arguments[index];
-        if (argument)
-            walker((expression) => {
-                if (expression.kind === "local" && parameters.has(expression.local))
-                    reads = true;
-            }).expression(argument.value);
-    }
+        return argument !== undefined && readsParameter(argument.value, fn);
+    });
+}
+
+/** Whether an expression reads a parameter of `fn`. */
+function readsParameter(expression: IrExpression, fn: IrFunction): boolean {
+    const parameters = new Set(fn.parameters.map((each) => each.local));
+    let reads = false;
+    walker((each) => {
+        if (each.kind === "local" && parameters.has(each.local)) reads = true;
+    }).expression(expression);
     return reads;
 }
 

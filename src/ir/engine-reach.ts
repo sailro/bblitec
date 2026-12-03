@@ -46,7 +46,7 @@ import {
     childrenMutation,
     readsOnlyAnsweredSceneNodes,
 } from "./scene-node-reads.js";
-import { selectsPerCallSite } from "./case-split.js";
+import { callSiteArgument, selectsPerCallSite } from "./case-split.js";
 import {
     CSG_OUTPUT,
     CSG_OUTPUT_MESH,
@@ -81,13 +81,16 @@ import {
     foldMaterialPluginList,
     MATERIAL_PLUGIN_FAMILY_REFUSAL,
     materialPluginFamily,
-    materialPluginTextureCpp,
-    materialPluginTextureSamplers,
     recordMaterialPluginList,
-    type FoldedMaterialPlugins,
 } from "../compiler/material-plugin.js";
-import { materialPluginFold } from "./material-plugins.js";
-import { PINNED_PACKAGE } from "./frontend.js";
+import {
+    materialPluginFold,
+    pluginListAttachCpp,
+    pluginSite,
+    runTimePluginMembers,
+    type PluginSite,
+    type RunTimePluginMember,
+} from "./material-plugins.js";
 import {
     enclosingWalk,
     foldedLightmapMeshWalk,
@@ -1085,6 +1088,8 @@ type Reached =
           readonly kind: "runtime-mesh";
           readonly walk?: AssetMeshWalk;
           readonly whole?: true;
+          /** The scene meshes it may be, where the run chooses among them. */
+          readonly meshes?: readonly number[];
       }
     | { readonly kind: "material"; readonly value: Value }
     /**
@@ -1577,7 +1582,11 @@ export type StoreSpelling =
           readonly known?: boolean;
       }
     /** A material's `plugins` list folded at generation: the signature or index its attach names (`recordMaterialPluginList`). */
-    | { readonly kind: "material-plugins"; readonly signature: number }
+    | {
+          readonly kind: "material-plugins";
+          readonly signature: number;
+          readonly members: readonly RunTimePluginMember[];
+      }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
@@ -2567,8 +2576,6 @@ function reachOnce(
      * reach are absorbed (`absorbedFunctions`).
      */
     const consumedOptions = new Set<IrExpression>();
-    /** The binds of each plugin list store's textures (`pluginTextureReads`). */
-    const pluginTextureAdds = new Map<IrExpression, IrExpression[]>();
     /** The stores each `markMaterialUboDirty` makes again first (`materialArrayRestores`). */
     const uboRestores = new Map<IrExpression, IrExpression[]>();
     const restoredMarks = new Set<IrExpression>();
@@ -3563,7 +3570,11 @@ function reachOnce(
      */
     const pbrMaterialValues = (
         props: IrExpression | undefined,
-    ): { options: PbrMaterialOptionValues; runTime: PbrRunTimeProps } => {
+    ): {
+        options: PbrMaterialOptionValues;
+        runTime: PbrRunTimeProps;
+        plugins?: { readonly list: IrExpression; readonly held: string };
+    } => {
         // No props are the empty props, as the entry compiler reads them.
         const fields =
             props === undefined
@@ -3583,11 +3594,6 @@ function reachOnce(
                 refuse(
                     value.node,
                     `createPbrMaterial has no reached option '${option}'.`,
-                );
-            if (PBR_OPTIONS_NOT_REACHED.includes(option))
-                refuse(
-                    value.node,
-                    `createPbrMaterial's '${option}' is not reached by the IR pipeline yet.`,
                 );
         }
         // Locals of the creation's own block, one set per call.
@@ -3708,7 +3714,70 @@ function reachOnce(
             enableSpecularAA: flag("enableSpecularAA") ?? false,
             usePhysicalLightFalloff: flag("usePhysicalLightFalloff") ?? true,
         };
-        return { options, runTime: { bindings, textures } };
+        // The plugin list, held for its plugins' run-time members.
+        const list = field("plugins");
+        const held = `${prefix}_plugins`;
+        if (list)
+            bindings.push({
+                field: "plugins",
+                statement: (value) =>
+                    `const bbl::ir::Value ${held} = ${value.boxed?.() ?? value.fail("createPbrMaterial's plugins are not held as a value here.")};`,
+            });
+        return {
+            options,
+            runTime: { bindings, textures },
+            ...(list ? { plugins: { list, held } } : {}),
+        };
+    };
+    /**
+     * `createPbrMaterial`'s `plugins`, an array literal of plugin objects
+     * the program's values name (`pluginSite`), the parameters of the
+     * creation's function at what its call site passes
+     * (`callSiteArgument`): the list folded at generation and recorded on
+     * the material's row; after creation, its signature attached, then
+     * each plugin's textures and uniform writer, the plugin object's own,
+     * in the pin's plugin order. Returns that attach.
+     */
+    const pbrMaterialPlugins = (
+        call: IrExpression,
+        plugins: { readonly list: IrExpression; readonly held: string },
+        material: Value,
+    ): ((engine: string, created: string) => string) => {
+        const { list, held } = plugins;
+        const array = unview(list);
+        if (array.kind !== "array" || array.elements.some((each) => each.spread))
+            return refuse(
+                list.node,
+                "createPbrMaterial's plugins are an array literal here.",
+            );
+        const sites = new Map<ts.Node, PluginSite>();
+        for (const element of array.elements) {
+            const site = pluginSite(element.value, (parameter) =>
+                callSiteArgument(call, parameter),
+            );
+            if (!site)
+                return refuse(
+                    element.value.node,
+                    "A plugin other than an object literal the program's values name is not reached yet.",
+                );
+            sites.set(unwrapExpression(element.value.node as ts.Expression), site);
+        }
+        const folded = foldMaterialPluginList(
+            materialPluginFold(checker, compilerProgram, list.node, sites),
+            list.node as ts.Expression,
+            "pbr",
+        );
+        const signature = recordMaterialPluginList(
+            sceneManifest,
+            material,
+            folded,
+        );
+        reachFeature("material:plugin-index", list.node);
+        const members = runTimePluginMembers(folded);
+        if (members.some((member) => member.samplers.length > 0))
+            reachFeature("material:plugin-textures", list.node);
+        return (engine, created) =>
+            pluginListAttachCpp(engine, created, signature, members, held);
     };
     /**
      * A node material's graph from its options: an inline JSON string, or
@@ -7863,13 +7932,20 @@ function reachOnce(
                 return { kind: "property-animation-group" };
             }
             case "createPbrMaterial": {
-                const { options, runTime } = pbrMaterialValues(
+                const { options, runTime, plugins } = pbrMaterialValues(
                     argument(call, 0),
                 );
                 const decided = decidePbrMaterialOptions(
                     sceneManifest,
                     options,
                 );
+                const material: Value = {
+                    kind: "material",
+                    cpp: "",
+                    scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
+                };
+                const attach =
+                    plugins && pbrMaterialPlugins(call, plugins, material);
                 preparedCalls.set(call, (engine, operands) =>
                     createdPbrMaterialCpp(
                         engine,
@@ -7877,16 +7953,10 @@ function reachOnce(
                         runTime,
                         operands[0],
                         (struct) => reached.spell(engine, [struct]),
+                        attach,
                     ),
                 );
-                return {
-                    kind: "material",
-                    value: {
-                        kind: "material",
-                        cpp: "",
-                        scenePbrMaterialIndex: decided.scenePbrMaterialIndex,
-                    },
-                };
+                return { kind: "material", value: material };
             }
             // A shadow generator of its factory's row, on its light: the
             // options a generated artifact or the record's flag takes are
@@ -10576,10 +10646,9 @@ function reachOnce(
             (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
             name === "material"
         ) {
-            // What run order knows, else what the run holds (`runtimeValue`:
-            // a method's return the walk does not follow), else a parameter's.
-            const known = value ?? runtimeValue(stored);
-            const materials = known ? [known] : passedValues(stored);
+            // What run order knows, else the materials the run may hold
+            // (`valueChoices`).
+            const materials = value ? [value] : valueChoices(stored);
             for (const material of materials) {
                 if (material?.kind !== "material")
                     return refuse(
@@ -10590,7 +10659,9 @@ function reachOnce(
                     { sceneManifest },
                     owner.kind === "mesh"
                         ? { sceneMeshIndex: owner.sceneMeshIndex }
-                        : {},
+                        : owner.meshes
+                          ? { possibleSceneMeshProfiles: owner.meshes }
+                          : {},
                     material.value,
                     (reason) => refuse(node, reason),
                 );
@@ -10993,6 +11064,7 @@ function reachOnce(
             storeSpellings.set(stored, { kind: "walked-mesh-material" });
         const owner =
             reachedOwner ??
+            (name === "material" ? chosenMesh(target.object) : undefined) ??
             ((name === "material" &&
                 (engineHandleKind(object) === "mesh" || walked) &&
                 !makesOwnMeshes()) ||
@@ -11387,32 +11459,38 @@ function reachOnce(
             );
         const plugins = foldMaterialPluginList(fold, node.right, family);
         reachFeature("material:plugin-index", node);
-        // Generation read the list whole: it, and a constant holding it or
-        // one of its plugins (which only plugin stores read,
-        // \`materialPluginFold\`), are erased with what they reach.
-        consumedOptions.add(value.value);
-        const list = unview(value.value);
-        const held = [
-            list,
-            ...(list.kind === "array"
-                ? list.elements.map((each) => unview(each.value))
-                : []),
-        ].flatMap((each) => (each.kind === "local" ? [each.local] : []));
-        for (const fn of program.functions)
-            walkFunction(
-                fn,
-                () => undefined,
-                (each) => {
-                    if (
-                        each.kind === "declare" &&
-                        held.includes(each.local) &&
-                        each.initializer
-                    ) {
-                        generationLocals.add(each.local);
-                        consumedOptions.add(each.initializer);
-                    }
-                },
-            );
+        // The plugins whose members the run calls take the list as it
+        // runs; else generation read the list whole: it, and a constant
+        // holding it or one of its plugins (which only plugin stores read,
+        // `materialPluginFold`), are erased with what they reach.
+        const members = runTimePluginMembers(plugins);
+        if (members.some((member) => member.samplers.length > 0))
+            reachFeature("material:plugin-textures", node);
+        if (members.length === 0) {
+            consumedOptions.add(value.value);
+            const list = unview(value.value);
+            const held = [
+                list,
+                ...(list.kind === "array"
+                    ? list.elements.map((each) => unview(each.value))
+                    : []),
+            ].flatMap((each) => (each.kind === "local" ? [each.local] : []));
+            for (const fn of program.functions)
+                walkFunction(
+                    fn,
+                    () => undefined,
+                    (each) => {
+                        if (
+                            each.kind === "declare" &&
+                            held.includes(each.local) &&
+                            each.initializer
+                        ) {
+                            generationLocals.add(each.local);
+                            consumedOptions.add(each.initializer);
+                        }
+                    },
+                );
+        }
         storeSpellings.set(value, {
             kind: "material-plugins",
             signature: recordMaterialPluginList(
@@ -11420,120 +11498,8 @@ function reachOnce(
                 owner.value,
                 plugins,
             ),
+            members,
         });
-        if (plugins.textures.length > 0)
-            pluginTextureAdds.set(
-                value,
-                pluginTextureReads(value, plugins, list),
-            );
-    };
-    /**
-     * The textures a folded plugin list binds, each added after the attach
-     * (`addMaterialPluginTexture`, the statements `eraseGenerated` adds),
-     * read at run time off the factory argument the texture's root is the
-     * parameter of: `studs.baseColor` in a factory `f(studs)` stored as
-     * `[f(textures)]` reads `textures.baseColor`.
-     */
-    const pluginTextureReads = (
-        store: IrExpression & { kind: "assign" },
-        plugins: FoldedMaterialPlugins,
-        list: IrExpression,
-    ): IrExpression[] => {
-        const material =
-            store.target.kind === "property"
-                ? unview(store.target.object)
-                : undefined;
-        const elements =
-            list.kind === "array"
-                ? list.elements.map((each) => unview(each.value))
-                : [];
-        return materialPluginTextureSamplers(plugins).map(
-            ({ texture, sampler }) => {
-                const fail = (message: string): never =>
-                    refuse(texture.node, message);
-                if (material?.kind !== "local")
-                    return fail(
-                        "A plugin list binding textures, stored on a material other than a local's, is not reached yet.",
-                    );
-                const { root, path } = texture.identity;
-                const parameter =
-                    root === "this" ? undefined : root.valueDeclaration;
-                const factory =
-                    parameter && ts.isParameter(parameter)
-                        ? parameter.parent
-                        : undefined;
-                const call = elements.find(
-                    (each) =>
-                        each.kind === "call" &&
-                        each.callee.kind === "function" &&
-                        each.callee.function.declaration === factory,
-                );
-                const index =
-                    factory && parameter && ts.isParameter(parameter)
-                        ? factory.parameters.indexOf(parameter)
-                        : -1;
-                const argument =
-                    call?.kind === "call" ? call.arguments[index] : undefined;
-                const holder = argument && unview(argument.value);
-                if (!argument || argument.spread || holder?.kind !== "local")
-                    return fail(
-                        "A plugin texture other than read off a local its factory is handed is not reached yet.",
-                    );
-                // The reads of `path` off the argument, each at the node
-                // the member names it by.
-                const accesses: ts.PropertyAccessExpression[] = [];
-                for (
-                    let node: ts.Expression = unwrapExpression(texture.node);
-                    ts.isPropertyAccessExpression(node);
-                    node = unwrapExpression(node.expression)
-                )
-                    accesses.unshift(node);
-                if (accesses.length !== path.length)
-                    return fail(
-                        "A plugin texture read other than a property path is not reached yet.",
-                    );
-                const read = accesses.reduce<IrExpression>(
-                    (object, access) => ({
-                        kind: "property",
-                        object,
-                        name: access.name.text,
-                        optional: false,
-                        node: access,
-                        type: checker.getTypeAtLocation(access),
-                    }),
-                    { ...holder },
-                );
-                const add: IrExpression = {
-                    kind: "call",
-                    node: texture.node,
-                    type: checker.getVoidType(),
-                    callee: {
-                        kind: "intrinsic",
-                        name: `${PINNED_PACKAGE}#addMaterialPluginTexture`,
-                        optional: false,
-                    },
-                    arguments: [
-                        { value: { ...material }, spread: false },
-                        { value: read, spread: false },
-                    ],
-                    optional: false,
-                };
-                reachFeature("material:plugin-textures", texture.node);
-                preparedCalls.set(add, (engine, [owner, bound]) =>
-                    materialPluginTextureCpp(
-                        engine,
-                        owner?.cpp ??
-                            fail("A plugin texture takes its material."),
-                        bound?.cpp ??
-                            fail("A plugin texture takes its texture."),
-                        "stored",
-                        sampler,
-                        stringLiteral,
-                    ),
-                );
-                return add;
-            },
-        );
     };
     const reachMemberFeature = (value: IrExpression): void => {
         // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
@@ -11907,11 +11873,11 @@ function reachOnce(
     >();
     /**
      * Whether a local an empty array literal declares is only read where
-     * `use` allows (each allowed expression reads it once), as an
-     * element or its length, or by a loop over it: no other use (an element store, a splice, an
-     * alias) may change it. A store through an element (`xs[i].p = v`)
-     * changes the element, which `elements` that hold engine objects
-     * allow; another refuses (`localsStoredThrough`).
+     * `use` allows (each allowed expression reads it once), or where a
+     * read leaves the list as it is (`listReadsOnly`): no other use (an
+     * element store, a splice, an alias) may change it. A store through an
+     * element (`xs[i].p = v`) changes the element, which `elements` that
+     * hold engine objects allow; another refuses (`localsStoredThrough`).
      */
     const readsOnlyAllow = (
         local: IrLocal,
@@ -11927,6 +11893,21 @@ function reachOnce(
             (elements === "plain" && storedThrough().has(local))
         )
             return false;
+        return listReadsOnly(local, use, new Set());
+    };
+    /**
+     * Whether every read of a list a local holds is one `use` allows, or
+     * reads an element or its length, walks it in a loop, spreads it into
+     * an array literal, or hands it to an engine operation or to a program
+     * function's parameter never reassigned whose own reads are those
+     * (each such expression reading it once).
+     */
+    const listReadsOnly = (
+        local: IrLocal,
+        use: (each: IrExpression) => boolean,
+        seen: Set<IrLocal>,
+    ): boolean => {
+        seen.add(local);
         const isLocal = (value: IrExpression): boolean => {
             const read = unview(value);
             return read.kind === "local" && read.local === local;
@@ -11946,6 +11927,39 @@ function reachOnce(
                             isLocal(each.object))
                     )
                         allowed++;
+                    if (each.kind === "array")
+                        for (const element of each.elements)
+                            if (element.spread && isLocal(element.value))
+                                allowed++;
+                    // A record field typed a readonly list hands out no
+                    // way to change it.
+                    if (each.kind === "object")
+                        for (const field of each.fields)
+                            if (
+                                field &&
+                                isLocal(field) &&
+                                ts.isExpression(field.node) &&
+                                checker
+                                    .getContextualType(field.node)
+                                    ?.getSymbol()?.name === "ReadonlyArray"
+                            )
+                                allowed++;
+                    if (each.kind !== "call") return;
+                    const engine = engineCallName(each) !== undefined;
+                    const callee = engine ? undefined : programCallee(each);
+                    for (const [index, argument] of each.arguments.entries()) {
+                        if (argument.spread || !isLocal(argument.value)) continue;
+                        const parameter = callee?.parameters[index];
+                        if (
+                            engine ||
+                            (parameter &&
+                                !parameter.rest &&
+                                !parameter.local.reassigned &&
+                                (seen.has(parameter.local) ||
+                                    listReadsOnly(parameter.local, () => false, seen)))
+                        )
+                            allowed++;
+                    }
                 },
                 (statement) => {
                     // A loop over it reads its elements.
@@ -11969,11 +11983,18 @@ function reachOnce(
     const pushSites = (local: IrLocal): readonly IrExpression[] | undefined => {
         if (pushSiteMemo.has(local)) return pushSiteMemo.get(local);
         const found: IrExpression[] = [];
-        const sites = readsOnlyAllow(local, (each) => {
-            if (pushCall(each)?.local !== local) return false;
-            found.push(each);
-            return true;
-        })
+        // A store through an element of engine objects changes the object,
+        // not the list.
+        const element = arrayElementType(checker, local.type);
+        const sites = readsOnlyAllow(
+            local,
+            (each) => {
+                if (pushCall(each)?.local !== local) return false;
+                found.push(each);
+                return true;
+            },
+            element && engineHandleKind(element) ? "engine" : "plain",
+        )
             ? found
             : undefined;
         pushSiteMemo.set(local, sites);
@@ -13999,16 +14020,6 @@ function reachOnce(
                             each,
                         ];
                     }
-                    // A plugin list's store, then the binds of its textures.
-                    const adds = pluginTextureAdds.get(each.value);
-                    if (adds)
-                        return [
-                            each,
-                            ...adds.map((value): IrStatement => ({
-                                kind: "expression",
-                                value,
-                            })),
-                        ];
                     if (
                         each.value.kind === "assign" &&
                         generationAssigns.has(each.value)
@@ -14679,6 +14690,73 @@ function reachOnce(
             },
         ).block(fn.body);
         return returns.length === 1 ? returns[0] : undefined;
+    };
+    /**
+     * The engine objects a value may be at run time: what the run holds
+     * (`runtimeValue`: a method's return the walk does not follow), else
+     * each arm of a conditional, each value a program function running no
+     * engine operation returns, each a local's initializer may be, each
+     * value pushed on the array an element is read of, or a parameter's
+     * (`passedValues`).
+     */
+    const valueChoices = (
+        value: IrExpression,
+        seen = new Set<IrFunction | IrLocal>(),
+    ): (Reached | undefined)[] => {
+        const known = runtimeValue(value);
+        if (known) return [known];
+        const read = unview(value);
+        if (read.kind === "conditional")
+            return [
+                ...valueChoices(read.then, seen),
+                ...valueChoices(read.otherwise, seen),
+            ];
+        if (read.kind === "local" && !read.local.reassigned && !seen.has(read.local)) {
+            const initializer = localInitializer(read.local);
+            if (initializer) {
+                seen.add(read.local);
+                return valueChoices(initializer, seen);
+            }
+        }
+        // An element of a list only pushes grow: what each push pushed,
+        // on every walk that reached it.
+        const list = read.kind === "element" ? unview(read.object) : undefined;
+        const sites = list?.kind === "local" ? pushSites(list.local) : undefined;
+        if (sites && sites.length > 0)
+            return sites.flatMap((site) => pushedValues.get(site) ?? [undefined]);
+        const called = programCallee(read);
+        if (
+            called &&
+            !called.async &&
+            !called.generator &&
+            !seen.has(called) &&
+            !engineFunctions.running.has(called)
+        ) {
+            seen.add(called);
+            const returns: IrExpression[] = [];
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (statement.kind === "return" && statement.value)
+                        returns.push(statement.value);
+                },
+            ).block(called.body);
+            return returns.flatMap((each) => valueChoices(each, seen));
+        }
+        return passedValues(value);
+    };
+    /**
+     * A mesh the run chooses among scene meshes (`valueChoices`), each one
+     * the reach knows; undefined otherwise.
+     */
+    const chosenMesh = (value: IrExpression): Reached | undefined => {
+        const meshes = valueChoices(value).map((each) =>
+            each?.kind === "mesh" ? each.sceneMeshIndex : undefined,
+        );
+        return meshes.length > 0 &&
+            meshes.every((each): each is number => each !== undefined)
+            ? { kind: "runtime-mesh", meshes: [...new Set(meshes)] }
+            : undefined;
     };
     /** The functions whose `runtimeReturn` is being answered, which answer none inside it. */
     const returning = new Set<IrFunction>();
@@ -17973,9 +18051,6 @@ function shadowGeneratorCpp(
         : `[&] { ${bindings.join(" ")} return ${creation}; }()`;
 }
 
-/** The `createPbrMaterial` props the IR's engine reach does not follow yet. */
-const PBR_OPTIONS_NOT_REACHED: readonly string[] = ["plugins"];
-
 /**
  * The `createPbrMaterial` props emission evaluates at run time: each a
  * statement binding a local of the creation's block from the field, in
@@ -18090,6 +18165,8 @@ function createdPbrMaterialCpp(
     /** The props, absent where the call takes none (and binds nothing). */
     props: SpelledField | undefined,
     create: (options: string) => string,
+    /** What attaches to the created material first (its plugins'). */
+    attach?: (engine: string, material: string) => string,
 ): string {
     const { textures } = runTime;
     const creation = create(
@@ -18122,7 +18199,10 @@ function createdPbrMaterialCpp(
                           ),
                       ),
               );
-    const settings = pbrMaterialSettings(decided, textures);
+    const settings = [
+        ...(attach ? [attach] : []),
+        ...pbrMaterialSettings(decided, textures),
+    ];
     if (bindings.length === 0 && settings.length === 0) return creation;
     const material = "created_pbr_material";
     return `[&] { ${bindings.join(" ")} auto ${material} = ${creation}; ${settings.map((setting) => setting(engine, material)).join(" ")} return ${material}; }()`;

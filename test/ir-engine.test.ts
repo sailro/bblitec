@@ -946,7 +946,9 @@ main().catch(console.error);
     assert.throws(
         () =>
             compileIrSource(
-                source("    meshes[0]!.material = createStandardMaterial();"),
+                source(
+                    "    meshes.reverse();\n    meshes[0]!.material = createStandardMaterial();",
+                ),
                 { fileName: "recorded-store.ts" },
             ),
         (error: unknown) =>
@@ -1181,12 +1183,12 @@ main().catch(console.error);
     );
 });
 
-test("knows an element of a push-only array while every push gives the same value", () => {
+test("knows the values pushed on a push-only array, another use refusing", () => {
     const source = (
         extra: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
 function keep(list: unknown[]): number {
-    return list.length;
+    return list.push(undefined);
 }
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -1208,15 +1210,20 @@ main().catch(console.error);
 `;
     const { cpp } = compileIrSource(source(""), { fileName: "pushed.ts" });
     assert.ok(cpp.includes("bbl::set_mesh_material("), cpp);
-    // Any other use may change the array, and another push may give
-    // another value: the element is no longer known.
+    // Another push gives another value: the mesh may take either.
+    assert.ok(
+        compileIrSource(
+            source("materials.push(createPbrMaterial({ alpha: 0.5 }));"),
+            { fileName: "pushed.ts" },
+        ).cpp.includes("bbl::set_mesh_material("),
+    );
+    // Any other use may change the array: the element is no longer known.
     for (const extra of [
         "materials[0] = createPbrMaterial({});",
         "materials.splice(0, 1);",
         "materials.unshift(createPbrMaterial({}));",
         "const alias = materials; alias.length = 0;",
         "keep(materials);",
-        "materials.push(createPbrMaterial({ alpha: 0.5 }));",
     ])
         assert.throws(
             () => compileIrSource(source(extra), { fileName: "pushed.ts" }),
@@ -10162,11 +10169,88 @@ main().catch(console.error);
         (error: unknown) =>
             error instanceof CompileError &&
             error.detail ===
-                "A MaterialPlugin read as a value other than a texture or a factory's argument (a plugin held elsewhere, a priority, its defines or a uniform writer) is not reached by the IR pipeline yet.",
+                "A MaterialPlugin read as a value other than a texture or a factory's argument (a plugin held elsewhere, a priority or its defines) is not reached by the IR pipeline yet.",
     );
 });
 
-test("binds the textures a plugin factory names off its argument, read at run time after the attach", (t) => {
+test("folds a creation's plugins a factory makes per call site, its writer and textures the plugin object's own at run time", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createTexture2DFromPixels, enableMaterialPlugins, onBeforeRender, registerScene, startEngine } from "babylon-lite";
+import type { MaterialPlugin, Mesh, PbrMaterialProps, PluginTextureBinding, Texture2D } from "babylon-lite";
+function makePlugin(texture: Texture2D, bright: boolean): { plugin: MaterialPlugin; state: { level: number } } {
+    const state = { level: 0.5 };
+    const textures = [texture] as const;
+    const line = bright ? "color.r = 1.0;" : "";
+    const plugin: MaterialPlugin = {
+        name: \`tint-\${bright ? 1 : 0}\`,
+        defines: { BRIGHT: bright },
+        getUniforms() {
+            return { ubo: [{ name: "tintLevel", type: "f32" }] };
+        },
+        getSamplers() {
+            return [{ texture: "tintMap", sampler: "tintMapSampler" }];
+        },
+        bindTextures(out: PluginTextureBinding[]) {
+            for (const each of textures) out.push({ texture: each });
+        },
+        getActiveTextures(out: Texture2D[]) {
+            out.push(...textures);
+        },
+        writeUbo(data, offsets) {
+            data[offsets.get("tintLevel")! / 4] = state.level;
+        },
+        getCustomCode(shaderType) {
+            if (shaderType !== "fragment") return null;
+            return { CUSTOM_FRAGMENT_BEFORE_FRAGCOLOR: \`color.g = material.tintLevel;\${line}\` };
+        },
+    };
+    return { plugin, state };
+}
+function variant(made: { plugin: MaterialPlugin }): PbrMaterialProps {
+    return createPbrMaterial({ metallicFactor: 0, plugins: [made.plugin] });
+}
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const texture = createTexture2DFromPixels(engine, new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const brightPlugin = makePlugin(texture, true);
+    const bright = variant(brightPlugin);
+    const dim = variant(makePlugin(texture, false));
+    const boxes: Mesh[] = [];
+    const first = createBox(engine, 1);
+    first.material = bright;
+    boxes.push(first);
+    addToScene(scene, first);
+    const second = createBox(engine, 1);
+    second.material = bright;
+    boxes.push(second);
+    addToScene(scene, second);
+    onBeforeRender(scene, () => {
+        for (let i = 0; i < boxes.length; i++) boxes[i]!.material = i === 0 ? bright : dim;
+        brightPlugin.state.level = 0.25;
+    });
+    enableMaterialPlugins(scene);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "material-plugin-sites.ts" },
+    );
+    // One list per call site, each attached with its own signature, its
+    // textures and writer called on the plugin object at run time.
+    assert.equal(cpp.match(/bbl::set_material_plugins\(/g)?.length, 2);
+    assert.equal(
+        cpp.match(/bbl::ir::add_material_plugin_bound_textures\([^;]*\{\{"tintMap", "tintMapSampler"\}\}\);/g)?.length,
+        2,
+    );
+    assert.equal(cpp.match(/bbl::ir::add_material_plugin_writer\(/g)?.length, 2);
+    assert.ok(manifest.features.includes("material:plugin-textures"));
+    buildIrNative(t, "material-plugin-sites", cpp, manifest.features);
+});
+
+test("binds the textures a plugin factory's object binds at run time after the attach", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialPlugins, registerScene, startEngine } from "babylon-lite";
 import type { MaterialPlugin, Texture2D } from "babylon-lite";
@@ -10210,11 +10294,11 @@ main().catch(console.error);
 `,
         { fileName: "material-plugin-textures.ts" },
     );
-    // The attach, then each texture read off the record the factory was
-    // handed, under the sampler its plugin declared for it.
+    // The attach, then the textures the plugin object's bindTextures binds,
+    // each under the sampler its plugin declared at its position.
     assert.match(
         cpp,
-        /bbl::set_material_plugins\([^;]*;\s*static_cast<void>\(bbl::add_material_plugin_texture\([^;]*"base"[^;]*"tileBT", "tileBS"\)\);\s*static_cast<void>\(bbl::add_material_plugin_texture\([^;]*"detail"[^;]*"tileDT", "tileDS"\)\);/,
+        /bbl::set_material_plugins\([^;]*; bbl::ir::add_material_plugin_bound_textures\([^;]*\{\{"tileBT", "tileBS"\}, \{"tileDT", "tileDS"\}\}\);/,
     );
     assert.ok(manifest.features.includes("material:plugin-textures"));
     buildIrNative(t, "material-plugin-textures", cpp, manifest.features);
@@ -13160,17 +13244,14 @@ main().catch(console.error);
         fileName: "per-element-material.ts",
     });
     assert.equal(cpp.split("bbl::create_standard_material(").length, 2, cpp);
-    // A program storing through the loop's element leaves the loop out of run order.
-    assert.throws(
-        () =>
-            compileIrSource(
-                source(
-                    "mesh.material = material; (row as { y: number }).y = 2;",
-                ),
-                { fileName: "stored-element.ts" },
-            ),
-        (error: unknown) => error instanceof CompileError,
-    );
+    // A program storing through the loop's element leaves the loop out of
+    // run order, where the mesh takes either material the run may make.
+    const unordered = compileIrSource(
+        source("mesh.material = material; (row as { y: number }).y = 2;"),
+        { fileName: "stored-element.ts" },
+    ).cpp;
+    assert.match(unordered, /bbl::create_standard_material\(/);
+    assert.match(unordered, /bbl::create_pbr_material\(/);
 });
 
 test("walks `void main()` in run order, its awaits after startEngine included", () => {

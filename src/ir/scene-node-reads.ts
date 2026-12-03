@@ -102,6 +102,7 @@ const TESTED_KEYS: ReadonlySet<string> = new Set([
     "material",
     "name",
     "rotationQuaternion",
+    "lightType",
 ]);
 
 /** The handle kinds a `bbl::SceneNodeHandle` holds, whose `in` tests the IR runtime answers. */
@@ -128,14 +129,17 @@ export function answersSceneNodeIn(
     );
 }
 
-/** The keys of a scene node the IR runtime reads (`ir_engine.hpp`). */
-const READ_KEYS: ReadonlySet<string> = new Set([...TESTED_KEYS, "skeleton"]);
+/** The keys of a scene node the IR runtime reads (`ir_engine.hpp`): a light's type is tested only. */
+const READ_KEYS: ReadonlySet<string> = new Set([
+    ...[...TESTED_KEYS].filter((key) => key !== "lightType"),
+    "skeleton",
+]);
 
 /**
  * Whether the scene nodes a container's `entities` read hands the program
  * reach only what the IR runtime answers of them (`ir_engine.hpp`): their
  * `children`, `name`, `_gpu`, `material` and `skeleton`, the `in` tests of
- * all but `skeleton`, `typeof`, a test against null, truthiness,
+ * all but `skeleton` and of a light's `lightType`, `typeof`, a test against null, truthiness,
  * `Array.isArray` of their children; or a use where the checker holds the
  * node as an engine object type, which emission spells through the engine.
  * A node is followed through the locals it is bound or assigned to, the

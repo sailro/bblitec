@@ -15,6 +15,7 @@ import type {
     TaskTarget,
 } from "./engine-reach.js";
 import { isPlainRecord } from "./engine-reach.js";
+import { pluginListAttachCpp } from "./material-plugins.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
 import { MEDIA_QUERY } from "../compiler/canvas.js";
 import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
@@ -56,6 +57,7 @@ import {
     helperPromiseRead,
     storedTextureSizeCpp,
     handleCollectionLocation,
+    optionalFieldFound,
     spriteRendererLayersCpp,
     fieldValueKind,
     helperHandleRead,
@@ -1034,15 +1036,23 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle && isBarrierProperty(object.handle, name))
                 return { cpp: "bbl::ir::Value()", value: true };
             // A render target's texture enters a Texture2D's storage as the
-            // facade that keeps its identity, as the entry compiler's does.
-            if (object.handle === "render-target-texture" && name === "texture")
-                return {
-                    cpp: retainedRenderTextureCpp(
-                        options.engine,
-                        `${object.cpp}.texture`,
-                    ),
-                    handle: "texture",
-                };
+            // facade that keeps its identity, as the entry compiler's does;
+            // its depth texture where the target holds one, else undefined.
+            const attachment =
+                object.handle === "render-target-texture" &&
+                (name === "texture" || name === "depthTexture")
+                    ? fieldLocation(object.handle, name, object.cpp, options.engine)
+                    : undefined;
+            if (attachment) {
+                const texture = retainedRenderTextureCpp(options.engine, attachment);
+                const found = optionalFieldFound("render-target-texture", name);
+                return found
+                    ? {
+                          cpp: `(${found(object.cpp, options.engine)} ? bbl::ir::box_engine<bbl::StoredTexture>(${texture}) : bbl::ir::Value())`,
+                          value: true,
+                      }
+                    : { cpp: texture, handle: "texture" };
+            }
             // A collection of engine objects (`scene.animationGroups`): an
             // array of their handles, boxed.
             const collection =
@@ -1541,18 +1551,27 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           )
                         : String(uv.known)
                 };`;
-            // A material's plugin list, which the reach folded.
+            // A material's plugin list, which the reach folded, the members
+            // the run calls on its plugins read off the list it stores.
             const plugins = options.storeSpellings.get(site);
             if (
                 object.handle === "material" &&
                 name === "plugins" &&
                 plugins?.kind === "material-plugins"
             )
-                return materialPluginsAttachCpp(
-                    options.engine,
-                    object.cpp,
-                    plugins.signature,
-                );
+                return plugins.members.length === 0
+                    ? materialPluginsAttachCpp(
+                          options.engine,
+                          object.cpp,
+                          plugins.signature,
+                      )
+                    : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
+                          options.engine,
+                          object.cpp,
+                          plugins.signature,
+                          plugins.members,
+                          "plugin_list",
+                      )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
             // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
             // store (`meshIdsDefinition`; the engine reach refuses an id
             // written after a set resolved).

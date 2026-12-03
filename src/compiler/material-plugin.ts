@@ -157,7 +157,7 @@ export interface MaterialPluginResourceContext
  * The textures a folded plugin list binds, in bind order, each with the
  * sampler its plugin declared for it (`materialPluginOrder`).
  */
-export function materialPluginTextureSamplers(
+function materialPluginTextureSamplers(
     plugins: Pick<FoldedMaterialPlugins, "manifests" | "textures">,
 ): readonly {
     readonly texture: MaterialPluginTextureBinding;
@@ -177,7 +177,7 @@ export function materialPluginTextureSamplers(
  * expression: the helper its storage takes, its sampler's names spelled by
  * `string`.
  */
-export function materialPluginTextureCpp(
+function materialPluginTextureCpp(
     engine: string,
     material: string,
     texture: string,
@@ -332,6 +332,8 @@ export interface FoldedMaterialPlugins {
      */
     textures: readonly MaterialPluginTextureBinding[];
     uniformWriters: readonly string[];
+    /** Whether each plugin, in the scene's order, has a uniform writer. */
+    writesUniforms: readonly boolean[];
 }
 
 /** The plugin members whose presence reaches machinery this port lacks. */
@@ -496,6 +498,9 @@ export function foldMaterialPluginList(
         uniformWriters: ordered.flatMap((plugin) =>
             plugin.uniformWriter ? [plugin.uniformWriter] : [],
         ),
+        writesUniforms: folded.map(
+            (plugin) => plugin.uniformWriter !== undefined,
+        ),
     };
 }
 
@@ -515,6 +520,7 @@ export function foldMaterialPluginElement(
         manifests: [plugin.manifest],
         textures: plugin.textures,
         uniformWriters: plugin.uniformWriter ? [plugin.uniformWriter] : [],
+        writesUniforms: [plugin.uniformWriter !== undefined],
     };
 }
 
@@ -1019,7 +1025,7 @@ function foldPluginObject(
             ...(varyings ? { varyings } : {}),
         },
         textures,
-        ...(uniformWriter ? { uniformWriter } : {}),
+        ...(uniformWriter !== undefined ? { uniformWriter } : {}),
     };
 }
 

@@ -10243,19 +10243,6 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
-    /**
-     * A plugin texture's bind after its list's attach: no export names it;
-     * the engine reach adds one per texture a folded `plugins` list binds
-     * (`pluginTextureReads`), spelled as the entry compiler binds it
-     * (`materialPluginTextureCpp`).
-     */
-    addMaterialPluginTexture: {
-        features: ["material:plugin-textures"],
-        parameters: [handle("material"), handle("texture")],
-        required: 2,
-        spell: () => "",
-        synchronous: true,
-    },
     spriteRendererBeforeUpdate: {
         features: [],
         parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
@@ -11457,6 +11444,12 @@ export const ENGINE_OPERATIONS = operations({
     enableMaterialPlugins: {
         ...generationStep(1),
         features: ["material:plugins"],
+    },
+    // The pin's PBR plugin vertex-resource bridge, which generation
+    // composes with; nothing runs natively.
+    enablePbrMaterialPluginVertexData: {
+        ...generationStep(0),
+        features: ["material:plugins", "material:pbr-plugin-vertex-data"],
     },
     enableStandardUvOffset: standardOptIn("material:standard-uv-offset"),
     playAnimation: gltfGroupOperation("playAnimation"),
