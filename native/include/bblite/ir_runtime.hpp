@@ -208,8 +208,8 @@ struct EngineObjectReads {
 
 namespace detail {
 /** A dynamic access of an engine object, whose properties emission spells through the engine. */
-[[noreturn]] inline void dynamic_engine_object(const char* access) {
-    throw Unsupported(std::string("An engine object's ") + access +
+[[noreturn]] inline void dynamic_engine_object(std::string_view access) {
+    throw Unsupported("An engine object's " + std::string(access) +
                       " is not represented dynamically: emission spells its properties through "
                       "the engine.");
 }
@@ -1877,7 +1877,7 @@ inline std::map<std::size_t, Value>& function_properties() {
         if (const auto read = engine_object_reads().get)
             if (auto answered = read(*engine_object, key))
                 return *std::move(answered);
-        detail::dynamic_engine_object("property read");
+        detail::dynamic_engine_object("property read of '" + std::string(key) + "'");
     }
     if (is_nullish(object))
         detail::nullish_property(object, key, "read");
