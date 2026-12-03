@@ -933,11 +933,16 @@ export function analyzeStorage(
                 ? producedLocals.get(value.local)
                 : produces(value),
         );
-        // A handle local given other engine objects is read as it is held.
+        // A handle local given other engine objects, or a field given a
+        // value held dynamic, is read as it is held.
         return (unboxed(checked) && mayBeUnchecked(value)) ||
             (checked.kind === "handle" &&
-                value.kind === "local" &&
-                unchecked.has(value.local))
+                ((value.kind === "local" && unchecked.has(value.local)) ||
+                    (value.kind === "property" &&
+                        uncheckedFields.has(value.name) &&
+                        !["handle", "resource"].includes(
+                            representation(value.object).kind,
+                        ))))
             ? { kind: "dynamic" }
             : checked;
     };
@@ -1048,12 +1053,24 @@ export function analyzeStorage(
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
     const stores: [IrLocal, IrExpression][] = [];
+    // The object literals' fields a value may be stored in, by name: one
+    // whose type names an engine object, given a value held dynamic (a
+    // proxy), is read dynamic wherever a property of its name is.
+    const uncheckedFields = new Set<string>();
+    const fieldStores: [string, IrExpression][] = [];
     // The locals a compound store or an update writes besides.
     const rewritten = new Set<IrLocal>();
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
+                if (expression.kind === "object")
+                    expression.layout.fields.forEach((field, index) =>
+                        fieldStores.push([
+                            field.name,
+                            expression.fields[index]!,
+                        ]),
+                    );
                 if (
                     (expression.kind === "assign" ||
                         expression.kind === "update") &&
@@ -1089,7 +1106,9 @@ export function analyzeStorage(
             // an engine handle (a Value either way) passes its absence on
             // (`last && same(last)` with `last = data[data.length - 1]`).
             // A handle local given another engine object, which a cast
-            // (`node as unknown as Mesh`) does not convert, holds it dynamic.
+            // (`node as unknown as Mesh`) does not convert, or a plain
+            // object a cast names one (`{ ... } as unknown as
+            // HTMLCanvasElement`, a proxy), holds it dynamic.
             if (
                 unboxed(representationOf(checker, local.type, bakedVideos))
                     ? representation(value).kind === "dynamic" &&
@@ -1097,13 +1116,26 @@ export function analyzeStorage(
                           representationOf(checker, value.type, bakedVideos),
                       )
                     : held === "handle"
-                      ? otherEngineObject(representation(local), value)
+                      ? otherEngineObject(representation(local), value) ||
+                        ["object", "object-members", "array"].includes(
+                            unview(value).kind,
+                        )
                       : mayBeUnchecked(value)
             ) {
                 unchecked.add(local);
                 changed = true;
             }
         }
+        for (const [name, value] of fieldStores)
+            if (
+                !uncheckedFields.has(name) &&
+                representationOf(checker, value.type, bakedVideos).kind ===
+                    "handle" &&
+                representation(value).kind === "dynamic"
+            ) {
+                uncheckedFields.add(name);
+                changed = true;
+            }
     }
     // The library class whose construction is every value a variable
     // holds, absence aside (`var observer = null; ... observer = new

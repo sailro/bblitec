@@ -104,7 +104,8 @@ struct Hole {
 class EngineObject {
 public:
     template <typename T>
-    explicit EngineObject(T handle) : held_(std::make_shared<const Held<T>>(std::move(handle))) {}
+    explicit EngineObject(T handle)
+        : held_(js::make_gc_shared_if<js::gc_traceable<T>, Held<T>>(std::move(handle))) {}
     /** Its handle, where it is one of a `T`. */
     template <typename T> [[nodiscard]] const T* get_if() const {
         const auto* held = dynamic_cast<const Held<T>*>(held_.get());
@@ -114,14 +115,15 @@ public:
     [[nodiscard]] friend bool operator==(const EngineObject& left, const EngineObject& right) {
         return left.held_->equals(*right.held_);
     }
-    void gc_trace(const js::TraceVisitor& visitor) const { held_->trace(visitor); }
+    // Its copies share one handle: a handle owning traced edges (a scene's
+    // state) is one managed node, traced once whatever holds a copy.
+    void gc_trace(const js::TraceVisitor& visitor) const { visitor(held_); }
 
 private:
     struct Base {
         virtual ~Base() = default;
         [[nodiscard]] virtual bool equals(const Base& other) const = 0;
         [[nodiscard]] virtual std::size_t hash() const = 0;
-        virtual void trace(const js::TraceVisitor& visitor) const = 0;
     };
     // A handle's identity: its own equality, else its bytes where they are its whole value
     // (a plain id struct).
@@ -154,7 +156,7 @@ private:
             else
                 return typeid(T).hash_code();
         }
-        void trace(const js::TraceVisitor& visitor) const override { visitor(handle); }
+        void gc_trace(const js::TraceVisitor& visitor) const { visitor(handle); }
     };
     std::shared_ptr<const Base> held_;
 };

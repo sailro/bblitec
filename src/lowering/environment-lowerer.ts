@@ -26,6 +26,20 @@ import { sameSource } from "../compiler/syntax.js";
 /** The DDS background composite, reached without the `.env` loader. */
 const DDS_BACKGROUND_MODULE = "src/material/pbr/background-dds-environment.ts";
 
+/**
+ * The deferred builder applying the requested skybox size at registration,
+ * holding the scene's state (`requested_skybox_size` in scope), as every
+ * deferred builder does: the `Scene` a load takes may be a view that does
+ * not outlive the call.
+ */
+const DEFERRED_SCENE_SIZE_CPP = `    scene.deferred_builders.emplace_back(
+        [owner = std::weak_ptr<SceneState>(scene.state), requested_skybox_size]() {
+            if (const auto state = owner.lock()) {
+                auto built = Scene::from_state(state);
+                apply_scene_size(built, requested_skybox_size);
+            }
+        }, SceneDeferredFailure::promise_rejection);`;
+
 interface EnvironmentConstants {
     magic: number[];
     coefficientNames: string[];
@@ -456,10 +470,7 @@ void add_dds_environment_background(
     read_dds_skybox(scene.environment, options.skybox_url);
     scene.environment.enable_noise = options.enable_noise;
     const double requested_skybox_size = options.skybox_size;
-    scene.deferred_builders.emplace_back(
-        [&scene, requested_skybox_size]() {
-            apply_scene_size(scene, requested_skybox_size);
-        }, SceneDeferredFailure::promise_rejection);
+${DEFERRED_SCENE_SIZE_CPP}
 }
 `
         : ""
@@ -509,10 +520,7 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     }
     const std::optional<double> requested_skybox_size =
         options.skybox_size;
-    scene.deferred_builders.emplace_back(
-        [&scene, requested_skybox_size]() {
-            apply_scene_size(scene, requested_skybox_size);
-        }, SceneDeferredFailure::promise_rejection);
+${DEFERRED_SCENE_SIZE_CPP}
     scene.environment.exposure = ${this.context.floatLiteral(exposure)};
     scene.environment.contrast = ${this.context.floatLiteral(contrast)};
     scene.environment.tone_mapping_enabled = true;
