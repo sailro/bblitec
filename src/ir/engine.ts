@@ -293,6 +293,7 @@ export function engineStage(
     foldPackagedFetches(program);
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
+    wrapPinnedOperationValues(program, checker);
     foldEventHandlerStores(program);
     foldSpriteRenderTargets(program);
     lookUpFormItemsOnTheForm(program);
@@ -6528,7 +6529,12 @@ export function dropUnreachedFunctions(
     program: IrProgram,
     dropped: IrExpression | IrBlock,
 ): void {
-    const kept = reachedFunctions(programRoots(program));
+    // A class's members run through its instances and its class, which no
+    // call by name reaches: they stand, with what they reach.
+    const kept = reachedFunctions([
+        ...programRoots(program),
+        ...program.functions.filter((fn) => fn.owner !== undefined),
+    ]);
     const handlers: IrFunction[] = [];
     const walk = walker((expression) => {
         handlers.push(...referencedFunctions(expression));
@@ -8287,6 +8293,108 @@ function foldSpriteRenderTargets(program: IrProgram): void {
             )
                 return engineCall(expression, "destroyTexture2D", [gpu.object]);
             return undefined;
+        });
+}
+
+/**
+ * A pinned engine operation read as a value (`own(resource,
+ * disposeComputeShader)`): a function of the program calling it with its
+ * parameters, one per operation, as an arrow would, which the engine reach
+ * and emission take as any program function. A rest parameter's, or an
+ * operation the engine reach does not know, stays as it is.
+ */
+function wrapPinnedOperationValues(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const wrappers = new Map<string, IrFunction>();
+    let nextId = freshLocalId(program);
+    const wrapper = (
+        name: string,
+        type: ts.Type,
+    ): IrFunction | undefined => {
+        const known = wrappers.get(name);
+        if (known) return known;
+        const signature = type.getCallSignatures()[0];
+        const declaration = signature?.getDeclaration();
+        const operation = name.slice(PINNED_PACKAGE.length + 1);
+        if (
+            !signature ||
+            !declaration ||
+            !engineOperation(operation) ||
+            signature.getParameters().some((parameter) =>
+                parameter.valueDeclaration &&
+                ts.isParameter(parameter.valueDeclaration) &&
+                parameter.valueDeclaration.dotDotDotToken !== undefined,
+            )
+        )
+            return undefined;
+        const fn: IrFunction = {
+            id: program.functions.length,
+            name: operation,
+            declaration,
+            parameters: [],
+            locals: [],
+            captures: [],
+            body: { statements: [] },
+            returnType: signature.getReturnType(),
+            async: false,
+            generator: false,
+        };
+        for (const parameter of signature.getParameters()) {
+            const at = parameter.valueDeclaration ?? declaration;
+            fn.parameters.push({
+                local: {
+                    id: nextId++,
+                    name: parameter.name,
+                    type: checker.getTypeOfSymbolAtLocation(parameter, at),
+                    declaration: at,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                },
+                rest: false,
+            });
+        }
+        fn.body.statements.push({
+            kind: "return",
+            value: {
+                node: declaration,
+                type: signature.getReturnType(),
+                kind: "call",
+                callee: { kind: "intrinsic", name, optional: false },
+                arguments: fn.parameters.map(({ local }) => ({
+                    value: {
+                        node: local.declaration,
+                        type: local.type,
+                        kind: "local",
+                        local,
+                    },
+                    spread: false,
+                })),
+                optional: false,
+            },
+        });
+        program.functions = [...program.functions, fn];
+        wrappers.set(name, fn);
+        return fn;
+    };
+    for (const fn of [...program.functions])
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "global" ||
+                !expression.name.startsWith(`${PINNED_PACKAGE}#`)
+            )
+                return undefined;
+            const wrapped = wrapper(expression.name, expression.type);
+            return wrapped
+                ? {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "closure",
+                      function: wrapped,
+                  }
+                : undefined;
         });
 }
 
