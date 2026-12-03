@@ -337,6 +337,7 @@ import {
     literalOf,
     isReadOnlyLiteral,
     localInitializer,
+    heldValue,
     moduleRelativeAssetUrls,
     iteratedList,
     loopIterable,
@@ -1843,16 +1844,6 @@ function pageElementId(expression: IrExpression): string | undefined {
     return typeof id === "string" && (!helper || parameter >= 0)
         ? id
         : undefined;
-}
-
-/** A value through its views and the local, never reassigned, it initializes. */
-function heldValue(expression: IrExpression): IrExpression {
-    const read = unview(expression);
-    const initializer =
-        read.kind === "local" && !read.local.reassigned
-            ? localInitializer(read.local)
-            : undefined;
-    return initializer ? unview(initializer) : read;
 }
 
 /**
@@ -18426,13 +18417,8 @@ const LIST_READS: ReadonlySet<string> = new Set(
 
 /** Whether a value is a worker module's global (`self`), in place or through the local it initializes. */
 function isWorkerGlobal(value: IrExpression): boolean {
-    const read = unview(value);
-    const held =
-        read.kind === "local" && !read.local.reassigned
-            ? localInitializer(read.local)
-            : read;
-    const global = held && unview(held);
-    return global?.kind === "global" && global.name === "self";
+    const global = heldValue(value);
+    return global.kind === "global" && global.name === "self";
 }
 
 /** The values a program function's `return` statements return. */

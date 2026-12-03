@@ -3334,6 +3334,16 @@ function foldModuleRelativeAssets(
         });
 }
 
+/** A value through its views and the local, never reassigned, it initializes. */
+export function heldValue(expression: IrExpression): IrExpression {
+    const read = unview(expression);
+    const initializer =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : undefined;
+    return initializer ? unview(initializer) : read;
+}
+
 /** The URLs the module-relative asset helper's calls name, by program (`foldModuleRelativeAssets`). */
 const moduleAssetUrls = new WeakMap<IrProgram, Set<string>>();
 

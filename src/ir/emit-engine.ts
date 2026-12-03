@@ -253,7 +253,7 @@ import {
     generationValue,
     detachCall,
     engineCallName,
-    localInitializer,
+    heldValue,
     objectFields,
     possibleValues,
     recordMember,
@@ -3487,15 +3487,7 @@ function bagCallbackCpp(
 
 /** Whether a value is a node clone (`cloneTransformNode`'s), in place or through the local it initializes. */
 function clonedNode(expression: IrExpression): boolean {
-    const read = unview(expression);
-    const made =
-        read.kind === "local" && !read.local.reassigned
-            ? localInitializer(read.local)
-            : read;
-    return (
-        made !== undefined &&
-        engineCallName(unview(made)) === "cloneTransformNode"
-    );
+    return engineCallName(heldValue(expression)) === "cloneTransformNode";
 }
 
 /** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */
