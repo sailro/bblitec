@@ -2685,7 +2685,11 @@ class ProgramEmitter {
                     : `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
             // A SpriteAtlas the pin takes as data, which a program may build
             // as a plain object: the engine's atlas of it (`sprite_atlas_of`).
-            if (toHandle === "sprite-atlas" && from === "value" && this.engineProgram)
+            if (
+                toHandle === "sprite-atlas" &&
+                from === "value" &&
+                this.engineProgram
+            )
                 return `bbl::ir::sprite_atlas_of(${STORED_ENGINE_CPP}, ${cpp})`;
             if (toHandle && from === "value") {
                 const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;

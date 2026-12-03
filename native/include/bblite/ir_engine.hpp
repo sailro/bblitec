@@ -85,8 +85,8 @@ data_sprite_atlases() {
     auto& made = detail::data_sprite_atlases();
     if (const auto found = made.find(object->get()); found != made.end())
         return found->second.second;
-    static PropertyCache texture_cache, size_cache, premultiplied_cache, frames_cache,
-        uv_min_cache, uv_max_cache, source_size_cache, pivot_cache;
+    static PropertyCache texture_cache, size_cache, premultiplied_cache, frames_cache, uv_min_cache,
+        uv_max_cache, source_size_cache, pivot_cache;
     SpriteAtlasRecord atlas;
     const auto texture =
         unbox_engine<StoredTexture>(get(value, "texture", texture_cache), "a texture");
@@ -109,11 +109,11 @@ data_sprite_atlases() {
     atlas.premultiplied_alpha = truthy(get(value, "premultipliedAlpha", premultiplied_cache));
     atlas.mip_maps = false;
     for (const Value& frame : array_of(get(value, "frames", frames_cache)))
-        atlas.frames.push_back(SpriteFrame{detail::data_atlas_lanes(frame, "uvMin", uv_min_cache),
-                                           detail::data_atlas_lanes(frame, "uvMax", uv_max_cache),
-                                           detail::data_atlas_lanes(frame, "sourceSizePx",
-                                                                    source_size_cache),
-                                           detail::data_atlas_lanes(frame, "pivot", pivot_cache)});
+        atlas.frames.push_back(
+            SpriteFrame{detail::data_atlas_lanes(frame, "uvMin", uv_min_cache),
+                        detail::data_atlas_lanes(frame, "uvMax", uv_max_cache),
+                        detail::data_atlas_lanes(frame, "sourceSizePx", source_size_cache),
+                        detail::data_atlas_lanes(frame, "pivot", pivot_cache)});
     engine.sprite_atlases.push_back(std::move(atlas));
     const SpriteAtlasHandle handle{static_cast<std::uint32_t>(engine.sprite_atlases.size() - 1)};
     made.emplace(object->get(), std::pair{*object, handle});
