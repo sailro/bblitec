@@ -27,6 +27,14 @@ import {
     mutationObserveCpp,
 } from "../mutation-observer-shapes.js";
 
+/** The globals natively a function whatever the realm (`typeof Worker`). */
+export const NATIVE_FUNCTION_GLOBALS: ReadonlySet<string> = new Set(["Worker"]);
+
+/** A canvas element's members natively a function (`typeof canvas.transferControlToOffscreen`). */
+export const CANVAS_FUNCTION_MEMBERS: ReadonlySet<string> = new Set([
+    "transferControlToOffscreen",
+]);
+
 export interface CanvasContext
     extends
         WorkerLoweringContext,
@@ -321,7 +329,8 @@ export function compileCanvasValue(
             context.unwrap(node.expression),
         );
         if (
-            member?.name === "transferControlToOffscreen" &&
+            member &&
+            CANVAS_FUNCTION_MEMBERS.has(member.name) &&
             context.isCanvasElement(member.expression)
         ) {
             return {
@@ -345,7 +354,7 @@ export function compileCanvasValue(
         };
     if (
         ts.isTypeOfExpression(node) &&
-        context.libraryGlobal(node.expression) === "Worker"
+        NATIVE_FUNCTION_GLOBALS.has(context.libraryGlobal(node.expression) ?? "")
     ) {
         return {
             kind: "string",

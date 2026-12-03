@@ -51,7 +51,11 @@ import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
 import { staticIterationCall, unwrapExpression } from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
-import { canvasSizeAxis } from "../compiler/canvas.js";
+import {
+    CANVAS_FUNCTION_MEMBERS,
+    canvasSizeAxis,
+    NATIVE_FUNCTION_GLOBALS,
+} from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
 import {
     admitsUndefined,
@@ -2415,6 +2419,10 @@ export function generationValue(
         case "template":
             return generationTemplate(expression.strings, expression.values);
         case "unary": {
+            if (expression.operator === "typeof") {
+                const native = nativeTypeof(expression.operand);
+                if (native) return native;
+            }
             const operand = generationValue(expression.operand);
             if (expression.operator === "!")
                 return operand === UNKNOWN_AT_GENERATION
@@ -2542,6 +2550,23 @@ export function generationValue(
         default:
             return UNKNOWN_AT_GENERATION;
     }
+}
+
+/**
+ * `typeof value` the native platform answers whatever the run: a global or
+ * a canvas element's member natively a function (`NATIVE_FUNCTION_GLOBALS`,
+ * `CANVAS_FUNCTION_MEMBERS`, the entry compiler's); undefined otherwise.
+ */
+export function nativeTypeof(operand: IrExpression): "function" | undefined {
+    const read = unview(operand);
+    if (read.kind === "global" && NATIVE_FUNCTION_GLOBALS.has(read.name))
+        return "function";
+    return read.kind === "property" &&
+        CANVAS_FUNCTION_MEMBERS.has(read.name) &&
+        read.object.type.getNonNullableType().getSymbol()?.name ===
+            "HTMLCanvasElement"
+        ? "function"
+        : undefined;
 }
 
 /**

@@ -12231,6 +12231,26 @@ void main();
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("platform:packaged-fetch"));
 });
+test("settles a native typeof at generation, the branch it rules out dropped", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function start(canvas: HTMLCanvasElement | OffscreenCanvas): Promise<void> {
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+void start(canvas);
+const offscreen = typeof canvas.transferControlToOffscreen === "function" && typeof Worker !== "undefined";
+if (!offscreen) void start(canvas);
+`,
+        hostUiOptions(
+            { elements: [{ tag: "canvas", attributes: { id: "renderCanvas" } }] },
+            { fileName: "native-typeof.ts" },
+        ),
+    );
+    assert.doesNotMatch(cpp, /Worker|transferControlToOffscreen/);
+});
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

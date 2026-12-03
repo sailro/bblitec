@@ -101,6 +101,7 @@ import {
     callbackFunction,
     engineCallName,
     generationValue,
+    nativeTypeof,
     pinnedWgslTemplate,
     pixelsTextureUpload,
     possibleValues,
@@ -4300,9 +4301,13 @@ class ProgramEmitter {
                                   : undefined,
                           )
                         : undefined;
-                if (represented)
+                const native =
+                    expression.operator === "typeof"
+                        ? nativeTypeof(expression.operand)
+                        : undefined;
+                if (represented ?? native)
                     return {
-                        cpp: `std::string(${stringLiteral(represented)})`,
+                        cpp: `std::string(${stringLiteral((represented ?? native)!)})`,
                         held: "string",
                     };
                 return this.unary(

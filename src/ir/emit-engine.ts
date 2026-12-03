@@ -685,7 +685,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             };
             if (options.realm && name === "createEngine") {
                 const canvas = args[0];
-                if (canvas?.handle !== "ui-element")
+                // A canvas held as a value (a `RenderCanvas` parameter): the
+                // element it is, checked at run time.
+                const element =
+                    canvas?.handle === "ui-element"
+                        ? canvas.cpp
+                        : canvas && canvas.handle === undefined
+                          ? spelledField(canvas, name).asHandle?.("ui-element")
+                          : undefined;
+                if (!element)
                     return refuse(
                         node,
                         "A realm engine is created on a canvas element of the window.",
@@ -696,7 +704,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 // Its canvas element kept for `engine.canvas`.
                 return {
-                    cpp: `[&]() { const auto canvas = ${canvas.cpp}; auto engine = ${realmEngineCreationCpp(
+                    cpp: `[&]() { const auto canvas = ${element}; auto engine = ${realmEngineCreationCpp(
                         options.title,
                         options.width,
                         options.height,
