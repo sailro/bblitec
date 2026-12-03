@@ -767,6 +767,11 @@ export interface IrStorage {
      * never reshaped.
      */
     layouts(value: IrStored): readonly IrLayout[];
+    /**
+     * The library class (`MutationObserver`) whose construction is every
+     * value a variable read holds, absence aside.
+     */
+    libraryClass(value: IrExpression): string | undefined;
 }
 
 /** One member of an `object-members` literal, in source order. */

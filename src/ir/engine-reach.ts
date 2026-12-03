@@ -368,6 +368,7 @@ import {
     reachedFunctions,
     unsettledAwait,
     unview,
+    possibleValues,
     UNKNOWN_AT_GENERATION,
     irPrimaryCanvasContext,
     knownLoopElements,
@@ -985,6 +986,19 @@ class PathSpellings<K, V> extends Map<K, V> {
  * what generation decided of it, which two paths compare. One that refuses
  * over them compares with none.
  */
+/** The feature an engine object's property read its property rule spells reaches. */
+function helperReadFeature(
+    owner: EngineObjectKind,
+    name: string,
+): Feature | undefined {
+    return (
+        helperHandleRead(owner, name, "", "") ??
+        helperDataRead(owner, name, "", "") ??
+        helperNumberRead(owner, name, "", "") ??
+        helperPromiseRead(owner, name, "", "")
+    )?.feature;
+}
+
 function probedCall(spell: PreparedCall, call: IrExpression): string {
     try {
         return spell(
@@ -12562,13 +12576,8 @@ function reachOnce(
             const owner =
                 engineHandleKind(value.object.type) ??
                 engineHandleKind(unview(value.object).type);
-            const helper =
-                owner &&
-                (helperHandleRead(owner, value.name, "", "") ??
-                    helperDataRead(owner, value.name, "", "") ??
-                    helperNumberRead(owner, value.name, "", "") ??
-                    helperPromiseRead(owner, value.name, "", ""));
-            if (helper?.feature) reachFeature(helper.feature, value.node);
+            const feature = owner && helperReadFeature(owner, value.name);
+            if (feature) reachFeature(feature, value.node);
             // A read through a link only the property table spells whole
             // (`engine._pbrFallbackTex.texture`).
             const link = unview(value.object);
@@ -12600,6 +12609,17 @@ function reachOnce(
             if (owner === "text-data" && value.name === "runs") {
                 promoteLiveTextData(textRecords);
                 reachFeature("text:layout", value.node);
+            }
+        } else if (value.kind === "element") {
+            // An engine object's member named by a key of known values
+            // (`material[slot]`), which emission reads as each of them
+            // (`namedEngineRead`): each one's feature.
+            const owner = engineHandleKind(value.object.type);
+            const names = owner ? possibleValues(value.index) : undefined;
+            for (const name of names ?? []) {
+                const feature =
+                    typeof name === "string" && helperReadFeature(owner!, name);
+                if (feature) reachFeature(feature, value.node);
             }
         } else if (
             value.kind === "call" &&

@@ -1045,17 +1045,28 @@ export function analyzeStorage(
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
     const stores: [IrLocal, IrExpression][] = [];
+    // The locals a compound store or an update writes besides.
+    const rewritten = new Set<IrLocal>();
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
                 if (
-                    expression.kind === "assign" &&
-                    expression.operator === undefined &&
+                    (expression.kind === "assign" ||
+                        expression.kind === "update") &&
                     (expression.target.kind === "local" ||
                         expression.target.kind === "static")
-                )
-                    stores.push([expression.target.local, expression.value]);
+                ) {
+                    if (
+                        expression.kind === "assign" &&
+                        expression.operator === undefined
+                    )
+                        stores.push([
+                            expression.target.local,
+                            expression.value,
+                        ]);
+                    else rewritten.add(expression.target.local);
+                }
             },
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer)
@@ -1091,7 +1102,46 @@ export function analyzeStorage(
             }
         }
     }
+    // The library class whose construction is every value a variable
+    // holds, absence aside (`var observer = null; ... observer = new
+    // MutationObserver(check)`): a method called on it is that class's
+    // wherever it is read. A parameter, a loop's or a destructured local,
+    // or one a compound store writes, holds values no store here shows.
+    const constructed = new Map<IrLocal, string | false>();
+    for (const [local, value] of stores) {
+        const read = unview(value);
+        if (
+            read.kind === "constant" &&
+            (read.value === null || read.value === undefined)
+        )
+            continue;
+        const known = constructed.get(local);
+        constructed.set(
+            local,
+            read.kind === "new-intrinsic" &&
+                (known === undefined || known === read.name)
+                ? read.name
+                : false,
+        );
+    }
+    const libraryClass = (value: IrExpression): string | undefined => {
+        const read = unview(value);
+        const local = read.kind === "local" ? read.local : undefined;
+        if (!local || rewritten.has(local)) return undefined;
+        const declaration = local.declaration;
+        const statement = ts.isVariableDeclaration(declaration)
+            ? declaration.parent.parent
+            : undefined;
+        if (
+            !statement ||
+            ts.isForOfStatement(statement) ||
+            ts.isForInStatement(statement)
+        )
+            return undefined;
+        return constructed.get(local) || undefined;
+    };
     return {
+        libraryClass,
         // A program holding no engine holds no engine object: a value its
         // type names one of is any value (an empty list typed as handles).
         representation: (value) => {

@@ -257,8 +257,27 @@ namespace detail {
     return std::nullopt;
 }
 
+/**
+ * A thin-instance pool's members (thin-instance.ts): its `matrices`, the
+ * program's typed array sharing the pool's buffer, which a write then
+ * `flushThinInstances` uploads, and its active `count`.
+ */
+[[nodiscard]] inline std::optional<Value> thin_instance_pool_get(const ThinInstancePoolData& pool,
+                                                                 std::string_view key) {
+    if (key == "matrices") {
+        if (const auto* matrices = std::get_if<js::F32Array>(&pool.matrices))
+            return typed_value(*matrices);
+        return typed_value(std::get<js::F64Array>(pool.matrices));
+    }
+    if (key == "count")
+        return Value(pool.count);
+    return std::nullopt;
+}
+
 [[nodiscard]] inline std::optional<Value> scene_node_get(const EngineObject& object,
                                                          std::string_view key) {
+    if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
+        return thin_instance_pool_get(**pool, key);
     Engine* engine = reads_engine();
     if (engine && object.get_if<LightHandle>())
         return loaded_light_get(key);
@@ -279,6 +298,12 @@ namespace detail {
                    : Value();
     if (key == "name")
         return scene_node_name(*engine, *node);
+    // A mesh's thin-instance pool, undefined until `setThinInstances` sets one.
+    if (key == "thinInstances") {
+        if (!mesh || !handle_at(engine->meshes, *mesh).thin_instances)
+            return Value();
+        return box_engine(handle_at(engine->meshes, *mesh).thin_instances);
+    }
     return std::nullopt;
 }
 
@@ -310,13 +335,17 @@ namespace detail {
     return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key);
 }
 
-/** Installs the engine's reads of the scene nodes a read hands the program. */
-inline void install_scene_node_reads(Engine& engine) {
-    reads_engine() = &engine;
-    engine_object_reads() = {&scene_node_get, &scene_node_has};
-}
-
 } // namespace detail
+
+/**
+ * Installs the engine's answers to the dynamic reads of the engine objects
+ * the program holds as values (scene nodes, loaded lights, thin-instance
+ * pools): at the engine's creation, and where a read hands scene nodes.
+ */
+inline void install_engine_object_reads(Engine& engine) {
+    detail::reads_engine() = &engine;
+    engine_object_reads() = {&detail::scene_node_get, &detail::scene_node_has};
+}
 
 /**
  * A glTF container's `entities`, as the program's array: its synthetic root,
@@ -325,7 +354,7 @@ inline void install_scene_node_reads(Engine& engine) {
  * reads of the scene nodes the program reaches from it.
  */
 [[nodiscard]] inline Value asset_entities(Engine& engine, AssetHandle asset) {
-    detail::install_scene_node_reads(engine);
+    install_engine_object_reads(engine);
     Array<Value> entities{box_engine(asset)};
     for (const LightHandle light : engine.assets.at(asset.value).lights)
         entities.push_back(box_engine(light));
@@ -408,7 +437,7 @@ struct TextureUvRecord {
  * installs the engine's reads of the nodes it hands, as `asset_entities`.
  */
 [[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
-    detail::install_scene_node_reads(engine);
+    install_engine_object_reads(engine);
     return detail::scene_node_children_array(engine, node);
 }
 

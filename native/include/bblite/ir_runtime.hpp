@@ -1114,16 +1114,22 @@ template <typename... Handles> struct HandleUnion<std::variant<Handles...>> : st
 
 /**
  * The engine object a dynamic place holds, as its handle of a `T` (a union
- * `T` takes any of its handles); a TypeError for another value.
+ * `T` takes any of its handles); none for another value.
  */
-template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
+template <typename T> [[nodiscard]] std::optional<T> engine_handle_if(const Value& value) {
     if (const auto* object = value.get_if<EngineObject>()) {
         if (const auto* handle = object->get_if<T>())
             return *handle;
         if constexpr (detail::HandleUnion<T>::value)
-            if (auto widened = detail::HandleUnion<T>::widen(*object))
-                return *std::move(widened);
+            return detail::HandleUnion<T>::widen(*object);
     }
+    return std::nullopt;
+}
+
+/** `engine_handle_if`'s handle; a TypeError for another value. */
+template <typename T> [[nodiscard]] T unbox_engine(const Value& value, const char* kind) {
+    if (auto handle = engine_handle_if<T>(value))
+        return *std::move(handle);
     throw js::NamedError("TypeError", type_of(value) + " is not " + kind);
 }
 
@@ -5309,7 +5315,8 @@ group_array_elements(const Inspection& context, std::vector<std::string> output,
             "console.log of a function prints its name, which this runtime does not keep.");
     if (is_error(value))
         throw Unsupported(
-            "console.log of an Error prints its stack, which this runtime does not keep.");
+            "console.log of an Error prints its stack, which this runtime does not keep: " +
+            to_string(value));
     const auto* values = value.get_if<Array<Value>>();
     const auto* object = value.get_if<ObjectRef>();
     if (object && (*object)->internal.index() != 0)

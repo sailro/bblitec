@@ -160,6 +160,7 @@ import { walker, walkFunction } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 import {
     enginePathRead,
+    hasPropertyRule,
     helperDataRead,
     helperHandleRead,
     optionalRetagRead,
@@ -2051,6 +2052,51 @@ class ProgramEmitter {
     }
 
     /**
+     * A read off a value storage holds dynamic whose type names an engine
+     * object with a property rule for it (`const mesh = body.node as Mesh`,
+     * then `mesh.worldMatrix`): the engine's read where the value holds that
+     * object at run time (`engine_handle_if`), else the dynamic read.
+     */
+    private engineKindRead(
+        expression: IrExpression & { kind: "property" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const object = unview(expression.object);
+        const kind = engineHandleKind(object.type);
+        if (
+            !kind ||
+            this.storage.representation(object).kind !== "dynamic" ||
+            !hasPropertyRule(kind, expression.name)
+        )
+            return undefined;
+        const node = expression.node;
+        const value = this.temporary();
+        const handle = this.temporary();
+        const read = this.engineResult(
+            this.engine(node, scope).read(
+                {
+                    cpp: `(*${handle})`,
+                    expression: expression.object,
+                    handle: kind,
+                },
+                expression.name,
+                expression,
+            ),
+            held(this.storage.representation(expression)),
+            node,
+        );
+        const dynamic = this.propertyRead(
+            { cpp: value, held: "value" },
+            expression.name,
+            node,
+        );
+        return {
+            cpp: `[&](const bbl::ir::Value& ${value}) -> bbl::ir::Value { if (const auto ${handle} = bbl::ir::engine_handle_if<${engineObjectCppType(kind)}>(${value})) return ${this.boxed(read, node)}; return ${dynamic.cpp}; }(${this.boxed(this.spell(expression.object, scope), node)})`,
+            held: "value",
+        };
+    }
+
+    /**
      * A dynamic access of `receiver` (an element, a delete, a spread, a
      * method call): an engine object's properties are the engine's, which
      * emission spells through the engine, so one statically known refuses
@@ -3082,7 +3128,9 @@ class ProgramEmitter {
                 );
             this.engineDeclared = true;
             this.engineBlock = this.openBlocks.at(-1);
-            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
+            // The engine answers the dynamic reads of the engine objects
+            // the program holds as values (`install_engine_object_reads`).
+            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name}); bbl::ir::install_engine_object_reads(${STORED_ENGINE_CPP});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -4427,6 +4475,8 @@ class ProgramEmitter {
                         held(this.storage.representation(expression)),
                         node,
                     );
+                const kindRead = this.engineKindRead(expression, scope);
+                if (kindRead) return kindRead;
                 const object = this.spell(expression.object, scope);
                 return this.propertyRead(object, expression.name, node);
             }
@@ -6072,6 +6122,18 @@ class ProgramEmitter {
                         cpp: `[&]() -> bbl::ir::Value { ${statement} return bbl::ir::Value(); }()`,
                         held: "value",
                     };
+                // A method of the library class every value of the
+                // receiver is constructed by (`libraryClass`): that class's.
+                const library = this.storage.libraryClass(callee.receiver);
+                const method = library && `${library}.prototype.${callee.name}`;
+                if (method && IR_INTRINSICS.has(method))
+                    return this.intrinsicCall(
+                        method,
+                        this.receiverOperand(callee.receiver, scope),
+                        expression.arguments,
+                        scope,
+                        expression,
+                    );
                 this.dynamicReceiver(callee.receiver, "A method call", node);
                 return this.methodCall(
                     this.operand(callee.receiver, scope),

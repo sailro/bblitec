@@ -494,7 +494,7 @@ main().catch(console.error);
     for (const expected of [
         "bbl::StoredEngine stored_engine;",
         // The function creating the engine owns it; the others reach it stored.
-        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine);',
+        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); bbl::ir::install_engine_object_reads((*stored_engine));',
         "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
         "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
         "static_cast<void>(bbl::start_engine(l2_engine));",
