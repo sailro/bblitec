@@ -821,14 +821,14 @@ function spillLeadingAwaits(program: IrProgram): boolean {
                                 );
                         }
                         return reached
-                            ? ({
+                            ? {
                                   ...expression,
                                   callee:
                                       receiver && callee.kind !== "function"
                                           ? { ...callee, receiver }
                                           : callee,
                                   arguments: operands,
-                              } as IrExpression)
+                              }
                             : undefined;
                     }
                     default:

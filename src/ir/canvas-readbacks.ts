@@ -71,7 +71,7 @@ export function bakeCanvasReadbackCalls(
     // knows; any other the bake's closed exported data function reads.
     const argumentValue = (argument: IrExpression): Value => {
         if (engineHandleKind(argument.type) === "engine")
-            return { kind: "engine", cpp: "" } as Value;
+            return { kind: "engine", cpp: "" };
         const known = generationValue(argument);
         return (
             typeof known === "string"
@@ -85,7 +85,7 @@ export function bakeCanvasReadbackCalls(
                         known !== null
                       ? { kind: "data", cpp: "", staticJson: known }
                       : { kind: "data", cpp: "" }
-        ) as Value;
+        );
     };
     const context = {
         checker,

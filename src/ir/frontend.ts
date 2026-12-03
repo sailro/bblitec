@@ -3487,7 +3487,7 @@ class Frontend {
             ts.isPropertyAccessExpression(callee) &&
             this.namespaceImport(callee.expression)
         )
-            return this.callee(call, callee.name as ts.Identifier);
+            return this.callee(call, callee.name);
         if (ts.isIdentifier(callee)) {
             const symbol = resolvedSymbol(this.checker, callee);
             const engine = symbol && pinnedApiName(symbol);

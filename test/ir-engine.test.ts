@@ -17652,7 +17652,7 @@ main().catch(console.error);
             /\.init\(bbl::ir::box_engine\(bbl::ir::WorkerGlobal\{\}\)\);/,
             /bbl::ir::add_message_listener\(/,
         ])
-            assert.match(module![1], pattern);
+            assert.match(module[1], pattern);
         assert.ok(manifest.features.includes("platform:workers"));
     } finally {
         rmSync(directory, { recursive: true, force: true });

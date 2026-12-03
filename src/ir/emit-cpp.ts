@@ -1389,7 +1389,7 @@ class ProgramEmitter {
                             typeof key === "string" ? lane(key) : undefined,
                         );
                         return reads.every((read) => read !== undefined)
-                            ? reads.map((read) => read!.cpp)
+                            ? reads.map((read) => read.cpp)
                             : undefined;
                     },
                 };

@@ -1202,7 +1202,7 @@ export class UiStyleLowering {
     }
 
     /** The placeholder a style template's run-time substitution takes, by its order. */
-    public static uiStyleHole(index: number): string {
+    public static uiStyleHole(this: void, index: number): string {
         return `__BBLITE_UI_STYLE_${index}__`;
     }
 

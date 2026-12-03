@@ -3324,7 +3324,7 @@ function spellArgument(
                           `${operation}'s canvas is held as a value here.`,
                       ))
                 : "";
-        case "handle":
+        case "handle": {
             // The parameter fixes the handle's kind: one the program holds
             // boxed (a nullable engine object, a value typed `any`) is
             // unboxed to it, checked. A scene's operations take it by
@@ -3344,6 +3344,7 @@ function spellArgument(
                     `${operation}'s ${parameter.handle} is held as a dynamic value here, not as its handle.`,
                 );
             return parameter.handle === "engine" ? `(*${unboxed})` : unboxed;
+        }
         case "number": {
             const value = generationValue(operand.expression);
             // A value generation knows; NaN and the infinities spelled as

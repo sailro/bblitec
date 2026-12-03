@@ -250,7 +250,7 @@ export function stringAlternatives(
             const result = built(value);
             return Array.isArray(result) &&
                 result.every((each) => typeof each === "string")
-                ? union([result as string[]])
+                ? union([result])
                 : undefined;
         }
         // A local holding a list no read changes (`heldList`).
@@ -464,7 +464,7 @@ export function stringAlternatives(
                         const runs = combinations(choices);
                         const texts = runs?.map((args) => built(value, args));
                         return texts?.every((text) => typeof text === "string")
-                            ? (texts as string[])
+                            ? texts
                             : undefined;
                     }),
                 );
@@ -494,7 +494,7 @@ export function stringAlternatives(
             seen.add(read.local);
             const each = passedArguments(read.local)?.map(literals);
             return each && each.length > 0 && each.every((fns) => fns !== undefined)
-                ? (each as IrFunction[][]).flat()
+                ? each.flat()
                 : undefined;
         };
         return literals(call.callee.value);
@@ -541,7 +541,7 @@ export function stringAlternatives(
                         : [];
                 return each.length > 0 &&
                     each.every((record) => record?.kind === "object")
-                    ? (each as RecordLiteral[])
+                    ? each
                     : undefined;
             }
             const passed = parameters.has(local) ? passedArguments(local) : [];

@@ -21043,7 +21043,7 @@ function argumentChoices(argument: IrExpression): IrExpression[] {
                 : objectFields(element.value)?.get(value.name),
         );
         if (fields.every((field) => field !== undefined))
-            return fields.flatMap((field) => argumentChoices(field!));
+            return fields.flatMap((field) => argumentChoices(field));
     }
     return [argument];
 }
