@@ -2782,6 +2782,7 @@ export const IR_WEB_DATA_CLASSES: readonly string[] = [
     "Element.prototype.getBoundingClientRect",
     "URL",
     "FormData",
+    "AbortController",
 ];
 
 /** An optional argument as a value, undefined where it is not passed. */
@@ -2795,7 +2796,8 @@ function optionalValue(
 /**
  * `new DataView(...)` and its reads, `new TextDecoder(...)` and its
  * decode, `new DOMRect(...)` and an element's `getBoundingClientRect()`,
- * `new URL(...)`, a form's `new FormData(...)` and its entries (`ir_web.hpp`).
+ * `new URL(...)`, a form's `new FormData(...)` and its entries, and
+ * `new AbortController()` and its signal (`ir_web.hpp`).
  */
 function webDataRows(): [string, Speller][] {
     /** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
@@ -2835,6 +2837,31 @@ function webDataRows(): [string, Speller][] {
         ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
         ["DOMRect", constructed("DOMRect", "dom_rect_of", 4)],
         ["URL", constructed("URL", "url_of", 2)],
+        ["AbortController", constructed("AbortController", "make_abort_controller", 0)],
+        // A reason other than undefined is no native error yet.
+        [
+            "AbortController.prototype.abort",
+            (call, spelling) => {
+                if (call.arguments.length > 0)
+                    spelling.refuse(
+                        "An AbortController's abort with a reason is not spelled yet.",
+                    );
+                return {
+                    cpp: `bbl::ir::detail::abort_controller_abort_method(${receiver(call, spelling, "value")}, {})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "AbortSignal.prototype.throwIfAborted",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::detail::abort_signal_throw_if_aborted_method(${receiver(call, spelling, "value")}, {})`,
+                    held: "value",
+                };
+            },
+        ],
         // A retained form's entries (`ui_form_entries`), or none.
         [
             "FormData",

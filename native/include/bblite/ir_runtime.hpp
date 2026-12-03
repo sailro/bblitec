@@ -743,13 +743,21 @@ inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, 
 inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
 inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
 
-/** `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. */
+/**
+ * `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. A
+ * native error of a name no class here is (a DOMException's `AbortError`) holds its name as
+ * its own property.
+ */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
     const Class& cls = name == "TypeError"        ? type_error_class
                        : name == "RangeError"     ? range_error_class
                        : name == "AggregateError" ? aggregate_error_class
                                                   : error_class;
     const Shape& shape = Shape::root(&cls).with("message", false);
+    if (&cls == &error_class && name != "Error")
+        return Value(js::make_gc_shared<Object>(
+            shape.with("name", false),
+            std::vector<Value>{Value(std::move(message)), Value(std::string(name))}));
     return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
 

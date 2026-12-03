@@ -1546,6 +1546,40 @@ console.log(empty.width, empty.bottom);
     );
 });
 
+test("aborts an AbortController's signal, one object on every read, its reason the AbortError", (t) => {
+    const source = `
+const abort = new AbortController();
+const signal = abort.signal;
+console.log(signal.aborted, signal === abort.signal, signal.reason);
+abort.abort();
+console.log(signal.aborted, signal.reason.name);
+try {
+    signal.throwIfAborted();
+} catch (error) {
+    console.log("threw", (error as Error).name);
+}
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "web-abort.ts",
+    });
+    assert.match(cpp, /bbl::ir::make_abort_controller\(\)/);
+    assert.ok(manifest.features.includes("platform:web-objects"));
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/web-abort", cpp, {
+                expectedOutput:
+                    "false true undefined\ntrue AbortError\nthrew AbortError\n",
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
+            });
+        },
+    );
+});
+
 test("reads and writes a URL's components and query, and a FormData's entries by name", (t) => {
     const source = `
 const url = new URL("https://example.com/a/b?x=1#h");

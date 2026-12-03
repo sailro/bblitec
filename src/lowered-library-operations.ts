@@ -198,7 +198,7 @@ function argumentCpp(
             operand.lanes?.(arity) ??
             operand.fail(`A library argument of ${arity} numbers is not held as a tuple here.`)
         ).join(", ")}}`;
-    const scalar = scalarCpp(value, operand);
+    const scalar = valueCpp(value, operand);
     return (
         scalar ??
         operand.fail(
@@ -261,6 +261,12 @@ export function loweredRecordRead(
             if (numberTuple(shape) !== undefined)
                 return { cpp: `bbl::ir::tuple_value(${read})`, value: true };
             break;
+        // A promise of nothing (a stream's `firstFrameReady`): each read
+        // wraps the record's native promise anew.
+        case "promise":
+            if (shape.value.kind === "void")
+                return { cpp: `bbl::ir::promise_void(${read})`, value: true };
+            break;
         case "optional": {
             // `T | null`: null where the record holds none.
             const value = shape.value;
@@ -299,7 +305,7 @@ export function loweredRecordWrite(
     if (!held) return undefined;
     const { model, record } = held;
     const member = model.record(record).members().get(name);
-    const stored = member && scalarCpp(present(member.shape), value);
+    const stored = member && valueCpp(present(member.shape), value);
     return stored
         ? `${model.memberWrite(`(${owner})`, record, name, stored)};`
         : value.fail(`A store to ${record}.${name} is not spelled yet.`);
@@ -327,12 +333,19 @@ export function loweredNodeRotationWrite(
         : undefined;
 }
 
-/** A number, boolean or string operand in its native form; undefined for another shape. */
-function scalarCpp(
+/**
+ * A number, boolean, string or AbortSignal operand in its native form
+ * (`abort_signal_of`); undefined for another shape.
+ */
+function valueCpp(
     shape: RecordShape,
     field: SpelledField,
 ): string | undefined {
     switch (shape.kind) {
+        case "record":
+            return shape.name === "AbortSignal"
+                ? `bbl::ir::abort_signal_of(${field.boxed?.() ?? field.cpp})`
+                : undefined;
         case "number":
             return field.number?.() ?? `bbl::ir::to_number(${field.cpp})`;
         case "boolean":
@@ -359,7 +372,7 @@ function optionsCpp(
     // `absent`: a property the run may leave nullish, read at run time.
     const store = (name: string, field: SpelledField, absent: boolean): string => {
         const member = members.get(name);
-        const value = member && scalarCpp(present(member.shape), field);
+        const value = member && valueCpp(present(member.shape), field);
         if (!value)
             return bag.fail(`${record}.${name} is not an option the IR spells yet.`);
         const write = `${model.memberWrite("options", record, name, value)};`;

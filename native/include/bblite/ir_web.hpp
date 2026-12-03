@@ -1,10 +1,12 @@
 #pragma once
 // The web platform's data objects for IR programs, each the native value an
 // object holds (`HostObject`): DataView (`js::DataView`), TextDecoder
-// (`js::TextDecoder`), DOMRect, URL (`js::Url`) and FormData. Emission
+// (`js::TextDecoder`), DOMRect, URL (`js::Url`), FormData, and an
+// AbortController and its AbortSignal (`js::AbortController`). Emission
 // includes it where a program reaches one.
 #include <bblite/features/web_objects.hpp>
 #include <bblite/ir_runtime.hpp>
+#include <bblite/js_abort.hpp>
 #include <bblite/js_text_codec.hpp>
 #include <bblite/js_url.hpp>
 
@@ -51,6 +53,16 @@ struct FormDataState {
     std::vector<std::array<std::string, 2>> entries;
 };
 
+/** An AbortController: its native controller, and its AbortSignal object, the same on every read. */
+struct AbortControllerState {
+    js::AbortController controller;
+    Value signal;
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(controller);
+        visitor(signal);
+    }
+};
+
 /** The lanes a DataView reads: their width in bytes and native read. */
 enum class DataViewLane { uint8, int8, uint16, int16, uint32, int32, float32, float64 };
 
@@ -84,6 +96,13 @@ template <void (js::Url::*Member)(std::string_view) const>
 [[nodiscard]] inline Value form_data_append_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value form_data_delete_method(const Value& self, Array<Value> arguments);
 [[nodiscard]] inline Value construct_form_data(Array<Value> arguments);
+[[nodiscard]] inline Value abort_controller_signal(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value abort_controller_abort_method(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value abort_signal_aborted(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value abort_signal_reason(const Value& self, Array<Value> arguments);
+[[nodiscard]] inline Value abort_signal_throw_if_aborted_method(const Value& self,
+                                                                Array<Value> arguments);
+[[nodiscard]] inline Value construct_abort_controller(Array<Value> arguments);
 } // namespace detail
 
 inline const Class data_view_class{
@@ -172,6 +191,40 @@ inline const Class form_data_class{"FormData",
                                    {},
                                    &detail::construct_form_data,
                                    {}};
+
+/** AbortSignal.prototype: its state read, and `throwIfAborted`. */
+inline const Class abort_signal_class{
+    "AbortSignal",
+    nullptr,
+    {{"throwIfAborted", &detail::abort_signal_throw_if_aborted_method}},
+    {{"aborted", &detail::abort_signal_aborted, nullptr},
+     {"reason", &detail::abort_signal_reason, nullptr}},
+    nullptr,
+    {}};
+
+/** AbortController.prototype: its signal, and `abort`. */
+inline const Class abort_controller_class{"AbortController",
+                                          nullptr,
+                                          {{"abort", &detail::abort_controller_abort_method}},
+                                          {{"signal", &detail::abort_controller_signal, nullptr}},
+                                          &detail::construct_abort_controller,
+                                          {}};
+
+/** `new AbortController()`: a controller and its signal object. */
+[[nodiscard]] inline Value make_abort_controller() {
+    const auto controller = js::AbortController::create();
+    return detail::make_builtin(
+        abort_controller_class,
+        HostObject(AbortControllerState{
+            controller,
+            detail::make_builtin(abort_signal_class, HostObject(controller.signal()))}));
+}
+
+/** The native signal an AbortSignal object is, which a native call takes; none for undefined. */
+[[nodiscard]] inline js::AbortSignal abort_signal_of(const Value& signal) {
+    return signal.is<Undefined>() ? js::AbortSignal{}
+                                  : detail::host_of<js::AbortSignal>(signal, "AbortSignal");
+}
 
 /** `new URL(input, base)`: the parsed URL; a TypeError where it does not parse. */
 [[nodiscard]] inline Value url_of(const Value& input, const Value& base) {
@@ -454,6 +507,30 @@ inline Value construct_dom_rect(Array<Value> arguments) {
     return dom_rect_of(argument(arguments, 0), argument(arguments, 1), argument(arguments, 2),
                        argument(arguments, 3));
 }
+inline Value abort_controller_signal(const Value& self, Array<Value>) {
+    return host_of<AbortControllerState>(self, "AbortController.prototype.signal").signal;
+}
+/** `controller.abort()`: a reason other than undefined is no native error yet. */
+inline Value abort_controller_abort_method(const Value& self, Array<Value> arguments) {
+    const auto& state = host_of<AbortControllerState>(self, "AbortController.prototype.abort");
+    if (!argument(arguments, 0).is<Undefined>())
+        throw Unsupported("An AbortController's abort with a reason is not represented natively.");
+    state.controller.abort();
+    return Value();
+}
+inline Value abort_signal_aborted(const Value& self, Array<Value>) {
+    return Value(host_of<js::AbortSignal>(self, "AbortSignal.prototype.aborted").aborted());
+}
+/** `signal.reason`: undefined until aborted, then the error as a `catch` binds it. */
+inline Value abort_signal_reason(const Value& self, Array<Value>) {
+    const auto reason = host_of<js::AbortSignal>(self, "AbortSignal.prototype.reason").reason();
+    return reason.has_value() ? caught(*reason) : Value();
+}
+inline Value abort_signal_throw_if_aborted_method(const Value& self, Array<Value>) {
+    host_of<js::AbortSignal>(self, "AbortSignal.prototype.throwIfAborted").throw_if_aborted();
+    return Value();
+}
+inline Value construct_abort_controller(Array<Value>) { return make_abort_controller(); }
 } // namespace detail
 
 } // namespace bbl::ir
