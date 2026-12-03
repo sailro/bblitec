@@ -534,10 +534,15 @@ function uiRows(): [string, Speller][] {
             // Its text is a script, which does not run natively; a style
             // element's sheet is its text's store (`uiStyleSheetCpp`).
             if (lower === "script")
-                spelling.refuse("A created <script> element is not spelled yet.");
+                spelling.refuse(
+                    "A created <script> element is not spelled yet.",
+                );
         }
         const [only] = names;
-        if (names.length > 1 && names.some((name) => name !== name.toLowerCase()))
+        if (
+            names.length > 1 &&
+            names.some((name) => name !== name.toLowerCase())
+        )
             spelling.refuse(
                 "A created element's tag chosen at run time is written lowercase.",
             );
@@ -1050,11 +1055,15 @@ function uiRows(): [string, Speller][] {
                 return {
                     cpp:
                         spelling.receiverInterface() === "HTMLCanvasElement"
-                        ? canvasFocusCpp(engine(spelling))
-                        : uiFocusCpp(
-                              engine(spelling),
-                              element(call.receiver, spelling, "A focused element"),
-                          ),
+                            ? canvasFocusCpp(engine(spelling))
+                            : uiFocusCpp(
+                                  engine(spelling),
+                                  element(
+                                      call.receiver,
+                                      spelling,
+                                      "A focused element",
+                                  ),
+                              ),
                     held: "void",
                 };
             },
@@ -1269,11 +1278,19 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                         spelling.refuse(
                             "fetch read as a value outside an application realm is not spelled yet.",
                         );
-                    return { cpp: "bbl::ir::fetch_function_value()", held: "value" };
+                    return {
+                        cpp: "bbl::ir::fetch_function_value()",
+                        held: "value",
+                    };
                 },
             ],
             ...(["innerWidth", "innerHeight"] as const).map(
-                (name): [string, (spelling: IntrinsicSpelling) => SpelledIntrinsic] => [
+                (
+                    name,
+                ): [
+                    string,
+                    (spelling: IntrinsicSpelling) => SpelledIntrinsic,
+                ] => [
                     name,
                     (spelling) => ({
                         cpp: windowViewportSizeCpp(
@@ -2009,14 +2026,20 @@ function windowObjectRows(): [string, Speller][] {
                     const observer = `bbl::ir::unbox_engine<std::shared_ptr<bbl::pal::ResizeObserver>>(${call.receiver ? spelling.convert(call.receiver, "value") : spelling.refuse("A ResizeObserver method takes its observer.")}, "a ResizeObserver")`;
                     if (method === "disconnect") {
                         plainArguments(call, spelling, 0, 0);
-                        return { cpp: `${observer}->disconnect()`, held: "void" };
+                        return {
+                            cpp: `${observer}->disconnect()`,
+                            held: "void",
+                        };
                     }
                     const [element] = plainArguments(call, spelling, 1, 1);
                     return {
                         cpp: `${observer}->${method}(${
                             element!.held === "handle:ui-element" ||
                             element!.held === "value"
-                                ? spelling.convert(element!, "handle:ui-element")
+                                ? spelling.convert(
+                                      element!,
+                                      "handle:ui-element",
+                                  )
                                 : spelling.refuse(
                                       "Resize observation requires a retained Window element.",
                                   )
@@ -2281,14 +2304,11 @@ function localeRows(): [string, Speller][] {
         [
             "Intl.NumberFormat",
             (call, spelling) => {
-                const [locale] = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    1,
-                );
+                const [locale] = plainArguments(call, spelling, 0, 1);
                 if (call.arguments.length > 1)
-                    spelling.refuse("Intl.NumberFormat options are not spelled yet.");
+                    spelling.refuse(
+                        "Intl.NumberFormat options are not spelled yet.",
+                    );
                 return {
                     cpp: `bbl::ir::box_engine(bbl::pal::make_number_format(${locale ? `bbl::pal::requested_locales(${spelling.string(locale)})` : "std::vector<std::string>{}"}, bbl::pal::NumberFormatOptions{}))`,
                     held: "value",
@@ -2954,7 +2974,10 @@ function webDataRows(): [string, Speller][] {
         ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
         ["DOMRect", constructed("DOMRect", "dom_rect_of", 4)],
         ["URL", constructed("URL", "url_of", 2)],
-        ["AbortController", constructed("AbortController", "make_abort_controller", 0)],
+        [
+            "AbortController",
+            constructed("AbortController", "make_abort_controller", 0),
+        ],
         // A reason other than undefined is no native error yet.
         [
             "AbortController.prototype.abort",
@@ -3367,7 +3390,10 @@ function webStreamRows(): [string, Speller][] {
         ],
         ["Blob.prototype.stream", method("Blob.stream", "blob_stream", 0)],
         ["Blob.prototype.text", method("Blob.text", "blob_text", 0)],
-        ["FileReader", construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0)],
+        [
+            "FileReader",
+            construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0),
+        ],
         [
             "FileReader.prototype.readAsText",
             method("FileReader.readAsText", "file_reader_read_as_text", 1),
@@ -3400,23 +3426,43 @@ function webStreamRows(): [string, Speller][] {
         ],
         [
             "ReadableStreamGenericReader.prototype.cancel",
-            optionalMethod("ReadableStreamGenericReader.cancel", "reader_cancel", 1),
+            optionalMethod(
+                "ReadableStreamGenericReader.cancel",
+                "reader_cancel",
+                1,
+            ),
         ],
         [
             "ReadableStreamDefaultReader.prototype.releaseLock",
-            method("ReadableStreamDefaultReader.releaseLock", "reader_release_lock", 0),
+            method(
+                "ReadableStreamDefaultReader.releaseLock",
+                "reader_release_lock",
+                0,
+            ),
         ],
         [
             "ReadableStreamDefaultController.prototype.enqueue",
-            method("ReadableStreamDefaultController.enqueue", "controller_enqueue", 1),
+            method(
+                "ReadableStreamDefaultController.enqueue",
+                "controller_enqueue",
+                1,
+            ),
         ],
         [
             "ReadableStreamDefaultController.prototype.close",
-            method("ReadableStreamDefaultController.close", "controller_close", 0),
+            method(
+                "ReadableStreamDefaultController.close",
+                "controller_close",
+                0,
+            ),
         ],
         [
             "ReadableStreamDefaultController.prototype.error",
-            optionalMethod("ReadableStreamDefaultController.error", "controller_error", 1),
+            optionalMethod(
+                "ReadableStreamDefaultController.error",
+                "controller_error",
+                1,
+            ),
         ],
         ...(["CompressionStream", "DecompressionStream"] as const).map(
             (name): [string, Speller] => [
@@ -4044,7 +4090,11 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                     "location.assign outside a window application reading its location is not spelled.",
                 );
             return {
-                cpp: windowLocationStoreCpp("href", spelling.string(url!), href),
+                cpp: windowLocationStoreCpp(
+                    "href",
+                    spelling.string(url!),
+                    href,
+                ),
                 held: "void",
             };
         },
