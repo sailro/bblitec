@@ -239,9 +239,14 @@ export function engineStage(
     canvas: IrPrimaryCanvasContext,
     location?: (property: LocationProperty) => string | undefined,
     order?: ReactionOrderContext,
-    /** Whether the program is a worker module, whose realm no window capture waits on. */
-    workerModule = false,
+    /**
+     * Where the program is in a worker application, whether it is a worker
+     * module, whose realm no window capture waits on; undefined elsewhere.
+     * Either runs on a realm's loop.
+     */
+    worker?: { readonly module: boolean },
 ): EngineFacts {
+    const workerModule = worker?.module === true;
     if (order)
         reactionsAtOnce.set(checker, (call) =>
             reactionOrderIsUnobservable(order, call),
@@ -268,7 +273,8 @@ export function engineStage(
         if (!pageRealm) dropEntryReporter(program, checker);
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
-        const realm = pageRealm || holdsDocumentElement(program);
+        const realm =
+            pageRealm || worker !== undefined || holdsDocumentElement(program);
         return {
             engine,
             entryWrapper: undefined,
@@ -372,8 +378,10 @@ export function engineStage(
     // The split replaced creations locals are declared with.
     recordLocalInitializers(program);
     const generationOnly = nodeBlockLoaderFunctions(program);
+    // A worker application's programs run on their realms' loops.
     const realm =
         pageRealm ||
+        worker !== undefined ||
         program.functions.some((fn) => fn.async && !generationOnly.has(fn));
     const presentationHost =
         !engine_ && !realm && !canvas.options.hostPage

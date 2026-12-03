@@ -310,7 +310,7 @@ function lowerIr(
             ),
             (property) => deploymentLocation(resolved, property),
             irReactionOrderContext(program, checker, sourceFile, resolved),
-            workers?.namespace !== undefined,
+            workers && { module: workers.namespace !== undefined },
         ),
     );
     // What closed producers' Canvas2D readbacks read, baked at generation,
@@ -737,7 +737,10 @@ function engineProgram(
                 lowered.storage,
             ),
         frame: {
-            head: [
+            // Read once emission spelled the program: a worker
+            // application's declarations name the workers it constructs.
+            get head() {
+                return [
                 renderMainIncludes({
                     ...includes,
                     jsDataReached: false,
@@ -804,7 +807,8 @@ function engineProgram(
                 ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")
                     ? ["#include <bblite/ir_frame_graph_context.hpp>"]
                     : []),
-            ].join("\n"),
+                ].join("\n");
+            },
             scene: [
                 ...(lowered.facts.engine
                     ? [

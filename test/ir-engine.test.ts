@@ -18183,3 +18183,56 @@ main().catch(console.error);
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("physics:character-controller"));
 });
+
+test("compiles a worker application: each module worker its realm, messages cloned between them", () => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-worker-"));
+    try {
+        writeFileSync(
+            join(directory, "echo-worker.ts"),
+            `const ctx = self as unknown as Worker;
+ctx.addEventListener("message", (ev: MessageEvent<{ type: string; value: number }>) => {
+    if (ev.data.type === "ping") ctx.postMessage({ type: "pong", value: ev.data.value + 1 });
+});
+`,
+        );
+        const { cppFiles, manifest } = compileIrSource(
+            `async function main(): Promise<void> {
+    const worker = new Worker(new URL("./echo-worker.ts", import.meta.url), { type: "module" });
+    worker.addEventListener("message", (ev: MessageEvent<{ type: string; value: number }>) => {
+        console.log(ev.data.value);
+    });
+    worker.postMessage({ type: "ping", value: 1 });
+}
+main().catch(console.error);
+`,
+            { fileName: join(directory, "main.ts") },
+        );
+        const application = cppFiles.get("main.cpp")!;
+        const [module] = [...cppFiles].filter(([path]) =>
+            path.startsWith("sources/workers/"),
+        );
+        assert.ok(module, [...cppFiles.keys()].join());
+        const namespace = /namespace (bblworker_\w+) \{ void initialize/.exec(
+            application,
+        )?.[1];
+        assert.ok(namespace, application);
+        for (const pattern of [
+            new RegExp(`bbl::ir::create_worker\\(&::${namespace}::initialize\\)`),
+            /bbl::ir::add_message_listener\(/,
+            /bbl::ir::post_message\(/,
+            /#include <bblite\/ir_worker\.hpp>/,
+        ])
+            assert.match(application, pattern);
+        // The module's code in its namespace, its entry the worker's.
+        for (const pattern of [
+            new RegExp(`namespace ${namespace} \\{`),
+            /void initialize\(\[\[maybe_unused\]\] bbl::pal::WorkerRealm& realm\)/,
+            /\.init\(bbl::ir::box_engine\(bbl::ir::WorkerGlobal\{\}\)\);/,
+            /bbl::ir::add_message_listener\(/,
+        ])
+            assert.match(module![1], pattern);
+        assert.ok(manifest.features.includes("platform:workers"));
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
+});

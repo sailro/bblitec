@@ -15519,7 +15519,9 @@ function reachOnce(
     };
     const followed = new Set<IrFunction>();
     const following = new Set<IrFunction>();
-    /** Whether the reach follows a worker module's message listener (`statement`'s dispatch). */
+    /** The worker module's message listener the reach follows, if any. */
+    let workerListener: IrFunction | undefined;
+    /** Whether the reach walks that listener's own body (`statement`'s dispatch). */
     let workerDispatch = false;
     /** The calls of program functions the reach followed in run order. */
     const followedCalls = new Set<IrExpression>();
@@ -15592,12 +15594,15 @@ function reachOnce(
         }
         following.add(fn);
         followed.add(fn);
+        const outer = workerDispatch;
+        workerDispatch = fn === workerListener;
         try {
             const repeated = (callSites.get(fn)?.length ?? 0) > 1;
             const walk = () => withPathValues(onPath, () => body(fn), literals);
             return onPaths(repeated, () => (repeated ? inWalk(walk) : walk()));
         } finally {
             following.delete(fn);
+            workerDispatch = outer;
         }
     };
     const running = functionsRunningEngine(program);
@@ -17121,11 +17126,11 @@ function reachOnce(
                     ? unview(value.arguments[1].value)
                     : undefined;
             if (listener?.kind !== "closure") return;
-            workerDispatch = true;
+            workerListener = listener.function;
             try {
                 follow(listener.function, [], [], value.node);
             } finally {
-                workerDispatch = false;
+                workerListener = undefined;
             }
         });
     // A function followed per call path ran in order at each call it
