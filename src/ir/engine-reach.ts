@@ -12242,14 +12242,14 @@ function reachOnce(
                                               ? { kind: "runtime-meshes" }
                                               : undefined
                                           : owner?.kind !== "scene"
-                                          ? undefined
-                                          : name === "camera"
-                                            ? owner.camera
-                                            : name === "imageProcessing"
-                                              ? { kind: "image-processing" }
-                                              : name === "meshes"
-                                                ? { kind: "runtime-meshes" }
-                                                : undefined;
+                                            ? undefined
+                                            : name === "camera"
+                                              ? owner.camera
+                                              : name === "imageProcessing"
+                                                ? { kind: "image-processing" }
+                                                : name === "meshes"
+                                                  ? { kind: "runtime-meshes" }
+                                                  : undefined;
     /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
     const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
@@ -17311,10 +17311,38 @@ function reachOnce(
         });
     // A list literal holding lights, data the run may add them from: each
     // light's slot its index in it, as the entry compiler's
-    // (`recordDataLightSlot`).
+    // (`recordDataLightSlot`); one only an unread local holds is none.
+    const readLocals = new Set<IrLocal>();
+    const unreadHeld = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local")
+                    readLocals.add(expression.local);
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    unreadHeld.add(unview(statement.initializer));
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    readLocals.has(statement.local)
+                )
+                    unreadHeld.delete(unview(statement.initializer));
+            },
+        );
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (expression.kind !== "array") return;
+            if (expression.kind !== "array" || unreadHeld.has(expression))
+                return;
             expression.elements.forEach((element, index) => {
                 const light = element.spread
                     ? undefined

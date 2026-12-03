@@ -179,6 +179,12 @@ export interface IntrinsicOperand {
      * else with it (`eventParameterUse`).
      */
     readonly eventUse?: EventParameterUse;
+    /**
+     * Where it takes one parameter it passes on, no method of its event
+     * called anywhere (`eventMethodCalled`): its event's record is
+     * `passedEventUse`'s.
+     */
+    readonly passesEvent?: () => boolean;
     /** Its whole value where it is an object or array generation knows (an options literal). */
     readonly known?: GenerationValue;
     /** Every value generation knows it may hold wherever the call runs (`possibleValues`); undefined where one is unknown. */
@@ -218,6 +224,14 @@ export interface IntrinsicSpelling {
     engineCanvasReceiver(): boolean;
     /** The DOM library interface the call's receiver is typed as (`HTMLCanvasElement`); undefined for another. */
     receiverInterface(): string | undefined;
+    /**
+     * Where the call is `new Worker(url, { type: "module" })` in a worker
+     * application, its module's entry (`WorkerCompilation.register`, which
+     * refuses another shape); undefined elsewhere.
+     */
+    workerEntry(): string | undefined;
+    /** Whether the program is a worker module, whose global is its worker's (`self`). */
+    workerModule(): boolean;
     /**
      * The client box of the call's receiver where it is the canvas that is
      * the engine's surface outside an application realm (`EngineFacts.surfaceCanvases`),
@@ -1268,6 +1282,20 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             ],
         )
         .concat([
+            // A worker module's global, its messaging target
+            // (`bbl::ir::WorkerGlobal`).
+            [
+                "self",
+                (spelling) =>
+                    spelling.workerModule()
+                        ? {
+                              cpp: "bbl::ir::box_engine(bbl::ir::WorkerGlobal{})",
+                              held: "value",
+                          }
+                        : spelling.refuse(
+                              "self outside a worker module is not spelled yet.",
+                          ),
+            ],
             // The focused element, as the entry compiler reads it
             // (`ui_active_element`).
             [
@@ -1501,6 +1529,9 @@ function domListenerRows(): [string, Speller][] {
                       );
             if (spelling.receiverInterface() === "MediaQueryList")
                 return mediaQueryListener(call, name, removing, spelling);
+            // A Worker's, or the worker global's, message or error listener.
+            if (spelling.receiverInterface() === "Worker")
+                return workerListener(call, name, removing, spelling);
             // An abort listener (`abort_signal_add_listener`).
             if (spelling.receiverInterface() === "AbortSignal")
                 return {
@@ -1611,6 +1642,83 @@ function domListenerRows(): [string, Speller][] {
 }
 
 /**
+ * A `message` listener of a Worker, or of the worker global a worker
+ * module holds as one (`self`), or a Worker's `error` listener: the
+ * program function called with the event (`bbl::ir::add_message_listener`).
+ * A removal, options or another type refuse.
+ */
+function workerListener(
+    call: IntrinsicCall,
+    name: string,
+    removing: boolean,
+    spelling: IntrinsicSpelling,
+): SpelledIntrinsic {
+    const [, listener, options] = call.arguments;
+    if (removing || options)
+        spelling.refuse(
+            "A Worker listener removed or added with options is not spelled yet.",
+        );
+    const target = receiver(call, spelling, "value");
+    const callback = spelling.convert(listener!, "value");
+    if (name === "message")
+        return {
+            cpp: `bbl::ir::add_message_listener(${target}, ${callback})`,
+            held: "void",
+        };
+    if (name === "error" && !spelling.workerModule())
+        return {
+            cpp: `bbl::ir::add_worker_error_listener(${target}, ${callback})`,
+            held: "void",
+        };
+    return spelling.refuse(`A Worker listener for '${name}' is not spelled yet.`);
+}
+
+/**
+ * The dedicated workers (`ir_worker.hpp`): `new Worker` of a module the
+ * application compiles (`IntrinsicSpelling.workerEntry`), its and the
+ * worker global's `postMessage` of a structured clone, a canvas's control
+ * transferred to an OffscreenCanvas.
+ */
+function workerRows(): [string, Speller][] {
+    return [
+        [
+            "Worker",
+            (call, spelling) => {
+                const entry = spelling.workerEntry();
+                if (!call.construct || entry === undefined)
+                    spelling.refuse(
+                        "A Worker other than new Worker(new URL(path, import.meta.url), { type: 'module' }) in a worker application is not spelled.",
+                    );
+                return {
+                    cpp: `bbl::ir::create_worker(&${entry})`,
+                    held: "value",
+                };
+            },
+        ],
+        [
+            "Worker.prototype.postMessage",
+            (call, spelling) => {
+                const [message, transfer] = plainArguments(call, spelling, 1, 2);
+                return {
+                    cpp: `bbl::ir::post_message(${receiver(call, spelling, "value")}, ${spelling.convert(message!, "value")}, ${optionalValue(spelling, transfer)})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            "HTMLCanvasElement.prototype.transferControlToOffscreen",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                return {
+                    cpp: `bbl::ir::transfer_control_to_offscreen(${receiver(call, spelling, "handle:ui-element")})`,
+                    held: "value",
+                };
+            },
+        ],
+    ];
+}
+
+/**
  * The native callback of a DOM listener of `family` (`listener`, held as
  * a value): a program function declaring no parameter, or a reading
  * listener of its event (`eventReadingListener`); a removal's identity.
@@ -1637,7 +1745,7 @@ function listenerCallback(
         : eventReadingListener(
               family,
               listener?.eventUse ??
-                  (isRecordEventFamily(family)
+                  (isRecordEventFamily(family) && listener?.passesEvent?.()
                       ? passedEventUse(family)
                       : spelling.refuse(
                             "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
@@ -2320,6 +2428,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
         ...[...uiRows().map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
             (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
+        ),
+        ...[...workerRows().map(([name]) => name), "self"].map(
+            (name): [string, readonly Feature[]] => [name, ["platform:workers"]],
         ),
         ...domListenerRows().map(([name]): [string, readonly Feature[]] => [
             name,
@@ -3602,6 +3713,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     Speller
 >([
     ...mathRows(),
+    ...workerRows(),
     // Browser instrumentation, which the entry compiler erases: the
     // arguments run, and nothing is written (`console_erased`).
     ...CONSOLE_METHODS.map((method): [string, Speller] => [

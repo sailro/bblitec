@@ -29,6 +29,7 @@ import {
     libraryName,
 } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
+import type { WorkerCompilation } from "../compiler/types.js";
 import {
     domInstanceOfCpp,
     windowInterfaceTypeof,
@@ -67,7 +68,7 @@ import {
     type IntrinsicOperand,
     type IntrinsicSpelling,
 } from "./intrinsics.js";
-import { eventParameterUse } from "./event-records.js";
+import { eventMethodCalled, eventParameterUse } from "./event-records.js";
 import type {
     IrArgument,
     IrBinaryOperator,
@@ -197,6 +198,8 @@ export interface EngineProgram {
     readonly engineCreated: readonly string[];
     /** Whether the engine's surface is a canvas element of its host page (`EngineReach.pageSurface`). */
     readonly pageSurface: boolean;
+    /** In a worker application, its workers (`WorkerCompilation`). */
+    readonly workers?: WorkerCompilation;
     /**
      * Where the program navigates (`runtimeLocationSearch`), its page's
      * `location.search` and `location.href` read at run time.
@@ -206,8 +209,15 @@ export interface EngineProgram {
         readonly href: string;
     };
     readonly frame: {
-        /** What precedes the IR runtime: the includes and the scene registration wrapper. */
+        /** What precedes the IR runtime: the includes. */
         readonly head: string;
+        /** The program's code before its own: the scene registration wrapper. */
+        readonly scene: string;
+        /**
+         * The namespace a worker module's whole code is in
+         * (`WorkerCompilation.namespace`), its `main` its `initialize`.
+         */
+        readonly namespace?: string;
         /** The native `main()` running `entry` (a statement). */
         readonly main: (entry: string) => string;
     };
@@ -773,6 +783,8 @@ class ProgramEmitter {
                 (header) => `#include <bblite/${header}>`,
             ),
             "",
+            ...(frame?.namespace ? [`namespace ${frame.namespace} {`, ""] : []),
+            ...(frame ? [frame.scene] : []),
             "namespace bbl_program {",
             "",
             ...[...this.shapeNames].map(
@@ -820,6 +832,7 @@ class ProgramEmitter {
                           : "        bbl_program::entry();",
                   )
                 : "\nint main() { return bbl::ir::run(&bbl_program::entry); }\n",
+            ...(frame?.namespace ? [`}  // namespace ${frame.namespace}`] : []),
         ].join("\n");
     }
 
@@ -6839,6 +6852,12 @@ class ProgramEmitter {
                         false)
                 );
             },
+            workerEntry: () =>
+                ts.isNewExpression(node)
+                    ? this.engineProgram?.workers?.register(node)
+                    : undefined,
+            workerModule: () =>
+                this.engineProgram?.workers?.namespace !== undefined,
             receiverInterface: () => {
                 const receiver =
                     call?.kind === "call" && call.callee.kind === "intrinsic"
@@ -7098,6 +7117,7 @@ class ProgramEmitter {
                 called?.parameters.length === 1
                     ? eventParameterUse(called, this.program)
                     : undefined;
+
             const known = argument
                 ? generationValue(argument.value)
                 : UNKNOWN_AT_GENERATION;
@@ -7120,6 +7140,15 @@ class ProgramEmitter {
                       ? { functionParameters: 0 }
                       : {}),
                 ...(eventUse ? { eventUse } : {}),
+                ...(called?.parameters.length === 1 && !eventUse
+                    ? {
+                          passesEvent: () =>
+                              !eventMethodCalled(
+                                  this.program,
+                                  called.parameters[0]!.local.type,
+                              ),
+                      }
+                    : {}),
                 ...(argument
                     ? { possible: () => possibleValues(argument.value) }
                     : {}),

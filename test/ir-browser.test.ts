@@ -245,15 +245,6 @@ test("calls a pointer listener reading its event with a record of the members it
             "(e) => { console.log(e.currentTarget); }",
             "A pointer listener's read of its event's currentTarget is not spelled yet.",
         ],
-        [
-            "(e) => { console.log(e); }",
-            "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-        ],
-
-        [
-            "(e) => { setTimeout(() => e.preventDefault(), 0); }",
-            "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-        ],
     ] as const)
         assert.throws(
             () =>
@@ -264,6 +255,14 @@ test("calls a pointer listener reading its event with a record of the members it
                 error instanceof IrRefusal && error.message.endsWith(message),
             listener,
         );
+    // A listener passing its event on gives every member of its record
+    // and the native event (`passedEventUse`).
+    assert.match(
+        compileIrSource(listen("(e) => { console.log(e); }"), {
+            fileName: "dom-event-passed-on.ts",
+        }).cpp,
+        /Shape::literal\(\{"target", [^}]*"clientX"[^}]*, bbl::ir::native_event_key\}\)/,
+    );
     // A program function the listener passes its event to, reading it,
     // reads the record; one calling its methods too, where the listener's
     // own body is its sole caller, during the dispatch.
@@ -319,16 +318,12 @@ test("calls a pointer listener reading its event with a record of the members it
         compileIrSource(stored(""), { fileName: "dom-event-stored.ts" }).cpp,
         /Shape::literal\(\{"button", "clientX"\}\)/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(stored(", payload.raw"), {
-                fileName: "dom-event-stored.ts",
-            }),
-        (error: unknown) =>
-            error instanceof IrRefusal &&
-            error.message.endsWith(
-                "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-            ),
+    // Read back, it is the passed-on record (`passedEventUse`).
+    assert.match(
+        compileIrSource(stored(", payload.raw"), {
+            fileName: "dom-event-stored.ts",
+        }).cpp,
+        /bbl::ir::native_event_key\}\)/,
     );
     // A method of its class the listener passes it to, which no class
     // extending it overrides.
@@ -704,8 +699,13 @@ ${other}
 const palette = new Palette();
 palette.build();
 `;
-    const field = compileIrSource(palette(""), { fileName: "dom-sheet-field.ts" });
-    assert.match(field.cpp, /bbl::ui_add_class_style\([^;]*, "toggle", "color:#102030;"\);/);
+    const field = compileIrSource(palette(""), {
+        fileName: "dom-sheet-field.ts",
+    });
+    assert.match(
+        field.cpp,
+        /bbl::ui_add_class_style\([^;]*, "toggle", "color:#102030;"\);/,
+    );
     assert.throws(
         () =>
             compileIrSource(

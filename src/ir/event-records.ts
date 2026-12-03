@@ -47,11 +47,45 @@ export interface EventParameterUse {
 }
 
 /**
+ * Whether the program calls an event method (`DOM_EVENT_METHODS`) on a
+ * value of `type`'s interface anywhere: a passed-on event's record
+ * (`passedEventUse`) serves no method call.
+ */
+export function eventMethodCalled(
+    program: EventProgram,
+    type: ts.Type,
+): boolean {
+    const symbol = type.getNonNullableType().getSymbol();
+    let called = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                !expression.callee.receiver
+            )
+                return;
+            const method = /\.prototype\.(\w+)$/.exec(
+                expression.callee.name,
+            )?.[1];
+            if (
+                method !== undefined &&
+                DOM_EVENT_METHODS.has(method) &&
+                expression.callee.receiver.type
+                    .getNonNullableType()
+                    .getSymbol() === symbol
+            )
+                called = true;
+        });
+    return called;
+}
+
+/**
  * The use of an event a function passes on, where `eventParameterUse`
- * finds none: every member of its family, read at the dispatch, and the
+ * finds none and the program calls none of its methods
+ * (`eventMethodCalled`): every member of its family, read at the dispatch, and the
  * native event, which a native listener it reaches takes
- * (`bbl::ir::event_listener_value`). Its methods are not in it: a call of
- * one, which may come after the dispatch, is the runtime's `Unsupported`.
+ * (`bbl::ir::event_listener_value`).
  */
 export function passedEventUse(family: RecordEventFamily): EventParameterUse {
     return {

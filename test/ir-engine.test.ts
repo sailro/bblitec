@@ -5608,7 +5608,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::pointer_drag_state\(\(\*stored_engine\)\.canvas_pointer_dispatcher\.lock\(\), 2u\)/,
+        /bbl::pointer_drag_state\(bbl::ir::pointer_dispatcher\(\(\*stored_engine\), bbl::ir::Value\(\)\), 2u\)/,
     );
     assert.match(cpp, /bbl::set_mesh_transform_parent\(\w+, \w+, \w+\);/);
     assert.match(
@@ -7890,19 +7890,17 @@ main().catch(console.error);
             error.detail ===
                 "A compound store to a light vector component is not spelled yet.",
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                source("").replace(
-                    "sphere.boundMax = [0, 0.0225, -0.1975];",
-                    "const top: [number, number, number] = [0, canvas.width, 0];\n    sphere.boundMax = top;\n    top[1] = 2;",
-                ),
-                { fileName: "light-bounds.ts" },
+    // An array scene code may still write is read live where the bound
+    // applies, as the pin keeps the array.
+    assert.match(
+        compileIrSource(
+            source("").replace(
+                "sphere.boundMax = [0, 0.0225, -0.1975];",
+                "const top: [number, number, number] = [0, canvas.width, 0];\n    sphere.boundMax = top;\n    top[1] = 2;",
             ),
-        (error: unknown) =>
-            error instanceof CompileError &&
-            error.detail ===
-                "A mesh's boundMax other than an array literal or a value generation knows is not spelled yet.",
+            { fileName: "light-bounds.ts" },
+        ).cpp,
+        /\.bounds_max_source = \[array = [^\]]*\]\(\) \{ const auto lanes = bbl::ir::tuple_numbers\(array, 3\);/,
     );
 });
 

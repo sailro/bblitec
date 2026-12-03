@@ -19,7 +19,12 @@ import type {
     CompileResult,
     Feature,
     PageLoaderProgram,
+    WorkerCompilation,
 } from "../compiler/types.js";
+import {
+    compileWorkerApplication,
+    usesWorkers,
+} from "../compiler/worker-modules.js";
 import { deploymentLocation } from "../compiler/deployment.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
@@ -105,6 +110,8 @@ export interface IrCompilation {
     readonly inputs: string[];
     /** Its name, window, search, deployment, asset reads and host page, resolved. */
     readonly options: IrEntryOptions;
+    /** In a worker application, its workers and, in a worker module, its namespace. */
+    readonly workers?: WorkerCompilation;
     /** The spellings the engine reach prepared for engine operations' arguments. */
     readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
     /** The calls whose whole spelling the engine reach prepared. */
@@ -182,7 +189,15 @@ export function lowerIrSource(
     source: string,
     options: CompileOptions = {},
 ): IrCompilation {
-    const compiler = irCompilerProgram(source, options);
+    return lowerIrProgram(irCompilerProgram(source, options), options);
+}
+
+/** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
+function lowerIrProgram(
+    compiler: CompilerProgram,
+    options: CompileOptions,
+    workers?: WorkerCompilation,
+): IrCompilation {
     refuseUntakenOptions(compiler.sourceFile, options);
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
@@ -197,6 +212,7 @@ export function lowerIrSource(
             ),
             options,
             runtimeLocation,
+            workers,
         ),
     );
 }
@@ -267,6 +283,7 @@ function lowerIr(
     ir: IrProgram,
     options: CompileOptions,
     runtimeLocation: boolean,
+    workers?: WorkerCompilation,
 ): IrCompilation {
     const fileName = entryFileName(options);
     const resolved: IrEntryOptions = {
@@ -341,6 +358,7 @@ function lowerIr(
         },
         inputs: localFiles,
         options: resolved,
+        ...(workers ? { workers } : {}),
         prepared: reach.prepared,
         callbacks: reach.callbacks,
         preparedCalls: reach.preparedCalls,
@@ -404,9 +422,48 @@ export function compileIrSource(
     options: CompileOptions = {},
     refusals: "throw" | "collect" = "throw",
 ): CompileResult {
-    if (refusals === "throw")
-        return compileLowered(lowerIrSource(source, options));
     const compiler = irCompilerProgram(source, options);
+    // A worker application: the entry's program and each worker module's,
+    // each its own realm (`compileWorkerApplication`).
+    if (usesWorkers(compiler))
+        return compileWorkerApplication(
+            compiler,
+            (frontend, workers) =>
+                compileIrProgram(
+                    frontend,
+                    frontend === compiler
+                        ? options
+                        : workerModuleOptions(
+                              options,
+                              frontend.sourceFile.fileName,
+                          ),
+                    refusals,
+                    workers,
+                ),
+            (node, message) => refuse(node, message),
+        );
+    return compileIrProgram(compiler, options, refusals);
+}
+
+/** A worker module's options: the application's, its own file, no host page. */
+function workerModuleOptions(
+    options: CompileOptions,
+    fileName: string,
+): CompileOptions {
+    const { hostPage, ...rest } = options;
+    void hostPage;
+    return { ...rest, fileName };
+}
+
+/** {@link compileIrSource} of one checked program, in a worker application with its `workers`. */
+function compileIrProgram(
+    compiler: CompilerProgram,
+    options: CompileOptions,
+    refusals: "throw" | "collect",
+    workers?: WorkerCompilation,
+): CompileResult {
+    if (refusals === "throw")
+        return compileLowered(lowerIrProgram(compiler, options, workers));
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
@@ -426,7 +483,13 @@ export function compileIrSource(
                 pageLoaderOf(compiler, options),
             );
             return compileLowered(
-                lowerIr(compiler, reached.ir, options, runtimeLocation),
+                lowerIr(
+                    compiler,
+                    reached.ir,
+                    options,
+                    runtimeLocation,
+                    workers,
+                ),
             );
         }),
     );
@@ -631,6 +694,7 @@ function engineProgram(
         // A realm's document is made before its entry runs (`realmBody`).
         engineCreated: lowered.facts.realm ? [] : lowered.hostUi,
         pageSurface: lowered.pageSurface,
+        ...(lowered.workers ? { workers: lowered.workers } : {}),
         ...(window.runtimeLocationSearch
             ? {
                   runtimeLocation: {
@@ -682,17 +746,26 @@ function engineProgram(
                     postProcessCompositeCount:
                         lowered.postProcessCompositeCount,
                     screenSpaceTaskCount: lowered.screenSpaceTaskCount,
-                    // A realm application's headers: its loop, its realm engine.
+                    // A realm application's headers: its loop, its realm
+                    // engine; a worker module's, its namespace.
                     ...(lowered.facts.realm
                         ? {
                               workers: {
-                                  namespace: undefined,
+                                  namespace: lowered.workers?.namespace,
                                   declarations: "",
                                   hasEngine: lowered.facts.engine,
                               },
                           }
                         : {}),
                 }),
+                // A worker application's: its workers' entries, the
+                // messaging and cloning of program values.
+                ...(lowered.workers
+                    ? [
+                          lowered.workers.declarations(),
+                          "#include <bblite/ir_worker.hpp>",
+                      ]
+                    : []),
                 meshProfileFallbackCpp(includes),
                 // The IR's engine helpers (`ir_engine.hpp`), in every
                 // engine program.
@@ -730,6 +803,8 @@ function engineProgram(
                 ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")
                     ? ["#include <bblite/ir_frame_graph_context.hpp>"]
                     : []),
+            ].join("\n"),
+            scene: [
                 ...(lowered.facts.engine
                     ? [
                           "namespace bblscene {",
@@ -746,13 +821,19 @@ function engineProgram(
                     ? [lowered.materialFunctions, ""]
                     : []),
             ].join("\n"),
+            ...(lowered.workers?.namespace
+                ? { namespace: lowered.workers.namespace }
+                : {}),
             // A realm application runs its entry as the window realm's
-            // initialization, on the realm's loop.
+            // initialization, on the realm's loop; a worker module, as its
+            // worker realm's.
             main: (unseeded) => {
                 // A program drawing from the JS generator starts it seeded.
                 const entry = lowered.jsRandomReached
                     ? `${JS_RANDOM_SEED_CPP}\n${unseeded}`
                     : unseeded;
+                if (lowered.workers?.namespace)
+                    return `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entry}\n}\n`;
                 return lowered.facts.realm
                     ? windowApplicationMainCpp({
                           body: realmBody(lowered.hostUi, entry),
