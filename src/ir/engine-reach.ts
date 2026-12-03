@@ -335,6 +335,7 @@ import {
     literalOf,
     isReadOnlyLiteral,
     localInitializer,
+    iteratedList,
     loopIterable,
     unchangedField,
     unwrittenField,
@@ -15706,6 +15707,53 @@ function reachOnce(
                 seen.add(read.local);
                 return valueChoices(initializer, seen);
             }
+            // A local taking each element of a list a `map` of a function
+            // literal made, every read of the list reading it: each value
+            // the function returns.
+            const list = iteratedList(read.local);
+            const held = list && unview(list);
+            const listLocal =
+                held?.kind === "local" && !held.local.reassigned
+                    ? held.local
+                    : undefined;
+            const made = listLocal && localInitializer(listLocal);
+            const mapped = made && unview(made);
+            const [callback] =
+                mapped?.kind === "call" &&
+                mapped.callee.kind === "intrinsic" &&
+                mapped.callee.name === "Array.prototype.map"
+                    ? mapped.arguments
+                    : [];
+            const mapper =
+                callback && !callback.spread
+                    ? unview(callback.value)
+                    : undefined;
+            if (
+                mapper?.kind === "closure" &&
+                listLocal &&
+                listReadsOnly(
+                    listLocal,
+                    (each) => {
+                        const receiver =
+                            each.kind === "call" &&
+                            each.callee.kind === "intrinsic" &&
+                            LIST_READS.has(each.callee.name) &&
+                            each.callee.receiver
+                                ? unview(each.callee.receiver)
+                                : undefined;
+                        return (
+                            receiver?.kind === "local" &&
+                            receiver.local === listLocal
+                        );
+                    },
+                    new Set(),
+                )
+            ) {
+                seen.add(read.local);
+                return returnedValues(mapper.function).flatMap((each) =>
+                    valueChoices(each, seen),
+                );
+            }
         }
         // An element of a list only pushes grow: what each push pushed,
         // on every walk that reached it.
@@ -15725,15 +15773,9 @@ function reachOnce(
             !engineFunctions.running.has(called)
         ) {
             seen.add(called);
-            const returns: IrExpression[] = [];
-            walker(
-                () => undefined,
-                (statement) => {
-                    if (statement.kind === "return" && statement.value)
-                        returns.push(statement.value);
-                },
-            ).block(called.body);
-            return returns.flatMap((each) => valueChoices(each, seen));
+            return returnedValues(called).flatMap((each) =>
+                valueChoices(each, seen),
+            );
         }
         return passedValues(value);
     };
@@ -15994,6 +16036,10 @@ function reachOnce(
             // the same candidates at every call (`selectedUrls`).
             (name === "loadTexture2D" &&
                 selectedUrls(argument(call, 1)) !== undefined) ||
+            // An environment load prepares its URL's and options' load,
+            // which generation knows, the same at every call.
+            name === "loadHdrEnvironment" ||
+            name === "loadDdsEnvironment" ||
             // A mesh a task draws with its own material records nothing:
             // only a material override does (`addMeshToTask`).
             (name === "addMeshToTask" && argument(call, 2) === undefined) ||
@@ -18191,6 +18237,36 @@ function selectedMaterial(
             ...shaderVariantFacts([...variants[0], ...variants[1]]),
         },
     };
+}
+
+/** The array methods that read a list, leaving it as it is. */
+const LIST_READS: ReadonlySet<string> = new Set(
+    [
+        "forEach",
+        "map",
+        "filter",
+        "indexOf",
+        "includes",
+        "some",
+        "every",
+        "find",
+        "findIndex",
+        "join",
+        "slice",
+    ].map((name) => `Array.prototype.${name}`),
+);
+
+/** The values a program function's `return` statements return. */
+function returnedValues(fn: IrFunction): IrExpression[] {
+    const returns: IrExpression[] = [];
+    walker(
+        () => undefined,
+        (statement) => {
+            if (statement.kind === "return" && statement.value)
+                returns.push(statement.value);
+        },
+    ).block(fn.body);
+    return returns;
 }
 
 /** The members a gamepad's snapshot holds (`gamepad_value`), by its interface. */

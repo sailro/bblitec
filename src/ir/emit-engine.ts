@@ -118,6 +118,7 @@ import {
     meshRecordField,
     meshRenderOrderStoreCpp,
     storedDiffuseOperand,
+    LOCAL_MATRIX_CLEAR_ONLY,
 } from "../compiler/assignments.js";
 import {
     meshTransformComponentCpp,
@@ -240,6 +241,8 @@ import {
     engineConstantName,
     generationValue,
     detachCall,
+    engineCallName,
+    localInitializer,
     objectFields,
     possibleValues,
     recordMember,
@@ -2319,6 +2322,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           },
                 );
             }
+            // Clearing a node clone's raw local matrix: native holds none,
+            // a no-op, as the entry compiler's.
+            if (
+                object.handle === "scene-node" &&
+                name === "_localMatrix" &&
+                clonedNode(object.expression)
+            )
+                return generationValue(value.expression) === undefined
+                    ? "static_cast<void>(0);"
+                    : refuse(node, LOCAL_MATRIX_CLEAR_ONLY);
             // A lowered library record's member, by its record model.
             const libraryStore =
                 object.handle &&
@@ -3358,6 +3371,19 @@ function bagCallbackCpp(
         argument === undefined ? type : `${type} ${names[index]}`,
     );
     return `[program = bbl::ir::ProgramCallback<${argument === undefined ? "" : "bbl::ir::Value"}>{${fn}}](${parameters.join(", ")}) { program(${argument ?? ""}); }`;
+}
+
+/** Whether a value is a node clone (`cloneTransformNode`'s), in place or through the local it initializes. */
+function clonedNode(expression: IrExpression): boolean {
+    const read = unview(expression);
+    const made =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : read;
+    return (
+        made !== undefined &&
+        engineCallName(unview(made)) === "cloneTransformNode"
+    );
 }
 
 /** What an engine operation's call yields: its engine object's handle, or a plain value it builds. */

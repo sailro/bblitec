@@ -1928,6 +1928,50 @@ class ProgramEmitter {
     }
 
     /**
+     * An element read of an engine object whose key generation knows the
+     * possible names of (`possibleValues`, `material[field]` over a list of
+     * field names): the property read the key names, each spelled as the
+     * program's property read is; undefined for another.
+     */
+    private namedEngineRead(
+        expression: IrExpression & { kind: "element" },
+        scope: Scope,
+    ): Spelled | undefined {
+        if (
+            !this.engineTypeOf(expression.object) ||
+            hasEffects(expression.object, this.accessorsDefined)
+        )
+            return undefined;
+        const names = possibleValues(expression.index);
+        if (
+            !names ||
+            names.length === 0 ||
+            !names.every((name) => typeof name === "string")
+        )
+            return undefined;
+        const node = expression.node;
+        const key = this.temporary();
+        const arms = [...new Set(names)].map((name) => {
+            const read = this.spell(
+                {
+                    kind: "property",
+                    object: expression.object,
+                    name,
+                    optional: false,
+                    node,
+                    type: expression.type,
+                },
+                scope,
+            );
+            return `if (${key} == bbl::ir::box(std::string(${stringLiteral(name)}))) return ${this.boxed(read, node)};`;
+        });
+        return {
+            cpp: `[&](const bbl::ir::Value& ${key}) -> bbl::ir::Value { ${arms.join(" ")} return bbl::ir::Value(); }(${this.boxed(this.spell(expression.index, scope), node)})`,
+            held: "value",
+        };
+    }
+
+    /**
      * A dynamic access of `receiver` (an element, a delete, a spread, a
      * method call): an engine object's properties are the engine's, which
      * emission spells through the engine, so one statically known refuses
@@ -4290,6 +4334,8 @@ class ProgramEmitter {
                         held(this.storage.representation(expression)),
                         node,
                     );
+                const named = this.namedEngineRead(expression, scope);
+                if (named) return named;
                 this.dynamicReceiver(
                     expression.object,
                     "An element read",

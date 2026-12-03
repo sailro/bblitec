@@ -1352,6 +1352,11 @@ function literalElement(
     return array.elements[index]?.value;
 }
 
+/** The list a local takes each element of in turn (`iteratedLists`): a `for...of` local's, a `forEach` or `map` callback's element. */
+export function iteratedList(local: IrLocal): IrExpression | undefined {
+    return iteratedLists.get(local);
+}
+
 /**
  * Whether a local holds an array literal whose elements an element read
  * cannot change: primitives generation knows, or object literals of them
@@ -2274,12 +2279,26 @@ function recordLocalInitializers(program: IrProgram): void {
                     );
                 else if (statement.kind === "for-of") {
                     // Iterating a value leaves it as it is; its local takes
-                    // each element, as a declaration of one does.
+                    // each element, as a declaration of one does: a
+                    // primitive or a function aliasing nothing.
                     unchanging(statement.iterable);
                     if (!statement.local.reassigned) {
                         loopIterables.set(statement.local, statement.iterable);
                         iteratedLists.set(statement.local, statement.iterable);
-                        takenBy(statement.iterable, statement.local);
+                        if (
+                            !holdsOnly(statement.local.type, [
+                                "number",
+                                "string",
+                                "boolean",
+                            ]) &&
+                            !isFunctionType(statement.local.type)
+                        )
+                            takenBy(statement.iterable, statement.local);
+                        else {
+                            const list = unview(statement.iterable);
+                            if (list.kind === "local")
+                                count(literalReads, list.local);
+                        }
                     }
                 }
             },
@@ -6023,8 +6042,10 @@ export function knownArgument(parameter: IrLocal): IrExpression | undefined {
 
 /**
  * Every value generation knows an expression holds wherever it runs: its
- * value, or each value a parameter's call sites pass it
- * (`parameterArguments`); undefined where one is unknown.
+ * value, each value a parameter's call sites pass it
+ * (`parameterArguments`), or each element of the read-only array literal
+ * a loop local takes in turn (`literalElements`); undefined where one is
+ * unknown.
  */
 export function possibleValues(
     expression: IrExpression,
@@ -6034,7 +6055,12 @@ export function possibleValues(
     const read = unview(expression);
     if (read.kind !== "local" || readingLocals.has(read.local))
         return undefined;
-    const passed = passedArguments(read.local);
+    const iterable = read.local.reassigned
+        ? undefined
+        : loopIterables.get(read.local);
+    const passed = iterable
+        ? literalElements(iterable)
+        : passedArguments(read.local);
     if (!passed || passed.length === 0) return undefined;
     readingLocals.add(read.local);
     try {

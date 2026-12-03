@@ -3948,6 +3948,10 @@ function emitTargetPropertyAssignment(
     return false;
 }
 
+/** Why a store to an imported root's or its clone's `_localMatrix` other than `undefined` refuses. Both pipelines refuse it. */
+export const LOCAL_MATRIX_CLEAR_ONLY =
+    "An imported root or its clone only exposes clearing _localMatrix with undefined.";
+
 function emitLocalMatrixAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,
@@ -3971,10 +3975,7 @@ function emitLocalMatrixAssignment(
                 context.unwrap(expression.right),
             )
         ) {
-            context.fail(
-                expression.right,
-                "An imported root or its clone only exposes clearing _localMatrix with undefined.",
-            );
+            context.fail(expression.right, LOCAL_MATRIX_CLEAR_ONLY);
         }
         context.assetRegistry.assertAssetRootWritable(target, expression);
         // loadGltf's public root is the synthetic TRS node. It never owns a
