@@ -676,12 +676,19 @@ export function helperPrimitiveRead(
 export function helperStoreCpp(
     owner: string,
     property: string,
-): { readonly value: ValueKind; readonly cpp: (ownerCpp: string, engineCpp: string, value: string) => string } | undefined {
+):
+    | {
+          readonly value: ValueKind;
+          readonly dataType?: DataType;
+          readonly cpp: (ownerCpp: string, engineCpp: string, value: string) => string;
+      }
+    | undefined {
     const rule = helperRule(owner, property);
     const helper = rule?.helper;
     return rule?.writable && helper !== undefined
         ? {
               value: rule.value,
+              ...(rule.dataType ? { dataType: rule.dataType } : {}),
               cpp: (ownerCpp, engineCpp, value) =>
                   `${helperCallCpp(rule, helper, ownerCpp, engineCpp)} = ${value};`,
           }
@@ -1155,6 +1162,7 @@ export const propertyRules: readonly PropertyRule[] = [
         dataType: { kind: "function", parameters: [], identity: true },
         helper: "bbl::compute_task_dispose",
         helperReturnsFreshData: true,
+        writable: true,
     },
     {
         owner: "compute-task",

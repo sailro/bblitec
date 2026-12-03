@@ -9,7 +9,8 @@ import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
  * typed array it may not have (a loaded material's `baseColorFactor`, a
  * mesh's `_cpuPositions`, which shares the engine's array); a list of
  * numbers as a fresh array, or as a fresh typed array where the pin holds
- * one (`pinnedTypedArray`: a mesh's `worldMatrix`); undefined where
+ * one (`pinnedTypedArray`: a mesh's `worldMatrix`); a function of no
+ * argument, the native callback as it is read; undefined where
  * emission spells none. Engine emission reads through it, and the engine
  * stage inlines a view whose reads it answers.
  */
@@ -25,6 +26,9 @@ export function helperDataValue(
     if (type.kind === "arraybuffer")
         return `bbl::ir::array_buffer_value(${data.cpp})`;
     if (type.kind === "tuple") return `bbl::ir::tuple_value(${data.cpp})`;
+    // A native callback (a compute task's `dispose`), as it is when read.
+    if (type.kind === "function" && type.parameters.length === 0)
+        return `bbl::ir::callback_value(${data.cpp})`;
     if (type.kind === "vector" && type.element.kind === "number")
         return data.pinnedTypedArray
             ? `[](const bbl::js::Array<double>& lanes) { return bbl::ir::typed_copy(std::vector<${TYPED_ARRAY_ELEMENTS[data.pinnedTypedArray].cpp}>(lanes.begin(), lanes.end())); }(${data.cpp})`

@@ -2098,6 +2098,16 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                     value.text?.() ?? refuse(node, `${name} takes a string here.`),
                 );
+            // A native callback (a compute task's `dispose`): the function value.
+            if (
+                helperStore?.dataType?.kind === "function" &&
+                helperStore.dataType.parameters.length === 0
+            )
+                return helperStore.cpp(
+                    object.cpp,
+                    options.engine,
+                    `bbl::ir::void_callback(${value.boxed?.() ?? refuse(node, `${name} takes a function held as a value here.`)})`,
+                );
             // A task's optional gate (`taskGateStoreCpp`): `undefined`
             // stored is none.
             if (object.handle === "task" && name === "executionEnabled")
@@ -2717,11 +2727,31 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             args,
                             node,
                         )
-                      : refuse(
+                      : (nativeCallbackCall(object, method, args) ??
+                        refuse(
                             node,
                             `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                        ),
+                        )),
     };
+}
+
+/**
+ * A call of an engine object's native callback of no argument its helper
+ * answers (a compute task's `record()`, `dispose()`): the callback as it
+ * is at the call; undefined for another method.
+ */
+function nativeCallbackCall(
+    object: { readonly cpp: string; readonly handle?: EngineObjectKind | undefined },
+    method: string,
+    args: readonly unknown[],
+): string | undefined {
+    const callback =
+        object.handle && helperDataRead(object.handle, method, object.cpp, "");
+    return callback?.dataType.kind === "function" &&
+        callback.dataType.parameters.length === 0 &&
+        args.length === 0
+        ? `${callback.cpp}();`
+        : undefined;
 }
 
 /**

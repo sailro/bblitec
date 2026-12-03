@@ -654,3 +654,17 @@ export function isPbrMaterialValue(value: {
         value.assetPbrMaterial === true
     );
 }
+
+/** `isPbrMaterial(material)` where generation knows the material's family; undefined where it does not. */
+export function knownPbrMaterial(value: {
+    readonly scenePbrMaterialIndex?: number | undefined;
+    readonly assetPbrMaterial?: true | undefined;
+    readonly standardMaterial?: unknown;
+}): boolean | undefined {
+    if (isPbrMaterialValue(value)) return true;
+    return value.standardMaterial ? false : undefined;
+}
+
+/** Why `isPbrMaterial` of a material generation does not know the family of refuses. */
+export const UNKNOWN_MATERIAL_FAMILY =
+    "isPbrMaterial requires a material whose family is known at generation.";

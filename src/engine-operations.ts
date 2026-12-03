@@ -2405,6 +2405,51 @@ function engineHandleList(
     };
 }
 
+/**
+ * `resizeMeshGeometry` of a mesh or, `shared`, `resizeSharedMeshGeometry`
+ * of meshes sharing one geometry: its streams replaced, the four optional
+ * ones (`std::optional<js::F32Array>`) after the indices.
+ */
+export function meshGeometryResizeCpp(
+    shared: boolean,
+    engine: string,
+    meshes: string,
+    streams: readonly string[],
+): string {
+    return `bbl::${shared ? "resize_shared_retained_mesh_geometry" : "resize_retained_mesh_geometry"}(${[engine, meshes, ...streams].join(",")})`;
+}
+
+/** `resizeMeshGeometry` or, `shared`, `resizeSharedMeshGeometry`: every stream read at run time, an optional one possibly undefined. */
+function meshGeometryResize(shared: boolean): EngineOperation {
+    const name = shared ? "resizeSharedMeshGeometry" : "resizeMeshGeometry";
+    return {
+        features: ["mesh:resize-geometry", "renderer:scene"],
+        parameters: [
+            handle("engine"),
+            shared
+                ? engineHandleList(name, "meshes", "bbl::MeshHandle", "a mesh")
+                : handle("mesh"),
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "f32" },
+            { kind: "typed-array", element: "u32" },
+            ...Array.from({ length: 4 }, (): EngineArgument => ({
+                kind: "bag",
+                spell: (stream) =>
+                    `bbl::ir::optional_typed_array<float>(${stream.boxed?.() ?? stream.fail(`${name}'s optional streams are held as values here.`)}, "${name}")`,
+            })),
+        ],
+        required: 5,
+        spell: (_engine, [engine, meshes, ...streams]) =>
+            meshGeometryResizeCpp(
+                shared,
+                engine ?? "",
+                meshes ?? "",
+                streams.map((stream) => stream ?? "std::nullopt"),
+            ),
+        synchronous: true,
+    };
+}
+
 /** An operation's glTF animation groups (`engineHandleList`). */
 function animationGroupList(operation: string): EngineArgument {
     return engineHandleList(
@@ -3841,6 +3886,34 @@ function proceduralSkyOptionsBag(): EngineArgument {
     };
 }
 
+/**
+ * `eulerXYZToQuatTuple(x, y, z)`'s four lanes, or with `inverse`
+ * `quatToEulerXYZTuple(x, y, z, w)`'s three, as a fresh tuple.
+ */
+export function quaternionTupleCpp(
+    inverse: boolean,
+    lanes: readonly string[],
+): string {
+    return `bbl::js::Tuple<${inverse ? 3 : 4}>(bbl::upstream::${inverse ? "quat_to_euler_xyz" : "euler_to_quat"}(${lanes.join(", ")}))`;
+}
+
+/** `eulerXYZToQuatTuple` or, `inverse`, `quatToEulerXYZTuple`: a plain value of the tuple's lanes. */
+function quaternionTupleOperation(inverse: boolean): EngineOperation {
+    const count = inverse ? 4 : 3;
+    return {
+        features: ["math:quaternion"],
+        parameters: Array.from({ length: count }, (): EngineArgument => ({
+            kind: "number",
+            precision: "double",
+        })),
+        required: count,
+        spell: (_engine, lanes) =>
+            `bbl::ir::tuple_value(${quaternionTupleCpp(inverse, lanes.map((lane) => lane ?? ""))})`,
+        value: true,
+        synchronous: true,
+    };
+}
+
 /** `isRenderTaskGpuTimingSupported` on an engine's timing state. */
 export function renderTaskGpuTimingSupportedCpp(state: string): string {
     return `bbl::is_render_task_gpu_timing_supported(${state})`;
@@ -4201,7 +4274,7 @@ function csgOutput(
 
 /** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
 function detachFunctionCpp(native: string): string {
-    return `bbl::ir::Value(bbl::ir::Function(bbl::js::make_closure(std::tuple<bbl::js::Callback<void()>>{${native}}, [](auto& environment, [[maybe_unused]] bbl::ir::Value self_, [[maybe_unused]] bbl::js::Array<bbl::ir::Value> arguments) -> bbl::ir::Value { std::get<0>(environment)(); return bbl::ir::Value(); })))`;
+    return `bbl::ir::callback_value(${native})`;
 }
 
 /**
@@ -6818,6 +6891,19 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    /** The family generation knows, the engine reach's answer. */
+    isPbrMaterial: {
+        features: [],
+        parameters: [{ kind: "prepared", anywhere: true }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    resizeMeshGeometry: meshGeometryResize(false),
+    resizeSharedMeshGeometry: meshGeometryResize(true),
+    eulerXYZToQuatTuple: quaternionTupleOperation(false),
+    quatToEulerXYZTuple: quaternionTupleOperation(true),
     /** A plain value: the normalized triple's lanes (`bbl::ir::tuple_value`). */
     normalizeVec3TupleOrUp: {
         features: [NORMALIZE_VEC3.feature],

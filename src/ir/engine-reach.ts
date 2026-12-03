@@ -572,8 +572,10 @@ import {
 } from "../compiler/shader-material.js";
 import { keepsShaderCreations } from "../compiler/shader-derivations.js";
 import {
+    knownPbrMaterial,
     shaderVariantFacts,
     shaderVariantsOf,
+    UNKNOWN_MATERIAL_FAMILY,
 } from "../compiler/values/model.js";
 import {
     booleanOptions,
@@ -5383,6 +5385,23 @@ function reachOnce(
                         optionsCpp(boxed(2)),
                     );
                 });
+                return undefined;
+            }
+            // The family of the material the reach knows, the same at every
+            // call: its operand still evaluated.
+            case "isPbrMaterial": {
+                const material = args[0];
+                const isPbr =
+                    material?.kind === "material"
+                        ? knownPbrMaterial(material.value)
+                        : undefined;
+                if (isPbr === undefined)
+                    return refuse(call.node, UNKNOWN_MATERIAL_FAMILY);
+                preparedCalls.set(
+                    call,
+                    (_engine, [operand]) =>
+                        `(static_cast<void>(${operand?.cpp ?? ""}), bbl::ir::Value(${isPbr}))`,
+                );
                 return undefined;
             }
             // Its data a typed array of the kinds its type proves, each

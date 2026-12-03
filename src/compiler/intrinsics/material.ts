@@ -27,7 +27,10 @@ import {
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
-import { isPbrMaterialValue } from "../values/model.js";
+import {
+    knownPbrMaterial,
+    UNKNOWN_MATERIAL_FAMILY,
+} from "../values/model.js";
 import {
     PBR_LAYER_SETTERS,
     PBR_METALLIC_REFLECTANCE,
@@ -465,13 +468,9 @@ function compileIsPbrMaterial(
     context.expectArgumentCount(call, 1, 1);
     const material = context.compileValue(argumentAt(call, 0));
     context.expectKind(material, "material", argumentAt(call, 0));
-    const isPbr = isPbrMaterialValue(material);
-    if (!isPbr && !material.standardMaterial) {
-        context.fail(
-            argumentAt(call, 0),
-            "isPbrMaterial requires a material whose family is known at generation.",
-        );
-    }
+    const isPbr =
+        knownPbrMaterial(material) ??
+        context.fail(argumentAt(call, 0), UNKNOWN_MATERIAL_FAMILY);
     return {
         kind: "boolean",
         cpp: isPbr ? "true" : "false",

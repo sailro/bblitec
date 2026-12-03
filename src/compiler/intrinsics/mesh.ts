@@ -32,6 +32,8 @@ import {
     VEC3_MATH,
     NORMALIZE_VEC3,
     meshRenderableDirtyCpp,
+    quaternionTupleCpp,
+    meshGeometryResizeCpp,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -918,7 +920,7 @@ function compileQuaternionTuple(
     });
     return {
         kind: "data",
-        cpp: `bbl::js::Tuple<${arity}>(bbl::upstream::${inverse ? "quat_to_euler_xyz" : "euler_to_quat"}(${arguments_.join(", ")}))`,
+        cpp: quaternionTupleCpp(inverse, arguments_),
         dataType: { kind: "tuple", arity },
         freshData: true,
     };
@@ -1444,7 +1446,12 @@ function compileResizeMeshGeometry(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "void",
-        cpp: `bbl::${shared ? "resize_shared_retained_mesh_geometry" : "resize_retained_mesh_geometry"}(${engineCpp},${meshCpp},${positions},${normals},${indices},${optional.join(",")})`,
+        cpp: meshGeometryResizeCpp(shared, engineCpp, meshCpp, [
+            positions,
+            normals,
+            indices,
+            ...optional,
+        ]),
     };
 }
 

@@ -3343,29 +3343,23 @@ function emitTargetPropertyAssignment(
         });
         return true;
     }
-    if (target.kind === "compute-task" && property === "dispose") {
-        requireSimpleAssignment(context, expression, "ComputeTask.dispose");
-        context.emit({
-            kind: "expression",
-            code: `bbl::compute_task_dispose(${target.cpp}) = ${context.dataLowerer.compileForSink(expression.right, { kind: "function", parameters: [], identity: true })};`,
-        });
-        return true;
-    }
-    // A field its helper answers itself (`helperStoreCpp`).
+    // A field its helper answers itself (`helperStoreCpp`): a primitive,
+    // or data of the rule's type (a compute task's `dispose` function).
     const helperStore = helperStoreCpp(target.kind, property);
-    if (
-        helperStore &&
-        (helperStore.value === "boolean" || helperStore.value === "string")
-    ) {
+    const helperSink =
+        helperStore?.value === "boolean" || helperStore?.value === "string"
+            ? { kind: helperStore.value }
+            : helperStore?.value === "data"
+              ? helperStore.dataType
+              : undefined;
+    if (helperStore && helperSink) {
         requireSimpleAssignment(context, expression, property);
         context.emit({
             kind: "expression",
             code: helperStore.cpp(
                 target.cpp,
                 target.engineCpp ?? "",
-                context.dataLowerer.compileForSink(expression.right, {
-                    kind: helperStore.value,
-                }),
+                context.dataLowerer.compileForSink(expression.right, helperSink),
             ),
         });
         return true;

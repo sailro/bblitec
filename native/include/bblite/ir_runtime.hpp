@@ -1343,6 +1343,16 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
 }
 
+/** A native `js::Callback<void()>` (a control's detach, a task's `dispose`) as a function value, called with no argument. */
+[[nodiscard]] inline Value callback_value(js::Callback<void()> callback) {
+    return Value(Function(js::make_closure(
+        std::tuple<js::Callback<void()>>{std::move(callback)},
+        [](auto& environment, [[maybe_unused]] Value self_, [[maybe_unused]] Array<Value> arguments) -> Value {
+            std::get<0>(environment)();
+            return Value();
+        })));
+}
+
 /** A callback the engine calls later with no argument (`onSceneDispose`'s). */
 [[nodiscard]] inline js::Callback<void()> void_callback(Value function) {
     return js::Callback<void()>(ProgramCallback<>{std::move(function)});
