@@ -710,40 +710,61 @@ function compileShaderStorageBuffers(
                     "Shader storage-buffer declaration requires name and type.",
                 );
             }
-            const name = context.compileStaticString(nameExpression);
-            const type = context.compileStaticString(typeExpression);
-            if (!WGSL_IDENTIFIER.test(name)) {
-                context.fail(
-                    nameExpression,
-                    `Shader material storage buffer '${name}' is not a valid WGSL identifier.`,
-                );
-            }
-            if (used.has(name)) {
-                context.fail(
-                    nameExpression,
-                    `Shader material storage buffer '${name}' collides with another generated identifier.`,
-                );
-            }
-            // This is the host-shareable read-only shape reached by the
-            // racer. Other WGSL storage element layouts require their own
-            // minimum-size/alignment validation before they may be bound.
-            if (type !== "array<vec4<f32>>" && type !== "array<mat4x4<f32>>") {
-                context.fail(
-                    typeExpression,
-                    `Reached shader storage buffers support types 'array<vec4<f32>>' and 'array<mat4x4<f32>>', received '${type}'.`,
-                );
-            }
-            used.add(name);
-            return { name, type };
+            return shaderStorageBufferDeclaration(
+                context.compileStaticString(nameExpression),
+                context.compileStaticString(typeExpression),
+                used,
+                (message) => context.fail(nameExpression, message),
+                (message) => context.fail(typeExpression, message),
+            );
         }),
     );
-    if (buffers.length > MAX_SHADER_STORAGE_BUFFERS) {
-        context.fail(
-            expression,
-            `Reached shader materials declare at most ${MAX_SHADER_STORAGE_BUFFERS} storage buffers; this one declares ${buffers.length}.`,
-        );
-    }
+    checkShaderStorageBufferCount(buffers.length, (message) =>
+        context.fail(expression, message),
+    );
     return buffers;
+}
+
+/**
+ * A storage-buffer declaration of a shader material, `{ name, type }`:
+ * its name a WGSL identifier no other generated one takes (`used`, which
+ * it joins), its type a reached layout. Both pipelines check it.
+ */
+export function shaderStorageBufferDeclaration(
+    name: string,
+    type: string,
+    used: Set<string>,
+    failName: (message: string) => never,
+    failType: (message: string) => never,
+): CompiledShaderStorageBuffer {
+    if (!WGSL_IDENTIFIER.test(name))
+        failName(
+            `Shader material storage buffer '${name}' is not a valid WGSL identifier.`,
+        );
+    if (used.has(name))
+        failName(
+            `Shader material storage buffer '${name}' collides with another generated identifier.`,
+        );
+    // This is the host-shareable read-only shape reached by the
+    // racer. Other WGSL storage element layouts require their own
+    // minimum-size/alignment validation before they may be bound.
+    if (type !== "array<vec4<f32>>" && type !== "array<mat4x4<f32>>")
+        failType(
+            `Reached shader storage buffers support types 'array<vec4<f32>>' and 'array<mat4x4<f32>>', received '${type}'.`,
+        );
+    used.add(name);
+    return { name, type };
+}
+
+/** A shader material's storage-buffer count, at most the reached one. Both pipelines check it. */
+export function checkShaderStorageBufferCount(
+    count: number,
+    fail: (message: string) => never,
+): void {
+    if (count > MAX_SHADER_STORAGE_BUFFERS)
+        fail(
+            `Reached shader materials declare at most ${MAX_SHADER_STORAGE_BUFFERS} storage buffers; this one declares ${count}.`,
+        );
 }
 
 /**

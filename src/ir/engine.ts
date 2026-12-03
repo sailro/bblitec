@@ -301,6 +301,7 @@ export function engineStage(
     wrapPinnedOperationValues(program, checker);
     foldPhysicsPrivateMembers(program);
     foldNodeContainerMeshes(program);
+    foldCsmReceiverTextures(program);
     foldEventHandlerStores(program);
     foldSpriteRenderTargets(program);
     lookUpFormItemsOnTheForm(program);
@@ -9191,6 +9192,44 @@ function foldNodeContainerMeshes(program: IrProgram): void {
                     optional: false,
                 },
                 arguments: [{ value: entities!, spread: false }],
+            };
+        });
+}
+
+/**
+ * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`:
+ * the receiver texture's native value is the generator, which the shader
+ * binds at the sampler's slot (`setShaderTexture(getCsmReceiverTexture)`),
+ * as the entry compiler's `csmReceiverTexture` sets it. Another use of a
+ * receiver texture stays, which the engine reach refuses.
+ */
+function foldCsmReceiverTextures(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                engineCallName(expression) !== "setShaderTexture" ||
+                expression.kind !== "call" ||
+                expression.arguments.length !== 3 ||
+                expression.arguments.some((each) => each.spread)
+            )
+                return undefined;
+            const [material, name, texture] = expression.arguments;
+            const receiver = unview(texture!.value);
+            const [generator] =
+                engineCallName(receiver) === "getCsmReceiverTexture" &&
+                receiver.kind === "call" &&
+                receiver.arguments.length === 1
+                    ? receiver.arguments
+                    : [];
+            if (!generator || generator.spread) return undefined;
+            return {
+                ...expression,
+                callee: {
+                    kind: "intrinsic",
+                    name: `${PINNED_PACKAGE}#setShaderTexture(getCsmReceiverTexture)`,
+                    optional: false,
+                },
+                arguments: [material!, name!, generator],
             };
         });
 }

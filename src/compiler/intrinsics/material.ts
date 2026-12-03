@@ -24,13 +24,12 @@ import {
     RUNTIME_REBUILD_MATERIAL,
     storageBufferDisposeCpp,
     storageBufferUpdateCpp,
+    shaderStorageBufferCpp,
+    shaderTextureSlotByNameCpp,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
-import {
-    knownPbrMaterial,
-    UNKNOWN_MATERIAL_FAMILY,
-} from "../values/model.js";
+import { knownPbrMaterial, UNKNOWN_MATERIAL_FAMILY } from "../values/model.js";
 import {
     PBR_LAYER_SETTERS,
     PBR_METALLIC_REFLECTANCE,
@@ -91,10 +90,7 @@ import {
     type ObjectValidationContext,
     type PositiveIntegerContext,
 } from "../option-helpers.js";
-import type {
-    CompileAsset,
-    ScenePbrLightmapManifest,
-} from "../types.js";
+import type { CompileAsset, ScenePbrLightmapManifest } from "../types.js";
 import { recordAt } from "../record-access.js";
 import { sceneMaterialCreationCpp } from "../runtime-construction.js";
 import type { ReachedGridMaterial } from "../grid-material.js";
@@ -1131,7 +1127,12 @@ function compileUpdateStorageBuffer(
     context.reachFeature("material:shader-storage", call);
     return {
         kind: "void",
-        cpp: storageBufferUpdateCpp(engineCpp, buffer.cpp, data.cpp, byteOffset),
+        cpp: storageBufferUpdateCpp(
+            engineCpp,
+            buffer.cpp,
+            data.cpp,
+            byteOffset,
+        ),
     };
 }
 
@@ -1190,10 +1191,13 @@ function compileSetShaderStorageBuffer(
         : `${context.intrinsicOptions.resolveShaderStorageBufferSlot(material, argumentAt(call, 1))}u`;
     return {
         kind: "void",
-        cpp:
-            `bbl::set_shader_storage_buffer${dynamic ? "_by_name" : ""}(` +
-            `${context.requireEngine(material, call)}, ` +
-            `${material.cpp}, ${slot}, ${buffer.cpp})`,
+        cpp: shaderStorageBufferCpp(
+            context.requireEngine(material, call),
+            material.cpp,
+            slot,
+            buffer.cpp,
+            dynamic,
+        ),
     };
 }
 
@@ -1333,7 +1337,12 @@ function compileSetShaderTexture(
     const engine = context.requireEngine(material, call);
     const dynamic = !material.shaderVariant || name.staticString === undefined;
     const slot = dynamic
-        ? `bbl::shader_texture_slot_by_name(${engine}, ${material.cpp}, ${name.cpp}, ${texture.csmReceiverTexture ? "true" : "false"})`
+        ? shaderTextureSlotByNameCpp(
+              engine,
+              material.cpp,
+              name.cpp,
+              texture.csmReceiverTexture === true,
+          )
         : `${context.intrinsicOptions.resolveShaderTextureSlot(material, argumentAt(call, 1))}u`;
     if (texture.kind === "render-texture") {
         context.expectSameEngine(material, texture, call);

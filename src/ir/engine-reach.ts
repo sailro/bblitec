@@ -30,6 +30,7 @@ import {
     type UiAuthoredMarkupNode,
 } from "../compiler/ui-authored-markup.js";
 import { linksThisContext } from "../compiler/host-ui.js";
+import { recordShadowCasterMaterial } from "../compiler/shadow-caster-material.js";
 import { linkNavigationInstallCpp } from "../compiler/window-events.js";
 import { RuntimeSearchParamsRequired } from "../compiler/search-params.js";
 import {
@@ -582,6 +583,8 @@ import {
 import {
     reachSceneShaderProgram,
     checkShaderExternalTextureCount,
+    checkShaderStorageBufferCount,
+    shaderStorageBufferDeclaration,
     checkShaderSamplerCount,
     reserveSamplerPair,
     shaderExternalTextureSlot,
@@ -8975,6 +8978,25 @@ function reachOnce(
                     },
                 };
             }
+            // A material's shadow caster: its composition recorded, as the
+            // entry compiler's `shadowCasterMaterialWrite` records it.
+            case "setShadowCasterMaterial": {
+                const [material, caster] = args;
+                if (
+                    material?.kind !== "material" ||
+                    caster?.kind !== "material"
+                )
+                    return refuse(
+                        call.node,
+                        "setShadowCasterMaterial takes materials the engine reach knows.",
+                    );
+                recordShadowCasterMaterial(
+                    sceneManifest,
+                    material.value,
+                    caster.value,
+                );
+                return undefined;
+            }
             case "createNodeMaterialBlockLoader": {
                 const selection = argument(call, 0);
                 const blocks = selection && unview(selection);
@@ -17017,18 +17039,15 @@ function reachOnce(
             }
             // An img's src: every source the store may select packaged, as
             // the entry compiler's `emitUiImageSource` packages them; the
-            // store sets the source the run selects.
-            if (
+            // store sets the source the run selects. A store whose sources
+            // generation cannot find is refused where it is spelled.
+            const sources =
                 expression.target.name === "src" &&
                 expression.operator === undefined &&
                 elementTypeTag(expression.target.object.type) === "img"
-            ) {
-                const sources =
-                    imageSources(expression.value) ??
-                    refuse(
-                        expression.value.node,
-                        "An img's src is a string generation knows, a choice of them, or a host element's dataset value no source writes, here.",
-                    );
+                    ? imageSources(expression.value)
+                    : undefined;
+            if (sources) {
                 for (const source of sources)
                     assetRegistry.registerImageSource(source);
                 const known = generationValue(expression.value);
@@ -17815,6 +17834,33 @@ function sceneShaderMaterial(
         externalTextures.length,
         fail,
     );
+    // Each storage buffer a `{ name, type }` declaration, as the entry
+    // compiler's `compileShaderStorageBuffers` checks it.
+    const storageList = knownList(known.storageBuffers ?? []);
+    if (!storageList)
+        return fail("createShaderMaterial's storageBuffers are a list.");
+    const storageBuffers = storageList.map((entry) => {
+        if (
+            !isKnownRecord(entry) ||
+            Object.keys(entry).some((key) => key !== "name" && key !== "type")
+        )
+            return fail(
+                "Shader storage-buffer declarations are { name, type } object literals.",
+            );
+        const { name, type } = entry;
+        if (typeof name !== "string" || typeof type !== "string")
+            return fail(
+                "Shader storage-buffer declaration requires name and type.",
+            );
+        return shaderStorageBufferDeclaration(
+            name,
+            type,
+            generatedNames,
+            fail,
+            fail,
+        );
+    });
+    checkShaderStorageBufferCount(storageBuffers.length, fail);
     const declaredDefines = known.defines ?? {};
     if (!isKnownRecord(declaredDefines))
         return fail("createShaderMaterial's defines are an object.");
@@ -17868,7 +17914,7 @@ function sceneShaderMaterial(
             samplers: samplerDeclarations.map(({ name }) => name),
             samplerDeclarations,
             ...(externalTextures.length > 0 ? { externalTextures } : {}),
-            storageBuffers: [],
+            storageBuffers,
             defines,
             needAlphaBlending,
             blendMode: blendMode === "additive" ? "additive" : "alpha",
@@ -17993,6 +18039,7 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
     "uniforms",
     "samplers",
     "externalTextures",
+    "storageBuffers",
     "defines",
     "needAlphaBlending",
     "blendMode",

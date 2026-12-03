@@ -9,6 +9,7 @@ import {
     DEFORMABLE_SHADOW_BOUNDS,
     ENGINE_OPERATIONS,
     shadowGeneratorEnabledCpp,
+    csmReceiverUpdateCpp,
 } from "../../engine-operations.js";
 import {
     recordShadowTaskCasters,
@@ -278,7 +279,9 @@ export function compileShadowIntrinsic(
                 initializer: CSM_STATIC_CACHE.cpp(
                     engine.cpp,
                     generator.cpp,
-                    CSM_STATIC_CACHE.options.map((name) => resolved[name] ?? ""),
+                    CSM_STATIC_CACHE.options.map(
+                        (name) => resolved[name] ?? "",
+                    ),
                 ),
             });
             if (context.options.workers)
@@ -319,10 +322,11 @@ export function compileShadowIntrinsic(
                 kind: "declaration",
                 type: "bbl::js::Callback<void()>",
                 name: disposer,
-                initializer:
-                    `bbl::on_csm_receiver_update(` +
-                    `${context.requireEngine(generator, call)}, ` +
-                    `${generator.cpp}, ${callback})`,
+                initializer: csmReceiverUpdateCpp(
+                    context.requireEngine(generator, call),
+                    generator.cpp,
+                    callback,
+                ),
             });
             return {
                 kind: "callback",

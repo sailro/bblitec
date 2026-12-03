@@ -12419,6 +12419,79 @@ void main();
     assert.equal(graph?.backFaceCulling, false);
     assert.ok(Array.isArray(graph?.blocks));
 });
+test("binds a shader material's storage buffers, CSM receiver texture and updates, and shadow caster", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createCsmDirectionalShadowGenerator, createDirectionalLight, createEngine, createSceneContext, createShaderMaterial, createStorageBuffer, getCsmReceiverTexture, onCsmReceiverUpdate, registerScene, setShaderStorageBuffer, setShaderTexture, setShadowCasterMaterial, startEngine, updateStorageBuffer, waitForGpuIdle } from "babylon-lite";
+const VERTEX = "@vertex fn main(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> { return vec4<f32>(position + trackFrames[0].xyz, 1.0); }";
+const FRAGMENT = "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const sun = createDirectionalLight([0, -1, 0], 1);
+    addToScene(scene, sun);
+    const shadows = createCsmDirectionalShadowGenerator(engine, sun, { mapSize: 512 });
+    sun.shadowGenerator = shadows;
+    const frames = new Float32Array(16);
+    const csm = new Float32Array(16);
+    const material = createShaderMaterial({
+        vertexSource: VERTEX,
+        fragmentSource: FRAGMENT,
+        attributes: ["position"],
+        uniforms: ["viewProjection"],
+        samplers: [{ name: "csmShadow", sampleType: "depth", viewDimension: "2d-array", comparison: true }],
+        storageBuffers: [{ name: "trackFrames", type: "array<vec4<f32>>" }, { name: "csmReceiver", type: "array<vec4<f32>>" }],
+    });
+    const caster = createShaderMaterial({ vertexSource: VERTEX, fragmentSource: FRAGMENT, attributes: ["position"], uniforms: ["viewProjection"], storageBuffers: [{ name: "trackFrames", type: "array<vec4<f32>>" }] });
+    setShaderTexture(material, "csmShadow", getCsmReceiverTexture(shadows));
+    const frameBuffer = createStorageBuffer(engine, new Uint8Array(frames.buffer), "frames");
+    const csmBuffer = createStorageBuffer(engine, new Uint8Array(csm.buffer), "csm");
+    setShaderStorageBuffer(material, "trackFrames", frameBuffer);
+    setShaderStorageBuffer(material, "csmReceiver", csmBuffer);
+    setShaderStorageBuffer(caster, "trackFrames", frameBuffer);
+    setShadowCasterMaterial(material, caster);
+    const stop = onCsmReceiverUpdate(shadows, (data) => {
+        csm.set(data);
+        updateStorageBuffer(engine, csmBuffer, new Uint8Array(csm.buffer));
+    });
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+    window.addEventListener("keydown", () => stop());
+    await waitForGpuIdle(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "shader-storage-csm.ts" },
+        ),
+    );
+    for (const pattern of [
+        /bbl::set_shader_storage_buffer_by_name\(/,
+        /bbl::set_shader_csm_texture\(/,
+        /bbl::shader_texture_slot_by_name\(.*"csmShadow"\), true\)/,
+        /bbl::set_shadow_caster_material\(/,
+        /bbl::on_csm_receiver_update\(/,
+    ])
+        assert.match(cpp, pattern);
+    assert.ok(manifest.features.includes("material:shader-storage"));
+    buildIrNative(
+        t,
+        "shader-storage-csm",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
 test("declares an engine a local declared empty is assigned once, its reads past the block declaring it through the stored engine", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, disposeEngine, disposeScene, registerScene, startEngine } from "babylon-lite";

@@ -23,6 +23,7 @@ import {
     CAMERA_DEFERRAL_REFUSAL,
     CAMERA_DEFERRALS,
     pointerPredicateCpp,
+    utilityLayerDisposalCpp,
 } from "../../engine-operations.js";
 import {
     BOUNDING_BOX_GIZMO,
@@ -566,15 +567,21 @@ export function compileGizmoIntrinsic(
             context.expectKind(layer, "utility-layer", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp:
-                    `bbl::dispose_utility_layer(` +
-                    `${context.requireEngine(layer, call)}, ${layer.cpp})`,
+                cpp: utilityLayerDisposalCpp(
+                    context.requireEngine(layer, call),
+                    layer.cpp,
+                ),
             };
         }
 
         case "createCameraGizmo":
         case "createLightGizmo": {
-            const shape = displayGizmo(context, call, importedName, (each) => each.factory);
+            const shape = displayGizmo(
+                context,
+                call,
+                importedName,
+                (each) => each.factory,
+            );
             context.expectArgumentCount(call, 2, 3);
             if (call.arguments[2])
                 context.fail(
@@ -597,7 +604,12 @@ export function compileGizmoIntrinsic(
 
         case "attachCameraGizmoToCamera":
         case "attachLightGizmoToLight": {
-            const shape = displayGizmo(context, call, importedName, (each) => each.attach);
+            const shape = displayGizmo(
+                context,
+                call,
+                importedName,
+                (each) => each.attach,
+            );
             context.expectArgumentCount(call, 2, 2);
             const gizmo = context.compileValue(argumentAt(call, 0));
             const target = context.compileValue(argumentAt(call, 1));

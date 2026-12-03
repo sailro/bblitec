@@ -733,8 +733,12 @@ export function uiElementWrite(store: UiElementStore): string | false {
     }
     // An img's src, its sources packaged: the source the run selects, as
     // the entry compiler's `emitUiImageSource` sets it.
-    if (name === "src" && store.imageSource)
-        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), store.imageSource.literal === undefined ? text() : stringLiteral(store.imageSource.literal))};`;
+    if (name === "src" && declaresTags(object, ["img"]))
+        return store.imageSource
+            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), store.imageSource.literal === undefined ? text() : stringLiteral(store.imageSource.literal))};`
+            : refused(
+                  "An img's src is a string generation knows, a choice of them, or a host element's dataset value no source writes, here.",
+              );
     if (name === "innerHTML" && store.authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, store.authored, text);
     if (name === "innerHTML" && store.lowered !== undefined)

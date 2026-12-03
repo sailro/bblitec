@@ -80,6 +80,7 @@ import {
     rectAreaLightDefaultIntensity,
 } from "./lowering/rect-area-light-lowerer.js";
 import { recordAt } from "./compiler/record-access.js";
+import { shadowCasterMaterialCpp } from "./compiler/shadow-caster-material.js";
 import { CHARACTER_CONTROLLER } from "./compiler/intrinsics/character-controller.js";
 import {
     audioEngineUnlockCpp,
@@ -5912,6 +5913,41 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
     );
 }
 
+/** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. Both pipelines spell it. */
+export function shaderTextureSlotByNameCpp(
+    engine: string,
+    material: string,
+    name: string,
+    csm: boolean,
+): string {
+    return `bbl::shader_texture_slot_by_name(${engine}, ${material}, ${name}, ${csm})`;
+}
+
+/** A shader material's storage buffer bound at its slot, or by its name (`byName`). Both pipelines spell it. */
+export function shaderStorageBufferCpp(
+    engine: string,
+    material: string,
+    slot: string,
+    buffer: string,
+    byName: boolean,
+): string {
+    return `bbl::set_shader_storage_buffer${byName ? "_by_name" : ""}(${engine}, ${material}, ${slot}, ${buffer})`;
+}
+
+/** `onCsmReceiverUpdate`: the receiver packer's subscription, its native disposer. Both pipelines spell it. */
+export function csmReceiverUpdateCpp(
+    engine: string,
+    generator: string,
+    callback: string,
+): string {
+    return `bbl::on_csm_receiver_update(${engine}, ${generator}, ${callback})`;
+}
+
+/** `disposeUtilityLayer`. Both pipelines spell it. */
+export function utilityLayerDisposalCpp(engine: string, layer: string): string {
+    return `bbl::dispose_utility_layer(${engine}, ${layer})`;
+}
+
 /** The meshes the pin's container walk finds under scene nodes (`getContainerMeshes({ entities })`), as both pipelines spell it. */
 export function nodeContainerMeshesCpp(engine: string, nodes: string): string {
     return `bbl::container_meshes(${engine}, ${nodes})`;
@@ -11123,7 +11159,84 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (engine, [material, name, texture]) =>
-            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", `bbl::shader_texture_slot_by_name(${engine}, material, ${name}, false)`, texture ?? "")}; }(${material})`,
+            `[&](const bbl::MaterialHandle material) { ${shaderStoredTextureCpp(engine, "material", shaderTextureSlotByNameCpp(engine, "material", name ?? "", false), texture ?? "")}; }(${material})`,
+        synchronous: true,
+    },
+    /**
+     * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`
+     * (`foldCsmReceiverTextures`): the generator's receiver depth array at
+     * the sampler's slot, as the entry compiler sets it.
+     */
+    "setShaderTexture(getCsmReceiverTexture)": {
+        features: ["material:shader"],
+        parameters: [
+            handle("material"),
+            { kind: "bag", spell: (name) => name.cpp },
+            handle("shadow-generator"),
+        ],
+        required: 3,
+        spell: (engine, [material, name, generator]) =>
+            `[&](const bbl::MaterialHandle material) { bbl::set_shader_csm_texture(${engine}, material, ${shaderTextureSlotByNameCpp(engine, "material", name ?? "", true)}, ${generator}); }(${material})`,
+        synchronous: true,
+    },
+    /** Its slot found by its name at run time (`shaderStorageBufferCpp`). */
+    setShaderStorageBuffer: {
+        features: ["material:shader", "material:shader-storage"],
+        parameters: [
+            handle("material"),
+            {
+                kind: "bag",
+                spell: (name) =>
+                    name.text?.() ??
+                    name.fail("Shader storage-buffer names require a string."),
+            },
+            handle("storage-buffer"),
+        ],
+        required: 3,
+        spell: (engine, [material, name, buffer]) =>
+            shaderStorageBufferCpp(
+                engine,
+                material ?? "",
+                name ?? "",
+                buffer ?? "",
+                true,
+            ),
+        synchronous: true,
+    },
+    /** The engine reach records the caster's composition (`recordShadowCasterMaterial`). */
+    setShadowCasterMaterial: {
+        features: [],
+        parameters: [handle("material"), handle("material")],
+        required: 2,
+        spell: (engine, [material, caster]) =>
+            shadowCasterMaterialCpp(engine, material ?? "", caster ?? ""),
+        synchronous: true,
+    },
+    /** The packer's data a fresh Float32Array the callback reads (`csmReceiverUpdateCpp`). */
+    onCsmReceiverUpdate: {
+        features: [],
+        parameters: [
+            handle("shadow-generator"),
+            {
+                kind: "event-callback",
+                event: "bbl::js::F32Array",
+                value: (data) => `bbl::ir::typed_value(${data})`,
+            },
+        ],
+        required: 2,
+        spell: (engine, [generator, callback]) =>
+            detachFunctionCpp(
+                `bbl::js::Callback<void()>(${csmReceiverUpdateCpp(engine, generator ?? "", callback ?? "")})`,
+            ),
+        value: true,
+        detach: true,
+        synchronous: true,
+    },
+    disposeUtilityLayer: {
+        features: [],
+        parameters: [handle("utility-layer")],
+        required: 1,
+        spell: (engine, [layer]) => utilityLayerDisposalCpp(engine, layer ?? ""),
         synchronous: true,
     },
     /** A `{ video }` record of a video, one identity per call (`EXTERNAL_TEXTURE.createCpp`). */
