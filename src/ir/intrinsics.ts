@@ -3897,6 +3897,21 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ["Error", errorConstructor("Error")],
     ["TypeError", errorConstructor("TypeError")],
     ["RangeError", errorConstructor("RangeError")],
+    [
+        "AggregateError",
+        (call, spelling) => {
+            const [errors, message, options] = plainArguments(
+                call,
+                spelling,
+                1,
+                3,
+            );
+            return {
+                cpp: `bbl::ir::make_aggregate_error(${spelling.convert(errors!, "value")}, ${message ? spelling.convert(message, "string") : "std::string()"}${options ? `, ${spelling.convert(options, "value")}` : ""})`,
+                held: "value",
+            };
+        },
+    ],
 ]);
 /**
  * The library globals a program reads as function values, each the row of
@@ -3939,12 +3954,14 @@ export const IR_ERROR_CLASSES: ReadonlyMap<string, string> = new Map([
 /** `value instanceof C` for the library's classes a program tests: `value` a `bbl::ir::Value`. */
 export const IR_GLOBAL_CLASSES: ReadonlyMap<string, (value: string) => string> =
     new Map([
-        ...[...IR_ERROR_CLASSES].map(
-            ([name, table]): [string, (value: string) => string] => [
-                name,
-                (value) => `bbl::ir::instance_of(${value}, ${table})`,
-            ],
-        ),
+        ...[
+            ...IR_ERROR_CLASSES,
+            // Not a base: `super()` spells a message-first error.
+            ["AggregateError", "bbl::ir::aggregate_error_class"] as const,
+        ].map(([name, table]): [string, (value: string) => string] => [
+            name,
+            (value) => `bbl::ir::instance_of(${value}, ${table})`,
+        ]),
         ["Array", (value) => `bbl::ir::is_array(${value})`],
         ...[
             ["Map", "bbl::ir::map_class"],

@@ -7,7 +7,10 @@ import type { IntrinsicCallContext } from "./context.js";
 import { ApplicationRealmRequired } from "../worker-modules.js";
 import { sharedPinnedContext } from "../../lowering/context.js";
 import { lowerGpuFrameTimer } from "../../lowering/gpu-frame-timer.js";
-import { gpuTaskTimingStateCpp } from "../../engine-operations.js";
+import {
+    gpuTaskTimingStateCpp,
+    renderTaskGpuTimingSupportedCpp,
+} from "../../engine-operations.js";
 
 export interface GpuTaskTimingIntrinsicContext
     extends
@@ -141,9 +144,7 @@ export function compileGpuTaskTimingIntrinsic(
     );
     const state = gpuTaskTimingStateCpp(pinned.cpp);
     if (name === "isRenderTaskGpuTimingSupported")
-        return booleanValue(
-            `bbl::is_render_task_gpu_timing_supported(${state})`,
-        );
+        return booleanValue(renderTaskGpuTimingSupportedCpp(state));
     let enabled: Value | undefined;
     if (setting) {
         enabled = context.compileValue(argumentAt(call, 1));

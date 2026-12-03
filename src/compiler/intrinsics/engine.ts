@@ -4,6 +4,7 @@ import {
     frameGraphTaskFeatures,
     geometryRendererTaskCpp,
     gpuIdleCpp,
+    gpuResourceRetirementsCpp,
     OVERLAY_SCENE_FEATURES,
     overlayTargetsCpp,
     postProcessCompositeCpp,
@@ -468,7 +469,7 @@ export function compileEngineIntrinsic(
                 cpp:
                     importedName === "waitForGpuIdle"
                         ? gpuIdleCpp(engine.cpp)
-                        : `bbl::wait_for_gpu_resource_retirements(bbl::pal::gpu_retirement_state(${engine.cpp}))`,
+                        : gpuResourceRetirementsCpp(engine.cpp),
                 promiseType: "bbl::js::PromiseVoid",
                 promiseResult: { kind: "void", cpp: "" },
             };

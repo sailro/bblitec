@@ -416,6 +416,25 @@ export function gpuIdleCpp(ownedEngine: string): string {
     return `bbl::pal::submitted_gpu_work(${ownedEngine}.offscreen_run)`;
 }
 
+/** `waitForGpuResourceRetirements`' promise of a realm-owned engine's retired resources. */
+export function gpuResourceRetirementsCpp(ownedEngine: string): string {
+    return `bbl::wait_for_gpu_resource_retirements(bbl::pal::gpu_retirement_state(${ownedEngine}))`;
+}
+
+/** `setShadowGeneratorEnabled(generator, enabled)`. */
+export function shadowGeneratorEnabledCpp(
+    engine: string,
+    generator: string,
+    enabled: string,
+): string {
+    return `bbl::upstream::set_shadow_generator_enabled(${engine}, ${generator}, ${enabled})`;
+}
+
+/** `markMeshRenderableDirty(mesh)`. */
+export function meshRenderableDirtyCpp(engine: string, mesh: string): string {
+    return `bbl::mark_mesh_renderable_dirty(${engine}, ${mesh})`;
+}
+
 /** `PhysicsConstraintOptions`' anchor vectors: the pin's name and the native field. */
 export const PHYSICS_CONSTRAINT_VECTORS = [
     ["pivotA", "pivot_a"],
@@ -3750,6 +3769,11 @@ export function gpuTaskTimingStateCpp(engine: string): string {
     return `bbl::pal::gpu_task_timing_state(${engine})`;
 }
 
+/** `isRenderTaskGpuTimingSupported` on an engine's timing state. */
+export function renderTaskGpuTimingSupportedCpp(state: string): string {
+    return `bbl::is_render_task_gpu_timing_supported(${state})`;
+}
+
 /** A render task's targets (`task.config.rt`, `.rst`), the native struct both pipelines read. */
 export function renderTaskTargetsCpp(engine: string, task: string): string {
     return `bbl::render_task_targets(${engine}, ${task})`;
@@ -5984,6 +6008,15 @@ export const ENGINE_OPERATIONS = operations({
      * (`bbl::ir::render_task_gpu_timings`): one object per snapshot, as the
      * pin hands its published one at every read.
      */
+    isRenderTaskGpuTimingSupported: {
+        features: ["backend:sdl", "engine:gpu-task-timing"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::ir::Value(${renderTaskGpuTimingSupportedCpp(gpuTaskTimingStateCpp(engine ?? ""))})`,
+        value: true,
+        synchronous: true,
+    },
     getRenderTaskGpuTimings: {
         features: ["backend:sdl", "engine:gpu-task-timing"],
         parameters: [handle("engine")],
@@ -8871,6 +8904,38 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::ir::promise_void(${gpuIdleCpp(engine ?? "")})`,
         value: true,
         synchronous: false,
+    },
+    waitForGpuResourceRetirements: {
+        features: ["engine:gpu-retirement"],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: (_engine, [engine]) =>
+            `bbl::ir::promise_void(${gpuResourceRetirementsCpp(engine ?? "")})`,
+        value: true,
+        synchronous: false,
+    },
+    setShadowGeneratorEnabled: {
+        features: ["shadow:pcf"],
+        parameters: [
+            handle("shadow-generator"),
+            {
+                kind: "bag",
+                spell: (enabled) =>
+                    enabled.boolean?.() ??
+                    enabled.fail("A shadow generator's switch is a boolean here."),
+            },
+        ],
+        required: 2,
+        spell: (engine, [generator, enabled]) =>
+            shadowGeneratorEnabledCpp(engine, generator ?? "", enabled ?? ""),
+        synchronous: true,
+    },
+    markMeshRenderableDirty: {
+        features: ["renderer:scene"],
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) => meshRenderableDirtyCpp(engine, mesh ?? ""),
+        synchronous: true,
     },
     /**
      * `loadSplat(scene, url)`: the cloud at the packaged path the engine

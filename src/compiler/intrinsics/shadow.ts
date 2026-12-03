@@ -8,6 +8,7 @@ import {
     CSM_STATIC_CACHE,
     DEFORMABLE_SHADOW_BOUNDS,
     ENGINE_OPERATIONS,
+    shadowGeneratorEnabledCpp,
 } from "../../engine-operations.js";
 import {
     recordShadowTaskCasters,
@@ -183,7 +184,11 @@ export function compileShadowIntrinsic(
             context.reachFeature("shadow:pcf", call);
             return {
                 kind: "void",
-                cpp: `bbl::upstream::set_shadow_generator_enabled(${context.requireEngine(generator, call)}, ${generator.cpp}, ${context.compileBoolean(argumentAt(call, 1))})`,
+                cpp: shadowGeneratorEnabledCpp(
+                    context.requireEngine(generator, call),
+                    generator.cpp,
+                    context.compileBoolean(argumentAt(call, 1)),
+                ),
             };
         }
         case "createPcfSpotlightShadowGenerator":

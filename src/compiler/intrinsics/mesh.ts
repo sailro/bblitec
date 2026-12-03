@@ -31,6 +31,7 @@ import {
     TUBE,
     VEC3_MATH,
     NORMALIZE_VEC3,
+    meshRenderableDirtyCpp,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -1732,7 +1733,7 @@ function compileMarkMeshRenderableDirty(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "void",
-        cpp: `bbl::mark_mesh_renderable_dirty(${context.requireEngine(mesh, call)}, ${mesh.cpp})`,
+        cpp: meshRenderableDirtyCpp(context.requireEngine(mesh, call), mesh.cpp),
     };
 }
 

@@ -741,24 +741,27 @@ struct MethodCache {
 inline const Class error_class{"Error", nullptr, {}, {}, nullptr, {}};
 inline const Class type_error_class{"TypeError", &error_class, {}, {}, nullptr, {}};
 inline const Class range_error_class{"RangeError", &error_class, {}, {}, nullptr, {}};
+inline const Class aggregate_error_class{"AggregateError", &error_class, {}, {}, nullptr, {}};
 
 /** `new Error(message)` and its subclasses: own `message` and `name`, neither enumerable. */
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message) {
-    const Class& cls = name == "TypeError"    ? type_error_class
-                       : name == "RangeError" ? range_error_class
-                                              : error_class;
+    const Class& cls = name == "TypeError"        ? type_error_class
+                       : name == "RangeError"     ? range_error_class
+                       : name == "AggregateError" ? aggregate_error_class
+                                                  : error_class;
     const Shape& shape = Shape::root(&cls).with("message", false);
     return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{Value(std::move(message))}));
 }
 
 namespace detail {
 /**
- * The library error class (Error, TypeError, RangeError) an object's class
+ * The library error class (Error, TypeError, RangeError, AggregateError) an object's class
  * is or extends, the nearest: an error's `name` is its prototype's.
  */
 [[nodiscard]] inline const Class* library_error_class(const Class* cls) {
     for (; cls; cls = cls->base)
-        if (cls == &error_class || cls == &type_error_class || cls == &range_error_class)
+        if (cls == &error_class || cls == &type_error_class || cls == &range_error_class ||
+            cls == &aggregate_error_class)
             return cls;
     return nullptr;
 }
@@ -3245,6 +3248,23 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
             add(element(iterable, static_cast<double>(index)));
     }
     return Value(std::move(values));
+}
+
+/**
+ * `new AggregateError(errors, message, options)`: an error with its own
+ * `message` and `cause` as `make_error` gives, then its own non-enumerable
+ * `errors`, the array of what the iterable yields.
+ */
+[[nodiscard]] inline Value make_aggregate_error(const Value& errors, std::string message,
+                                                const Value& options = Value()) {
+    Value error = make_error("AggregateError", std::move(message), options);
+    if (!detail::iterable(errors))
+        throw js::NamedError("TypeError", type_of(errors) + " is not iterable");
+    Value list = array_from(errors);
+    Object& target = **error.get_if<ObjectRef>();
+    target.shape = &target.shape->with("errors", false);
+    target.slots.push_back(std::move(list));
+    return error;
 }
 namespace detail {
 inline Value construct_map(Array<Value> arguments) { return make_map(argument(arguments, 0)); }
