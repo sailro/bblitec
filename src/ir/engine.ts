@@ -3315,6 +3315,8 @@ function foldModuleRelativeAssets(
                           right: name,
                       };
             }
+            const urls = moduleAssetUrls.get(program) ?? new Set<string>();
+            moduleAssetUrls.set(program, urls.add(folded));
             return {
                 node: expression.node,
                 type: expression.type,
@@ -3322,6 +3324,19 @@ function foldModuleRelativeAssets(
                 value: folded,
             };
         });
+}
+
+/** The URLs the module-relative asset helper's calls name, by program (`foldModuleRelativeAssets`). */
+const moduleAssetUrls = new WeakMap<IrProgram, Set<string>>();
+
+/**
+ * The URLs the program's calls of the module-relative asset helper name
+ * (`demoAssetUrl("./brdf.png", import.meta.url)`): the packaged files a
+ * URL generation knows nothing of may select, as the entry compiler's
+ * `staticAssetUrlCandidates`.
+ */
+export function moduleRelativeAssetUrls(program: IrProgram): readonly string[] {
+    return [...(moduleAssetUrls.get(program) ?? [])].sort();
 }
 
 /**

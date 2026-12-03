@@ -7,6 +7,7 @@ import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor
 import { navMeshBuildArm } from "../navigation-shapes.js";
 import { resolve as resolvePath } from "node:path";
 import ts from "typescript";
+import { imageCodecForFileName } from "../image-codec-manifest.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { parseHtmlFragments } from "../host-page-parser.js";
 import { uiSelectorId } from "../ui-selector.js";
@@ -336,6 +337,7 @@ import {
     literalOf,
     isReadOnlyLiteral,
     localInitializer,
+    moduleRelativeAssetUrls,
     iteratedList,
     loopIterable,
     unchangedField,
@@ -10358,11 +10360,27 @@ function reachOnce(
             }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
-                const load = environmentLoad(
-                    assetRegistry,
-                    url,
-                    environmentOptions(argument(call, 2), call.node),
+                // A brdfUrl only the run knows (a worker's message's): one
+                // of the packaged files it may select (`selectedUrls`), else
+                // of those the module-relative asset helper names
+                // (`moduleRelativeAssetUrls`), looked up at run time, as the
+                // entry compiler's `compileDynamicPackagedAsset`.
+                const options = argument(call, 2);
+                const brdf = options && finalObjectField(options, "brdfUrl");
+                const brdfUrls =
+                    brdf && typeof generationValue(brdf) !== "string"
+                        ? (selectedUrls(brdf) ??
+                          moduleRelativeAssetUrls(program).filter(
+                              (each) =>
+                                  imageCodecForFileName(each) !== undefined,
+                          ))
+                        : undefined;
+                const known = environmentOptions(
+                    options,
+                    call.node,
+                    brdfUrls !== undefined,
                 );
+                const load = environmentLoad(assetRegistry, url, known);
                 for (const feature of load.features)
                     reachFeature(feature, call.node);
                 if (load.hasEnvironmentSkybox)
@@ -10371,6 +10389,48 @@ function reachOnce(
                         call.node,
                         ENVIRONMENT_ROTATION.laterSkyboxRefusal,
                     );
+                if (brdfUrls) {
+                    if (brdfUrls.length === 0)
+                        refuse(
+                            brdf!.node,
+                            "loadEnvironment's brdfUrl selects no packaged file here.",
+                        );
+                    const table = packagedAssetTableCpp(
+                        brdfUrls.map((each) => ({
+                            key: each,
+                            output: assetRegistry.registerAsset(
+                                packagedModuleUrl(each),
+                                "texture",
+                            ).output,
+                        })),
+                        stringLiteral,
+                    );
+                    preparedCalls.set(call, (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const selected =
+                            at(2).field?.("brdfUrl")?.text?.() ??
+                            refuse(
+                                call.node,
+                                "loadEnvironment's brdfUrl is a string here.",
+                            );
+                        return reached.spell(engine, [
+                            at(0).cpp,
+                            environmentLoad(assetRegistry, url, {
+                                ...known,
+                                brdfPathCpp: packagedAssetLookupCpp(
+                                    table,
+                                    selected,
+                                ),
+                            }).initializer,
+                        ]);
+                    });
+                    return {
+                        kind: "environment",
+                        source: load.environmentAsset.source,
+                        call,
+                        initializer: load.initializer,
+                    };
+                }
                 prepared.set(value, load.initializer);
                 return {
                     kind: "environment",
@@ -20637,6 +20697,27 @@ function generationJson(
     return record;
 }
 
+/**
+ * What generation knows of an object literal's fields but `omitted`,
+ * which only the run knows: unknown where it is no literal or generation
+ * knows no other field.
+ */
+function knownFieldsBut(
+    value: IrExpression,
+    omitted: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const fields = objectFields(value);
+    if (!fields) return UNKNOWN_AT_GENERATION;
+    const known: { [key: string]: GenerationValue } = {};
+    for (const [name, field] of fields) {
+        if (name === omitted) continue;
+        const each = generationValue(field);
+        if (each === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+        known[name] = each;
+    }
+    return known;
+}
+
 function isKnownRecord(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): value is { readonly [key: string]: GenerationValue } {
@@ -20732,9 +20813,13 @@ function ddsEnvironmentBrdfUrl(
 function environmentOptions(
     value: IrExpression | undefined,
     site: ts.Node,
+    /** Whether its brdfUrl is the run's, looked up among packaged files. */
+    runtimeBrdf = false,
 ): EnvironmentLoadOptions {
     if (!value) return NO_ENVIRONMENT_OPTIONS;
-    const known = generationValue(value);
+    const known = runtimeBrdf
+        ? knownFieldsBut(value, "brdfUrl")
+        : generationValue(value);
     if (!isKnownRecord(known))
         return refuse(
             value.node,
