@@ -27,6 +27,8 @@ interface LoweredLibraryFunction {
     readonly entry: (typeof LOWERED_LIBRARIES)[number];
     readonly model: PinnedRecordModel;
     readonly parameters: readonly RecordShape[];
+    /** How many leading parameters a call must pass: those of no default nor `?`. */
+    readonly required: number;
     readonly result: RecordShape;
     readonly native: string;
 }
@@ -41,11 +43,10 @@ function loweredLibraryFunction(
             library.roots.has(name),
         );
         const model = entry?.library.model(sharedPinnedContext());
-        const shape =
+        const declaration =
             entry &&
-            model?.functionShape(
-                model.functionDeclaration(entry.library.roots.get(name)!, name),
-            );
+            model?.functionDeclaration(entry.library.roots.get(name)!, name);
+        const shape = declaration && model?.functionShape(declaration);
         functions.set(
             name,
             entry && model && shape?.kind === "function"
@@ -53,6 +54,10 @@ function loweredLibraryFunction(
                       entry,
                       model,
                       parameters: shape.parameters,
+                      required: declaration!.parameters.filter(
+                          (parameter) =>
+                              !parameter.questionToken && !parameter.initializer,
+                      ).length,
                       result: shape.result,
                       native: `bbl::${cppIdentifier(snakeCase(name))}`,
                   }
@@ -107,8 +112,7 @@ export function loweredLibraryOperation(
             (kind): EngineArgument =>
                 kind ? { kind: "handle", handle: kind } : { kind: "bag", spell: () => "" },
         ),
-        required: fn.parameters.filter((shape) => shape.kind !== "optional")
-            .length,
+        required: fn.required,
         spell: () => "",
         spellOperands: loweredLibraryCall(fn),
         ...(handle && !promised ? { result: handle } : {}),
@@ -198,7 +202,7 @@ function argumentCpp(
             operand.lanes?.(arity) ??
             operand.fail(`A library argument of ${arity} numbers is not held as a tuple here.`)
         ).join(", ")}}`;
-    const scalar = valueCpp(value, operand);
+    const scalar = valueCpp(fn.model, value, operand);
     return (
         scalar ??
         operand.fail(
@@ -305,7 +309,7 @@ export function loweredRecordWrite(
     if (!held) return undefined;
     const { model, record } = held;
     const member = model.record(record).members().get(name);
-    const stored = member && valueCpp(present(member.shape), value);
+    const stored = member && valueCpp(model, present(member.shape), value);
     return stored
         ? `${model.memberWrite(`(${owner})`, record, name, stored)};`
         : value.fail(`A store to ${record}.${name} is not spelled yet.`);
@@ -333,15 +337,42 @@ export function loweredNodeRotationWrite(
         : undefined;
 }
 
+/** The primitive kinds a dynamic value's arm tests, by record shape. */
+const PRIMITIVE_ARMS = {
+    number: "double",
+    string: "std::string",
+    boolean: "bool",
+} as const;
+
 /**
  * A number, boolean, string or AbortSignal operand in its native form
- * (`abort_signal_of`); undefined for another shape.
+ * (`abort_signal_of`), or a union of primitives in the arm the value
+ * holds (`renderScale: number | "auto"`); undefined for another shape.
  */
 function valueCpp(
+    model: PinnedRecordModel,
     shape: RecordShape,
     field: SpelledField,
 ): string | undefined {
     switch (shape.kind) {
+        case "variant": {
+            const arms = shape.members.map((member) => member.kind);
+            if (
+                !arms.every((arm) => Object.hasOwn(PRIMITIVE_ARMS, arm)) ||
+                !field.boxed
+            )
+                return undefined;
+            const type = model.cppType(shape);
+            const tested = arms as (keyof typeof PRIMITIVE_ARMS)[];
+            const last = tested.at(-1)!;
+            return `[&](const bbl::ir::Value& value) { return ${tested
+                .slice(0, -1)
+                .map(
+                    (arm) =>
+                        `value.is<${PRIMITIVE_ARMS[arm]}>() ? ${type}(${valueCpp(model, { kind: arm }, { cpp: "value", fail: field.fail })}) : `,
+                )
+                .join("")}${type}(${valueCpp(model, { kind: last }, { cpp: "value", fail: field.fail })}); }(${field.boxed()})`;
+        }
         case "record":
             return shape.name === "AbortSignal"
                 ? `bbl::ir::abort_signal_of(${field.boxed?.() ?? field.cpp})`
@@ -372,7 +403,7 @@ function optionsCpp(
     // `absent`: a property the run may leave nullish, read at run time.
     const store = (name: string, field: SpelledField, absent: boolean): string => {
         const member = members.get(name);
-        const value = member && valueCpp(present(member.shape), field);
+        const value = member && valueCpp(model, present(member.shape), field);
         if (!value)
             return bag.fail(`${record}.${name} is not an option the IR spells yet.`);
         const write = `${model.memberWrite("options", record, name, value)};`;

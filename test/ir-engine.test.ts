@@ -11861,6 +11861,43 @@ void main();
     );
 });
 
+test("assigns an options record's members to a lowered library record, a union member in the arm the run holds", () => {
+    const { cpp } = compileIrSource(
+        `import { attachGaussianSplatStream, createArcRotateCamera, createEngine, createSceneContext, enableGaussianPointSplatting, loadGaussianSplatStream, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const stream = await loadGaussianSplatStream(engine, "https://example.com/stream/meta.json");
+    attachGaussianSplatStream(scene, stream);
+    const points = enableGaussianPointSplatting(scene, stream, { colorRenderMode: false });
+    const scale = location.search === "?auto" ? ("auto" as const) : 2;
+    const options = { pointScale: 1.5, renderScale: scale, occlusionCulling: true };
+    Object.assign(points, options);
+    console.log(points.progress?.accumulatedSamples);
+    await registerScene(scene);
+    await startEngine(engine);
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "library-assign.ts" },
+        ),
+    );
+    for (const pattern of [
+        /bbl::enable_gaussian_point_splatting\(l\d+_scene\.state, l\d+_stream, \[&\]\(\) \{ bbl::GaussianPointSplattingOptions options\{\}; options\.color_render_mode = false; return options; \}\(\)\)/,
+        /\(l\d+_points\)->point_scale = [^;]*"pointScale"[^;]*; \(l\d+_points\)->render_scale = \[&\]\(const bbl::ir::Value& value\) \{ return value\.is<double>\(\) \? std::variant<double, std::string>\(bbl::ir::to_number\(value\)\) : std::variant<double, std::string>\(bbl::ir::to_string\(value\)\); \}/,
+        /bbl::ir::nullable_engine\(bbl::library::nullable_handle\(\(l\d+_points\)->get_progress\(\)\)\)/,
+    ])
+        assert.match(cpp, pattern);
+});
+
 test("calls a lowered library's functions, its options filled from a literal, and reads and writes its records' members", () => {
     const { cpp, manifest } = compileIrSource(
         `import { attachGaussianSplatStream, createArcRotateCamera, createEngine, createSceneContext, loadGaussianSplatStream, onBeforeRender, registerScene, startEngine } from "babylon-lite";

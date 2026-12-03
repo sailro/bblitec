@@ -5781,6 +5781,8 @@ class ProgramEmitter {
                           )
                         : undefined;
                 if (beforeRender) return beforeRender;
+                const assigned = this.engineObjectAssign(expression, scope);
+                if (assigned) return assigned;
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver &&
@@ -5791,6 +5793,63 @@ class ProgramEmitter {
                 );
             }
         }
+    }
+
+    /**
+     * `Object.assign(object, options)` on an engine object: each of the
+     * options' properties stored on it in order, as its own store would
+     * (`EngineEmission.write`), the options an object literal or a local
+     * record of one shape; the object, boxed. Undefined for another call.
+     */
+    private engineObjectAssign(
+        expression: IrExpression & { kind: "call" },
+        scope: Scope,
+    ): Spelled | undefined {
+        const [target, source, ...rest] = expression.arguments;
+        if (
+            expression.callee.kind !== "intrinsic" ||
+            expression.callee.name !== "Object.assign" ||
+            !target ||
+            target.spread ||
+            !this.engineTypeOf(target.value)
+        )
+            return undefined;
+        const node = expression.node;
+        if (!source || source.spread || rest.length > 0)
+            return refuse(
+                node,
+                "Object.assign on an engine object takes one options record here.",
+            );
+        // The object is read at each store.
+        if (hasEffects(target.value, this.accessorsDefined))
+            return refuse(
+                node,
+                "Object.assign on an engine object whose read runs code is not spelled yet.",
+            );
+        const object = this.engineOperand(target.value, scope);
+        const options = this.engineOperand(source.value, scope);
+        const fields = objectFields(source.value);
+        const names = fields ? [...fields.keys()] : options.record?.names;
+        const field = options.field ?? options.record?.field;
+        if (!names || !field)
+            return refuse(
+                node,
+                "Object.assign on an engine object of other than an object literal or a record of one shape is not spelled yet.",
+            );
+        const engine = this.engine(node, scope);
+        const stores = names.map((name) =>
+            engine.write(
+                object,
+                name,
+                field(name) ??
+                    refuse(node, `Object.assign's ${name} is not read here.`),
+                expression,
+            ),
+        );
+        return {
+            cpp: `[&]() -> bbl::ir::Value { ${stores.join(" ")} return ${this.boxed({ cpp: object.cpp, held: `handle:${this.engineTypeOf(target.value)!}` }, node)}; }()`,
+            held: "value",
+        };
     }
 
     /**
