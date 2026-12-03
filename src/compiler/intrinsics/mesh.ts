@@ -34,6 +34,7 @@ import {
     meshRenderableDirtyCpp,
     quaternionTupleCpp,
     meshGeometryResizeCpp,
+    lookDirectionQuatCpp,
 } from "../../engine-operations.js";
 import {
     EmissionSet,
@@ -350,7 +351,10 @@ function csgSource(
                     option: (name) => {
                         const property = context.objectProperty(options, name);
                         return property
-                            ? staticNumberValue(context, context.unwrap(property))
+                            ? staticNumberValue(
+                                  context,
+                                  context.unwrap(property),
+                              )
                             : "absent";
                     },
                 }
@@ -589,7 +593,7 @@ function compileQuatFromLookDirectionRH(
         kind: "declaration",
         type: "const auto",
         name: temporary,
-        initializer: `bbl::upstream::quat_from_look_direction_rh(${forward}, ${up})`,
+        initializer: lookDirectionQuatCpp(forward, up),
     });
     return quatRecord(temporary);
 }
@@ -1740,7 +1744,10 @@ function compileMarkMeshRenderableDirty(
     context.reachFeature("renderer:scene", call);
     return {
         kind: "void",
-        cpp: meshRenderableDirtyCpp(context.requireEngine(mesh, call), mesh.cpp),
+        cpp: meshRenderableDirtyCpp(
+            context.requireEngine(mesh, call),
+            mesh.cpp,
+        ),
     };
 }
 

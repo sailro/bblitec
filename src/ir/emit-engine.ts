@@ -1,6 +1,7 @@
 import ts from "typescript";
 import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
 import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
+import { pinnedMatrix } from "../compiler/data-types.js";
 import {
     MESH_PRIMITIVE_FEATURES_REFUSAL,
     MESH_PRIMITIVE_OPTIONS,
@@ -2359,6 +2360,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.${cameraVector}.${component}`,
                     primitive: "number",
                 };
+            // A light's position or direction lane, its record's, as the
+            // entry compiler reads it.
+            if (
+                object.handle === "light" &&
+                (vector === "position" || vector === "direction") &&
+                lightVectorAxis(component) !== undefined
+            )
+                return {
+                    cpp: `static_cast<double>(${recordAt(`${options.engine}.lights`, object.cpp)}.${vector}.${component})`,
+                    primitive: "number",
+                };
             if (
                 object.handle === "text-layer" &&
                 vector === "positionPx" &&
@@ -2702,6 +2714,28 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spellArgument({ kind: "number", precision }, arg, vector),
                 );
             };
+            // A light's position or direction whole, through the setter
+            // the entry compiler's `compileLightVectorSet` calls.
+            const light =
+                object.handle === "light"
+                    ? lightKind(object.expression)
+                    : undefined;
+            const lightVector =
+                light &&
+                lightSetter(
+                    { kind: "light", cpp: object.cpp, lightKind: light },
+                    vector,
+                    "vector",
+                );
+            if (lightVector)
+                return [
+                    lightSetterCpp(
+                        lightVector,
+                        options.engine,
+                        object.cpp,
+                        `bbl::Vec3{${components(3, "float").join(", ")}}`,
+                    ),
+                ];
             // A camera's vector, a component at a time through its
             // generated setter, as the entry compiler's `writeVec3Lanes`;
             // the arguments run before any write.
@@ -3264,10 +3298,15 @@ function spellArgument(
             );
         case "typed-array":
             // A typed array of another class, or a list, which an
-            // `ArrayLike` parameter of the pin also takes, is not spelled.
+            // `ArrayLike` parameter of the pin also takes, is not spelled;
+            // the pin's `Mat4` is its F32 storage (`pinnedMatrix`).
             if (
                 operand.expression.type.symbol?.getName() !==
-                TYPED_ARRAY_ELEMENTS[parameter.element].pinned
+                    TYPED_ARRAY_ELEMENTS[parameter.element].pinned &&
+                !(
+                    parameter.element === "f32" &&
+                    pinnedMatrix(operand.expression.type)
+                )
             )
                 return refuse(
                     node,
@@ -3622,6 +3661,10 @@ function runtimeLanes(
     const elements = operand.elements?.();
     if (elements)
         return elements.length === count ? elements.map(number) : undefined;
+    // A copy of a value naming no field of its own (`{ ...position }`):
+    // the value's lanes, read as the copy reads them.
+    if (operand.copied && operand.copied.names.length === 0)
+        return runtimeLanes(operand.copied.source(), count, names, operation);
     const type = operand.expression.type;
     if (names && operand.field) {
         const fields = names.map((name) => operand.field!(name));

@@ -7,6 +7,7 @@ import {
     GEOSPATIAL_CAMERA,
     ORTHOGRAPHIC_PLANES,
     orthographicBoundsCpp,
+    bankedFreeCameraCpp,
 } from "../../engine-operations.js";
 import { EmissionSet, writable } from "../emission-transaction.js";
 import type { LoweringServices } from "../lowering-services.js";
@@ -271,12 +272,14 @@ export function compileCameraIntrinsic(
             context.reachFeature("camera:free", call);
             return {
                 kind: "camera",
-                cpp:
-                    `bbl::create_banked_free_camera(` +
-                    `${engine}, ` +
-                    `${context.compileVec3(argumentAt(call, 0), "double")}, ` +
-                    `${context.compileVec3(argumentAt(call, 1), "double")}, ` +
-                    `${call.arguments[2] ? context.compileVec3(argumentAt(call, 2), "double") : "bbl::Vec3d{0.0, 1.0, 0.0}"})`,
+                cpp: bankedFreeCameraCpp(
+                    engine,
+                    context.compileVec3(argumentAt(call, 0), "double"),
+                    context.compileVec3(argumentAt(call, 1), "double"),
+                    call.arguments[2]
+                        ? context.compileVec3(argumentAt(call, 2), "double")
+                        : undefined,
+                ),
                 engineCpp: engine,
                 cameraKind: "free",
             };

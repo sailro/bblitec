@@ -299,6 +299,9 @@ const RECORD_EVENTS = {
         members: KEYBOARD_EVENT_MEMBERS,
     },
     touch: { cpp: "bbl::PlatformTouchEvent", members: TOUCH_EVENT_MEMBERS },
+    // A GamepadEvent's gamepad, the snapshot `navigator.getGamepads()`
+    // makes (`gamepad_value`), over the engine the record takes.
+    gamepad: { cpp: "bbl::PlatformGamepadEvent", members: new Map() },
 } as const;
 
 /** The event families whose listeners and predicates a record serves. */
@@ -358,6 +361,7 @@ export function eventRecordCpp(
     use: EventParameterUse,
     reader: string,
     refuse: (message: string) => never,
+    engine?: string,
 ): string {
     const event = `const ${recordEventCpp(family)}`;
     // A Touch is a record of its numbers: a read of another member refuses.
@@ -373,7 +377,10 @@ export function eventRecordCpp(
             // interface's `instanceof` tests (`dom_instance_target`).
             if (name === "target")
                 return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
-            const member = RECORD_EVENTS[family].members.get(name);
+            if (family === "gamepad" && name === "gamepad")
+                return "bbl::ir::gamepad_value(*engine, event.gamepad)";
+            const member: PlatformEventMember | undefined =
+                RECORD_EVENTS[family].members.get(name);
             return member
                 ? recordFieldCpp(member)
                 : refuse(
@@ -392,5 +399,10 @@ export function eventRecordCpp(
     const names = [...use.members, ...use.methods].map((name) =>
         stringLiteral(name),
     );
-    return `[](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); }`;
+    // A gamepad record reads the platform's state through the engine.
+    const capture =
+        family === "gamepad"
+            ? `engine = &(${engine ?? refuse(`${reader} reads a gamepad without an engine.`)})`
+            : "";
+    return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); }`;
 }

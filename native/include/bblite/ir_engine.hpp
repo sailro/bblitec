@@ -476,4 +476,36 @@ inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, 
                                            PluginUniformWriter{std::move(plugin)}));
 }
 
+#if BBLITE_HAS_GAMEPAD
+/**
+ * A gamepad as the program reads it (`navigator.getGamepads()`'s, a
+ * GamepadEvent's `gamepad`): a snapshot of its index, connection, mapping,
+ * axes, and buttons, each its `pressed` and `value`, as the platform
+ * answers them now. The engine reach refuses a read of another member.
+ */
+[[nodiscard]] inline Value gamepad_value(Engine& engine, GamepadHandle gamepad) {
+    static const Shape& pad = Shape::literal({"index", "connected", "mapping", "axes", "buttons"});
+    static const Shape& button = Shape::literal({"pressed", "value"});
+    Array<Value> axes;
+    for (const double axis : gamepad_axes(engine, gamepad))
+        axes.push_back(Value(axis));
+    Array<Value> buttons;
+    for (const GamepadButtonHandle each : gamepad_buttons(engine, gamepad))
+        buttons.push_back(make_object(button, {Value(gamepad_button_pressed(engine, each)),
+                                               Value(gamepad_button_value(engine, each))}));
+    return make_object(pad, {Value(gamepad_index(engine, gamepad)),
+                             Value(gamepad_connected(engine, gamepad)),
+                             Value(gamepad_mapping(engine, gamepad)), Value(std::move(axes)),
+                             Value(std::move(buttons))});
+}
+
+/** `navigator.getGamepads()`: each slot's gamepad (`gamepad_value`), or null. */
+[[nodiscard]] inline Value gamepads_value(Engine& engine) {
+    Array<Value> pads;
+    for (const auto& slot : platform_gamepads(engine))
+        pads.push_back(slot.has_value() ? gamepad_value(engine, *slot) : Value(Null{}));
+    return Value(std::move(pads));
+}
+#endif
+
 } // namespace bbl::ir

@@ -19,6 +19,7 @@ import {
     SCREEN_SPACE_TASK,
     SURFACE_RENDER_TARGET_FEATURES,
     renderTargetTextureDimensionsRefusal,
+    surfaceDisposalCpp,
 } from "../../engine-operations.js";
 import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
@@ -517,7 +518,7 @@ export function compileEngineIntrinsic(
             context.expectKind(surface, "surface", argumentAt(call, 0));
             return {
                 kind: "void",
-                cpp: `bbl::dispose_surface(${surface.cpp})`,
+                cpp: surfaceDisposalCpp(surface.cpp),
             };
         }
 
@@ -686,7 +687,10 @@ export function compileEngineIntrinsic(
                 );
             }
             const update = options
-                ? context.objectProperty(options, FRAME_GRAPH_CONTEXT_UPDATE.name)
+                ? context.objectProperty(
+                      options,
+                      FRAME_GRAPH_CONTEXT_UPDATE.name,
+                  )
                 : undefined;
             context.reachFeature(FRAME_GRAPH_CONTEXT.feature, call);
             const nativeContext =

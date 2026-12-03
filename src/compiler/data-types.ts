@@ -832,8 +832,8 @@ function binaryLibraryClass(type: ts.Type): boolean {
     );
 }
 
-/** The pin's `Mat4`: the reached native matrix producers own its F32 storage. */
-function pinnedMatrix(type: ts.Type): boolean {
+/** The pin's `Mat4`: the reached native matrix producers own its F32 storage. Both pipelines read it so. */
+export function pinnedMatrix(type: ts.Type): boolean {
     return isPinnedType(type, ["Mat4"]);
 }
 

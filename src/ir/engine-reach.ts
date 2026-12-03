@@ -10292,6 +10292,23 @@ function reachOnce(
             }
             case "addToScene": {
                 const [scene, resource] = args;
+                // Out of run order, a light (one its type names where the
+                // reach knows none) joins whichever scene the run gives it:
+                // the scene composes its dynamic light arms, as the entry
+                // compiler's light without an identity.
+                const added = argument(call, 1);
+                if (
+                    atRunTime &&
+                    (resource?.kind === "light" ||
+                        (resource === undefined &&
+                            added !== undefined &&
+                            pinnedHandleKind(
+                                checker.getNonNullableType(added.type),
+                            ) === "light"))
+                ) {
+                    sceneManifest.addDynamicSceneLight();
+                    return undefined;
+                }
                 if (resource?.kind !== "light") return undefined;
                 if (scene?.kind !== "scene")
                     return refuse(
@@ -10741,7 +10758,7 @@ function reachOnce(
                 );
                 return undefined;
             case "registerSceneWithShadowSupport":
-                registered = true;
+                if (!atRunTime) registered = true;
                 registerSceneTopology(
                     registeredTopologies,
                     sceneValue(args[0]),
@@ -15868,6 +15885,10 @@ function reachOnce(
             name === "registerScene"
                 ? sceneValue(boundValue(argument(call, 0) ?? call))
                 : undefined;
+        const first = argument(call, 0);
+        const sceneTypedArgument =
+            first !== undefined &&
+            engineHandleKind(checker.getNonNullableType(first.type)) === "scene";
         // A sprite renderer retaining no clear colour records nothing a
         // call of its own adds (`recordPureSpriteVertex`).
         const options = argument(call, 1);
@@ -15902,7 +15923,26 @@ function reachOnce(
                 (addedNode ||
                     (entity?.kind === "asset-entity" &&
                         soleRoot(entity.asset)) ||
-                    soleRootContainers(added)))
+                    soleRootContainers(added))) ||
+            // A scene, a camera, a light, a shadow generator or a utility
+            // layer a function out of run order makes (a game mode's),
+            // reached once at its site, as the entry compiler compiles each
+            // site once; a light it adds joins the scene's dynamic lights.
+            SITE_CONSTRUCTIONS.has(name) ||
+            operation.lightKind !== undefined ||
+            // A scene such a function registers, whichever the run gives
+            // it: its topology where the reach knows the scene, else none
+            // (`registerSceneTopology`); a generation step on it (a
+            // material plugin opt-in) composes as in run order.
+            ((name === "registerScene" ||
+                name === "registerSceneWithShadowSupport" ||
+                name === "enableMaterialPlugins") &&
+                sceneTypedArgument) ||
+            (name === "addToScene" &&
+                (entity?.kind === "light" ||
+                    (entity === undefined &&
+                        addedKinds.length > 0 &&
+                        addedKinds.every((kind) => kind === "light"))))
         )
             return "whole";
         return runtimeProfileConstructionIntrinsics.has(name)
@@ -16230,8 +16270,21 @@ function reachOnce(
                 : (bound(read.local) ??
                       runtimeValue(localInitializer(read.local)));
         }
-        if (read.kind === "property")
-            return member(runtimeValue(read.object), read.name);
+        if (read.kind === "property") {
+            const field = member(runtimeValue(read.object), read.name);
+            if (field) return field;
+            // A field of the object literal a program function returns
+            // last (`const { sun } = createWorldLights()`), as its return
+            // holds it.
+            const returned = heldValue(read.object);
+            const called = programCallee(returned);
+            const last =
+                called && !called.async && !called.generator
+                    ? returnedLast(called)
+                    : undefined;
+            const value = last && objectField(last.returned, read.name);
+            return value && runtimeValue(value);
+        }
         if (read.kind === "element")
             return (
                 elementOf(runtimeValue(read.object)) ??
@@ -17087,6 +17140,21 @@ function reachOnce(
                 statements: (engine, element) =>
                     uiStyles.uiStyleSheetCpp(engine, element, lowered),
             });
+        });
+    // A gamepad's snapshot (`gamepad_value`) holds the members the
+    // platform answers: a read of another refuses.
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "property") return;
+            const owner = libraryName(
+                checker.getNonNullableType(expression.object.type),
+            );
+            const members = owner ? GAMEPAD_MEMBERS.get(owner) : undefined;
+            if (members && !members.includes(expression.name))
+                refuse(
+                    expression.node,
+                    `A ${owner}'s ${expression.name} is not read yet: its snapshot holds ${members.join(", ")}.`,
+                );
         });
     // A node or element interface's `instanceof` tests a native DOM target
     // (`domInstanceOfCpp`), as the entry compiler reaches it.
@@ -18029,6 +18097,28 @@ function selectedMaterial(
         },
     };
 }
+
+/** The members a gamepad's snapshot holds (`gamepad_value`), by its interface. */
+const GAMEPAD_MEMBERS: ReadonlyMap<string, readonly string[]> = new Map([
+    ["Gamepad", ["index", "connected", "mapping", "axes", "buttons"]],
+    ["GamepadButton", ["pressed", "value"]],
+]);
+
+/**
+ * The engine operations a function out of run order may make, reached once
+ * at their site (`outOfOrderReach`): the scene a game mode builds, and
+ * what it builds in it.
+ */
+const SITE_CONSTRUCTIONS: ReadonlySet<string> = new Set([
+    "createSceneContext",
+    "createSurface",
+    "createArcRotateCamera",
+    "createFreeCamera",
+    "createBankedFreeCamera",
+    "createUtilityLayer",
+    "registerUtilityLayer",
+    ...Object.keys(SHADOW_GENERATOR_FACTORIES),
+]);
 
 /** The `createShaderMaterial` options the IR's engine reach follows. */
 const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [

@@ -5913,6 +5913,26 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
     );
 }
 
+/** `createBankedFreeCamera`, its up vector the pin's default where omitted. Both pipelines spell it. */
+export function bankedFreeCameraCpp(
+    engine: string,
+    position: string,
+    target: string,
+    up: string | undefined,
+): string {
+    return `bbl::create_banked_free_camera(${engine}, ${position}, ${target}, ${up ?? "bbl::Vec3d{0.0, 1.0, 0.0}"})`;
+}
+
+/** `createQuatFromLookDirectionRH`'s four lanes. Both pipelines spell it. */
+export function lookDirectionQuatCpp(forward: string, up: string): string {
+    return `bbl::upstream::quat_from_look_direction_rh(${forward}, ${up})`;
+}
+
+/** `disposeSurface`. Both pipelines spell it. */
+export function surfaceDisposalCpp(surface: string): string {
+    return `bbl::dispose_surface(${surface})`;
+}
+
 /** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. Both pipelines spell it. */
 export function shaderTextureSlotByNameCpp(
     engine: string,
@@ -6761,6 +6781,37 @@ export const ENGINE_OPERATIONS = operations({
         spell: (_engine, [engine, canvas]) =>
             ADDITIONAL_SURFACE.cpp(engine ?? "", canvas ?? ""),
         result: "surface",
+        synchronous: true,
+    },
+    disposeSurface: {
+        features: [],
+        parameters: [handle("surface")],
+        required: 1,
+        spell: (_engine, [surface]) => surfaceDisposalCpp(surface ?? ""),
+        synchronous: true,
+    },
+    /**
+     * Native frame loops refresh every surface's extent: the observer
+     * installs nothing, its surface evaluated, its cancel a no-op.
+     */
+    enableSurfaceResizeObserver: {
+        features: [],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (surface) =>
+                    surface.handle === "engine" || surface.handle === "surface"
+                        ? surface.cpp
+                        : surface.fail(
+                              "enableSurfaceResizeObserver takes an engine or a surface.",
+                          ),
+            },
+        ],
+        required: 1,
+        spell: (_engine, [surface]) =>
+            `(static_cast<void>(${surface}), ${detachFunctionCpp("bbl::js::Callback<void()>([]() {})")})`,
+        value: true,
+        detach: true,
         synchronous: true,
     },
     /** Its options (`locateFile`) name a browser concern and carry nothing (`NAVIGATION_CPP.plugin`). */
@@ -9314,6 +9365,34 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [position, target]) =>
             `bbl::create_free_camera(${engine}, ${position}, ${target})`,
+        result: "camera",
+        synchronous: true,
+    },
+    /** The pin's `{ x, y, z, w }` record of the quaternion (`lookDirectionQuatCpp`). */
+    createQuatFromLookDirectionRH: {
+        features: ["math:look-direction"],
+        parameters: [
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (_engine, [forward, up]) =>
+            `[&](const auto& quaternion) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({"x", "y", "z", "w"}); return bbl::ir::make_object(shape, {bbl::ir::Value(quaternion[0]), bbl::ir::Value(quaternion[1]), bbl::ir::Value(quaternion[2]), bbl::ir::Value(quaternion[3])}); }(${lookDirectionQuatCpp(forward ?? "", up ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    /** Its up vector the pin's default where omitted (`bankedFreeCameraCpp`). */
+    createBankedFreeCamera: {
+        ordered: true,
+        features: ["camera:free"],
+        parameters: [
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [position, target, up]) =>
+            bankedFreeCameraCpp(engine, position ?? "", target ?? "", up),
         result: "camera",
         synchronous: true,
     },

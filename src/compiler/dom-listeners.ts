@@ -1,7 +1,7 @@
 import ts from "typescript";
 import { absenceOf, isAbsentValue } from "./values/model.js";
 import type { LoweringServices } from "./lowering-services.js";
-import { valueForKind, type Value } from "./types.js";
+import { valueForKind, type Feature, type Value } from "./types.js";
 import {
     domTargetIdentity,
     elementInterfaceTag,
@@ -248,6 +248,14 @@ export function isCustomDomEventName(type: string): boolean {
         !serviceNames.has(type) &&
         !pageLifecycleNames.has(type)
     );
+}
+
+/** The feature a family's listener reaches beside `input:dom` (`input:gamepad`), if any. */
+export function domListenerFeature(
+    family: DomListenerFamily,
+): Feature | undefined {
+    const facts = DOM_LISTENER_FAMILIES[family];
+    return "feature" in facts ? facts.feature : undefined;
 }
 
 /** The shared dispatch family a DOM event name joins, if any. */

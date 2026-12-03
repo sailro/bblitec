@@ -69,6 +69,7 @@ import {
     domListenerEventCpp,
     domListenerFamily,
     domListenerOffCpp,
+    domListenerFeature,
     domListenerOnCpp,
     isCustomDomEventName,
     type DomListenerFamily,
@@ -1622,6 +1623,7 @@ function listenerCallback(
                   spelling.refuse(
                       "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
                   ),
+              spelling.engine(),
               (message) => spelling.refuse(message),
           );
 }
@@ -1634,9 +1636,9 @@ function listenerCallback(
  */
 function windowDomListenerFamily(
     type: string,
-): Exclude<DomListenerFamily, "custom" | "gamepad"> | undefined {
+): Exclude<DomListenerFamily, "custom"> | undefined {
     const family = windowListenerFamily(type);
-    return family === "custom" || family === "gamepad" ? undefined : family;
+    return family === "custom" ? undefined : family;
 }
 
 /**
@@ -1683,6 +1685,7 @@ function knownListenerOptions(
 function eventReadingListener(
     family: string,
     use: EventParameterUse,
+    engine: string | undefined,
     refuse: (message: string) => never,
 ): string {
     if (!isRecordEventFamily(family))
@@ -1693,7 +1696,7 @@ function eventReadingListener(
         refuse(
             "An async DOM listener calling its event's methods, which may run after the dispatch, is not spelled yet.",
         );
-    return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse)})`;
+    return `bbl::ir::event_reading_listener<${recordEventCpp(family)}>(listener, ${eventRecordCpp(family, use, `A ${family} listener`, refuse, engine)})`;
 }
 /**
  * A listener of a named DOM family on the window or the document
@@ -2009,6 +2012,23 @@ function windowObjectRows(): [string, Speller][] {
                   "A MutationObserver the IR does not hold as its handle is not spelled yet.",
               );
     return [
+        // The engine's gamepad slots, each a snapshot of its gamepad
+        // (`gamepads_value`), as the entry compiler's `platform_gamepads`.
+        [
+            "navigator.getGamepads",
+            (call, spelling) => {
+                plainArguments(call, spelling, 0, 0);
+                const engine =
+                    spelling.engine() ??
+                    spelling.refuse(
+                        "A gamepad read in a program without its engine is not spelled yet.",
+                    );
+                return {
+                    cpp: `bbl::ir::gamepads_value(${engine})`,
+                    held: "value",
+                };
+            },
+        ],
         // A media query list over the Window realm's viewport and input.
         [
             "matchMedia",
@@ -2202,10 +2222,13 @@ export function intrinsicCallFeatures(
         const type =
             args[0] && !args[0].spread && possibleValues(args[0].value);
         const [only, ...others] = type || [];
-        return typeof only === "string" &&
-            others.length === 0 &&
-            windowDomListenerFamily(only)
-            ? ["input:dom"]
+        const family =
+            typeof only === "string" && others.length === 0
+                ? windowDomListenerFamily(only)
+                : undefined;
+        const feature = family && domListenerFeature(family);
+        return family
+            ? ["input:dom", ...(feature ? [feature] : [])]
             : ["platform:window", "ui:rml", "input:dom", "data:json"];
     }
     if (
@@ -2282,7 +2305,9 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ]),
         ...windowObjectRows().map(([name]): [string, readonly Feature[]] => [
             name,
-            ["platform:window", "ui:rml"],
+            name === "navigator.getGamepads"
+                ? ["input:gamepad"]
+                : ["platform:window", "ui:rml"],
         ]),
         ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
             ({ name }): [string, readonly Feature[]] => [
