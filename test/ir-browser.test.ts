@@ -121,8 +121,8 @@ test("creates, appends, writes attributes and class lists through the entry comp
 test("refuses the element operations the entry compiler lowers by what it knows of the element", () => {
     for (const [body, message] of [
         [
-            'const tag: string = "div";\n    document.createElement(tag);',
-            "A created element's tag is a string generation knows.",
+            "document.createElement(String(Math.random()));",
+            "A created element's tag is a string generation knows, or one of strings it knows.",
         ],
         [
             'document.createElement("bbl-grid-track");',
