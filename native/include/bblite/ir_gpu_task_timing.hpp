@@ -19,7 +19,8 @@ namespace bbl::ir {
  */
 [[nodiscard]] inline Value render_task_gpu_timings(std::shared_ptr<pal::GpuTaskTimingState> state) {
     return pal::project_gpu_task_timing_snapshot<Value>(
-        get_render_task_gpu_timings(std::move(state)), [](const pal::GpuTaskTimingSnapshot& timing) {
+        get_render_task_gpu_timings(std::move(state)),
+        [](const pal::GpuTaskTimingSnapshot& timing) {
             static const Shape& task = Shape::literal({"index", "name", "durationMs"});
             static const Shape& snapshot =
                 Shape::literal({"status", "supported", "enabled", "frameIndex", "tasks",
@@ -28,11 +29,11 @@ namespace bbl::ir {
             for (const pal::GpuTaskTimingEntry& entry : timing.tasks)
                 tasks.push_back(make_object(
                     task, {Value(entry.index), Value(entry.name), Value(entry.duration_ms)}));
-            return make_object(snapshot,
-                               {Value(timing.status), Value(timing.supported), Value(timing.enabled),
-                                Value(timing.frame_index), Value(std::move(tasks)),
-                                Value(timing.total_duration_ms), Value(timing.dropped_task_count),
-                                timing.error ? Value(*timing.error) : Value()});
+            return make_object(snapshot, {Value(timing.status), Value(timing.supported),
+                                          Value(timing.enabled), Value(timing.frame_index),
+                                          Value(std::move(tasks)), Value(timing.total_duration_ms),
+                                          Value(timing.dropped_task_count),
+                                          timing.error ? Value(*timing.error) : Value()});
         });
 }
 

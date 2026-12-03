@@ -93,19 +93,18 @@ inline const Class request_init_class{"RequestInit",
                                        {"headers", &detail::request_init_headers, nullptr}},
                                       nullptr,
                                       {}};
-inline const Class response_class{
-    "Response",
-    nullptr,
-    {{"arrayBuffer", &detail::response_array_buffer_method},
-     {"text", &detail::response_text_method},
-     {"json", &detail::response_json_method}},
-    {{"ok", &detail::response_ok, nullptr},
-     {"status", &detail::response_status, nullptr},
-     {"statusText", &detail::response_status_text, nullptr},
-     {"headers", &detail::response_headers, nullptr},
-     {"body", &detail::response_body, nullptr}},
-    &detail::construct_response,
-    {}};
+inline const Class response_class{"Response",
+                                  nullptr,
+                                  {{"arrayBuffer", &detail::response_array_buffer_method},
+                                   {"text", &detail::response_text_method},
+                                   {"json", &detail::response_json_method}},
+                                  {{"ok", &detail::response_ok, nullptr},
+                                   {"status", &detail::response_status, nullptr},
+                                   {"statusText", &detail::response_status_text, nullptr},
+                                   {"headers", &detail::response_headers, nullptr},
+                                   {"body", &detail::response_body, nullptr}},
+                                  &detail::construct_response,
+                                  {}};
 
 /**
  * `new Blob(parts, { type })`: its parts' bytes in order (an ArrayBuffer's, a
@@ -221,10 +220,10 @@ inline const Class response_class{
             [pull, settled](pal::BodyStreamController controller) {
                 if (pull.is<Undefined>())
                     return js::Promise<js::PromiseVoid>::resolved(js::PromiseVoid{});
-                return settled(call(pull, Value(),
-                                    Array<Value>{detail::make_builtin(
-                                        readable_stream_controller_class,
-                                        HostObject(std::move(controller)))}));
+                return settled(
+                    call(pull, Value(),
+                         Array<Value>{detail::make_builtin(readable_stream_controller_class,
+                                                           HostObject(std::move(controller)))}));
             },
             [cancel, settled](js::Nullable<js::Error> reason) {
                 if (cancel.is<Undefined>())
@@ -261,9 +260,7 @@ inline const Class response_class{
 }
 
 /** A fetch's input as its URL: a string, or a URL object's `href`. */
-[[nodiscard]] inline std::string request_url(const Value& input) {
-    return to_string(input);
-}
+[[nodiscard]] inline std::string request_url(const Value& input) { return to_string(input); }
 
 /**
  * A fetch's init as the native one: a library's (`request_init_class`), or
@@ -293,8 +290,8 @@ inline const Class response_class{
  * packaged one.
  */
 [[nodiscard]] inline Value fetch_function_value() {
-    return Value(Function(js::make_closure(
-        std::tuple<>{}, [](auto&, Value, Array<Value> arguments) -> Value {
+    return Value(Function(
+        js::make_closure(std::tuple<>{}, [](auto&, Value, Array<Value> arguments) -> Value {
             return fetch_response(web_platform::fetch_response(
                 request_url(argument(arguments, 0)), request_init(argument(arguments, 1))));
         })));
@@ -311,11 +308,11 @@ struct ProgramFetch {
                                               js::Nullable<web_platform::RequestInit> init) const {
         js::Promise<pal::HttpResponse> response;
         try {
-            const Value result = call(
-                fetch, Value(),
-                Array<Value>{Value(std::move(url)),
-                             init ? detail::make_builtin(request_init_class, HostObject(*init))
-                                  : Value()});
+            const Value result =
+                call(fetch, Value(),
+                     Array<Value>{Value(std::move(url)),
+                                  init ? detail::make_builtin(request_init_class, HostObject(*init))
+                                       : Value()});
             detail::promise_of(result).observe(
                 [response](const Value& settled) {
                     try {
@@ -393,9 +390,8 @@ template <typename Read>
 }
 /** `stream.cancel(reason)`. */
 [[nodiscard]] inline Value stream_cancel(const Value& stream, const Value& reason = Value()) {
-    return cancelled(
-        detail::host_of<pal::BodyStream>(stream, "ReadableStream.prototype.cancel")
-            .cancel(native_reason(reason)));
+    return cancelled(detail::host_of<pal::BodyStream>(stream, "ReadableStream.prototype.cancel")
+                         .cancel(native_reason(reason)));
 }
 /** `reader.read()`: a promise of `{ done, value }`, the chunk a Uint8Array. */
 [[nodiscard]] inline Value reader_read(const Value& reader) {
@@ -480,9 +476,9 @@ inline Value response_status_text(const Value& self, Array<Value>) {
     return Value(host_of<pal::HttpResponse>(self, "Response.prototype.statusText")->status_text);
 }
 inline Value response_headers(const Value& self, Array<Value>) {
-    return make_builtin(headers_class,
-                        HostObject(host_of<pal::HttpResponse>(self, "Response.prototype.headers")
-                                       ->headers));
+    return make_builtin(
+        headers_class,
+        HostObject(host_of<pal::HttpResponse>(self, "Response.prototype.headers")->headers));
 }
 /** `response.body`: its stream, null for a response of none. */
 inline Value response_body(const Value& self, Array<Value>) {

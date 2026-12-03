@@ -16,25 +16,27 @@
 
 namespace bbl::ir {
 
-[[nodiscard]] inline std::map<std::uint64_t, std::shared_ptr<const EnvironmentState>>& held_environments() {
+[[nodiscard]] inline std::map<std::uint64_t, std::shared_ptr<const EnvironmentState>>&
+held_environments() {
     static std::map<std::uint64_t, std::shared_ptr<const EnvironmentState>> environments;
     return environments;
 }
 
 /** `loadEnvironment`'s result: the scene's environment, which `state` now is. */
-[[nodiscard]] inline EnvironmentIdentity hold_environment(Scene& scene,
-                                                          std::shared_ptr<const EnvironmentState> state) {
+[[nodiscard]] inline EnvironmentIdentity
+hold_environment(Scene& scene, std::shared_ptr<const EnvironmentState> state) {
     EnvironmentIdentity identity{scene.engine, scene.state, scene.state->environment_identity};
     held_environments()[identity.value] = std::move(state);
     return identity;
 }
 
 /** The state a held `loadEnvironment` result names. */
-[[nodiscard]] inline std::shared_ptr<const EnvironmentState> held_environment(const EnvironmentIdentity& environment) {
+[[nodiscard]] inline std::shared_ptr<const EnvironmentState>
+held_environment(const EnvironmentIdentity& environment) {
     const auto found = held_environments().find(environment.value);
     if (found == held_environments().end())
         throw std::runtime_error("A local cubemap's environment is not a loadEnvironment result.");
     return found->second;
 }
 
-}  // namespace bbl::ir
+} // namespace bbl::ir

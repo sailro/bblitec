@@ -14,7 +14,8 @@ namespace bbl::ir {
 struct ProgramF32ArrayProvider {
     Value function;
     js::F32Array operator()() const {
-        return typed_array<float>(call(function, Value(), js::Array<Value>{}), "A node-particle emitter provider's result");
+        return typed_array<float>(call(function, Value(), js::Array<Value>{}),
+                                  "A node-particle emitter provider's result");
     }
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
@@ -36,4 +37,4 @@ struct ProgramRandom {
     return js::Callback<js::F32Array()>(ProgramF32ArrayProvider{std::move(function)});
 }
 
-}  // namespace bbl::ir
+} // namespace bbl::ir

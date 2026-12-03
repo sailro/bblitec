@@ -827,7 +827,7 @@ namespace detail {
  */
 /** The types a value is held as unboxed (`unbox`). */
 template <typename T>
-concept HeldUnboxed =std::is_same_v<T, double> || std::is_same_v<T, bool> ||
+concept HeldUnboxed = std::is_same_v<T, double> || std::is_same_v<T, bool> ||
                       std::is_same_v<T, std::string> || std::is_same_v<T, BigInt>;
 
 /** What `present`'s one-argument form holds: an unboxed value (`HeldUnboxed`) or the value itself. */
@@ -927,8 +927,7 @@ inline constexpr bool is_handle_union<std::variant<Handles...>> = true;
  */
 template <typename T> [[nodiscard]] Value box_engine(T handle) {
     if constexpr (detail::is_handle_union<T>) {
-        return std::visit([](auto held) { return box_engine(std::move(held)); },
-                          std::move(handle));
+        return std::visit([](auto held) { return box_engine(std::move(held)); }, std::move(handle));
     } else {
         if constexpr (requires { handle.value == T{}.value; }) {
             using Id = decltype(handle.value);
@@ -1074,8 +1073,9 @@ template <typename T> struct HandleUnion : std::false_type {};
 template <typename... Handles> struct HandleUnion<std::variant<Handles...>> : std::true_type {
     [[nodiscard]] static std::optional<std::variant<Handles...>> widen(const EngineObject& object) {
         std::optional<std::variant<Handles...>> widened;
-        ((widened ? void() : object.get_if<Handles>() ? void(widened = *object.get_if<Handles>())
-                                                       : void()),
+        ((widened                    ? void()
+          : object.get_if<Handles>() ? void(widened = *object.get_if<Handles>())
+                                     : void()),
          ...);
         return widened;
     }
@@ -1406,12 +1406,12 @@ template <typename... Args> struct ProgramCallback {
 
 /** A native `js::Callback<void()>` (a control's detach, a task's `dispose`) as a function value, called with no argument. */
 [[nodiscard]] inline Value callback_value(js::Callback<void()> callback) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<void()>>{std::move(callback)},
-        [](auto& environment, [[maybe_unused]] Value self_, [[maybe_unused]] Array<Value> arguments) -> Value {
-            std::get<0>(environment)();
-            return Value();
-        })));
+    return Value(Function(js::make_closure(std::tuple<js::Callback<void()>>{std::move(callback)},
+                                           [](auto& environment, [[maybe_unused]] Value self_,
+                                              [[maybe_unused]] Array<Value> arguments) -> Value {
+                                               std::get<0>(environment)();
+                                               return Value();
+                                           })));
 }
 
 /** A callback the engine calls later with no argument (`onSceneDispose`'s). */
@@ -1521,12 +1521,12 @@ template <typename Event, typename Convert>
  */
 template <typename Event>
 [[nodiscard]] Value event_method(const Event& event, void (*method)(const Event&)) {
-    return Value(Function(js::make_closure(
-        std::tuple<const Event*, void (*)(const Event&)>{&event, method},
-        [](auto& environment, Value, Array<Value>) -> Value {
-            std::get<1>(environment)(*std::get<0>(environment));
-            return Value();
-        })));
+    return Value(
+        Function(js::make_closure(std::tuple<const Event*, void (*)(const Event&)>{&event, method},
+                                  [](auto& environment, Value, Array<Value>) -> Value {
+                                      std::get<1>(environment)(*std::get<0>(environment));
+                                      return Value();
+                                  })));
 }
 
 namespace detail {
@@ -1556,14 +1556,14 @@ template <typename Event>
 [[nodiscard]] Value application_error_value(const Event& event, bool rejection) {
     if (rejection) {
         static const Shape& shape = Shape::literal({"type", "reason"});
-        return make_object(shape, {Value(std::string("unhandledrejection")),
-                                   make_error("Error", event.message)});
+        return make_object(
+            shape, {Value(std::string("unhandledrejection")), make_error("Error", event.message)});
     }
     static const Shape& shape =
         Shape::literal({"type", "message", "error", "filename", "lineno", "colno"});
     return make_object(shape, {Value(std::string("error")), Value(event.message),
-                               make_error("Error", event.message), Value(std::string()),
-                               Value(0.0), Value(0.0)});
+                               make_error("Error", event.message), Value(std::string()), Value(0.0),
+                               Value(0.0)});
 }
 
 /** `listener` as the window's error or rejection callback, called with the event (`application_error_value`). */
@@ -2120,8 +2120,8 @@ inline void set_element(const Value& object, const Value& key, const Value& valu
 [[nodiscard]] inline Value make_error(std::string_view name, std::string message,
                                       const Value& options) {
     Value error = make_error(name, std::move(message));
-    const bool object = options.get_if<ObjectRef>() || options.get_if<Array<Value>>() ||
-                        options.get_if<Function>();
+    const bool object =
+        options.get_if<ObjectRef>() || options.get_if<Array<Value>>() || options.get_if<Function>();
     if (!object || !has_property(options, Value(std::string("cause"))))
         return error;
     PropertyCache cache;
@@ -2588,7 +2588,8 @@ template <typename T>
 
 /** An optional typed-array argument the run may leave undefined (a mesh's stream): none for undefined. */
 template <typename T>
-[[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(const Value& value, const char* what) {
+[[nodiscard]] std::optional<js::TypedArray<T>> optional_typed_array(const Value& value,
+                                                                    const char* what) {
     if (value.is<Undefined>())
         return std::nullopt;
     return typed_array<T>(value, what);
@@ -2943,8 +2944,9 @@ inline void collection_for_each(const Value collection, const Value callback) {
 [[nodiscard]] inline Value array_buffer_slice(const Value& buffer, double begin, double end) {
     const auto* held = detail::internal_of<js::ArrayBuffer>(buffer);
     if (!held)
-        throw js::NamedError("TypeError", "Method ArrayBuffer.prototype.slice called on incompatible receiver " +
-                                              to_string(buffer));
+        throw js::NamedError("TypeError",
+                             "Method ArrayBuffer.prototype.slice called on incompatible receiver " +
+                                 to_string(buffer));
     return array_buffer_value(js::array_buffer_slice(*held, begin, end));
 }
 
@@ -3009,7 +3011,8 @@ template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
 
 /** A native `js::U8Array` view (a stream's chunk) as the program's Uint8Array, sharing its bytes. */
 [[nodiscard]] inline Value u8_value(const js::U8Array& bytes) {
-    return typed_value(js::TypedArray<std::uint8_t>(bytes.buffer(), bytes.byte_offset(), bytes.size()));
+    return typed_value(
+        js::TypedArray<std::uint8_t>(bytes.buffer(), bytes.byte_offset(), bytes.size()));
 }
 
 /**
@@ -3031,12 +3034,12 @@ template <typename Numbers> [[nodiscard]] Value typed_copy(const Numbers& number
  * of its streams as typed arrays and its counts, in the pin's order.
  */
 template <typename Data> [[nodiscard]] Value mesh_data_value(const Data& data) {
-    static const Shape& shape = Shape::literal(
-        {"positions", "normals", "uvs", "indices", "vertexCount", "indexCount"});
-    return make_object(shape, {typed_copy(data.positions), typed_copy(data.normals),
-                               typed_copy(data.uvs), typed_copy(data.indices),
-                               Value(static_cast<double>(data.vertex_count)),
-                               Value(static_cast<double>(data.index_count))});
+    static const Shape& shape =
+        Shape::literal({"positions", "normals", "uvs", "indices", "vertexCount", "indexCount"});
+    return make_object(shape,
+                       {typed_copy(data.positions), typed_copy(data.normals), typed_copy(data.uvs),
+                        typed_copy(data.indices), Value(static_cast<double>(data.vertex_count)),
+                        Value(static_cast<double>(data.index_count))});
 }
 
 /** A pinned `...ToRef`'s writes: `out.x`, `out.y`, `out.z` in that order; `out`, which it returns. */
@@ -3051,9 +3054,9 @@ inline Value set_vec3(const Value& out, double x, double y, double z) {
 /** A native three-lane vector (a `Vec3d`) as the pin's fresh `{ x, y, z }`. */
 template <typename Vector> [[nodiscard]] Value vec3_value(const Vector& vector) {
     static const Shape& shape = Shape::literal({"x", "y", "z"});
-    return make_object(shape, {Value(static_cast<double>(vector.x)),
-                               Value(static_cast<double>(vector.y)),
-                               Value(static_cast<double>(vector.z))});
+    return make_object(shape,
+                       {Value(static_cast<double>(vector.x)), Value(static_cast<double>(vector.y)),
+                        Value(static_cast<double>(vector.z))});
 }
 
 /** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors, each lane ToNumber. */
@@ -3074,7 +3077,8 @@ template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Val
 }
 
 /** A run-time array of point arrays (a ribbon's paths), each as `vec3_list` reads it. */
-template <typename Vector> [[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& lists) {
+template <typename Vector>
+[[nodiscard]] std::vector<std::vector<Vector>> vec3_lists(const Value& lists) {
     const auto* values = lists.get_if<Array<Value>>();
     if (!values)
         throw js::NamedError("TypeError", type_of(lists) + " is not an array of paths");
@@ -3099,12 +3103,14 @@ template <typename Connection>
     static PropertyCache start_cache, end_cache, radius_cache, direction_cache, area_cache,
         flags_cache, id_cache, x_cache, y_cache, z_cache;
     const auto point = [](const Value& record) {
-        return decltype(Connection{}.start){static_cast<float>(to_number(get(record, "x", x_cache))),
-                                            static_cast<float>(to_number(get(record, "y", y_cache))),
-                                            static_cast<float>(to_number(get(record, "z", z_cache)))};
+        return decltype(Connection{}.start){
+            static_cast<float>(to_number(get(record, "x", x_cache))),
+            static_cast<float>(to_number(get(record, "y", y_cache))),
+            static_cast<float>(to_number(get(record, "z", z_cache)))};
     };
     const auto optional = [](const Value& value) {
-        return is_nullish(value) ? std::optional<double>() : std::optional<double>(to_number(value));
+        return is_nullish(value) ? std::optional<double>()
+                                 : std::optional<double>(to_number(value));
     };
     std::vector<Connection> connections;
     connections.reserve(values->size());
@@ -3125,8 +3131,8 @@ template <typename Connection>
 
 /** `physicsRaycast`'s result as the pin returns it: its fields in the pin's order, `body` null on a miss. */
 template <typename Result> [[nodiscard]] Value physics_raycast_value(const Result& result) {
-    static const Shape& shape = Shape::literal({"hasHit", "hitPoint", "hitNormal", "hitDistance",
-                                                "triangleIndex", "body", "bodyIndex"});
+    static const Shape& shape = Shape::literal(
+        {"hasHit", "hitPoint", "hitNormal", "hitDistance", "triangleIndex", "body", "bodyIndex"});
     return make_object(shape, {Value(result.has_hit), vec3_value(result.hit_point),
                                vec3_value(result.hit_normal), Value(result.hit_distance),
                                Value(result.triangle_index), nullable_engine(result.body),
@@ -3153,12 +3159,13 @@ template <typename Result>
             double x = 0.0, y = 0.0, z = 0.0;
         };
         const auto zero = [] { return vec3_value(Origin{}); };
-        return make_object(miss, {Value(false), Value(0.0), Value(0.0), zero(), zero(), zero(), zero()});
+        return make_object(miss,
+                           {Value(false), Value(0.0), Value(0.0), zero(), zero(), zero(), zero()});
     }
     return make_object(proximity ? distance_hit : fraction_hit,
-                       {Value(true), Value(result.distance_or_fraction), vec3_value(result.input_point),
-                        vec3_value(result.point), vec3_value(result.input_normal),
-                        vec3_value(result.normal)});
+                       {Value(true), Value(result.distance_or_fraction),
+                        vec3_value(result.input_point), vec3_value(result.point),
+                        vec3_value(result.input_normal), vec3_value(result.normal)});
 }
 #endif
 
@@ -3171,7 +3178,8 @@ template <typename Vectors> [[nodiscard]] Value vec3_list_value(const Vectors& v
 }
 
 /** `createDebugNavMeshGeometry`'s result: its streams as fresh typed arrays and their hash, in the pin's order. */
-template <typename Geometry> [[nodiscard]] Value nav_debug_geometry_value(const Geometry& geometry) {
+template <typename Geometry>
+[[nodiscard]] Value nav_debug_geometry_value(const Geometry& geometry) {
     static const Shape& shape =
         Shape::literal({"positions", "normals", "indices", "positionsHash"});
     return make_object(shape, {typed_copy(geometry.positions), typed_copy(geometry.normals),
@@ -3453,7 +3461,8 @@ namespace detail {
 [[nodiscard]] inline Value string_match_all(const std::string& text, const Value& regexp) {
     const auto& state = detail::regexp_of(regexp, "matchAll");
     if (state.flags.find('g') == std::string::npos)
-        throw js::NamedError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument");
+        throw js::NamedError("TypeError",
+                             "String.prototype.matchAll called with a non-global RegExp argument");
     js::RegExp copy(state.source, true, state.flags.find('i') != std::string::npos,
                     state.flags.find('u') != std::string::npos);
     copy.last_index() = state.regexp.last_index();
@@ -5862,8 +5871,7 @@ inline void clear_timer(const Value& id = Value()) {
  * request's id. A template on the realm, which only a build with workers
  * defines (`pal_worker.hpp`), instantiated where a realm program calls it.
  */
-template <typename Realm = pal::WorkerRealm>
-double request_animation_frame(const Value& callback) {
+template <typename Realm = pal::WorkerRealm> double request_animation_frame(const Value& callback) {
     if (!callback.is<Function>())
         throw js::NamedError("TypeError", "The \"callback\" argument must be of type function.");
     return static_cast<double>(

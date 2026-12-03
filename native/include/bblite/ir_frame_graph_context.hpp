@@ -17,4 +17,4 @@ namespace bbl::ir {
     return context;
 }
 
-}  // namespace bbl::ir
+} // namespace bbl::ir

@@ -58,7 +58,7 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
  * element of the document `document`; none for another value.
  */
 [[nodiscard]] inline std::optional<DomEventTargetValue> dom_instance_target(const Value& value,
-                                                                         Engine& document) {
+                                                                            Engine& document) {
     const auto* object = value.get_if<EngineObject>();
     if (!object)
         return std::nullopt;
@@ -96,7 +96,8 @@ template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return
     const auto bytes = pal::read_binary_file(path);
     js::TypedArray<js::ClampedByte> pixels(bytes.size());
     for (std::size_t index = 0; index < bytes.size(); ++index)
-        js::typed_array_write(pixels, static_cast<double>(index), static_cast<double>(bytes[index]));
+        js::typed_array_write(pixels, static_cast<double>(index),
+                              static_cast<double>(bytes[index]));
     static const Shape& shape = Shape::literal({"data"});
     return make_object(shape, {typed_value(std::move(pixels))});
 }
@@ -116,11 +117,13 @@ template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return
 }
 
 /** The sprite render target a texture holds (`sprite_render_texture`); a TypeError for another. */
-[[nodiscard]] inline SpriteRenderTextureHandle sprite_render_texture_of(const StoredTexture& texture) {
+[[nodiscard]] inline SpriteRenderTextureHandle
+sprite_render_texture_of(const StoredTexture& texture) {
     const auto* file = std::get_if<FileTexture>(&texture);
     if (!file || !file->data.sprite_render_source)
-        throw js::NamedError("TypeError",
-                             "setSpriteRendererTarget requires a createRenderTexture2D texture or null.");
+        throw js::NamedError(
+            "TypeError",
+            "setSpriteRendererTarget requires a createRenderTexture2D texture or null.");
     return *file->data.sprite_render_source;
 }
 
@@ -365,8 +368,7 @@ struct TextureUvRecord {
  * spells it only for a key the engine answers.
  */
 [[nodiscard]] inline bool scene_node_in(const SceneNodeHandle& node, std::string_view key) {
-    if (const auto has =
-            detail::scene_node_has_key(std::holds_alternative<MeshHandle>(node), key))
+    if (const auto has = detail::scene_node_has_key(std::holds_alternative<MeshHandle>(node), key))
         return *has;
     throw Unsupported("An `in` test of a scene node's key the engine does not answer.");
 }
@@ -405,8 +407,8 @@ struct TextureUvRecord {
 [[nodiscard]] inline Value mesh_geometry_value(const std::optional<MeshCpuGeometry>& geometry) {
     if (!geometry)
         return Value(Null{});
-    static const Shape& shape = Shape::literal(
-        {"positions", "normals", "indices", "uvs", "uvs2", "tangents", "colors"});
+    static const Shape& shape =
+        Shape::literal({"positions", "normals", "indices", "uvs", "uvs2", "tangents", "colors"});
     const auto optional = [](const js::Nullable<js::F32Array>& stream) {
         return stream ? typed_value(*stream) : Value();
     };
@@ -472,9 +474,9 @@ struct PluginUniformWriter {
 
 /** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */
 inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, Value plugin) {
-    add_material_plugin_uniform_writer(engine, material,
-                                       MaterialRecord::PluginUniformWriter(
-                                           PluginUniformWriter{std::move(plugin)}));
+    add_material_plugin_uniform_writer(
+        engine, material,
+        MaterialRecord::PluginUniformWriter(PluginUniformWriter{std::move(plugin)}));
 }
 
 /** The canvas proxy objects' pointer drag dispatchers, each held with its proxy for the program's life, as the pin's dispatcher state lives on the proxy. */
@@ -489,8 +491,8 @@ proxy_pointer_dispatchers() {
  * (`canvas_pointer_dispatcher`), or the one a registration made for a
  * canvas proxy object (`registered_pointer_dispatcher`), none before.
  */
-[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher> pointer_dispatcher(Engine& engine,
-                                                                               const Value& canvas) {
+[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
+pointer_dispatcher(Engine& engine, const Value& canvas) {
     if (!canvas.is<ObjectRef>())
         return engine.canvas_pointer_dispatcher.lock();
     for (const auto& [proxy, dispatcher] : proxy_pointer_dispatchers())
@@ -518,19 +520,19 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
     for (unsigned int index = 0; index < events.size(); ++index) {
         listeners.push_back(event_listener_value(pointer_drag_listener(dispatcher, index)));
         MethodCache cache;
-        static_cast<void>(call_method(canvas, "addEventListener", cache,
-                                      Array<Value>{Value(std::string(events[index])),
-                                                   listeners.back()}));
+        static_cast<void>(
+            call_method(canvas, "addEventListener", cache,
+                        Array<Value>{Value(std::string(events[index])), listeners.back()}));
     }
-    set_pointer_drag_cleanup(dispatcher, js::Callback<void()>([canvas, listeners]() {
-                                 for (std::size_t index = 0; index < events.size(); ++index) {
-                                     MethodCache cache;
-                                     static_cast<void>(call_method(
-                                         canvas, "removeEventListener", cache,
-                                         Array<Value>{Value(std::string(events[index])),
-                                                      listeners[index]}));
-                                 }
-                             }));
+    set_pointer_drag_cleanup(
+        dispatcher, js::Callback<void()>([canvas, listeners]() {
+            for (std::size_t index = 0; index < events.size(); ++index) {
+                MethodCache cache;
+                static_cast<void>(
+                    call_method(canvas, "removeEventListener", cache,
+                                Array<Value>{Value(std::string(events[index])), listeners[index]}));
+            }
+        }));
     proxy_pointer_dispatchers().emplace_back(canvas, dispatcher);
     return dispatcher;
 }
@@ -538,13 +540,12 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
 /** A pointer drag's `_colliders`, as the program reads it: its `includes(mesh)`. */
 [[nodiscard]] inline Value pointer_drag_colliders(Engine& engine, PointerDragHandle drag) {
     static const Shape& shape = Shape::literal({"includes"});
-    return make_object(shape, {native_function([&engine, drag](Array<Value> arguments) {
-                           const auto* object =
-                               arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
-                           const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
-                           return Value(mesh != nullptr &&
-                                        pointer_drag_has_collider(engine, drag, *mesh));
-                       })});
+    return make_object(
+        shape, {native_function([&engine, drag](Array<Value> arguments) {
+            const auto* object = arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
+            const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
+            return Value(mesh != nullptr && pointer_drag_has_collider(engine, drag, *mesh));
+        })});
 }
 
 /** A pointer drag's `onHoverStart` (`start`) or `onHoverEnd`, as the program reads it: its `notify()`. */

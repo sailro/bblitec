@@ -49,7 +49,8 @@ inline void revoke_object_url(const Value& url) {
     if (files.length() > 0) {
         const std::string_view bytes = js::file_bytes(engine, files.first);
         const std::vector<std::string> whole{std::string(bytes)};
-        list.push_back(detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, ""))));
+        list.push_back(
+            detail::make_builtin(blob_class, HostObject(js::Blob::from_parts(whole, ""))));
     }
     return Value(std::move(list));
 }

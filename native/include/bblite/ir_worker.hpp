@@ -132,7 +132,8 @@ struct WorkerGlobal {
             const auto* canvas =
                 object ? object->get_if<std::shared_ptr<pal::OffscreenCanvas>>() : nullptr;
             if (!canvas || !*canvas)
-                throw Unsupported("A transfer of other than an OffscreenCanvas is not represented.");
+                throw Unsupported(
+                    "A transfer of other than an OffscreenCanvas is not represented.");
             transfers.push_back(canvas->get());
         }
     }
@@ -187,8 +188,7 @@ inline void add_worker_error_listener(const Value& worker, Value listener) {
     unbox_engine<WorkerRef>(worker, "a Worker")
         ->add_error_listener(pal::Worker::ErrorCallback(
             [listener = std::move(listener)](pal::WorkerErrorEvent& event) {
-                static_cast<void>(
-                    call(listener, Value(), Array<Value>{worker_error_value(event)}));
+                static_cast<void>(call(listener, Value(), Array<Value>{worker_error_value(event)}));
             }));
 }
 

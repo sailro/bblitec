@@ -50,4 +50,4 @@ namespace bbl::ir {
     return engine_array(create_vat_bakes(engine, payloads));
 }
 
-}  // namespace bbl::ir
+} // namespace bbl::ir
