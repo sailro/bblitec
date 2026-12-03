@@ -2529,6 +2529,10 @@ struct TextureData {
     std::shared_ptr<const std::vector<CompressedTexture>> compressed_alternatives;
     std::shared_ptr<GpuTextureSource> gpu_source;
     std::shared_ptr<RenderTextureData> render_source;
+    // A sprite renderer's target texture held as a file texture
+    // (`createRenderTexture2D`, `bbl::ir::sprite_render_texture`): its
+    // handle, which a grid atlas and a renderer's target take as it is.
+    std::optional<SpriteRenderTextureHandle> sprite_render_source;
     // A solid texture held as a file texture (`retained_solid_texture`): its
     // colour, for the bindings that take a solid texture as it is.
     std::optional<SolidTexture> solid_source;

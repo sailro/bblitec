@@ -18,6 +18,40 @@
 namespace bbl::ir {
 
 /**
+ * `createRenderTexture2D(engine, width, height)`: a sprite renderer's
+ * target texture, held as the IR holds a texture (a file texture whose
+ * `sprite_render_source` is its handle), its size the target's.
+ */
+[[nodiscard]] inline StoredTexture sprite_render_texture(Engine& engine, double width,
+                                                         double height) {
+    FileTexture texture;
+    texture.data.sprite_render_source = create_sprite_render_texture(engine, width, height);
+    texture.width = js::to_uint32(width);
+    texture.height = js::to_uint32(height);
+    return texture;
+}
+
+/** The sprite render target a texture holds (`sprite_render_texture`); a TypeError for another. */
+[[nodiscard]] inline SpriteRenderTextureHandle sprite_render_texture_of(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    if (!file || !file->data.sprite_render_source)
+        throw js::NamedError("TypeError",
+                             "setSpriteRendererTarget requires a createRenderTexture2D texture or null.");
+    return *file->data.sprite_render_source;
+}
+
+/**
+ * `texture.texture.destroy()`: a sprite render target's texture disposed;
+ * a file or pixels texture is an immutable engine asset, which nothing
+ * disposes, as the entry compiler takes it.
+ */
+inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    if (file && file->data.sprite_render_source)
+        dispose_sprite_render_texture(engine, *file->data.sprite_render_source);
+}
+
+/**
  * Polylines a program holds (`Vec3[][]`, or one `Vec3[]` row): the nested
  * data the generated line flatten reads, each point's x, y and z ToNumber;
  * a TypeError for a value that is not such a list.

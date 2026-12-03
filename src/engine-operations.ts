@@ -9226,9 +9226,13 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /** Its options, known at generation, as `sprite2DLayerOptionsCpp` spells them. */
+    /** Its options prepared at its site, the same wherever it runs. */
     createSprite2DLayer: {
         features: ["sprite:2d"],
-        parameters: [handle("sprite-atlas"), { kind: "prepared" }],
+        parameters: [
+            handle("sprite-atlas"),
+            { kind: "prepared", anywhere: true },
+        ],
         required: 1,
         spell: (engine, [atlas, options]) =>
             `bbl::create_sprite_2d_layer(${engine}, ${atlas}, ${options})`,
@@ -9733,6 +9737,64 @@ export const ENGINE_OPERATIONS = operations({
         required: 1,
         spell: (engine, [renderer]) =>
             `bbl::register_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    unregisterSpriteRenderer: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::unregister_sprite_renderer(${engine}, ${renderer})`,
+        synchronous: true,
+    },
+    /** A sprite renderer's target, a `createRenderTexture2D` texture (`sprite_render_texture_of`). */
+    setSpriteRendererTarget: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer"), handle("texture")],
+        required: 2,
+        spell: (engine, [renderer, target]) =>
+            `bbl::set_sprite_renderer_target(${engine}, ${renderer}, bbl::ir::sprite_render_texture_of(${target}), true)`,
+        synchronous: true,
+    },
+    /** `setSpriteRendererTarget(renderer, null)` (`foldSpriteRenderTargets`): the swapchain again. */
+    clearSpriteRendererTarget: {
+        features: ["renderer:sprite"],
+        parameters: [handle("sprite-renderer")],
+        required: 1,
+        spell: (engine, [renderer]) =>
+            `bbl::set_sprite_renderer_target(${engine}, ${renderer}, bbl::SpriteRenderTextureHandle{}, false)`,
+        synchronous: true,
+    },
+    /** A sprite renderer's target texture (`sprite_render_texture`), its size the target's. */
+    createRenderTexture2D: {
+        features: ["sprite:2d"],
+        parameters: [
+            handle("engine"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+            {
+                kind: "bag",
+                spell: (options) =>
+                    options.names?.length
+                        ? options.fail(
+                              "createRenderTexture2D options are not reached.",
+                          )
+                        : "",
+            },
+        ],
+        required: 3,
+        spell: (_engine, [engine, width, height]) =>
+            `bbl::ir::sprite_render_texture(${engine}, ${width}, ${height})`,
+        result: "texture",
+        synchronous: true,
+    },
+    /** `texture.texture.destroy()` (`foldSpriteRenderTargets`, `destroy_texture`). */
+    destroyTexture2D: {
+        features: [],
+        parameters: [handle("texture")],
+        required: 1,
+        spell: (engine, [texture]) =>
+            `bbl::ir::destroy_texture(${engine}, ${texture})`,
         synchronous: true,
     },
     disposeSpriteRenderer: {

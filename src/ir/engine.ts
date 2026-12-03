@@ -294,6 +294,7 @@ export function engineStage(
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
     foldEventHandlerStores(program);
+    foldSpriteRenderTargets(program);
     lookUpFormItemsOnTheForm(program);
     dispatchCustomEventsWhole(program);
     pruneSettledBranches(program);
@@ -8203,6 +8204,60 @@ function foldEventHandlerStores(program: IrProgram): void {
                 ],
                 optional: false,
             };
+        });
+}
+
+/**
+ * A sprite renderer's target and a texture's GPU texture as the engine
+ * holds them: `setSpriteRendererTarget(renderer, null)` its target
+ * cleared (`clearSpriteRendererTarget`), and `texture.texture.destroy()`
+ * the texture's disposal (`destroyTexture2D`), as the entry compiler
+ * spells them.
+ */
+function foldSpriteRenderTargets(program: IrProgram): void {
+    const engineCall = (
+        expression: IrExpression,
+        name: string,
+        args: readonly IrExpression[],
+    ): IrExpression => ({
+        node: expression.node,
+        type: expression.type,
+        kind: "call",
+        callee: {
+            kind: "intrinsic",
+            name: `${PINNED_PACKAGE}#${name}`,
+            optional: false,
+        },
+        arguments: args.map((value) => ({ value, spread: false })),
+        optional: false,
+    });
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (expression.kind !== "call") return undefined;
+            if (
+                engineCallName(expression) === "setSpriteRendererTarget" &&
+                expression.arguments.length === 2 &&
+                !expression.arguments.some((argument) => argument.spread) &&
+                generationValue(expression.arguments[1]!.value) === null
+            )
+                return engineCall(expression, "clearSpriteRendererTarget", [
+                    expression.arguments[0]!.value,
+                ]);
+            const callee = expression.callee;
+            const gpu =
+                (callee.kind === "intrinsic" &&
+                    callee.name === "GPUTexture.prototype.destroy" &&
+                    callee.receiver) ||
+                (callee.kind === "method" && callee.name === "destroy")
+                    ? unview(callee.receiver!)
+                    : undefined;
+            if (
+                gpu?.kind === "property" &&
+                gpu.name === "texture" &&
+                engineHandleKind(unview(gpu.object).type) === "texture"
+            )
+                return engineCall(expression, "destroyTexture2D", [gpu.object]);
+            return undefined;
         });
 }
 

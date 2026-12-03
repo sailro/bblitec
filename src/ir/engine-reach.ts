@@ -8257,8 +8257,11 @@ function reachOnce(
                 for (const element of listed.elements) {
                     // A spread's layers, a list the reach knows each of, or
                     // a list of layers of a program none of whose layers
-                    // has depth (`depthLayers`).
-                    const reached = expression(element.value);
+                    // has depth (`depthLayers`); out of run order, what
+                    // the run holds.
+                    const reached = atRunTime
+                        ? runtimeValue(element.value)
+                        : expression(element.value);
                     const layers = element.spread
                         ? reached?.kind === "tuple"
                             ? reached.values
@@ -14596,8 +14599,14 @@ function reachOnce(
             name === "registerScene"
                 ? sceneValue(boundValue(argument(call, 0) ?? call))
                 : undefined;
+        // A sprite renderer retaining no clear colour records nothing a
+        // call of its own adds (`recordPureSpriteVertex`).
+        const options = argument(call, 1);
         if (
             scene !== undefined ||
+            (name === "createSpriteRenderer" &&
+                options !== undefined &&
+                objectField(options, "clearValue") === undefined) ||
             recordsNothingPerCall(operation) ||
             // A texture load the run selects among packaged files records
             // the same candidates at every call (`selectedUrls`).
