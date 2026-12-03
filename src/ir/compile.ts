@@ -152,7 +152,9 @@ export interface IrCompilation {
  * resolves: the entry's name, its window, its asset reads and deployment
  * (asset URLs and files), its page's search, which only a construct the
  * pipeline does not lower yet reads (`location.search`, `import.meta`),
- * refusing at its site; and its host page. Any other option refuses.
+ * refusing at its site; and its host page. The deferred-capability policy
+ * (`deferredCapabilities`) is taken: none of its capabilities is lowered,
+ * so each refuses at its site. Any other option refuses.
  */
 export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "fileName",
@@ -167,6 +169,7 @@ export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
     "search",
     "initialSearch",
     "hostPage",
+    "deferredCapabilities",
 ]);
 
 /**

@@ -3021,7 +3021,10 @@ import {
     MESH_PRIMITIVE_RECORD_FIELDS,
     representedPrimitiveFeatures,
 } from "./mesh-primitive.js";
-import { surfaceResizeFunction } from "./surface-pixel-ratio.js";
+import {
+    surfaceMaxPixelRatioStoreCpp,
+    surfaceResizeFunction,
+} from "./surface-pixel-ratio.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { PINNED_ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
 import { unwrappedIdentifier } from "./syntax.js";
@@ -3340,7 +3343,7 @@ function emitTargetPropertyAssignment(
         const cap = context.compileNumber(expression.right, "double");
         context.emit({
             kind: "expression",
-            code: `bbl::set_surface_max_device_pixel_ratio(${surface}, ${cap}, &${surfaceResizeFunction(context)});`,
+            code: `${surfaceMaxPixelRatioStoreCpp(surface, cap, surfaceResizeFunction(context))};`,
         });
         return true;
     }

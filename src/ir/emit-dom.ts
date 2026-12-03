@@ -17,6 +17,7 @@ import {
     uiDatasetValueCpp,
     uiSetAttributeCpp,
     uiSetBooleanAttributeCpp,
+    uiHasAttributeCpp,
     uiSetCheckedCpp,
     uiSetSelectedCpp,
     uiSetDeclaredAttributeCpp,
@@ -159,6 +160,30 @@ function isCanvasElement(object: EngineOperand): boolean {
 }
 
 /**
+ * An element's boolean states, as the entry compiler reads and stores
+ * them: a form control's `checked` and `selected`, and the boolean
+ * attributes it reflects on any element (`hidden`), on a form control
+ * (`disabled`) or on a details element (`open`); each with the tags it
+ * requires (none for any element) and the refusal of another.
+ */
+const ELEMENT_BOOLEANS: ReadonlyMap<
+    string,
+    { readonly tags?: readonly string[]; readonly refusal: string }
+> = new Map([
+    ["checked", { tags: ["input"], refusal: "UI checked requires an input element." }],
+    ["selected", { tags: ["option"], refusal: "UI selected requires an option element." }],
+    ["hidden", { refusal: "" }],
+    [
+        "disabled",
+        {
+            tags: UI_DISABLED_TAGS,
+            refusal: "UI disabled requires a supported form control.",
+        },
+    ],
+    ["open", { tags: ["details"], refusal: "UI open requires a details element." }],
+]);
+
+/**
  * An element's tag, as the entry compiler's `declaredUiTag` knows it: the
  * one it was created with (`createdTag`), or the one its declared HTML
  * interface names (`elementInterfaceTag`) when every present member of
@@ -293,17 +318,20 @@ export function uiElementRead(
     // A 2D context's canvas is the handle it holds.
     if (name === "canvas" && isCanvas2DContext(object))
         return { cpp: object.cpp, handle: "ui-element" };
-    // A form control's state, as the entry compiler reads it.
-    if (view === "element" && (name === "checked" || name === "selected")) {
-        const required = name === "checked" ? "input" : "option";
+    // A form control's state or a reflected boolean attribute
+    // (`ELEMENT_BOOLEANS`), as the entry compiler reads it.
+    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
+    if (flag) {
         const tag = declaredTag(object);
-        if (tag !== undefined && tag !== required)
-            refuseDom(node, `UI ${name} requires an ${required} element.`);
+        if (tag !== undefined && flag.tags && !flag.tags.includes(tag))
+            refuseDom(node, flag.refusal);
         return {
-            cpp: (name === "checked" ? uiCheckedCpp : uiSelectedCpp)(
-                engine,
-                object.cpp,
-            ),
+            cpp:
+                name === "checked"
+                    ? uiCheckedCpp(engine, object.cpp)
+                    : name === "selected"
+                      ? uiSelectedCpp(engine, object.cpp)
+                      : uiHasAttributeCpp(engine, object.cpp, stringLiteral(name)),
             primitive: "boolean",
         };
     }
@@ -594,36 +622,13 @@ export function uiElementWrite(store: UiElementStore): string | false {
                 ),
         )};`;
     // A form control's state, and the boolean attributes the entry
-    // compiler reflects on any element (`hidden`), on a form control
-    // (`disabled`) or on a details element (`open`), from a value held
-    // as a boolean.
-    if (
-        view === "element" &&
-        (name === "checked" ||
-            name === "selected" ||
-            name === "disabled" ||
-            name === "hidden" ||
-            name === "open")
-    ) {
+    // compiler reflects (`ELEMENT_BOOLEANS`), from a value held as a
+    // boolean.
+    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
+    if (flag) {
         const tag = declaredTag(object);
-        const required =
-            name === "checked"
-                ? ["input"]
-                : name === "selected"
-                  ? ["option"]
-                  : name === "disabled"
-                    ? UI_DISABLED_TAGS
-                    : name === "open"
-                      ? ["details"]
-                      : undefined;
-        if (tag !== undefined && required && !required.includes(tag))
-            refused(
-                name === "disabled"
-                    ? "UI disabled requires a supported form control."
-                    : name === "open"
-                      ? "UI open requires a details element."
-                      : `UI ${name} requires an ${required[0]} element.`,
-            );
+        if (tag !== undefined && flag.tags && !flag.tags.includes(tag))
+            refused(flag.refusal);
         const on =
             holdsOnly(unview(value.expression).type, ["boolean"]) &&
             value.asBoolean

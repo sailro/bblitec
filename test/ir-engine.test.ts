@@ -1400,7 +1400,7 @@ main().catch(console.error);
     // reads the count the frame's call raised.
     assert.match(
         cpp,
-        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*static_cast<double>\(\1\)[^;]*bbl::ir::tuple_number\(\3, 0\)/,
+        /\[&\]\(\) \{ const auto (t\d+) = [^;]*frameFor[^;]*; const auto (t\d+) = \w*tint\([^;]*; const bbl::ir::Value (t\d+) = \2; return bbl::add_sprite_2d_index\([^;]*, \1, [^;]*bbl::ir::tuple_number\(\3, 0\)/,
     );
 });
 
@@ -3420,7 +3420,7 @@ main().catch(console.error);
     // installed on it, lowered once at namespace scope.
     assert.match(
         cpp,
-        /auto l\d+_engine = \[&\]\(\) \{ auto engine = bbl::pal::create_realm_engine\(bbl::EngineOptions\{[^}]*\}, bbl::pal::window_canvas\(l\d+_canvas\)\); bbl::install_surface_resize\(\*engine, &native_resize_surface, &native_resize_surface_auxiliary\); return engine; \}\(\);/,
+        /auto l\d+_engine = \[&\]\(\) \{ const auto canvas = l\d+_canvas; auto engine = bbl::pal::create_realm_engine\(bbl::EngineOptions\{[^}]*\}, bbl::pal::window_canvas\(canvas\)\); bbl::ir::remember_engine_canvas\(\*engine, canvas\); bbl::install_surface_resize\(\*engine, &native_resize_surface, &native_resize_surface_auxiliary\); return engine; \}\(\);/,
     );
     assert.ok(!cpp.includes("unbox_engine<bbl::StoredEngine>"), cpp);
     assert.equal(
@@ -5579,8 +5579,8 @@ main().catch(console.error);
     );
     for (const [deferrals, message] of [
         [
-            "{ shouldHandlePointerDown: (event) => event.target === null }",
-            /attachControl's shouldHandlePointerDown's read of its event's target is not spelled yet/,
+            "{ shouldHandlePointerDown: (event) => event.currentTarget === null }",
+            /attachControl's shouldHandlePointerDown's read of its event's currentTarget is not spelled yet/,
         ],
         [
             "{ shouldHandlePointerDown: (event) => { event.preventDefault(); return true; } }",
@@ -5872,10 +5872,11 @@ main().catch(console.error);
     // The helpers run in order to completion: no realm, no promise.
     assert.doesNotMatch(cpp, /run_window_application|promise/i);
     assert.equal([...cpp.matchAll(/\bf\d+_load\(\w+, /g)].length, 2, cpp);
-    // A helper also called without awaiting it stays asynchronous: refused.
+    // A helper also called without awaiting it runs its load out of run
+    // order: refused.
     assert.throws(
         () => compile('    void load(engine, "https://example.com/c.gltf");'),
-        /An asynchronous function running engine operations, called without awaiting it, is not reached yet/,
+        /An engine operation that records per call, where the engine reach does not walk it once in run order, is not reached yet/,
     );
 });
 
@@ -11984,10 +11985,10 @@ main().catch(console.error);
         cpp,
         /bbl::observable_vec3_set\(\(\w+_text\)->scaling, text_argument_0, text_argument_1, text_argument_2\);/,
     );
-    assert.throws(
-        () =>
-            compileIrSource(
-                `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+    // A store read as a value: the field written, then the value stored.
+    assert.match(
+        compileIrSource(
+            `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
     const engine = await createEngine(canvas);
@@ -12001,9 +12002,9 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `,
-                { fileName: "camera-fov-value.ts" },
-            ),
-        /A store on an engine object read as a value is spelled only for an engine object value/,
+            { fileName: "camera-fov-value.ts" },
+        ).cpp,
+        /double l\d+_fov = \[&\]\(\) \{ bbl::handle_at\(\w+\.cameras, \w+\)\.fov = 0\.8; return 0\.8; \}\(\);/,
     );
 });
 test("grabs a render task's scene colour in the raw mode and reads the grab's textures live, the linear mode refused", () => {
@@ -12581,7 +12582,11 @@ main().catch(console.error);
 `,
         { fileName: "tuple-colour.ts" },
     );
-    assert.ok(cpp.includes("bbl::ir::tuple_numbers("), cpp);
+    // The call runs once, its lanes read off the value it returns.
+    assert.match(
+        cpp,
+        /const bbl::ir::Value (t\d+) = f\d+_colorFor\(\w+\); bbl::set_material_diffuse_color\([^;]*bbl::ir::element\(\1, 0\.0\)[^;]*bbl::ir::element\(\1, 2\.0\)/,
+    );
 });
 
 test("folds a shader source writing a known number's text", () => {
@@ -15487,7 +15492,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(bbl::ir::Value\(bbl::ir::Function\(bbl::js::make_closure\(std::tuple<bbl::js::Callback<void\(\)>>\{bbl::attach_configurable_free_control\(\w+, \w+, \w+, bbl::ConfigurableFreeControlOptions\{std::vector<std::string>\{[^}]*\}, std::nullopt, std::nullopt, 5\.0\}\)\}/,
+        /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(bbl::ir::callback_value\(bbl::attach_configurable_free_control\(\w+, \w+, \w+, bbl::ConfigurableFreeControlOptions\{std::vector<std::string>\{[^}]*\}, std::nullopt, std::nullopt, 5\.0\}\)\)/,
     );
     assert.ok(manifest.features.includes("camera:configurable-free"));
     const tools = optionalNativeFixtureTools(false);

@@ -165,6 +165,7 @@ import {
 import { numberConstantValue } from "./number-intrinsics.js";
 import { readFrozenParticleProperty } from "./particle-buffer.js";
 import { recordAt } from "./record-access.js";
+import { surfaceMaxPixelRatioCpp } from "./surface-pixel-ratio.js";
 import { clusteredLightProperty } from "./clustered-light-surface.js";
 import { staticFetchProperty } from "./static-fetch.js";
 import {
@@ -4629,7 +4630,7 @@ export class PropertyAccessLowerer {
         if (owner.kind === "engine" && property === "maxDevicePixelRatio") {
             return {
                 kind: "number",
-                cpp: `bbl::surface_max_device_pixel_ratio(${owner.cpp})`,
+                cpp: surfaceMaxPixelRatioCpp(owner.cpp),
                 impure: true,
             };
         }

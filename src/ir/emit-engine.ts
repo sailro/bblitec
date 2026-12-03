@@ -75,6 +75,8 @@ import {
 } from "../compiler/intrinsics/camera.js";
 import {
     lowerResizeSurface,
+    surfaceMaxPixelRatioCpp,
+    surfaceMaxPixelRatioStoreCpp,
     surfaceResizeInstallCpp,
 } from "../compiler/surface-pixel-ratio.js";
 import {
@@ -1116,6 +1118,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::scene_node_name_value(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
+            // An engine's surface pixel ratio cap.
+            if (object.handle === "engine" && name === "maxDevicePixelRatio")
+                return {
+                    cpp: surfaceMaxPixelRatioCpp(object.cpp),
+                    primitive: "number",
+                };
             // A realm engine's canvas, the element it was created on.
             if (options.realm && object.handle === "engine" && name === "canvas")
                 return {
@@ -2029,6 +2037,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             // A mesh's boolean record field (`meshRecordField`, the entry
             // compiler's table; its feature the engine reach's).
+            // An application realm's surface cap: stored, its surface
+            // resized by the realm's installed resize.
+            if (object.handle === "engine" && name === "maxDevicePixelRatio") {
+                if (!options.realm)
+                    return refuse(
+                        node,
+                        "An engine's maxDevicePixelRatio is stored in an application realm, whose DOM canvas it sizes.",
+                    );
+                if (operator !== undefined)
+                    return refuse(node, "maxDevicePixelRatio takes a plain store.");
+                return `${surfaceMaxPixelRatioStoreCpp(
+                    object.cpp,
+                    spellArgument({ kind: "number", precision: "double" }, value, name),
+                    options.native.define("native_resize_surface", lowerResizeSurface),
+                )};`;
+            }
             // A mesh's private primitive state, as the entry compiler
             // stores it: each value a conditional's arms may store one the
             // native state represents (`MESH_PRIMITIVE_OPTIONS`), read at run

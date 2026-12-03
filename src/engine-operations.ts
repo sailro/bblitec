@@ -10360,6 +10360,14 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
+    /** `resizeSurface(engine)`: an engine is its own primary surface, resized as `resizeEngine` resizes it. */
+    resizeSurface: {
+        features: [],
+        parameters: [handle("engine")],
+        required: 1,
+        spell: () => "",
+        synchronous: true,
+    },
     /**
      * A Standard material's lightmap: a loaded file texture, or null to clear
      * it (`bbl::FileTexture{}`), bound ahead of registration

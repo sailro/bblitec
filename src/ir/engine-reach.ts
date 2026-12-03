@@ -1795,8 +1795,23 @@ function reachInnerMarkup(
     },
 ): void {
     const stores: (IrExpression & { kind: "assign" })[] = [];
+    /** A navigation of the window: in a window application, whose page then reads its location at run time. */
+    const navigates = (site: ts.Node): void => {
+        if (!location.realm)
+            refuse(
+                site,
+                "A navigation of the window (a link's href, a store to its location, location.assign) outside a window application is not reached yet.",
+            );
+        if (!location.runtime) throw new RuntimeSearchParamsRequired(true);
+    };
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                expression.callee.name === "location.assign"
+            )
+                navigates(expression.node);
             if (
                 expression.kind !== "assign" ||
                 expression.target.kind !== "property"
@@ -1833,15 +1848,8 @@ function reachInnerMarkup(
                     owner.name === "location" &&
                     (expression.target.name === "search" ||
                         expression.target.name === "href"))
-            ) {
-                if (!location.realm)
-                    refuse(
-                        expression.node,
-                        "A navigation of the window (a link's href, a store to its location) outside a window application is not reached yet.",
-                    );
-                if (!location.runtime)
-                    throw new RuntimeSearchParamsRequired(true);
-            }
+            )
+                navigates(expression.node);
         });
     if (stores.length === 0) return;
     // A flat markup a store builds, as the entry compiler's
@@ -8314,10 +8322,21 @@ function reachOnce(
                     { parallaxOcclusion: true },
                 );
                 return undefined;
-            // Nothing natively (`resizeEngineCpp`, the IR taking no
-            // workers): the call is erased.
+            // Nothing natively outside an application realm, where the call
+            // is erased; in one, the resize its realm engine installed
+            // (`resizeEngineCpp`).
             case "resizeEngine":
-                if (resizeEngineCpp("", false) === "") generated.add(call);
+            case "resizeSurface":
+                if (!facts.realm) {
+                    if (resizeEngineCpp("", false) === "") generated.add(call);
+                    return undefined;
+                }
+                preparedCalls.set(call, (_engine, operands) =>
+                    resizeEngineCpp(
+                        spelledOperand(call, name, operands)(0).cpp,
+                        true,
+                    ),
+                );
                 return undefined;
             // A Standard lightmap, bound ahead of registration: a texture the
             // reach knows loaded from a file, or null; out of run order, only
@@ -15463,7 +15482,13 @@ function reachOnce(
     const fetchedBytesFiles = (
         bytes: IrExpression | undefined,
     ): readonly string[] | undefined => {
-        const awaited = bytes && unview(bytes);
+        // Through the local a spilled await holds them in (`spillLeadingAwaits`).
+        const held = bytes && unview(bytes);
+        const spilled =
+            held?.kind === "local" && !held.local.reassigned
+                ? localInitializer(held.local)
+                : bytes;
+        const awaited = spilled && unview(spilled);
         const read =
             awaited?.kind === "await" ? unview(awaited.value) : undefined;
         if (

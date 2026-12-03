@@ -20,6 +20,20 @@ export function lowerResizeSurface(name: string): {
     return lowerSurfaceResize(sharedPinnedContext(), name);
 }
 
+/** `engine.maxDevicePixelRatio`, the cap its surface resize reads. */
+export function surfaceMaxPixelRatioCpp(engine: string): string {
+    return `bbl::surface_max_device_pixel_ratio(${engine})`;
+}
+
+/** `engine.maxDevicePixelRatio = cap` in an application realm: the cap stored, the surface resized by `resize` (`lowerResizeSurface`). */
+export function surfaceMaxPixelRatioStoreCpp(
+    engine: string,
+    cap: string,
+    resize: string,
+): string {
+    return `bbl::set_surface_max_device_pixel_ratio(${engine}, ${cap}, &${resize})`;
+}
+
 /**
  * A realm engine's surface resize installed (`resize`, the lowered
  * `resizeSurface`), as a statement: the pin's `createEngine` resizes its

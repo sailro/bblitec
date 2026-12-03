@@ -27,7 +27,10 @@ import {
     libraryName,
 } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
-import { domInstanceOfCpp } from "../compiler/dom-targets.js";
+import {
+    domInstanceOfCpp,
+    windowInterfaceTypeof,
+} from "../compiler/dom-targets.js";
 import {
     canvasSizeAxis,
     canvasSizeCpp,
@@ -4191,6 +4194,22 @@ class ProgramEmitter {
                     declarationOrigin(declaration) === "dom"
                 )
                     return { cpp: 'std::string("function")', held: "string" };
+                // `typeof ResizeObserver`: a Window interface native
+                // represents, as the entry compiler answers it.
+                const represented =
+                    expression.operator === "typeof" && tested.kind === "global"
+                        ? windowInterfaceTypeof(
+                              tested.name,
+                              this.engineProgram?.facts.realm
+                                  ? { namespace: undefined }
+                                  : undefined,
+                          )
+                        : undefined;
+                if (represented)
+                    return {
+                        cpp: `std::string(${stringLiteral(represented)})`,
+                        held: "string",
+                    };
                 return this.unary(
                     expression.operator,
                     expression.operator === "typeof"
@@ -4425,7 +4444,7 @@ class ProgramEmitter {
                         prelude: [],
                         read: location[member],
                         write: (value) =>
-                            windowLocationStoreCpp(member, value, location.href),
+                            `${windowLocationStoreCpp(member, value, location.href)};`,
                         held: "string",
                     };
                 }
@@ -6448,6 +6467,7 @@ class ProgramEmitter {
                     this.program,
                     (expression) => callbackFunction(expression, this.program),
                 )).has(node),
+            documentHref: () => this.engineProgram?.runtimeLocation?.href,
         };
     }
     /** The event method calls a reading listener's record serves (`servedEventMethodCalls`), made once. */

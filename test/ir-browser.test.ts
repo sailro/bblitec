@@ -242,8 +242,8 @@ test("calls a pointer listener reading its event with a record of the members it
         assert.match(cpp, pattern);
     for (const [listener, message] of [
         [
-            "(e) => { console.log(e.target); }",
-            "A pointer listener's read of its event's target is not spelled yet.",
+            "(e) => { console.log(e.currentTarget); }",
+            "A pointer listener's read of its event's currentTarget is not spelled yet.",
         ],
         [
             "(e) => { console.log(e); }",
@@ -498,8 +498,8 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     for (const [type, listener, message] of [
         [
             "keydown",
-            "(e) => { console.log(e.target); }",
-            "A keyboard listener's read of its event's target is not spelled yet.",
+            "(e) => { console.log(e.currentTarget); }",
+            "A keyboard listener's read of its event's currentTarget is not spelled yet.",
         ],
         [
             "touchmove",
@@ -850,7 +850,7 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
         ],
         [
             'const link = document.createElement("a");\n    link.href = "/next";',
-            "A navigation of the window (a link's href, a store to its location) outside a window application is not reached yet.",
+            "A navigation of the window (a link's href, a store to its location, location.assign) outside a window application is not reached yet.",
         ],
         [
             'const box = document.createElement("div");\n    box.className += " open";',

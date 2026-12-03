@@ -93,18 +93,19 @@ export function emitWindowLocationAssignment(
     const value = lowerer.compileForSink(expression.right, { kind: "string" });
     context.emit({
         kind: "expression",
-        code: windowLocationStoreCpp(
+        code: `${windowLocationStoreCpp(
             member,
             value,
             runtimeLocationHrefCpp(context.options),
-        ),
+        )};`,
     });
     return true;
 }
 
 /**
  * `location.search = query` or `location.href = url` (`member`) of
- * `value`, the document's live href `href`, as both pipelines spell it.
+ * `value`, the document's live href `href`, as both pipelines spell it;
+ * `location.assign(url)` is the href's.
  */
 export function windowLocationStoreCpp(
     member: "search" | "href",
@@ -112,8 +113,8 @@ export function windowLocationStoreCpp(
     href: string,
 ): string {
     return member === "search"
-        ? `bbl::pal::window_location_set_search(${value});`
-        : `bbl::pal::window_location_assign(${value}, ${href});`;
+        ? `bbl::pal::window_location_set_search(${value})`
+        : `bbl::pal::window_location_assign(${value}, ${href})`;
 }
 
 /**
@@ -161,7 +162,11 @@ export function compileWindowServiceCall(
         });
         return {
             kind: "void",
-            cpp: `bbl::pal::window_location_assign(${target}, ${runtimeLocationHrefCpp(context.options)})`,
+            cpp: windowLocationStoreCpp(
+                "href",
+                target,
+                runtimeLocationHrefCpp(context.options),
+            ),
         };
     }
     if (callee?.owner === "location" && callee.name === "reload") {

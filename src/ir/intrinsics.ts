@@ -52,6 +52,7 @@ import {
     PERFORMANCE_TIME_ORIGIN_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
+import { windowLocationStoreCpp } from "../compiler/window-events.js";
 import {
     DATE_FIELD_METHODS,
     dateFieldMethod,
@@ -239,6 +240,11 @@ export interface IntrinsicSpelling {
      * (`servedEventMethodCalls`).
      */
     servedEventMethod(): boolean;
+    /**
+     * The document's live href where the program navigates its window
+     * (`runtimeLocationHrefCpp`); undefined where it does not.
+     */
+    documentHref(): string | undefined;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -1895,6 +1901,55 @@ function windowObjectRows(): [string, Speller][] {
                 };
             },
         ],
+        // An observer of a retained element's client box, its callback
+        // called with no argument; held as a value (`box_engine`).
+        [
+            "ResizeObserver",
+            (call, spelling) => {
+                if (!spelling.realm())
+                    spelling.refuse(
+                        "A ResizeObserver outside an application realm is not spelled yet.",
+                    );
+                const [callback] = call.arguments;
+                if (
+                    !call.construct ||
+                    call.arguments.length !== 1 ||
+                    callback!.spread ||
+                    callback!.functionParameters !== 0
+                )
+                    spelling.refuse(
+                        "A ResizeObserver of other than a program function declaring no parameter is not spelled yet.",
+                    );
+                return {
+                    cpp: `bbl::ir::box_engine(bbl::pal::create_resize_observer(bbl::ir::void_callback(${spelling.convert(callback!, "value")})))`,
+                    held: "value",
+                };
+            },
+        ],
+        ...(["observe", "unobserve", "disconnect"] as const).map(
+            (method): [string, Speller] => [
+                `ResizeObserver.prototype.${method}`,
+                (call, spelling) => {
+                    const observer = `bbl::ir::unbox_engine<std::shared_ptr<bbl::pal::ResizeObserver>>(${call.receiver ? spelling.convert(call.receiver, "value") : spelling.refuse("A ResizeObserver method takes its observer.")}, "a ResizeObserver")`;
+                    if (method === "disconnect") {
+                        plainArguments(call, spelling, 0, 0);
+                        return { cpp: `${observer}->disconnect()`, held: "void" };
+                    }
+                    const [element] = plainArguments(call, spelling, 1, 1);
+                    return {
+                        cpp: `${observer}->${method}(${
+                            element!.held === "handle:ui-element" ||
+                            element!.held === "value"
+                                ? spelling.convert(element!, "handle:ui-element")
+                                : spelling.refuse(
+                                      "Resize observation requires a retained Window element.",
+                                  )
+                        })`,
+                        held: "void",
+                    };
+                },
+            ],
+        ),
         [
             "MutationObserver",
             (call, spelling) => {
@@ -3780,6 +3835,23 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             }),
         ],
     ),
+    // A navigation of this window (the reach read its location at run
+    // time), as `location.href`'s store navigates.
+    [
+        "location.assign",
+        (call, spelling) => {
+            const [url] = plainArguments(call, spelling, 1, 1);
+            const href =
+                spelling.documentHref() ??
+                spelling.refuse(
+                    "location.assign outside a window application reading its location is not spelled.",
+                );
+            return {
+                cpp: windowLocationStoreCpp("href", spelling.string(url!), href),
+                held: "void",
+            };
+        },
+    ],
     // The window's dispatch of a CustomEvent it constructs
     // (`dispatchCustomEventsWhole`): its detail crosses as JSON, as the
     // window's custom event listeners read it (`custom_event_value`).
