@@ -52,6 +52,7 @@ import {
     engineCounter,
     fieldLocation,
     isBarrierProperty,
+    fieldOptionalScalar,
     fieldPrimitive,
     accessNumberRead,
     helperDataRead,
@@ -1301,7 +1302,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             }
             const primitive = fieldPrimitive(object.handle, name);
-            return primitive ? { cpp: location, primitive } : { cpp: location };
+            if (primitive) return { cpp: location, primitive };
+            // A primitive the field may leave absent: undefined, or it.
+            return fieldOptionalScalar(object.handle, name)
+                ? { cpp: `bbl::ir::optional_scalar(${location})`, value: true }
+                : { cpp: location };
         },
         wholeRead: (site, index) => {
             const spelling = options.storeSpellings.get(site);

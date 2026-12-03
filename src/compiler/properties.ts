@@ -928,6 +928,32 @@ export function fieldValueKind(
 }
 
 /**
+ * Whether a field rule's read of `owner.property` is a primitive the
+ * native field may leave absent (a mesh's `visible`, a task's
+ * `executionEnabled`), which reads undefined then; IR engine emission
+ * reads it as a value.
+ */
+export function fieldOptionalScalar(owner: string, property: string): boolean {
+    for (const rule of propertyRules)
+        if (
+            rule.owner === owner &&
+            rule.property === property &&
+            ("record" in rule || "field" in rule) &&
+            "value" in rule
+        )
+            return (
+                rule.nativeOptionalScalar !== undefined ||
+                (rule.value === "data" &&
+                    rule.dataType?.kind === "optional" &&
+                    rule.dataType.undefinedOnly === true &&
+                    ["boolean", "number", "string"].includes(
+                        rule.dataType.inner.kind,
+                    ))
+            );
+    return false;
+}
+
+/**
  * The number an access rule reads as `owner.property` (a GPU texture's
  * `width`) over the owner held as `ownerCpp`, where one claims it; IR
  * engine emission reads through it.

@@ -25,6 +25,7 @@ import {
     babylonLoadCpp,
     babylonLoadOptionsCpp,
     gltfLoadCpp,
+    nodeContainerMeshesCpp,
 } from "../../engine-operations.js";
 import { stringLiteral } from "../../cpp-literals.js";
 import {
@@ -690,7 +691,7 @@ function compileNodeContainerMeshes(
     return {
         kind: "data",
         engineCpp,
-        cpp: `bbl::container_meshes(${engineCpp}, ${nodes})`,
+        cpp: nodeContainerMeshesCpp(engineCpp, nodes),
         dataType: {
             kind: "vector",
             element: { kind: "handle", handle: "mesh" },

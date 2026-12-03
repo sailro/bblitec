@@ -5912,10 +5912,207 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
     );
 }
 
+/** The meshes the pin's container walk finds under scene nodes (`getContainerMeshes({ entities })`), as both pipelines spell it. */
+export function nodeContainerMeshesCpp(engine: string, nodes: string): string {
+    return `bbl::container_meshes(${engine}, ${nodes})`;
+}
+
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
 export function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
 }
+
+/**
+ * The private Lite physics records a program reads past the public API
+ * (`body._world`, `world._bodies`, `world._thin`, `world._hknp`), as both
+ * pipelines spell them over the native world: typed transports across
+ * the solver boundary.
+ */
+export const PHYSICS_PRIVATE = {
+    bodyWorld: (body: string): string =>
+        `bbl::upstream::physics_body_world(${body})`,
+    nativeBody: (body: string): string =>
+        `bbl::upstream::physics_native_body(${body})`,
+    hasBody: (world: string, body: string): string =>
+        `(bbl::js::array_index_of(bbl::upstream::physics_world_state(${world}).bodies, ${body}) >= 0.0)`,
+    bodyCount: (world: string): string =>
+        `static_cast<double>(bbl::upstream::physics_world_state(${world}).bodies.size())`,
+    /** Whether the world's thin-instance context (`_thin`) exists. */
+    thinEnabled: (world: string): string =>
+        `bbl::upstream::physics_world_state(${world}).thin_enabled`,
+    /** The context's `count(body)` or `instance(body, index)`, optional. */
+    thinCall: (
+        method: "count" | "instance",
+        world: string,
+        body: string,
+        index?: string,
+    ): string =>
+        `bbl::upstream::physics_thin_${method}(${world}, ${body}${index === undefined ? "" : `, ${index}`})`,
+    /** Havok's `ActivationState` enum, part of the transport's ABI. */
+    activationStates: { ACTIVE: 0, INACTIVE: 1 },
+    setActive: (body: string, state: string): string =>
+        `bbl::upstream::physics_native_set_active(${body}, (${state}) == 0.0)`,
+} as const;
+
+/**
+ * Havok's native body calls a program makes through a world's `_hknp`:
+ * each its native function, the shapes of its arguments after the body
+ * (a number list, or a transform's position and rotation lists) and of
+ * its `[status, value]` result where it returns one. Both pipelines spell
+ * them.
+ */
+export const HAVOK_NATIVE_CALLS: Readonly<
+    Record<
+        string,
+        {
+            readonly native: string;
+            readonly args: readonly ("numbers" | "transform")[];
+            readonly result?: "numbers" | "transform";
+        }
+    >
+> = {
+    HP_Body_GetQTransform: {
+        native: "physics_native_get_transform",
+        args: [],
+        result: "transform",
+    },
+    HP_Body_GetLinearVelocity: {
+        native: "physics_native_get_linear_velocity",
+        args: [],
+        result: "numbers",
+    },
+    HP_Body_SetQTransform: {
+        native: "physics_native_set_transform",
+        args: ["transform"],
+    },
+    HP_Body_SetLinearVelocity: {
+        native: "physics_native_set_linear_velocity",
+        args: ["numbers"],
+    },
+    HP_Body_SetAngularVelocity: {
+        native: "physics_native_set_angular_velocity",
+        args: ["numbers"],
+    },
+    HP_Body_ApplyImpulse: {
+        native: "physics_native_apply_impulse",
+        args: ["numbers", "numbers"],
+    },
+};
+
+/** A value's number list as a Havok argument takes it, its whole length. */
+function havokNumbersCpp(field: SpelledField): string {
+    return `bbl::ir::number_list(${field.boxed?.() ?? field.fail("A Havok argument is a list of numbers here.")})`;
+}
+
+/**
+ * The IR's rows of the private physics records (`PHYSICS_PRIVATE`,
+ * `HAVOK_NATIVE_CALLS`), named by the member chain the IR folds into them
+ * (`foldPhysicsPrivateMembers`): no pinned export names them.
+ */
+export const PHYSICS_PRIVATE_OPERATIONS: Readonly<
+    Record<string, EngineOperation>
+> = {
+    "PhysicsBody._world": {
+        features: [],
+        parameters: [handle("physics-body")],
+        required: 1,
+        spell: (_engine, [body]) => PHYSICS_PRIVATE.bodyWorld(body ?? ""),
+        result: "physics-world",
+        synchronous: true,
+    },
+    "PhysicsBody._hkBody": {
+        features: [],
+        parameters: [handle("physics-body")],
+        required: 1,
+        spell: (_engine, [body]) =>
+            `bbl::ir::box_engine(${PHYSICS_PRIVATE.nativeBody(body ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    "PhysicsWorld._bodies.includes": {
+        features: [],
+        parameters: [handle("physics-world"), handle("physics-body")],
+        required: 2,
+        spell: (_engine, [world, body]) =>
+            `bbl::ir::Value(${PHYSICS_PRIVATE.hasBody(world ?? "", body ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    "PhysicsWorld._bodies.length": {
+        features: [],
+        parameters: [handle("physics-world")],
+        required: 1,
+        spell: (_engine, [world]) =>
+            `bbl::ir::Value(${PHYSICS_PRIVATE.bodyCount(world ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    // Undefined where the world has no thin-instance context.
+    "PhysicsWorld._thin?.count": {
+        features: ["physics:thin-instances"],
+        parameters: [handle("physics-world"), handle("physics-body")],
+        required: 2,
+        spell: (_engine, [world, body]) =>
+            `[&](const auto& world, const auto& body) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) return bbl::ir::Value(); const auto count = ${PHYSICS_PRIVATE.thinCall("count", "world", "body")}; return count ? bbl::ir::Value(*count) : bbl::ir::Value(); }(${world}, ${body})`,
+        value: true,
+        synchronous: true,
+    },
+    // A TypeError where the world has no thin-instance context.
+    "PhysicsWorld._thin!.instance": {
+        features: ["physics:thin-instances"],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, index]) =>
+            `[&](const auto& world, const auto& body, double index) -> bbl::ir::Value { if (!${PHYSICS_PRIVATE.thinEnabled("world")}) throw bbl::js::NamedError("TypeError", "Cannot read properties of undefined (reading 'instance')"); const auto native = ${PHYSICS_PRIVATE.thinCall("instance", "world", "body", "index")}; return native ? bbl::ir::box_engine(*native) : bbl::ir::Value(); }(${world}, ${body}, ${index})`,
+        value: true,
+        synchronous: true,
+    },
+    "PhysicsWorld._hknp.HP_Body_SetActivationState": {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-native-body"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [, body, state]) =>
+            `bbl::ir::Value(${PHYSICS_PRIVATE.setActive(body ?? "", state ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
+    ...Object.fromEntries(
+        Object.entries(HAVOK_NATIVE_CALLS).map(
+            ([method, call]): [string, EngineOperation] => [
+                `PhysicsWorld._hknp.${method}`,
+                {
+                    features: [],
+                    parameters: [
+                        handle("physics-world"),
+                        handle("physics-native-body"),
+                        ...call.args.map(
+                            (shape): EngineArgument => ({
+                                kind: "bag",
+                                spell: (field) =>
+                                    shape === "numbers"
+                                        ? havokNumbersCpp(field)
+                                        : `[](const bbl::ir::Value& transform) { return bbl::upstream::PhysicsNativeTransform{bbl::ir::number_list(bbl::ir::element(transform, 0.0)), bbl::ir::number_list(bbl::ir::element(transform, 1.0))}; }(${field.boxed?.() ?? field.fail("A Havok transform is a value here.")})`,
+                            }),
+                        ),
+                    ],
+                    required: 2 + call.args.length,
+                    spell: (_engine, [, body, ...args]) =>
+                        `bbl::ir::data_value(bbl::upstream::${call.native}(${[body, ...args].join(", ")}))`,
+                    value: true,
+                    synchronous: true,
+                },
+            ],
+        ),
+    ),
+};
 
 /**
  * An optional physics option a bag spells at run time, as the generated
@@ -8371,7 +8568,10 @@ export const ENGINE_OPERATIONS = operations({
                         );
                     const field = limits.field;
                     return cameraLimitsCpp(
-                        CAMERA_LIMIT_PROPERTIES.map((name) => field(name)?.cpp),
+                        CAMERA_LIMIT_PROPERTIES.map((name) => {
+                            const limit = field(name);
+                            return limit && (limit.number?.() ?? limit.cpp);
+                        }),
                     );
                 },
             },
@@ -9171,6 +9371,43 @@ export const ENGINE_OPERATIONS = operations({
      * mesh collection, which the loader filled in the walk's order (the
      * entry compiler's `assetMeshCollection`), as the program's array.
      */
+    /**
+     * `getContainerMeshes({ entities })` (`foldNodeContainerMeshes`): a
+     * container built in code over retained scene nodes, the pin's walk
+     * native over their live children (`nodeContainerMeshesCpp`).
+     */
+    "getContainerMeshes({ entities })": {
+        features: ["scene:node-transforms"],
+        parameters: [
+            {
+                kind: "bag",
+                spell: (entities) =>
+                    `bbl::js::Array<bbl::SceneNodeHandle>{${(
+                        entities.elements?.() ??
+                        entities.fail(
+                            "A container literal's entities are an array literal here.",
+                        )
+                    )
+                        .map(
+                            (node) =>
+                                (node.handle === "scene-node" ||
+                                node.handle === "mesh" ||
+                                node.handle === "transform-node"
+                                    ? node.cpp
+                                    : node.asHandle?.("scene-node")) ??
+                                node.fail(
+                                    "A container literal's entity is a scene node here.",
+                                ),
+                        )
+                        .join(", ")}}`,
+            },
+        ],
+        required: 1,
+        spell: (engine, [nodes]) =>
+            `bbl::ir::engine_array(${nodeContainerMeshesCpp(engine, nodes ?? "")})`,
+        value: true,
+        synchronous: true,
+    },
     getContainerMeshes: {
         features: [],
         parameters: [handle("asset")],
@@ -11805,6 +12042,7 @@ export const MESH_ATTRIBUTE_UPDATES = {
 
 const operationsByName: ReadonlyMap<string, EngineOperation> = new Map([
     ...Object.entries(ENGINE_OPERATIONS),
+    ...Object.entries(PHYSICS_PRIVATE_OPERATIONS),
     ...[...inertPinnedExports].map((name): [string, EngineOperation] => [
         name,
         {

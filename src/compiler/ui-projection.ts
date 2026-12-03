@@ -1,6 +1,6 @@
 import { isUiTreeRead } from "./properties.js";
 import { UiStyleLowering } from "./ui-style-lowering.js";
-import { hostUiCpp, hostUiTags } from "./host-ui.js";
+import { hostDatasetSource, hostUiCpp, hostUiTags } from "./host-ui.js";
 import {
     DEGRADED_UI_STYLE_PROPERTIES,
     INERT_UI_STYLE_PROPERTIES,
@@ -79,7 +79,6 @@ import { parseHtmlFragments } from "../host-page-parser.js";
 import { pinCpp } from "./evaluation-order.js";
 import { stripUiCssComments } from "../ui-css-syntax.js";
 import { documentLookupId } from "../ui-selector.js";
-import { nativeHostUiElements } from "./types.js";
 import { validateFileAccept } from "./browser-file.js";
 import { CompileError } from "./compile-error.js";
 import {
@@ -144,9 +143,7 @@ import {
     valueClassOfString,
     valueOperands,
     yieldedOperands,
-    writeSites,
     writeSiteOf,
-    accessKey,
     isMemberAccess,
 } from "./syntax.js";
 import { stringConcatPart } from "./expressions.js";
@@ -1233,78 +1230,11 @@ export class UiProjection {
             return undefined;
         const owner = this.uiElementValue(value.expression.expression);
         const id = owner?.uiHostId ?? owner?.uiLookupId;
-        const attribute = `data-${value.name.text.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
-        const host =
+        const source =
             id === undefined
                 ? undefined
-                : [
-                      ...nativeHostUiElements(
-                          this.context.options.hostPage?.hostUi?.elements ?? [],
-                      ),
-                  ].find((element) => element.attributes?.id === id);
-        const source = host?.attributes?.[attribute];
-        return source !== undefined && !this.programWritesUiAttribute(attribute)
-            ? [source]
-            : undefined;
-    }
-
-    /**
-     * Whether any program source may write the named attribute: a dataset
-     * write or delete of its key, an attribute call naming it or a dynamic
-     * name, or an Object.assign into a dataset.
-     */
-    private programWritesUiAttribute(attribute: string): boolean {
-        const key = attribute
-            .slice("data-".length)
-            .replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase());
-        const isDataset = (node: ts.Expression): boolean => {
-            const value = this.context.unwrap(node);
-            return (
-                ts.isPropertyAccessExpression(value) &&
-                value.name.text === "dataset"
-            );
-        };
-        const writesKey = (target: ts.Expression): boolean => {
-            const value = this.context.unwrap(target);
-            if (
-                (!ts.isPropertyAccessExpression(value) &&
-                    !ts.isElementAccessExpression(value)) ||
-                !isDataset(value.expression)
-            )
-                return false;
-            // A key only the run time knows may be this one.
-            const name = accessKey(value);
-            return name === undefined || name === key;
-        };
-        const writes = (node: ts.Node): boolean => {
-            if (writeSites(node).some(({ target }) => writesKey(target)))
-                return true;
-            if (ts.isCallExpression(node)) {
-                const name = namedMember(
-                    this.context.checker,
-                    this.context.unwrap(node.expression),
-                )?.name;
-                const first = node.arguments[0]
-                    ? this.context.unwrap(node.arguments[0])
-                    : undefined;
-                if (
-                    (name === "setAttribute" ||
-                        name === "removeAttribute" ||
-                        name === "toggleAttribute" ||
-                        name === "setAttributeNS" ||
-                        name === "removeAttributeNS") &&
-                    (!first ||
-                        !ts.isStringLiteralLike(first) ||
-                        first.text.toLowerCase() === attribute)
-                )
-                    return true;
-                if (name === "assign" && first && isDataset(first)) return true;
-            }
-            return ts.forEachChild(node, writes) ?? false;
-        };
-        return this.context
-            .sourceFiles()
-            .some((file) => !file.isDeclarationFile && writes(file));
+                : hostDatasetSource(this.context, id, value.name.text);
+        return source !== undefined ? [source] : undefined;
     }
 
     /** Evaluate helper receivers at admitted operations, not during erasure probes. */

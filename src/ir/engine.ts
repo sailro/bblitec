@@ -1,6 +1,7 @@
 import ts from "typescript";
 import {
     engineOperation,
+    PHYSICS_PRIVATE,
     PINNED_SUBPATH_OPERATIONS,
 } from "../engine-operations.js";
 import {
@@ -298,6 +299,8 @@ export function engineStage(
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
     wrapPinnedOperationValues(program, checker);
+    foldPhysicsPrivateMembers(program);
+    foldNodeContainerMeshes(program);
     foldEventHandlerStores(program);
     foldSpriteRenderTargets(program);
     lookUpFormItemsOnTheForm(program);
@@ -1404,10 +1407,21 @@ function unchangedElements(
                                   record.fields[index] !== undefined &&
                                   primitive(record.fields[index]),
                           )
-                    : primitive(element.value);
+                    : primitive(element.value) ||
+                          isFunctionType(element.value.type);
             })
         );
     });
+}
+
+/**
+ * Whether a type is a function's alone (a callback's): its value, held
+ * whole, aliases no literal's data.
+ */
+function isFunctionType(type: ts.Type): boolean {
+    return (
+        type.getCallSignatures().length > 0 && type.getProperties().length === 0
+    );
 }
 
 /**
@@ -2230,15 +2244,17 @@ function recordLocalInitializers(program: IrProgram): void {
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
                     const element = unview(statement.initializer);
-                    // A primitive element aliases nothing: a read of the
-                    // element on its own.
+                    // A primitive element aliases nothing, nor does a
+                    // function's (the literal holds the function itself):
+                    // a read of the element on its own.
                     if (
                         element.kind === "element" &&
                         !holdsOnly(statement.local.type, [
                             "number",
                             "string",
                             "boolean",
-                        ])
+                        ]) &&
+                        !isFunctionType(statement.local.type)
                     ) {
                         takenBy(element.object, statement.local);
                         readElements.add(element);
@@ -8611,13 +8627,30 @@ function isGlobalObject(expression: IrExpression): boolean {
     );
 }
 
-/** The window's dispatch of a CustomEvent its call constructs (`dispatchCustomEventsWhole`). */
-export const DISPATCH_WINDOW_CUSTOM_EVENT = "window.dispatchEvent(CustomEvent)";
+/**
+ * The window's or the document's dispatch of a CustomEvent its call
+ * constructs (`dispatchCustomEventsWhole`), by the library operation it
+ * folds.
+ */
+export const DISPATCH_CUSTOM_EVENTS: ReadonlyMap<
+    string,
+    { readonly name: string; readonly target: "window" | "document" }
+> = new Map([
+    [
+        "dispatchEvent",
+        { name: "window.dispatchEvent(CustomEvent)", target: "window" },
+    ],
+    [
+        "document.dispatchEvent",
+        { name: "document.dispatchEvent(CustomEvent)", target: "document" },
+    ],
+]);
 
 /**
- * `dispatchEvent(new CustomEvent(type, init))` on the window: the event
- * the call constructs is the dispatch's own, so the dispatch takes its type
- * and init (as the entry compiler dispatches an owned payload).
+ * `dispatchEvent(new CustomEvent(type, init))` on the window or the
+ * document: the event the call constructs is the dispatch's own, so the
+ * dispatch takes its type and init (as the entry compiler dispatches an
+ * owned payload).
  */
 function dispatchCustomEventsWhole(program: IrProgram): void {
     for (const fn of program.functions)
@@ -8625,11 +8658,12 @@ function dispatchCustomEventsWhole(program: IrProgram): void {
             if (
                 expression.kind !== "call" ||
                 expression.callee.kind !== "intrinsic" ||
-                expression.callee.name !== "dispatchEvent" ||
                 expression.arguments.length !== 1 ||
                 expression.arguments[0]!.spread
             )
                 return undefined;
+            const dispatch = DISPATCH_CUSTOM_EVENTS.get(expression.callee.name);
+            if (!dispatch) return undefined;
             const event = unview(expression.arguments[0]!.value);
             if (event.kind !== "new-intrinsic" || event.name !== "CustomEvent")
                 return undefined;
@@ -8637,7 +8671,7 @@ function dispatchCustomEventsWhole(program: IrProgram): void {
                 ...expression,
                 callee: {
                     kind: "intrinsic",
-                    name: DISPATCH_WINDOW_CUSTOM_EVENT,
+                    name: dispatch.name,
                     optional: false,
                 },
                 arguments: event.arguments,
@@ -8957,6 +8991,207 @@ function wrapPinnedOperationValues(
                       function: wrapped,
                   }
                 : undefined;
+        });
+}
+
+/**
+ * The private Lite physics records a program reads past the public API,
+ * as the entry compiler reads them (`readPhysicsProperty`,
+ * `compilePhysicsMethodCall`): `body._world` and `body._hkBody`,
+ * `world._bodies.includes(body)` and its `length`,
+ * `world._thin?.count(body)`, `world._thin!.instance(body, index)` and
+ * `world._hknp`'s body calls, each the engine operation of its member
+ * chain (`PHYSICS_PRIVATE_OPERATIONS`), `_hknp.ActivationState`'s members
+ * their numbers. Any other use of a private member stays, which emission
+ * refuses.
+ */
+function foldPhysicsPrivateMembers(program: IrProgram): void {
+    const kind = (value: IrExpression) => engineHandleKind(unview(value).type);
+    // The world a read of its member `name` reads it of.
+    const worldOf = (
+        value: IrExpression,
+        name: string,
+    ): IrExpression | undefined => {
+        const read = unview(value);
+        return read.kind === "property" &&
+            read.name === name &&
+            kind(read.object) === "physics-world"
+            ? read.object
+            : undefined;
+    };
+    // A fold's operands may hold another: to a fixpoint.
+    let folded = true;
+    const operation = (
+        site: IrExpression,
+        name: string,
+        args: readonly IrExpression[],
+    ): IrExpression => {
+        folded = true;
+        return {
+            node: site.node,
+            type: site.type,
+            kind: "call",
+            callee: {
+                kind: "intrinsic",
+                name: `${PINNED_PACKAGE}#${name}`,
+                optional: false,
+            },
+            arguments: args.map((value) => ({ value, spread: false })),
+            optional: false,
+        };
+    };
+    const states: Readonly<Record<string, number>> =
+        PHYSICS_PRIVATE.activationStates;
+    while (folded) {
+        folded = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                if (expression.kind === "property") {
+                    if (
+                        kind(expression.object) === "physics-body" &&
+                        (expression.name === "_world" ||
+                            expression.name === "_hkBody")
+                    )
+                        return operation(
+                            expression,
+                            `PhysicsBody.${expression.name}`,
+                            [expression.object],
+                        );
+                    const bodies = worldOf(expression.object, "_bodies");
+                    if (bodies && expression.name === "length")
+                        return operation(
+                            expression,
+                            "PhysicsWorld._bodies.length",
+                            [bodies],
+                        );
+                    const enumeration = unview(expression.object);
+                    return enumeration.kind === "property" &&
+                        enumeration.name === "ActivationState" &&
+                        worldOf(enumeration.object, "_hknp") &&
+                        Object.hasOwn(states, expression.name)
+                        ? {
+                              node: expression.node,
+                              type: expression.type,
+                              kind: "constant",
+                              value: states[expression.name],
+                          }
+                        : undefined;
+                }
+                // `world._thin?.count(body)`, the whole chain.
+                const chain =
+                    expression.kind === "optional-chain"
+                        ? unview(expression.value)
+                        : undefined;
+                const call = chain ?? expression;
+                if (
+                    call.kind !== "call" ||
+                    call.arguments.some((each) => each.spread)
+                )
+                    return undefined;
+                const args = call.arguments.map((each) => each.value);
+                const callee = call.callee;
+                // `includes` of the list, as the array's method or a member call.
+                if (
+                    !chain &&
+                    ((callee.kind === "intrinsic" &&
+                        callee.name === "Array.prototype.includes") ||
+                        (callee.kind === "method" &&
+                            !callee.optional &&
+                            callee.name === "includes")) &&
+                    callee.receiver &&
+                    args.length === 1
+                ) {
+                    const world = worldOf(callee.receiver, "_bodies");
+                    return world
+                        ? operation(
+                              expression,
+                              "PhysicsWorld._bodies.includes",
+                              [world, args[0]!],
+                          )
+                        : undefined;
+                }
+                if (callee.kind !== "method") return undefined;
+                const thin = worldOf(callee.receiver, "_thin");
+                if (thin) {
+                    if (
+                        chain &&
+                        callee.optional &&
+                        callee.receiver.kind === "property" &&
+                        callee.name === "count" &&
+                        args.length === 1
+                    )
+                        return operation(
+                            expression,
+                            "PhysicsWorld._thin?.count",
+                            [thin, ...args],
+                        );
+                    return !chain &&
+                        !callee.optional &&
+                        callee.receiver.kind === "view" &&
+                        callee.name === "instance" &&
+                        args.length === 2
+                        ? operation(
+                              expression,
+                              "PhysicsWorld._thin!.instance",
+                              [thin, ...args],
+                          )
+                        : undefined;
+                }
+                const module = worldOf(callee.receiver, "_hknp");
+                const name = `PhysicsWorld._hknp.${callee.name}`;
+                return module &&
+                    !chain &&
+                    !callee.optional &&
+                    engineOperation(name)?.required === args.length + 1
+                    ? operation(expression, name, [module, ...args])
+                    : undefined;
+            });
+    }
+}
+
+/**
+ * `getContainerMeshes({ entities: [...] })` over scene nodes the program
+ * holds, the entry compiler's `compileNodeContainerMeshes`: the walk of
+ * its operation of its own. One cloned entity alone stays: emission holds
+ * that container as the clone's asset (`containerLiteralEntity`).
+ */
+function foldNodeContainerMeshes(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            const [container] =
+                engineCallName(expression) === "getContainerMeshes" &&
+                expression.kind === "call" &&
+                expression.arguments.length === 1
+                    ? expression.arguments
+                    : [];
+            const literal =
+                container && !container.spread
+                    ? unview(container.value)
+                    : undefined;
+            const entities =
+                literal?.kind === "object" &&
+                literal.layout.fields.length === 1 &&
+                literal.layout.fields[0]!.name === "entities"
+                    ? literal.fields[0]
+                    : undefined;
+            const list = entities && unview(entities);
+            if (
+                expression.kind !== "call" ||
+                list?.kind !== "array" ||
+                (list.elements.length === 1 &&
+                    engineCallName(unview(list.elements[0]!.value)) ===
+                        "cloneTransformNode")
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: {
+                    kind: "intrinsic",
+                    name: `${PINNED_PACKAGE}#getContainerMeshes({ entities })`,
+                    optional: false,
+                },
+                arguments: [{ value: entities!, spread: false }],
+            };
         });
 }
 
@@ -9417,6 +9652,66 @@ export function callbackFunction(
         : closure?.kind === "call"
           ? callbackFunction(closure, program)
           : undefined;
+}
+
+/**
+ * The program functions a callback argument may be: its one function
+ * (`callbackFunction`), or, for a local taking each element of a
+ * read-only array literal a loop iterates (`literalElements`), directly
+ * or as one lane of each (a destructured `[id, handler]`), each
+ * element's; undefined where one is not known.
+ */
+export function callbackFunctions(
+    expression: IrExpression,
+    program?: IrProgram,
+): readonly IrFunction[] | undefined {
+    const one = callbackFunction(expression, program);
+    if (one) return [one];
+    const value = unview(expression);
+    // The closure a plain assignment before it in its block gave it.
+    const assigned =
+        value.kind === "local" && value.local.reassigned
+            ? assignedValueRead(value)
+            : undefined;
+    const closure = assigned && callbackFunction(assigned, program);
+    if (closure) return [closure];
+    if (value.kind !== "local" || value.local.reassigned) return undefined;
+    const initializer = localInitializers.get(value.local);
+    const lane = initializer && unview(initializer);
+    const index =
+        lane?.kind === "element" ? generationValue(lane.index) : undefined;
+    let element = lane?.kind === "element" ? unview(lane.object) : value;
+    // Through the aliases a destructuring binds (`const tmp = item`).
+    while (element.kind === "local" && !loopIterables.has(element.local)) {
+        const alias = localInitializers.get(element.local);
+        const aliased = alias && unview(alias);
+        if (aliased?.kind !== "local") break;
+        element = aliased;
+    }
+    const iterable =
+        element.kind === "local" && !element.local.reassigned
+            ? loopIterables.get(element.local)
+            : undefined;
+    const elements = iterable && literalElements(iterable);
+    if (!elements || (lane?.kind === "element" && typeof index !== "number"))
+        return undefined;
+    const functions: IrFunction[] = [];
+    for (const each of elements) {
+        const tuple = unview(each);
+        const held =
+            typeof index === "number"
+                ? tuple.kind === "array"
+                    ? tuple.elements[index]
+                    : undefined
+                : { spread: false, value: each };
+        const found =
+            held && !held.spread
+                ? callbackFunction(held.value, program)
+                : undefined;
+        if (!found) return undefined;
+        functions.push(found);
+    }
+    return functions;
 }
 
 /**

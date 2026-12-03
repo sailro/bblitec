@@ -979,6 +979,34 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
     return lanes;
 }
 
+/** A tuple argument's number lanes, all of them (a native library call's list). */
+[[nodiscard]] inline js::Array<double> number_list(const Value& tuple) {
+    return tuple_numbers(tuple, static_cast<std::size_t>(tuple_size(tuple)));
+}
+
+/**
+ * A native library result of numbers (a Havok call's `[status, value]`):
+ * a number, or fresh arrays of the lanes of its lists and products.
+ */
+[[nodiscard]] inline Value data_value(double number) { return Value(number); }
+template <typename T> [[nodiscard]] Value data_value(const js::Array<T>& list);
+template <typename... T> [[nodiscard]] Value data_value(const js::Product<T...>& product);
+template <typename T> [[nodiscard]] Value data_value(const js::Array<T>& list) {
+    Array<Value> lanes;
+    lanes.reserve(list.size());
+    for (std::size_t index = 0; index < list.size(); ++index)
+        lanes.push_back(data_value(list[index]));
+    return Value(std::move(lanes));
+}
+template <typename... T> [[nodiscard]] Value data_value(const js::Product<T...>& product) {
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        Array<Value> lanes;
+        lanes.reserve(sizeof...(T));
+        (lanes.push_back(data_value(product.template get<I>())), ...);
+        return Value(std::move(lanes));
+    }(std::index_sequence_for<T...>{});
+}
+
 /** A native result that may be absent (`js::Nullable<T>`): null, or its handle boxed. */
 template <typename T> [[nodiscard]] Value nullable_engine(const js::Nullable<T>& value) {
     return value.has_value() ? box_engine(*value) : Value(Null{});
@@ -996,6 +1024,11 @@ template <std::size_t N> [[nodiscard]] Value tuple_value(const js::Tuple<N>& tup
 /** A native number that may be null (`js::Nullable<double>`, a library record's `number | null`): null, or the number. */
 [[nodiscard]] inline Value nullable_number(const js::Nullable<double>& value) {
     return value.has_value() ? Value(*value) : Value(Null{});
+}
+
+/** A native scalar a record may leave absent (a mesh's `visible`): undefined, or the scalar. */
+template <typename Optional> [[nodiscard]] Value optional_scalar(const Optional& value) {
+    return value.has_value() ? Value(*value) : Value();
 }
 
 /** A native tuple that may be absent (`js::Nullable<js::Tuple<N>>`): null, or its lanes (`tuple_value`). */

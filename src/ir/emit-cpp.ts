@@ -99,6 +99,7 @@ import { SSAO_COMPUTED_KEY_STORE } from "../compiler/intrinsics/ssao-options.js"
 import { refuse, refuseEngine, refusalUnit, statementUnit } from "./refusal.js";
 import {
     callbackFunction,
+    callbackFunctions,
     engineCallName,
     generationValue,
     nativeTypeof,
@@ -1349,6 +1350,7 @@ class ProgramEmitter {
         // read once per lane, so one whose read runs no code.
         if (
             object.kind === "property" &&
+            ["x", "y", "z"].every((lane) => expression.type.getProperty(lane)) &&
             this.engineTypeOf(object.object, true) &&
             !hasEffects(object.object, this.accessorsDefined)
         ) {
@@ -6987,8 +6989,14 @@ class ProgramEmitter {
             argument: IrArgument | undefined,
         ): IntrinsicOperand => {
             const closure = argument && unview(argument.value);
-            const called =
-                argument && callbackFunction(argument.value, this.program);
+            // The program functions it may be: its one, or several none
+            // of which declares a parameter, which it then takes none of.
+            const choices =
+                argument && callbackFunctions(argument.value, this.program);
+            const called = choices?.length === 1 ? choices[0] : undefined;
+            const parameterless =
+                choices?.every((each) => each.parameters.length === 0) ===
+                true;
             const eventUse =
                 called?.parameters.length === 1
                     ? eventParameterUse(called, this.program)
@@ -7011,7 +7019,9 @@ class ProgramEmitter {
                     : {}),
                 ...(called
                     ? { functionParameters: called.parameters.length }
-                    : {}),
+                    : parameterless
+                      ? { functionParameters: 0 }
+                      : {}),
                 ...(eventUse ? { eventUse } : {}),
                 ...(argument
                     ? { possible: () => possibleValues(argument.value) }

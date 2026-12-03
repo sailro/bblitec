@@ -6,7 +6,7 @@
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
-    DISPATCH_WINDOW_CUSTOM_EVENT,
+    DISPATCH_CUSTOM_EVENTS,
     FORM_NAMED_ITEM,
     GLOBAL_DEFINE_PROPERTY,
     generationValue,
@@ -1796,20 +1796,9 @@ function windowListenerRows(): [string, Speller][] {
         if (name === "error" || name === "unhandledrejection") {
             const rejection = name === "unhandledrejection";
             addition = `bbl::pal::window_on_application_error(${rejection}, ${identity}, bbl::ir::application_error_listener<bbl::pal::ApplicationErrorEvent>(listener, ${rejection}), false)`;
-        } else if (domListenerFamily(name) === "custom") {
-            const prefix = `${engine}, bbl::DomEventTarget::window(), ${cppStringLiteral(name)}`;
-            addition = domListenerOnCpp(
-                "custom",
-                prefix,
-                identity,
-                "bbl::ir::custom_event_listener<bbl::PlatformCustomEvent>(listener)",
-                {
-                    capture: "false",
-                    once: "false",
-                    passive: `bbl::dom_listener_passive_default(${prefix})`,
-                },
-            );
-        } else
+        } else if (domListenerFamily(name) === "custom")
+            addition = customListenerChangeCpp(engine, "window", name, false);
+        else
             return spelling.refuse(
                 `A window listener for '${name}' is not spelled yet.`,
             );
@@ -1825,10 +1814,39 @@ function windowListenerRows(): [string, Speller][] {
 }
 
 /**
+ * A custom event listener of the window or the document held as
+ * `listener` (`on_dom_custom`), called with its event as a record
+ * (`custom_event_value`), or its removal by the listener's identity.
+ */
+function customListenerChangeCpp(
+    engine: string,
+    target: "window" | "document",
+    name: string,
+    removing: boolean,
+): string {
+    const prefix = `${engine}, bbl::DomEventTarget::${target}(), ${cppStringLiteral(name)}`;
+    const identity = "bbl::ir::listener_identity(listener)";
+    return removing
+        ? domListenerOffCpp("custom", prefix, identity, "false")
+        : domListenerOnCpp(
+              "custom",
+              prefix,
+              identity,
+              "bbl::ir::custom_event_listener<bbl::PlatformCustomEvent>(listener)",
+              {
+                  capture: "false",
+                  once: "false",
+                  passive: `bbl::dom_listener_passive_default(${prefix})`,
+              },
+          );
+}
+
+/**
  * `document.addEventListener("visibilitychange", listener)` and its
  * removal: the engine's document visibility (`on_visibility_change`), as
  * the entry compiler's platform listener, the listener a program function
- * declaring no parameter.
+ * declaring no parameter; a custom event's, a program function declaring
+ * at most its event (`customListenerChangeCpp`).
  */
 function documentListenerRows(): [string, Speller][] {
     const change =
@@ -1838,6 +1856,23 @@ function documentListenerRows(): [string, Speller][] {
             if (dom) return dom;
             const [type, listener] = plainArguments(call, spelling, 2, 2);
             const name = type?.constant?.value;
+            if (typeof name === "string" && domListenerFamily(name) === "custom") {
+                const parameters =
+                    listener?.closureParameters ?? listener?.functionParameters;
+                if (parameters === undefined || parameters > 1)
+                    spelling.refuse(
+                        "A document custom event listener other than a program function declaring at most its event is not spelled yet.",
+                    );
+                const engine =
+                    spelling.engine() ??
+                    spelling.refuse(
+                        "A DOM operation in a program without its engine is not spelled yet.",
+                    );
+                return {
+                    cpp: `[&](const bbl::ir::Value listener) { static_cast<void>(${customListenerChangeCpp(engine, "document", name, removing)}); }(${spelling.convert(listener!, "value")})`,
+                    held: "void",
+                };
+            }
             // The document's visibility is its own engine's; the pointer
             // lock the engine the program creates holds.
             const channel =
@@ -2249,7 +2284,12 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             name,
             ["platform:window", "ui:rml"],
         ]),
-        [DISPATCH_WINDOW_CUSTOM_EVENT, ["input:dom", "data:json"]],
+        ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
+            ({ name }): [string, readonly Feature[]] => [
+                name,
+                ["input:dom", "data:json"],
+            ],
+        ),
         ...webStorageRows().map(([name]): [string, readonly Feature[]] => [
             name,
             [WEB_STORAGE_AREAS[webStorageArea(name)].feature],
@@ -4099,29 +4139,31 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             };
         },
     ],
-    // The window's dispatch of a CustomEvent it constructs
-    // (`dispatchCustomEventsWhole`): its detail crosses as JSON, as the
-    // window's custom event listeners read it (`custom_event_value`).
-    [
-        DISPATCH_WINDOW_CUSTOM_EVENT,
-        (call, spelling) => {
-            const [type, init] = plainArguments(call, spelling, 1, 2);
-            const name = type!.constant?.value;
-            if (typeof name !== "string" || !isCustomDomEventName(name))
-                spelling.refuse(
-                    "A dispatched CustomEvent's type is a custom event name generation knows.",
-                );
-            // A nullish init is none, as the entry compiler's absent one.
-            const absent = jsonAbsenceCpp("undefined");
-            const options = init
-                ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`
-                : absent;
-            return {
-                cpp: `bbl::dispatch_custom_event(${engine(spelling)}, bbl::DomEventTarget::window(), bbl::custom_event_from_options(${cppStringLiteral(name as string)}, ${options}))`,
-                held: "boolean",
-            };
-        },
-    ],
+    // The window's or the document's dispatch of a CustomEvent it
+    // constructs (`dispatchCustomEventsWhole`): its detail crosses as JSON,
+    // as the target's custom event listeners read it (`custom_event_value`).
+    ...[...DISPATCH_CUSTOM_EVENTS.values()].map(
+        ({ name: dispatch, target }): [string, Speller] => [
+            dispatch,
+            (call, spelling) => {
+                const [type, init] = plainArguments(call, spelling, 1, 2);
+                const name = type!.constant?.value;
+                if (typeof name !== "string" || !isCustomDomEventName(name))
+                    spelling.refuse(
+                        "A dispatched CustomEvent's type is a custom event name generation knows.",
+                    );
+                // A nullish init is none, as the entry compiler's absent one.
+                const absent = jsonAbsenceCpp("undefined");
+                const options = init
+                    ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`
+                    : absent;
+                return {
+                    cpp: `bbl::dispatch_custom_event(${engine(spelling)}, bbl::DomEventTarget::${target}(), bbl::custom_event_from_options(${cppStringLiteral(name as string)}, ${options}))`,
+                    held: "boolean",
+                };
+            },
+        ],
+    ),
     [
         "JSON.stringify",
         (call, spelling) => {

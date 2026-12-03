@@ -1,4 +1,7 @@
+import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
+import { accessKey, writeSites } from "./syntax.js";
+import { namedMember } from "./symbols.js";
 import { EmissionSet } from "./emission-transaction.js";
 import { recordAt } from "./record-access.js";
 import {
@@ -27,6 +30,81 @@ export function linksThisContext(
         target === undefined ||
         ["", "_self", "_parent", "_top"].includes(target)
     );
+}
+
+/**
+ * A host page element's dataset value (`element.dataset.key`) as its
+ * markup declares it, where no program source may write the attribute: a
+ * dataset write or delete of its key, an attribute call naming it or a
+ * dynamic name, or an Object.assign into a dataset. Undefined otherwise.
+ * Both pipelines read an image source's candidates through it.
+ */
+export function hostDatasetSource(
+    context: {
+        readonly checker: ts.TypeChecker;
+        readonly unwrap: (expression: ts.Expression) => ts.Expression;
+        readonly sourceFiles: () => readonly ts.SourceFile[];
+        readonly options: { readonly hostPage?: HostPage };
+    },
+    id: string,
+    key: string,
+): string | undefined {
+    const attribute = `data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+    const host = [
+        ...nativeHostUiElements(context.options.hostPage?.hostUi?.elements ?? []),
+    ].find((element) => element.attributes?.id === id);
+    const source = host?.attributes?.[attribute];
+    if (source === undefined) return undefined;
+    const isDataset = (node: ts.Expression): boolean => {
+        const value = context.unwrap(node);
+        return (
+            ts.isPropertyAccessExpression(value) &&
+            value.name.text === "dataset"
+        );
+    };
+    const writesKey = (target: ts.Expression): boolean => {
+        const value = context.unwrap(target);
+        if (
+            (!ts.isPropertyAccessExpression(value) &&
+                !ts.isElementAccessExpression(value)) ||
+            !isDataset(value.expression)
+        )
+            return false;
+        // A key only the run time knows may be this one.
+        const name = accessKey(value);
+        return name === undefined || name === key;
+    };
+    const writes = (node: ts.Node): boolean => {
+        if (writeSites(node).some(({ target }) => writesKey(target)))
+            return true;
+        if (ts.isCallExpression(node)) {
+            const name = namedMember(
+                context.checker,
+                context.unwrap(node.expression),
+            )?.name;
+            const first = node.arguments[0]
+                ? context.unwrap(node.arguments[0])
+                : undefined;
+            if (
+                (name === "setAttribute" ||
+                    name === "removeAttribute" ||
+                    name === "toggleAttribute" ||
+                    name === "setAttributeNS" ||
+                    name === "removeAttributeNS") &&
+                (!first ||
+                    !ts.isStringLiteralLike(first) ||
+                    first.text.toLowerCase() === attribute)
+            )
+                return true;
+            if (name === "assign" && first && isDataset(first)) return true;
+        }
+        return ts.forEachChild(node, writes) ?? false;
+    };
+    return context
+        .sourceFiles()
+        .some((file) => !file.isDeclarationFile && writes(file))
+        ? undefined
+        : source;
 }
 
 /** The host page's elements that have an id: each id's lowercase tag. */

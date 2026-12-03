@@ -6,6 +6,7 @@ import type { PropertyContext } from "./properties.js";
 import { argumentAt } from "./syntax.js";
 import { valueForKind, type Value } from "./types.js";
 import type { NamedMember } from "./symbols.js";
+import { HAVOK_NATIVE_CALLS, PHYSICS_PRIVATE } from "../engine-operations.js";
 
 interface PhysicsCallContext
     extends
@@ -50,13 +51,13 @@ export function readPhysicsProperty(
         if (property === "_world")
             return handle(
                 "physics-world",
-                `bbl::upstream::physics_body_world(${owner.cpp})`,
+                PHYSICS_PRIVATE.bodyWorld(owner.cpp),
                 owner,
             );
         if (property === "_hkBody")
             return handle(
                 "physics-native-body",
-                `bbl::upstream::physics_native_body(${owner.cpp})`,
+                PHYSICS_PRIVATE.nativeBody(owner.cpp),
                 owner,
             );
         if (property === "node")
@@ -64,7 +65,7 @@ export function readPhysicsProperty(
                 ...handle("scene-node", physicsBodyNodeCpp(owner.cpp), owner),
                 engineCpp:
                     owner.engineCpp ??
-                    `(*bbl::upstream::physics_world_state(bbl::upstream::physics_body_world(${owner.cpp})).engine)`,
+                    `(*bbl::upstream::physics_world_state(${PHYSICS_PRIVATE.bodyWorld(owner.cpp)}).engine)`,
             };
     }
     if (owner.kind === "physics-world") {
@@ -76,7 +77,7 @@ export function readPhysicsProperty(
             context.reachFeature("physics:thin-instances", expression);
             return {
                 kind: "data",
-                cpp: `([&]() -> bbl::js::Nullable<bbl::upstream::PhysicsWorldHandle> { const auto world = ${owner.cpp}; if (bbl::upstream::physics_world_state(world).thin_enabled) return world; return std::nullopt; }())`,
+                cpp: `([&]() -> bbl::js::Nullable<bbl::upstream::PhysicsWorldHandle> { const auto world = ${owner.cpp}; if (${PHYSICS_PRIVATE.thinEnabled("world")}) return world; return std::nullopt; }())`,
                 dataType: {
                     kind: "optional",
                     undefinedOnly: true,
@@ -91,16 +92,24 @@ export function readPhysicsProperty(
         return {
             kind: "record",
             cpp: "",
-            recordProperties: {
-                ACTIVE: { kind: "number", cpp: "0.0", staticNumber: 0 },
-                INACTIVE: { kind: "number", cpp: "1.0", staticNumber: 1 },
-            },
+            recordProperties: Object.fromEntries(
+                Object.entries(PHYSICS_PRIVATE.activationStates).map(
+                    ([name, state]) => [
+                        name,
+                        {
+                            kind: "number",
+                            cpp: `${state}.0`,
+                            staticNumber: state,
+                        },
+                    ],
+                ),
+            ),
         };
     }
     if (owner.kind === "physics-body-list" && property === "length")
         return {
             kind: "number",
-            cpp: `static_cast<double>(bbl::upstream::physics_world_state(${owner.cpp}).bodies.size())`,
+            cpp: PHYSICS_PRIVATE.bodyCount(owner.cpp),
         };
     if (owner.kind === "scene-node" && property === "name") {
         const engine = context.requireEngine(owner, expression);
@@ -112,49 +121,29 @@ export function readPhysicsProperty(
     }
 }
 
-const rawCalls = new Map<
-    string,
-    { name: string; args: readonly DataType[]; result?: DataType }
->([
-    [
-        "HP_Body_GetQTransform",
-        {
-            name: "physics_native_get_transform",
-            args: [],
-            result: {
-                kind: "product",
-                elements: [{ kind: "number" }, transform],
-            },
-        },
-    ],
-    [
-        "HP_Body_GetLinearVelocity",
-        {
-            name: "physics_native_get_linear_velocity",
-            args: [],
-            result: {
-                kind: "product",
-                elements: [{ kind: "number" }, numbers],
-            },
-        },
-    ],
-    [
-        "HP_Body_SetQTransform",
-        { name: "physics_native_set_transform", args: [transform] },
-    ],
-    [
-        "HP_Body_SetLinearVelocity",
-        { name: "physics_native_set_linear_velocity", args: [numbers] },
-    ],
-    [
-        "HP_Body_SetAngularVelocity",
-        { name: "physics_native_set_angular_velocity", args: [numbers] },
-    ],
-    [
-        "HP_Body_ApplyImpulse",
-        { name: "physics_native_apply_impulse", args: [numbers, numbers] },
-    ],
-]);
+const shapes = { numbers, transform } as const;
+/** A Havok body call's native function and data types (`HAVOK_NATIVE_CALLS`). */
+function rawCall(
+    method: string,
+): { name: string; args: readonly DataType[]; result?: DataType } | undefined {
+    const call = Object.hasOwn(HAVOK_NATIVE_CALLS, method)
+        ? HAVOK_NATIVE_CALLS[method]
+        : undefined;
+    return (
+        call && {
+            name: call.native,
+            args: call.args.map((shape) => shapes[shape]),
+            ...(call.result
+                ? {
+                      result: {
+                          kind: "product",
+                          elements: [{ kind: "number" }, shapes[call.result]],
+                      },
+                  }
+                : {}),
+        }
+    );
+}
 
 /** Called transactionally: ordinary arrays and local methods keep their dispatch. */
 export function compilePhysicsMethodCall(
@@ -164,7 +153,7 @@ export function compilePhysicsMethodCall(
 ): Value | undefined {
     const method = callee.name;
     if (
-        !rawCalls.has(method) &&
+        !rawCall(method) &&
         ![
             "HP_Body_SetActivationState",
             "count",
@@ -226,7 +215,7 @@ function compileReceiverCall(
         });
         return {
             kind: "boolean",
-            cpp: `(bbl::js::array_index_of(bbl::upstream::physics_world_state(${receiver.cpp}).bodies, ${body}) >= 0.0)`,
+            cpp: PHYSICS_PRIVATE.hasBody(receiver.cpp, body),
         };
     }
     if (
@@ -253,8 +242,8 @@ function compileReceiverCall(
         ).cpp;
         const index =
             method === "instance"
-                ? `, ${context.compileNumber(argumentAt(call, 1), "double")}`
-                : "";
+                ? context.compileNumber(argumentAt(call, 1), "double")
+                : undefined;
         const type: DataType = {
             kind: "optional",
             undefinedOnly: true,
@@ -263,12 +252,12 @@ function compileReceiverCall(
         const cppType = context.dataTypes.cppType(type);
         return {
             kind: "data",
-            cpp: `([](const auto& value) -> ${cppType} { return value ? ${cppType}{*value} : ${cppType}{}; })(bbl::upstream::physics_thin_${method}(${receiver.cpp}, ${body}${index}))`,
+            cpp: `([](const auto& value) -> ${cppType} { return value ? ${cppType}{*value} : ${cppType}{}; })(${PHYSICS_PRIVATE.thinCall(method, receiver.cpp, body, index)})`,
             dataType: type,
         };
     }
     if (receiver.kind !== "physics-module") return;
-    const descriptor = rawCalls.get(method);
+    const descriptor = rawCall(method);
     if (!descriptor && method !== "HP_Body_SetActivationState") return;
     const count = descriptor ? descriptor.args.length + 1 : 2;
     context.expectArgumentCount(call, count, count);
@@ -287,7 +276,10 @@ function compileReceiverCall(
     if (method === "HP_Body_SetActivationState")
         return {
             kind: "number",
-            cpp: `bbl::upstream::physics_native_set_active(${savedBody.cpp}, (${context.compileNumber(argumentAt(call, 1), "double")}) == 0.0)`,
+            cpp: PHYSICS_PRIVATE.setActive(
+                savedBody.cpp,
+                context.compileNumber(argumentAt(call, 1), "double"),
+            ),
             dataType: { kind: "number" },
         };
     const args = descriptor!.args.map((type, index) => {

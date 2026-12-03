@@ -203,7 +203,12 @@ function declaredTags(object: EngineOperand): ReadonlySet<string> | undefined {
     const created = createdTag(object);
     if (created !== undefined)
         return created === null ? undefined : new Set([created]);
-    const tags = unionMembers(object.expression.type)
+    return elementTypeTags(object.expression.type);
+}
+
+/** The tags each present member of an element type names; undefined where one names none. */
+function elementTypeTags(type: ts.Type): ReadonlySet<string> | undefined {
+    const tags = unionMembers(type)
         .filter(
             (member) =>
                 !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
@@ -212,6 +217,12 @@ function declaredTags(object: EngineOperand): ReadonlySet<string> | undefined {
     return tags.length > 0 && tags.every((tag) => tag !== undefined)
         ? new Set(tags)
         : undefined;
+}
+
+/** The one tag an element type names (`elementTypeTags`); undefined otherwise. */
+export function elementTypeTag(type: ts.Type): string | undefined {
+    const tags = elementTypeTags(type);
+    return tags?.size === 1 ? [...tags][0] : undefined;
 }
 
 /** Whether every tag an element may be is one of `tags` (`declaredTags`). */
@@ -462,6 +473,11 @@ export interface UiElementStore {
     readonly linkNavigation: (engine: string) => string;
     /** Whether the element is a host page's link the reach found by its id (`link-href`). */
     readonly pageLink: boolean;
+    /**
+     * Where the store is an img's src whose sources the reach packaged
+     * (`image-source`): the lowered source generation knows, if it does.
+     */
+    readonly imageSource: { readonly literal?: string } | undefined;
 }
 
 /**
@@ -715,6 +731,10 @@ export function uiElementWrite(store: UiElementStore): string | false {
             ? `static_cast<void>(${order});`
             : `${uiSetTabIndexCpp(engine, object.cpp, order)};`;
     }
+    // An img's src, its sources packaged: the source the run selects, as
+    // the entry compiler's `emitUiImageSource` sets it.
+    if (name === "src" && store.imageSource)
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), store.imageSource.literal === undefined ? text() : stringLiteral(store.imageSource.literal))};`;
     if (name === "innerHTML" && store.authored !== undefined)
         return authoredMarkupCpp(engine, object.cpp, store.authored, text);
     if (name === "innerHTML" && store.lowered !== undefined)
@@ -725,12 +745,23 @@ export function uiElementWrite(store: UiElementStore): string | false {
             `${uiSetTextCpp(engine, object.cpp, text())};`,
         ].join(" ");
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
+    // An IDL attribute with a setter of its own (a script's or a video's
+    // src) where the element may declare it, as the entry compiler's
+    // `uiIdlAttribute` finds it; another element's is its attribute.
+    const declared = declaredTags(object);
+    const idl = UI_IDL_ATTRIBUTES.get(name)?.some(
+        (attribute) =>
+            !attribute.tags ||
+            attribute.refusedElsewhere ||
+            declared === undefined ||
+            [...declared].some((tag) => attribute.tags!.includes(tag)),
+    );
     // A link's navigation and an input's type are the entry compiler's,
     // by what it knows of the element; another element's type (a button's)
     // is its attribute.
     if (
         !reflected ||
-        UI_IDL_ATTRIBUTES.has(name) ||
+        idl ||
         reflected.attribute === "href" ||
         (reflected.attribute === "type" &&
             (declaredTag(object) ?? "input") === "input")

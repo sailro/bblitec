@@ -502,6 +502,7 @@ function engineOriginated(
                 authored: authoredOf(options.storeSpellings.get(site)),
                 linkNavigation: options.location.linkNavigation,
                 pageLink: options.storeSpellings.get(site)?.kind === "link-href",
+                imageSource: imageSourceOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -569,6 +570,13 @@ function styleSheetOf(
     spelling: StoreSpelling | undefined,
 ): UiElementStore["styleSheet"] {
     return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
+}
+
+/** An img's src store whose sources the reach packaged. */
+function imageSourceOf(
+    spelling: StoreSpelling | undefined,
+): UiElementStore["imageSource"] {
+    return spelling?.kind === "image-source" ? spelling : undefined;
 }
 
 /** The markups an `innerHTML` store of form controls may store, and their element trees. */

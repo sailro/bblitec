@@ -388,9 +388,10 @@ import {
     isLibraryNodeHandle,
     LIBRARY_NODE_PARENT,
 } from "../compiler/lowered-record-surface.js";
-import { domViewOf } from "./emit-dom.js";
+import { domViewOf, elementTypeTag } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
+    hostDatasetSource,
     hostUiCpp,
     hostUiTags,
     surfaceCanvasBindingCpp,
@@ -1610,6 +1611,8 @@ export type StoreSpelling =
       }
     /** `setAttribute("style", known)`: its declarations, lowered at generation. */
     | { readonly kind: "style-attribute"; readonly declarations: string }
+    /** An img's src store whose sources the reach packaged, its lowered source where generation knows it. */
+    | { readonly kind: "image-source"; readonly literal?: string }
     /** A created `<style>` element's text: the statements that replace its rules with its sheet's. */
     | {
           readonly kind: "style-sheet";
@@ -1770,25 +1773,52 @@ function authoredMarkupNodes(
 /**
  * The id of a page element an expression looks up by a literal id
  * (`document.getElementById("id")`), in place or through the local, never
- * reassigned, it initializes; undefined for another expression.
+ * reassigned, it initializes, or through a helper returning the element
+ * its parameter's id looks up (`element("id")`); undefined for another
+ * expression.
  */
 function pageElementId(expression: IrExpression): string | undefined {
+    const lookup = heldValue(expression);
+    if (lookup.kind !== "call" || lookup.arguments.some((each) => each.spread))
+        return undefined;
+    const helper = programCallee(lookup);
+    const returned = helper && returnedLast(helper);
+    const found = returned
+        ? heldValue(returned.returned)
+        : lookup;
+    if (
+        found.kind !== "call" ||
+        found.callee.kind !== "intrinsic" ||
+        (found.callee.name !== "document.getElementById" &&
+            found.callee.name !== "Document.prototype.getElementById") ||
+        found.arguments.length !== 1
+    )
+        return undefined;
+    const argument = unview(found.arguments[0]!.value);
+    const parameter =
+        helper && argument.kind === "local"
+            ? helper.parameters.findIndex(
+                  (each) => each.local === argument.local && !each.rest,
+              )
+            : -1;
+    const id = generationValue(
+        helper
+            ? (lookup.arguments[parameter]?.value ?? argument)
+            : argument,
+    );
+    return typeof id === "string" && (!helper || parameter >= 0)
+        ? id
+        : undefined;
+}
+
+/** A value through its views and the local, never reassigned, it initializes. */
+function heldValue(expression: IrExpression): IrExpression {
     const read = unview(expression);
     const initializer =
         read.kind === "local" && !read.local.reassigned
             ? localInitializer(read.local)
             : undefined;
-    const lookup = initializer ? unview(initializer) : read;
-    if (
-        lookup.kind !== "call" ||
-        lookup.callee.kind !== "intrinsic" ||
-        (lookup.callee.name !== "document.getElementById" &&
-            lookup.callee.name !== "Document.prototype.getElementById") ||
-        lookup.arguments.length !== 1
-    )
-        return undefined;
-    const id = generationValue(lookup.arguments[0]!.value);
-    return typeof id === "string" ? id : undefined;
+    return initializer ? unview(initializer) : read;
 }
 
 /**
@@ -2706,6 +2736,44 @@ function reachOnce(
         );
     };
     /**
+     * The sources an img's src store may select (the entry compiler's
+     * `uiImageSourceCandidates`): a string generation knows, each arm's of
+     * a choice, or a host element's dataset value no source writes
+     * (`hostDatasetSource`); undefined otherwise.
+     */
+    const imageSources = (
+        value: IrExpression,
+    ): readonly string[] | undefined => {
+        const known = generationValue(value);
+        if (typeof known === "string") return [known];
+        const read = unview(value);
+        if (read.kind === "conditional") {
+            const then = imageSources(read.then);
+            const otherwise = imageSources(read.otherwise);
+            return then && otherwise ? [...then, ...otherwise] : undefined;
+        }
+        if (read.kind !== "property") return undefined;
+        const dataset = unview(read.object);
+        const id =
+            dataset.kind === "property" && dataset.name === "dataset"
+                ? pageElementId(dataset.object)
+                : undefined;
+        const source =
+            id === undefined
+                ? undefined
+                : hostDatasetSource(
+                      {
+                          checker,
+                          unwrap: unwrapExpression,
+                          sourceFiles: () => compilerProgram.getSourceFiles(),
+                          options,
+                      },
+                      id,
+                      read.name,
+                  );
+        return source === undefined ? undefined : [source];
+    };
+    /**
      * `setSubtreeVisible` on a scene node other than a mesh: the subtree's
      * call, whose kind the node's pinned type settles; its visibility a
      * boolean the native call takes as it is.
@@ -2738,7 +2806,13 @@ function reachOnce(
             );
         reachFeature("scene:node-transforms", call.node);
         preparedCalls.set(call, (engine, [target, flag]) =>
-            subtreeVisibleCpp(engine, target?.cpp ?? "", flag?.cpp ?? "", true),
+            subtreeVisibleCpp(
+                engine,
+                (target?.handle ? target.cpp : target?.asHandle?.("scene-node")) ??
+                    refuse(call.node, "setSubtreeVisible takes a scene node here."),
+                flag?.cpp ?? "",
+                true,
+            ),
         );
     };
     let registered = false;
@@ -4630,8 +4704,8 @@ function reachOnce(
             : undefined;
     /**
      * What generation knows of a value, else a closed builder's text over
-     * the arguments it knows (`closedCallValue`: a URL helper's), as a
-     * packaged module URL.
+     * the arguments it knows (`closedCallValue`: a URL helper's), a URL
+     * the module's own names as the package does (`packagedModuleUrl`).
      */
     const generationUrl = (
         value: IrExpression,
@@ -4640,8 +4714,10 @@ function reachOnce(
         const built =
             generated === UNKNOWN_AT_GENERATION
                 ? closedCallValue(value, checker)
-                : undefined;
-        return typeof built === "string" ? packagedModuleUrl(built) : generated;
+                : generated;
+        return typeof built === "string"
+            ? packagedModuleUrl(built)
+            : generated;
     };
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
@@ -9245,8 +9321,12 @@ function reachOnce(
                     const table = packagedAssetTableCpp(
                         urls.map((url) => ({
                             key: url,
-                            output: assetRegistry.registerAsset(url, "texture")
-                                .output,
+                            // A URL the module's own names is the
+                            // package's file (`packagedModuleUrl`).
+                            output: assetRegistry.registerAsset(
+                                packagedModuleUrl(url),
+                                "texture",
+                            ).output,
                         })),
                         stringLiteral,
                     );
@@ -16241,12 +16321,16 @@ function reachOnce(
                                     expression.node,
                                     "A fetch of a URL other than one generation knows or chooses among is not reached yet.",
                                 );
-                            const candidates = urls.map((each) =>
-                                packagedFetchCandidate(
+                            // A URL the module's own names is the package's
+                            // file (`packagedModuleUrl`), selected by the URL
+                            // the run computes.
+                            const candidates = urls.map((each) => ({
+                                ...packagedFetchCandidate(
                                     { assetRegistry, options },
-                                    each,
+                                    packagedModuleUrl(each),
                                 ),
-                            );
+                                key: each,
+                            }));
                             fetchedFiles.set(
                                 expression,
                                 candidates.flatMap((candidate) =>
@@ -16625,6 +16709,37 @@ function reachOnce(
                         kind: "audited-style",
                     });
                 }
+                return;
+            }
+            // An img's src: every source the store may select packaged, as
+            // the entry compiler's `emitUiImageSource` packages them; the
+            // store sets the source the run selects.
+            if (
+                expression.target.name === "src" &&
+                expression.operator === undefined &&
+                elementTypeTag(expression.target.object.type) === "img"
+            ) {
+                const sources =
+                    imageSources(expression.value) ??
+                    refuse(
+                        expression.value.node,
+                        "An img's src is a string generation knows, a choice of them, or a host element's dataset value no source writes, here.",
+                    );
+                for (const source of sources)
+                    assetRegistry.registerImageSource(source);
+                const known = generationValue(expression.value);
+                storeSpellings.set(expression, {
+                    kind: "image-source",
+                    ...(typeof known === "string"
+                        ? {
+                              literal: uiStyles.lowerUiAttributeLiteral(
+                                  "src",
+                                  known,
+                                  expression.value.node,
+                              ),
+                          }
+                        : {}),
+                });
                 return;
             }
             if (
