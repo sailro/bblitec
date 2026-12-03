@@ -5444,19 +5444,26 @@ template <typename T> [[nodiscard]] Value promise_void(const js::Promise<T>& sou
     return promise_object(std::move(promise));
 }
 
-#if BBLITE_HAS_AUDIO || BBLITE_HAS_BROWSER_FILE
 /**
- * A native promise of an engine object (an object URL's texture load, an
- * audio engine, source or decoded buffer) as a promise value: fulfilled
- * with the object boxed, or rejected with its error.
+ * A native promise of a result as a promise value: fulfilled with
+ * `convert` of the result, or rejected with its error.
  */
-template <typename T> [[nodiscard]] Value promise_boxed(const js::Promise<T>& source) {
+template <typename T, typename Convert>
+[[nodiscard]] Value promise_value(const js::Promise<T>& source, Convert convert) {
     js::Promise<Value> promise;
-    source.observe([promise](const T& result) { promise.resolve(box_engine(result)); },
+    source.observe([promise, convert](const T& result) { promise.resolve(convert(result)); },
                    [promise](std::exception_ptr error) { promise.reject(error); });
     return promise_object(std::move(promise));
 }
-#endif
+
+/**
+ * A native promise of an engine object (an object URL's texture load, an
+ * audio engine, a compute storage texture) as a promise value of the
+ * object boxed.
+ */
+template <typename T> [[nodiscard]] Value promise_boxed(const js::Promise<T>& source) {
+    return promise_value(source, [](const T& result) { return box_engine(result); });
+}
 
 namespace detail {
 /** A rejection's reason as the exception a promise holds. */

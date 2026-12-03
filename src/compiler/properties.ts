@@ -67,7 +67,7 @@ import {
 } from "./camera-setters.js";
 import {
     compositeScalarAccessors,
-    compositeScalarFunction,
+    compositeScalarCpp,
 } from "../lowering/post-process-accessors.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import { readPngDimensionsSync } from "./asset-bytes-sync.js";
@@ -684,6 +684,26 @@ export function helperStoreCpp(
               value: rule.value,
               cpp: (ownerCpp, engineCpp, value) =>
                   `${helperCallCpp(rule, helper, ownerCpp, engineCpp)} = ${value};`,
+          }
+        : undefined;
+}
+
+/**
+ * A helper rule's read of an engine object `owner.property` producing a
+ * native promise of nothing (`oneShot.completion`): its native call, as
+ * `helperHandleRead`'s, and the feature the read reaches.
+ */
+export function helperPromiseRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+): { readonly cpp: string; readonly feature?: Feature } | undefined {
+    const rule = helperRule(owner, property);
+    return rule?.helper !== undefined && rule.value === "promise"
+        ? {
+              cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+              ...(rule.feature ? { feature: rule.feature } : {}),
           }
         : undefined;
 }
@@ -2736,13 +2756,19 @@ export function readProperty(
             property,
         ]).find((entry) => entry.property === property);
         if (accessor) {
-            writable(composite).scalarAccesses = [
-                ...new Set([...(composite.scalarAccesses ?? []), property]),
-            ];
+            context.sceneManifest.recordCompositeScalarAccess(
+                composite,
+                property,
+            );
             const engineCpp = context.requireEngine(owner, expression);
             return {
                 kind: "number",
-                cpp: `bbl::${compositeScalarFunction(composite.compositeIndex, property, false)}(${engineCpp}, ${owner.cpp})`,
+                cpp: compositeScalarCpp(
+                    composite.compositeIndex,
+                    property,
+                    engineCpp,
+                    owner.cpp,
+                ),
                 engineCpp,
                 impure: true,
             };

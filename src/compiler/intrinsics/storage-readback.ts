@@ -2,6 +2,7 @@ import type ts from "typescript";
 import type { Value } from "../types.js";
 import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
 import { argumentAt } from "../syntax.js";
+import { storageReadbackCpp } from "../../engine-operations.js";
 
 export function compileStorageReadbackIntrinsic(
     context: UniformBufferIntrinsicContext,
@@ -17,13 +18,13 @@ export function compileStorageReadbackIntrinsic(
         call,
     );
     context.expectKind(buffer, "storage-buffer", call);
-    const args = [buffer.cpp];
+    const ranges: string[] = [];
     for (const argument of call.arguments.slice(1)) {
         const value = context.compileValue(argument);
-        if (value.kind === "void") args.push("std::nullopt");
+        if (value.kind === "void") ranges.push("std::nullopt");
         else {
             context.expectKind(value, "number", argument);
-            args.push(
+            ranges.push(
                 context.bindings.pinValueToTemporary(
                     value,
                     "readback_range",
@@ -34,7 +35,7 @@ export function compileStorageReadbackIntrinsic(
     }
     return {
         kind: "promise",
-        cpp: `bbl::read_gpu_storage_buffer(${args.join(", ")})`,
+        cpp: storageReadbackCpp(buffer.cpp, ranges),
         promiseType: "bbl::js::ArrayBuffer",
         promiseResult: {
             kind: "data",

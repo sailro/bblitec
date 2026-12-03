@@ -5678,6 +5678,30 @@ export function objectField(
 }
 
 /**
+ * An object literal's field `name` that nothing after it replaces
+ * (`{ ...defaults(), name: v }`): its last data member of that name, where
+ * no spread, run-time key or accessor of that name follows; undefined
+ * otherwise.
+ */
+export function finalObjectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object-members") return objectField(expression, name);
+    let found: IrExpression | undefined;
+    for (const member of object.members) {
+        const named =
+            (member.kind === "field" || member.kind === "accessor") &&
+            object.layout.fields[member.field]!.name === name;
+        if (member.kind === "field" && named) found = member.value;
+        else if (named || member.kind === "spread" || member.kind === "keyed")
+            found = undefined;
+    }
+    return found;
+}
+
+/**
  * An object literal's fields by name: a plain literal's, or the data
  * members of a literal of data members alone (`object-members`, a case
  * split's resolved spreads), the last setting a name winning; undefined

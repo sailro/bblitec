@@ -22,6 +22,8 @@ import {
     REBUILD_MATERIAL_OPTIONS,
     REBUILD_MATERIAL_OPTIONS_REFUSAL,
     RUNTIME_REBUILD_MATERIAL,
+    storageBufferDisposeCpp,
+    storageBufferUpdateCpp,
 } from "../../engine-operations.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 import { creationSideTables } from "../shader-side-tables.js";
@@ -1130,9 +1132,7 @@ function compileUpdateStorageBuffer(
     context.reachFeature("material:shader-storage", call);
     return {
         kind: "void",
-        cpp:
-            `bbl::update_storage_buffer(${engineCpp}, ` +
-            `${buffer.cpp}, ${data.cpp}, ${byteOffset})`,
+        cpp: storageBufferUpdateCpp(engineCpp, buffer.cpp, data.cpp, byteOffset),
     };
 }
 
@@ -1146,9 +1146,10 @@ function compileDisposeStorageBuffer(
     context.reachFeature("material:shader-storage", call);
     return {
         kind: "void",
-        cpp:
-            `bbl::dispose_storage_buffer(` +
-            `${context.requireEngine(buffer, call)}, ${buffer.cpp})`,
+        cpp: storageBufferDisposeCpp(
+            context.requireEngine(buffer, call),
+            buffer.cpp,
+        ),
     };
 }
 

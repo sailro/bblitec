@@ -155,6 +155,7 @@ import {
 } from "../compiler/static-fetch.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
+import { compositeScalarAccessors } from "../lowering/post-process-accessors.js";
 import {
     constructAtRunTime,
     runtimeProfileConstructionIntrinsics,
@@ -174,6 +175,7 @@ import type {
     SsaoTaskManifest,
     GeometryTextureTypeName,
     PixelsTextureSource,
+    PostProcessCompositeManifest,
     Value,
 } from "../compiler/types.js";
 
@@ -293,6 +295,8 @@ import {
     typedArrayElementNamed,
     type TypedArrayElement,
     THIN_INSTANCE_UPDATES,
+    proceduralSkyOptionsFromValueCpp,
+    storageBufferUpdateCpp,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -309,6 +313,7 @@ import {
     isDecodedDocument,
     isDocumentPart,
     objectField,
+    finalObjectField,
     possibleExpressions,
     possibleObjectFields,
     localInitializer,
@@ -516,6 +521,7 @@ import {
     enginePathRead,
     helperDataRead,
     helperNumberRead,
+    helperPromiseRead,
     helperHandleRead,
 } from "../compiler/properties.js";
 import { blendStateOf } from "../compiler/blend-state.js";
@@ -1035,12 +1041,11 @@ type Reached =
     | { readonly kind: "light"; readonly value: Value }
     /** A shadow generator, by its record (`SceneManifest.recordShadowGenerator`). */
     | { readonly kind: "shadow-generator"; readonly index: number }
-    /** A post-process pass or composite. */
-    /** A post-process pass or composite, by its factory's name. */
+    /** A post-process pass or composite, by its factory's name; a composite by its record too. */
     | {
           readonly kind: "post-process-task";
           readonly intrinsic: string;
-          readonly composite: boolean;
+          readonly composite?: PostProcessCompositeManifest;
       }
     /** A screen-space effect task, by its record (`decideScreenSpaceTask`). */
     | {
@@ -1455,6 +1460,11 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** A composite's scalar, through its generated accessor (`compositeScalarCpp`). */
+    | {
+          readonly kind: "composite-scalar";
+          readonly compositeIndex: number;
+      }
     /** A frozen system's column the run writes (`nodeParticleColumnWriteCpp`). */
     | {
           readonly kind: "particle-column";
@@ -3080,6 +3090,29 @@ function reachOnce(
                     ) ?? refuse(read.node, `${read.name} is no target here.`),
             );
     };
+    /**
+     * A composite's scalar a program reads or writes at `site`, where the
+     * entry compiler finds its accessor pair (`compositeScalarAccessors`):
+     * recorded, its accessor spelled there; false for another member.
+     */
+    const compositeScalar = (
+        composite: PostProcessCompositeManifest,
+        name: string,
+        site: IrExpression,
+    ): boolean => {
+        if (
+            !compositeScalarAccessors(composite.intrinsic, [name]).some(
+                (accessor) => accessor.property === name,
+            )
+        )
+            return false;
+        sceneManifest.recordCompositeScalarAccess(composite, name);
+        storeSpellings.set(site, {
+            kind: "composite-scalar",
+            compositeIndex: composite.compositeIndex,
+        });
+        return true;
+    };
     /** A slot's value read out of run order: a render target a task publishes is recorded (`taskTargetRead`). */
     const slotTarget = (value: IrExpression): void => {
         const read = unview(value);
@@ -3389,11 +3422,7 @@ function reachOnce(
             preparedCalls.set(call, (engine, operands) =>
                 postProcessTaskCpp(engine, decided.cpp(spellings(operands))),
             );
-            return {
-                kind: "post-process-task",
-                intrinsic: name,
-                composite: false,
-            };
+            return { kind: "post-process-task", intrinsic: name };
         }
         const decided = decidePostProcessComposite(
             descriptor,
@@ -3408,7 +3437,11 @@ function reachOnce(
                 decided.cpp(spellings(operands)),
             ),
         );
-        return { kind: "post-process-task", intrinsic: name, composite: true };
+        return {
+            kind: "post-process-task",
+            intrinsic: name,
+            composite: decided.manifest,
+        };
     };
     /**
      * A screen-space effect task, as the entry compiler decides it
@@ -5279,7 +5312,6 @@ function reachOnce(
                 if (!facts.realm)
                     return refuse(call.node, COMPUTE_STORAGE_BUFFER.realmRefusal);
                 const source = argument(call, 1);
-                const sources = source && possibleExpressions(source);
                 // Each walk of the call adds the kinds its path passes.
                 const site = storageBufferSites.get(call) ?? {
                     kinds: new Set<"number" | TypedArrayElement>(),
@@ -5287,20 +5319,12 @@ function reachOnce(
                 };
                 storageBufferSites.set(call, site);
                 const { kinds, optionKeys } = site;
-                // Each member of each possible value's type a kind.
-                for (const each of sources ?? [])
-                    for (const member of unionMembers(each.type)) {
-                        const element = typedArrayElementNamed(
-                            member.symbol?.getName(),
-                        );
-                        if (holdsOnly(member, ["number"])) kinds.add("number");
-                        else if (element) kinds.add(element);
-                        else
-                            return refuse(
-                                each.node,
-                                "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array or Uint16Array here.",
-                            );
-                    }
+                if (source)
+                    storageDataKinds(
+                        source,
+                        kinds,
+                        "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array or Uint16Array here.",
+                    );
                 if (!source || kinds.size === 0)
                     return refuse(call.node, "createStorageBuffer takes its source.");
                 const options = argument(call, 2);
@@ -5329,7 +5353,7 @@ function reachOnce(
                         (kind): kind is TypedArrayElement => kind !== "number",
                     );
                     const array = typed.length
-                        ? `bbl::storage_buffer_source(bbl::ir::typed_array_of<${typed.map((kind) => TYPED_ARRAY_ELEMENTS[kind].cpp).join(", ")}>(${value}, "createStorageBuffer's source"))`
+                        ? `bbl::storage_buffer_source(${typedArrayOfCpp(typed, value, "createStorageBuffer's source")})`
                         : undefined;
                     const number = `bbl::storage_buffer_source(bbl::ir::to_number(${value}))`;
                     // The kinds the types prove alone: a number, else the typed arrays.
@@ -5358,6 +5382,34 @@ function reachOnce(
                         `[&](const bbl::ir::Value& compute_source) { return ${sourceCpp("compute_source")}; }(${boxed(1)})`,
                         optionsCpp(boxed(2)),
                     );
+                });
+                return undefined;
+            }
+            // Its data a typed array of the kinds its type proves, each
+            // update at run time as that one.
+            case "updateStorageBuffer": {
+                const data = argument(call, 2);
+                const kinds = new Set<"number" | TypedArrayElement>();
+                const refusal =
+                    "updateStorageBuffer's data is a Float32Array, Uint32Array or Uint16Array here.";
+                if (data) storageDataKinds(data, kinds, refusal);
+                const typed = [...kinds].filter(
+                    (kind): kind is TypedArrayElement => kind !== "number",
+                );
+                if (!data || kinds.has("number") || typed.length === 0)
+                    return refuse(data?.node ?? call.node, refusal);
+                preparedOnce(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const offset = argument(call, 3)
+                        ? (at(3).number?.() ??
+                          at(3).fail(
+                              "A storage buffer update's byte offset is a number here.",
+                          ))
+                        : "0.0";
+                    const boxed =
+                        at(2).boxed?.() ??
+                        at(2).fail("Storage data is held as a value here.");
+                    return `std::visit([&](const auto& storage_data) { ${storageBufferUpdateCpp(at(0).cpp, at(1).cpp, "storage_data", offset)}; }, ${typedArrayOfCpp(typed, boxed, "updateStorageBuffer's data")})`;
                 });
                 return undefined;
             }
@@ -5542,7 +5594,7 @@ function reachOnce(
                     const source =
                         at(1).boxed?.() ?? at(1).fail("its options are a value here.");
                     const spelled = `[&](const bbl::ir::Value& compute_record) { bbl::ComputeStorageTextureOptions compute_options; ${assignments().join("")}return compute_options; }(${source})`;
-                    return `bbl::ir::promise_engine(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
+                    return `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
                 });
                 return undefined;
             }
@@ -9198,6 +9250,31 @@ function reachOnce(
                 prepared.set(value, load.options);
                 return undefined;
             }
+            // The options a value at run time, their brdf a URL generation
+            // knows and packages.
+            case "loadProceduralSkyEnvironment": {
+                const options = argument(call, 1);
+                const brdf = options && finalObjectField(options, "brdfUrl");
+                const url = brdf && generationValue(brdf);
+                if (typeof url !== "string")
+                    return refuse(
+                        options?.node ?? call.node,
+                        "loadProceduralSkyEnvironment's brdfUrl is a URL generation knows, which nothing after it replaces, here.",
+                    );
+                const brdfPath = assetPathCpp(
+                    assetRegistry.registerAsset(url, "texture").output,
+                );
+                preparedCalls.set(call, (_engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const boxed =
+                        at(1).boxed?.() ??
+                        at(1).fail(
+                            "Procedural sky options are held as a value here.",
+                        );
+                    return `bbl::ir::promise_boxed(bbl::load_procedural_sky_environment(${at(0).cpp}, ${proceduralSkyOptionsFromValueCpp(boxed)}, ${brdfPath}))`;
+                });
+                return undefined;
+            }
             case "loadEnvironment": {
                 const { value, url } = knownString(call, 1, name);
                 const load = environmentLoad(
@@ -9972,11 +10049,19 @@ function reachOnce(
         // A plain effect's settable option, into its parameter slot
         // (`postProcessParamSlot`), which emission spells.
         if (owner?.kind === "post-process-task") {
-            if (owner.composite)
-                refuse(
-                    node,
-                    `A store to a composite post-process task's '${name}' is not reached yet.`,
-                );
+            if (owner.composite) {
+                if (!plain)
+                    refuse(
+                        node,
+                        "A composite post-process option takes a plain store.",
+                    );
+                if (!compositeScalar(owner.composite, name, site))
+                    refuse(
+                        node,
+                        `'${name}' is a setter on a composite post-process task with no represented live accessor.`,
+                    );
+                return;
+            }
             const slot =
                 postProcessParamSlot(owner.intrinsic, name) ??
                 refuse(
@@ -11340,7 +11425,8 @@ function reachOnce(
                 owner &&
                 (helperHandleRead(owner, value.name, "", "") ??
                     helperDataRead(owner, value.name, "", "") ??
-                    helperNumberRead(owner, value.name, "", ""));
+                    helperNumberRead(owner, value.name, "", "") ??
+                    helperPromiseRead(owner, value.name, "", ""));
             if (helper?.feature) reachFeature(helper.feature, value.node);
             // A read through a link only the property table spells whole
             // (`engine._pbrFallbackTex.texture`).
@@ -12402,6 +12488,8 @@ function reachOnce(
                     );
                 reachMemberFeature(value);
                 taskTargetRead(owner, value);
+                if (owner?.kind === "post-process-task" && owner.composite)
+                    compositeScalar(owner.composite, value.name, value);
                 if (value.name === "entities")
                     for (const each of owner?.kind === "asset"
                         ? [owner]
@@ -18185,6 +18273,35 @@ function objectUrlHandleCpp(call: IrExpression, url: SpelledField): string {
  */
 function objectUrlTextureLoadCpp(load: string): string {
     return `bbl::ir::texture_promise(bbl::pal::rejecting_load([&] { return ${load}; }))`;
+}
+
+/**
+ * The kinds the types of a storage buffer's data prove (`createStorageBuffer`'s
+ * source, `updateStorageBuffer`'s data), added to `kinds`: each possible
+ * value's every union member a byte length or a typed array of its
+ * element; another refused with `refusal`.
+ */
+function storageDataKinds(
+    data: IrExpression,
+    kinds: Set<"number" | TypedArrayElement>,
+    refusal: string,
+): void {
+    for (const each of possibleExpressions(data) ?? [])
+        for (const member of unionMembers(each.type)) {
+            const element = typedArrayElementNamed(member.symbol?.getName());
+            if (holdsOnly(member, ["number"])) kinds.add("number");
+            else if (element) kinds.add(element);
+            else refuse(each.node, refusal);
+        }
+}
+
+/** A value read at run time as a typed array of one of `kinds` (`bbl::ir::typed_array_of`), `what` naming it in its TypeError. */
+function typedArrayOfCpp(
+    kinds: readonly TypedArrayElement[],
+    value: string,
+    what: string,
+): string {
+    return `bbl::ir::typed_array_of<${kinds.map((kind) => TYPED_ARRAY_ELEMENTS[kind].cpp).join(", ")}>(${value}, ${stringLiteral(what)})`;
 }
 
 function spelledOperand(

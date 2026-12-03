@@ -30,7 +30,6 @@ inline void add_to_scene(Scene&, CameraHandle) {}
 
 namespace bbl::ir {
 
-#if defined(BBLITE_HAS_UI) && BBLITE_HAS_UI
 namespace detail {
 /** The canvas element each realm engine renders into, by engine (`remember_engine_canvas`). */
 inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
@@ -51,7 +50,6 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
         throw Unsupported("An engine's canvas, other than a realm engine's, is not read.");
     return found->second;
 }
-#endif
 
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
 template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return value; }

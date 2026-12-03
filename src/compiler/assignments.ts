@@ -26,7 +26,7 @@ import {
 } from "./scene-image-processing.js";
 import {
     compositeScalarAccessors,
-    compositeScalarFunction,
+    compositeScalarCpp,
 } from "../lowering/post-process-accessors.js";
 import type { LoweringServices } from "./lowering-services.js";
 type AssignmentValueKind = "color3" | "number";
@@ -1167,12 +1167,10 @@ function emitPostProcessOptionAssignment(
             left.name.text,
         ]).find((entry) => entry.property === left.name.text);
         if (accessor) {
-            writable(composite).scalarAccesses = [
-                ...new Set([
-                    ...(composite.scalarAccesses ?? []),
-                    accessor.property,
-                ]),
-            ];
+            context.sceneManifest.recordCompositeScalarAccess(
+                composite,
+                accessor.property,
+            );
             requireSimpleAssignment(
                 context,
                 expression,
@@ -1180,7 +1178,13 @@ function emitPostProcessOptionAssignment(
             );
             context.emit({
                 kind: "expression",
-                code: `bbl::${compositeScalarFunction(composite.compositeIndex, accessor.property, true)}(${context.requireEngine(owner, expression)}, ${owner.cpp}, ${context.compileNumber(expression.right, "double")});`,
+                code: `${compositeScalarCpp(
+                    composite.compositeIndex,
+                    accessor.property,
+                    context.requireEngine(owner, expression),
+                    owner.cpp,
+                    context.compileNumber(expression.right, "double"),
+                )};`,
             });
             return true;
         }

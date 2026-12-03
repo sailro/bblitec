@@ -1871,6 +1871,16 @@ export class SceneManifestRecorder {
         this.postProcessComposites.push(manifest);
     }
 
+    /** A composite scalar the program reads or writes, whose accessor pair generation emits. */
+    public recordCompositeScalarAccess(
+        manifest: PostProcessCompositeManifest,
+        property: string,
+    ): void {
+        writable(manifest).scalarAccesses = [
+            ...new Set([...(manifest.scalarAccesses ?? []), property]),
+        ];
+    }
+
     public recordScreenSpaceTask(manifest: ScreenSpaceTaskManifest): void {
         this.screenSpaceTasks.push(manifest);
     }

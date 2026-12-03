@@ -5,6 +5,7 @@ import {
     geometryRendererTaskCpp,
     gpuIdleCpp,
     gpuResourceRetirementsCpp,
+    RENDER_TARGET_TEXTURE_RESIZE,
     OVERLAY_SCENE_FEATURES,
     overlayTargetsCpp,
     postProcessCompositeCpp,
@@ -814,12 +815,15 @@ export function compileEngineIntrinsic(
             const target = context.compileValue(argumentAt(call, 0));
             context.expectKind(target, "render-target-texture", call);
             const engine = context.requireEngine(target, call);
-            context.reachFeature("frame-graph:resources", call);
-            context.reachFeature("frame-graph:surface-target", call);
-            context.reachFeature("engine:gpu-retirement", call);
+            for (const feature of RENDER_TARGET_TEXTURE_RESIZE.features)
+                context.reachFeature(feature, call);
             return {
                 kind: "data",
-                cpp: `bbl::on_render_target_texture_resize(${engine}, ${target.cpp}, ${context.callbacks.compileVoidCallback(argumentAt(call, 1))})`,
+                cpp: RENDER_TARGET_TEXTURE_RESIZE.cpp(
+                    engine,
+                    target.cpp,
+                    context.callbacks.compileVoidCallback(argumentAt(call, 1)),
+                ),
                 dataType: { kind: "function", parameters: [], identity: true },
             };
         }

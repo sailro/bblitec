@@ -1,5 +1,6 @@
 import type ts from "typescript";
 import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
+import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
 import type {
     MarkupQuerySpelling,
     StoreSpelling,
@@ -44,6 +45,7 @@ import {
     helperStoreCpp,
     helperPrimitiveRead,
     helperNumberRead,
+    helperPromiseRead,
     storedTextureSizeCpp,
     handleCollectionLocation,
     spriteRendererLayersCpp,
@@ -1089,6 +1091,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::scene_node_children_value(${options.engine}, ${object.cpp})`,
                     value: true,
                 };
+            // A composite's scalar, through its generated getter.
+            const scalar = options.storeSpellings.get(site);
+            if (object.handle === "task" && scalar?.kind === "composite-scalar")
+                return {
+                    cpp: compositeScalarCpp(
+                        scalar.compositeIndex,
+                        name,
+                        options.engine,
+                        object.cpp,
+                    ),
+                    primitive: "number",
+                };
             // A scene node's name, which the engine answers.
             if (options.storeSpellings.get(site)?.kind === "scene-node-name")
                 return {
@@ -1166,6 +1180,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 helperPrimitiveRead(object.handle, name, object.cpp, options.engine);
             if (helperValue)
                 return { cpp: helperValue.cpp, primitive: helperValue.primitive };
+            // A helper's native promise (a one-shot's `completion`), as a
+            // promise value: each read wraps the same native promise anew.
+            const promise =
+                object.handle &&
+                helperPromiseRead(object.handle, name, object.cpp, options.engine);
+            if (promise)
+                return { cpp: `bbl::ir::promise_void(${promise.cpp})`, value: true };
             // A helper's number (a uniform layout's `byteLength`).
             const number =
                 object.handle &&
@@ -1561,6 +1582,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 param?.kind === "post-process-param"
             )
                 return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
+            if (object.handle === "task" && param?.kind === "composite-scalar")
+                return `${compositeScalarCpp(param.compositeIndex, name, options.engine, object.cpp, spellArgument({ kind: "number", precision: "double" }, value, name))};`;
             if (
                 object.handle === "task" &&
                 param?.kind === "screen-space-setting"

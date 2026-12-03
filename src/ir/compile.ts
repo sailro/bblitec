@@ -709,8 +709,7 @@ function engineProgram(
                 )
                     ? ["#include <bblite/ir_node_particles.hpp>"]
                     : []),
-                // A compute storage texture's promise of its handle
-                // (`bbl::ir::promise_engine`).
+                // A compute storage texture's native creation.
                 ...(callsEngineOperation(lowered.ir, "createComputeStorageTexture")
                     ? ["#include <bblite/ir_compute.hpp>"]
                     : []),

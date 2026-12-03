@@ -1,4 +1,5 @@
 import { assetPathCpp } from "../assets.js";
+import { PROCEDURAL_SKY_SCALARS } from "../../engine-operations.js";
 import type ts from "typescript";
 import type { LoweringServices } from "../lowering-services.js";
 import type { Value } from "../types.js";
@@ -22,13 +23,6 @@ export interface ProceduralSkyIntrinsicContext
             | "reachJsData"
         > {}
 
-const atmosphereFields = [
-    "luminance",
-    "turbidity",
-    "rayleigh",
-    "mieCoefficient",
-    "mieDirectionalG",
-];
 
 /** Snapshot source options at each call; the pinned functions own atmosphere validation. */
 function compileOptions(
@@ -36,6 +30,7 @@ function compileOptions(
     site: ts.Expression,
     load: boolean,
 ): { cpp: string; brdfPath?: string } {
+    const atmosphereFields: readonly string[] = PROCEDURAL_SKY_SCALARS;
     const fields = retainedOptions(context, context.compileValue(site), site);
     const names = new Set(fields.map((field) => field.name));
     for (const name of [

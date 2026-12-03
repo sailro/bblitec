@@ -411,6 +411,29 @@ function optionalDouble(value: string | undefined): string {
         : `std::optional<double>{${value}}`;
 }
 
+/** `updateStorageBuffer(engine, buffer, data, byteOffset)`: `data` a typed array. */
+export function storageBufferUpdateCpp(
+    engine: string,
+    buffer: string,
+    data: string,
+    byteOffset: string,
+): string {
+    return `bbl::update_storage_buffer(${engine}, ${buffer}, ${data}, ${byteOffset})`;
+}
+
+/** `disposeStorageBuffer(buffer)`. */
+export function storageBufferDisposeCpp(engine: string, buffer: string): string {
+    return `bbl::dispose_storage_buffer(${engine}, ${buffer})`;
+}
+
+/** `readStorageBuffer(buffer, offset, length)`'s native promise of the bytes, each range bound optional. */
+export function storageReadbackCpp(
+    buffer: string,
+    range: readonly string[],
+): string {
+    return `bbl::read_gpu_storage_buffer(${[buffer, ...range].join(", ")})`;
+}
+
 /** `waitForGpuIdle`'s promise of the GPU work a realm-owned engine submitted. */
 export function gpuIdleCpp(ownedEngine: string): string {
     return `bbl::pal::submitted_gpu_work(${ownedEngine}.offscreen_run)`;
@@ -2249,6 +2272,21 @@ export const THIN_INSTANCE_UPDATES = {
 } as const;
 
 /**
+ * `onRenderTargetTextureResize(target, callback)`: the callback after
+ * each resize of a surface-sized target's texture, until the native
+ * unsubscribe its result is runs.
+ */
+export const RENDER_TARGET_TEXTURE_RESIZE = {
+    features: [
+        "frame-graph:resources",
+        "frame-graph:surface-target",
+        "engine:gpu-retirement",
+    ] satisfies Feature[],
+    cpp: (engine: string, target: string, callback: string): string =>
+        `bbl::on_render_target_texture_resize(${engine}, ${target}, ${callback})`,
+} as const;
+
+/**
  * `enableRenderTaskMeshRefresh(task)`
  * (src/frame-graph/render-task-mesh-refresh.ts): a retained render task
  * follows its meshes' bindings as they change.
@@ -3769,6 +3807,40 @@ export function gpuTaskTimingStateCpp(engine: string): string {
     return `bbl::pal::gpu_task_timing_state(${engine})`;
 }
 
+/** `ProceduralSkyOptions`' numbers beside its `sunDirection`, as both pipelines fill them. */
+export const PROCEDURAL_SKY_SCALARS = [
+    "luminance",
+    "turbidity",
+    "rayleigh",
+    "mieCoefficient",
+    "mieDirectionalG",
+] as const;
+
+/**
+ * Procedural sky options a program holds as a value, as the native
+ * `bbl::ProceduralSkyOptions`: `sunDirection`'s three lanes, then each
+ * of `PROCEDURAL_SKY_SCALARS`, read once in that order, ToNumber; the
+ * pin validates them.
+ */
+export function proceduralSkyOptionsFromValueCpp(options: string): string {
+    const scalars = PROCEDURAL_SKY_SCALARS.map(
+        (name) => `result.${name} = bbl::ir::to_number(member("${name}"));`,
+    );
+    return `[](const bbl::ir::Value& options) { const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(options, key, cache); }; bbl::ProceduralSkyOptions result; const bbl::ir::Value direction = member("sunDirection"); for (std::size_t lane = 0; lane < 3; ++lane) result.sunDirection[lane] = bbl::ir::tuple_number(direction, lane); ${scalars.join(" ")} return result; }(${options})`;
+}
+
+/** Procedural sky options held as a value, spelled from an options bag. */
+function proceduralSkyOptionsBag(): EngineArgument {
+    return {
+        kind: "bag",
+        spell: (options) =>
+            proceduralSkyOptionsFromValueCpp(
+                options.boxed?.() ??
+                    options.fail("Procedural sky options are held as a value here."),
+            ),
+    };
+}
+
 /** `isRenderTaskGpuTimingSupported` on an engine's timing state. */
 export function renderTaskGpuTimingSupportedCpp(state: string): string {
     return `bbl::is_render_task_gpu_timing_supported(${state})`;
@@ -4590,8 +4662,8 @@ function effectTaskOptionsFromBag(options: SpelledField): string {
 
 /**
  * A render task's options from its bag: its name, target, resolve target,
- * clear colour and flag, camera, canvas-size flag and depth; the depth
- * clear and shared-target options are the entry compiler's alone.
+ * clear colour and flag, camera, canvas-size flag, depth, depth clear and
+ * shared-target flag.
  */
 function renderTaskOptionsFromBag(options: SpelledField): string {
     const field = (name: string) => options.field?.(name);
@@ -4607,6 +4679,8 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
                 "autoMirror",
                 "depth",
                 "rst",
+                "depthClear",
+                "sharedRt",
             ].includes(name)
         )
             options.fail(`A render task's '${name}' is not spelled yet.`);
@@ -4627,6 +4701,8 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
         autoMirror: field("autoMirror")?.cpp ?? "true",
         depth: depth ? renderTextureFieldCpp(depth) : "bbl::RenderTextureRef{}",
         resolve: field("rst")?.cpp ?? "bbl::RenderTargetHandle{}",
+        depthClear: field("depthClear")?.cpp,
+        sharedTarget: field("sharedRt")?.cpp,
     });
 }
 
@@ -8905,6 +8981,69 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: false,
     },
+    computeProceduralSkySunColor: {
+        features: ["environment:sky-atmosphere"],
+        parameters: [proceduralSkyOptionsBag()],
+        required: 1,
+        spell: (_engine, [options]) =>
+            `[](const std::vector<double>& color) { return bbl::ir::tuple_value(bbl::js::Tuple<3>{color[0], color[1], color[2]}); }(bbl::compute_procedural_sky_sun_color(${options}))`,
+        value: true,
+        synchronous: true,
+    },
+    /** Its brdf, packaged at generation, is the engine reach's, which spells it whole. */
+    loadProceduralSkyEnvironment: {
+        features: ["environment:procedural-sky"],
+        parameters: [handle("scene"), { kind: "absorbed" }],
+        required: 2,
+        spell: () => "",
+        value: true,
+        synchronous: false,
+    },
+    updateProceduralSkyEnvironment: {
+        features: ["environment:procedural-sky"],
+        parameters: [
+            handle("procedural-sky-environment"),
+            proceduralSkyOptionsBag(),
+        ],
+        required: 2,
+        spell: (_engine, [environment, options]) =>
+            `bbl::ir::promise_value(bbl::update_procedural_sky_environment(${environment}, ${options}), [](bool updated) { return bbl::ir::Value(updated); })`,
+        value: true,
+        synchronous: false,
+    },
+    /** Its data's typed-array kinds are the engine reach's, which spells it whole from its operands. */
+    updateStorageBuffer: {
+        features: ["material:shader-storage"],
+        parameters: [
+            handle("engine"),
+            handle("storage-buffer"),
+            { kind: "prepared", anywhere: true },
+            { kind: "prepared", anywhere: true },
+        ],
+        required: 3,
+        spell: () => "",
+        synchronous: true,
+    },
+    disposeStorageBuffer: {
+        features: ["material:shader-storage"],
+        parameters: [handle("storage-buffer")],
+        required: 1,
+        spell: (engine, [buffer]) => storageBufferDisposeCpp(engine, buffer ?? ""),
+        synchronous: true,
+    },
+    readStorageBuffer: {
+        features: ["compute:storage-readback"],
+        parameters: [
+            handle("storage-buffer"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 1,
+        spell: (_engine, [buffer, offset, length]) =>
+            `bbl::ir::promise_value(${storageReadbackCpp(buffer ?? "", [optionalDouble(offset), optionalDouble(length)])}, [](const bbl::js::ArrayBuffer& bytes) { return bbl::ir::array_buffer_value(bytes); })`,
+        value: true,
+        synchronous: false,
+    },
     waitForGpuResourceRetirements: {
         features: ["engine:gpu-retirement"],
         parameters: [handle("engine")],
@@ -10518,14 +10657,14 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * A realm engine's texture (the engine reach refuses another), its
      * options checked and spelled by the reach, a promise of its handle
-     * (`bbl::ir::promise_engine`).
+     * (`bbl::ir::promise_boxed`).
      */
     createComputeStorageTexture: {
         features: [COMPUTE_STORAGE_TEXTURE.feature],
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (_engine, [engine, options]) =>
-            `bbl::ir::promise_engine(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, options ?? "")})`,
+            `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, options ?? "")})`,
         value: true,
         synchronous: false,
     },
@@ -10683,6 +10822,22 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [node, visible]) =>
             subtreeVisibleCpp(engine, node ?? "", visible ?? "", false),
+        synchronous: true,
+    },
+    onRenderTargetTextureResize: {
+        features: RENDER_TARGET_TEXTURE_RESIZE.features,
+        parameters: [handle("render-target-texture"), { kind: "callback" }],
+        required: 2,
+        spell: (engine, [target, callback]) =>
+            detachFunctionCpp(
+                RENDER_TARGET_TEXTURE_RESIZE.cpp(
+                    engine,
+                    target ?? "",
+                    callback ?? "",
+                ),
+            ),
+        value: true,
+        detach: true,
         synchronous: true,
     },
     onSceneDispose: {

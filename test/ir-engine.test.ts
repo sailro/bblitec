@@ -14848,6 +14848,43 @@ console.log(hooks.innerWidth);
     );
 });
 
+test("loads, updates and colours a procedural sky from options held at run time", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { computeProceduralSkySunColor, createEngine, createSceneContext, loadProceduralSkyEnvironment, registerScene, startEngine, updateProceduralSkyEnvironment } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    const settings = { luminance: 1, turbidity: 10, rayleigh: 2, mieCoefficient: 0.005, mieDirectionalG: 0.8 };
+    const options = () => ({ sunDirection: [0, 1, 0] as [number, number, number], ...settings });
+    const sky = await loadProceduralSkyEnvironment(scene, { ...options(), brdfUrl: "https://example.com/brdf-lut.png" });
+    console.log(computeProceduralSkySunColor(options())[0]);
+    settings.turbidity = Math.random() * 10;
+    void updateProceduralSkyEnvironment(sky, options());
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "procedural-sky.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::promise_boxed\(bbl::load_procedural_sky_environment\(/,
+    );
+    assert.match(cpp, /bbl::ProceduralSkyOptions result;/);
+    assert.match(cpp, /bbl::compute_procedural_sky_sun_color\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::promise_value\(bbl::update_procedural_sky_environment\(/,
+    );
+    for (const feature of [
+        "environment:procedural-sky",
+        "environment:sky-atmosphere",
+    ] as const)
+        assert.ok(manifest.features.includes(feature), feature);
+});
+
 test("reads a pick's mesh and ray, a mesh's world matrix, bounds and positions, and the surface canvas's rect", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type Mesh } from "babylon-lite";
@@ -16313,7 +16350,7 @@ test("reaches the compute family, each resource the kind its types prove, throug
     // Each resource read as the kind its type proves: no run-time kind dispatch.
     assert.match(cpp, /bbl::ComputeBufferRange\{bbl::compute_buffer_reference\(bbl::ir::unbox_engine<std::shared_ptr<bbl::UniformBuffer>>/);
     assert.match(cpp, /bbl::ir::unbox_engine<std::shared_ptr<bbl::ComputeTextureResource>>/);
-    assert.match(cpp, /bbl::ir::promise_engine\(bbl::create_compute_storage_texture\(/);
+    assert.match(cpp, /bbl::ir::promise_boxed\(bbl::create_compute_storage_texture\(/);
     assert.match(cpp, /bbl::create_compute_storage_texture_mipmaps_task\(/);
     assert.match(cpp, /#include <bblite\/ir_compute\.hpp>/);
     const tools = optionalNativeFixtureTools(false);
