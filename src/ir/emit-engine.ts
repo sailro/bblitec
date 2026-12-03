@@ -646,14 +646,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     "native_resize_surface",
                     lowerResizeSurface,
                 );
+                // Its canvas element kept for `engine.canvas`.
                 return {
-                    cpp: `[&]() { auto engine = ${realmEngineCreationCpp(
+                    cpp: `[&]() { const auto canvas = ${canvas.cpp}; auto engine = ${realmEngineCreationCpp(
                         options.title,
                         options.width,
                         options.height,
-                        canvas.cpp,
+                        "canvas",
                         options.engineCreation,
-                    )}; ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+                    )}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
             }
@@ -1091,6 +1092,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return {
                     cpp: `bbl::ir::scene_node_name_value(${options.engine}, ${object.cpp})`,
                     value: true,
+                };
+            // A realm engine's canvas, the element it was created on.
+            if (options.realm && object.handle === "engine" && name === "canvas")
+                return {
+                    cpp: `bbl::ir::engine_canvas(${object.cpp})`,
+                    handle: "ui-element",
                 };
             // A helper's engine object the owner may not hold (a loaded
             // material's `baseColorTexture`): undefined, or boxed; the owner

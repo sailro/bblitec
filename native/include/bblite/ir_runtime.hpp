@@ -3301,6 +3301,16 @@ inline Value construct_array_buffer(Array<Value> arguments) {
     return detail::regexp_of(regexp, "test").regexp.test(text);
 }
 
+namespace detail {
+/** A RegExp match's whole and captures as the program reads them: an unmatched capture undefined. */
+[[nodiscard]] inline Value match_value(const Array<js::Nullable<std::string>>& match) {
+    Array<Value> groups;
+    for (const auto& group : match)
+        groups.push_back(group.has_value() ? Value(*group) : Value());
+    return Value(std::move(groups));
+}
+} // namespace detail
+
 /**
  * `regexp.exec(text)`: null, or its match and captures (an unmatched one
  * undefined), a global one's lastIndex advanced; its index, input and
@@ -3309,12 +3319,49 @@ inline Value construct_array_buffer(Array<Value> arguments) {
 [[nodiscard]] inline Value regexp_exec(const Value& regexp, const std::string& text) {
     const auto match =
         detail::regexp_of(regexp, "exec").regexp.exec<js::Nullable<std::string>>(text);
-    if (!match)
-        return Value(Null{});
-    Array<Value> groups;
-    for (const auto& group : *match)
-        groups.push_back(group.has_value() ? Value(*group) : Value());
-    return Value(std::move(groups));
+    return match ? detail::match_value(*match) : Value(Null{});
+}
+
+/**
+ * `text.match(regexp)`: a non-global one's match (`regexp_exec`); a global
+ * one's every match's text from the start, null without one, its
+ * lastIndex 0 after, an empty match stepping one unit on.
+ */
+[[nodiscard]] inline Value string_match(const std::string& text, const Value& regexp) {
+    const auto& state = detail::regexp_of(regexp, "match");
+    if (state.flags.find('g') == std::string::npos)
+        return regexp_exec(regexp, text);
+    state.regexp.last_index() = 0.0;
+    Array<Value> matches;
+    while (const auto match = state.regexp.exec<js::Nullable<std::string>>(text)) {
+        const std::string whole = (*match)[0].value_or(std::string());
+        if (whole.empty())
+            state.regexp.last_index() += 1.0;
+        matches.push_back(Value(whole));
+    }
+    return matches.empty() ? Value(Null{}) : Value(std::move(matches));
+}
+
+/**
+ * `text.matchAll(regexp)`: every match of a global one, from its
+ * lastIndex, on a copy of it (the regexp's own lastIndex unchanged), each
+ * as `regexp_exec` answers it; a TypeError for a non-global one. The list
+ * is whole before the program iterates it, which the copy makes alike.
+ */
+[[nodiscard]] inline Value string_match_all(const std::string& text, const Value& regexp) {
+    const auto& state = detail::regexp_of(regexp, "matchAll");
+    if (state.flags.find('g') == std::string::npos)
+        throw js::NamedError("TypeError", "String.prototype.matchAll called with a non-global RegExp argument");
+    js::RegExp copy(state.source, true, state.flags.find('i') != std::string::npos,
+                    state.flags.find('u') != std::string::npos);
+    copy.last_index() = state.regexp.last_index();
+    Array<Value> matches;
+    while (const auto match = copy.exec<js::Nullable<std::string>>(text)) {
+        if ((*match)[0].value_or(std::string()).empty())
+            copy.last_index() += 1.0;
+        matches.push_back(detail::match_value(*match));
+    }
+    return Value(std::move(matches));
 }
 
 // ── Date ─────────────────────────────────────────────────────────────

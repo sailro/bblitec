@@ -3641,6 +3641,28 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "String.prototype.trimEnd",
         stringMethod("string_trim_end", [], 0, "string"),
     ],
+    // A RegExp's matches (`string_match`, `string_match_all`); a string
+    // pattern, which JavaScript makes a RegExp of, is not spelled yet.
+    ...(
+        [
+            ["match", "string_match"],
+            ["matchAll", "string_match_all"],
+        ] as const
+    ).map(([method, helper]): [string, Speller] => [
+        `String.prototype.${method}`,
+        (call, spelling) => {
+            const [pattern] = plainArguments(call, spelling, 1, 1);
+            const argument = spelling.argument(0);
+            if (argument?.type.getSymbol()?.name !== "RegExp")
+                spelling.refuse(
+                    `String.prototype.${method} of a pattern other than a RegExp is not spelled yet.`,
+                );
+            return {
+                cpp: `bbl::ir::${helper}(${receiver(call, spelling, "string")}, ${spelling.convert(pattern!, "value")})`,
+                held: "value",
+            };
+        },
+    ]),
     [
         "String.prototype.split",
         (call, spelling) => {

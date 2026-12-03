@@ -17,6 +17,29 @@
 
 namespace bbl::ir {
 
+#if BBLITE_HAS_UI
+namespace detail {
+/** The canvas element each realm engine renders into, by engine (`remember_engine_canvas`). */
+inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
+    static std::map<const Engine*, UiElementHandle> canvases;
+    return canvases;
+}
+} // namespace detail
+
+/** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
+inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas) {
+    detail::engine_canvases()[&engine] = canvas;
+}
+
+/** `engine.canvas`: the canvas element the realm engine was created on. */
+[[nodiscard]] inline UiElementHandle engine_canvas(const Engine& engine) {
+    const auto found = detail::engine_canvases().find(&engine);
+    if (found == detail::engine_canvases().end())
+        throw Unsupported("An engine's canvas, other than a realm engine's, is not read.");
+    return found->second;
+}
+#endif
+
 /**
  * A baked Canvas2D readback (`bakedCanvasPixels`): `{ data }`, its pixels
  * a fresh Uint8ClampedArray of the packaged bytes at `path`.
