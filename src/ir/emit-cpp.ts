@@ -6551,12 +6551,16 @@ class ProgramEmitter {
                                 node,
                             ),
                         );
-                    case "intrinsic":
+                    case "intrinsic": {
                         if (link.optional)
                             return refuse(
                                 node,
                                 "An optional call of a library operation is not spelled yet.",
                             );
+                        // An engine operation a chain's link calls (`pickSprite2D(...)?.spriteIndex`).
+                        const engineName = engineCallName(link);
+                        if (engineName !== undefined)
+                            return as(this.engineCall(engineName, link, scope));
                         return as(
                             this.intrinsicCall(
                                 callee.name,
@@ -6567,6 +6571,7 @@ class ProgramEmitter {
                                 link,
                             ),
                         );
+                    }
                     default:
                         return this.spell(link, scope);
                 }

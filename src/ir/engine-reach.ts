@@ -8419,12 +8419,20 @@ function reachOnce(
                 // the standalone renderer pass, which has no depth attachment.
                 const layers = objectField(options, "layers");
                 const listed = layers && unview(layers);
-                if (listed?.kind !== "array")
-                    return refuse(
-                        options.node,
-                        "createSpriteRenderer's layers are an array literal here.",
-                    );
-                for (const element of listed.elements) {
+                // A list only the run knows (pushed to, spread into) holds
+                // the program's layers, none of which has depth.
+                if (layers && listed?.kind !== "array") {
+                    if (depthLayers())
+                        return refuse(
+                            options.node,
+                            "createSpriteRenderer's layers, a list only the run knows in a program with a depth layer, are not reached yet.",
+                        );
+                    if (atRunTime) runtimeValue(layers);
+                    else expression(layers);
+                }
+                for (const element of listed?.kind === "array"
+                    ? listed.elements
+                    : []) {
                     // A layer, or a spread's list, the reach knows each of;
                     // or one only the run knows, of a program none of
                     // whose layers has depth (`depthLayers`); out of run

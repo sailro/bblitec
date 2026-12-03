@@ -8576,6 +8576,32 @@ main().catch(console.error);
     );
 });
 
+test("picks a sprite in an optional chain's call, and renders layers a list the run builds holds", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addSprite2DIndex, createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, pickSprite2D, registerSpriteRenderer, startEngine, type Sprite2DLayer } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const texture = createTexture2DFromPixels(engine, new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const atlas = createGridSpriteAtlas(texture, { cellWidthPx: 1, cellHeightPx: 1 });
+    const unit = createSprite2DLayer(atlas, { capacity: 4 });
+    const index = addSprite2DIndex(unit, { positionPx: [0, 0], sizePx: [8, 8], frame: 0 });
+    const layers: Sprite2DLayer[] = [];
+    layers.push(unit);
+    layers.push(createSprite2DLayer(atlas, { capacity: 1 }));
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers }));
+    window.addEventListener("pointerdown", (event) => {
+        console.log(pickSprite2D([unit], event.clientX, event.clientY)?.spriteIndex === index);
+    });
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "sprite-pick-chain.ts" },
+    );
+    assert.match(cpp, /\(bbl::pick_sprite_2d\(/);
+    buildIrNative(t, "sprite-pick-chain", cpp, manifest.features);
+});
+
 test("writes a sprite layer's view zoom and position lanes", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine } from "babylon-lite";
