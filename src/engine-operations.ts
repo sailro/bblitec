@@ -4353,6 +4353,10 @@ function csgOutput(
     };
 }
 
+/** Why `setEngineSize` of an engine no realm owns refuses, in both pipelines. */
+export const ENGINE_SIZE_REFUSAL =
+    "Explicit engine size currently requires a realm-owned canvas.";
+
 /**
  * A canvas the pointer drag dispatcher listens on (`bbl::ir::pointer_dispatcher`):
  * the page's, or a canvas proxy object, as the program's value.
@@ -7251,6 +7255,19 @@ export const ENGINE_OPERATIONS = operations({
             },
         ]),
     ),
+    /** A realm-owned engine's explicit size (`ENGINE_SIZE_REFUSAL` another). */
+    setEngineSize: {
+        features: [],
+        parameters: [
+            handle("engine"),
+            { kind: "number", precision: "double" },
+            { kind: "number", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [engine, width, height]) =>
+            `bbl::set_engine_size(${engine ?? ""}, ${width ?? ""}, ${height ?? ""})`,
+        synchronous: true,
+    },
     /** Its canvas the page's or a canvas proxy object (`bbl::ir::pointer_dispatcher`). */
     registerPointerDrag: {
         features: ["gizmo:pointer-drag", "picking:gpu"],

@@ -32,7 +32,7 @@ import {
     LIBRARY_NODE_PARENT,
 } from "../compiler/lowered-record-surface.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
-import { MEDIA_QUERY } from "../compiler/canvas.js";
+import { MEDIA_QUERY, offscreenCanvasSizeStoreCpp } from "../compiler/canvas.js";
 import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
 import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
 import { physicsBodyNodeCpp } from "../compiler/physics-surface.js";
@@ -2403,6 +2403,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           },
                 );
             }
+            // An OffscreenCanvas's size (`offscreenCanvasSizeStoreCpp`).
+            if (
+                object.handle === "offscreen-canvas" &&
+                (name === "width" || name === "height")
+            )
+                return `${offscreenCanvasSizeStoreCpp(object.cpp, name, spellArgument({ kind: "number", precision: "double" }, value, name))};`;
             // A pointer drag's writable flag, and an edit gizmo part's
             // pointer disposal, which the program replaces with a function.
             if (

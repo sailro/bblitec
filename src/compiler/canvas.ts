@@ -805,7 +805,16 @@ export function emitCanvasAssignment(
     const value = context.compileNumber(expression.right, "double");
     context.emit({
         kind: "expression",
-        code: `${receiver.cpp}->set_${target.name.text}(${value});`,
+        code: `${offscreenCanvasSizeStoreCpp(receiver.cpp, target.name.text, value)};`,
     });
     return true;
+}
+
+/** An OffscreenCanvas's `width` or `height` store, in both pipelines. */
+export function offscreenCanvasSizeStoreCpp(
+    canvas: string,
+    axis: string,
+    value: string,
+): string {
+    return `${canvas}->set_${axis}(${value})`;
 }

@@ -313,6 +313,7 @@ import {
     proceduralSkyOptionsFromValueCpp,
     storageBufferUpdateCpp,
     PIXELS_TEXTURE_UPLOAD,
+    ENGINE_SIZE_REFUSAL,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -5443,6 +5444,10 @@ function reachOnce(
         switch (name) {
             case "createSurface":
                 return { kind: "surface" };
+            case "setEngineSize":
+                return facts.realm
+                    ? undefined
+                    : refuse(call.node, ENGINE_SIZE_REFUSAL);
             case "cloneTransformNode":
                 return { kind: "node-clone" };
             // A pool over a node clone's hierarchy; its meshes the pool's,
@@ -15414,6 +15419,15 @@ function reachOnce(
                 const result = statement(inner);
                 if (result) return result;
             }
+        } else if (each.kind === "if" && workerDispatch) {
+            // A worker's message listener dispatching on the message, which
+            // only the run knows: each branch handles the messages it
+            // tests for, in order, one message at a time.
+            for (const branch of [each.then, each.otherwise])
+                for (const inner of branch?.statements ?? []) {
+                    const result = statement(inner);
+                    if (result) break;
+                }
         } else if (
             !(each.kind === "loop" && iterate(each)) &&
             !(each.kind === "for-of" && iterateEach(each))
@@ -15445,6 +15459,8 @@ function reachOnce(
     };
     const followed = new Set<IrFunction>();
     const following = new Set<IrFunction>();
+    /** Whether the reach follows a worker module's message listener (`statement`'s dispatch). */
+    let workerDispatch = false;
     /** The calls of program functions the reach followed in run order. */
     const followedCalls = new Set<IrExpression>();
     /**
@@ -17044,8 +17060,13 @@ function reachOnce(
                 value.arguments[1] && !value.arguments[1].spread
                     ? unview(value.arguments[1].value)
                     : undefined;
-            if (listener?.kind === "closure")
+            if (listener?.kind !== "closure") return;
+            workerDispatch = true;
+            try {
                 follow(listener.function, [], [], value.node);
+            } finally {
+                workerDispatch = false;
+            }
         });
     // A function followed per call path ran in order at each call it
     // followed; one also called out of run order is walked out of run

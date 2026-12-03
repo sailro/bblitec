@@ -3,6 +3,7 @@ import {
     cameraControlOptionsCpp,
     CONFIGURABLE_FREE_CONTROL,
     ENGINE_OPERATIONS,
+    ENGINE_SIZE_REFUSAL,
     ENVIRONMENT_ROTATION,
     FOG_OPTIONS,
     FRAME_GRAPH_CONTEXT,
@@ -731,15 +732,16 @@ export function compileSceneIntrinsic(
             const engine = context.compileValue(argumentAt(call, 0));
             context.expectKind(engine, "engine", argumentAt(call, 0));
             if (!engine.ownedEngineCpp)
-                return context.fail(
-                    call,
-                    "Explicit engine size currently requires a realm-owned canvas.",
-                );
+                return context.fail(call, ENGINE_SIZE_REFUSAL);
             const width = context.compileNumber(argumentAt(call, 1), "double");
             const height = context.compileNumber(argumentAt(call, 2), "double");
             return {
                 kind: "void",
-                cpp: `bbl::set_engine_size(${engine.cpp}, ${width}, ${height})`,
+                cpp: ENGINE_OPERATIONS.setEngineSize.spell(engine.cpp, [
+                    engine.cpp,
+                    width,
+                    height,
+                ]),
             };
         }
 
