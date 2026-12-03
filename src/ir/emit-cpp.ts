@@ -3967,7 +3967,12 @@ class ProgramEmitter {
             case "dynamic-import":
                 return refuse(node, "A dynamic import is not spelled yet.");
             case "global":
-                return this.globalValue(expression.name, node, scope);
+                return this.globalValue(
+                    expression.name,
+                    node,
+                    scope,
+                    expression.ownProperties === true,
+                );
             case "class":
                 return {
                     cpp: `bbl::ir::class_value(${this.classNames.get(expression.class)!})`,
@@ -4980,7 +4985,12 @@ class ProgramEmitter {
      * A library global read as a value: a function of the intrinsic of its
      * name (`Number` in `xs.map(Number)`), made once so it keeps one identity.
      */
-    private globalValue(name: string, node: ts.Node, scope: Scope): Spelled {
+    private globalValue(
+        name: string,
+        node: ts.Node,
+        scope: Scope,
+        ownProperties: boolean,
+    ): Spelled {
         // A document root, on the engine where it is read.
         const value = IR_GLOBAL_VALUES.get(name);
         if (value) return value(this.intrinsicSpelling(node, scope));
@@ -5021,13 +5031,15 @@ class ProgramEmitter {
             };
         // The Window, a top-level browsing context's every name of it
         // (`isTopLevelWindow`), compared by identity (`event.source !==
-        // window.parent`): one object for all of them. Any other use reads
+        // window.parent`) or holding the program's own properties
+        // (`ownProperties`): one object for all of them. Any other use reads
         // members the object does not hold, so it refuses.
         if (isTopLevelWindow(name)) {
             const comparison = outermostWrapper(node).parent;
             if (
-                !ts.isBinaryExpression(comparison) ||
-                !equalityOperator(comparison.operatorToken.kind)
+                !ownProperties &&
+                (!ts.isBinaryExpression(comparison) ||
+                    !equalityOperator(comparison.operatorToken.kind))
             )
                 return refuse(
                     node,

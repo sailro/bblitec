@@ -1450,6 +1450,36 @@ console.log(new Int16Array([1, 2, 3, 4]).copyWithin(-1, -3, -2).join());
     );
 });
 
+test("constructs an AggregateError of its iterable's errors, message and cause", (t) => {
+    const source = `
+const first = new Error("first");
+const aggregate = new AggregateError(new Set([first, "second"]), "both failed", { cause: first });
+console.log(aggregate instanceof AggregateError, aggregate instanceof Error, aggregate.name, aggregate.message);
+console.log(aggregate.errors.length, aggregate.errors[0] === first, aggregate.errors[1], aggregate.cause === first);
+console.log(Object.keys(aggregate).length);
+try {
+    new AggregateError(1 as unknown as Iterable<unknown>);
+} catch (error) {
+    console.log(error instanceof TypeError);
+}
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "aggregate-error.ts",
+    });
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/aggregate-error", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("reads a buffer through a DataView and decodes its bytes through a TextDecoder", (t) => {
     const source = `
 const bytes = new Uint8Array([0x50, 0x4b, 0x05, 0x06, 0x68, 0xc3, 0xa9, 0x21]);

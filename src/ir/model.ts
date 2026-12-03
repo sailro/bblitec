@@ -445,7 +445,16 @@ export type IrExpression = IrNode &
          * a value, by its qualified name: `Error` in `e instanceof Error`,
          * `Number` in `xs.map(Number)`, `Number.isFinite`, `Object.prototype`.
          */
-        | { readonly kind: "global"; readonly name: string }
+        | {
+              readonly kind: "global";
+              readonly name: string;
+              /**
+               * A read of the Window whose every use reads or writes only
+               * members no library declares (`(globalThis as T).hook`,
+               * through a `const` alias too): its own properties.
+               */
+              readonly ownProperties?: true;
+          }
         /**
          * A program class read as a value, its constructor: `C` in
          * `x instanceof C` or `const K = C`, `this` in a static initializer.

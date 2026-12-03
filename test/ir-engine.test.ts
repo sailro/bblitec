@@ -14809,6 +14809,45 @@ console.log(Object.keys(window.parent).length);
     );
 });
 
+test("holds the program's own properties of the Window, directly and through a const alias", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+const injected = (globalThis as { __INJECTED_KB?: number }).__INJECTED_KB ?? 0;
+const hooks = globalThis as typeof globalThis & { readCount?: () => number };
+const readCount = () => injected;
+hooks.readCount = readCount;
+if (hooks.readCount === readCount) delete hooks.readCount;
+console.log(injected);
+`,
+        { fileName: "window-own-properties.ts" },
+    );
+    assert.match(
+        cpp,
+        /inline const bbl::ir::Value global_window\{bbl::ir::make_literal\(\)\};/,
+    );
+    // A property nothing on the page sets is absent natively.
+    assert.doesNotMatch(cpp, /__INJECTED_KB/);
+    assert.match(cpp, /g2_hooks\.init\(global_window\);/);
+    assert.match(cpp, /bbl::ir::set\(t2, "readCount", t3, cache_1\)/);
+    // An alias reading a member the library declares is not the program's.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { createEngine, startEngine } from "babylon-lite";
+const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+await startEngine(engine);
+const hooks = globalThis as typeof globalThis & { readCount?: () => number };
+hooks.readCount = () => 1;
+console.log(hooks.innerWidth);
+`,
+                { fileName: "window-library-member.ts" },
+            ),
+        /The Window \(globalThis\) read as a value other than an identity comparison's operand is not spelled yet/,
+    );
+});
+
 test("reads a pick's mesh and ray, a mesh's world matrix, bounds and positions, and the surface canvas's rect", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine, type Mesh } from "babylon-lite";

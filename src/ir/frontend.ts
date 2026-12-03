@@ -14,6 +14,7 @@ import {
     sourceFileNodes,
 } from "../compiler/analysis-walk.js";
 import { isStaticMember } from "../compiler/class-members.js";
+import { bindingReferences } from "../compiler/binding-references.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import { nativeModuleUrl } from "../compiler/deployment.js";
 import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
@@ -94,6 +95,7 @@ import {
     declarationInDefaultLibrary,
     declaredInDefaultLibrary,
     GLOBAL_OBJECT_NAMES,
+    isTopLevelWindow,
     declaredSymbol,
     libraryGlobal,
     libraryStaticMember,
@@ -141,6 +143,7 @@ import {
     updateStep,
     variableKind,
     wrappedParent,
+    outermostWrapper,
     type ObjectMember,
     type PatternSlot,
 } from "../compiler/syntax.js";
@@ -2802,6 +2805,44 @@ class Frontend {
         return this.fail(node, syntaxName(node));
     }
 
+    /**
+     * A library global read as a value: the Window's own properties
+     * (`ownProperties`) where every use of a Window read reaches only
+     * members no library declares, directly or through a `const` alias.
+     */
+    private globalRead(
+        node: ts.Identifier,
+        name: string,
+    ): DistributiveOmit<IrExpression & { kind: "global" }, "node" | "type"> {
+        if (!isTopLevelWindow(name)) return { kind: "global", name };
+        const ownMember = (read: ts.Node): boolean => {
+            const outer = outermostWrapper(read);
+            return (
+                ts.isPropertyAccessExpression(outer.parent) &&
+                outer.parent.expression === outer &&
+                !declaredInDefaultLibrary(
+                    accessedPropertySymbol(this.checker, outer.parent),
+                )
+            );
+        };
+        const outer = outermostWrapper(node);
+        const alias = outer.parent;
+        const own =
+            ownMember(node) ||
+            (ts.isVariableDeclaration(alias) &&
+                alias.initializer === outer &&
+                ts.isIdentifier(alias.name) &&
+                (ts.getCombinedNodeFlags(alias) & ts.NodeFlags.Const) !== 0 &&
+                bindingReferences(
+                    this.program,
+                    this.checker,
+                    declaredSymbol(this.checker, alias.name)!,
+                ).every(ownMember));
+        return own
+            ? { kind: "global", name, ownProperties: true }
+            : { kind: "global", name };
+    }
+
     private identifier(node: ts.Identifier): IrExpression {
         if (this.browserHelpers.readsErasedResult(node))
             this.fail(node, "a read of an erased browser helper's result");
@@ -2831,7 +2872,7 @@ class Frontend {
                     "a library binding that is no global",
                     node.text,
                 );
-            return this.at(node, { kind: "global", name });
+            return this.at(node, this.globalRead(node, name));
         }
         const irClass = this.namedClass(node);
         if (irClass) return this.at(node, { kind: "class", class: irClass });
@@ -2850,7 +2891,7 @@ class Frontend {
             this.fail(node, "the arguments object");
         // So does its `globalThis`: the global object.
         if (!symbol?.declarations?.length && node.text === "globalThis")
-            return this.at(node, { kind: "global", name: "globalThis" });
+            return this.at(node, this.globalRead(node, "globalThis"));
         // An ambient declaration nothing provides: its read throws.
         if (isAbsentTypeofIdentifier(this.checker, node))
             return this.at(node, { kind: "unbound", name: node.text });
