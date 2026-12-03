@@ -2570,6 +2570,53 @@ export function isGenerationList(
 }
 
 /**
+ * `device.queue.writeTexture({ texture: pixels.texture }, texels, ...)` on
+ * the engine's GPU device (`engineDevice`): the texture object it uploads
+ * (`pixels`) and the texels; undefined for another call, or a destination
+ * other than a texture object's GPU texture.
+ */
+export function pixelsTextureUpload(
+    expression: IrExpression,
+): { texture: IrExpression; texels: IrExpression | undefined } | undefined {
+    if (expression.kind !== "call") return undefined;
+    const callee = expression.callee;
+    const receiver =
+        (callee.kind === "method" && callee.name === "writeTexture") ||
+        (callee.kind === "intrinsic" &&
+            callee.name === "GPUQueue.prototype.writeTexture")
+            ? callee.receiver
+            : undefined;
+    const queue = receiver && unview(receiver);
+    if (
+        queue?.kind !== "property" ||
+        queue.name !== "queue" ||
+        !engineDevice(queue.object)
+    )
+        return undefined;
+    const [destination, texels] = expression.arguments;
+    const field = destination && objectField(destination.value, "texture");
+    const read = field && unview(field);
+    return read?.kind === "property" && read.name === "texture"
+        ? { texture: read.object, texels: texels?.value }
+        : undefined;
+}
+
+/** Whether a value is the engine's GPU device: `engine._device`, or a local declared with it. */
+function engineDevice(expression: IrExpression): boolean {
+    const value = unview(expression);
+    const initializer =
+        value.kind === "local" && !value.local.reassigned
+            ? localInitializers.get(value.local)
+            : undefined;
+    const read = initializer ? unview(initializer) : value;
+    return (
+        read.kind === "property" &&
+        read.name === "_device" &&
+        engineHandleKind(read.object.type) === "engine"
+    );
+}
+
+/**
  * Whether a tagged template's tag is the pin's `wgsl` (src/shader/wgsl.ts),
  * which joins the cooked strings with `String` of each value, as a
  * template literal does.

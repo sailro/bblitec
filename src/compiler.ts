@@ -2,6 +2,7 @@ import {
     ENGINE_OPERATIONS,
     engineCreationCpp,
     engineOptionsCpp,
+    PIXELS_TEXTURE_UPLOAD,
     sceneRegistrationCpp,
     sceneRegistrationDefinition,
 } from "./engine-operations.js";
@@ -3985,18 +3986,19 @@ class Compiler implements LoweringServices {
                 "GPUQueue.writeTexture source must be a Uint8Array.",
             );
         }
-        this.reachFeature("texture:pixels", call);
-        this.reachFeature("texture:pixels-writes", call);
+        for (const feature of PIXELS_TEXTURE_UPLOAD.features)
+            this.reachFeature(feature, call);
         this.admissions.noteNodeInputAdmissionFailure(
             call,
             "Node input bindings do not represent later GPU writes to a texture producer.",
         );
         return {
             kind: "void",
-            cpp:
-                `bbl::update_pixels_texture(` +
-                `${this.requireEngine(texture, call)}, ` +
-                `${texture.cpp}, ${pixelValue.cpp})`,
+            cpp: PIXELS_TEXTURE_UPLOAD.cpp(
+                this.requireEngine(texture, call),
+                texture.cpp,
+                pixelValue.cpp,
+            ),
         };
     }
 

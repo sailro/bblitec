@@ -298,6 +298,7 @@ import {
     THIN_INSTANCE_UPDATES,
     proceduralSkyOptionsFromValueCpp,
     storageBufferUpdateCpp,
+    PIXELS_TEXTURE_UPLOAD,
 } from "../engine-operations.js";
 import {
     NODE_INPUT_REFUSALS,
@@ -334,6 +335,7 @@ import {
     assignedValueRead,
     localCalledFunctions,
     passedFieldCalledFunctions,
+    pixelsTextureUpload,
     nestedBlocks,
     withPathValues,
     literalRead,
@@ -11478,6 +11480,10 @@ function reachOnce(
         );
     };
     const reachMemberFeature = (value: IrExpression): void => {
+        // A pixels texture's upload (`PIXELS_TEXTURE_UPLOAD`).
+        if (pixelsTextureUpload(value))
+            for (const feature of PIXELS_TEXTURE_UPLOAD.features)
+                reachFeature(feature, value.node);
         // A download anchor, a file input and its selection: the browser
         // file bridge (`browser:file`), its selection Blobs web objects.
         const member =

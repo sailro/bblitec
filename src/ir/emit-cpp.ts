@@ -18,6 +18,7 @@ import {
 } from "../compiler/type-facts.js";
 import {
     engineOperation,
+    PIXELS_TEXTURE_UPLOAD,
     SCENE_BEFORE_RENDER_LIST,
     type SpelledField,
     TYPED_ARRAY_ELEMENTS,
@@ -101,6 +102,7 @@ import {
     engineCallName,
     generationValue,
     pinnedWgslTemplate,
+    pixelsTextureUpload,
     possibleValues,
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
@@ -5757,6 +5759,8 @@ class ProgramEmitter {
                     scope,
                 );
                 if (beforeRender) return beforeRender;
+                const upload = this.pixelsTextureUpload(expression, scope);
+                if (upload) return upload;
                 // An engine object's method yielding a value (a GPU
                 // texture's view, a device's sampler).
                 const engineValue =
@@ -5829,6 +5833,8 @@ class ProgramEmitter {
                 if (beforeRender) return beforeRender;
                 const assigned = this.engineObjectAssign(expression, scope);
                 if (assigned) return assigned;
+                const upload = this.pixelsTextureUpload(expression, scope);
+                if (upload) return upload;
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver &&
@@ -5839,6 +5845,48 @@ class ProgramEmitter {
                 );
             }
         }
+    }
+
+    /**
+     * `device.queue.writeTexture({ texture: pixels.texture }, texels, ...)`
+     * on the engine's GPU device: the pixels texture's upload
+     * (`PIXELS_TEXTURE_UPLOAD`), the queue and the GPU texture never held;
+     * undefined for another call.
+     */
+    private pixelsTextureUpload(
+        expression: IrExpression,
+        scope: Scope,
+    ): Spelled | undefined {
+        const upload = pixelsTextureUpload(expression);
+        if (!upload) return undefined;
+        const node = expression.node;
+        if (this.engineTypeOf(upload.texture) !== "texture")
+            return refuse(
+                node,
+                "GPUQueue.writeTexture currently updates createTexture2DFromPixels results.",
+            );
+        const engine = this.engineProgram?.facts.engineLocal;
+        const pixels =
+            upload.texels &&
+            this.engineOperand(upload.texels, scope).typedArray?.(
+                "u8",
+                "GPUQueue.writeTexture's source",
+            );
+        if (!engine || !pixels)
+            return refuse(
+                node,
+                "GPUQueue.writeTexture's source is a Uint8Array of the program's engine here.",
+            );
+        return {
+            cpp: PIXELS_TEXTURE_UPLOAD.cpp(
+                this.hostEngineReference(engine, scope, node),
+                // The stored texture's pixels alternative, the one a
+                // `createTexture2DFromPixels` made.
+                `std::get<bbl::PixelsTexture>(${this.engineOperand(upload.texture, scope).cpp})`,
+                pixels,
+            ),
+            held: "void",
+        };
     }
 
     /**

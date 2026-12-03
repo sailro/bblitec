@@ -4218,6 +4218,17 @@ export function runtimeStreamsMeshCpp(engine: string, factory: string): string {
 export const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
 
 /**
+ * A whole `GPUQueue.writeTexture` of a pixels texture's texels
+ * (`{ texture: pixelsTexture.texture }`): the texture object owning the
+ * upload takes them, which the native backends observe at their update.
+ */
+export const PIXELS_TEXTURE_UPLOAD = {
+    features: ["texture:pixels", PIXELS_TEXTURE_WRITES_FEATURE] as readonly Feature[],
+    cpp: (engine: string, texture: string, pixels: string): string =>
+        `bbl::update_pixels_texture(${engine}, ${texture}, ${pixels})`,
+} as const;
+
+/**
  * `updateTexture2DFromPixels`'s native call: the texture, the texels and
  * the four region lanes, each a `std::optional<double>` (`std::nullopt`
  * for the pin's default).

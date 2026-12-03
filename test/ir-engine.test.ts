@@ -8576,6 +8576,37 @@ main().catch(console.error);
     );
 });
 
+test("uploads a pixels texture's texels a queue write on the engine's device names", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine, type Texture2D } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const field = new Uint8Array(4 * 4 * 4);
+    const fieldTex: Texture2D = createTexture2DFromPixels(engine, field, 4, 4);
+    const device = engine._device;
+    const upload = (): void => {
+        device.queue.writeTexture({ texture: fieldTex.texture }, field as Uint8Array<ArrayBuffer>, { bytesPerRow: 16, rowsPerImage: 4 }, { width: 4, height: 4 });
+    };
+    const atlas = createGridSpriteAtlas(fieldTex, { cellWidthPx: 1, cellHeightPx: 1 });
+    registerSpriteRenderer(createSpriteRenderer(engine, { layers: [createSprite2DLayer(atlas, { capacity: 1 })] }));
+    window.addEventListener("pointerdown", () => {
+        field[0] = 255;
+        upload();
+    });
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "pixels-upload.ts" },
+    );
+    assert.ok(manifest.features.includes("texture:pixels-writes"));
+    assert.match(
+        cpp,
+        /bbl::update_pixels_texture\(\(\*stored_engine\), std::get<bbl::PixelsTexture>\(l\d+_fieldTex->ref\("fieldTex"\)\), bbl::ir::u8_array\(/,
+    );
+    buildIrNative(t, "pixels-upload", cpp, manifest.features);
+});
+
 test("picks a sprite in an optional chain's call, and renders layers a list the run builds holds", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addSprite2DIndex, createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, pickSprite2D, registerSpriteRenderer, startEngine, type Sprite2DLayer } from "babylon-lite";
