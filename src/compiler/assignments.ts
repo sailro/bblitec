@@ -4905,6 +4905,18 @@ export function recordMaterialFieldStore(
         });
 }
 
+/**
+ * A Standard material's diffuse texture store: composition reads the
+ * texture's presence off the material object at registration, so the
+ * material's composition input (`standardMaterialInput`) keeps it, and a
+ * plugin signature composes the material's actual feature word rather than
+ * the bare Standard defaults.
+ */
+export function recordDiffuseTextureStore(target: Value): void {
+    if (target.standardMaterialInput)
+        writable(target.standardMaterialInput).diffuseTexture = {};
+}
+
 /** A value generation knows of a store, or undefined for none. */
 type GenerationKnown = number | boolean | undefined;
 
@@ -5287,13 +5299,7 @@ function emitDiffuseTextureAssignment(
     if (target.kind === "material" && property === "diffuseTexture") {
         requireSimpleAssignment(context, expression, "material diffuseTexture");
         const texture = context.compileValue(expression.right);
-        // Standard composition reads texture PRESENCE from the material object
-        // at registration time. Keep that same fact on the compiler value so a
-        // plugin signature composes the material's actual feature word rather
-        // than the bare Standard defaults.
-        if (target.standardMaterialInput) {
-            writable(target.standardMaterialInput).diffuseTexture = {};
-        }
+        recordDiffuseTextureStore(target);
         // A texture record by its storage; a runtime-selected one (an
         // element of a stored-texture collection) by its handle type.
         if (

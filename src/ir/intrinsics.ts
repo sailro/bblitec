@@ -4175,7 +4175,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [separator] = plainArguments(call, spelling, 1, 1);
             return {
-                cpp: `bbl::ir::string_split(${receiver(call, spelling, "string")}, ${spelling.convert(separator!, "string")})`,
+                // A RegExp separator: the runtime's dispatch.
+                cpp: `bbl::ir::string_split(${receiver(call, spelling, "string")}, ${spelling.convert(separator!, separator!.held === "string" ? "string" : "value")})`,
                 held: "value",
             };
         },

@@ -534,6 +534,7 @@ import {
     materialFieldHolds,
     materialValueFamily,
     recordMaterialDraw,
+    recordDiffuseTextureStore,
     recordMaterialFieldStore,
     recordMeshMaterialStore,
     recordReceiveShadowsStore,
@@ -11403,6 +11404,7 @@ function reachOnce(
             (owner === undefined || owner.kind === "material") &&
             name === "diffuseTexture"
         ) {
+            if (owner) recordDiffuseTextureStore(owner.value);
             if (runTimeTexture(value, stored)) {
                 if (checker.getNonNullableType(stored.type) !== stored.type)
                     refuse(

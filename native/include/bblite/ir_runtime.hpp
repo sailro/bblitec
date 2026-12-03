@@ -848,6 +848,8 @@ concept HeldUnboxed = std::is_same_v<T, double> || std::is_same_v<T, bool> ||
 template <typename T>
 concept PresentHeld = std::is_same_v<T, Value> || HeldUnboxed<T>;
 
+[[nodiscard]] inline std::string inspect(const Value& value);
+
 template <typename T> [[nodiscard]] T unbox(const Value& value) {
     static_assert(HeldUnboxed<T>, "Only numbers, strings, booleans and BigInts are held unboxed.");
     if (const auto* held = value.get_if<T>())
@@ -856,8 +858,15 @@ template <typename T> [[nodiscard]] T unbox(const Value& value) {
                            : std::is_same_v<T, bool>        ? "boolean"
                            : std::is_same_v<T, std::string> ? "string"
                                                             : "bigint";
+    // What it holds, as `console.log` prints it, to find the broken invariant by.
+    std::string held = type_name(value);
+    try {
+        held += ": " + inspect(value).substr(0, 200);
+    } catch (const std::exception&) {
+        held += " (not printable)";
+    }
     throw std::logic_error(std::string("A value whose representation is ") + expected +
-                           " holds a " + type_name(value) + ".");
+                           " holds a " + held + ".");
 }
 
 /** A defaulted parameter's argument: absent where it is undefined, else held as `T`. */
@@ -4341,6 +4350,19 @@ inline void array_for_each(const Value array, const Value callback) {
     for (const auto& part : js::string_split(text, separator))
         parts.push_back(Value(part));
     return Value(std::move(parts));
+}
+
+/**
+ * `String.prototype.split` with a separator only the run time knows: a
+ * RegExp's pieces and captures (`[Symbol.split]`), the whole text for
+ * undefined, else its string's.
+ */
+[[nodiscard]] inline Value string_split(const std::string& text, const Value& separator) {
+    if (const auto* regexp = detail::internal_of<RegExpState>(separator))
+        return detail::match_value(regexp->regexp.split<js::Nullable<std::string>>(text));
+    if (separator.is<Undefined>())
+        return Value(Array<Value>{Value(text)});
+    return string_split(text, to_string(separator));
 }
 
 [[nodiscard]] inline Value array_slice(const Value& array, double begin, double end) {

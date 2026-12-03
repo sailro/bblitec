@@ -10,11 +10,14 @@
 // record a texture's UV transform properties write (`texture_uv_record`).
 // Every engine program includes it: a realm engine's canvas
 // (`remember_engine_canvas`), run-time line rows, a sprite render target
-// and a baked readback's pixels are spelled here too.
+// and a baked readback's pixels are spelled here too, as is the atlas of a
+// SpriteAtlas the program built as data (`sprite_atlas_of`).
 
 #include <bblite/features/has_gamepad.hpp>
+#include <bblite/features/has_image_decoder.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
+#include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
 
 #include <map>
@@ -50,6 +53,71 @@ inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
     if (info.picked_kind == PickedNodeKind::splat_mesh)
         return box_engine(SplatMeshHandle{info.picked_index});
     return Value(js::Null{});
+}
+
+namespace detail {
+/** The atlases made of data SpriteAtlas objects, each kept with its object (`sprite_atlas_of`). */
+[[nodiscard]] inline std::map<const Object*, std::pair<ObjectRef, SpriteAtlasHandle>>&
+data_sprite_atlases() {
+    static std::map<const Object*, std::pair<ObjectRef, SpriteAtlasHandle>> atlases;
+    return atlases;
+}
+
+/** A data SpriteAtlas record's `[x, y]` lane pair named `key`. */
+[[nodiscard]] inline Vec2d data_atlas_lanes(const Value& record, std::string_view key,
+                                            PropertyCache& cache) {
+    const Value lanes = get(record, key, cache);
+    return Vec2d{tuple_number(lanes, 0), tuple_number(lanes, 1)};
+}
+} // namespace detail
+
+/**
+ * A SpriteAtlas value as the engine's atlas: the one it boxes, or, for one
+ * the program built as data (the pin's plain `{ texture, textureSizePx,
+ * frames, premultipliedAlpha }`), an atlas made once per object of its
+ * texture's texels and its frames, as the entry compiler's
+ * `compileSpriteAtlasRecord` makes it at the record.
+ */
+[[nodiscard]] inline SpriteAtlasHandle sprite_atlas_of(Engine& engine, const Value& value) {
+    const auto* object = value.get_if<ObjectRef>();
+    if (!object)
+        return unbox_engine<SpriteAtlasHandle>(value, "a sprite-atlas");
+    auto& made = detail::data_sprite_atlases();
+    if (const auto found = made.find(object->get()); found != made.end())
+        return found->second.second;
+    static PropertyCache texture_cache, size_cache, premultiplied_cache, frames_cache,
+        uv_min_cache, uv_max_cache, source_size_cache, pivot_cache;
+    SpriteAtlasRecord atlas;
+    const auto texture =
+        unbox_engine<StoredTexture>(get(value, "texture", texture_cache), "a texture");
+    if (std::holds_alternative<FileTexture>(texture)) {
+#if BBLITE_HAS_IMAGE_DECODER
+        const auto& file = std::get<FileTexture>(texture);
+        atlas.rgba = pal::shared_texture_texels(file.data).rgba;
+        atlas.sampler = file.data.sampler;
+#else
+        throw std::runtime_error("This scene was built without image decoding.");
+#endif
+    } else {
+        const auto& pixels = std::get<PixelsTexture>(texture);
+        atlas.rgba = share_texels(pixels.rgba.snapshot());
+        atlas.sampler = pixels.sampler;
+    }
+    const Value size = get(value, "textureSizePx", size_cache);
+    atlas.width = js::to_uint32(tuple_number(size, 0));
+    atlas.height = js::to_uint32(tuple_number(size, 1));
+    atlas.premultiplied_alpha = truthy(get(value, "premultipliedAlpha", premultiplied_cache));
+    atlas.mip_maps = false;
+    for (const Value& frame : array_of(get(value, "frames", frames_cache)))
+        atlas.frames.push_back(SpriteFrame{detail::data_atlas_lanes(frame, "uvMin", uv_min_cache),
+                                           detail::data_atlas_lanes(frame, "uvMax", uv_max_cache),
+                                           detail::data_atlas_lanes(frame, "sourceSizePx",
+                                                                    source_size_cache),
+                                           detail::data_atlas_lanes(frame, "pivot", pivot_cache)});
+    engine.sprite_atlases.push_back(std::move(atlas));
+    const SpriteAtlasHandle handle{static_cast<std::uint32_t>(engine.sprite_atlases.size() - 1)};
+    made.emplace(object->get(), std::pair{*object, handle});
+    return handle;
 }
 
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
@@ -340,7 +408,8 @@ namespace detail {
 /**
  * Installs the engine's answers to the dynamic reads of the engine objects
  * the program holds as values (scene nodes, loaded lights, thin-instance
- * pools): at the engine's creation, and where a read hands scene nodes.
+ * pools), where a read hands scene nodes: the scene-node reads use the
+ * node helpers only a program reaching those reads generates.
  */
 inline void install_engine_object_reads(Engine& engine) {
     detail::reads_engine() = &engine;
