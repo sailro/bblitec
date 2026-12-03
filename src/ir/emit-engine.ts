@@ -1,4 +1,4 @@
-import type ts from "typescript";
+import ts from "typescript";
 import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
 import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
 import {
@@ -3225,6 +3225,11 @@ function spelledField(
     const names = fields ? [...fields.keys()] : operand.record?.names;
     return {
         ...(names ? { names } : {}),
+        properties: () =>
+            operand.expression.type.getProperties().map((property) => ({
+                name: property.name,
+                optional: (property.flags & ts.SymbolFlags.Optional) !== 0,
+            })),
         get cpp() {
             return operand.cpp;
         },

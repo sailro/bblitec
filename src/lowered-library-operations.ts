@@ -5,7 +5,6 @@
  * call the native function of its name in the library's generated header
  * (`loweredLibraryHeader`).
  */
-import ts from "typescript";
 import { cppIdentifier, snakeCase } from "./cpp-literals.js";
 import { pinnedRecordHandleKind } from "./compiler/data-types.js";
 import {
@@ -86,8 +85,8 @@ function numberTuple(shape: RecordShape): number | undefined {
 
 /**
  * A lowered library's public function as an engine operation: its records
- * held as engine objects, every other parameter spelled by the call the
- * engine reach prepared (`loweredLibraryCall`).
+ * held as engine objects, its call spelled over its operands
+ * (`loweredLibraryCall`).
  */
 export function loweredLibraryOperation(
     name: string,
@@ -111,39 +110,13 @@ export function loweredLibraryOperation(
         required: fn.parameters.filter((shape) => shape.kind !== "optional")
             .length,
         spell: () => "",
+        spellOperands: loweredLibraryCall(fn),
         ...(handle && !promised ? { result: handle } : {}),
         ...(promised || numberTuple(result) !== undefined
             ? { value: true as const }
             : {}),
         synchronous: !promised,
     };
-}
-
-/** An option the call passes: its name, and whether the run may leave it absent. */
-export interface LoweredLibraryOption {
-    readonly name: string;
-    readonly optional: boolean;
-}
-
-/**
- * The options each parameter of a library function takes from its
- * argument's type (`type`), where the parameter is an options record of the
- * library.
- */
-export function loweredLibraryOptions(
-    name: string,
-    types: readonly (ts.Type | undefined)[],
-): readonly (readonly LoweredLibraryOption[] | undefined)[] {
-    const fn = loweredLibraryFunction(name)!;
-    return fn.parameters.map((shape, index) => {
-        const type = types[index];
-        return type && optionsRecord(fn, shape)
-            ? type.getProperties().map((property) => ({
-                  name: property.name,
-                  optional: (property.flags & ts.SymbolFlags.Optional) !== 0,
-              }))
-            : undefined;
-    });
 }
 
 /** The options record of the library a parameter takes, by its pinned name. */
@@ -160,20 +133,15 @@ function optionsRecord(
 }
 
 /**
- * A call of a library function over its operands, `options` the options
- * its options records take (`loweredLibraryOptions`): each argument in its
+ * A call of a library function over its operands: each argument in its
  * parameter's native form (an omitted one its default), the result held as
  * the program reads it.
  */
-export function loweredLibraryCall(
-    name: string,
-    options: readonly (readonly LoweredLibraryOption[] | undefined)[],
-): PreparedCall {
-    const fn = loweredLibraryFunction(name)!;
+function loweredLibraryCall(fn: LoweredLibraryFunction): PreparedCall {
     return (engine, operands) => {
         const args = fn.parameters.map((shape, index) => {
             const operand = operands[index];
-            return operand && argumentCpp(fn, shape, operand, engine, options[index]);
+            return operand && argumentCpp(fn, shape, operand, engine);
         });
         while (args.length > 0 && args.at(-1) === undefined) args.pop();
         const call = `${fn.native}(${args.map((arg) => arg ?? "{}").join(", ")})`;
@@ -193,7 +161,6 @@ function argumentCpp(
     shape: RecordShape,
     operand: SpelledField,
     engine: string,
-    options: readonly LoweredLibraryOption[] | undefined,
 ): string {
     const value = present(shape);
     const handle = recordHandle(value);
@@ -215,8 +182,7 @@ function argumentCpp(
             return held(handle);
     }
     const record = optionsRecord(fn, value);
-    if (record && options)
-        return optionsCpp(fn.model, record, operand, options);
+    if (record) return optionsCpp(fn.model, record, operand);
     // A union of the library's records: the one the operand holds.
     if (value.kind === "variant") {
         const arms = value.members.map(recordHandle);
@@ -381,59 +347,56 @@ function scalarCpp(
 /**
  * A library options record filled member by member from the options the
  * call passes: an object literal's own fields after those it copies, or a
- * record held as a value, read once; one the run may leave absent is left
- * to the library's normalization.
+ * record held as a value, its properties read once off it; one the run
+ * leaves absent is left to the library's normalization.
  */
 function optionsCpp(
     model: PinnedRecordModel,
     record: string,
     bag: SpelledField,
-    options: readonly LoweredLibraryOption[],
 ): string {
     const members = model.record(record).members();
-    // `read`: a property of a record read at run time, absent where the
-    // run leaves it nullish.
-    const store = (
-        option: LoweredLibraryOption,
-        field: SpelledField,
-        read: boolean,
-    ): string => {
-        const member = members.get(option.name);
+    // `absent`: a property the run may leave nullish, read at run time.
+    const store = (name: string, field: SpelledField, absent: boolean): string => {
+        const member = members.get(name);
         const value = member && scalarCpp(present(member.shape), field);
         if (!value)
-            return bag.fail(
-                `${record}.${option.name} is not an option the IR spells yet.`,
-            );
-        const write = `${model.memberWrite("options", record, option.name, value)};`;
-        return read && option.optional
-            ? `if (!bbl::ir::is_nullish(${field.cpp})) ${write}`
-            : write;
+            return bag.fail(`${record}.${name} is not an option the IR spells yet.`);
+        const write = `${model.memberWrite("options", record, name, value)};`;
+        return absent ? `if (!bbl::ir::is_nullish(${field.cpp})) ${write}` : write;
     };
-    const own = bag.copied?.names ?? bag.names;
-    const ownField = (name: string) => (bag.copied?.field ?? bag.field)?.(name);
-    const statements: string[] = [];
-    const copiedFrom = bag.copied?.source() ?? (own ? undefined : bag);
-    const copied = options.filter((option) => !own?.includes(option.name));
-    if (copiedFrom && copied.length > 0)
-        statements.push(
-            `${(
-                copiedFrom.readOnce ??
-                bag.fail(`${record}'s options are not a record read here.`)
-            )(
+    // A record's properties its type declares, other than `own`.
+    const readOff = (source: SpelledField, own: readonly string[]): string[] => {
+        const properties = (source.properties?.() ?? []).filter(
+            (property) => !own.includes(property.name),
+        );
+        if (properties.length === 0) return [];
+        const read =
+            source.readOnce ??
+            bag.fail(`${record}'s options are not a record read here.`);
+        return [
+            `${read(
                 (property) =>
-                    `[&]() { ${copied.map((option) => store(option, property(option.name), true)).join(" ")} }()`,
+                    `[&]() { ${properties.map((each) => store(each.name, property(each.name), each.optional)).join(" ")} }()`,
             )};`,
-        );
-    for (const option of options) {
-        if (!own?.includes(option.name)) continue;
-        statements.push(
-            store(
-                option,
-                ownField(option.name) ??
-                    bag.fail(`${record}'s ${option.name} is not read here.`),
-                false,
-            ),
-        );
-    }
+        ];
+    };
+    // An own field written `undefined` is unnamed (`field` answers none).
+    const ownFields = (
+        names: readonly string[],
+        field: (name: string) => SpelledField | undefined,
+    ): string[] =>
+        names.flatMap((name) => {
+            const value = field(name);
+            return value ? [store(name, value, false)] : [];
+        });
+    const statements = bag.copied
+        ? [
+              ...readOff(bag.copied.source(), bag.copied.names),
+              ...ownFields(bag.copied.names, bag.copied.field),
+          ]
+        : bag.names && bag.field
+          ? ownFields(bag.names, bag.field)
+          : readOff(bag, []);
     return `[&]() { ${model.cppType({ kind: "record", name: record })} options{}; ${statements.join(" ")} return options; }()`;
 }

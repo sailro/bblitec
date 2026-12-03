@@ -250,6 +250,11 @@ export interface SpelledField {
     readonly boxed?: () => string;
     /** An object literal's field names, in source order. */
     readonly names?: readonly string[];
+    /** The properties the value's type declares, each whether the run may leave it absent. */
+    readonly properties?: () => readonly {
+        readonly name: string;
+        readonly optional: boolean;
+    }[];
     /** Whether generation knows the value is null. */
     readonly isNull?: true;
     /** The engine object it is, whose handle `cpp` spells (`EngineOperand.handle`). */
