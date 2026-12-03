@@ -1222,6 +1222,24 @@ let readOnlyLiterals = new WeakSet<IrLocal>();
  * knows the whole literal, nested records included.
  */
 let wholeLiterals = new WeakSet<IrLocal>();
+/**
+ * The locals whose literal the program changes in place: a store, update
+ * or delete through it, or a call of an array method that changes its
+ * receiver (`ARRAY_MUTATORS`).
+ */
+let changedLiterals = new WeakSet<IrLocal>();
+/** The array methods that change the array they are called on. */
+const ARRAY_MUTATORS: ReadonlySet<string> = new Set([
+    "push",
+    "pop",
+    "shift",
+    "unshift",
+    "splice",
+    "sort",
+    "reverse",
+    "fill",
+    "copyWithin",
+]);
 
 /** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
 export function isReadOnlyLiteral(local: IrLocal): boolean {
@@ -2256,6 +2274,19 @@ function recordLocalInitializers(program: IrProgram): void {
                     expression.kind === "delete"
                 )
                     storeThrough(expression.target);
+                // `list.push(...)`: an array method changing its receiver.
+                const callee =
+                    expression.kind === "call" ? expression.callee : undefined;
+                const receiver =
+                    (callee?.kind === "method" ||
+                        callee?.kind === "intrinsic") &&
+                    callee.receiver &&
+                    ARRAY_MUTATORS.has(
+                        callee.name.slice(callee.name.lastIndexOf(".") + 1),
+                    )
+                        ? unview(callee.receiver)
+                        : undefined;
+                if (receiver?.kind === "local") stored.add(receiver.local);
             },
             (statement) => {
                 if (statement.kind === "declare" && statement.initializer) {
@@ -2400,6 +2431,7 @@ function recordLocalInitializers(program: IrProgram): void {
             }
     }
     readOnlyLiterals = new WeakSet(candidates);
+    changedLiterals = new WeakSet(stored);
     wholeLiterals = new WeakSet(
         [...candidates].filter(
             (local) => (reads.get(local) ?? 0) === operandReads.get(local),
@@ -2430,6 +2462,9 @@ export function generationDocument(
     expression: IrExpression,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
     const read = unview(expression);
+    // A literal the program changes in place is the run's (`changedLiterals`).
+    if (read.kind === "local" && changedLiterals.has(read.local))
+        return UNKNOWN_AT_GENERATION;
     const initializer =
         read.kind === "local" ? localInitializers.get(read.local) : undefined;
     return generationValue(initializer ?? expression);

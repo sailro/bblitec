@@ -6776,8 +6776,11 @@ class ProgramEmitter {
                     return as(this.spell(link, scope));
                 // An engine object that may be absent (`info?.hit`): the
                 // engine's read of the present one.
+                // A DOM element's too (`overlay?.classList`).
                 const present =
-                    link.optional && this.presentEngineTypeOf(link.object);
+                    link.optional &&
+                    (this.presentEngineTypeOf(link.object) ??
+                        presentEngineHandleKind(link.object.type));
                 if (present) {
                     const holder = object(link.object, true);
                     return as(

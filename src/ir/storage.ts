@@ -1312,8 +1312,9 @@ function nativeHandleKind(
  * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
  */
 /**
- * The one engine object kind a type's present members name, a handle's or
- * a resource value's (`SpriteRenderer | null`), if one.
+ * The one engine object kind a type's present members name, a native
+ * handle's (`nativeHandleKind`, a DOM element's included) or a resource
+ * value's (`SpriteRenderer | null`, `HTMLElement | null`), if one.
  */
 export function presentEngineHandleKind(
     type: ts.Type,
@@ -1321,7 +1322,8 @@ export function presentEngineHandleKind(
     const kinds = new Set(
         presentMembers(type).map(
             (member) =>
-                engineHandleKind(member) ?? pinnedResourceValueKind(member),
+                nativeHandleKind(member, false) ??
+                pinnedResourceValueKind(member),
         ),
     );
     const [kind] = kinds;
