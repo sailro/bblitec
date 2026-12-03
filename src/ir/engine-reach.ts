@@ -158,6 +158,11 @@ import {
     packagedResponseEntries,
     packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
+import {
+    packagedBodyText,
+    parsedDocument,
+    writeDocumentMember,
+} from "../compiler/static-document.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
 import { packagedModuleUrl } from "../compiler/deployment.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
@@ -932,6 +937,11 @@ export interface EngineReach {
  * spells the same on each (`same`, its spelling compared), or refuses;
  * where a spelling cannot be compared, a second record refuses.
  */
+/** A packaged fetch's response at generation (`documentValue`): its file's text. */
+class FetchedText {
+    constructor(readonly text: string) {}
+}
+
 class PathSpellings<K, V> extends Map<K, V> {
     constructor(
         private readonly site: (key: K) => ts.Node,
@@ -3797,6 +3807,268 @@ function reachOnce(
      * (`nodeBlockEmitters`), which generation consumes; its shadow
      * generators (`nodeMaterialShadowLights`). Any other option refuses.
      */
+    /**
+     * The value a local holds where `read` reads it, from its declaration
+     * on in the block declaring it (`documentValue`): a fetched response
+     * or a primitive it never reassigns holds its initializer's; another
+     * follows the plain assignments of the local and the direct member
+     * writes of a parsed record, under conditions generation knows, up to
+     * the statement holding the read. `UNKNOWN_AT_GENERATION` where
+     * another statement writes or reads it.
+     */
+    const localDocument = (
+        read: IrExpression & { kind: "local" },
+        env: ReadonlyMap<IrLocal, unknown>,
+    ): unknown => {
+        const { local } = read;
+        if (local.captured) return UNKNOWN_AT_GENERATION;
+        const declaring = (
+            block: IrBlock,
+        ): { block: IrBlock; index: number } | undefined => {
+            for (const [index, statement] of block.statements.entries()) {
+                if (statement.kind === "declare" && statement.local === local)
+                    return { block, index };
+                for (const nested of nestedBlocks(statement)) {
+                    const found = declaring(nested);
+                    if (found) return found;
+                }
+            }
+            return undefined;
+        };
+        const found = declaring(local.function.body);
+        const declaration = found?.block.statements[found.index];
+        if (declaration?.kind !== "declare" || !declaration.initializer)
+            return UNKNOWN_AT_GENERATION;
+        let result = documentValue(declaration.initializer, env);
+        if (
+            result === UNKNOWN_AT_GENERATION ||
+            (!local.reassigned &&
+                (result instanceof FetchedText ||
+                    typeof result !== "object" ||
+                    result === null))
+        )
+            return result;
+        const holds = (statement: IrStatement): boolean => {
+            let held = false;
+            walker((value) => {
+                if (value === read) held = true;
+            }).block({ statements: [statement] });
+            return held;
+        };
+        const touches = (
+            statement: IrStatement,
+            reads: boolean,
+        ): boolean => {
+            let touched = false;
+            walker((value) => {
+                if (
+                    (reads && value.kind === "local" && value.local === local) ||
+                    ((value.kind === "assign" || value.kind === "update") &&
+                        value.target.kind === "local" &&
+                        value.target.local === local)
+                )
+                    touched = true;
+            }).block({ statements: [statement] });
+            return touched;
+        };
+        const refers = (statement: IrStatement): boolean =>
+            touches(statement, true);
+        let reached = false;
+        const follow = (statements: readonly IrStatement[]): boolean => {
+            for (const statement of statements) {
+                if (reached) return true;
+                if (statement.kind === "block") {
+                    if (!follow(statement.body.statements)) return false;
+                    continue;
+                }
+                if (statement.kind === "if" && refers(statement)) {
+                    const test = documentValue(statement.test, env);
+                    if (
+                        test === UNKNOWN_AT_GENERATION ||
+                        test instanceof FetchedText
+                    )
+                        return false;
+                    const branch = test ? statement.then : statement.otherwise;
+                    if (branch && !follow(branch.statements)) return false;
+                    continue;
+                }
+                if (holds(statement)) {
+                    reached = true;
+                    return true;
+                }
+                const assignment =
+                    statement.kind === "expression" &&
+                    statement.value.kind === "assign" &&
+                    statement.value.operator === undefined
+                        ? statement.value
+                        : undefined;
+                if (
+                    assignment?.target.kind === "local" &&
+                    assignment.target.local === local
+                ) {
+                    result = documentValue(assignment.value, env);
+                    if (result === UNKNOWN_AT_GENERATION) return false;
+                    continue;
+                }
+                const owner =
+                    assignment?.target.kind === "property"
+                        ? unview(assignment.target.object)
+                        : undefined;
+                if (
+                    assignment?.target.kind === "property" &&
+                    owner?.kind === "local" &&
+                    owner.local === local
+                ) {
+                    const member = documentValue(assignment.value, env);
+                    if (
+                        member === UNKNOWN_AT_GENERATION ||
+                        !writeDocumentMember(
+                            result,
+                            assignment.target.name,
+                            member,
+                        )
+                    )
+                        return false;
+                    continue;
+                }
+                // A primitive has no alias a read could change it through.
+                if (
+                    touches(
+                        statement,
+                        typeof result === "object" && result !== null,
+                    )
+                )
+                    return false;
+            }
+            return true;
+        };
+        return follow(found!.block.statements.slice(found!.index + 1))
+            ? result
+            : UNKNOWN_AT_GENERATION;
+    };
+
+    /**
+     * What a value is at generation as a document sink reads it
+     * (`staticDocument`), in a function whose parameters `env` binds:
+     * a fetch of a packaged URL (`FetchedText`), its `text()`, JSON
+     * parsed and stringified, an await of a program function's last
+     * returned value, a local's value (`localDocument`), or what
+     * `generationValue` knows.
+     */
+    const documentValue = (
+        expression: IrExpression,
+        env: ReadonlyMap<IrLocal, unknown>,
+    ): unknown => {
+        const value = unview(expression);
+        if (value.kind === "local")
+            return env.has(value.local)
+                ? env.get(value.local)
+                : localDocument(value, env);
+        if (value.kind === "await") return documentValue(value.value, env);
+        if (value.kind !== "call" || value.arguments.some((each) => each.spread))
+            return generationValue(expression);
+        const args = value.arguments.map((each) => each.value);
+        const only = (): unknown =>
+            args.length === 1
+                ? documentValue(args[0]!, env)
+                : UNKNOWN_AT_GENERATION;
+        const { callee } = value;
+        if (callee.kind === "intrinsic")
+            switch (callee.name) {
+                case "fetch": {
+                    const url = only();
+                    if (typeof url !== "string") return UNKNOWN_AT_GENERATION;
+                    const candidate = packagedFetchCandidate(
+                        { assetRegistry, options },
+                        url,
+                    );
+                    return candidate.output
+                        ? new FetchedText(
+                              packagedBodyText(options, candidate.logicalSource),
+                          )
+                        : UNKNOWN_AT_GENERATION;
+                }
+                case "Body.prototype.text": {
+                    const response =
+                        callee.receiver && args.length === 0
+                            ? documentValue(callee.receiver, env)
+                            : undefined;
+                    return response instanceof FetchedText
+                        ? response.text
+                        : UNKNOWN_AT_GENERATION;
+                }
+                case "JSON.parse": {
+                    const text = only();
+                    return typeof text === "string"
+                        ? parsedDocument(text, (message) =>
+                              refuse(value.node, message),
+                          )
+                        : UNKNOWN_AT_GENERATION;
+                }
+                case "JSON.stringify": {
+                    const document = only();
+                    return document === UNKNOWN_AT_GENERATION ||
+                        document instanceof FetchedText
+                        ? UNKNOWN_AT_GENERATION
+                        : JSON.stringify(document);
+                }
+                default:
+                    return generationValue(expression);
+            }
+        // What generation knows of a call reading no bound parameter, else
+        // a function returning once, at its end.
+        let bindsRead = false;
+        walker((each) => {
+            if (each.kind === "local" && env.has(each.local)) bindsRead = true;
+        }).expression(value);
+        const known = bindsRead
+            ? UNKNOWN_AT_GENERATION
+            : generationUrl(expression);
+        if (known !== UNKNOWN_AT_GENERATION) return known;
+        const called = programCallee(value);
+        const last = called?.body.statements.at(-1);
+        let returns = 0;
+        if (called)
+            walker(
+                () => undefined,
+                (statement) => {
+                    if (statement.kind === "return") returns++;
+                },
+            ).block(called.body);
+        if (
+            !called ||
+            called.generator ||
+            returns !== 1 ||
+            last?.kind !== "return" ||
+            !last.value ||
+            called.parameters.some((parameter) => parameter.rest)
+        )
+            return generationValue(expression);
+        const bound = new Map<IrLocal, unknown>(
+            called.parameters.map((parameter, index) => [
+                parameter.local,
+                args[index]
+                    ? documentValue(args[index], env)
+                    : UNKNOWN_AT_GENERATION,
+            ]),
+        );
+        return documentValue(last.value, bound);
+    };
+
+    /**
+     * The document a graph option is at generation, as the entry
+     * compiler's `staticDocumentText` proves it: what `generationDocument`
+     * knows, or packaged text with the local JSON edits generation follows
+     * (`documentValue`). The run still fetches, parses and writes;
+     * generation reads only the bytes the pinned compiler must see.
+     */
+    const staticDocument = (source: IrExpression): unknown => {
+        const known = generationDocument(source);
+        if (known !== UNKNOWN_AT_GENERATION) return known;
+        const document = documentValue(source, new Map());
+        return document instanceof FetchedText ? UNKNOWN_AT_GENERATION : document;
+    };
+
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
         site: ts.Node,
@@ -3857,7 +4129,7 @@ function reachOnce(
             ...blockLoader,
             ...(hasInstances === undefined ? {} : { hasInstances }),
         };
-        const document = generationDocument(json);
+        const document = staticDocument(json);
         const graph: unknown =
             typeof document === "string" ? JSON.parse(document) : document;
         if (graph !== UNKNOWN_AT_GENERATION) {
@@ -4340,17 +4612,24 @@ function reachOnce(
         typeof withoutPathValues(() => generationValue(url)) !== "string"
             ? stringsOf(url)
             : undefined;
-    const knownString = (call: IrExpression, index: number, name: string) => {
-        const value = argument(call, index);
-        // What generation knows, else a closed builder's text over the
-        // arguments it knows (`closedCallValue`: a URL helper's).
-        const generated = value && generationValue(value);
+    /**
+     * What generation knows of a value, else a closed builder's text over
+     * the arguments it knows (`closedCallValue`: a URL helper's), as a
+     * packaged module URL.
+     */
+    const generationUrl = (
+        value: IrExpression,
+    ): GenerationValue | typeof UNKNOWN_AT_GENERATION => {
+        const generated = generationValue(value);
         const built =
-            value && generated === UNKNOWN_AT_GENERATION
+            generated === UNKNOWN_AT_GENERATION
                 ? closedCallValue(value, checker)
                 : undefined;
-        const known =
-            typeof built === "string" ? packagedModuleUrl(built) : generated;
+        return typeof built === "string" ? packagedModuleUrl(built) : generated;
+    };
+    const knownString = (call: IrExpression, index: number, name: string) => {
+        const value = argument(call, index);
+        const known = value && generationUrl(value);
         if (!value || typeof known !== "string")
             return refuse(
                 value?.node ?? call.node,

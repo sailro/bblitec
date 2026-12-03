@@ -12364,6 +12364,61 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("specializes a node material's graph from a packaged fetch's text and its local JSON edits, the run still fetching", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, parseNodeMaterialFromSnippet, registerScene, startEngine, type EngineContext } from "babylon-lite";
+async function readText(path: string): Promise<string> {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(\`Could not load \${path}.\`);
+    return response.text();
+}
+async function loadGraph(engine: EngineContext, file: string) {
+    let json = await readText(\`/playroom/shaders/\${file}\`);
+    if (file === "aiming.json") {
+        const graph = JSON.parse(json) as { backFaceCulling?: boolean };
+        graph.backFaceCulling = false;
+        json = JSON.stringify(graph);
+    }
+    return parseNodeMaterialFromSnippet(engine, "", { json });
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+    const plane = createPlane(engine, { width: 2, height: 2 });
+    plane.material = await loadGraph(engine, "aiming.json");
+    addToScene(scene, plane);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        {
+            ...hostUiOptions(
+                {
+                    elements: [
+                        { tag: "canvas", attributes: { id: "renderCanvas" } },
+                    ],
+                },
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "node-fetched-graph.ts",
+                    ),
+                },
+            ),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    assert.match(cpp, /bbl::pal::fetch_packaged\(/);
+    const [material] = manifest.nodeMaterials ?? [];
+    const graph =
+        material?.kind === "literal" ? material.graph : undefined;
+    assert.equal(graph?.backFaceCulling, false);
+    assert.ok(Array.isArray(graph?.blocks));
+});
 test("declares an engine a local declared empty is assigned once, its reads past the block declaring it through the stored engine", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, disposeEngine, disposeScene, registerScene, startEngine } from "babylon-lite";

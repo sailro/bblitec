@@ -2,6 +2,7 @@ import ts from "typescript";
 import { isRecord } from "../json-fields.js";
 import { readAssetTextSync } from "./asset-bytes-sync.js";
 import { resolveBundledAsset } from "./assets.js";
+import type { DeploymentOptions } from "./deployment.js";
 import { someAnalysisNode } from "./analysis-walk.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { staticJsonValue } from "./option-helpers.js";
@@ -23,6 +24,49 @@ interface StaticDocumentContext extends Pick<
     | "options"
     | "fail"
 > {}
+
+/** The text a packaged fetch of `logicalSource` serves, read at generation. */
+export function packagedBodyText(
+    options: DeploymentOptions & { readonly fileName: string },
+    logicalSource: string,
+): string {
+    const asset = resolveBundledAsset(logicalSource, options.fileName, options);
+    return readAssetTextSync(asset, options.fileName);
+}
+
+/** A document's JSON text parsed at generation; `fail` refuses text that is not JSON. */
+export function parsedDocument(
+    text: string,
+    fail: (message: string) => never,
+): unknown {
+    try {
+        return JSON.parse(text);
+    } catch (error: unknown) {
+        return fail(
+            `Packaged graph document is not JSON: ${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+}
+
+/**
+ * A direct member write of a parsed document (`graph.name = value`), made
+ * at generation; false where generation cannot follow it (a value other
+ * than a record, a prototype write).
+ */
+export function writeDocumentMember(
+    document: unknown,
+    name: string,
+    value: unknown,
+): boolean {
+    if (!isRecord(document) || name === "__proto__") return false;
+    Object.defineProperty(document, name, {
+        value,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+    });
+    return true;
+}
 
 /** A document sink can specialize immutable packaged text and local JSON edits.
  * Native fetch, parsing and assignments still execute; this evaluator only
@@ -139,23 +183,21 @@ export function staticDocumentText(
                             ) {
                                 if (
                                     assignment.operatorToken.kind !==
-                                        ts.SyntaxKind.EqualsToken ||
-                                    !isRecord(result) ||
-                                    left.name.text === "__proto__"
+                                    ts.SyntaxKind.EqualsToken
                                 )
                                     return false;
                                 const member = evaluate(
                                     assignment.right,
                                     assignment.right.getStart(),
                                 );
-                                if (member === decline) return false;
-                                Object.defineProperty(result, left.name.text, {
-                                    value: member,
-                                    enumerable: true,
-                                    writable: true,
-                                    configurable: true,
-                                });
-                                return true;
+                                return (
+                                    member !== decline &&
+                                    writeDocumentMember(
+                                        result,
+                                        left.name.text,
+                                        member,
+                                    )
+                                );
                             }
                         }
                         // A primitive has no aliases that can mutate it. Parsed
@@ -183,14 +225,9 @@ export function staticDocumentText(
                 if (globalMethod(node.expression, "JSON", "parse")) {
                     const text = evaluate(node.arguments[0]!, node.getStart());
                     if (typeof text !== "string") return decline;
-                    try {
-                        return JSON.parse(text);
-                    } catch (error: unknown) {
-                        return context.fail(
-                            node,
-                            `Packaged graph document is not JSON: ${error instanceof Error ? error.message : String(error)}`,
-                        );
-                    }
+                    return parsedDocument(text, (message) =>
+                        context.fail(node, message),
+                    );
                 }
                 if (globalMethod(node.expression, "JSON", "stringify")) {
                     const value = evaluate(node.arguments[0]!, node.getStart());
@@ -204,14 +241,11 @@ export function staticDocumentText(
             const value =
                 compiled.kind === "promise" ? compiled.promiseResult : compiled;
             if (value?.staticString !== undefined) return value.staticString;
-            if (value?.packagedBodySource) {
-                const asset = resolveBundledAsset(
-                    value.packagedBodySource,
-                    context.options.fileName,
+            if (value?.packagedBodySource)
+                return packagedBodyText(
                     context.options,
+                    value.packagedBodySource,
                 );
-                return readAssetTextSync(asset, context.options.fileName);
-            }
             return decline;
         } finally {
             active.delete(node);
