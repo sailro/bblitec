@@ -1770,7 +1770,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 );
             // A light's parent, a scene node or null (the reach reached
-            // `LIGHT_PARENT_FEATURE`).
+            // `LIGHT_PARENT_FEATURE`): a scene node handle is one of the
+            // kinds it takes (`bbl::SceneNodeHandle`).
             if (object.handle === "light" && name === "parent")
                 return lightParentCpp(
                     options.engine,
@@ -1778,7 +1779,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     generationValue(value.expression) === null
                         ? undefined
                         : value.handle &&
-                            LIGHT_PARENT_KINDS.includes(value.handle)
+                            (LIGHT_PARENT_KINDS.includes(value.handle) ||
+                                value.handle === "scene-node")
                           ? value.cpp
                           : refuse(
                                 node,

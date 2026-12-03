@@ -12293,14 +12293,26 @@ function reachOnce(
         if (lights) return false;
         if (!heldEntities) {
             const held = new Set<IrExpression>();
+            // `entities[i]`, or `entities.find(test)`, read in place or
+            // through the local it initializes.
             const entitiesOf = (
                 value: IrExpression,
             ): IrExpression | undefined => {
-                const element = unview(value);
-                const list =
-                    element.kind === "element"
-                        ? unview(element.object)
+                const read = unview(value);
+                const initializer =
+                    read.kind === "local" && !read.local.reassigned
+                        ? localInitializer(read.local)
                         : undefined;
+                const entity = initializer ? unview(initializer) : read;
+                const list =
+                    entity.kind === "element"
+                        ? unview(entity.object)
+                        : entity.kind === "call" &&
+                            entity.callee.kind === "intrinsic" &&
+                            entity.callee.name === "Array.prototype.find" &&
+                            entity.callee.receiver
+                          ? unview(entity.callee.receiver)
+                          : undefined;
                 return list?.kind === "property" && list.name === "entities"
                     ? list
                     : undefined;
@@ -12740,6 +12752,11 @@ function reachOnce(
                     // function's result is what its one `return` reached
                     // at run time (`runtimeReturn`).
                     if (value.callee.kind === "method")
+                        expression(value.callee.receiver);
+                    else if (
+                        value.callee.kind === "intrinsic" &&
+                        value.callee.receiver
+                    )
                         expression(value.callee.receiver);
                     else if (value.callee.kind === "value")
                         expression(value.callee.value);
