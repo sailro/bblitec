@@ -432,6 +432,8 @@ export interface UiElementStore {
     readonly authored: AuthoredSpelling | undefined;
     /** A link's navigation, installed before a link's href is stored (`linkNavigationInstallCpp`). */
     readonly linkNavigation: (engine: string) => string;
+    /** Whether the element is a host page's link the reach found by its id (`link-href`). */
+    readonly pageLink: boolean;
 }
 
 /**
@@ -678,7 +680,10 @@ export function uiElementWrite(store: UiElementStore): string | false {
     }
     // A link's href: its navigation installed, then its attribute, as the
     // entry compiler stores it (the reach read the location at run time).
-    if (name === "href" && declaresTags(object, ["a", "area"]))
+    if (
+        name === "href" &&
+        (store.pageLink || declaresTags(object, ["a", "area"]))
+    )
         return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
     // A form control's value, as the entry compiler stores it.
     if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {

@@ -1462,6 +1462,8 @@ export type StoreSpelling =
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
+    /** A host page's link's `href`, whatever the element's declared type. */
+    | { readonly kind: "link-href" }
     /** A composite's scalar, through its generated accessor (`compositeScalarCpp`). */
     | {
           readonly kind: "composite-scalar";
@@ -1728,6 +1730,30 @@ function authoredMarkupNodes(
 }
 
 /**
+ * The id of a page element an expression looks up by a literal id
+ * (`document.getElementById("id")`), in place or through the local, never
+ * reassigned, it initializes; undefined for another expression.
+ */
+function pageElementId(expression: IrExpression): string | undefined {
+    const read = unview(expression);
+    const initializer =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : undefined;
+    const lookup = initializer ? unview(initializer) : read;
+    if (
+        lookup.kind !== "call" ||
+        lookup.callee.kind !== "intrinsic" ||
+        (lookup.callee.name !== "document.getElementById" &&
+            lookup.callee.name !== "Document.prototype.getElementById") ||
+        lookup.arguments.length !== 1
+    )
+        return undefined;
+    const id = generationValue(lookup.arguments[0]!.value);
+    return typeof id === "string" ? id : undefined;
+}
+
+/**
  * Each `innerHTML` store of markup generation knows, lowered as the entry
  * compiler lowers it (`lowerUiStaticMarkup`), its elements numbered per
  * owner: the local holding an element from its creation, never
@@ -1762,6 +1788,8 @@ function reachInnerMarkup(
             readonly realm: boolean;
             readonly runtime: boolean;
             readonly linkNavigation: (engine: string) => string;
+            /** The host page's elements that have an id: each id's tag (`hostUiTags`). */
+            readonly hostTags: ReadonlyMap<string, string>;
         };
     },
 ): void {
@@ -1779,12 +1807,24 @@ function reachInnerMarkup(
             )
                 stores.push(expression);
             // A link's href store installs its navigation (`uiElementWrite`),
-            // as `location.search` and `location.href` stores navigate.
+            // as `location.search` and `location.href` stores navigate. A
+            // host page's link looked up by its id is one whatever its
+            // declared type (`link-href`).
             const link = libraryName(
                 checker.getNonNullableType(expression.target.object.type),
             );
+            const pageLink =
+                expression.target.name === "href" &&
+                ["a", "area"].includes(
+                    location.hostTags.get(
+                        pageElementId(expression.target.object) ?? "",
+                    ) ?? "",
+                );
+            if (pageLink)
+                storeSpellings.set(expression, { kind: "link-href" });
             const owner = unview(expression.target.object);
             if (
+                pageLink ||
                 (expression.target.name === "href" &&
                     (link === "HTMLAnchorElement" ||
                         link === "HTMLAreaElement")) ||
@@ -15939,6 +15979,7 @@ function reachOnce(
             runtime: options.runtimeLocationSearch === true,
             linkNavigation: (engine) =>
                 linkNavigationInstallCpp(engine, options),
+            hostTags: hostUiTags(options.hostPage?.hostUi),
         },
         lowering: (store, firstId) =>
             ({
@@ -15998,11 +16039,18 @@ function reachOnce(
                     sourceFile,
                     "A host page's video element is not lowered by the IR pipeline yet.",
                 ),
-            linkNavigationCpp: () =>
-                refuse(
-                    sourceFile,
-                    "A host page's link navigating its own browsing context is not lowered by the IR pipeline yet.",
-                ),
+            // A link of this browsing context navigates: in a window
+            // application, whose page then reads its location at run time.
+            linkNavigationCpp: () => {
+                if (!facts.realm)
+                    refuse(
+                        sourceFile,
+                        "A navigation of the window (a host page's link) outside a window application is not reached yet.",
+                    );
+                if (options.runtimeLocationSearch !== true)
+                    throw new RuntimeSearchParamsRequired(true);
+                return linkNavigationInstallCpp(engine, options);
+            },
             // A startup script's function, which the page runs at the
             // script's parser position (`IrProgram.startup`).
             startup: page?.startup?.length

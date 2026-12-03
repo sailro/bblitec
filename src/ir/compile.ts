@@ -498,6 +498,7 @@ function engineOriginated(
                 lowered: loweredOf(options.storeSpellings.get(site)),
                 authored: authoredOf(options.storeSpellings.get(site)),
                 linkNavigation: options.location.linkNavigation,
+                pageLink: options.storeSpellings.get(site)?.kind === "link-href",
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
