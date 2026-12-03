@@ -3311,7 +3311,13 @@ function spellArgument(
     const node = operand.expression.node;
     switch (parameter.kind) {
         case "surface":
-            return "";
+            return parameter.proxied
+                ? (operand.boxed?.() ??
+                      refuse(
+                          node,
+                          `${operation}'s canvas is held as a value here.`,
+                      ))
+                : "";
         case "handle":
             // The parameter fixes the handle's kind: one the program holds
             // boxed (a nullable engine object, a value typed `any`) is

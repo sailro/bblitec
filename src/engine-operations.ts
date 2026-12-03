@@ -1479,7 +1479,13 @@ export type EngineArgument =
           readonly options: SpelledOptions;
           readonly precision: "float" | "double";
       }
-    | { readonly kind: "surface" }
+    /**
+     * The page canvas, which the engine's surface stands for and spells
+     * nothing; with `proxied`, the program's value standing for a canvas
+     * too (a canvas proxy object), spelled as it holds it, the page canvas
+     * undefined.
+     */
+    | { readonly kind: "surface"; readonly proxied?: true }
     | { readonly kind: "unspelled" }
     /**
      * What generation prepared of the argument when it reached the call
@@ -4351,12 +4357,7 @@ function csgOutput(
  * A canvas the pointer drag dispatcher listens on (`bbl::ir::pointer_dispatcher`):
  * the page's, or a canvas proxy object, as the program's value.
  */
-const POINTER_CANVAS: EngineArgument = {
-    kind: "bag",
-    spell: (canvas) =>
-        canvas.boxed?.() ??
-        canvas.fail("A pointer drag's canvas is held as a value here."),
-};
+const POINTER_CANVAS: EngineArgument = { kind: "surface", proxied: true };
 
 /** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
 function detachFunctionCpp(native: string): string {
@@ -7263,6 +7264,7 @@ export const ENGINE_OPERATIONS = operations({
             detachFunctionCpp(
                 `bbl::register_pointer_drag(bbl::ir::pointer_dispatcher(${engine}, ${canvas ?? ""}, ${layer ?? ""}), ${drag ?? ""})`,
             ),
+        value: true,
         detach: true,
         synchronous: true,
     },

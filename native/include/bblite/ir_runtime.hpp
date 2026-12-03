@@ -1529,43 +1529,6 @@ template <typename Event>
         })));
 }
 
-/**
- * The key under which the record of an event its listener passes on holds
- * the native event (`native_event_of`).
- */
-inline constexpr std::string_view native_event_key = "[[event]]";
-
-/** The native event a passed-on event record holds (`native_event_key`). */
-[[nodiscard]] inline js::BaseEventRef native_event_of(const Value& record) {
-    PropertyCache cache;
-    const Value held = record.is<ObjectRef>() ? get(record, native_event_key, cache) : Value();
-    const auto* object = held.get_if<EngineObject>();
-    const auto* event = object ? object->get_if<js::BaseEventRef>() : nullptr;
-    if (!event)
-        throw Unsupported("A native listener called with other than a platform event its "
-                          "listener passed on is not represented.");
-    return *event;
-}
-
-/** A native listener of platform events as a function value, called with a passed-on event record. */
-[[nodiscard]] inline Value event_listener_value(js::Callback<void(js::BaseEventRef)> listener) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<void(js::BaseEventRef)>>{std::move(listener)},
-        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
-            std::get<0>(environment)(native_event_of(arguments.empty() ? Value() : arguments[0]));
-            return Value();
-        })));
-}
-
-/** A native function of the call's arguments as a function value (`drag._colliders.includes`). */
-[[nodiscard]] inline Value native_function(js::Callback<Value(Array<Value>)> function) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<Value(Array<Value>)>>{std::move(function)},
-        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
-            return std::get<0>(environment)(std::move(arguments));
-        })));
-}
-
 namespace detail {
 [[nodiscard]] inline Value from_json(const js::JsonValue& json);
 } // namespace detail
@@ -5983,6 +5946,43 @@ template <typename Entry> [[nodiscard]] int run(Entry entry) {
  * Emission admits only the calls such a record serves
  * (`servedEventMethodCalls`): the check below is an unreachable assertion.
  */
+/**
+ * The key under which the record of an event its listener passes on holds
+ * the native event (`native_event_of`).
+ */
+inline constexpr std::string_view native_event_key = "[[event]]";
+
+/** The native event a passed-on event record holds (`native_event_key`). */
+[[nodiscard]] inline js::BaseEventRef native_event_of(const Value& record) {
+    PropertyCache cache;
+    const Value held = record.is<ObjectRef>() ? get(record, native_event_key, cache) : Value();
+    const auto* object = held.get_if<EngineObject>();
+    const auto* event = object ? object->get_if<js::BaseEventRef>() : nullptr;
+    if (!event)
+        throw Unsupported("A native listener called with other than a platform event its "
+                          "listener passed on is not represented.");
+    return *event;
+}
+
+/** A native listener of platform events as a function value, called with a passed-on event record. */
+[[nodiscard]] inline Value event_listener_value(js::Callback<void(js::BaseEventRef)> listener) {
+    return Value(Function(js::make_closure(
+        std::tuple<js::Callback<void(js::BaseEventRef)>>{std::move(listener)},
+        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
+            std::get<0>(environment)(native_event_of(arguments.empty() ? Value() : arguments[0]));
+            return Value();
+        })));
+}
+
+/** A native function of the call's arguments as a function value (`drag._colliders.includes`). */
+[[nodiscard]] inline Value native_function(js::Callback<Value(Array<Value>)> function) {
+    return Value(Function(js::make_closure(
+        std::tuple<js::Callback<Value(Array<Value>)>>{std::move(function)},
+        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
+            return std::get<0>(environment)(std::move(arguments));
+        })));
+}
+
 inline void call_event_method(const Value& event, std::string_view name) {
     PropertyCache cache;
     const Value method = get(event, name, cache);

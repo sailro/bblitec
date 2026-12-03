@@ -1733,8 +1733,16 @@ class ProgramEmitter {
             expression,
             handle,
             // As the program holds it: a canvas proxy object typed as the
-            // canvas it stands for, too (`bbl::ir::pointer_dispatcher`).
-            boxed: () => this.boxed(spelled, expression.node),
+            // canvas it stands for, too (`bbl::ir::pointer_dispatcher`),
+            // read off a dynamic place as it is there.
+            boxed: () =>
+                (read_.kind === "element" || read_.kind === "property") &&
+                held(this.storage.representation(read_.object)) === "value"
+                    ? this.boxed(
+                          this.natural(read_, "value", scope),
+                          expression.node,
+                      )
+                    : this.boxed(spelled, expression.node),
             ...(published === undefined
                 ? {}
                 : { renderTexture: () => published }),
@@ -3869,35 +3877,50 @@ class ProgramEmitter {
         statement: IrStatement & { kind: "try" },
         scope: Scope,
     ): string[] {
-        // The handler runs after the C++ handler, where a coroutine can suspend.
-        const guarded = (): string[] => {
+        // The handler runs after the C++ handler, where a coroutine can
+        // suspend; under a `finally`, in a C++ try of its own beside the
+        // body's, not nested in another (clang's coroutine lowering crashes
+        // on a suspension in nested C++ try blocks). `pending` takes what
+        // the handler throws.
+        const guarded = (pending?: string): string[] => {
             const body = this.block(statement.body, scope);
-            if (!statement.handler) return body;
+            const catchInto = (into: string): string[] => [
+                "} catch (...) {",
+                `${indentUnit}${into} = std::current_exception();`,
+                "}",
+            ];
+            if (!statement.handler)
+                return pending
+                    ? ["try {", ...indent(body), ...catchInto(pending)]
+                    : body;
             const thrown = this.temporary();
             const caught = `bbl::ir::caught(${thrown})`;
             const local = statement.catchLocal;
+            const handler = [
+                local
+                    ? this.declaration(
+                          local,
+                          this.convert(
+                              caught,
+                              "value",
+                              this.localHeld(local),
+                              local.declaration,
+                          ),
+                      )
+                    : `static_cast<void>(${caught});`,
+                ...this.block(statement.handler, scope),
+            ];
             return [
                 `std::exception_ptr ${thrown};`,
                 "try {",
                 ...indent(body),
-                "} catch (...) {",
-                `${indentUnit}${thrown} = std::current_exception();`,
-                "}",
+                ...catchInto(thrown),
                 `if (${thrown}) {`,
-                ...indent([
-                    local
-                        ? this.declaration(
-                              local,
-                              this.convert(
-                                  caught,
-                                  "value",
-                                  this.localHeld(local),
-                                  local.declaration,
-                              ),
-                          )
-                        : `static_cast<void>(${caught});`,
-                    ...this.block(statement.handler, scope),
-                ]),
+                ...indent(
+                    pending
+                        ? ["try {", ...indent(handler), ...catchInto(pending)]
+                        : handler,
+                ),
                 "}",
             ];
         };
@@ -3911,13 +3934,13 @@ class ProgramEmitter {
             jumps: [],
         };
         scope.finallies.push(frame);
+        const pending = this.temporary();
         let inner: string[];
         try {
-            inner = guarded();
+            inner = guarded(pending);
         } finally {
             scope.finallies.pop();
         }
-        const pending = this.temporary();
         const kind = this.returnedHeld(scope);
         const completes = frame.returns || frame.jumps.length > 0;
         const finalizer = this.block(statement.finalizer, scope);
@@ -3932,11 +3955,7 @@ class ProgramEmitter {
             ...(frame.returns && kind !== "void"
                 ? [`std::optional<${this.heldType(kind)}> ${frame.returned};`]
                 : []),
-            "try {",
-            ...indent(inner),
-            "} catch (...) {",
-            `${indentUnit}${pending} = std::current_exception();`,
-            "}",
+            ...inner,
             ...(completes ? [`${frame.label}:;`] : []),
             ...finalizer,
             `if (${pending}) std::rethrow_exception(${pending});`,
