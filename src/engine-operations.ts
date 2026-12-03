@@ -9079,6 +9079,37 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
+    /**
+     * A mesh's CPU streams as the pin's fresh record, or its triangles'
+     * positions and indices (`mesh_geometry_value`); null where it
+     * retained none.
+     */
+    getMeshGeometry: {
+        features: ["mesh:geometry-access"],
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) =>
+            `bbl::ir::mesh_geometry_value(bbl::get_mesh_geometry(${engine}, ${mesh}))`,
+        value: true,
+        synchronous: true,
+    },
+    getMeshTriangles: {
+        features: ["mesh:geometry-access"],
+        parameters: [handle("mesh")],
+        required: 1,
+        spell: (engine, [mesh]) =>
+            `bbl::ir::mesh_triangles_value(bbl::get_mesh_triangles(${engine}, ${mesh}))`,
+        value: true,
+        synchronous: true,
+    },
+    /** The loader's CPU tangent retention, before the first glTF load (the engine reach checks); the call spells nothing. */
+    enableGltfCpuTangents: {
+        features: ["loader:gltf-cpu-tangents"],
+        parameters: [],
+        required: 0,
+        spell: () => "",
+        synchronous: true,
+    },
     /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling). */
     loadGltf: {
         features: ["loader:gltf", "renderer:scene"],

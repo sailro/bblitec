@@ -159,7 +159,7 @@ import {
     packagedResponsesRegistrationCpp,
 } from "../compiler/static-fetch.js";
 import { loweredLibraryUrlSources } from "../lowered-library-operations.js";
-import { moduleRelativeUrl } from "../compiler/deployment.js";
+import { packagedModuleUrl } from "../compiler/deployment.js";
 import { packagedFiles } from "../compiler/asset-url-domain.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
@@ -326,6 +326,7 @@ import {
     finalObjectField,
     possibleExpressions,
     possibleObjectFields,
+    literalOf,
     localInitializer,
     loopIterable,
     unchangedField,
@@ -376,6 +377,7 @@ import type { BakedReadbacks } from "./canvas-readbacks.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
 import { HIERARCHY_POOL_ROOT_REFUSAL } from "../compiler/intrinsics/mesh.js";
+import { GLTF_CPU_TANGENTS_ORDER_REFUSAL } from "../compiler/intrinsics/asset.js";
 import {
     isLibraryNodeHandle,
     LIBRARY_NODE_PARENT,
@@ -3982,7 +3984,8 @@ function reachOnce(
      * pixel buffers and render attachments refuse.
      */
     const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
-        const object = unview(textures);
+        // The literal itself, or the one the path binds a parameter to.
+        const object = literalOf(textures) ?? unview(textures);
         const record =
             object.kind === "object" ? undefined : runtimeValue(textures);
         if (record?.kind === "record" && recordEntries.get(record.fields)?.open)
@@ -4320,8 +4323,8 @@ function reachOnce(
     /** The strings an expression may be (`stringAlternatives`), made once. */
     let alternatives: ReturnType<typeof stringAlternatives> | undefined;
     const stringsOf = (expression: IrExpression) =>
-        (alternatives ??= stringAlternatives(program, (call) =>
-            closedCallValue(call, checker),
+        (alternatives ??= stringAlternatives(program, (call, values) =>
+            closedCallValue(call, checker, values),
         ))(expression);
     /**
      * The packaged URLs a texture load's URL selects among at run time: the
@@ -4338,7 +4341,15 @@ function reachOnce(
             : undefined;
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
-        const known = value && generationValue(value);
+        // What generation knows, else a closed builder's text over the
+        // arguments it knows (`closedCallValue`: a URL helper's).
+        const generated = value && generationValue(value);
+        const built =
+            value && generated === UNKNOWN_AT_GENERATION
+                ? closedCallValue(value, checker)
+                : undefined;
+        const known =
+            typeof built === "string" ? packagedModuleUrl(built) : generated;
         if (!value || typeof known !== "string")
             return refuse(
                 value?.node ?? call.node,
@@ -4718,7 +4729,7 @@ function reachOnce(
             if (!urls) return refuse(url.node, source.refusal);
             // A URL a module built against its own (a closed builder's
             // `new URL(path, import.meta.url)`) as the package names it.
-            const named = urls.map((each) => moduleRelativeUrl(each) ?? each);
+            const named = urls.map(packagedModuleUrl);
             const assets = named
                 .filter(source.accepts)
                 .map((each) =>
@@ -5023,6 +5034,13 @@ function reachOnce(
                         "enableGltfCameras out of run order is not reached yet: the loads after it in run order take the document's cameras.",
                     );
                 assetRegistry.enableGltfCameras(call.node);
+                generated.add(call);
+                return undefined;
+            // The loader's CPU tangent retention, before the first load in
+            // run order, as the entry compiler checks it.
+            case "enableGltfCpuTangents":
+                if (atRunTime || assetRegistry.gltfAlreadyLoaded())
+                    refuse(call.node, GLTF_CPU_TANGENTS_ORDER_REFUSAL);
                 generated.add(call);
                 return undefined;
             case "loadGltf": {
@@ -13001,9 +13019,10 @@ function reachOnce(
                 const args = value.arguments.map((argument) =>
                     expression(argument.value),
                 );
-                // A material made on several paths is one creation site the
-                // run constructs at each: through its runtime profile, as out
-                // of run order, rather than a scene slot per walk.
+                // A material or a mesh made on several paths is one creation
+                // site the run constructs at each: through its runtime
+                // profile, as out of run order, rather than a scene slot per
+                // walk.
                 if (severalPaths > 0 && madeAtRunTimeOnPaths(name))
                     return profiledCreationRuns(
                         constructAt(name, value),
@@ -13506,10 +13525,22 @@ function reachOnce(
             if (repeated) severalPaths--;
         }
     };
-    /** A material factory with a runtime profile (`runtimeProfileConstructionIntrinsics`). */
-    const madeAtRunTimeOnPaths = (name: string): boolean =>
-        runtimeProfileConstructionIntrinsics.has(name) &&
-        engineOperation(name)?.result === "material";
+    /**
+     * A factory with a runtime profile (`runtimeProfileConstructionIntrinsics`)
+     * of a material, or of a mesh whose data generation absorbs per walk
+     * (`createMeshFromData`): one creation the run makes on each path.
+     */
+    const madeAtRunTimeOnPaths = (name: string): boolean => {
+        const made = engineOperation(name);
+        return (
+            runtimeProfileConstructionIntrinsics.has(name) &&
+            (made?.result === "material" ||
+                (made?.result === "mesh" &&
+                    made.parameters.some(
+                        (parameter) => parameter.kind === "absorbed",
+                    )))
+        );
+    };
     /**
      * Whether nothing changes the length of the array a local holds: each
      * read of it an element read or a `length` read no store targets, or a

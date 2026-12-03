@@ -396,6 +396,33 @@ struct TextureUvRecord {
     return detail::scene_node_children_array(engine, node);
 }
 
+/**
+ * `getMeshGeometry(mesh)`: the pin's fresh record of a mesh's CPU streams,
+ * each the program's typed array over its own copy, an absent one
+ * undefined; null where the mesh retained none.
+ */
+[[nodiscard]] inline Value mesh_geometry_value(const std::optional<MeshCpuGeometry>& geometry) {
+    if (!geometry)
+        return Value(Null{});
+    static const Shape& shape = Shape::literal(
+        {"positions", "normals", "indices", "uvs", "uvs2", "tangents", "colors"});
+    const auto optional = [](const js::Nullable<js::F32Array>& stream) {
+        return stream ? typed_value(*stream) : Value();
+    };
+    return make_object(shape, {typed_value(geometry->positions), typed_value(geometry->normals),
+                               typed_value(geometry->indices), optional(geometry->uvs),
+                               optional(geometry->uvs2), optional(geometry->tangents),
+                               optional(geometry->colors)});
+}
+
+/** `getMeshTriangles(mesh)`: its positions and indices, as `mesh_geometry_value`'s. */
+[[nodiscard]] inline Value mesh_triangles_value(const std::optional<MeshCpuGeometry>& geometry) {
+    if (!geometry)
+        return Value(Null{});
+    static const Shape& shape = Shape::literal({"positions", "indices"});
+    return make_object(shape, {typed_value(geometry->positions), typed_value(geometry->indices)});
+}
+
 /** A sampler pair a material plugin declares: its texture's and its sampler's names. */
 struct PluginSamplerNames {
     const char* texture;

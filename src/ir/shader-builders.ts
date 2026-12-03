@@ -231,18 +231,20 @@ export function shaderSourceValue(
 
 /**
  * What a closed builder (`closedBuilder`) returns over arguments generation
- * knows, run once per builder and arguments; `UNKNOWN_AT_GENERATION` for
- * another expression.
+ * knows, or over `values`, one for each argument (a value one path takes),
+ * run once per builder and arguments; `UNKNOWN_AT_GENERATION` for another
+ * expression.
  */
 export function closedCallValue(
     source: IrExpression,
     checker: ts.TypeChecker,
+    values?: readonly GenerationValue[],
 ): unknown {
     const builder = closedBuilder(source);
     if (!builder) return UNKNOWN_AT_GENERATION;
     const args: (ExecutedArgument | undefined)[] = [];
-    for (const argument of builder.arguments) {
-        const value = generationValue(argument.value);
+    for (const [index, argument] of builder.arguments.entries()) {
+        const value = values ? values[index] : generationValue(argument.value);
         if (value === UNKNOWN_AT_GENERATION) return value;
         const plain = value === undefined ? undefined : executedArgument(value);
         if (plain === NOT_PLAIN) return UNKNOWN_AT_GENERATION;

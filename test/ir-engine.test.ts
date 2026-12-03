@@ -12251,6 +12251,33 @@ if (!offscreen) void start(canvas);
     );
     assert.doesNotMatch(cpp, /Worker|transferControlToOffscreen/);
 });
+test("reads a mesh's CPU geometry and makes a mesh of it on each iteration", () => {
+    const { cpp, manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createMeshFromData, createSceneContext, enableGltfCpuTangents, getMeshGeometry, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    enableGltfCpuTangents();
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = createBox(engine, 1);
+    for (const scale of [1, 2]) {
+        const geometry = getMeshGeometry(source);
+        if (!geometry) throw new Error("The box retained no geometry.");
+        const positions = geometry.positions;
+        for (let i = 0; i < positions.length; i++) positions[i] = positions[i]! * scale;
+        addToScene(scene, createMeshFromData(engine, "copy", positions, geometry.normals, geometry.indices, geometry.uvs));
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "mesh-geometry-copies.ts" },
+    );
+    assert.match(cpp, /bbl::ir::mesh_geometry_value\(bbl::get_mesh_geometry\(/);
+    for (const feature of ["loader:gltf-cpu-tangents", "mesh:geometry-access"])
+        assert.ok(manifest.features.includes(feature), feature);
+});
 test("reads a run-time packaged fetch's body as text and as JSON in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

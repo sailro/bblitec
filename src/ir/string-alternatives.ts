@@ -13,8 +13,9 @@ import {
     unview,
     unwrittenField,
     UNKNOWN_AT_GENERATION,
+    type GenerationValue,
 } from "./engine.js";
-import type { IrExpression, IrLocal, IrProgram } from "./model.js";
+import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { CompileError } from "../compiler/compile-error.js";
 import { walkFunction } from "./walk.js";
 
@@ -37,14 +38,20 @@ export const STRING_ALTERNATIVE_LIMIT = 32;
  */
 export function stringAlternatives(
     program: IrProgram,
-    /** What a closed builder's call returns at generation (`closedCallValue`). */
-    closed?: (expression: IrExpression) => unknown,
+    /** What a closed builder's call returns at generation, over `values` where given (`closedCallValue`). */
+    closed?: (
+        expression: IrExpression,
+        values?: readonly GenerationValue[],
+    ) => unknown,
 ): (expression: IrExpression) => readonly string[] | undefined {
     /** A closed builder's result, where its run is possible; undefined otherwise. */
-    const built = (expression: IrExpression): unknown => {
+    const built = (
+        expression: IrExpression,
+        values?: readonly GenerationValue[],
+    ): unknown => {
         if (!closed) return undefined;
         try {
-            const value = closed(expression);
+            const value = closed(expression, values);
             return value === UNKNOWN_AT_GENERATION ? undefined : value;
         } catch (error) {
             // A builder generation cannot run is one it does not know.
@@ -403,43 +410,94 @@ export function stringAlternatives(
                         ]),
                     );
                 }
-                // A program function returning one expression of its parameters.
                 // A closed builder's text.
                 const result = built(value);
                 if (typeof result === "string") return [result];
-                const fn =
-                    value.callee.kind === "function"
-                        ? value.callee.function
-                        : undefined;
-                const [statement, ...rest] = fn?.body.statements ?? [];
-                if (
-                    !fn ||
-                    fn.async ||
-                    fn.generator ||
-                    rest.length > 0 ||
-                    statement?.kind !== "return" ||
-                    !statement.value ||
-                    fn.parameters.some(
-                        (parameter) => parameter.rest || parameter.initializer,
-                    ) ||
-                    value.arguments.some((argument) => argument.spread) ||
-                    value.arguments.length !== fn.parameters.length
-                )
+                const fns = calledFunctions(value);
+                if (!fns || value.arguments.some((argument) => argument.spread))
                     return undefined;
-                const arguments_ = new Map<IrLocal, readonly string[]>();
-                for (const [index, parameter] of fn.parameters.entries()) {
-                    const passed = strings(
-                        value.arguments[index]!.value,
-                        bound,
-                    );
-                    if (!passed) return undefined;
-                    arguments_.set(parameter.local, passed);
-                }
-                return strings(statement.value, arguments_);
+                // Each argument's strings, or the scalar generation knows.
+                const passed = value.arguments.map((argument) => {
+                    const known = generationValue(argument.value);
+                    return known !== UNKNOWN_AT_GENERATION &&
+                        known !== undefined &&
+                        typeof known !== "object"
+                        ? [known]
+                        : strings(argument.value, bound);
+                });
+                if (passed.some((each) => each === undefined)) return undefined;
+                const choices = passed as readonly (readonly GenerationValue[])[];
+                return union(
+                    fns.map((fn) => {
+                        // A program function returning one expression of its
+                        // parameters: that expression, each bound to its
+                        // argument's strings.
+                        const [statement, ...rest] = fn.body.statements;
+                        if (
+                            !fn.async &&
+                            !fn.generator &&
+                            rest.length === 0 &&
+                            statement?.kind === "return" &&
+                            statement.value &&
+                            fn.parameters.length === choices.length &&
+                            fn.parameters.every(
+                                (parameter, index) =>
+                                    !parameter.rest &&
+                                    !parameter.initializer &&
+                                    choices[index]!.every(
+                                        (each) => typeof each === "string",
+                                    ),
+                            )
+                        )
+                            return strings(
+                                statement.value,
+                                new Map(
+                                    fn.parameters.map((parameter, index) => [
+                                        parameter.local,
+                                        choices[index] as readonly string[],
+                                    ]),
+                                ),
+                            );
+                        // A closed builder run once for each choice of its
+                        // arguments.
+                        if (value.callee.kind !== "function") return undefined;
+                        const runs = combinations(choices);
+                        const texts = runs?.map((args) => built(value, args));
+                        return texts?.every((text) => typeof text === "string")
+                            ? (texts as string[])
+                            : undefined;
+                    }),
+                );
             }
             default:
                 return undefined;
         }
+    };
+    /**
+     * The program functions a call may run: its callee, a function literal
+     * it calls, or each one a call site passes the parameter it calls;
+     * undefined for another call.
+     */
+    const calledFunctions = (
+        call: IrExpression & { kind: "call" },
+    ): readonly IrFunction[] | undefined => {
+        if (call.callee.kind === "function") return [call.callee.function];
+        if (call.callee.kind !== "value") return undefined;
+        // A function literal, through the parameters a call site passes one
+        // on to.
+        const seen = new Set<IrLocal>();
+        const literals = (value: IrExpression): IrFunction[] | undefined => {
+            const read = unview(value);
+            if (read.kind === "closure") return [read.function];
+            if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
+                return undefined;
+            seen.add(read.local);
+            const each = passedArguments(read.local)?.map(literals);
+            return each && each.length > 0 && each.every((fns) => fns !== undefined)
+                ? (each as IrFunction[][]).flat()
+                : undefined;
+        };
+        return literals(call.callee.value);
     };
     /**
      * The read-only record literals (`literalOf`) an expression may be: the
@@ -549,6 +607,18 @@ function union(
     if (sets.some((set) => set === undefined)) return undefined;
     const all = [...new Set(sets.flatMap((set) => set ?? []))];
     return all.length <= STRING_ALTERNATIVE_LIMIT ? all : undefined;
+}
+
+/** Every choice of one value of each list, in order; undefined past the bound. */
+function combinations(
+    lists: readonly (readonly GenerationValue[])[],
+): GenerationValue[][] | undefined {
+    let all: GenerationValue[][] = [[]];
+    for (const list of lists) {
+        all = all.flatMap((head) => list.map((each) => [...head, each]));
+        if (all.length > STRING_ALTERNATIVE_LIMIT) return undefined;
+    }
+    return all;
 }
 
 /** Every concatenation of one string of each set, in order, each once; undefined past the bound. */

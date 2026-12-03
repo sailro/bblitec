@@ -76,6 +76,10 @@ import {
 import { valueKindOf } from "../type-facts.js";
 import { texture2DFromRecord } from "../data-sinks/resources.js";
 
+/** Where the loader's CPU tangent retention is enabled after a glTF load. */
+export const GLTF_CPU_TANGENTS_ORDER_REFUSAL =
+    "CPU tangent retention must be enabled before the first glTF load.";
+
 /** loadTexture2D's filters: the sampler rule reads them at generation. */
 export const textureFilter: TableOption = {
     table: textureFilterByPin,
@@ -1816,10 +1820,7 @@ const assetIntrinsicHandlers = new EmissionMap<
         (context, call) => {
             context.expectArgumentCount(call, 0, 0);
             if (context.assetRegistry.gltfAlreadyLoaded())
-                context.fail(
-                    call,
-                    "CPU tangent retention must be enabled before the first glTF load.",
-                );
+                context.fail(call, GLTF_CPU_TANGENTS_ORDER_REFUSAL);
             context.reachFeature("loader:gltf-cpu-tangents", call);
             return { kind: "void", cpp: "" };
         },

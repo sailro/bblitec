@@ -54,7 +54,7 @@ import type {
     IrStatement,
 } from "./model.js";
 import { definesAccessors } from "./effects.js";
-import { rewriteFunction, walker } from "./walk.js";
+import { rewriteFunction, walker, walkFunction } from "./walk.js";
 
 /** At most this many creations, the product of the outcomes, split one call. */
 const MAX_ARMS = 16;
@@ -97,6 +97,7 @@ export function splitCreationCases(
     const storedThrough = localsStoredThrough(
         program.functions.map((fn) => fn.body),
     );
+    const walked = walkedLists(program);
     for (const fn of program.functions) {
         const loops = enclosingLoops(fn.body);
         const declared = declaredCreations(fn.body);
@@ -118,6 +119,7 @@ export function splitCreationCases(
                                   storedThrough,
                               ),
                               ...callSelectors(fn),
+                              ...callbackSelectors(fn, walked),
                           ],
                       })
                     : undefined) ?? handleSplit(expression, splitHandles);
@@ -566,49 +568,108 @@ function loopSelectors(
         const elements = knownLoopElements(loop, storedThrough);
         if (!elements || elements.length < 2 || loop.local.reassigned)
             return [];
-        let selector: Selector | undefined;
-        walker((expression) => {
-            if (selector) return;
-            const read = unview(expression);
-            const owner =
-                read.kind === "property" && !read.optional
-                    ? unview(read.object)
-                    : undefined;
-            const path =
-                read.kind === "local" && read.local === loop.local
-                    ? []
-                    : read.kind === "property" &&
-                        owner?.kind === "local" &&
-                        owner.local === loop.local
-                      ? [read.name]
-                      : undefined;
-            if (!path) return;
-            const outcomes = elements.map((element) =>
-                path.length === 0
-                    ? element
-                    : isRecord(element)
-                      ? element[path[0]!]
-                      : undefined,
-            );
-            if (
-                outcomes.every(isPrimitive) &&
-                new Set(outcomes).size === outcomes.length
-            )
-                selector = {
-                    parameter: loop.local,
-                    path,
-                    read: expression,
-                    outcomes,
-                    bound: new Map(
-                        outcomes.map((outcome, index) => [
-                            outcome,
-                            elements[index]!,
-                        ]),
-                    ),
-                };
-        }).block(loop.body);
+        const selector = elementSelector(loop.local, elements, loop.body);
         return selector ? [selector] : [];
     });
+}
+
+/**
+ * A list's callback's element parameter (`list.map((each) => ...)`), over
+ * the elements generation knows the list holds: as a loop's local
+ * (`elementSelector`).
+ */
+function callbackSelectors(
+    fn: IrFunction,
+    walked: ReadonlyMap<IrFunction, IrExpression>,
+): Selector[] {
+    const list = walked.get(fn);
+    const elements = list && generationValue(list);
+    const [element] = fn.parameters;
+    if (
+        !element ||
+        element.rest ||
+        element.local.reassigned ||
+        !isGenerationList(elements) ||
+        elements.length < 2
+    )
+        return [];
+    const selector = elementSelector(element.local, elements, fn.body);
+    return selector ? [selector] : [];
+}
+
+/** The lists whose `map` or `forEach` each function literal is the callback of, by its function. */
+function walkedLists(program: IrProgram): Map<IrFunction, IrExpression> {
+    const lists = new Map<IrFunction, IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                (expression.callee.name !== "Array.prototype.map" &&
+                    expression.callee.name !== "Array.prototype.forEach") ||
+                !expression.callee.receiver
+            )
+                return;
+            const [first] = expression.arguments;
+            const callback = first && !first.spread ? unview(first.value) : undefined;
+            if (callback?.kind === "closure")
+                lists.set(callback.function, expression.callee.receiver);
+        });
+    return lists;
+}
+
+/**
+ * A local taking each of `elements` in turn: the first read in `body` of
+ * it, or of a member of it, whose primitive values are distinct across the
+ * elements.
+ */
+function elementSelector(
+    local: IrLocal,
+    elements: readonly GenerationValue[],
+    body: IrBlock,
+): Selector | undefined {
+    let selector: Selector | undefined;
+    walker((expression) => {
+        if (selector) return;
+        const read = unview(expression);
+        const owner =
+            read.kind === "property" && !read.optional
+                ? unview(read.object)
+                : undefined;
+        const path =
+            read.kind === "local" && read.local === local
+                ? []
+                : read.kind === "property" &&
+                    owner?.kind === "local" &&
+                    owner.local === local
+                  ? [read.name]
+                  : undefined;
+        if (!path) return;
+        const outcomes = elements.map((element) =>
+            path.length === 0
+                ? element
+                : isRecord(element)
+                  ? element[path[0]!]
+                  : undefined,
+        );
+        if (
+            outcomes.every(isPrimitive) &&
+            new Set(outcomes).size === outcomes.length
+        )
+            selector = {
+                parameter: local,
+                path,
+                read: expression,
+                outcomes,
+                bound: new Map(
+                    outcomes.map((outcome, index) => [
+                        outcome,
+                        elements[index]!,
+                    ]),
+                ),
+            };
+    }).block(body);
+    return selector;
 }
 
 /**

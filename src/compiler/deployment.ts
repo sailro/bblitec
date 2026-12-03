@@ -128,6 +128,17 @@ export function moduleRelativeUrl(
 }
 
 /**
+ * A URL a run at generation built against a module's own
+ * (`nativeModuleUrl`), as the package names it (`moduleRelativeUrl`);
+ * another string is itself.
+ */
+export function packagedModuleUrl(url: string): string {
+    return url.startsWith(nativeModuleUrl)
+        ? (moduleRelativeUrl(url) ?? url)
+        : url;
+}
+
+/**
  * A URL as a packaged document names its file: an absolute URL on the
  * deployment's origin is its root-relative path, as the browser loads the
  * same file for both; any other URL is itself.
