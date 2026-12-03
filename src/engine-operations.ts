@@ -7262,7 +7262,7 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (engine, [layer, canvas, drag]) =>
             detachFunctionCpp(
-                `bbl::register_pointer_drag(bbl::ir::pointer_dispatcher(${engine}, ${canvas ?? ""}, ${layer ?? ""}), ${drag ?? ""})`,
+                `bbl::register_pointer_drag(bbl::ir::registered_pointer_dispatcher(${engine}, ${canvas ?? ""}, ${layer ?? ""}), ${drag ?? ""})`,
             ),
         value: true,
         detach: true,

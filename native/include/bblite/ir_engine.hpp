@@ -12,6 +12,7 @@
 // (`remember_engine_canvas`), run-time line rows, a sprite render target
 // and a baked readback's pixels are spelled here too.
 
+#include <bblite/features/has_gamepad.hpp>
 #include <bblite/ir_runtime.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
@@ -476,29 +477,41 @@ inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, 
                                            PluginUniformWriter{std::move(plugin)}));
 }
 
+/** The canvas proxy objects' pointer drag dispatchers, each held with its proxy for the program's life, as the pin's dispatcher state lives on the proxy. */
+[[nodiscard]] inline std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>>&
+proxy_pointer_dispatchers() {
+    static std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>> proxies;
+    return proxies;
+}
+
 /**
  * The pointer drag dispatcher of `canvas`: the page canvas's
- * (`canvas_pointer_dispatcher`), or a canvas proxy object's own, which a
- * registration (`registerPointerDrag`) makes for its `layer`:
- * it listens through the proxy's `addEventListener` and stops through its
- * `removeEventListener` at cleanup. None for a proxy no registration
- * reached.
+ * (`canvas_pointer_dispatcher`), or the one a registration made for a
+ * canvas proxy object (`registered_pointer_dispatcher`), none before.
  */
-[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
-pointer_dispatcher(Engine& engine, const Value& canvas,
-                   std::optional<UtilityLayerHandle> layer = std::nullopt) {
+[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher> pointer_dispatcher(Engine& engine,
+                                                                               const Value& canvas) {
     if (!canvas.is<ObjectRef>())
-        return layer ? create_pointer_drag_dispatcher(engine, *layer, true)
-                     : engine.canvas_pointer_dispatcher.lock();
-    // Each proxy's, held with it for the program's life, as the pin's
-    // dispatcher state lives on the proxy.
-    static std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>> proxies;
-    for (const auto& [proxy, dispatcher] : proxies)
+        return engine.canvas_pointer_dispatcher.lock();
+    for (const auto& [proxy, dispatcher] : proxy_pointer_dispatchers())
         if (proxy == canvas)
             return dispatcher;
-    if (!layer)
-        return nullptr;
-    auto dispatcher = create_pointer_drag_dispatcher(engine, *layer, false);
+    return nullptr;
+}
+
+/**
+ * The dispatcher `registerPointerDrag` registers with on `canvas`, for
+ * its `layer`: the page canvas's own, or a canvas proxy object's, made
+ * on first use, which listens through the proxy's `addEventListener` and
+ * stops through its `removeEventListener` at cleanup.
+ */
+[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
+registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerHandle layer) {
+    if (!canvas.is<ObjectRef>())
+        return create_pointer_drag_dispatcher(engine, layer, true);
+    if (auto known = pointer_dispatcher(engine, canvas))
+        return known;
+    auto dispatcher = create_pointer_drag_dispatcher(engine, layer, false);
     static constexpr std::array<std::string_view, 5> events{
         "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"};
     Array<Value> listeners;
@@ -518,7 +531,7 @@ pointer_dispatcher(Engine& engine, const Value& canvas,
                                                       listeners[index]}));
                                  }
                              }));
-    proxies.emplace_back(canvas, dispatcher);
+    proxy_pointer_dispatchers().emplace_back(canvas, dispatcher);
     return dispatcher;
 }
 
