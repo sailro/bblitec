@@ -3076,13 +3076,15 @@ function spellArgument(
                     unview(operand.expression).kind === "call"
                     ? `bbl::ir::as_lvalue(${operand.cpp})`
                     : operand.cpp;
-            return (
+            // A boxed engine unboxes to its stored engine, which an
+            // operation takes as the engine it names.
+            const unboxed =
                 operand.asHandle?.(parameter.handle) ??
                 refuse(
                     node,
                     `${operation}'s ${parameter.handle} is held as a dynamic value here, not as its handle.`,
-                )
-            );
+                );
+            return parameter.handle === "engine" ? `(*${unboxed})` : unboxed;
         case "number": {
             const value = generationValue(operand.expression);
             // A value generation knows; NaN and the infinities spelled as

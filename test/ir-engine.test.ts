@@ -11792,6 +11792,59 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("holds the engine a generic helper's settled promise passes on as the engine, boxed as its stored engine", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, disposeEngine, registerScene, startEngine, type EngineContext } from "babylon-lite";
+async function acquire<T>(resource: Promise<T>, isDisposed: () => boolean, disposeLate: (value: T) => void): Promise<T | null> {
+    const value = await resource;
+    if (isDisposed()) {
+        disposeLate(value);
+        return null;
+    }
+    return value;
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    let disposed = false;
+    let engine: EngineContext | null = null;
+    const created = await acquire(createEngine(canvas), () => disposed, disposeEngine);
+    if (!created) {
+        return;
+    }
+    engine = created;
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await registerScene(scene);
+    await startEngine(engine);
+    window.addEventListener("pagehide", () => {
+        disposed = true;
+    });
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "generic-engine.ts" },
+        ),
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine<bbl::StoredEngine>\(bbl::StoredEngine\(/,
+    );
+    buildIrNative(
+        t,
+        "generic-engine",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
+
 test("follows in run order a callback a helper calls off the record its one call passes", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";

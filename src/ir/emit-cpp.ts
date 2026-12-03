@@ -2418,7 +2418,11 @@ class ProgramEmitter {
         const toHandle = handleOf(to);
         if (fromHandle || toHandle) {
             if (fromHandle && to === "value")
-                return `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
+                // The engine boxes as its stored engine, from whichever form
+                // spells it (its creation's owner, a reference, the stored one).
+                return fromHandle === "engine"
+                    ? `bbl::ir::box_engine<bbl::StoredEngine>(bbl::StoredEngine(${cpp}))`
+                    : `bbl::ir::box_engine<${this.heldType(from)}>(${cpp})`;
             if (toHandle && from === "value") {
                 const unboxed = `bbl::ir::unbox_engine<${this.heldType(to)}>(${cpp}, ${stringLiteral(engineObjectLabel(toHandle))})`;
                 // A scene's operations take it by reference: the unboxed view
@@ -2549,6 +2553,10 @@ class ProgramEmitter {
     }
 
     private localHeld(local: IrLocal): Held {
+        // The program's engine is its creation's handle, whatever type
+        // holds it (a settled promise of it passed on, `Promise<T>`).
+        if (local === this.engineProgram?.facts.engineLocal)
+            return "handle:engine";
         const kind = held(this.storage.representation(local));
         return kind === "void" ? "value" : kind;
     }
