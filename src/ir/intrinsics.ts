@@ -1369,6 +1369,35 @@ export function servedEventMethodCalls(
     return served;
 }
 
+/**
+ * A media query list's `change` listener (`matchMedia`'s), added or
+ * removed by the program function's identity, called with no argument.
+ */
+function mediaQueryListener(
+    call: IntrinsicCall,
+    name: string,
+    removing: boolean,
+    spelling: IntrinsicSpelling,
+): SpelledIntrinsic {
+    const [, listener] = call.arguments;
+    if (
+        name !== "change" ||
+        call.arguments.length !== 2 ||
+        (!removing && listener!.functionParameters !== 0)
+    )
+        spelling.refuse(
+            "A media query list's listener other than a 'change' one of a program function declaring no parameter is not spelled yet.",
+        );
+    const query = spelling.convert(call.receiver!, "handle:worker-media-query");
+    const fn = spelling.convert(listener!, "value");
+    return {
+        cpp: removing
+            ? `${query}->remove_change_listener(bbl::ir::listener_identity(${fn}))`
+            : `[&](const bbl::ir::Value& listener) { ${query}->add_change_listener(bbl::ir::listener_identity(listener), bbl::ir::void_callback(listener)); }(${fn})`,
+        held: "void",
+    };
+}
+
 /** The element listener changes a listener record may serve. */
 const ELEMENT_LISTENER_CHANGES: ReadonlySet<string> = new Set([
     "EventTarget.prototype.addEventListener",
@@ -1401,6 +1430,8 @@ function domListenerRows(): [string, Speller][] {
                     : spelling.refuse(
                           "A DOM listener's type is a string generation knows.",
                       );
+            if (spelling.receiverInterface() === "MediaQueryList")
+                return mediaQueryListener(call, name, removing, spelling);
             const family =
                 elementListenerFamily(name) ??
                 spelling.refuse(

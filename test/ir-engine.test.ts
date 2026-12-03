@@ -8602,6 +8602,39 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /tabIndex|tab_index/);
 });
 
+test("adds and removes a media query list's change listener by the function's identity", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    let query: MediaQueryList | null = null;
+    const watch = (): void => {
+        query?.removeEventListener("change", watch);
+        query = window.matchMedia(\`(resolution: \${devicePixelRatio}dppx)\`);
+        query.addEventListener("change", watch);
+        console.log(query.matches);
+    };
+    watch();
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "media-listener.ts" },
+    );
+    assert.match(
+        cpp,
+        /->remove_change_listener\(bbl::ir::listener_identity\(/,
+    );
+    assert.match(
+        cpp,
+        /\[&\]\(const bbl::ir::Value& listener\) \{ [^;]*->add_change_listener\(bbl::ir::listener_identity\(listener\), bbl::ir::void_callback\(listener\)\); \}/,
+    );
+});
+
 test("loads a texture whose URL a record entry's field gives, the entry a key the run selects, among the packaged candidates on every path", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";

@@ -6529,7 +6529,13 @@ class ProgramEmitter {
                     call?.kind === "call" && call.callee.kind === "intrinsic"
                         ? call.callee.receiver
                         : undefined;
-                return receiver && libraryName(receiver.type.getSymbol());
+                // An optional chain's receiver is its present value.
+                const [present, ...others] = receiver
+                    ? presentMembers(receiver.type)
+                    : [];
+                return present && others.length === 0
+                    ? libraryName(present.getSymbol())
+                    : undefined;
             },
             surfaceClientBox: () => {
                 const facts = this.engineProgram?.facts;
