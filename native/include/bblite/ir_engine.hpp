@@ -51,6 +51,23 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
     return found->second;
 }
 
+/**
+ * The native DOM target a value names, for an element interface's
+ * `instanceof`: an event's target (a boxed `DomEventTargetValue`), or an
+ * element of the document `document`; none for another value.
+ */
+[[nodiscard]] inline std::optional<DomEventTargetValue> dom_instance_target(const Value& value,
+                                                                         Engine& document) {
+    const auto* object = value.get_if<EngineObject>();
+    if (!object)
+        return std::nullopt;
+    if (const auto* target = object->get_if<DomEventTargetValue>())
+        return *target;
+    if (const auto* element = object->get_if<UiElementHandle>())
+        return dom_target_value(document, DomEventTarget::node(element->value));
+    return std::nullopt;
+}
+
 /** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
 template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return value; }
 

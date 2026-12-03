@@ -8,6 +8,7 @@ import { declaredInDomLibrary, declaredSymbol } from "./symbols.js";
 import { inheritsFrom } from "./type-facts.js";
 import { isDomElementType } from "./data-types/dom-handles.js";
 import { UI_CANVAS_TAB_INDEX } from "./ui-operations.js";
+import { stringLiteral } from "../cpp-literals.js";
 
 /**
  * Whether a type is members picked from DOM element interfaces
@@ -311,16 +312,38 @@ export function compileDomInstanceOf(
         type?.kind === "optional" && type.inner.kind === "event-target"
             ? value.cpp
             : eventTargetCpp(context, value, expression.left);
-    switch (entry.test.kind) {
+    return elementInterfaceTestCpp(entry.test, target);
+}
+
+/** An element interface's test on a native DOM target (`bbl::DomEventTargetValue`), as both pipelines spell it. */
+function elementInterfaceTestCpp(
+    test: ElementInterfaceTest,
+    target: string,
+): string {
+    switch (test.kind) {
         case "node":
             return `bbl::dom_target_is_node(${target})`;
         case "element":
-            return `bbl::dom_target_is_element(${target}, ${entry.test.html})`;
+            return `bbl::dom_target_is_element(${target}, ${test.html})`;
         case "svg":
             return `bbl::dom_target_is_svg(${target})`;
         case "tag":
-            return `bbl::dom_target_has_tag(${target}, ${context.cppString(entry.test.tag)})`;
+            return `bbl::dom_target_has_tag(${target}, ${stringLiteral(test.tag)})`;
     }
+}
+
+/**
+ * `target instanceof name` for a node or element interface native
+ * answers by the target (`WINDOW_INTERFACES`); undefined for another name.
+ */
+export function domInstanceOfCpp(
+    name: string,
+    target: string,
+): string | undefined {
+    const entry = WINDOW_INTERFACES.get(name);
+    return entry?.kind === "element"
+        ? elementInterfaceTestCpp(entry.test, target)
+        : undefined;
 }
 
 /**

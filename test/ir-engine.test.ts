@@ -16365,6 +16365,38 @@ window.addEventListener("keydown", () => {
     ]);
 });
 
+test("tests an event's target and a page element against element interfaces", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+registerScene(scene);
+await startEngine(engine);
+const status = document.createElement("div");
+console.log(status instanceof HTMLInputElement, status instanceof HTMLElement);
+window.addEventListener("keydown", (event: KeyboardEvent) => {
+    if (event.code !== "F8" || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+    event.preventDefault();
+});
+`,
+        { fileName: "dom-instanceof.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::box_engine\(bbl::dom_target_value\(bbl::dom_event_owner\(event\), bbl::dom_event_state\(event\)\.exposed_target\(\)\)\)/,
+    );
+    assert.match(
+        cpp,
+        /target\.has_value\(\) && bbl::dom_target_has_tag\(\(\*target\), "input"\); \}\(bbl::ir::dom_instance_target\(/,
+    );
+    assert.ok(manifest.features.includes("input:dom"));
+    buildIrNative(t, "dom-instanceof", cpp, manifest.features, [
+        "/DBBLITE_HAS_UI=1",
+    ]);
+});
+
 test("reaches the compute family, each resource the kind its types prove, through wrappers' call sites", (t) => {
     const { cpp, manifest } = compileIrSource(COMPUTE_PROGRAM("samples"), { fileName: "compute.ts" });
     // Both programs recorded, the run's WGSL selecting the one artifact.

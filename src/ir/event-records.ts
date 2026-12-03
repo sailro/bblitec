@@ -10,6 +10,7 @@ import {
     MOUSE_EVENT_MEMBERS,
     TOUCH_EVENT_MEMBERS,
     TOUCH_NUMBER_FIELDS,
+    domEventTargetCpp,
     type PlatformEventMember,
 } from "../compiler/properties.js";
 import { libraryName } from "../compiler/symbols.js";
@@ -368,6 +369,10 @@ export function eventRecordCpp(
                 );
     const fields = [
         ...use.members.map((name) => {
+            // Its target, the native DOM target boxed: what an element
+            // interface's `instanceof` tests (`dom_instance_target`).
+            if (name === "target")
+                return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
             const member = RECORD_EVENTS[family].members.get(name);
             return member
                 ? recordFieldCpp(member)

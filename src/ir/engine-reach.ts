@@ -155,6 +155,7 @@ import {
 } from "../compiler/static-fetch.js";
 import { decodedAudioCodecs } from "../compiler/audio-surface.js";
 import { SceneManifestRecorder } from "../compiler/scene-manifest.js";
+import { domInstanceOfCpp } from "../compiler/dom-targets.js";
 import { compositeScalarAccessors } from "../lowering/post-process-accessors.js";
 import {
     constructAtRunTime,
@@ -15970,6 +15971,23 @@ function reachOnce(
                 statements: (engine, element) =>
                     uiStyles.uiStyleSheetCpp(engine, element, lowered),
             });
+        });
+    // A node or element interface's `instanceof` tests a native DOM target
+    // (`domInstanceOfCpp`), as the entry compiler reaches it.
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const right =
+                expression.kind === "binary" &&
+                expression.operator === "instanceof"
+                    ? unview(expression.right)
+                    : undefined;
+            if (
+                right?.kind === "global" &&
+                domInstanceOfCpp(right.name, "") !== undefined
+            ) {
+                reachFeature("input:dom", expression.node);
+                reachFeature("ui:rml", expression.node);
+            }
         });
     reachInnerMarkup(program, {
         checker,

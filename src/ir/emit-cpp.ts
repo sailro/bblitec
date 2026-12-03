@@ -27,6 +27,7 @@ import {
     libraryName,
 } from "../compiler/symbols.js";
 import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
+import { domInstanceOfCpp } from "../compiler/dom-targets.js";
 import {
     canvasSizeAxis,
     canvasSizeCpp,
@@ -4205,6 +4206,7 @@ class ProgramEmitter {
                         this.operand(expression.left, scope),
                         expression.right,
                         node,
+                        scope,
                     );
                 return (
                     this.pointerLockComparison(expression, scope) ??
@@ -4857,7 +4859,7 @@ class ProgramEmitter {
                 );
             }
             case "instanceof":
-                return this.instanceOf(left, source?.right, node);
+                return this.instanceOf(left, source?.right, node, undefined);
         }
     }
 
@@ -4890,16 +4892,25 @@ class ProgramEmitter {
         left: Operand,
         right: IrExpression | undefined,
         node: ts.Node,
+        scope: Scope | undefined,
     ): Spelled {
         const value = this.boxed(left, node);
         if (right?.kind === "global") {
             const test = IR_GLOBAL_CLASSES.get(right.name);
-            if (!test)
+            if (test) return { cpp: test(value), held: "boolean" };
+            // A node or element interface: the native target the value
+            // names, an event's or a document element's (the reach reached
+            // the DOM).
+            const dom = domInstanceOfCpp(right.name, "(*target)");
+            if (!dom)
                 return refuse(
                     node,
                     `instanceof ${right.name} is not spelled yet.`,
                 );
-            return { cpp: test(value), held: "boolean" };
+            return {
+                cpp: `[&](const std::optional<bbl::DomEventTargetValue>& target) { return target.has_value() && ${dom}; }(bbl::ir::dom_instance_target(${value}, ${this.intrinsicSpelling(node, scope).engine() ?? refuse(node, "An element interface's instanceof outside an engine program is not spelled.")}))`,
+                held: "boolean",
+            };
         }
         const declarations = right?.type.getSymbol()?.getDeclarations() ?? [];
         const cls =

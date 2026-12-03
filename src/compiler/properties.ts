@@ -696,6 +696,25 @@ export function helperStoreCpp(
 }
 
 /**
+ * A platform event's `target` (its exposed one), `currentTarget` or
+ * `relatedTarget`, as the realm that dispatched it names it
+ * (`bbl::DomEventTargetValue`; the latter two optional), as both
+ * pipelines read it.
+ */
+export function domEventTargetCpp(
+    event: string,
+    property: "target" | "currentTarget" | "relatedTarget",
+): string {
+    const field =
+        property === "target"
+            ? "exposed_target()"
+            : property === "currentTarget"
+              ? "current_target"
+              : "related_target";
+    return `bbl::dom_target_value(bbl::dom_event_owner(${event}), bbl::dom_event_state(${event}).${field})`;
+}
+
+/**
  * A helper rule's read of an engine object `owner.property` producing a
  * native promise of nothing (`oneShot.completion`): its native call, as
  * `helperHandleRead`'s, and the feature the read reaches.
@@ -4111,14 +4130,8 @@ export class PropertyAccessLowerer {
                         `bbl::custom_event_target(${owner.cpp}, ${property === "currentTarget" ? "true" : "false"})`,
                         { kind: "optional", inner: { kind: "event-target" } },
                     );
-                const field =
-                    property === "target"
-                        ? "exposed_target()"
-                        : property === "currentTarget"
-                          ? "current_target"
-                          : "related_target";
                 const value = this.context.dataLowerer.leafValue(
-                    `bbl::dom_target_value(bbl::dom_event_owner(${owner.cpp}), bbl::dom_event_state(${owner.cpp}).${field})`,
+                    domEventTargetCpp(owner.cpp, property),
                     property === "target"
                         ? { kind: "event-target" }
                         : { kind: "optional", inner: { kind: "event-target" } },
