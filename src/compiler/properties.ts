@@ -33,6 +33,7 @@ import {
     UI_LAYOUT_EXTENTS,
     uiLayoutExtentCpp,
     uiHasAttributeCpp,
+    uiGetAttributeCpp,
 } from "./ui-operations.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
@@ -3790,7 +3791,11 @@ export class PropertyAccessLowerer {
             if (reflected?.readable)
                 return {
                     kind: "string",
-                    cpp: `bbl::ui_get_attribute(${this.context.requireEngine(owner, expression)}, ${owner.cpp}, ${this.context.cppString(reflected.attribute)})`,
+                    cpp: uiGetAttributeCpp(
+                        this.context.requireEngine(owner, expression),
+                        owner.cpp,
+                        this.context.cppString(reflected.attribute),
+                    ),
                     dataType: { kind: "string" },
                     freshData: true,
                 };

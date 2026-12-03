@@ -1350,7 +1350,9 @@ class ProgramEmitter {
         // read once per lane, so one whose read runs no code.
         if (
             object.kind === "property" &&
-            ["x", "y", "z"].every((lane) => expression.type.getProperty(lane)) &&
+            ["x", "y", "z"].every((lane) =>
+                expression.type.getProperty(lane),
+            ) &&
             this.engineTypeOf(object.object, true) &&
             !hasEffects(object.object, this.accessorsDefined)
         ) {
@@ -1368,6 +1370,7 @@ class ProgramEmitter {
                     },
                     expression,
                     boxed,
+                    owner: () => this.engineOperand(owner, scope),
                     numberFields: (keys) => {
                         const reads = keys.map((key) =>
                             typeof key === "string" ? lane(key) : undefined,
@@ -1830,16 +1833,15 @@ class ProgramEmitter {
         };
         const isEngineCanvas = (value: IrExpression): boolean => {
             const read = unview(value);
-            return read.kind === "local" && facts.engineCanvases.has(read.local);
+            return (
+                read.kind === "local" && facts.engineCanvases.has(read.local)
+            );
         };
-        if (
-            !(
-                (isLockElement(expression.left) &&
-                    isEngineCanvas(expression.right)) ||
-                (isEngineCanvas(expression.left) &&
-                    isLockElement(expression.right))
-            )
-        )
+        if (!(
+            (isLockElement(expression.left) &&
+                isEngineCanvas(expression.right)) ||
+            (isEngineCanvas(expression.left) && isLockElement(expression.right))
+        ))
             return undefined;
         const locked = `${this.hostEngineReference(facts.engineLocal, scope, expression.node)}.pointer_locked`;
         return {
@@ -1862,7 +1864,9 @@ class ProgramEmitter {
         const owner = this.engineTypeOf(link.object, true);
         const read = owner && enginePathRead(owner, link.name, expression.name);
         if (!read) return undefined;
-        const cpp = read.cpp(this.propertyObjectOperand(link.object, scope).cpp);
+        const cpp = read.cpp(
+            this.propertyObjectOperand(link.object, scope).cpp,
+        );
         return this.engineResult(
             read.value === "number"
                 ? { cpp, primitive: "number" }
@@ -2155,7 +2159,12 @@ class ProgramEmitter {
                 )
                 .join(", ")})`;
             const store = flat.style
-                ? uiSetAttributeCpp(engine, "markup_element", stringLiteral("style"), rml)
+                ? uiSetAttributeCpp(
+                      engine,
+                      "markup_element",
+                      stringLiteral("style"),
+                      rml,
+                  )
                 : uiSetInnerRmlCpp(engine, "markup_element", rml);
             return `{ const auto markup_element = ${element.cpp}; ${texts.map((text) => `const std::string ${text.name} = ${text.cpp};`).join(" ")} ${store}; }`;
         }
@@ -2335,7 +2344,8 @@ class ProgramEmitter {
         if (value.kind !== "assign") return undefined;
         if (value.target.kind === "element") {
             const list = unview(value.target.object);
-            const vector = list.kind === "property" ? unview(list.object) : undefined;
+            const vector =
+                list.kind === "property" ? unview(list.object) : undefined;
             const index = generationValue(value.target.index);
             if (
                 list.kind !== "property" ||
@@ -5190,7 +5200,10 @@ class ProgramEmitter {
         ) {
             const hidden = `${this.hostEngineReference(documentEngine, scope, node)}.document_hidden`;
             return name === "document.hidden"
-                ? { cpp: documentVisibilityCpp(hidden, "hidden"), held: "boolean" }
+                ? {
+                      cpp: documentVisibilityCpp(hidden, "hidden"),
+                      held: "boolean",
+                  }
                 : {
                       cpp: documentVisibilityCpp(hidden, "visibilityState"),
                       held: "string",
@@ -6028,12 +6041,18 @@ class ProgramEmitter {
         const scene = this.engineOperand(list.object, scope).cpp;
         const operands = args.map((argument) =>
             argument.spread
-                ? refuse(node, "A spread argument of scene._beforeRender's methods is not spelled.")
+                ? refuse(
+                      node,
+                      "A spread argument of scene._beforeRender's methods is not spelled.",
+                  )
                 : argument.value,
         );
         const only = (count: number): void => {
             if (operands.length !== count)
-                refuse(node, `scene._beforeRender.${method} takes ${count} argument(s) here.`);
+                refuse(
+                    node,
+                    `scene._beforeRender.${method} takes ${count} argument(s) here.`,
+                );
         };
         switch (method) {
             case "push": {
@@ -6064,7 +6083,10 @@ class ProgramEmitter {
                     held: "void",
                 };
             default:
-                return refuse(node, `scene._beforeRender.${method} is not spelled yet.`);
+                return refuse(
+                    node,
+                    `scene._beforeRender.${method} is not spelled yet.`,
+                );
         }
     }
 
@@ -6995,8 +7017,7 @@ class ProgramEmitter {
                 argument && callbackFunctions(argument.value, this.program);
             const called = choices?.length === 1 ? choices[0] : undefined;
             const parameterless =
-                choices?.every((each) => each.parameters.length === 0) ===
-                true;
+                choices?.every((each) => each.parameters.length === 0) === true;
             const eventUse =
                 called?.parameters.length === 1
                     ? eventParameterUse(called, this.program)

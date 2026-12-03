@@ -771,7 +771,7 @@ import { UiStyleLowering } from "../compiler/ui-style-lowering.js";
 import {
     INTRINSIC_FEATURES,
     intrinsicCallFeatures,
-    IR_GLOBAL_VALUES,
+    IR_DOCUMENT_ROOTS,
 } from "./intrinsics.js";
 import {
     nodeParticleColumnWidths,
@@ -1372,11 +1372,12 @@ function isUiElement(checker: ts.TypeChecker, type: ts.Type): boolean {
 /**
  * Whether an element's subtree is all retained elements, which a run-time
  * query walks: the element a never-reassigned local holds from its
- * creation, or a field whose every store creates one (or stores none),
- * where no element whose markup is lowered (`holders`) is it or inside it.
- * Its parents follow the program's child insertions (`CHILD_INSERTIONS`),
- * each element they insert, and each they insert into other than a
- * document root, such an element; undefined where one is not.
+ * creation, a field whose every store creates one (or stores none), or a
+ * page element (`pageElementId`), where every element whose markup is
+ * lowered (`holders`) is known, not it, and not inside it or inside an
+ * element other than these. Its parents follow the program's child
+ * insertions (`CHILD_INSERTIONS`), each element they insert, and each
+ * they insert into other than a document root.
  */
 function retainedSubtrees(
     program: IrProgram,
@@ -1436,7 +1437,9 @@ function retainedSubtrees(
                 : undefined;
         return symbol && createdFields.get(symbol) ? symbol : undefined;
     };
-    const parents = new Map<Identity, Set<Identity>>();
+    // Each element's parents, "unknown" for one other than such an element
+    // or a document root.
+    const parents = new Map<Identity, Set<Identity | "unknown">>();
     let unknown = false;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -1449,31 +1452,42 @@ function retainedSubtrees(
             const receiver = expression.callee.receiver;
             const into = receiver && unview(receiver);
             const documentRoot =
-                into?.kind === "global" && IR_GLOBAL_VALUES.has(into.name);
+                into?.kind === "global" && IR_DOCUMENT_ROOTS.has(into.name);
             const parent = documentRoot
                 ? undefined
                 : receiver && identity(receiver);
-            if (!documentRoot && !parent) unknown = true;
             for (const argument of expression.arguments) {
                 if (!isUiElement(checker, argument.value.type)) continue;
                 const child = !argument.spread && identity(argument.value);
                 if (!child) unknown = true;
-                else if (parent)
+                else if (!documentRoot)
                     parents.set(
                         child,
-                        (parents.get(child) ?? new Set()).add(parent),
+                        (parents.get(child) ?? new Set()).add(
+                            parent ?? "unknown",
+                        ),
                     );
             }
         });
-    const holderIdentities = holders.map(identity);
+    // A holder a query finds is inside the element it queries.
+    const holderIdentities = holders.map((holder) => {
+        const read = unview(holder);
+        return read.kind === "call" &&
+            read.callee.kind === "intrinsic" &&
+            ELEMENT_QUERIES.has(read.callee.name) &&
+            read.callee.receiver
+            ? identity(read.callee.receiver)
+            : identity(holder);
+    });
     return (element) => {
+        if (unknown) return false;
         const root = identity(element);
-        if (!root || unknown) return false;
+        if (!root && pageElementId(element) === undefined) return false;
         for (const holder of holderIdentities) {
             if (!holder) return false;
-            const seen = new Set<Identity>([holder]);
+            const seen = new Set<Identity | "unknown">([holder]);
             for (const each of seen) {
-                if (each === root) return false;
+                if (each === root || each === "unknown") return false;
                 for (const parent of parents.get(each) ?? []) seen.add(parent);
             }
         }
@@ -2051,13 +2065,41 @@ function reachInnerMarkup(
             },
             () => undefined,
         );
-    // The owners given other content, or held where it may be given some.
-    const changed = new Set<IrLocal>();
+    // Where each owner is given other content, or held where it may be
+    // given some.
+    const changed = new Map<IrLocal, { fn: IrFunction; node: ts.Node }[]>();
+    let walked: IrFunction | undefined;
     const escapes = (value: IrExpression | undefined): void => {
         const owner = value && ownerOf(value);
-        if (owner) changed.add(owner);
+        if (owner && walked)
+            changed.set(owner, [
+                ...(changed.get(owner) ?? []),
+                { fn: walked, node: value.node },
+            ]);
     };
-    for (const fn of program.functions)
+    // Whether a query still sees an owner's markup: every change of the
+    // owner comes after it in the function declaring the owner, outside a
+    // loop the owner outlives.
+    const unchangedAt = (owner: IrLocal, fn: IrFunction, query: ts.Node) => {
+        if (fn !== owner.function) return false;
+        const loop = ts.findAncestor(
+            query,
+            (node) =>
+                node === fn.declaration || ts.isIterationStatement(node, false),
+        );
+        if (
+            loop &&
+            loop !== fn.declaration &&
+            (owner.declaration.pos < loop.pos ||
+                owner.declaration.end > loop.end)
+        )
+            return false;
+        return (changed.get(owner) ?? []).every(
+            (site) => site.fn === fn && site.node.getStart() >= query.getEnd(),
+        );
+    };
+    for (const fn of program.functions) {
+        walked = fn;
         walkFunction(
             fn,
             (expression) => {
@@ -2101,6 +2143,7 @@ function reachInnerMarkup(
                 else if (statement.kind === "return") escapes(statement.value);
             },
         );
+    }
     let retainedSubtree: ((element: IrExpression) => boolean) | undefined;
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
@@ -2139,7 +2182,10 @@ function reachInnerMarkup(
                             call.node,
                             "An element query in a program storing innerHTML markup, other than of the local holding an element created with known markup or of a created element no such markup may be inside, is not reached yet: the markup's elements are not in the retained tree a run-time query walks.",
                         );
-                    if (markup.stores !== 1 || changed.has(owner))
+                    if (
+                        markup.stores !== 1 ||
+                        !unchangedAt(owner, fn, call.node)
+                    )
                         refuse(
                             call.node,
                             "Retained UI markup queries require innerHTML owned directly by the queried root.",
@@ -10292,19 +10338,20 @@ function reachOnce(
             }
             case "addToScene": {
                 const [scene, resource] = args;
-                // Out of run order, a light (one its type names where the
-                // reach knows none) joins whichever scene the run gives it:
-                // the scene composes its dynamic light arms, as the entry
-                // compiler's light without an identity.
+                // Out of run order, a light joins whichever scene the run
+                // gives it, as does, anywhere, a light (one its type names)
+                // the reach knows none of: the scene composes its dynamic
+                // light arms, as the entry compiler's light without an
+                // identity.
                 const added = argument(call, 1);
+                const lightTyped =
+                    added !== undefined &&
+                    unionMembers(checker.getNonNullableType(added.type)).every(
+                        (member) => pinnedHandleKind(member) === "light",
+                    );
                 if (
-                    atRunTime &&
-                    (resource?.kind === "light" ||
-                        (resource === undefined &&
-                            added !== undefined &&
-                            pinnedHandleKind(
-                                checker.getNonNullableType(added.type),
-                            ) === "light"))
+                    (atRunTime && resource?.kind === "light") ||
+                    (resource === undefined && lightTyped)
                 ) {
                     sceneManifest.addDynamicSceneLight();
                     return undefined;
@@ -15824,7 +15871,7 @@ function reachOnce(
         name: string,
         call: IrExpression,
         operation: EngineOperation,
-    ): "whole" | "profile" | undefined => {
+    ): "whole" | "site" | "profile" | undefined => {
         // A mesh added to a scene or removed from it records nothing, nor
         // does an entity of a glTF container whose entities are its root
         // alone (`gltfEntitiesSoleRoot`), or such a container, each one a
@@ -15888,7 +15935,8 @@ function reachOnce(
         const first = argument(call, 0);
         const sceneTypedArgument =
             first !== undefined &&
-            engineHandleKind(checker.getNonNullableType(first.type)) === "scene";
+            engineHandleKind(checker.getNonNullableType(first.type)) ===
+                "scene";
         // A sprite renderer retaining no clear colour records nothing a
         // call of its own adds (`recordPureSpriteVertex`).
         const options = argument(call, 1);
@@ -15923,11 +15971,15 @@ function reachOnce(
                 (addedNode ||
                     (entity?.kind === "asset-entity" &&
                         soleRoot(entity.asset)) ||
-                    soleRootContainers(added))) ||
-            // A scene, a camera, a light, a shadow generator or a utility
-            // layer a function out of run order makes (a game mode's),
-            // reached once at its site, as the entry compiler compiles each
-            // site once; a light it adds joins the scene's dynamic lights.
+                    soleRootContainers(added)))
+        )
+            return "whole";
+        // A scene, a camera, a light, a shadow generator or a utility layer
+        // a function out of run order makes (a game mode's), reached once
+        // at its site, as the entry compiler compiles each site once; a
+        // light it adds joins the scene's dynamic lights. Run order, where
+        // it walks the site, records each one's identity.
+        if (
             SITE_CONSTRUCTIONS.has(name) ||
             operation.lightKind !== undefined ||
             // A scene such a function registers, whichever the run gives
@@ -15944,7 +15996,7 @@ function reachOnce(
                         addedKinds.length > 0 &&
                         addedKinds.every((kind) => kind === "light"))))
         )
-            return "whole";
+            return "site";
         return runtimeProfileConstructionIntrinsics.has(name)
             ? "profile"
             : undefined;
@@ -16020,17 +16072,16 @@ function reachOnce(
         return needs;
     };
     /**
-     * Whether a value is an engine operation that does not reach out of
-     * run order (`outOfOrderReach`): walked there, it refuses.
+     * Whether a value is an engine operation to walk in run order
+     * (`outOfOrderReach`): out of it, one refuses, and one reached once at
+     * its site loses what run order records of each call.
      */
     const runOrderOnly = (value: IrExpression): boolean => {
         const name = engineCallName(value);
         const reached = name === undefined ? undefined : engineOperation(name);
-        return (
-            name !== undefined &&
-            reached !== undefined &&
-            outOfOrderReach(name, value, reached) === undefined
-        );
+        if (name === undefined || reached === undefined) return false;
+        const how = outOfOrderReach(name, value, reached);
+        return how === undefined || how === "site";
     };
     /** Whether an expression reads one of `locals`. */
     const readsAny = (
@@ -16077,7 +16128,7 @@ function reachOnce(
             );
         const how = outOfOrderReach(name, call, reached);
         let value: Reached | undefined;
-        if (how === "whole") value = reach();
+        if (how === "whole" || how === "site") value = reach();
         else if (how === "profile") {
             value = constructAtRunTime(sceneManifest, reach, (made) =>
                 made?.kind === "mesh" ? made.sceneMeshIndex : undefined,

@@ -632,6 +632,15 @@ export type UiIdlAttribute = {
     | { kind: "readback"; value: "ended" | "currentTime" | "duration" }
 );
 
+/** A reflected string attribute's read (`element.className`): its content attribute's value. Both pipelines read it. */
+export function uiGetAttributeCpp(
+    engine: string,
+    element: string,
+    attribute: string,
+): string {
+    return `bbl::ui_get_attribute(${engine}, ${element}, ${attribute})`;
+}
+
 export const UI_IDL_ATTRIBUTES: ReadonlyMap<string, readonly UiIdlAttribute[]> =
     new Map<string, readonly UiIdlAttribute[]>([
         ["async", [{ kind: "script-async", tags: ["script"] }]],

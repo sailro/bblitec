@@ -1230,22 +1230,24 @@ function uiRows(): [string, Speller][] {
     ];
 }
 
+/** The document's roots (`document.body`), each its native document part. */
+export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
+    new Map([
+        ["document.documentElement", "Html"],
+        ["document.head", "Head"],
+        ["document.body", "Body"],
+    ]);
+
 /**
- * The library globals read as values that are the program's engine's
- * document (`document.body`): each a retained UI element, spelled on the
- * engine where it is read (`IntrinsicSpelling.engine`).
+ * The library globals read as values: the program's engine's document
+ * roots (`IR_DOCUMENT_ROOTS`), each a retained UI element, spelled on the
+ * engine where it is read (`IntrinsicSpelling.engine`), and others.
  */
 export const IR_GLOBAL_VALUES: ReadonlyMap<
     string,
     (spelling: IntrinsicSpelling) => SpelledIntrinsic
 > = new Map(
-    (
-        [
-            ["document.documentElement", "Html"],
-            ["document.head", "Head"],
-            ["document.body", "Body"],
-        ] as const
-    )
+    [...IR_DOCUMENT_ROOTS]
         .map(
             ([name, part]): [
                 string,
@@ -1265,6 +1267,20 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
             ],
         )
         .concat([
+            // The focused element, as the entry compiler reads it
+            // (`ui_active_element`).
+            [
+                "document.activeElement",
+                (spelling) => ({
+                    cpp: `bbl::ui_active_element(${
+                        spelling.engine() ??
+                        spelling.refuse(
+                            "A DOM operation in a program without its engine is not spelled yet.",
+                        )
+                    })`,
+                    held: "handle:ui-element",
+                }),
+            ],
             [
                 "performance.timeOrigin",
                 () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
@@ -1859,7 +1875,10 @@ function documentListenerRows(): [string, Speller][] {
             if (dom) return dom;
             const [type, listener] = plainArguments(call, spelling, 2, 2);
             const name = type?.constant?.value;
-            if (typeof name === "string" && domListenerFamily(name) === "custom") {
+            if (
+                typeof name === "string" &&
+                domListenerFamily(name) === "custom"
+            ) {
                 const parameters =
                     listener?.closureParameters ?? listener?.functionParameters;
                 if (parameters === undefined || parameters > 1)

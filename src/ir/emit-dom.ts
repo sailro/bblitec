@@ -34,6 +34,7 @@ import {
     UI_LAYOUT_EXTENTS,
     uiCanvasClientSizeCpp,
     uiLayoutExtentCpp,
+    uiGetAttributeCpp,
 } from "../compiler/ui-operations.js";
 import { declaredInDomLibrary, libraryName } from "../compiler/symbols.js";
 import {
@@ -170,8 +171,17 @@ const ELEMENT_BOOLEANS: ReadonlyMap<
     string,
     { readonly tags?: readonly string[]; readonly refusal: string }
 > = new Map([
-    ["checked", { tags: ["input"], refusal: "UI checked requires an input element." }],
-    ["selected", { tags: ["option"], refusal: "UI selected requires an option element." }],
+    [
+        "checked",
+        { tags: ["input"], refusal: "UI checked requires an input element." },
+    ],
+    [
+        "selected",
+        {
+            tags: ["option"],
+            refusal: "UI selected requires an option element.",
+        },
+    ],
     ["hidden", { refusal: "" }],
     [
         "disabled",
@@ -180,7 +190,10 @@ const ELEMENT_BOOLEANS: ReadonlyMap<
             refusal: "UI disabled requires a supported form control.",
         },
     ],
-    ["open", { tags: ["details"], refusal: "UI open requires a details element." }],
+    [
+        "open",
+        { tags: ["details"], refusal: "UI open requires a details element." },
+    ],
 ]);
 
 /**
@@ -342,7 +355,11 @@ export function uiElementRead(
                     ? uiCheckedCpp(engine, object.cpp)
                     : name === "selected"
                       ? uiSelectedCpp(engine, object.cpp)
-                      : uiHasAttributeCpp(engine, object.cpp, stringLiteral(name)),
+                      : uiHasAttributeCpp(
+                            engine,
+                            object.cpp,
+                            stringLiteral(name),
+                        ),
             primitive: "boolean",
         };
     }
@@ -361,8 +378,15 @@ export function uiElementRead(
         };
     }
     // A file input's selection (`input_files_value`).
-    if (view === "element" && name === "files" && createdTag(object) === "input")
-        return { cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`, value: true };
+    if (
+        view === "element" &&
+        name === "files" &&
+        createdTag(object) === "input"
+    )
+        return {
+            cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`,
+            value: true,
+        };
     // A link's href: its attribute resolved against the document's URL.
     if (
         view === "element" &&
@@ -427,6 +451,25 @@ export function uiElementRead(
             refuseDom(node, "A canvas's dataset is not spelled yet.");
         return {
             cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; return found.has_value() ? bbl::ir::Value(std::move(found.value())) : bbl::ir::Value(); }()`,
+        };
+    }
+    // A reflected string attribute, its content attribute's value, as the
+    // entry compiler reads it; an IDL attribute's own getter is not.
+    const reflected =
+        view === "element" ? UI_REFLECTED_ATTRIBUTES.get(name) : undefined;
+    if (reflected?.readable && !UI_IDL_ATTRIBUTES.has(name)) {
+        if (reflected.tags && !declaresTags(object, reflected.tags))
+            refuseDom(
+                node,
+                `UI ${name} requires a <${reflected.tags.join("> or <")}> element.`,
+            );
+        return {
+            cpp: uiGetAttributeCpp(
+                engine,
+                object.cpp,
+                stringLiteral(reflected.attribute),
+            ),
+            primitive: "string",
         };
     }
     return refuseDom(
@@ -696,7 +739,9 @@ export function uiElementWrite(store: UiElementStore): string | false {
         const accept =
             typeof given === "string"
                 ? given
-                : refused("A file input's accept is a string generation knows.");
+                : refused(
+                      "A file input's accept is a string generation knows.",
+                  );
         return `${uiSetFileAcceptCpp(engine, object.cpp, stringLiteral(validateFileAccept({ fail: (_node, message) => refused(message) }, accept, node)))};`;
     }
     // A link's href: its navigation installed, then its attribute, as the
