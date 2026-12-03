@@ -2423,6 +2423,20 @@ export function generationValue(
                     return left > right;
                 case ">=":
                     return left >= right;
+                case "**":
+                    return left ** right;
+                case "<<":
+                    return left << right;
+                case ">>":
+                    return left >> right;
+                case ">>>":
+                    return left >>> right;
+                case "&":
+                    return left & right;
+                case "|":
+                    return left | right;
+                case "^":
+                    return left ^ right;
                 default:
                     return UNKNOWN_AT_GENERATION;
             }

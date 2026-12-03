@@ -3011,46 +3011,16 @@ import {
 } from "./intrinsics/particle.js";
 import { emitFrozenParticleSheetAssignment } from "./particle-sheet.js";
 import { booleanCondition, staticNumberValue } from "./option-helpers.js";
-import { staticTableEntry, type TableOption } from "./table-options.js";
+import { staticTableEntry } from "./table-options.js";
 import { propertyNeverRead } from "./unread-properties.js";
 import { unlessRefused } from "./compile-error.js";
 
-/**
- * A mesh's primitive state fields: the topology's native name, and the
- * cull and front-face flags (`cullMode: "none"` disables culling,
- * `frontFace: "cw"` flips the winding). Only uint32 strip indices exist.
- */
-const meshPrimitiveOptions: Readonly<Record<string, TableOption>> = {
-    topology: {
-        table: {
-            "triangle-list": "bbl::MeshTopology::triangles",
-            "point-list": "bbl::MeshTopology::points",
-            "line-list": "bbl::MeshTopology::lines",
-            "line-strip": "bbl::MeshTopology::line_strip",
-        },
-        refusal: (topology) => `Unrepresented mesh topology '${topology}'.`,
-        name: "mesh topology",
-        label: "topology",
-    },
-    cullMode: {
-        table: { none: "true", back: "false" },
-        refusal: "Unrepresented mesh primitive field or value.",
-        name: "mesh cull mode",
-        label: "cull_mode",
-    },
-    frontFace: {
-        table: { cw: "true", ccw: "false" },
-        refusal: "Unrepresented mesh primitive field or value.",
-        name: "mesh front face",
-        label: "front_face",
-    },
-    stripIndexFormat: {
-        table: { uint32: "" },
-        refusal: "Unrepresented mesh primitive field or value.",
-        name: "mesh strip index format",
-        label: "strip_index_format",
-    },
-};
+import {
+    MESH_PRIMITIVE_FEATURES_REFUSAL,
+    MESH_PRIMITIVE_OPTIONS,
+    MESH_PRIMITIVE_RECORD_FIELDS,
+    representedPrimitiveFeatures,
+} from "./mesh-primitive.js";
 import { surfaceResizeFunction } from "./surface-pixel-ratio.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { PINNED_ASSIGNMENT_OPERATORS } from "../lowering/pinned-operators.js";
@@ -3185,8 +3155,8 @@ function compileMeshPrimitiveState(
             : property.name;
         const option =
             key !== undefined &&
-            Object.prototype.hasOwnProperty.call(meshPrimitiveOptions, key)
-                ? meshPrimitiveOptions[key]!
+            Object.prototype.hasOwnProperty.call(MESH_PRIMITIVE_OPTIONS, key)
+                ? MESH_PRIMITIVE_OPTIONS[key]!
                 : context.fail(
                       property,
                       "Unrepresented mesh primitive field or value.",
@@ -3212,19 +3182,8 @@ function validateMeshPrimitiveFeatures(
     }
     if (isGlobalUndefined(context.checker, node)) return;
     const value = staticNumberValue(context, node);
-    // gltf-feature-primitive owns winding, topology and uint32-strip in bits11–15.
-    // Lower bits select shader inputs and require their own resource/variant admission.
-    if (
-        value === undefined ||
-        !Number.isInteger(value) ||
-        value < 0 ||
-        value > 0xf800 ||
-        (value & ~0xf800) !== 0
-    )
-        context.fail(
-            expression,
-            "Mesh primitive features require static primitive cache bits or undefined; arbitrary shader-feature masks are not represented.",
-        );
+    if (value === undefined || !representedPrimitiveFeatures(value))
+        context.fail(expression, MESH_PRIMITIVE_FEATURES_REFUSAL);
 }
 
 function emitTargetPropertyAssignment(
@@ -3253,19 +3212,16 @@ function emitTargetPropertyAssignment(
         );
     target = typedLightOwner(context, target, targetExpression);
     const property = left.name.text;
-    if (
+    const primitiveField =
         target.kind === "mesh" &&
-        ["_topology", "_primitiveFeatures", "_primitive"].includes(property)
-    ) {
+        Object.hasOwn(MESH_PRIMITIVE_RECORD_FIELDS, property)
+            ? MESH_PRIMITIVE_RECORD_FIELDS[property]
+            : undefined;
+    if (primitiveField) {
         requireSimpleAssignment(context, expression, `Mesh.${property}`);
         if (property === "_primitiveFeatures")
             validateMeshPrimitiveFeatures(context, expression.right);
-        const field =
-            property === "_topology"
-                ? "topology_index"
-                : property === "_primitiveFeatures"
-                  ? "primitive_features"
-                  : "primitive_override";
+        const field = primitiveField;
         const value =
             property === "_primitive"
                 ? compileMeshPrimitiveState(context, expression.right)

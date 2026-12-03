@@ -1,6 +1,13 @@
 import type ts from "typescript";
 import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
 import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
+import {
+    MESH_PRIMITIVE_FEATURES_REFUSAL,
+    MESH_PRIMITIVE_OPTIONS,
+    MESH_PRIMITIVE_RECORD_FIELDS,
+    meshPrimitiveStateFromValueCpp,
+    representedPrimitiveFeatures,
+} from "../compiler/mesh-primitive.js";
 import type {
     MarkupQuerySpelling,
     StoreSpelling,
@@ -2022,6 +2029,62 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             // A mesh's boolean record field (`meshRecordField`, the entry
             // compiler's table; its feature the engine reach's).
+            // A mesh's private primitive state, as the entry compiler
+            // stores it: each value a conditional's arms may store one the
+            // native state represents (`MESH_PRIMITIVE_OPTIONS`), read at run
+            // time.
+            const primitiveField =
+                object.handle === "mesh" &&
+                Object.hasOwn(MESH_PRIMITIVE_RECORD_FIELDS, name)
+                    ? MESH_PRIMITIVE_RECORD_FIELDS[name]
+                    : undefined;
+            if (primitiveField) {
+                if (operator !== undefined)
+                    return refuse(node, `Mesh.${name} takes a plain store.`);
+                const arms = (expression: IrExpression): IrExpression[] => {
+                    const read = unview(expression);
+                    return read.kind === "conditional"
+                        ? [...arms(read.then), ...arms(read.otherwise)]
+                        : [read];
+                };
+                const known = arms(value.expression).map(generationValue);
+                if (
+                    name === "_primitiveFeatures" &&
+                    !known.every(representedPrimitiveFeatures)
+                )
+                    return refuse(node, MESH_PRIMITIVE_FEATURES_REFUSAL);
+                if (
+                    name === "_primitive" &&
+                    !known.every(
+                        (state) =>
+                            state === undefined ||
+                            (typeof state === "object" &&
+                                state !== null &&
+                                !Array.isArray(state) &&
+                                Object.entries(state).every(
+                                    ([key, option]) =>
+                                        Object.hasOwn(MESH_PRIMITIVE_OPTIONS, key) &&
+                                        typeof option === "string" &&
+                                        Object.hasOwn(
+                                            MESH_PRIMITIVE_OPTIONS[key]!.table,
+                                            option,
+                                        ),
+                                )),
+                    )
+                )
+                    return refuse(
+                        node,
+                        "Mesh primitive state requires a literal partial of represented fields or undefined.",
+                    );
+                const boxed =
+                    value.boxed?.() ??
+                    refuse(node, `Mesh.${name} is held as a value here.`);
+                return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${primitiveField} = ${
+                    name === "_primitive"
+                        ? meshPrimitiveStateFromValueCpp(boxed)
+                        : `[](const bbl::ir::Value& lane) { return bbl::ir::is_nullish(lane) ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(lane)}; }(${boxed})`
+                };`;
+            }
             const meshField =
                 object.handle === "mesh" ? meshRecordField(name) : undefined;
             if (meshField) {
