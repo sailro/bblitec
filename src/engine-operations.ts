@@ -37,7 +37,6 @@ import {
     DISPLAY_GIZMO_CPP,
     DISPLAY_GIZMO_OPTIONS_REFUSAL,
     DISPLAY_GIZMOS,
-    canvasPointerDispatcherCpp,
     COMPOSITE_GIZMO_CPP,
     COMPOSITE_GIZMOS,
     compositeGizmoFeatures,
@@ -4348,6 +4347,17 @@ function csgOutput(
     };
 }
 
+/**
+ * A canvas the pointer drag dispatcher listens on (`bbl::ir::pointer_dispatcher`):
+ * the page's, or a canvas proxy object, as the program's value.
+ */
+const POINTER_CANVAS: EngineArgument = {
+    kind: "bag",
+    spell: (canvas) =>
+        canvas.boxed?.() ??
+        canvas.fail("A pointer drag's canvas is held as a value here."),
+};
+
 /** A native `js::Callback<void()>` (a control's detach) as the program's function value, called with no argument. */
 function detachFunctionCpp(native: string): string {
     return `bbl::ir::callback_value(${native})`;
@@ -7231,15 +7241,31 @@ export const ENGINE_OPERATIONS = operations({
             query,
             {
                 features: [],
-                parameters: [{ kind: "surface" }],
+                parameters: [POINTER_CANVAS],
                 required: 1,
-                spell: (engine) =>
-                    `bbl::ir::Value(${gizmoPointerStateCpp(canvasPointerDispatcherCpp(engine), query)})`,
+                spell: (engine, [canvas]) =>
+                    `bbl::ir::Value(${gizmoPointerStateCpp(`bbl::ir::pointer_dispatcher(${engine}, ${canvas ?? ""})`, query)})`,
                 value: true,
                 synchronous: true,
             },
         ]),
     ),
+    /** Its canvas the page's or a canvas proxy object (`bbl::ir::pointer_dispatcher`). */
+    registerPointerDrag: {
+        features: ["gizmo:pointer-drag", "picking:gpu"],
+        parameters: [
+            handle("utility-layer"),
+            POINTER_CANVAS,
+            handle("pointer-drag"),
+        ],
+        required: 3,
+        spell: (engine, [layer, canvas, drag]) =>
+            detachFunctionCpp(
+                `bbl::register_pointer_drag(bbl::ir::pointer_dispatcher(${engine}, ${canvas ?? ""}, ${layer ?? ""}), ${drag ?? ""})`,
+            ),
+        detach: true,
+        synchronous: true,
+    },
     /** Its camera a geospatial one, which the engine reach checks. */
     attachGeospatialControls: {
         features: [GEOSPATIAL_CAMERA.feature],

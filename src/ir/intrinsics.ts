@@ -35,6 +35,7 @@ import {
     eventParameterUse,
     eventRecordCpp,
     isRecordEventFamily,
+    passedEventUse,
     recordEventCpp,
     type EventParameterUse,
     type EventProgram,
@@ -1636,9 +1637,11 @@ function listenerCallback(
         : eventReadingListener(
               family,
               listener?.eventUse ??
-                  spelling.refuse(
-                      "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
-                  ),
+                  (isRecordEventFamily(family)
+                      ? passedEventUse(family)
+                      : spelling.refuse(
+                            "A DOM listener doing other than reading members of its event and calling its methods is not spelled yet.",
+                        )),
               spelling.engine(),
               (message) => spelling.refuse(message),
           );

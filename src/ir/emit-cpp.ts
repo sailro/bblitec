@@ -1732,6 +1732,9 @@ class ProgramEmitter {
             cpp: handle === "engine" ? `(*${cpp})` : cpp,
             expression,
             handle,
+            // As the program holds it: a canvas proxy object typed as the
+            // canvas it stands for, too (`bbl::ir::pointer_dispatcher`).
+            boxed: () => this.boxed(spelled, expression.node),
             ...(published === undefined
                 ? {}
                 : { renderTexture: () => published }),

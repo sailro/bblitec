@@ -9,6 +9,7 @@ import {
     taskGateStoreCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
+import { POINTER_DRAG_FLAGS, pointerDragFlagCpp } from "../gizmo-shapes.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import { cameraTargetWrite } from "./camera-setters.js";
 import { EmissionMap, writable } from "./emission-transaction.js";
@@ -1773,14 +1774,14 @@ export function emitPropertyAssignment(
         context.eraseBrowserInstrumentation(expression.pos);
         return;
     }
-    if (left.name.text === "hovering" || left.name.text === "enabled") {
+    if (POINTER_DRAG_FLAGS.get(left.name.text)?.writable) {
         const drag = context.compileValue(left.expression);
         if (drag.kind === "pointer-drag") {
             context.emit({
                 kind: "expression",
                 code:
-                    `${recordAt(`${context.requireEngine(drag, expression)}.edit_gizmos`, drag.cpp)}` +
-                    `.${left.name.text} ${operator} ` +
+                    `${pointerDragFlagCpp(context.requireEngine(drag, expression), drag.cpp, left.name.text)}` +
+                    ` ${operator} ` +
                     `${context.compileBoolean(expression.right)};`,
             });
             return;

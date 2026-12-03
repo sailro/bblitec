@@ -476,6 +476,73 @@ inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, 
                                            PluginUniformWriter{std::move(plugin)}));
 }
 
+/**
+ * The pointer drag dispatcher of `canvas`: the page canvas's
+ * (`canvas_pointer_dispatcher`), or a canvas proxy object's own, which a
+ * registration (`registerPointerDrag`) makes for its `layer`:
+ * it listens through the proxy's `addEventListener` and stops through its
+ * `removeEventListener` at cleanup. None for a proxy no registration
+ * reached.
+ */
+[[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
+pointer_dispatcher(Engine& engine, const Value& canvas,
+                   std::optional<UtilityLayerHandle> layer = std::nullopt) {
+    if (!canvas.is<ObjectRef>())
+        return layer ? create_pointer_drag_dispatcher(engine, *layer, true)
+                     : engine.canvas_pointer_dispatcher.lock();
+    // Each proxy's, held with it for the program's life, as the pin's
+    // dispatcher state lives on the proxy.
+    static std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>> proxies;
+    for (const auto& [proxy, dispatcher] : proxies)
+        if (proxy == canvas)
+            return dispatcher;
+    if (!layer)
+        return nullptr;
+    auto dispatcher = create_pointer_drag_dispatcher(engine, *layer, false);
+    static constexpr std::array<std::string_view, 5> events{
+        "pointerdown", "pointermove", "pointerup", "pointercancel", "pointerleave"};
+    Array<Value> listeners;
+    for (unsigned int index = 0; index < events.size(); ++index) {
+        listeners.push_back(event_listener_value(pointer_drag_listener(dispatcher, index)));
+        MethodCache cache;
+        static_cast<void>(call_method(canvas, "addEventListener", cache,
+                                      Array<Value>{Value(std::string(events[index])),
+                                                   listeners.back()}));
+    }
+    set_pointer_drag_cleanup(dispatcher, js::Callback<void()>([canvas, listeners]() {
+                                 for (std::size_t index = 0; index < events.size(); ++index) {
+                                     MethodCache cache;
+                                     static_cast<void>(call_method(
+                                         canvas, "removeEventListener", cache,
+                                         Array<Value>{Value(std::string(events[index])),
+                                                      listeners[index]}));
+                                 }
+                             }));
+    proxies.emplace_back(canvas, dispatcher);
+    return dispatcher;
+}
+
+/** A pointer drag's `_colliders`, as the program reads it: its `includes(mesh)`. */
+[[nodiscard]] inline Value pointer_drag_colliders(Engine& engine, PointerDragHandle drag) {
+    static const Shape& shape = Shape::literal({"includes"});
+    return make_object(shape, {native_function([&engine, drag](Array<Value> arguments) {
+                           const auto* object =
+                               arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
+                           const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
+                           return Value(mesh != nullptr &&
+                                        pointer_drag_has_collider(engine, drag, *mesh));
+                       })});
+}
+
+/** A pointer drag's `onHoverStart` (`start`) or `onHoverEnd`, as the program reads it: its `notify()`. */
+[[nodiscard]] inline Value pointer_drag_hover_observable(Engine& engine, PointerDragHandle drag,
+                                                         bool start) {
+    static const Shape& shape = Shape::literal({"notify"});
+    return make_object(shape, {callback_value(js::Callback<void()>([&engine, drag, start]() {
+                           pointer_drag_hover(engine, drag, start);
+                       }))});
+}
+
 #if BBLITE_HAS_GAMEPAD
 /**
  * A gamepad as the program reads it (`navigator.getGamepads()`'s, a

@@ -35,6 +35,18 @@ import {
     uiHasAttributeCpp,
     uiGetAttributeCpp,
 } from "./ui-operations.js";
+import {
+    compositeGizmoPartCpp,
+    compositeGizmoPartFoundCpp,
+    editGizmoDisposePointerCpp,
+    editGizmoDragCpp,
+    POINTER_DRAG_FLAGS,
+    pointerDragFlagCpp,
+    pointerDragHasColliderCpp,
+    pointerDragHoverCpp,
+    POSITION_GIZMO_PARTS,
+    utilityLayerSceneCpp,
+} from "../gizmo-shapes.js";
 import { EVENT_TYPE_MEMBER, foreignEventTypes } from "./dom-listeners.js";
 import { AbsentRecordProperties } from "./absent-record-properties.js";
 import { callbackFunction } from "./user-functions.js";
@@ -5588,7 +5600,7 @@ export class PropertyAccessLowerer {
             const engine = this.context.requireEngine(owner, expression);
             return {
                 kind: "scene",
-                cpp: `bbl::utility_layer_scene(${engine}, ${owner.cpp})`,
+                cpp: utilityLayerSceneCpp(engine, owner.cpp),
                 engineCpp: engine,
                 sceneEnvironmentState: {
                     rotationSet: false,
@@ -5598,29 +5610,13 @@ export class PropertyAccessLowerer {
             };
         }
         if (owner.kind === "position-gizmo") {
-            const parts: Readonly<
-                Record<
-                    string,
-                    {
-                        index: number;
-                        kind: "axis-drag-gizmo" | "plane-drag-gizmo";
-                    }
-                >
-            > = {
-                xGizmo: { index: 0, kind: "axis-drag-gizmo" },
-                yGizmo: { index: 1, kind: "axis-drag-gizmo" },
-                zGizmo: { index: 2, kind: "axis-drag-gizmo" },
-                xPlaneGizmo: { index: 3, kind: "plane-drag-gizmo" },
-                yPlaneGizmo: { index: 4, kind: "plane-drag-gizmo" },
-                zPlaneGizmo: { index: 5, kind: "plane-drag-gizmo" },
-            };
-            const part = parts[expression.name.text];
+            const part = POSITION_GIZMO_PARTS.get(expression.name.text);
             if (part) {
                 const engine = this.context.requireEngine(owner, expression);
-                const cpp = `${owner.cpp}.parts[${part.index}]`;
+                const cpp = compositeGizmoPartCpp(owner.cpp, part.index);
                 const drag: Value = {
                     kind: "pointer-drag",
-                    cpp: `${handleCppType("pointer-drag")}{${cpp}.value}`,
+                    cpp: editGizmoDragCpp(cpp),
                     engineCpp: engine,
                     dataType: { kind: "handle", handle: "pointer-drag" },
                 };
@@ -5629,15 +5625,21 @@ export class PropertyAccessLowerer {
                     engineCpp: engine,
                     ...(part.index >= 3
                         ? {
-                              optionalFoundCpp: `${owner.cpp}.part_count > ${part.index}u`,
-                              truthinessCpp: `${owner.cpp}.part_count > ${part.index}u`,
+                              optionalFoundCpp: compositeGizmoPartFoundCpp(
+                                  owner.cpp,
+                                  part.index,
+                              ),
+                              truthinessCpp: compositeGizmoPartFoundCpp(
+                                  owner.cpp,
+                                  part.index,
+                              ),
                           }
                         : {}),
                     recordProperties: {
                         drag,
                         _disposePointer: {
                             kind: "data",
-                            cpp: `${recordAt(`${engine}.edit_gizmos`, cpp)}.dispose_pointer`,
+                            cpp: editGizmoDisposePointerCpp(engine, cpp),
                             dataType: {
                                 kind: "function",
                                 parameters: [],
@@ -5649,15 +5651,14 @@ export class PropertyAccessLowerer {
         }
         if (owner.kind === "pointer-drag") {
             const engine = this.context.requireEngine(owner, expression);
-            const record = `${recordAt(`${engine}.edit_gizmos`, owner.cpp)}`;
-            if (
-                expression.name.text === "enabled" ||
-                expression.name.text === "dragging" ||
-                expression.name.text === "hovering"
-            ) {
+            if (POINTER_DRAG_FLAGS.has(expression.name.text)) {
                 return {
                     kind: "boolean",
-                    cpp: `${record}.${expression.name.text}`,
+                    cpp: pointerDragFlagCpp(
+                        engine,
+                        owner.cpp,
+                        expression.name.text,
+                    ),
                     dataType: { kind: "boolean" },
                     nativeLvalue: true,
                 };
@@ -5672,8 +5673,7 @@ export class PropertyAccessLowerer {
                             cpp:
                                 `std::function<bool(${handleCppType("mesh")})>{` +
                                 `[&](${handleCppType("mesh")} mesh) { return ` +
-                                `bbl::pointer_drag_has_collider(${engine}, ` +
-                                `${owner.cpp}, mesh); }}`,
+                                `${pointerDragHasColliderCpp(engine, owner.cpp, "mesh")}; }}`,
                             dataType: {
                                 kind: "function",
                                 parameters: [
@@ -5697,7 +5697,7 @@ export class PropertyAccessLowerer {
                             kind: "data",
                             // An engine read through owned storage is an
                             // expression, which only an init-capture names.
-                            cpp: `std::function<void()>{[&hover_engine = ${engine}, drag = ${owner.cpp}]() { bbl::pointer_drag_hover(hover_engine, drag, ${expression.name.text === "onHoverStart"}); }}`,
+                            cpp: `std::function<void()>{[&hover_engine = ${engine}, drag = ${owner.cpp}]() { ${pointerDragHoverCpp("hover_engine", "drag", expression.name.text === "onHoverStart")}; }}`,
                             dataType: {
                                 kind: "function",
                                 parameters: [],

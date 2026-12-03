@@ -1,7 +1,11 @@
 // The editing gizmos both pipelines lower: each widget's shape and the
 // native calls it spells, one owner (the entry compiler's
 // `compileEditGizmo`, the IR's engine operation rows).
-import type { ResourceKind } from "./compiler/data-types/handles.js";
+import {
+    handleCppType,
+    type ResourceKind,
+} from "./compiler/data-types/handles.js";
+import { recordAt } from "./compiler/record-access.js";
 import type { Feature } from "./compiler/types.js";
 
 /**
@@ -395,6 +399,86 @@ export const DISPLAY_GIZMO_CPP = {
 } as const;
 
 /** The pointer-drag dispatcher of the engine's own canvas. */
+/**
+ * A position gizmo's parts (`gizmo.xGizmo`): each one's index in its
+ * composite record's `parts` and its kind. A plane part is there where
+ * the gizmo built one (`compositeGizmoPartFoundCpp`).
+ */
+export const POSITION_GIZMO_PARTS: ReadonlyMap<
+    string,
+    { readonly index: number; readonly kind: "axis-drag-gizmo" | "plane-drag-gizmo" }
+> = new Map([
+    ["xGizmo", { index: 0, kind: "axis-drag-gizmo" }],
+    ["yGizmo", { index: 1, kind: "axis-drag-gizmo" }],
+    ["zGizmo", { index: 2, kind: "axis-drag-gizmo" }],
+    ["xPlaneGizmo", { index: 3, kind: "plane-drag-gizmo" }],
+    ["yPlaneGizmo", { index: 4, kind: "plane-drag-gizmo" }],
+    ["zPlaneGizmo", { index: 5, kind: "plane-drag-gizmo" }],
+]);
+
+/** A composite gizmo's part at `index` (`POSITION_GIZMO_PARTS`). */
+export function compositeGizmoPartCpp(gizmo: string, index: number): string {
+    return `${gizmo}.parts[${index}]`;
+}
+
+/** Whether a composite gizmo built its part at `index`. */
+export function compositeGizmoPartFoundCpp(
+    gizmo: string,
+    index: number,
+): string {
+    return `${gizmo}.part_count > ${index}u`;
+}
+
+/** An edit gizmo part's `drag`: the pointer drag its record holds. */
+export function editGizmoDragCpp(part: string): string {
+    return `${handleCppType("pointer-drag")}{${part}.value}`;
+}
+
+/** An edit gizmo part's `_disposePointer`: its record's `std::function`. */
+export function editGizmoDisposePointerCpp(engine: string, part: string): string {
+    return `${recordAt(`${engine}.edit_gizmos`, part)}.dispose_pointer`;
+}
+
+/** A utility layer's `scene`. */
+export function utilityLayerSceneCpp(engine: string, layer: string): string {
+    return `bbl::utility_layer_scene(${engine}, ${layer})`;
+}
+
+/** A pointer drag's flags, each its record's boolean; the program writes `enabled` and `hovering`. */
+export const POINTER_DRAG_FLAGS: ReadonlyMap<string, { readonly writable: boolean }> =
+    new Map([
+        ["enabled", { writable: true }],
+        ["dragging", { writable: false }],
+        ["hovering", { writable: true }],
+    ]);
+
+/** A pointer drag's flag (`POINTER_DRAG_FLAGS`). */
+export function pointerDragFlagCpp(
+    engine: string,
+    drag: string,
+    flag: string,
+): string {
+    return `${recordAt(`${engine}.edit_gizmos`, drag)}.${flag}`;
+}
+
+/** `drag._colliders.includes(mesh)`. */
+export function pointerDragHasColliderCpp(
+    engine: string,
+    drag: string,
+    mesh: string,
+): string {
+    return `bbl::pointer_drag_has_collider(${engine}, ${drag}, ${mesh})`;
+}
+
+/** `drag.onHoverStart.notify()` (`start`) or `drag.onHoverEnd.notify()`. */
+export function pointerDragHoverCpp(
+    engine: string,
+    drag: string,
+    start: boolean,
+): string {
+    return `bbl::pointer_drag_hover(${engine}, ${drag}, ${start})`;
+}
+
 export function canvasPointerDispatcherCpp(engine: string): string {
     return `${engine}.canvas_pointer_dispatcher.lock()`;
 }

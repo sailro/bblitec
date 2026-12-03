@@ -39,6 +39,29 @@ export interface EventParameterUse {
     readonly async: boolean;
     /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
     readonly touchMembers: readonly string[];
+    /**
+     * Whether the function passes the event on (`passedEventUse`): its
+     * record holds the native event (`bbl::ir::native_event_key`).
+     */
+    readonly native?: true;
+}
+
+/**
+ * The use of an event a function passes on, where `eventParameterUse`
+ * finds none: every member of its family, read at the dispatch, and the
+ * native event, which a native listener it reaches takes
+ * (`bbl::ir::event_listener_value`). Its methods are not in it: a call of
+ * one, which may come after the dispatch, is the runtime's `Unsupported`.
+ */
+export function passedEventUse(family: RecordEventFamily): EventParameterUse {
+    return {
+        members: ["target", ...RECORD_EVENTS[family].members.keys()],
+        methods: [],
+        methodCalls: new Set(),
+        async: false,
+        touchMembers: [],
+        native: true,
+    };
 }
 
 /**
@@ -396,9 +419,12 @@ export function eventRecordCpp(
                   );
         }),
     ];
-    const names = [...use.members, ...use.methods].map((name) =>
-        stringLiteral(name),
-    );
+    if (use.native)
+        fields.push(`bbl::ir::box_engine(bbl::js::BaseEventRef(event))`);
+    const names = [
+        ...[...use.members, ...use.methods].map((name) => stringLiteral(name)),
+        ...(use.native ? ["bbl::ir::native_event_key"] : []),
+    ];
     // A gamepad record reads the platform's state through the engine.
     const capture =
         family === "gamepad"

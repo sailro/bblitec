@@ -17309,6 +17309,20 @@ function reachOnce(
                     `A ${owner}'s ${expression.name} is not read yet: its snapshot holds ${members.join(", ")}.`,
                 );
         });
+    // A list literal holding lights, data the run may add them from: each
+    // light's slot its index in it, as the entry compiler's
+    // (`recordDataLightSlot`).
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "array") return;
+            expression.elements.forEach((element, index) => {
+                const light = element.spread
+                    ? undefined
+                    : runtimeValue(element.value);
+                if (light?.kind === "light")
+                    sceneManifest.recordDataLightSlot(light.value, index);
+            });
+        });
     // A node or element interface's `instanceof` tests a native DOM target
     // (`domInstanceOfCpp`), as the entry compiler reaches it.
     for (const fn of program.functions)

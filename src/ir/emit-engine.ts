@@ -3,6 +3,16 @@ import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js"
 import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
 import { pinnedMatrix } from "../compiler/data-types.js";
 import {
+    compositeGizmoPartCpp,
+    compositeGizmoPartFoundCpp,
+    editGizmoDisposePointerCpp,
+    editGizmoDragCpp,
+    POINTER_DRAG_FLAGS,
+    pointerDragFlagCpp,
+    POSITION_GIZMO_PARTS,
+    utilityLayerSceneCpp,
+} from "../gizmo-shapes.js";
+import {
     MESH_PRIMITIVE_FEATURES_REFUSAL,
     MESH_PRIMITIVE_OPTIONS,
     MESH_PRIMITIVE_RECORD_FIELDS,
@@ -958,6 +968,63 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A physics body's scene node (`physicsBodyNodeCpp`).
             if (object.handle === "physics-body" && name === "node")
                 return { cpp: physicsBodyNodeCpp(object.cpp), handle: "scene-node" };
+            // A utility layer's scene, as the entry compiler reads it.
+            if (object.handle === "utility-layer" && name === "scene")
+                return {
+                    cpp: utilityLayerSceneCpp(options.engine, object.cpp),
+                    handle: "scene",
+                };
+            // A position gizmo's part (`POSITION_GIZMO_PARTS`): a plane one
+            // where the gizmo built it, else undefined.
+            const part =
+                object.handle === "position-gizmo"
+                    ? POSITION_GIZMO_PARTS.get(name)
+                    : undefined;
+            if (part) {
+                const cpp = compositeGizmoPartCpp(object.cpp, part.index);
+                return part.kind === "axis-drag-gizmo"
+                    ? { cpp, handle: part.kind }
+                    : {
+                          cpp: `(${compositeGizmoPartFoundCpp(object.cpp, part.index)} ? bbl::ir::box_engine(${cpp}) : bbl::ir::Value())`,
+                          value: true,
+                      };
+            }
+            // An edit gizmo part's pointer drag, and its pointer disposal
+            // a function value.
+            if (
+                object.handle === "axis-drag-gizmo" ||
+                object.handle === "plane-drag-gizmo"
+            ) {
+                if (name === "drag")
+                    return {
+                        cpp: editGizmoDragCpp(object.cpp),
+                        handle: "pointer-drag",
+                    };
+                if (name === "_disposePointer")
+                    return {
+                        cpp: `bbl::ir::callback_value(bbl::js::Callback<void()>(${editGizmoDisposePointerCpp(options.engine, object.cpp)}))`,
+                        value: true,
+                    };
+            }
+            // A pointer drag's flags, its colliders' `includes`, its hover
+            // observables' `notify`.
+            if (object.handle === "pointer-drag") {
+                if (POINTER_DRAG_FLAGS.has(name))
+                    return {
+                        cpp: pointerDragFlagCpp(options.engine, object.cpp, name),
+                        primitive: "boolean",
+                    };
+                if (name === "_colliders")
+                    return {
+                        cpp: `bbl::ir::pointer_drag_colliders(${options.engine}, ${object.cpp})`,
+                        value: true,
+                    };
+                if (name === "onHoverStart" || name === "onHoverEnd")
+                    return {
+                        cpp: `bbl::ir::pointer_drag_hover_observable(${options.engine}, ${object.cpp}, ${name === "onHoverStart"})`,
+                        value: true,
+                    };
+            }
             // A physics viewer's scene, which the native viewer keeps.
             if (object.handle === "physics-viewer" && name === "scene")
                 return {
@@ -2336,6 +2403,19 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           },
                 );
             }
+            // A pointer drag's writable flag, and an edit gizmo part's
+            // pointer disposal, which the program replaces with a function.
+            if (
+                object.handle === "pointer-drag" &&
+                POINTER_DRAG_FLAGS.get(name)?.writable
+            )
+                return `${pointerDragFlagCpp(options.engine, object.cpp, name)} = ${recordBoolean(value, name, node)};`;
+            if (
+                (object.handle === "axis-drag-gizmo" ||
+                    object.handle === "plane-drag-gizmo") &&
+                name === "_disposePointer"
+            )
+                return `${editGizmoDisposePointerCpp(options.engine, object.cpp)} = [callback = bbl::ir::void_callback(${value.boxed?.() ?? refuse(node, "An edit gizmo's _disposePointer is held as a function value here.")})]() { callback(); };`;
             // Clearing a node clone's raw local matrix: native holds none,
             // a no-op, as the entry compiler's.
             if (
@@ -3039,11 +3119,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             args,
                             node,
                         )
-                      : (nativeCallbackCall(object, method, args) ??
-                        refuse(
-                            node,
-                            `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                        )),
+                      : // An edit gizmo part's pointer disposal.
+                        (object.handle === "axis-drag-gizmo" ||
+                            object.handle === "plane-drag-gizmo") &&
+                          method === "_disposePointer" &&
+                          args.length === 0
+                        ? `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`
+                        : (nativeCallbackCall(object, method, args) ??
+                          refuse(
+                              node,
+                              `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                          )),
     };
 }
 
