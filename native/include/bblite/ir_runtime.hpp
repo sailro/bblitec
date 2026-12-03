@@ -2497,6 +2497,12 @@ template <typename... T>
     throw js::NamedError("TypeError", std::string(what) + " takes a " + classes + ".");
 }
 
+/** A Float32Array or Float64Array argument as a view of its lanes (a thin instance's matrix), sharing its buffer. */
+[[nodiscard]] inline js::NumericArrayView numeric_view(const Value& value, const char* what) {
+    return std::visit([](auto typed) { return js::NumericArrayView(std::move(typed)); },
+                      typed_array_of<float, double>(value, what));
+}
+
 /**
  * An engine operation's typed-array argument of one element type
  * (`setEffectUniforms`'s Float32Array), as `typed_array_of` reads it.

@@ -639,6 +639,35 @@ export function helperDataRead(
 }
 
 /**
+ * A helper rule's read of an engine object `owner.property` producing a
+ * boolean or a string (`task.executionEnabled`, `shader.name`): its
+ * native call, as `helperHandleRead`'s, the primitive it yields and the
+ * feature the read reaches.
+ */
+export function helperPrimitiveRead(
+    owner: string,
+    property: string,
+    ownerCpp: string,
+    engineCpp: string,
+):
+    | {
+          readonly cpp: string;
+          readonly primitive: "boolean" | "string";
+          readonly feature?: Feature;
+      }
+    | undefined {
+    const rule = helperRule(owner, property);
+    return rule?.helper !== undefined &&
+        (rule.value === "boolean" || rule.value === "string")
+        ? {
+              cpp: helperCallCpp(rule, rule.helper, ownerCpp, engineCpp),
+              primitive: rule.value,
+              ...(rule.feature ? { feature: rule.feature } : {}),
+          }
+        : undefined;
+}
+
+/**
  * A store to an engine object's `owner.property` whose helper answers the
  * native field itself (`writable`): the kind of value it takes, and the
  * store of `value` spelled; undefined for another property. Both

@@ -74,7 +74,13 @@ type AuthoredSpelling = Extract<
 >;
 import { spellAuthoredMarkup } from "../compiler/ui-authored-markup.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
-import { generationValue, localInitializer, unview } from "./engine.js";
+import {
+    generationValue,
+    localInitializer,
+    storedInputTypes,
+    unview,
+} from "./engine.js";
+import { RETAINED_INPUT_TYPES } from "../compiler/ui-authored-markup.js";
 import type { EngineOperand, EngineSpelled } from "./emit-engine.js";
 import { refuse, refusalOrigin } from "./refusal.js";
 
@@ -192,6 +198,18 @@ function declaresTags(object: EngineOperand, tags: readonly string[]): boolean {
     );
 }
 
+/** Whether a created element is a file input: the program stores `type = "file"` on it, or a type generation does not know. */
+function createdFileInput(object: EngineOperand): boolean {
+    const read = unview(object.expression);
+    return (
+        createdTag(object) === "input" &&
+        read.kind === "local" &&
+        storedInputTypes(read.local).some(
+            (type) => typeof type !== "string" || type.toLowerCase() === "file",
+        )
+    );
+}
+
 /**
  * The tag of an element the program creates (`document.createElement`),
  * held by a local: its lower-cased tag, null where generation does not
@@ -294,13 +312,10 @@ export function uiElementRead(
         name === "value" &&
         declaresTags(object, UI_FORM_VALUE_TAGS)
     ) {
-        // A type store may make a created input a file input, whose value
-        // the entry compiler does not read as a form value.
-        if (createdTag(object) !== undefined)
-            refuseDom(
-                node,
-                "A created form control's value is not spelled yet.",
-            );
+        // A created file input's value the entry compiler does not read as
+        // a form value.
+        if (createdFileInput(object))
+            refuseDom(node, "A file input's value is not spelled yet.");
         return {
             cpp: uiFormValueCpp(engine, object.cpp),
             primitive: "string",
@@ -577,14 +592,16 @@ export function uiElementWrite(store: UiElementStore): string | false {
                 ),
         )};`;
     // A form control's state, and the boolean attributes the entry
-    // compiler reflects on any element (`hidden`) or on a form control
-    // (`disabled`), from a value held as a boolean.
+    // compiler reflects on any element (`hidden`), on a form control
+    // (`disabled`) or on a details element (`open`), from a value held
+    // as a boolean.
     if (
         view === "element" &&
         (name === "checked" ||
             name === "selected" ||
             name === "disabled" ||
-            name === "hidden")
+            name === "hidden" ||
+            name === "open")
     ) {
         const tag = declaredTag(object);
         const required =
@@ -594,12 +611,16 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   ? ["option"]
                   : name === "disabled"
                     ? UI_DISABLED_TAGS
-                    : undefined;
+                    : name === "open"
+                      ? ["details"]
+                      : undefined;
         if (tag !== undefined && required && !required.includes(tag))
             refused(
                 name === "disabled"
                     ? "UI disabled requires a supported form control."
-                    : `UI ${name} requires an ${required[0]} element.`,
+                    : name === "open"
+                      ? "UI open requires a details element."
+                      : `UI ${name} requires an ${required[0]} element.`,
             );
         const on =
             holdsOnly(unview(value.expression).type, ["boolean"]) &&
@@ -631,12 +652,21 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::ir::object_url_handle(${text()})`)};`;
     if (name === "download" && declaresTags(object, ["a", "area"]))
         return `${uiSetDownloadNameCpp(engine, object.cpp, text())};`;
-    // A file input, as the entry compiler makes one: its type a known
-    // "file", its accept a known list (`validateFileAccept`).
+    // A created input's type a known one, as the entry compiler stores it:
+    // "file" a file input (`createdFileInput`), whose accept is a known
+    // list (`validateFileAccept`); a retained control's its attribute.
     if (name === "type" && createdTag(object) === "input") {
-        if (generationValue(value.expression) !== "file")
-            refused("A created input's type other than a known \"file\" is not spelled yet.");
-        return `${uiSetFileInputCpp(engine, object.cpp)};`;
+        const type = generationValue(value.expression);
+        if (type === "file") return `${uiSetFileInputCpp(engine, object.cpp)};`;
+        const retained =
+            typeof type === "string" &&
+            RETAINED_INPUT_TYPES.has(type.toLowerCase()) &&
+            !createdFileInput(object)
+                ? type.toLowerCase()
+                : refused(
+                      "A created input's type other than a known retained one, or changing a file input into another control, is not spelled yet.",
+                  );
+        return `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("type"), stringLiteral(retained))};`;
     }
     if (name === "accept" && createdTag(object) === "input") {
         const given = generationValue(value.expression);
@@ -652,8 +682,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
     // A form control's value, as the entry compiler stores it.
     if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {
-        if (createdTag(object) !== undefined)
-            refused("A created form control's value is not spelled yet.");
+        if (createdFileInput(object))
+            refused("A file input's value is not spelled yet.");
         return `${uiSetFormValueCpp(engine, object.cpp, text())};`;
     }
     // A tabIndex, as the entry compiler stores it: a canvas keeps its own.

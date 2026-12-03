@@ -38,7 +38,7 @@ inline void revoke_object_url(const Value& url) {
     return promise_boxed(js::blob_text(detail::host_of<js::Blob>(blob, "Blob.prototype.text")));
 }
 
-#if BBLITE_HAS_UI
+#if defined(BBLITE_HAS_UI) && BBLITE_HAS_UI
 /**
  * `input.files` of a file input: a list of the file it selected, a Blob of
  * its bytes, or an empty list before a selection.

@@ -168,8 +168,8 @@ test("reads a form control's checkedness, selectedness and value through the ent
             "UI checked requires an input element.",
         ],
         [
-            'const input = document.createElement("input");\n    console.log(input.value);',
-            "A created form control's value is not spelled yet.",
+            'const input = document.createElement("input");\n    input.type = "file";\n    console.log(input.value);',
+            "A file input's value is not spelled yet.",
         ],
     ] as const)
         assert.throws(

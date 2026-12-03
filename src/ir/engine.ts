@@ -1896,8 +1896,37 @@ function heldValueUses(
     return reads === allowed;
 }
 
+/** Each local's stored `type`s (`input.type = "file"`), as generation knows them (`recordLocalInitializers`). */
+let storedTypes = new Map<
+    IrLocal,
+    (GenerationValue | typeof UNKNOWN_AT_GENERATION)[]
+>();
+/** The `type`s the program stores on a local's element. */
+export function storedInputTypes(
+    local: IrLocal,
+): readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[] {
+    return storedTypes.get(local) ?? [];
+}
+
 function recordLocalInitializers(program: IrProgram): void {
     const reads = new Map<IrLocal, number>();
+    storedTypes = new Map();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner =
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                expression.target.name === "type"
+                    ? unview(expression.target.object)
+                    : undefined;
+            if (owner?.kind === "local" && expression.kind === "assign")
+                storedTypes.set(owner.local, [
+                    ...(storedTypes.get(owner.local) ?? []),
+                    expression.operator === undefined
+                        ? generationValue(expression.value)
+                        : UNKNOWN_AT_GENERATION,
+                ]);
+        });
 
     const unchangingReads = new Map<IrLocal, number>();
     // `readOnlyLiterals`: each local's reads that read a literal of it

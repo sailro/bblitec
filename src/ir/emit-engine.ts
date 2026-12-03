@@ -42,6 +42,7 @@ import {
     accessNumberRead,
     helperDataRead,
     helperStoreCpp,
+    helperPrimitiveRead,
     helperNumberRead,
     storedTextureSizeCpp,
     handleCollectionLocation,
@@ -1158,6 +1159,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 object.handle &&
                 accessNumberRead(object.handle, name, object.cpp);
             if (accessed) return { cpp: accessed, primitive: "number" };
+            // A helper's boolean or string (a compute task's
+            // `executionEnabled`).
+            const helperValue =
+                object.handle &&
+                helperPrimitiveRead(object.handle, name, object.cpp, options.engine);
+            if (helperValue)
+                return { cpp: helperValue.cpp, primitive: helperValue.primitive };
             // A helper's number (a uniform layout's `byteLength`).
             const number =
                 object.handle &&

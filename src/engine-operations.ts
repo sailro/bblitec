@@ -2932,11 +2932,15 @@ export function sprite2DPropsFromBag(
         const field = bag.field?.(name);
         return field && bagLanes(field, name, arity);
     };
+    // Each scalar converted from the form it is held in.
     const number = (name: string) => {
         const field = bag.field?.(name);
-        return field && `static_cast<double>(${field.cpp})`;
+        return field && (field.number?.() ?? `static_cast<double>(${field.cpp})`);
     };
-    const flag = (name: string) => bag.field?.(name)?.cpp;
+    const flag = (name: string) => {
+        const field = bag.field?.(name);
+        return field && (field.boolean?.() ?? field.cpp);
+    };
     // A test between two literals: each arm's props, as the test chooses.
     if (bag.arms)
         return `(${bag.arms.condition.boolean?.() ?? bag.fail("Sprite props' test is a boolean here.")} ? ${sprite2DPropsFromBag(bag.arms.then, positionRequired)} : ${sprite2DPropsFromBag(bag.arms.otherwise, positionRequired)})`;
@@ -3242,7 +3246,9 @@ function bagLanes(
     if (elements) {
         if (elements.length !== arity)
             field.fail(`Option '${name}' expects a ${arity}-element tuple.`);
-        return elements.map((lane) => `static_cast<double>(${lane.cpp})`);
+        return elements.map(
+            (lane) => lane.number?.() ?? `static_cast<double>(${lane.cpp})`,
+        );
     }
     return (
         field.lanes?.(arity) ??
@@ -7493,7 +7499,7 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (matrix) =>
-                    `bbl::js::NumericArrayView(bbl::ir::typed_array_of<float, double>(${matrix.cpp}, "setThinInstanceMatrix"))`,
+                    `bbl::ir::numeric_view(${matrix.cpp}, "setThinInstanceMatrix")`,
             },
         ],
         required: 3,
@@ -7514,7 +7520,7 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (matrix) =>
-                    `bbl::js::NumericArrayView(bbl::ir::typed_array_of<float, double>(${matrix.cpp}, "addThinInstance"))`,
+                    `bbl::ir::numeric_view(${matrix.cpp}, "addThinInstance")`,
             },
         ],
         required: 2,
@@ -11603,13 +11609,15 @@ function shaderUniformWrite(): EngineOperation {
                 kind: "bag",
                 spell: (value) => {
                     const lanes = value.elements?.();
+                    // Another value as it is held, a dynamic one read as
+                    // its lanes (`bbl::ir::uniform_lanes`).
                     return lanes
                         ? uniformLanesCpp(
                               lanes.map((lane) =>
                                   spelledNumber(lane, "A uniform lane"),
                               ),
                           )
-                        : value.cpp;
+                        : `bbl::ir::uniform_lanes(${value.cpp})`;
                 },
             },
         ],

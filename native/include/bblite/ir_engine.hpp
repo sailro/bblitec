@@ -19,9 +19,18 @@
 #include <map>
 #include <utility>
 
+namespace bbl {
+/**
+ * `addToScene(scene, camera)`: nothing, as the entry compiler spells it
+ * (`compileSceneIntrinsic`); a camera's handle reaches the scene's own
+ * `camera` store, not its node list.
+ */
+inline void add_to_scene(Scene&, CameraHandle) {}
+} // namespace bbl
+
 namespace bbl::ir {
 
-#if BBLITE_HAS_UI
+#if defined(BBLITE_HAS_UI) && BBLITE_HAS_UI
 namespace detail {
 /** The canvas element each realm engine renders into, by engine (`remember_engine_canvas`). */
 inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
@@ -43,6 +52,25 @@ inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas)
     return found->second;
 }
 #endif
+
+/** A uniform's value held natively (a number, a typed array): as it is (`set_shader_uniform`). */
+template <class T> [[nodiscard]] const T& uniform_lanes(const T& value) { return value; }
+
+/**
+ * A uniform's value held dynamically: a number, or a list of numbers, as
+ * `set_shader_uniform` reads lanes (its size and indices), each ToNumber.
+ */
+[[nodiscard]] inline std::vector<double> uniform_lanes(const Value& value) {
+    if (const auto* values = value.get_if<Array<Value>>()) {
+        std::vector<double> lanes;
+        for (const Value& lane : *values)
+            lanes.push_back(to_number(lane));
+        return lanes;
+    }
+    if (value.is<double>())
+        return {to_number(value)};
+    throw Unsupported("A uniform's value other than a number or a list of numbers is not set.");
+}
 
 /**
  * A baked Canvas2D readback (`bakedCanvasPixels`): `{ data }`, its pixels
