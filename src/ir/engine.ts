@@ -344,6 +344,8 @@ export function engineStage(
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
     }
+    declareAssignedEngine(program);
+    recordLocalInitializers(program);
     let engine_ = engineLocal(program);
     foldShaderSources(program);
     liftShaderSourceBuilders(program, checker);
@@ -6082,6 +6084,94 @@ function hoistEngineArguments(program: IrProgram): void {
             }
         };
         hoist(fn.body);
+    }
+}
+
+/**
+ * A local declared without the engine and assigned it once, by an
+ * expression statement of the function declaring it (`let engine = null;
+ * ... engine = await createEngine(canvas)`): that statement declares a
+ * local of its own holding the creation, the program's engine
+ * (`engineLocal`), which every read of the first one reads; emission
+ * spells a read past the block declaring it through the stored engine
+ * (`engineReference`).
+ */
+function declareAssignedEngine(program: IrProgram): void {
+    // Each local's writes: its declaration's value, its stores.
+    const writes = new Map<IrLocal, number>();
+    const wrote = (local: IrLocal): void => {
+        writes.set(local, (writes.get(local) ?? 0) + 1);
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "local"
+            )
+                wrote(expression.target.local);
+        });
+    const creation = (value: IrExpression): boolean => {
+        const created = unview(value);
+        return (
+            engineCallName(
+                created.kind === "await" ? unview(created.value) : created,
+            ) === "createEngine"
+        );
+    };
+    let next = freshLocalId(program);
+    for (const fn of program.functions) {
+        // The locals `fn` declares with no value or an absent one.
+        const declaredAbsent = new Set<IrLocal>();
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    (!statement.initializer ||
+                        generationValue(statement.initializer) === null ||
+                        generationValue(statement.initializer) === undefined)
+                )
+                    declaredAbsent.add(statement.local);
+            },
+        );
+        const engines = new Map<IrLocal, IrLocal>();
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const store = unview(statement.value);
+            if (
+                store.kind !== "assign" ||
+                store.operator !== undefined ||
+                store.target.kind !== "local" ||
+                !declaredAbsent.has(store.target.local) ||
+                writes.get(store.target.local) !== 1 ||
+                !creation(store.value)
+            )
+                return undefined;
+            const assigned = store.target.local;
+            const local: IrLocal = {
+                id: next++,
+                name: assigned.name,
+                type: store.value.type,
+                declaration: store.node,
+                function: fn,
+                captured: assigned.captured,
+                reassigned: false,
+            };
+            fn.locals.push(local);
+            engines.set(assigned, local);
+            return { kind: "declare", local, initializer: store.value };
+        });
+        if (engines.size === 0) continue;
+        for (const each of program.functions)
+            rewriteFunction(each, (expression) => {
+                const engine =
+                    expression.kind === "local"
+                        ? engines.get(expression.local)
+                        : undefined;
+                return engine && { ...expression, local: engine };
+            });
     }
 }
 

@@ -921,6 +921,12 @@ template <typename T> [[nodiscard]] Value box_engine(T handle) {
             // A platform object a binding holds before its creation (`std::shared_ptr`): none yet.
             if (handle == nullptr)
                 return Value();
+        } else if constexpr (requires {
+                                 { handle.identity() } -> std::convertible_to<const void*>;
+                             }) {
+            // An object named by identity (a stored engine) before it names one: none yet.
+            if (handle.identity() == nullptr)
+                return Value();
         }
         return Value(EngineObject(std::move(handle)));
     }

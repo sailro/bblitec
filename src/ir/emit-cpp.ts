@@ -652,6 +652,13 @@ class ProgramEmitter {
     private readonly engineSpellings = new Map<string, EngineEmission>();
     /** Whether the engine's local is declared at the point emission spells. */
     private engineDeclared = false;
+    /** The blocks emission is inside, innermost last (`block`). */
+    private readonly openBlocks: IrBlock[] = [];
+    /**
+     * The block declaring the engine's local while emission is inside it;
+     * "closed" once it ended, past which the local is out of C++ scope.
+     */
+    private engineBlock: IrBlock | "closed" | undefined;
 
     public constructor(
         private readonly program: IrProgram,
@@ -1011,7 +1018,10 @@ class ProgramEmitter {
      * `bbl::StoredEngine`, which throws once the engine is gone.
      */
     private engineReference(engine: IrLocal, scope: Scope | undefined): string {
-        if (!scope?.function.locals.includes(engine))
+        if (
+            !scope?.function.locals.includes(engine) ||
+            this.engineBlock === "closed"
+        )
             return `(*${storedEngine})`;
         // A realm application's engine is owned (`std::shared_ptr<bbl::Engine>`).
         return this.engineProgram?.facts.realm
@@ -2830,6 +2840,7 @@ class ProgramEmitter {
                     "The engine held in a local declared without createEngine's result is not spelled yet.",
                 );
             this.engineDeclared = true;
+            this.engineBlock = this.openBlocks.at(-1);
             return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name});`;
         }
         const type = this.heldType(this.localHeld(local));
@@ -3007,7 +3018,22 @@ class ProgramEmitter {
      * created first: a closure may name a binding its block declares later,
      * or its own (a recursive arrow), and a loop body's are fresh each turn.
      */
+    /**
+     * A block's statements (`blockStatements`), its C++ block's extent
+     * tracked: the engine's local, declared in it, is out of C++ scope once
+     * it ends (`engineReference`).
+     */
     private block(block: IrBlock, scope: Scope): string[] {
+        this.openBlocks.push(block);
+        try {
+            return this.blockStatements(block, scope);
+        } finally {
+            this.openBlocks.pop();
+            if (this.engineBlock === block) this.engineBlock = "closed";
+        }
+    }
+
+    private blockStatements(block: IrBlock, scope: Scope): string[] {
         const cells = block.statements.flatMap((statement) =>
             statement.kind === "declare" && this.celled(statement.local)
                 ? [this.declaration(statement.local, undefined)]

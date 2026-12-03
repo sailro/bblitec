@@ -11709,6 +11709,56 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("declares an engine a local declared empty is assigned once, its reads past the block declaring it through the stored engine", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, disposeEngine, disposeScene, registerScene, startEngine } from "babylon-lite";
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    let engine: Awaited<ReturnType<typeof createEngine>> | null = null;
+    let scene: ReturnType<typeof createSceneContext> | null = null;
+    try {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+        engine = await createEngine(canvas);
+        scene = createSceneContext(engine);
+        scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        await registerScene(scene);
+        await startEngine(engine);
+        canvas.dataset.ready = "true";
+    } catch (error: unknown) {
+        if (scene) disposeScene(scene);
+        if (engine) disposeEngine(engine);
+        console.error(error);
+    }
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "assigned-engine.ts" },
+        ),
+    );
+    assert.match(
+        cpp,
+        /auto (l\d+_engine) = [^\n]*stored_engine = bbl::StoredEngine\(\1\);/,
+    );
+    assert.match(cpp, /bbl::create_scene_context\(\(\*l\d+_engine\)\)/);
+    // Past the try block, the engine is the stored one: none until made.
+    assert.match(
+        cpp,
+        /if \(bbl::ir::truthy\(bbl::ir::box_engine<bbl::StoredEngine>\(stored_engine\)\)\) \{\s*static_cast<void>\(bbl::dispose_engine\(\(\*stored_engine\)\)\);/,
+    );
+    buildIrNative(
+        t,
+        "assigned-engine",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
 test("loads textures from object URLs in a realm as promises, stores them as diffuse textures at run time, and hoists a conditional's await", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, loadKtx2Texture2D, loadTexture2D, registerScene, startEngine } from "babylon-lite";
