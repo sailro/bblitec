@@ -1305,10 +1305,19 @@ function compileAddPhysicsShapeChild(
         }
     }
     const scale = compileNullableVec3(context, call.arguments[5]);
-    context.reachFeature("physics:container", call);
+    const operation = ENGINE_OPERATIONS.addPhysicsShapeChild;
+    for (const feature of operation.features)
+        context.reachFeature(feature, call);
     return {
         kind: "void",
-        cpp: `bbl::upstream::add_physics_shape_child(${world!.cpp}, ${container!.cpp}, ${child!.cpp}, ${translation}, ${rotation}, ${scale})`,
+        cpp: operation.spell(world!.cpp, [
+            world!.cpp,
+            container!.cpp,
+            child!.cpp,
+            translation,
+            rotation,
+            scale,
+        ]),
     };
 }
 
@@ -2044,7 +2053,15 @@ function compilePhysicsBodyVelocity(
     context.expectSameEngine(world, body, call);
     return {
         kind: "void",
-        cpp: `bbl::upstream::set_physics_body_velocity(${world.cpp}, ${body.cpp}, ${context.compileVec3(argumentAt(call, 2), "double")}, ${angular})`,
+        cpp: ENGINE_OPERATIONS[
+            angular
+                ? "setPhysicsBodyAngularVelocity"
+                : "setPhysicsBodyLinearVelocity"
+        ].spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            context.compileVec3(argumentAt(call, 2), "double"),
+        ]),
     };
 }
 function compilePhysicsBodyTransform(
@@ -2076,7 +2093,12 @@ function compilePhysicsBodyTransform(
     });
     return {
         kind: "void",
-        cpp: `bbl::upstream::set_physics_body_transform(${world.cpp}, ${body.cpp}, ${context.compileVec3(argumentAt(call, 2), "double")}, bbl::Vec4d{${lanes.join(", ")}})`,
+        cpp: ENGINE_OPERATIONS.setPhysicsBodyTransform.spell(world.cpp, [
+            world.cpp,
+            body.cpp,
+            context.compileVec3(argumentAt(call, 2), "double"),
+            `bbl::Vec4d{${lanes.join(", ")}}`,
+        ]),
     };
 }
 
@@ -2176,7 +2198,10 @@ const physicsIntrinsicHandlers = new EmissionMap<
             context.expectSameEngine(world, body, call);
             return {
                 kind: "void",
-                cpp: `bbl::upstream::remove_physics_body(${world.cpp}, ${body.cpp})`,
+                cpp: ENGINE_OPERATIONS.removePhysicsBody.spell(world.cpp, [
+                    world.cpp,
+                    body.cpp,
+                ]),
             };
         },
     ],
@@ -2191,7 +2216,10 @@ const physicsIntrinsicHandlers = new EmissionMap<
             context.expectKind(shape, "physics-shape", call);
             return {
                 kind: "void",
-                cpp: `bbl::upstream::release_physics_shape(${world.cpp}, ${shape.cpp})`,
+                cpp: ENGINE_OPERATIONS.releasePhysicsShape.spell(world.cpp, [
+                    world.cpp,
+                    shape.cpp,
+                ]),
             };
         },
     ],

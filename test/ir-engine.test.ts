@@ -8534,6 +8534,55 @@ main().catch(console.error);
     assert.match(cpp, /bbl::remove_billboard_sprite\(/);
 });
 
+test("sets a body's velocities and transform, places a child shape, and removes a body and a shape", () => {
+    const { cpp } = compileIrSource(
+        `import HavokPhysics from "@babylonjs/havok";
+import { addPhysicsShapeChild, addToScene, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createPhysicsShape, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, releasePhysicsShape, removePhysicsBody, setPhysicsBodyAngularVelocity, setPhysicsBodyLinearVelocity, setPhysicsBodyTransform, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const hknp = await HavokPhysics({ locateFile: () => "/HavokPhysics.wasm" });
+    const world = createHavokWorld(scene, hknp, { x: 0, y: -9.8, z: 0 });
+    const ball = createSphere(engine, { diameter: 1, segments: 8 });
+    addToScene(scene, ball);
+    const { body } = createPhysicsAggregate(world, ball, PhysicsShapeType.SPHERE, { mass: 1 });
+    const container = createPhysicsShape(world, { type: PhysicsShapeType.CONTAINER });
+    const child = createPhysicsShape(world, { type: PhysicsShapeType.SPHERE, parameters: { radius: 0.5 } });
+    addPhysicsShapeChild(world, container, child, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 0, w: 1 });
+    let frames = 0;
+    onBeforeRender(scene, () => {
+        frames++;
+        setPhysicsBodyLinearVelocity(world, body, { x: 1, y: 0, z: 0 });
+        setPhysicsBodyAngularVelocity(world, body, { x: 0, y: frames, z: 0 });
+        if (frames === 10) setPhysicsBodyTransform(world, body, { x: 0, y: 2, z: 0 }, { x: 0, y: 0, z: 0, w: 1 });
+        if (frames === 20) {
+            removePhysicsBody(world, body);
+            releasePhysicsShape(world, child);
+        }
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: resolve("corpus/babylon-lite/lab/lite/src/lite", "physics-rows.ts"),
+            publicUrl: pinnedLabPublicUrl(),
+        },
+    );
+    for (const pattern of [
+        /bbl::upstream::add_physics_shape_child\([^;]*bbl::js::Nullable<bbl::Vec3d>\{bbl::Vec3d\{0\.0, 1\.0, 0\.0\}\}, bbl::js::Nullable<bbl::Vec4d>\{bbl::Vec4d\{0\.0, 0\.0, 0\.0, 1\.0\}\}, bbl::js::Nullable<bbl::Vec3d>\{\}\)/,
+        /bbl::upstream::set_physics_body_velocity\([^;]*, false\)/,
+        /bbl::upstream::set_physics_body_velocity\([^;]*, true\)/,
+        /bbl::upstream::set_physics_body_transform\([^;]*, bbl::Vec4d\{0\.0, 0\.0, 0\.0, 1\.0\}\)/,
+        /bbl::upstream::remove_physics_body\(/,
+        /bbl::upstream::release_physics_shape\(/,
+    ])
+        assert.match(cpp, pattern);
+});
+
 test("stores a camera's fov compounded each frame and reads a lane of a scene node that may be absent", (t) => {
     const directory = mkdtempSync(join(tmpdir(), "bblite-ir-node-lane-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));

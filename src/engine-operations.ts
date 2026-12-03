@@ -921,6 +921,22 @@ export function physicsBodyVelocityCpp(
     return `bbl::upstream::get_physics_body_${which}_velocity(${world}, ${body})`;
 }
 
+/** A body velocity setter's row, linear or `angular`. */
+function physicsBodyVelocitySetter(angular: boolean): EngineOperation {
+    return {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "vec3", precision: "double" },
+        ],
+        required: 3,
+        spell: (_engine, [world, body, velocity]) =>
+            `bbl::upstream::set_physics_body_velocity(${world}, ${body}, ${velocity}, ${angular})`,
+        synchronous: true,
+    };
+}
+
 /** A body velocity getter's row: its result the pin's fresh `{ x, y, z }` (`physicsBodyVelocityCpp`). */
 function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
     return {
@@ -5889,6 +5905,38 @@ export function nullablePhysicsFieldCpp(
     return nullablePhysicsLaneCpp(shape, `bbl::Vec3d{${lanes.join(", ")}}`);
 }
 
+/** A physics rotation's quaternion lanes (`{ x, y, z, w }`), as `bbl::Vec4d`. */
+const QUATERNION_LANES = ["x", "y", "z", "w"] as const;
+
+/** A physics rotation, `bbl::Vec4d`: an object literal's lanes, else those of an object the run holds. */
+export function physicsQuaternionCpp(field: SpelledField, what: string): string {
+    const components = QUATERNION_LANES.map((lane) => field.field?.(lane));
+    const lanes = components.every((component) => component !== undefined)
+        ? components.map((component, index) =>
+              spelledNumber(component, `${what}.${QUATERNION_LANES[index]!}`),
+          )
+        : (field.numberFields?.(QUATERNION_LANES) ??
+          field.fail(`${what} is an { x, y, z, w } object here.`));
+    return `bbl::Vec4d{${lanes.join(", ")}}`;
+}
+
+/** An optional physics rotation (`physicsQuaternionCpp`), `bbl::js::Nullable<bbl::Vec4d>`: absent where it is nullish. */
+export function nullablePhysicsQuaternionCpp(
+    field: SpelledField | undefined,
+    what: string,
+): string {
+    const none = "bbl::js::Nullable<bbl::Vec4d>{}";
+    if (!field || field.isNull) return none;
+    if (field.orAbsent)
+        return field.orAbsent(
+            (lanes) =>
+                `bbl::js::Nullable<bbl::Vec4d>{bbl::Vec4d{${lanes.join(", ")}}}`,
+            none,
+            QUATERNION_LANES,
+        );
+    return `bbl::js::Nullable<bbl::Vec4d>{${physicsQuaternionCpp(field, what)}}`;
+}
+
 /** Why a heightfield whose options name anything but its ground mesh refuses. */
 export const PHYSICS_HEIGHTFIELD_REFUSAL =
     "Heightfields currently require a groundMesh square grid.";
@@ -7979,6 +8027,69 @@ export const ENGINE_OPERATIONS = operations({
         required: 3,
         spell: (_engine, [world, body, impulse, point]) =>
             `bbl::upstream::apply_physics_impulse(${world}, ${body}, ${impulse}, ${point ?? "std::optional<bbl::Vec3d>{}"})`,
+        synchronous: true,
+    },
+    removePhysicsBody: {
+        features: [],
+        parameters: [handle("physics-world"), handle("physics-body")],
+        required: 2,
+        spell: (_engine, [world, body]) =>
+            `bbl::upstream::remove_physics_body(${world}, ${body})`,
+        synchronous: true,
+    },
+    releasePhysicsShape: {
+        features: [],
+        parameters: [handle("physics-world"), handle("physics-shape")],
+        required: 2,
+        spell: (_engine, [world, shape]) =>
+            `bbl::upstream::release_physics_shape(${world}, ${shape})`,
+        synchronous: true,
+    },
+    setPhysicsBodyLinearVelocity: physicsBodyVelocitySetter(false),
+    setPhysicsBodyAngularVelocity: physicsBodyVelocitySetter(true),
+    setPhysicsBodyTransform: {
+        features: [],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-body"),
+            { kind: "vec3", precision: "double" },
+            {
+                kind: "bag",
+                spell: (rotation) =>
+                    physicsQuaternionCpp(rotation, "A body transform's rotation"),
+            },
+        ],
+        required: 4,
+        spell: (_engine, [world, body, position, rotation]) =>
+            `bbl::upstream::set_physics_body_transform(${world}, ${body}, ${position}, ${rotation})`,
+        synchronous: true,
+    },
+    /** A child shape placed in its container by optional translation, rotation and scale. */
+    addPhysicsShapeChild: {
+        features: ["physics:container"],
+        parameters: [
+            handle("physics-world"),
+            handle("physics-shape"),
+            handle("physics-shape"),
+            {
+                kind: "bag",
+                spell: (translation) =>
+                    nullablePhysicsFieldCpp(translation, "vec3", "A child's translation"),
+            },
+            {
+                kind: "bag",
+                spell: (rotation) =>
+                    nullablePhysicsQuaternionCpp(rotation, "A child's rotation"),
+            },
+            {
+                kind: "bag",
+                spell: (scale) =>
+                    nullablePhysicsFieldCpp(scale, "vec3", "A child's scale"),
+            },
+        ],
+        required: 3,
+        spell: (_engine, [world, container, child, translation, rotation, scale]) =>
+            `bbl::upstream::add_physics_shape_child(${world}, ${container}, ${child}, ${translation ?? nullablePhysicsLaneCpp("vec3", undefined)}, ${rotation ?? "bbl::js::Nullable<bbl::Vec4d>{}"}, ${scale ?? nullablePhysicsLaneCpp("vec3", undefined)})`,
         synchronous: true,
     },
     setPhysicsBodyMass: {
