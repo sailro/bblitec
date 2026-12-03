@@ -87,6 +87,7 @@ import {
     soundSourceCpp,
 } from "./compiler/intrinsics/audio.js";
 import { SSAO_CALLS } from "./compiler/intrinsics/ssao-options.js";
+import { inertPinnedExports } from "./compiler/native-inert-calls.js";
 import { EXTERNAL_TEXTURE } from "./compiler/intrinsics/external-texture.js";
 import { COMPUTE_UNIFORM_ARENA } from "./compiler/intrinsics/compute-uniform-arena.js";
 import { COMPUTE_BINDING_DECL } from "./compiler/intrinsics/compute-binding-decl.js";
@@ -1622,6 +1623,8 @@ export interface EngineOperation {
     readonly audioLibraryRoot?: true;
     /** Whether generation consumes a call whole (a bake's build or step): it spells nothing. */
     readonly generation?: true;
+    /** Whether the call's only effect is one the native realm does not represent (`inertPinnedExports`): it spells nothing. */
+    readonly inert?: true;
     /** The scene mesh profile a call records (`SceneManifest.recordSceneMesh`). */
     readonly sceneMesh?: string;
     /** The vertex streams that profile records, for a mesh made from data. */
@@ -9428,6 +9431,75 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
+     * src/mesh/hierarchy-instance-pool.ts's pool over a cloned imported
+     * root's hierarchy (the entry compiler's
+     * `compileCreateHierarchyInstancePool`): the clone's container, which
+     * native checks at run time; the engine reach proves the clone. The pin
+     * links the hierarchy before it snapshots mesh worlds; native loading
+     * flattened it, and the scene core owns the matrix helpers.
+     */
+    createHierarchyInstancePool: {
+        features: [
+            "mesh:thin-instances",
+            "mesh:thin-instances-dynamic",
+            "mesh:parenting",
+        ],
+        parameters: [handle("scene-node"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (engine, [root, capacity]) =>
+            `bbl::create_hierarchy_instance_pool(${engine}, bbl::cloned_asset_container(${root}), ${capacity})`,
+        result: "hierarchy-instance-pool",
+        synchronous: true,
+    },
+    /** A pool instance's matrix, added (its index answered) or replaced. */
+    addHierarchyInstance: {
+        features: [],
+        parameters: [
+            handle("hierarchy-instance-pool"),
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 2,
+        spell: (engine, [pool, matrix]) =>
+            `bbl::add_hierarchy_instance(${engine}, ${pool}, ${matrix})`,
+        primitive: "number",
+        synchronous: true,
+    },
+    setHierarchyInstanceMatrix: {
+        features: [],
+        parameters: [
+            handle("hierarchy-instance-pool"),
+            { kind: "number", precision: "double" },
+            { kind: "typed-array", element: "f32" },
+        ],
+        required: 3,
+        spell: (engine, [pool, index, matrix]) =>
+            `bbl::set_hierarchy_instance_matrix(${engine}, ${pool}, ${index}, ${matrix})`,
+        synchronous: true,
+    },
+    /** A pool's visible count, or one instance removed. */
+    setHierarchyInstanceCount: {
+        features: [],
+        parameters: [
+            handle("hierarchy-instance-pool"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [pool, count]) =>
+            `bbl::set_hierarchy_instance_count(${engine}, ${pool}, ${count})`,
+        synchronous: true,
+    },
+    removeHierarchyInstance: {
+        features: [],
+        parameters: [
+            handle("hierarchy-instance-pool"),
+            { kind: "number", precision: "double" },
+        ],
+        required: 2,
+        spell: (engine, [pool, index]) =>
+            `bbl::remove_hierarchy_instance(${engine}, ${pool}, ${index})`,
+        synchronous: true,
+    },
+    /**
      * src/scene/set-environment-rotation.ts's Y rotation, which native
      * carries in its scene's EnvironmentState: the shared scene block and
      * the composed IBL shader consume it (`ENVIRONMENT_ROTATION`).
@@ -11614,6 +11686,17 @@ export const MESH_ATTRIBUTE_UPDATES = {
 
 const operationsByName: ReadonlyMap<string, EngineOperation> = new Map([
     ...Object.entries(ENGINE_OPERATIONS),
+    ...[...inertPinnedExports].map((name): [string, EngineOperation] => [
+        name,
+        {
+            features: [],
+            inert: true,
+            parameters: [{ kind: "absorbed" }],
+            required: 1,
+            spell: () => "",
+            synchronous: true,
+        },
+    ]),
     ...MESH_ATTRIBUTE_UPDATES.operations.map(
         ([name, attribute]): [string, EngineOperation] => [
             name,

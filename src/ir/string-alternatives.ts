@@ -50,10 +50,30 @@ export function stringAlternatives(
     const setAdds = new Map<IrLocal, IrExpression[]>();
     const setReads = new Map<IrLocal, number>();
     const setUses = new Set<IrExpression>();
+    // A local's reads that leave the array it holds as it is: an element
+    // read, its `length`, a `join` of it.
+    const listReads = new Map<IrLocal, number>();
+    const readsList = (holder: IrExpression | undefined): void => {
+        const read = holder && unview(holder);
+        if (read?.kind === "local")
+            listReads.set(read.local, (listReads.get(read.local) ?? 0) + 1);
+    };
     for (const fn of program.functions)
         walkFunction(
             fn,
             (expression) => {
+                if (expression.kind === "element") readsList(expression.object);
+                if (
+                    expression.kind === "property" &&
+                    expression.name === "length"
+                )
+                    readsList(expression.object);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Array.prototype.join"
+                )
+                    readsList(expression.callee.receiver);
                 if (
                     expression.kind === "assign" &&
                     expression.target.kind === "local"
@@ -241,6 +261,41 @@ export function stringAlternatives(
                     strings(value.then, bound),
                     strings(value.otherwise, bound),
                 ]);
+            // An element of the array a local holds, every read of which
+            // leaves it as it is (`listReads`): each string its literal, or
+            // the callback mapping a list to it, may make.
+            case "element": {
+                const holder = unview(value.object);
+                const local = holder.kind === "local" ? holder.local : undefined;
+                const [made, ...others] =
+                    (local && writes.get(local)) ?? [];
+                if (
+                    !local ||
+                    local.reassigned ||
+                    !made ||
+                    others.length > 0 ||
+                    listReads.get(local) !== setReads.get(local)
+                )
+                    return undefined;
+                const list = unview(made);
+                if (list.kind === "array") return listStrings(list, bound);
+                const callback =
+                    list.kind === "call" &&
+                    list.callee.kind === "intrinsic" &&
+                    list.callee.name === "Array.prototype.map" &&
+                    list.arguments.length === 1
+                        ? unview(list.arguments[0]!.value)
+                        : undefined;
+                const [returned, ...rest] =
+                    callback?.kind === "closure"
+                        ? callback.function.body.statements
+                        : [];
+                return returned?.kind === "return" &&
+                    returned.value &&
+                    rest.length === 0
+                    ? strings(returned.value, bound)
+                    : undefined;
+            }
             // A field of each record literal the object may be.
             case "property": {
                 // A field no store writes is the literal's wherever its
@@ -354,6 +409,23 @@ export function stringAlternatives(
         }
         if (value.kind === "local") {
             const local = value.local;
+            // A callback's element: each record literal of the array
+            // literal it walks.
+            const list = callbackLists.get(local);
+            if (list) {
+                const walked = literalOf(list);
+                const each =
+                    walked?.kind === "array" &&
+                    !walked.elements.some((element) => element.spread)
+                        ? walked.elements.map((element) =>
+                              literalOf(element.value),
+                          )
+                        : [];
+                return each.length > 0 &&
+                    each.every((record) => record?.kind === "object")
+                    ? (each as RecordLiteral[])
+                    : undefined;
+            }
             const passed = parameters.has(local) ? passedArguments(local) : [];
             const written = writes.has(local) ? writes.get(local) : [];
             if (

@@ -1784,6 +1784,9 @@ function compileInvalidateRenderBundles(
     };
 }
 
+export const HIERARCHY_POOL_ROOT_REFUSAL =
+    "createHierarchyInstancePool currently lowers a cloned imported glTF root hierarchy.";
+
 function compileCreateHierarchyInstancePool(
     context: MeshIntrinsicContext,
     call: ts.CallExpression,
@@ -1796,10 +1799,7 @@ function compileCreateHierarchyInstancePool(
             ? root.cpp
             : root.kind === "scene-node" && root.sceneNodeClone
               ? `bbl::cloned_asset_container(${root.cpp})`
-              : context.fail(
-                    argumentAt(call, 0),
-                    "createHierarchyInstancePool currently lowers a cloned imported glTF root hierarchy.",
-                );
+              : context.fail(argumentAt(call, 0), HIERARCHY_POOL_ROOT_REFUSAL);
     context.assetRegistry.assertAssetRootWritable(root, call);
     const capacity = context.compileNumber(argumentAt(call, 1), "double");
     const engine = context.requireEngine(root, call);

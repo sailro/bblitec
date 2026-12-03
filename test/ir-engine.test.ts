@@ -8716,6 +8716,59 @@ main().catch(console.error);
     buildIrNative(t, "sprite-pick-chain", cpp, manifest.features);
 });
 
+test("pools a cloned glTF root's hierarchy, pins textures inertly, and loads a mapped URL list's element", (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "bblite-ir-pool-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    writeFileSync(
+        join(directory, "ship.glb"),
+        buildGlb({
+            asset: { version: "2.0" },
+            scene: 0,
+            scenes: [{ nodes: [0] }],
+            nodes: [{ name: "ship", children: [1] }, { name: "hull" }],
+        }),
+    );
+    const { cpp, manifest } = compileIrSource(
+        `import { acquireTexture, addHierarchyInstance, addToScene, cloneTransformNode, createArcRotateCamera, createEngine, createHierarchyInstancePool, createSceneContext, loadGltf, loadTexture2D, registerScene, releaseTexture, setHierarchyInstanceCount, setHierarchyInstanceMatrix, startEngine } from "babylon-lite";
+import type { SceneNode } from "babylon-lite";
+const SHEETS = [{ file: "a.png" }, { file: "b.png" }] as const;
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const result = await loadGltf(engine, "ship.glb");
+    const root = cloneTransformNode(result.entities[0] as SceneNode);
+    const pool = createHierarchyInstancePool(root, 4);
+    const matrix = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const index = addHierarchyInstance(pool, matrix);
+    setHierarchyInstanceMatrix(pool, index, matrix);
+    setHierarchyInstanceCount(pool, pool.meshes.length > 0 ? 1 : 0);
+    addToScene(scene, root);
+    const urls = SHEETS.map((sheet) => \`https://example.com/\${sheet.file}\`);
+    for (let i = 0; i < SHEETS.length; i++) {
+        const texture = await loadTexture2D(engine, urls[i]!);
+        acquireTexture(texture);
+        releaseTexture(texture);
+    }
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        {
+            fileName: join(directory, "main.ts"),
+            readAssetBytes: readAssetBytesSync,
+        },
+    );
+    assert.match(
+        cpp,
+        /bbl::create_hierarchy_instance_pool\([^;]*bbl::cloned_asset_container\(/,
+    );
+    assert.match(cpp, /bbl::set_hierarchy_instance_matrix\(/);
+    assert.doesNotMatch(cpp, /acquire|release_texture/);
+    buildIrNative(t, "hierarchy-instance-pool", cpp, manifest.features);
+});
+
 test("writes a sprite layer's view zoom and position lanes", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine } from "babylon-lite";
@@ -16929,6 +16982,7 @@ async function main(): Promise<void> {
     setComputeUniformU32(writer, "count", 3);
     const samples = buffer(engine, new Float32Array([0.5, 1]), { label: "samples" });
     const scratch = buffer(engine, 4 * 4, { label: "scratch", writable: true });
+    const bytes = createStorageBuffer(engine, new Uint8Array(16), "bytes");
     const fill = own.shader({ name: "fill", computeSource: FILL_WGSL, bindings: [computeStorageTextureViewBinding("outputTex", { group: 0, binding: 0, format: "rgba16float", access: "write-only", viewDimension: "2d" }), computeUniformBufferBinding("params", { group: 0, binding: 1, dynamicOffset: true, minBindingSize: layout.byteLength }), computeStorageBufferBinding("samples", { group: 0, binding: 2 })] });
     const copyShader = copyShaderOf(own);
     await prepareComputeShader(fill);
@@ -16947,6 +17001,7 @@ async function main(): Promise<void> {
     await startEngine(engine);
     await waitForGpuIdle(engine);
     void scratch;
+    void bytes;
     canvas.dataset.ready = "true";
 }
 main().catch(console.error);
@@ -17018,6 +17073,8 @@ test("reaches the compute family, each resource the kind its types prove, throug
     assert.match(cpp, /if \(compute_options\.source == "@group\(0\) @binding\(0\) var (outputTex|inputTex)/);
     // A byte length or a Float32Array, selected among those alone.
     assert.match(cpp, /compute_source\.is<double>\(\) \? bbl::storage_buffer_source\(bbl::ir::to_number\(compute_source\)\) : bbl::storage_buffer_source\(bbl::ir::typed_array_of<float>/);
+    // A byte view, its label a string.
+    assert.match(cpp, /bbl::ir::typed_array_of<std::uint8_t>\(compute_source, [^\n]*compute_options\.label = bbl::ir::to_string\(bbl::ir::box\(std::string\("bytes"\)\)\)/);
     // Each resource read as the kind its type proves: no run-time kind dispatch.
     assert.match(cpp, /bbl::ComputeBufferRange\{bbl::compute_buffer_reference\(bbl::ir::unbox_engine<std::shared_ptr<bbl::UniformBuffer>>/);
     assert.match(cpp, /bbl::ir::unbox_engine<std::shared_ptr<bbl::ComputeTextureResource>>/);

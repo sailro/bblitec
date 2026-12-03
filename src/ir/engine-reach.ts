@@ -368,6 +368,7 @@ import type { BakedTextureCalls } from "./browser-textures.js";
 import type { BakedReadbacks } from "./canvas-readbacks.js";
 import { functionCppName, STORED_ENGINE_CPP } from "./emit-cpp.js";
 import { resizeEngineCpp } from "../compiler/intrinsics/engine.js";
+import { HIERARCHY_POOL_ROOT_REFUSAL } from "../compiler/intrinsics/mesh.js";
 import { domViewOf } from "./emit-dom.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "../compiler/ui-operations.js";
 import {
@@ -1031,6 +1032,8 @@ type Reached =
     | { readonly kind: "engine" }
     /** An additional surface (`createSurface`), whose scenes sample at its own count. */
     | { readonly kind: "surface" }
+    /** A scene node `cloneTransformNode` made. */
+    | { readonly kind: "node-clone" }
     /** A custom-shader descriptor of its family (`spriteCustomShaderProgram`). */
     | {
           readonly kind: "sprite-custom-shader";
@@ -2353,7 +2356,7 @@ function reachOnce(
      * passed (each path may pass other literals), which its spelling reads.
      */
     const computeShaderSites = new Map<IrExpression, { readonly keys: readonly string[]; readonly programs: ComputeProgram[] }>();
-    const storageBufferSites = new Map<IrExpression, { readonly kinds: Set<"number" | TypedArrayElement>; readonly optionKeys: Set<string> }>();
+    const storageBufferSites = new Map<IrExpression, { readonly kinds: Set<StorageDataKind>; readonly optionKeys: Set<string> }>();
     const bindingSetSites = new Map<IrExpression, { readonly shapes: Map<string, ComputeBindingResource[]>; readonly partial: Set<string>; literals: number }>();
     const storageTextureSites = new Map<IrExpression, { readonly keys: Set<string>; readonly samplerKeys: Set<string> }>();
     /**
@@ -4663,8 +4666,9 @@ function reachOnce(
                 ]),
             );
         reachCallbacks(name, call, reached);
-        // A step generation consumes whole spells nothing at run time.
-        if (reached.generation) generated.add(call);
+        // A step generation consumes whole, or an inert call, spells
+        // nothing at run time.
+        if (reached.generation || reached.inert) generated.add(call);
         // A height map's packaged texture, which the ground displaces by.
         if (name === "createGroundFromHeightMap") {
             const { value, url } = knownString(call, 1, name);
@@ -4725,6 +4729,15 @@ function reachOnce(
         switch (name) {
             case "createSurface":
                 return { kind: "surface" };
+            case "cloneTransformNode":
+                return { kind: "node-clone" };
+            // A pool over a node clone's hierarchy; its meshes the pool's,
+            // which generation does not know (`recordThinInstanceMesh`).
+            case "createHierarchyInstancePool":
+                if (args[0]?.kind !== "node-clone")
+                    return refuse(call.node, HIERARCHY_POOL_ROOT_REFUSAL);
+                sceneManifest.recordThinInstanceMesh(undefined);
+                return undefined;
             case "createFrameGraphContext":
                 return { kind: "frame-graph-context" };
             case "createMorphTargets":
@@ -5405,7 +5418,7 @@ function reachOnce(
                 const source = argument(call, 1);
                 // Each walk of the call adds the kinds its path passes.
                 const site = storageBufferSites.get(call) ?? {
-                    kinds: new Set<"number" | TypedArrayElement>(),
+                    kinds: new Set<StorageDataKind>(),
                     optionKeys: new Set<string>(),
                 };
                 storageBufferSites.set(call, site);
@@ -5414,12 +5427,16 @@ function reachOnce(
                     storageDataKinds(
                         source,
                         kinds,
-                        "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array or Uint16Array here.",
+                        "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array, Uint16Array or Uint8Array here.",
                     );
                 if (!source || kinds.size === 0)
                     return refuse(call.node, "createStorageBuffer takes its source.");
+                // Its options: none, a label, or records of options.
                 const options = argument(call, 2);
-                const literals = options && possibleObjectFields(options);
+                const label =
+                    options !== undefined && holdsOnly(options.type, ["string"]);
+                const literals =
+                    options && !label ? possibleObjectFields(options) : [];
                 if (!literals)
                     return refuse(
                         call.node,
@@ -5441,7 +5458,7 @@ function reachOnce(
                     }
                 const sourceCpp = (value: string): string => {
                     const typed = [...kinds].filter(
-                        (kind): kind is TypedArrayElement => kind !== "number",
+                        (kind): kind is StorageElement => kind !== "number",
                     );
                     const array = typed.length
                         ? `bbl::storage_buffer_source(${typedArrayOfCpp(typed, value, "createStorageBuffer's source")})`
@@ -5455,7 +5472,9 @@ function reachOnce(
                           : array;
                 };
                 const optionsCpp = (value: string): string =>
-                    `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
+                    label
+                        ? `[&] { bbl::StorageBufferOptions compute_options; compute_options.label = bbl::ir::to_string(${value}); return compute_options; }()`
+                        : `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
                         ...optionKeys,
                     ]
                         .map(
@@ -5471,7 +5490,9 @@ function reachOnce(
                     return COMPUTE_STORAGE_BUFFER.createCpp(
                         `bbl::pal::owned_engine(${at(0).cpp})`,
                         `[&](const bbl::ir::Value& compute_source) { return ${sourceCpp("compute_source")}; }(${boxed(1)})`,
-                        optionsCpp(boxed(2)),
+                        options
+                            ? optionsCpp(boxed(2))
+                            : "bbl::StorageBufferOptions{}",
                     );
                 });
                 return undefined;
@@ -5497,12 +5518,12 @@ function reachOnce(
             // update at run time as that one.
             case "updateStorageBuffer": {
                 const data = argument(call, 2);
-                const kinds = new Set<"number" | TypedArrayElement>();
+                const kinds = new Set<StorageDataKind>();
                 const refusal =
-                    "updateStorageBuffer's data is a Float32Array, Uint32Array or Uint16Array here.";
+                    "updateStorageBuffer's data is a Float32Array, Uint32Array, Uint16Array or Uint8Array here.";
                 if (data) storageDataKinds(data, kinds, refusal);
                 const typed = [...kinds].filter(
-                    (kind): kind is TypedArrayElement => kind !== "number",
+                    (kind): kind is StorageElement => kind !== "number",
                 );
                 if (!data || kinds.has("number") || typed.length === 0)
                     return refuse(data?.node ?? call.node, refusal);
@@ -18510,6 +18531,10 @@ function objectUrlTextureLoadCpp(load: string): string {
     return `bbl::ir::texture_promise(bbl::pal::rejecting_load([&] { return ${load}; }))`;
 }
 
+/** A storage buffer's data element: an engine operation's, or a byte view's. */
+type StorageElement = TypedArrayElement | "u8";
+type StorageDataKind = "number" | StorageElement;
+
 /**
  * The kinds the types of a storage buffer's data prove (`createStorageBuffer`'s
  * source, `updateStorageBuffer`'s data), added to `kinds`: each possible
@@ -18518,12 +18543,14 @@ function objectUrlTextureLoadCpp(load: string): string {
  */
 function storageDataKinds(
     data: IrExpression,
-    kinds: Set<"number" | TypedArrayElement>,
+    kinds: Set<StorageDataKind>,
     refusal: string,
 ): void {
     for (const each of possibleExpressions(data) ?? [])
         for (const member of unionMembers(each.type)) {
-            const element = typedArrayElementNamed(member.symbol?.getName());
+            const name = member.symbol?.getName();
+            const element =
+                name === "Uint8Array" ? "u8" : typedArrayElementNamed(name);
             if (holdsOnly(member, ["number"])) kinds.add("number");
             else if (element) kinds.add(element);
             else refuse(each.node, refusal);
@@ -18532,11 +18559,11 @@ function storageDataKinds(
 
 /** A value read at run time as a typed array of one of `kinds` (`bbl::ir::typed_array_of`), `what` naming it in its TypeError. */
 function typedArrayOfCpp(
-    kinds: readonly TypedArrayElement[],
+    kinds: readonly StorageElement[],
     value: string,
     what: string,
 ): string {
-    return `bbl::ir::typed_array_of<${kinds.map((kind) => TYPED_ARRAY_ELEMENTS[kind].cpp).join(", ")}>(${value}, ${stringLiteral(what)})`;
+    return `bbl::ir::typed_array_of<${kinds.map((kind) => (kind === "u8" ? "std::uint8_t" : TYPED_ARRAY_ELEMENTS[kind].cpp)).join(", ")}>(${value}, ${stringLiteral(what)})`;
 }
 
 function spelledOperand(
@@ -19297,15 +19324,16 @@ function environmentOptions(
  */
 function recordsNothingPerCall(operation: EngineOperation): boolean {
     return (
-        !operation.ordered &&
-        operation.sceneMesh === undefined &&
-        operation.material === undefined &&
-        operation.lightKind === undefined &&
-        !operation.parameters.some(
-            (parameter) =>
-                (parameter.kind === "prepared" && !parameter.anywhere) ||
-                parameter.kind === "absorbed",
-        )
+        operation.inert === true ||
+        (!operation.ordered &&
+            operation.sceneMesh === undefined &&
+            operation.material === undefined &&
+            operation.lightKind === undefined &&
+            !operation.parameters.some(
+                (parameter) =>
+                    (parameter.kind === "prepared" && !parameter.anywhere) ||
+                    parameter.kind === "absorbed",
+            ))
     );
 }
 
