@@ -122,7 +122,7 @@ test("node children preserve interleaved live order and concrete clone identity"
 namespace bbl {
 MeshHandle clone_mesh_node(Engine&,MeshHandle source) {return MeshHandle{source.value+10};}
 AssetHandle clone_asset_root(Engine&,AssetHandle source) {return AssetHandle{source.value+20};}
-${sceneNodeTraversalSource(new LoweringContext())}
+${sceneNodeTraversalSource(new LoweringContext(), { transformNodes: false, parenting: false })}
 }
 int main(){
     using namespace bbl;

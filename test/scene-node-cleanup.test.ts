@@ -72,7 +72,7 @@ void remove_from_scene(Scene& scene,MeshHandle mesh){
 }
 MeshHandle clone_mesh_node(Engine&,MeshHandle mesh){return mesh;}
 AssetHandle clone_asset_root(Engine&,AssetHandle asset){return asset;}
-${sceneNodeTraversalSource(new LoweringContext())}
+${sceneNodeTraversalSource(new LoweringContext(), { transformNodes: false, parenting: false })}
 ${lowerSceneNodeRemoval(new LoweringContext())}
 }
 int main(){
@@ -170,7 +170,7 @@ ${cppFunction(factories, "void set_thin_instance_count(")}
 MeshHandle clone_mesh_node(Engine&,MeshHandle mesh){return mesh;}
 AssetHandle clone_asset_root(Engine&,AssetHandle asset){return asset;}
 ${cppFunction(factories, "ThinInstanceMatrices thin_instance_matrices(const std::shared_ptr<ThinInstancePoolData>&")}
-${sceneNodeTraversalSource(new LoweringContext())}
+${sceneNodeTraversalSource(new LoweringContext(), { transformNodes: false, parenting: false })}
 }
 `,
     );

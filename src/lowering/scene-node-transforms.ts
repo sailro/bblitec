@@ -134,8 +134,59 @@ js::Array<MeshHandle> container_meshes(Engine& engine, const js::Array<SceneNode
 `;
 }
 
+/**
+ * `child.parent = parent` over the SceneNode union for a link no import
+ * made: the concrete setter of each pair of kinds the scene generates
+ * (`set_mesh_transform_parent` with the transform-node factories, its
+ * mesh overload with mesh parenting, `set_transform_node_parent`).
+ */
+function ownParentLink(writers: {
+    transformNodes: boolean;
+    parenting: boolean;
+}): string {
+    const arms: (readonly [child: string, parent: string, writer: string])[] = [
+        ...(writers.transformNodes
+            ? ([
+                  [
+                      "MeshHandle",
+                      "TransformNodeHandle",
+                      "set_mesh_transform_parent",
+                  ],
+                  [
+                      "TransformNodeHandle",
+                      "TransformNodeHandle",
+                      "set_transform_node_parent",
+                  ],
+              ] as const)
+            : []),
+        ...(writers.parenting
+            ? ([
+                  ["MeshHandle", "MeshHandle", "set_mesh_transform_parent"],
+              ] as const)
+            : []),
+    ];
+    const unsupported =
+        'throw std::runtime_error("A SceneNode parent other than an imported node\'s own is not lowered natively.");';
+    if (arms.length === 0) return unsupported;
+    return `std::visit([&](const auto& concrete_child, const auto& concrete_parent) {
+            using Child = std::decay_t<decltype(concrete_child)>;
+            using Parent = std::decay_t<decltype(concrete_parent)>;
+            ${arms
+                .map(
+                    ([child, parent, writer]) =>
+                        `if constexpr (std::is_same_v<Child, ${child}> && std::is_same_v<Parent, ${parent}>) ${writer}(engine, concrete_child, concrete_parent);`,
+                )
+                .join("\n            else ")}
+            else ${unsupported}
+        }, child, parent);
+        return;`;
+}
+
 /** Concrete handle transport for a retained SceneNode hierarchy. */
-export function sceneNodeTraversalSource(context: LoweringContext): string {
+export function sceneNodeTraversalSource(
+    context: LoweringContext,
+    writers: { transformNodes: boolean; parenting: boolean },
+): string {
     return `${containerMeshesSource(context)}
 MeshVisibility& scene_node_visibility(Engine& engine, const SceneNodeHandle& node) {
     return std::visit([&](const auto& concrete) -> MeshVisibility& {
@@ -189,9 +240,9 @@ void set_scene_node_parent(Engine& engine, const SceneNodeHandle& child, const S
                 imported = true;
                 break;
             }
-    if (!imported)
-        throw std::runtime_error(
-            "A SceneNode parent other than an imported node's own is not lowered natively.");
+    if (!imported) {
+        ${ownParentLink(writers)}
+    }
     AssetRecord& asset = engine.assets[owner.value];
     if (*linked || asset.hierarchy_linked) return;
     *linked = true;

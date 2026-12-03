@@ -656,6 +656,9 @@ export function propertyAnimationClip(
     }
     const targets = new EmissionSet<PropertyAnimationTargetKind>();
     const paths: string[] = [];
+    // Each track's last key time, of which the clip's duration is the
+    // greatest (`createPropertyAnimationClip`, its Float32Array inputs).
+    const lastTimes: string[] = [];
     const compiledTracks = tracks.map((track) => {
         const easing = track.field("easing");
         if (easing)
@@ -733,6 +736,8 @@ export function propertyAnimationClip(
             const seconds = time
                 ? time.number("float")
                 : `static_cast<float>(${frame!.number("double")} / ${trackFrameRate})`;
+            if (key === keys.at(-1))
+                lastTimes.push(`static_cast<double>(${seconds})`);
             return propertyAnimationKeyCpp(
                 seconds,
                 propertyAnimationKeyValue(value.resolved(), binding.stride),
@@ -750,7 +755,7 @@ export function propertyAnimationClip(
             frameRate,
         ),
         frameRate,
-        duration: "0.0f",
+        duration: `std::max<double>({${lastTimes.join(", ")}})`,
         // A plain object may have scalar fields named by several native
         // lanes. Such clips require object binding at group construction.
         target: targets.size === 1 ? [...targets][0]! : "record",
