@@ -4664,6 +4664,24 @@ export function meshBoundOverrideCpp(
     ];
 }
 
+/**
+ * A mesh's `boundMin` or `boundMax` store of an array scene code may
+ * still write (`meshBoundSide`): the record's live source of that side,
+ * `source` a callable returning the array's lanes as a `bbl::Vec3`.
+ */
+export function meshBoundSourceCpp(
+    engine: string,
+    mesh: string,
+    side: "min" | "max",
+    source: string,
+): readonly [string, string] {
+    const record = recordAt(`${engine}.meshes`, mesh);
+    return [
+        `${record}.bounds_${side}_source = ${source};`,
+        `${record}.has_bounds_${side}_override = true;`,
+    ];
+}
+
 function emitBoundMinAssignment(
     context: AssignmentContext,
     state: TargetPropertyAssignment,

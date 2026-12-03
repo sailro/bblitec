@@ -1110,6 +1110,11 @@ type Reached =
      * binds is every one of them in turn (`whole`, `assetWholeMeshList`).
      */
     | { readonly kind: "runtime-meshes"; readonly walk?: AssetMeshWalk }
+    /**
+     * A pool over a node clone's hierarchy (`createHierarchyInstancePool`):
+     * its meshes, a loaded hierarchy's, are `runtime-meshes`.
+     */
+    | { readonly kind: "hierarchy-pool" }
     | {
           readonly kind: "runtime-mesh";
           readonly walk?: AssetMeshWalk;
@@ -5446,7 +5451,7 @@ function reachOnce(
                 if (args[0]?.kind !== "node-clone")
                     return refuse(call.node, HIERARCHY_POOL_ROOT_REFUSAL);
                 sceneManifest.recordThinInstanceMesh(undefined);
-                return undefined;
+                return { kind: "hierarchy-pool" };
             case "createFrameGraphContext":
                 return { kind: "frame-graph-context" };
             case "createMorphTargets":
@@ -12232,7 +12237,11 @@ function reachOnce(
                                         ? name === FRAME_GRAPH_CONTEXT.graph
                                             ? owner
                                             : undefined
-                                        : owner?.kind !== "scene"
+                                        : owner?.kind === "hierarchy-pool"
+                                          ? name === "meshes"
+                                              ? { kind: "runtime-meshes" }
+                                              : undefined
+                                          : owner?.kind !== "scene"
                                           ? undefined
                                           : name === "camera"
                                             ? owner.camera
@@ -16414,16 +16423,19 @@ function reachOnce(
         if (read.kind === "property") {
             const field = member(runtimeValue(read.object), read.name);
             if (field) return field;
-            // A field of the object literal a program function returns
-            // last (`const { sun } = createWorldLights()`), as its return
-            // holds it.
+            // A field of an object literal the object holds, or a program
+            // function returns last (`const { sun } = createWorldLights()`),
+            // as its return holds it.
             const returned = heldValue(read.object);
             const called = programCallee(returned);
             const last =
                 called && !called.async && !called.generator
                     ? returnedLast(called)
                     : undefined;
-            const value = last && objectField(last.returned, read.name);
+            const value = objectField(
+                last ? last.returned : returned,
+                read.name,
+            );
             return value && runtimeValue(value);
         }
         if (read.kind === "element")
@@ -18288,6 +18300,7 @@ const SITE_CONSTRUCTIONS: ReadonlySet<string> = new Set([
     "createBankedFreeCamera",
     "createUtilityLayer",
     "registerUtilityLayer",
+    "createHierarchyInstancePool",
     ...Object.keys(SHADOW_GENERATOR_FACTORIES),
 ]);
 

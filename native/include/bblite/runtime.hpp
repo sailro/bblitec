@@ -3123,6 +3123,10 @@ struct MeshRecord {
     bool has_bounds_max_override = false;
     Vec3 bounds_min_override{};
     Vec3 bounds_max_override{};
+    // A side scene code assigned an array it may still write: the pinned
+    // Mesh keeps that array, so the bound reads it live where it applies.
+    std::function<Vec3()> bounds_min_source{};
+    std::function<Vec3()> bounds_max_source{};
     /**
      * `IParentable.parent`: the node whose world matrix this mesh composes
      * under. Upstream any entity may parent to any other; the reached
@@ -3356,10 +3360,14 @@ inline bool has_instance_colors(const MeshRecord& mesh) {
 }
 
 inline void apply_mesh_bound_overrides(const MeshRecord& mesh, Vec3& minimum, Vec3& maximum) {
-    if (mesh.has_bounds_min_override) {
+    if (mesh.bounds_min_source) {
+        minimum = mesh.bounds_min_source();
+    } else if (mesh.has_bounds_min_override) {
         minimum = mesh.bounds_min_override;
     }
-    if (mesh.has_bounds_max_override) {
+    if (mesh.bounds_max_source) {
+        maximum = mesh.bounds_max_source();
+    } else if (mesh.has_bounds_max_override) {
         maximum = mesh.bounds_max_override;
     }
 }

@@ -104,6 +104,7 @@ import {
     lightVectorComponentCpp,
     meshBoundOverrideCpp,
     meshBoundSide,
+    meshBoundSourceCpp,
     materialColorArray,
     gltfGroupFieldStore,
     lightShadowGeneratorStoreCpp,
@@ -2210,30 +2211,43 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           : recordBoolean(value, name, node);
                 return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${stored};`;
             }
-            // A mesh's bound override: the pin keeps the array it is given,
-            // so only a fresh array literal or a value generation knows
-            // unchanged reads the same as the record's copy.
+            // A mesh's bound override: the pin keeps the array it is given.
+            // A fresh array literal or a value generation knows unchanged
+            // reads the same as the record's copy; another array is read
+            // live (`meshBoundSourceCpp`).
             const side =
                 object.handle === "mesh" ? meshBoundSide(name) : undefined;
             if (side) {
                 if (
                     unview(value.expression).kind !== "array" &&
                     !vectorLanes(generationValue(value.expression))
-                )
-                    return refuse(
-                        node,
-                        `A mesh's ${name} other than an array literal or a value generation knows is not spelled yet.`,
-                    );
-                return meshBoundOverrideCpp(
-                    options.engine,
-                    object.cpp,
-                    side,
-                    spellArgument(
-                        { kind: "vec3", precision: "float" },
-                        value,
-                        name,
+                ) {
+                    const array =
+                        value.boxed?.() ??
+                        refuse(
+                            node,
+                            `A mesh's ${name} held other than as an array is not spelled yet.`,
+                        );
+                    return meshBoundSourceCpp(
+                        options.engine,
+                        object.cpp,
+                        side,
+                        `[array = ${array}]() { const auto lanes = bbl::ir::tuple_numbers(array, 3); return bbl::Vec3{static_cast<float>(lanes[0]), static_cast<float>(lanes[1]), static_cast<float>(lanes[2])}; }`,
+                    ).join(" ");
+                }
+                return [
+                    ...meshBoundOverrideCpp(
+                        options.engine,
+                        object.cpp,
+                        side,
+                        spellArgument(
+                            { kind: "vec3", precision: "float" },
+                            value,
+                            name,
+                        ),
                     ),
-                ).join(" ");
+                    `${recordAt(`${options.engine}.meshes`, object.cpp)}.bounds_${side}_source = {};`,
+                ].join(" ");
             }
             // A mesh's render order (`meshRenderOrderStoreCpp`):
             // `undefined` stored is none.
