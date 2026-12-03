@@ -1783,9 +1783,7 @@ function pageElementId(expression: IrExpression): string | undefined {
         return undefined;
     const helper = programCallee(lookup);
     const returned = helper && returnedLast(helper);
-    const found = returned
-        ? heldValue(returned.returned)
-        : lookup;
+    const found = returned ? heldValue(returned.returned) : lookup;
     if (
         found.kind !== "call" ||
         found.callee.kind !== "intrinsic" ||
@@ -1802,9 +1800,7 @@ function pageElementId(expression: IrExpression): string | undefined {
               )
             : -1;
     const id = generationValue(
-        helper
-            ? (lookup.arguments[parameter]?.value ?? argument)
-            : argument,
+        helper ? (lookup.arguments[parameter]?.value ?? argument) : argument,
     );
     return typeof id === "string" && (!helper || parameter >= 0)
         ? id
@@ -1903,8 +1899,7 @@ function reachInnerMarkup(
                         pageElementId(expression.target.object) ?? "",
                     ) ?? "",
                 );
-            if (pageLink)
-                storeSpellings.set(expression, { kind: "link-href" });
+            if (pageLink) storeSpellings.set(expression, { kind: "link-href" });
             const owner = unview(expression.target.object);
             if (
                 pageLink ||
@@ -2340,7 +2335,10 @@ function reachOnce(
             columnBuffer?.kind === "particle-buffer" &&
             !sceneManifest.reachedNodeParticles.sets[columnBuffer.set]?.native
         ) {
-            const owner = { set: columnBuffer.set, system: columnBuffer.system };
+            const owner = {
+                set: columnBuffer.set,
+                system: columnBuffer.system,
+            };
             observeFrozenParticleColumn(
                 particleBake,
                 owner,
@@ -2367,7 +2365,12 @@ function reachOnce(
             !sceneManifest.reachedNodeParticles.sets[counted.set]?.native
         ) {
             const owner = { set: counted.set, system: counted.system };
-            observeFrozenParticleCount(particleBake, owner, read.name, read.node);
+            observeFrozenParticleCount(
+                particleBake,
+                owner,
+                read.name,
+                read.node,
+            );
             runtimeConsumed.add(read.object);
             storeSpellings.set(read, {
                 kind: "particle-frozen-count",
@@ -2378,9 +2381,11 @@ function reachOnce(
         }
         if (read.name !== "alive") return false;
         const buffer = unview(read.object);
-        if (buffer.kind !== "property" || buffer.name !== "buffer") return false;
+        if (buffer.kind !== "property" || buffer.name !== "buffer")
+            return false;
         const system = unview(buffer.object);
-        if (system.kind !== "property" || system.name !== "system") return false;
+        if (system.kind !== "property" || system.name !== "system")
+            return false;
         const bridge = reachedOwner(system.object);
         if (bridge?.kind !== "particle-2d-bridge") return false;
         runtimeConsumed.add(read.object);
@@ -2415,10 +2420,32 @@ function reachOnce(
      * What every walk of a compute creation's call proves of what it is
      * passed (each path may pass other literals), which its spelling reads.
      */
-    const computeShaderSites = new Map<IrExpression, { readonly keys: readonly string[]; readonly programs: ComputeProgram[] }>();
-    const storageBufferSites = new Map<IrExpression, { readonly kinds: Set<StorageDataKind>; readonly optionKeys: Set<string> }>();
-    const bindingSetSites = new Map<IrExpression, { readonly shapes: Map<string, ComputeBindingResource[]>; readonly partial: Set<string>; literals: number }>();
-    const storageTextureSites = new Map<IrExpression, { readonly keys: Set<string>; readonly samplerKeys: Set<string> }>();
+    const computeShaderSites = new Map<
+        IrExpression,
+        {
+            readonly keys: readonly string[];
+            readonly programs: ComputeProgram[];
+        }
+    >();
+    const storageBufferSites = new Map<
+        IrExpression,
+        {
+            readonly kinds: Set<StorageDataKind>;
+            readonly optionKeys: Set<string>;
+        }
+    >();
+    const bindingSetSites = new Map<
+        IrExpression,
+        {
+            readonly shapes: Map<string, ComputeBindingResource[]>;
+            readonly partial: Set<string>;
+            literals: number;
+        }
+    >();
+    const storageTextureSites = new Map<
+        IrExpression,
+        { readonly keys: Set<string>; readonly samplerKeys: Set<string> }
+    >();
     /**
      * A compute creation's spelling, recorded at its call's first walk: it
      * reads what every walk adds to its site, so each path spells the same.
@@ -2601,12 +2628,10 @@ function reachOnce(
             (message) => refuse(index.node, message),
         );
         if (!store) return undefined;
-        const stores = store.names.map(
-            (name): KeyedStore => ({
-                ...value,
-                target: { kind: "property", object, name },
-            }),
-        );
+        const stores = store.names.map((name): KeyedStore => ({
+            ...value,
+            target: { kind: "property", object, name },
+        }));
         keyedStores.set(value, stores);
         return stores;
     };
@@ -2808,8 +2833,13 @@ function reachOnce(
         preparedCalls.set(call, (engine, [target, flag]) =>
             subtreeVisibleCpp(
                 engine,
-                (target?.handle ? target.cpp : target?.asHandle?.("scene-node")) ??
-                    refuse(call.node, "setSubtreeVisible takes a scene node here."),
+                (target?.handle
+                    ? target.cpp
+                    : target?.asHandle?.("scene-node")) ??
+                    refuse(
+                        call.node,
+                        "setSubtreeVisible takes a scene node here.",
+                    ),
                 flag?.cpp ?? "",
                 true,
             ),
@@ -3308,9 +3338,7 @@ function reachOnce(
      * (`geomTask.geometryDepthTexture`), recorded for emission to spell
      * there (`taskTextures`); undefined for another value.
      */
-    const taskTexture = (
-        value: IrExpression,
-    ): TaskTexture | undefined => {
+    const taskTexture = (value: IrExpression): TaskTexture | undefined => {
         const read = unview(value);
         const owner =
             read.kind === "property" ? runtimeValue(read.object) : undefined;
@@ -3644,7 +3672,11 @@ function reachOnce(
         for (const feature of frameGraphTaskFeatures(true))
             reachFeature(feature, call.node);
         reachFeature(SCREEN_SPACE_TASK.feature, call.node);
-        for (const texture of ["sourceTexture", "depthTexture", "targetTexture"]) {
+        for (const texture of [
+            "sourceTexture",
+            "depthTexture",
+            "targetTexture",
+        ]) {
             const value = objectField(options, texture);
             if (value) renderTargetSlot(value, `${name}'s ${texture}`);
         }
@@ -3855,7 +3887,10 @@ function reachOnce(
     ): ((engine: string, created: string) => string) => {
         const { list, held } = plugins;
         const array = unview(list);
-        if (array.kind !== "array" || array.elements.some((each) => each.spread))
+        if (
+            array.kind !== "array" ||
+            array.elements.some((each) => each.spread)
+        )
             return refuse(
                 list.node,
                 "createPbrMaterial's plugins are an array literal here.",
@@ -3870,7 +3905,10 @@ function reachOnce(
                     element.value.node,
                     "A plugin other than an object literal the program's values name is not reached yet.",
                 );
-            sites.set(unwrapExpression(element.value.node as ts.Expression), site);
+            sites.set(
+                unwrapExpression(element.value.node as ts.Expression),
+                site,
+            );
         }
         const folded = foldMaterialPluginList(
             materialPluginFold(checker, compilerProgram, list.node, sites),
@@ -3945,14 +3983,13 @@ function reachOnce(
             }).block({ statements: [statement] });
             return held;
         };
-        const touches = (
-            statement: IrStatement,
-            reads: boolean,
-        ): boolean => {
+        const touches = (statement: IrStatement, reads: boolean): boolean => {
             let touched = false;
             walker((value) => {
                 if (
-                    (reads && value.kind === "local" && value.local === local) ||
+                    (reads &&
+                        value.kind === "local" &&
+                        value.local === local) ||
                     ((value.kind === "assign" || value.kind === "update") &&
                         value.target.kind === "local" &&
                         value.target.local === local)
@@ -4055,7 +4092,10 @@ function reachOnce(
                 ? env.get(value.local)
                 : localDocument(value, env);
         if (value.kind === "await") return documentValue(value.value, env);
-        if (value.kind !== "call" || value.arguments.some((each) => each.spread))
+        if (
+            value.kind !== "call" ||
+            value.arguments.some((each) => each.spread)
+        )
             return generationValue(expression);
         const args = value.arguments.map((each) => each.value);
         const only = (): unknown =>
@@ -4074,7 +4114,10 @@ function reachOnce(
                     );
                     return candidate.output
                         ? new FetchedText(
-                              packagedBodyText(options, candidate.logicalSource),
+                              packagedBodyText(
+                                  options,
+                                  candidate.logicalSource,
+                              ),
                           )
                         : UNKNOWN_AT_GENERATION;
                 }
@@ -4156,7 +4199,9 @@ function reachOnce(
         const known = generationDocument(source);
         if (known !== UNKNOWN_AT_GENERATION) return known;
         const document = documentValue(source, new Map());
-        return document instanceof FetchedText ? UNKNOWN_AT_GENERATION : document;
+        return document instanceof FetchedText
+            ? UNKNOWN_AT_GENERATION
+            : document;
     };
 
     const nodeMaterialDocument = (
@@ -4698,8 +4743,7 @@ function reachOnce(
     const selectedUrls = (
         url: IrExpression | undefined,
     ): readonly string[] | undefined =>
-        url &&
-        typeof withoutPathValues(() => generationValue(url)) !== "string"
+        url && typeof withoutPathValues(() => generationValue(url)) !== "string"
             ? stringsOf(url)
             : undefined;
     /**
@@ -4715,9 +4759,7 @@ function reachOnce(
             generated === UNKNOWN_AT_GENERATION
                 ? closedCallValue(value, checker)
                 : generated;
-        return typeof built === "string"
-            ? packagedModuleUrl(built)
-            : generated;
+        return typeof built === "string" ? packagedModuleUrl(built) : generated;
     };
     const knownString = (call: IrExpression, index: number, name: string) => {
         const value = argument(call, index);
@@ -4774,7 +4816,8 @@ function reachOnce(
         (pools ??= program.functions.some((fn) => {
             let attaches = false;
             walkFunction(fn, (each) => {
-                if (engineCallName(each) === "setThinInstances") attaches = true;
+                if (engineCallName(each) === "setThinInstances")
+                    attaches = true;
             });
             return attaches;
         }));
@@ -4830,11 +4873,17 @@ function reachOnce(
             return Object.fromEntries(
                 [...fields].map(([key, field]) => [
                     key,
-                    localCubemapJson(field, environments, paths, [...path, key]),
+                    localCubemapJson(field, environments, paths, [
+                        ...path,
+                        key,
+                    ]),
                 ]),
             );
         const read = unview(value);
-        if (read.kind === "array" && read.elements.every((each) => !each.spread))
+        if (
+            read.kind === "array" &&
+            read.elements.every((each) => !each.spread)
+        )
             return read.elements.map((element, index) =>
                 localCubemapJson(element.value, environments, paths, [
                     ...path,
@@ -4880,7 +4929,10 @@ function reachOnce(
             const [set] = args;
             const enabled = argument(call, 1);
             const known = enabled && generationValue(enabled);
-            if (set?.kind !== "pbr-local-probe-set" || typeof known !== "boolean")
+            if (
+                set?.kind !== "pbr-local-probe-set" ||
+                typeof known !== "boolean"
+            )
                 return refuse(call.node, LOCAL_CUBEMAP.debug);
             // The set's packet carries its flag: a change packs it anew over
             // the set's environments, which this call does not name.
@@ -4944,7 +4996,11 @@ function reachOnce(
             environments: environments.map((environment) => environment.source),
         };
         for (const environment of environments) holdEnvironment(environment);
-        const packet = localCubemapPacket(assetRegistry, plan, failAt(call.node));
+        const packet = localCubemapPacket(
+            assetRegistry,
+            plan,
+            failAt(call.node),
+        );
         const spell = engineOperation(name)!.spell;
         preparedCalls.set(call, (engine, operands) => {
             const at = spelledOperand(call, name, operands);
@@ -5175,11 +5231,15 @@ function reachOnce(
         for (const feature of (propertyVariant ?? contextVariant)?.features ??
             reached.features)
             reachFeature(feature, call.node);
-        if (reached.audioLibraryRoot) sceneManifest.recordAudioLibraryRoot(name);
+        if (reached.audioLibraryRoot)
+            sceneManifest.recordAudioLibraryRoot(name);
         if (contextVariant)
             preparedCalls.set(call, (engine, [context, task]) =>
                 task?.handle === "task"
-                    ? contextVariant.spell(engine, [context?.cpp ?? "", task.cpp])
+                    ? contextVariant.spell(engine, [
+                          context?.cpp ?? "",
+                          task.cpp,
+                      ])
                     : refuse(
                           call.node,
                           `${name} adds a render task to a frame-graph context here.`,
@@ -5619,7 +5679,10 @@ function reachOnce(
             // scene-code PBR material's a copy of its record.
             case "createStandardNoColorMaterialView":
                 sceneManifest.recordSceneMaterialSlot();
-                return { kind: "material", value: { kind: "material", cpp: "" } };
+                return {
+                    kind: "material",
+                    value: { kind: "material", cpp: "" },
+                };
             case "createPbrNoColorMaterialView":
                 return {
                     kind: "material",
@@ -5689,11 +5752,15 @@ function reachOnce(
                 if (!options)
                     return refuse(call.node, `${name} takes its descriptor.`);
                 const descriptor = renderTargetDescriptor(options);
-                const surfaceSized = name === "createSurfaceRenderTargetTexture";
+                const surfaceSized =
+                    name === "createSurfaceRenderTargetTexture";
                 if (descriptor.surfaceSized !== surfaceSized)
                     refuse(
                         call.node,
-                        renderTargetTextureDimensionsRefusal(name, surfaceSized),
+                        renderTargetTextureDimensionsRefusal(
+                            name,
+                            surfaceSized,
+                        ),
                     );
                 // The depth provider: `withSampledDepthTexture`, or none.
                 const provider = argument(call, 2);
@@ -5707,13 +5774,19 @@ function reachOnce(
                     providerValue !== null &&
                     providerValue !== undefined
                 )
-                    refuse(provider.node, RENDER_TARGET_DEPTH_SAMPLING.provider);
+                    refuse(
+                        provider.node,
+                        RENDER_TARGET_DEPTH_SAMPLING.provider,
+                    );
                 if (
                     sampled &&
                     (!descriptor.signature.depthFormat ||
                         descriptor.signature.samples !== 1)
                 )
-                    refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.singleSample);
+                    refuse(
+                        call.node,
+                        RENDER_TARGET_DEPTH_SAMPLING.singleSample,
+                    );
                 if (!descriptor.signature.hasColor && !sampled)
                     refuse(call.node, RENDER_TARGET_DEPTH_SAMPLING.colorless);
                 prepared.set(
@@ -5761,7 +5834,8 @@ function reachOnce(
                         call.node,
                         "setShaderExternalTexture takes a shader material the engine reach knows and a name generation knows.",
                     );
-                if (started) return refuse(call.node, EXTERNAL_TEXTURE.lateBinding);
+                if (started)
+                    return refuse(call.node, EXTERNAL_TEXTURE.lateBinding);
                 const slot = shaderExternalTextureSlot(
                     sceneManifest,
                     variant,
@@ -5771,8 +5845,7 @@ function reachOnce(
                 );
                 const texture = argument(call, 2);
                 const unbound =
-                    texture !== undefined &&
-                    generationValue(texture) === null;
+                    texture !== undefined && generationValue(texture) === null;
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     return EXTERNAL_TEXTURE.bindCpp(
@@ -5789,64 +5862,114 @@ function reachOnce(
             // its sampling and sRGB generation knows, as the entry compiler's.
             case "createSpriteAtlasFromFrames": {
                 const options = argument(call, 2);
-                const known = (name: string): GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined => {
+                const known = (
+                    name: string,
+                ):
+                    | GenerationValue
+                    | typeof UNKNOWN_AT_GENERATION
+                    | undefined => {
                     const field = options && objectField(options, name);
                     return field ? generationValue(field) : undefined;
                 };
                 if (options && unview(options).kind !== "object")
-                    return refuse(options.node, "createSpriteAtlasFromFrames' options are an object literal here.");
+                    return refuse(
+                        options.node,
+                        "createSpriteAtlasFromFrames' options are an object literal here.",
+                    );
                 const sampling = known("sampling");
-                if (sampling !== undefined && sampling !== "nearest" && sampling !== "linear")
-                    return refuse(options!.node, SPRITE_ATLAS_FROM_FRAMES.refusals.sampling);
+                if (
+                    sampling !== undefined &&
+                    sampling !== "nearest" &&
+                    sampling !== "linear"
+                )
+                    return refuse(
+                        options!.node,
+                        SPRITE_ATLAS_FROM_FRAMES.refusals.sampling,
+                    );
                 const srgb = known("srgb");
                 if (srgb !== undefined && srgb !== false)
-                    return refuse(options!.node, SPRITE_ATLAS_FROM_FRAMES.refusals.srgb);
+                    return refuse(
+                        options!.node,
+                        SPRITE_ATLAS_FROM_FRAMES.refusals.srgb,
+                    );
                 preparedCalls.set(call, (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
-                    const field = (key: string) => (options ? at(2).field?.(key) : undefined);
+                    const field = (key: string) =>
+                        options ? at(2).field?.(key) : undefined;
                     const number = (key: string): string => {
                         const value = field(key);
                         return value
-                            ? (value.number?.() ?? value.fail(SPRITE_ATLAS_FROM_FRAMES.refusals.numeric(key)))
+                            ? (value.number?.() ??
+                                  value.fail(
+                                      SPRITE_ATLAS_FROM_FRAMES.refusals.numeric(
+                                          key,
+                                      ),
+                                  ))
                             : "std::nullopt";
                     };
                     const premultiplied = field("premultipliedAlpha");
                     const capacity = field("capacityPx")?.lanes?.(2);
-                    const list = at(1).boxed?.() ?? at(1).fail(SPRITE_ATLAS_FROM_FRAMES.refusals.sources);
-                    const read = (key: string) => `bbl::ir::get(source, ${stringLiteral(key)}, cache_${key})`;
+                    const list =
+                        at(1).boxed?.() ??
+                        at(1).fail(SPRITE_ATLAS_FROM_FRAMES.refusals.sources);
+                    const read = (key: string) =>
+                        `bbl::ir::get(source, ${stringLiteral(key)}, cache_${key})`;
                     const optionalNumber = (key: string) =>
                         `[](const bbl::ir::Value& value) { return value.is<bbl::ir::Undefined>() ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(value)}; }(${read(key)})`;
-                    const keys = ["pixels", "width", "height", "srcX", "srcY", "srcStrideBytes", "pivot"];
-                    return `[&]() { ${keys.map((key) => `static bbl::ir::PropertyCache cache_${key}; `).join("")}` +
+                    const keys = [
+                        "pixels",
+                        "width",
+                        "height",
+                        "srcX",
+                        "srcY",
+                        "srcStrideBytes",
+                        "pivot",
+                    ];
+                    return (
+                        `[&]() { ${keys.map((key) => `static bbl::ir::PropertyCache cache_${key}; `).join("")}` +
                         `const bbl::js::Array<bbl::ir::Value> sources = bbl::ir::array_of(${list}); ` +
                         `std::vector<bbl::js::U8Array> pixels; pixels.reserve(sources.size()); ` +
                         `for (const bbl::ir::Value& source : sources) pixels.push_back(bbl::ir::u8_array(${read("pixels")}, "createSpriteAtlasFromFrames")); ` +
                         `std::vector<bbl::SpriteAtlasFramePixelsView> frames; frames.reserve(sources.size()); ` +
                         `for (std::size_t index = 0; index < sources.size(); ++index) { const bbl::ir::Value& source = sources[index]; ` +
-                        `frames.push_back(${SPRITE_ATLAS_FROM_FRAMES.frameViewCpp({
-                            pixels: "&pixels[index]",
-                            width: `bbl::ir::to_number(${read("width")})`,
-                            height: `bbl::ir::to_number(${read("height")})`,
-                            srcX: optionalNumber("srcX"),
-                            srcY: optionalNumber("srcY"),
-                            srcStrideBytes: optionalNumber("srcStrideBytes"),
-                            pivot: `[](const bbl::ir::Value& pivot) { return pivot.is<bbl::ir::Undefined>() ? std::optional<bbl::Vec2d>{} : std::optional<bbl::Vec2d>{bbl::Vec2d{bbl::ir::tuple_number(pivot, 0), bbl::ir::tuple_number(pivot, 1)}}; }(${read("pivot")})`,
-                        })}); } ` +
+                        `frames.push_back(${SPRITE_ATLAS_FROM_FRAMES.frameViewCpp(
+                            {
+                                pixels: "&pixels[index]",
+                                width: `bbl::ir::to_number(${read("width")})`,
+                                height: `bbl::ir::to_number(${read("height")})`,
+                                srcX: optionalNumber("srcX"),
+                                srcY: optionalNumber("srcY"),
+                                srcStrideBytes:
+                                    optionalNumber("srcStrideBytes"),
+                                pivot: `[](const bbl::ir::Value& pivot) { return pivot.is<bbl::ir::Undefined>() ? std::optional<bbl::Vec2d>{} : std::optional<bbl::Vec2d>{bbl::Vec2d{bbl::ir::tuple_number(pivot, 0), bbl::ir::tuple_number(pivot, 1)}}; }(${read("pivot")})`,
+                            },
+                        )}); } ` +
                         `return ${SPRITE_ATLAS_FROM_FRAMES.callCpp(
                             at(0).cpp,
                             "frames",
                             SPRITE_ATLAS_FROM_FRAMES.packOptionsCpp({
                                 padding: number("paddingPx"),
                                 maxWidth: number("maxWidthPx"),
-                                sampling: typeof sampling === "string" ? `std::string(${stringLiteral(sampling)})` : "std::nullopt",
+                                sampling:
+                                    typeof sampling === "string"
+                                        ? `std::string(${stringLiteral(sampling)})`
+                                        : "std::nullopt",
                                 premultiplied: premultiplied
-                                    ? (premultiplied.boolean?.() ?? premultiplied.fail(SPRITE_ATLAS_FROM_FRAMES.refusals.premultiplied))
+                                    ? (premultiplied.boolean?.() ??
+                                      premultiplied.fail(
+                                          SPRITE_ATLAS_FROM_FRAMES.refusals
+                                              .premultiplied,
+                                      ))
                                     : "std::nullopt",
                                 capacity: capacity
-                                    ? SPRITE_ATLAS_FROM_FRAMES.capacityCpp([capacity[0]!, capacity[1]!])
+                                    ? SPRITE_ATLAS_FROM_FRAMES.capacityCpp([
+                                          capacity[0]!,
+                                          capacity[1]!,
+                                      ])
                                     : "std::nullopt",
                             }),
-                        )}; }()`;
+                        )}; }()`
+                    );
                 });
                 return undefined;
             }
@@ -5857,7 +5980,10 @@ function reachOnce(
                 const operand = argument(call, 0);
                 const producer = operand && generationValue(operand);
                 if (!video || !operand || typeof producer !== "string")
-                    return refuse(call.node, "createBakedVideo is the engine stage's, for a video producer it folded.");
+                    return refuse(
+                        call.node,
+                        "createBakedVideo is the engine stage's, for a video producer it folded.",
+                    );
                 bakedVideoProducers.add(producer);
                 const asset = assetRegistry.registerAsset(
                     BAKED_VIDEO.frameSource(video.frame),
@@ -5873,7 +5999,10 @@ function reachOnce(
                 const state = argument(call, 1);
                 const known = state && generationValue(state);
                 if (!state || typeof known !== "number")
-                    return refuse(call.node, "setBakedVideoReadyState takes the readyState generation measured.");
+                    return refuse(
+                        call.node,
+                        "setBakedVideoReadyState takes the readyState generation measured.",
+                    );
                 prepared.set(state, String(known));
                 return undefined;
             }
@@ -5927,7 +6056,10 @@ function reachOnce(
                         typeof knownSource !== "string" ||
                         typeof knownEntry !== "string"
                     )
-                        return refuse(options.node, COMPUTE_SHADER.knownRefusal);
+                        return refuse(
+                            options.node,
+                            COMPUTE_SHADER.knownRefusal,
+                        );
                     const program = COMPUTE_SHADER.program(
                         knownSource,
                         knownEntry,
@@ -5949,7 +6081,9 @@ function reachOnce(
                             (program) =>
                                 `if (compute_options.source == ${stringLiteral(program.source)} && compute_entry == ${stringLiteral(program.entryPoint)}) return ${COMPUTE_SHADER.artifactCpp(program)}; `,
                         )
-                        .join("")}return ${COMPUTE_SHADER.artifactCpp(programs.at(-1)!)}; }()`;
+                        .join(
+                            "",
+                        )}return ${COMPUTE_SHADER.artifactCpp(programs.at(-1)!)}; }()`;
                 preparedOnce(call, (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const writes = keys.map((key) => {
@@ -5976,7 +6110,10 @@ function reachOnce(
             // each one's form (`COMPUTE_STORAGE_BUFFER`), read at run time.
             case "createStorageBuffer": {
                 if (!facts.realm)
-                    return refuse(call.node, COMPUTE_STORAGE_BUFFER.realmRefusal);
+                    return refuse(
+                        call.node,
+                        COMPUTE_STORAGE_BUFFER.realmRefusal,
+                    );
                 const source = argument(call, 1);
                 // Each walk of the call adds the kinds its path passes.
                 const site = storageBufferSites.get(call) ?? {
@@ -5992,11 +6129,15 @@ function reachOnce(
                         "createStorageBuffer's source is a byte length or a Float32Array, Uint32Array, Uint16Array or Uint8Array here.",
                     );
                 if (!source || kinds.size === 0)
-                    return refuse(call.node, "createStorageBuffer takes its source.");
+                    return refuse(
+                        call.node,
+                        "createStorageBuffer takes its source.",
+                    );
                 // Its options: none, a label, or records of options.
                 const options = argument(call, 2);
                 const label =
-                    options !== undefined && holdsOnly(options.type, ["string"]);
+                    options !== undefined &&
+                    holdsOnly(options.type, ["string"]);
                 const literals =
                     options && !label ? possibleObjectFields(options) : [];
                 if (!literals)
@@ -6011,7 +6152,11 @@ function reachOnce(
                                 value.node,
                                 COMPUTE_STORAGE_BUFFER.optionRefusal(key),
                             );
-                        if (!holdsOnly(value.type, [key === "label" ? "string" : "boolean"]))
+                        if (
+                            !holdsOnly(value.type, [
+                                key === "label" ? "string" : "boolean",
+                            ])
+                        )
                             return refuse(
                                 value.node,
                                 `createStorageBuffer's ${key} is a ${key === "label" ? "string" : "boolean"} here.`,
@@ -6037,13 +6182,13 @@ function reachOnce(
                     label
                         ? `[&] { bbl::StorageBufferOptions compute_options; compute_options.label = bbl::ir::to_string(${value}); return compute_options; }()`
                         : `[&](const bbl::ir::Value& compute_record) { bbl::StorageBufferOptions compute_options; ${[
-                        ...optionKeys,
-                    ]
-                        .map(
-                            (key) =>
-                                `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); if (!compute_value.is<bbl::ir::Undefined>()) compute_options.${key} = ${key === "label" ? "bbl::ir::to_string(compute_value)" : "bbl::ir::truthy(compute_value)"}; } `,
-                        )
-                        .join("")}return compute_options; }(${value})`;
+                              ...optionKeys,
+                          ]
+                              .map(
+                                  (key) =>
+                                      `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); if (!compute_value.is<bbl::ir::Undefined>()) compute_options.${key} = ${key === "label" ? "bbl::ir::to_string(compute_value)" : "bbl::ir::truthy(compute_value)"}; } `,
+                              )
+                              .join("")}return compute_options; }(${value})`;
                 preparedOnce(call, (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const boxed = (index: number) =>
@@ -6129,7 +6274,8 @@ function reachOnce(
                     for (const key of shapes.keys())
                         if (!fields.has(key)) partial.add(key);
                     for (const key of fields.keys())
-                        if (site.literals > 0 && !shapes.has(key)) partial.add(key);
+                        if (site.literals > 0 && !shapes.has(key))
+                            partial.add(key);
                     site.literals++;
                     for (const [key, value] of fields) {
                         const shape = computeBindingResource(value);
@@ -6141,9 +6287,18 @@ function reachOnce(
                         // Several kinds a key may be at its calls are engine
                         // objects the run's value selects among.
                         const known = shapes.get(key) ?? [];
-                        if (!known.some((each) => JSON.stringify(each) === JSON.stringify(shape)))
+                        if (
+                            !known.some(
+                                (each) =>
+                                    JSON.stringify(each) ===
+                                    JSON.stringify(shape),
+                            )
+                        )
                             known.push(shape);
-                        if (known.length > 1 && known.some((each) => each.kind !== "handle"))
+                        if (
+                            known.length > 1 &&
+                            known.some((each) => each.kind !== "handle")
+                        )
                             return refuse(
                                 value.node,
                                 `createComputeBindingSet's ${key} is one buffer range, or engine objects, at every call here.`,
@@ -6155,7 +6310,9 @@ function reachOnce(
                     const at = spelledOperand(call, name, operands);
                     const record =
                         at(1).boxed?.() ??
-                        at(1).fail("its resources are not held as a value here.");
+                        at(1).fail(
+                            "its resources are not held as a value here.",
+                        );
                     const assignments = [...shapes].map(([key, shape]) => {
                         const assign = `{ bbl::ir::PropertyCache compute_cache; const bbl::ir::Value compute_value = bbl::ir::get(compute_record, ${stringLiteral(key)}, compute_cache); ${COMPUTE_BINDING_SET.slotCpp("compute_resources", key)} = ${computeBindingResourcesCpp(shape, "compute_value")}; } `;
                         return partial.has(key)
@@ -6176,7 +6333,10 @@ function reachOnce(
             // access a string generation knows.
             case "createComputeStorageTexture": {
                 if (!facts.realm)
-                    return refuse(call.node, COMPUTE_STORAGE_TEXTURE.realmRefusal);
+                    return refuse(
+                        call.node,
+                        COMPUTE_STORAGE_TEXTURE.realmRefusal,
+                    );
                 const options = argument(call, 1);
                 const literals = options && possibleObjectFields(options);
                 if (!options || !literals)
@@ -6195,7 +6355,10 @@ function reachOnce(
                 for (const fields of literals) {
                     for (const key of table.required)
                         if (!fields.has(key))
-                            return refuse(options.node, table.requiredRefusal(key));
+                            return refuse(
+                                options.node,
+                                table.requiredRefusal(key),
+                            );
                     for (const [key, value] of fields) {
                         keys.add(key);
                         if (key === "sampler") {
@@ -6210,9 +6373,21 @@ function reachOnce(
                                     !table.samplerModes.has(mode) &&
                                     mode !== "maxAnisotropy"
                                 )
-                                    return refuse(value.node, table.samplerRefusal(mode));
-                                if (!holdsOnly(setting.type, [mode === "maxAnisotropy" ? "number" : "string"]))
-                                    return refuse(setting.node, `A compute sampler's ${mode} is a ${mode === "maxAnisotropy" ? "number" : "string"} here.`);
+                                    return refuse(
+                                        value.node,
+                                        table.samplerRefusal(mode),
+                                    );
+                                if (
+                                    !holdsOnly(setting.type, [
+                                        mode === "maxAnisotropy"
+                                            ? "number"
+                                            : "string",
+                                    ])
+                                )
+                                    return refuse(
+                                        setting.node,
+                                        `A compute sampler's ${mode} is a ${mode === "maxAnisotropy" ? "number" : "string"} here.`,
+                                    );
                                 samplerKeys.add(mode);
                             }
                         } else if (key === "access") {
@@ -6230,9 +6405,15 @@ function reachOnce(
                                     ? "string"
                                     : undefined;
                             if (!form)
-                                return refuse(options.node, table.optionRefusal(key));
+                                return refuse(
+                                    options.node,
+                                    table.optionRefusal(key),
+                                );
                             if (!holdsOnly(value.type, [form]))
-                                return refuse(value.node, `A compute texture's ${key} is a ${form} here.`);
+                                return refuse(
+                                    value.node,
+                                    `A compute texture's ${key} is a ${form} here.`,
+                                );
                         }
                     }
                 }
@@ -6244,46 +6425,70 @@ function reachOnce(
                     value = "compute_value",
                 ) =>
                     `{ bbl::ir::PropertyCache ${value}_cache; const bbl::ir::Value ${value} = bbl::ir::get(${source}, ${stringLiteral(key)}, ${value}_cache); if (!${value}.is<bbl::ir::Undefined>()) { ${assign(value)} } } `;
-                const assignments = (): string[] => [...keys].map((key) => {
-                    const number = table.numbers.get(key);
-                    const flag = table.flags.get(key);
-                    const text = table.strings.get(key);
-                    const source = "compute_record";
-                    const options = "compute_options";
-                    if (number)
-                        return read(source, key, (value) => `${options}.${number} = bbl::ir::to_number(${value});`);
-                    if (flag)
-                        return read(source, key, (value) => `${options}.${flag} = bbl::ir::truthy(${value});`);
-                    if (text)
-                        return read(source, key, (value) => `${options}.${text} = bbl::ir::to_string(${value});`);
-                    if (key === "access")
-                        return read(
-                            source,
-                            key,
-                            (value) =>
-                                `${table.accessCpp(options, `bbl::ir::to_string(${value})`)} ${table.accessSuppliedCpp(options)}`,
+                const assignments = (): string[] =>
+                    [...keys].map((key) => {
+                        const number = table.numbers.get(key);
+                        const flag = table.flags.get(key);
+                        const text = table.strings.get(key);
+                        const source = "compute_record";
+                        const options = "compute_options";
+                        if (number)
+                            return read(
+                                source,
+                                key,
+                                (value) =>
+                                    `${options}.${number} = bbl::ir::to_number(${value});`,
+                            );
+                        if (flag)
+                            return read(
+                                source,
+                                key,
+                                (value) =>
+                                    `${options}.${flag} = bbl::ir::truthy(${value});`,
+                            );
+                        if (text)
+                            return read(
+                                source,
+                                key,
+                                (value) =>
+                                    `${options}.${text} = bbl::ir::to_string(${value});`,
+                            );
+                        if (key === "access")
+                            return read(
+                                source,
+                                key,
+                                (value) =>
+                                    `${table.accessCpp(options, `bbl::ir::to_string(${value})`)} ${table.accessSuppliedCpp(options)}`,
+                            );
+                        return read(source, key, (sampler) =>
+                            [...samplerKeys]
+                                .map((mode) => {
+                                    const member = table.samplerModes.get(mode);
+                                    return read(
+                                        sampler,
+                                        mode,
+                                        (value) =>
+                                            member
+                                                ? table.samplerModeCpp(
+                                                      options,
+                                                      member,
+                                                      `bbl::ir::to_string(${value})`,
+                                                  )
+                                                : table.anisotropyCpp(
+                                                      options,
+                                                      `bbl::ir::to_number(${value})`,
+                                                  ),
+                                        "compute_sampler_value",
+                                    );
+                                })
+                                .join(""),
                         );
-                    return read(source, key, (sampler) =>
-                        [...samplerKeys]
-                            .map((mode) => {
-                                const member = table.samplerModes.get(mode);
-                                return read(
-                                    sampler,
-                                    mode,
-                                    (value) =>
-                                        member
-                                            ? table.samplerModeCpp(options, member, `bbl::ir::to_string(${value})`)
-                                            : table.anisotropyCpp(options, `bbl::ir::to_number(${value})`),
-                                    "compute_sampler_value",
-                                );
-                            })
-                            .join(""),
-                    );
-                });
+                    });
                 preparedOnce(call, (_engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     const source =
-                        at(1).boxed?.() ?? at(1).fail("its options are a value here.");
+                        at(1).boxed?.() ??
+                        at(1).fail("its options are a value here.");
                     const spelled = `[&](const bbl::ir::Value& compute_record) { bbl::ComputeStorageTextureOptions compute_options; ${assignments().join("")}return compute_options; }(${source})`;
                     return `bbl::ir::promise_boxed(${COMPUTE_STORAGE_TEXTURE.createCpp(`bbl::pal::owned_engine(${at(0).cpp})`, spelled)})`;
                 });
@@ -7166,7 +7371,8 @@ function reachOnce(
                     const called = programCallee(record);
                     const returned = called && returnedLast(called)?.returned;
                     const fields =
-                        objectFields(record) ?? (returned && objectFields(returned));
+                        objectFields(record) ??
+                        (returned && objectFields(returned));
                     if (!fields)
                         refuse(
                             element.value.node,
@@ -7197,7 +7403,10 @@ function reachOnce(
                         (step) => step.op === "random",
                     )
                 )
-                    refuse(call.node, NATIVE_NODE_PARTICLES.providerAfterRandom);
+                    refuse(
+                        call.node,
+                        NATIVE_NODE_PARTICLES.providerAfterRandom,
+                    );
                 const provider = argument(call, 0);
                 const fn =
                     (provider && callbackFunction(provider)) ??
@@ -7274,7 +7483,8 @@ function reachOnce(
                 if (provider && atRunTime)
                     refuse(call.node, NATIVE_NODE_PARTICLES.buildOrder);
                 requireOneParticleKind(particleBake, !!provider, call.node);
-                const options = provider?.options ?? particleBuildOptions(passed);
+                const options =
+                    provider?.options ?? particleBuildOptions(passed);
                 const sets = sceneManifest.reachedNodeParticles.sets;
                 sets.push({
                     graph: graph.graph,
@@ -7292,7 +7502,11 @@ function reachOnce(
                 }
                 generated.delete(call);
                 preparedCalls.set(call, (_engine, operands) => {
-                    const callback = spelledOperand(call, name, operands)(3).cpp;
+                    const callback = spelledOperand(
+                        call,
+                        name,
+                        operands,
+                    )(3).cpp;
                     return `[&](const auto& provider) { ${NATIVE_NODE_PARTICLES.initializeCpp(set, "provider", NATIVE_NODE_PARTICLES.sampleCpp("provider"))}; return bbl::ir::Value(); }(bbl::ir::f32_array_callback(${callback}))`;
                 });
                 return { kind: "particle-set", set };
@@ -7315,8 +7529,11 @@ function reachOnce(
                             ? NATIVE_NODE_PARTICLES.animateCpp(
                                   set,
                                   index,
-                                  spelledOperand(call, name, operands)(1)
-                                      .number?.() ??
+                                  spelledOperand(
+                                      call,
+                                      name,
+                                      operands,
+                                  )(1).number?.() ??
                                       refuse(
                                           call.node,
                                           "animateParticleSystem's scaled ratio is a number here.",
@@ -7856,7 +8073,10 @@ function reachOnce(
                 if (name === "setThinInstances") {
                     // Out of run order, on a mesh its synchronous function
                     // made before: no frame draws the mesh without it.
-                    if (atRunTime && !madeInSegment(args[0] && argument(call, 0)))
+                    if (
+                        atRunTime &&
+                        !madeInSegment(args[0] && argument(call, 0))
+                    )
                         refuse(
                             call.node,
                             "A thin-instance pool attached out of run order is not reached yet.",
@@ -8587,17 +8807,20 @@ function reachOnce(
                     !isKnownRecord(known) ||
                     Object.keys(known).some(
                         (key) =>
-                            !(UNIFORM_EFFECT.options as readonly string[]).includes(
-                                key,
-                            ),
+                            !(
+                                UNIFORM_EFFECT.options as readonly string[]
+                            ).includes(key),
                     )
                 )
                     return refuse(
                         options?.node ?? call.node,
                         UNIFORM_EFFECT.optionsRefusal,
                     );
-                const { name: effectName, fragmentWGSL, uniformByteLength } =
-                    known;
+                const {
+                    name: effectName,
+                    fragmentWGSL,
+                    uniformByteLength,
+                } = known;
                 if (
                     typeof fragmentWGSL !== "string" ||
                     typeof uniformByteLength !== "number" ||
@@ -9336,9 +9559,11 @@ function reachOnce(
                             texture2DLoadSpelling(
                                 packagedAssetLookupCpp(
                                     table,
-                                    spelledOperand(call, name, operands)(
-                                        1,
-                                    ).text?.() ??
+                                    spelledOperand(
+                                        call,
+                                        name,
+                                        operands,
+                                    )(1).text?.() ??
                                         refuse(
                                             call.node,
                                             "loadTexture2D's URL is a string here.",
@@ -9505,7 +9730,12 @@ function reachOnce(
                 );
                 const system = {
                     name: lineName(options, value, shape.name),
-                    ...lineGeometry(options, value, shape.missing, shape.points),
+                    ...lineGeometry(
+                        options,
+                        value,
+                        shape.missing,
+                        shape.points,
+                    ),
                 };
                 const context = { sceneManifest, fail: refuse };
                 // A material the call passes owns every option but the
@@ -9625,7 +9855,11 @@ function reachOnce(
                 });
                 return {
                     kind: "material",
-                    value: { kind: "material", cpp: "", shaderVariant: variant.name },
+                    value: {
+                        kind: "material",
+                        cpp: "",
+                        shaderVariant: variant.name,
+                    },
                 };
             }
             // A line system's geometry replaced, rows generation knows.
@@ -10631,7 +10865,7 @@ function reachOnce(
      * parameters those arguments read, a recursive call's passing a
      * parameter on to itself adding nothing; none for another value.
      */
-    const passedKnown = <T,>(
+    const passedKnown = <T>(
         value: IrExpression | IrLocal,
         know: (argument: IrExpression) => T | undefined,
         seen = new Set<IrLocal>(),
@@ -10658,9 +10892,7 @@ function reachOnce(
         return sites.flatMap((call) => {
             const argument =
                 call.kind === "call" &&
-                !call.arguments
-                    .slice(0, index + 1)
-                    .some((each) => each.spread)
+                !call.arguments.slice(0, index + 1).some((each) => each.spread)
                     ? call.arguments[index]?.value
                     : undefined;
             if (!argument) return [undefined];
@@ -11081,7 +11313,10 @@ function reachOnce(
                 );
             reachFeature("material:pbr", node);
             boundTextures.add(value);
-            storeSpellings.set(site, { kind: "pbr-texture", slot: slotProp.slot });
+            storeSpellings.set(site, {
+                kind: "pbr-texture",
+                slot: slotProp.slot,
+            });
             return;
         }
         if (owner?.kind === "material" && slotProp) {
@@ -11409,7 +11644,10 @@ function reachOnce(
     ): void => {
         const node = assign.node;
         if (!ts.isBinaryExpression(node))
-            return refuse(node, "A frozen particle sprite sheet takes a plain assignment.");
+            return refuse(
+                node,
+                "A frozen particle sprite sheet takes a plain assignment.",
+            );
         requireParticleBakeWritable(particleBake, owner, node);
         const fields = frozenParticleSheetFields(
             {
@@ -11426,12 +11664,19 @@ function reachOnce(
                       literal.layout.fields.findIndex(
                           (each) => each.name === name,
                       )
-                  ] ?? refuse(node, `A frozen particle sprite sheet requires '${name}'.`))
+                  ] ??
+                  refuse(
+                      node,
+                      `A frozen particle sprite sheet requires '${name}'.`,
+                  ))
                 : refuse(
                       node,
                       "A frozen particle sprite sheet is supplied as an object literal; replacing fields through a sheet-object alias is not lowered.",
                   );
-        const size = (name: keyof typeof PARTICLE_SHEET_SIZES, at: ts.Expression): number => {
+        const size = (
+            name: keyof typeof PARTICLE_SHEET_SIZES,
+            at: ts.Expression,
+        ): number => {
             const value = generationValue(field(name));
             return typeof value === "number"
                 ? value
@@ -11455,7 +11700,11 @@ function reachOnce(
             indices,
         });
         nativeParticleStores.add(assign);
-        runtimeConsumed.add(assign.target.kind === "property" ? assign.target.object : assign.value);
+        runtimeConsumed.add(
+            assign.target.kind === "property"
+                ? assign.target.object
+                : assign.value,
+        );
     };
     const particleSystemStore = (
         owner: Reached & { kind: "particle-system" },
@@ -11585,7 +11834,8 @@ function reachOnce(
         // receivers compose (`recordReceiveShadowsStore`), as the entry
         // compiler's store on a mesh it holds at run time.
         const loadedMesh: Reached = { kind: "runtime-mesh" };
-        const walked = name === "material" && recursiveMeshWalkStore(stored.node);
+        const walked =
+            name === "material" && recursiveMeshWalkStore(stored.node);
         if (walked)
             storeSpellings.set(stored, { kind: "walked-mesh-material" });
         // A scene's camera stored out of run order, on any scene the
@@ -11796,61 +12046,70 @@ function reachOnce(
                   : owner?.kind === "physics-viewer" && name === "scene"
                     ? owner.scene
                     : owner?.kind === "asset" && name === "animationGroups"
-                    ? { kind: "gltf-animation-groups" }
-                    : owner?.kind === "asset" && name === "entities"
-                    ? {
-                          kind: "asset-entities",
-                          ...(owner.asset ? { asset: owner.asset } : {}),
-                          ...(owner.container === undefined
-                              ? {}
-                              : { container: owner.container }),
-                      }
-                    : owner?.kind === "particle-set" && name === "systems"
-                      ? { kind: "particle-systems", set: owner.set }
-                      : owner?.kind === "particle-system" && name === "buffer"
+                      ? { kind: "gltf-animation-groups" }
+                      : owner?.kind === "asset" && name === "entities"
                         ? {
-                              kind: "particle-buffer",
-                              set: owner.set,
-                              system: owner.system,
+                              kind: "asset-entities",
+                              ...(owner.asset ? { asset: owner.asset } : {}),
+                              ...(owner.container === undefined
+                                  ? {}
+                                  : { container: owner.container }),
                           }
-                      : owner?.kind === "particle-2d-binding" &&
-                          owner.live &&
-                          name === "bridges"
-                        ? { kind: "particle-2d-bridges", request: owner.request }
-                      : owner?.kind === "light" && name === "shadowGenerator"
-                        ? lightShadowGenerator(owner.value)
-                        : owner?.kind === "runtime-mesh" && name === "material"
-                          ? {
-                                kind: "material",
-                                value: {
-                                    kind: "material",
-                                    cpp: "",
-                                    ...carriedMaterialFacts({
-                                        kind: "mesh",
-                                        cpp: "",
-                                        ...(owner.whole && owner.walk
-                                            ? { assetWholeMeshList: owner.walk }
-                                            : {}),
-                                    }),
-                                },
-                            }
-                          : owner?.kind === "render-target-texture"
-                            ? renderTargetTextureMember(owner, name)
-                            : owner?.kind === "material"
-                              ? materialTexture(name)
-                              : owner?.kind === "frame-graph-context"
-                                ? name === FRAME_GRAPH_CONTEXT.graph
-                                    ? owner
-                                    : undefined
-                              : owner?.kind !== "scene"
-                                ? undefined
-                                : name === "camera"
-                                  ? owner.camera
-                                  : name === "imageProcessing"
-                                    ? { kind: "image-processing" }
-                                    : name === "meshes"
-                                      ? { kind: "runtime-meshes" }
-                                      : undefined;
+                        : owner?.kind === "particle-set" && name === "systems"
+                          ? { kind: "particle-systems", set: owner.set }
+                          : owner?.kind === "particle-system" &&
+                              name === "buffer"
+                            ? {
+                                  kind: "particle-buffer",
+                                  set: owner.set,
+                                  system: owner.system,
+                              }
+                            : owner?.kind === "particle-2d-binding" &&
+                                owner.live &&
+                                name === "bridges"
+                              ? {
+                                    kind: "particle-2d-bridges",
+                                    request: owner.request,
+                                }
+                              : owner?.kind === "light" &&
+                                  name === "shadowGenerator"
+                                ? lightShadowGenerator(owner.value)
+                                : owner?.kind === "runtime-mesh" &&
+                                    name === "material"
+                                  ? {
+                                        kind: "material",
+                                        value: {
+                                            kind: "material",
+                                            cpp: "",
+                                            ...carriedMaterialFacts({
+                                                kind: "mesh",
+                                                cpp: "",
+                                                ...(owner.whole && owner.walk
+                                                    ? {
+                                                          assetWholeMeshList:
+                                                              owner.walk,
+                                                      }
+                                                    : {}),
+                                            }),
+                                        },
+                                    }
+                                  : owner?.kind === "render-target-texture"
+                                    ? renderTargetTextureMember(owner, name)
+                                    : owner?.kind === "material"
+                                      ? materialTexture(name)
+                                      : owner?.kind === "frame-graph-context"
+                                        ? name === FRAME_GRAPH_CONTEXT.graph
+                                            ? owner
+                                            : undefined
+                                        : owner?.kind !== "scene"
+                                          ? undefined
+                                          : name === "camera"
+                                            ? owner.camera
+                                            : name === "imageProcessing"
+                                              ? { kind: "image-processing" }
+                                              : name === "meshes"
+                                                ? { kind: "runtime-meshes" }
+                                                : undefined;
     /** The `processAreaLightTexture` calls no light's `emissionTexture` store takes whole. */
     const unstoredAreaLightImages = new Set<IrExpression>();
     /** The material run order last stored on each scene mesh. */
@@ -12498,7 +12757,8 @@ function reachOnce(
                     const engine = engineCallName(each) !== undefined;
                     const callee = engine ? undefined : programCallee(each);
                     for (const [index, argument] of each.arguments.entries()) {
-                        if (argument.spread || !isLocal(argument.value)) continue;
+                        if (argument.spread || !isLocal(argument.value))
+                            continue;
                         const parameter = callee?.parameters[index];
                         if (
                             engine ||
@@ -12506,7 +12766,11 @@ function reachOnce(
                                 !parameter.rest &&
                                 !parameter.local.reassigned &&
                                 (seen.has(parameter.local) ||
-                                    listReadsOnly(parameter.local, () => false, seen)))
+                                    listReadsOnly(
+                                        parameter.local,
+                                        () => false,
+                                        seen,
+                                    )))
                         )
                             allowed++;
                     }
@@ -12767,7 +13031,10 @@ function reachOnce(
             ? owner
             : undefined;
     };
-    const fieldMapMemo = new Map<ts.Symbol, Map<string, readonly IrExpression[] | undefined>>();
+    const fieldMapMemo = new Map<
+        ts.Symbol,
+        Map<string, readonly IrExpression[] | undefined>
+    >();
     /**
      * A class field one `new Map()` store gives, that no access but its
      * own set, get and has reads (`mapSites`, for a field): its set calls;
@@ -12820,7 +13087,9 @@ function reachOnce(
                 }
             });
         const found =
-            writes === 1 && created === 1 && reads === allowed ? sets : undefined;
+            writes === 1 && created === 1 && reads === allowed
+                ? sets
+                : undefined;
         memo.set(name, found);
         return found;
     };
@@ -13114,8 +13383,8 @@ function reachOnce(
         if (read.kind === "conditional")
             return each([read.then, read.otherwise]);
         if (read.kind === "property") {
-            const fields = runtimeChoices(read.object, know, seen)?.map((owner) =>
-                member(owner, read.name),
+            const fields = runtimeChoices(read.object, know, seen)?.map(
+                (owner) => member(owner, read.name),
             );
             return fields?.every((field) => field !== undefined)
                 ? fields.flatMap((field) => field ?? [])
@@ -13143,7 +13412,11 @@ function reachOnce(
                   )
                 : undefined;
         }
-        if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
+        if (
+            read.kind !== "local" ||
+            read.local.reassigned ||
+            seen.has(read.local)
+        )
             return undefined;
         const initializer = localInitializer(read.local);
         // A cycle is one path's: a sibling branch may read the local again.
@@ -13641,13 +13914,18 @@ function reachOnce(
                 // One bridge of a live binding: the generated registrar
                 // throws for an index it has no mapping for.
                 if (owner?.kind === "particle-2d-bridges")
-                    return Number.isInteger(index) && typeof index === "number" && index >= 0
+                    return Number.isInteger(index) &&
+                        typeof index === "number" &&
+                        index >= 0
                         ? {
                               kind: "particle-2d-bridge",
                               request: owner.request,
                               bridge: index,
                           }
-                        : refuse(value.index.node, PARTICLE_2D_BRIDGE_REFUSALS.index);
+                        : refuse(
+                              value.index.node,
+                              PARTICLE_2D_BRIDGE_REFUSALS.index,
+                          );
                 // An index past the literal's elements reads what the list
                 // grew by after it (a push, a proven fill).
                 return owner?.kind === "tuple" &&
@@ -13728,7 +14006,8 @@ function reachOnce(
                         columnOwner,
                         { name: column.name, node: column.node },
                         {
-                            index: typeof index === "number" ? index : undefined,
+                            index:
+                                typeof index === "number" ? index : undefined,
                             node: value.target.index.node,
                         },
                         typeof written === "number" ? written : undefined,
@@ -13923,7 +14202,9 @@ function reachOnce(
                     ...[...value.class.accessors.values()].flatMap(
                         (accessor) => [accessor.get, accessor.set],
                     ),
-                ].some((method) => method && engineFunctions.running.has(method));
+                ].some(
+                    (method) => method && engineFunctions.running.has(method),
+                );
                 if (
                     !fn ||
                     !(engineFunctions.running.has(fn) || methodsRun) ||
@@ -14040,7 +14321,10 @@ function reachOnce(
                         kept++;
                 },
                 (statement) => {
-                    if (statement.kind === "for-of" && holds(statement.iterable))
+                    if (
+                        statement.kind === "for-of" &&
+                        holds(statement.iterable)
+                    )
                         kept++;
                 },
             );
@@ -14832,7 +15116,9 @@ function reachOnce(
      * live-count check (`recordParticleAliveGuard`); the statement runs
      * nothing at run time.
      */
-    const particleAliveGuard = (each: IrStatement & { kind: "if" }): boolean => {
+    const particleAliveGuard = (
+        each: IrStatement & { kind: "if" },
+    ): boolean => {
         const test = unview(each.test);
         const alive = test.kind === "binary" ? unview(test.left) : undefined;
         const owner =
@@ -14881,7 +15167,10 @@ function reachOnce(
             walker(
                 () => undefined,
                 (statement) => {
-                    if (statement.kind === "break" || statement.kind === "continue")
+                    if (
+                        statement.kind === "break" ||
+                        statement.kind === "continue"
+                    )
                         jumps++;
                 },
             ).block(body);
@@ -15277,7 +15566,11 @@ function reachOnce(
                 ...valueChoices(read.then, seen),
                 ...valueChoices(read.otherwise, seen),
             ];
-        if (read.kind === "local" && !read.local.reassigned && !seen.has(read.local)) {
+        if (
+            read.kind === "local" &&
+            !read.local.reassigned &&
+            !seen.has(read.local)
+        ) {
             const initializer = localInitializer(read.local);
             if (initializer) {
                 seen.add(read.local);
@@ -15287,9 +15580,12 @@ function reachOnce(
         // An element of a list only pushes grow: what each push pushed,
         // on every walk that reached it.
         const list = read.kind === "element" ? unview(read.object) : undefined;
-        const sites = list?.kind === "local" ? pushSites(list.local) : undefined;
+        const sites =
+            list?.kind === "local" ? pushSites(list.local) : undefined;
         if (sites && sites.length > 0)
-            return sites.flatMap((site) => pushedValues.get(site) ?? [undefined]);
+            return sites.flatMap(
+                (site) => pushedValues.get(site) ?? [undefined],
+            );
         const called = programCallee(read);
         if (
             called &&
@@ -15535,7 +15831,8 @@ function reachOnce(
                 return false;
             const owners = containerOwners(value, boundValue);
             return (
-                owners.length > 0 && owners.every((each) => soleRoot(each.asset))
+                owners.length > 0 &&
+                owners.every((each) => soleRoot(each.asset))
             );
         };
         // A lightmap a `scene.meshes` walk's every visit stamps records the
@@ -15883,7 +16180,8 @@ function reachOnce(
             callback && !callback.spread
                 ? callbackFunction(callback.value, program)
                 : undefined;
-        const last = fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
+        const last =
+            fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
         return last && runtimeValue(last.returned);
     };
     const runtimeValue = (
@@ -16009,7 +16307,8 @@ function reachOnce(
         const pushes: IrExpression[] = [];
         const visit = (value: IrExpression): void => {
             if (writesCameraType(value)) unorderedCameraWrite(value.node);
-            if (value.kind === "assign") particle2DOriginStore(value, runtimeValue);
+            if (value.kind === "assign")
+                particle2DOriginStore(value, runtimeValue);
             particleBufferRead(value, runtimeValue);
             reachMemberFeature(value);
             assetRootWrite(value, false);
@@ -16669,7 +16968,10 @@ function reachOnce(
                 // with a hole for each (`lowerUiStyleTemplate`).
                 const flat =
                     sources === undefined
-                        ? flatString(expression.value, UiStyleLowering.uiStyleHole)
+                        ? flatString(
+                              expression.value,
+                              UiStyleLowering.uiStyleHole,
+                          )
                         : undefined;
                 if (flat)
                     storeSpellings.set(expression, {
@@ -16679,7 +16981,9 @@ function reachOnce(
                             flat.source,
                             new Set(
                                 flat.substitutions.flatMap((each, index) =>
-                                    holdsOnly(each.type, ["number"]) ? [index] : [],
+                                    holdsOnly(each.type, ["number"])
+                                        ? [index]
+                                        : [],
                                 ),
                             ),
                             expression.value.node,
@@ -18526,7 +18830,10 @@ function shadowGeneratorOptions(
         const names = [...spec.options, ...(spec.unread ?? [])];
         for (const [name, value] of each.fields) {
             if (!names.includes(name))
-                refuse(options.node, `${spec.article} has no option '${name}'.`);
+                refuse(
+                    options.node,
+                    `${spec.article} has no option '${name}'.`,
+                );
             if (other && !shared(value, other) && hasEffects(value, false))
                 refuse(value.node, CONDITIONAL_OPTIONS.plainValues);
             const generation = generationValue(value);
@@ -18931,14 +19238,16 @@ function engineOptions(options: IrExpression): {
             : [];
     const limitsAtRunTime =
         limits && !known
-            ? limits.type.getProperties().map((property) =>
-                  property.flags & ts.SymbolFlags.Optional
-                      ? refuse(
-                            limits.node,
-                            `createEngine's requiredLimits.${property.name} the run may leave absent is not spelled yet.`,
-                        )
-                      : property.name,
-              )
+            ? limits.type
+                  .getProperties()
+                  .map((property) =>
+                      property.flags & ts.SymbolFlags.Optional
+                          ? refuse(
+                                limits.node,
+                                `createEngine's requiredLimits.${property.name} the run may leave absent is not spelled yet.`,
+                            )
+                          : property.name,
+                  )
             : undefined;
     return {
         precision,
@@ -18961,7 +19270,9 @@ function lineOptionValues(
     options: IrExpression,
     names: readonly string[],
     refusal: string,
-): (name: string) => GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined {
+): (
+    name: string,
+) => GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined {
     const object = unview(options);
     if (
         object.kind !== "object" ||
@@ -19037,7 +19348,8 @@ function lineGeometry(
             );
         return read;
     };
-    const lines = rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
+    const lines =
+        rows("lines", ["x", "y", "z"]) ?? refuse(options.node, missing);
     const colors = rows("colors", ["r", "g", "b", "a"]);
     if (colors) {
         if (colors.length !== lines.length)
@@ -19096,7 +19408,9 @@ function lineMaterialKnownFlags(
     };
     const color = value("color");
     const colorLanes =
-        color === undefined ? undefined : recordLanes(color, ["r", "g", "b", "a"]);
+        color === undefined
+            ? undefined
+            : recordLanes(color, ["r", "g", "b", "a"]);
     if (color !== undefined && !(colorLanes && isRgba(colorLanes)))
         refuse(
             options.node,
@@ -19588,7 +19902,9 @@ function computeBindingResource(
     value: IrExpression,
 ): ComputeBindingResource | undefined {
     const handle = (type: ts.Type): HandleKind | undefined => {
-        const kind = holdsOnly(type, ["object"]) ? pinnedHandleKind(type) : undefined;
+        const kind = holdsOnly(type, ["object"])
+            ? pinnedHandleKind(type)
+            : undefined;
         return kind &&
             (COMPUTE_BINDING_SET.bufferKinds.includes(kind) ||
                 COMPUTE_BINDING_SET.resourceKinds.includes(kind))
@@ -19629,7 +19945,10 @@ function computeBindingResourceCpp(
             : unboxed(shape.handle, value);
     const read = (key: string) =>
         `[&]() { bbl::ir::PropertyCache cache; return bbl::ir::get(${value}, ${stringLiteral(key)}, cache); }()`;
-    return `bbl::ComputeBufferRange{${COMPUTE_BINDING_SET.bufferReferenceCpp(unboxed(shape.buffer, read("buffer")))}, ${["offset", "size"]
+    return `bbl::ComputeBufferRange{${COMPUTE_BINDING_SET.bufferReferenceCpp(unboxed(shape.buffer, read("buffer")))}, ${[
+        "offset",
+        "size",
+    ]
         .map((key) =>
             shape.numbers.includes(key)
                 ? `std::optional<double>(bbl::ir::to_number(${read(key)}))`
@@ -19715,7 +20034,9 @@ export function containerLiteralEntity(
 
 /** A parsed JSON object. */
 /** Whether a generation value is a plain object (no array, no null). */
-export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(
+    value: unknown,
+): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -19785,7 +20106,9 @@ function sprite2dKnownOptions(options: IrExpression | undefined): {
     const literal = unview(options);
     const originField =
         literal.kind === "object"
-            ? literal.layout.fields.findIndex((each) => each.name === "originPx")
+            ? literal.layout.fields.findIndex(
+                  (each) => each.name === "originPx",
+              )
             : -1;
     const runtimeOrigin =
         literal.kind === "object" &&
@@ -19810,11 +20133,16 @@ function sprite2dKnownOptions(options: IrExpression | undefined): {
         keys: readonly string[],
         refusal: string,
     ): { readonly [key: string]: GenerationValue } =>
-        isKnownRecord(value) && Object.keys(value).every((key) => keys.includes(key))
+        isKnownRecord(value) &&
+        Object.keys(value).every((key) => keys.includes(key))
             ? value
             : fail(refusal);
-    const bag = record(known, SPRITE2D_OPTIONS.keys, SPRITE2D_OPTIONS.keysRefusal);
-    const typed = <T,>(
+    const bag = record(
+        known,
+        SPRITE2D_OPTIONS.keys,
+        SPRITE2D_OPTIONS.keysRefusal,
+    );
+    const typed = <T>(
         value: GenerationValue,
         test: (each: GenerationValue) => each is T & GenerationValue,
         what: string,
@@ -19823,7 +20151,9 @@ function sprite2dKnownOptions(options: IrExpression | undefined): {
             ? undefined
             : test(value)
               ? value
-              : fail(`A pure-2D node-particle binding's ${what} is a value generation knows.`);
+              : fail(
+                    `A pure-2D node-particle binding's ${what} is a value generation knows.`,
+                );
     const isBoolean = (each: GenerationValue): each is boolean =>
         typeof each === "boolean";
     const isNumber = (each: GenerationValue): each is number =>
@@ -19832,7 +20162,11 @@ function sprite2dKnownOptions(options: IrExpression | undefined): {
         isGenerationList(each) && each.length === 2 && each.every(isNumber);
     const autoStart = typed(bag["autoStart"], isBoolean, "autoStart");
     const invertY = typed(bag["invertY"], isBoolean, "invertY");
-    const pixelsPerUnit = typed(bag["pixelsPerUnit"], isNumber, "pixelsPerUnit");
+    const pixelsPerUnit = typed(
+        bag["pixelsPerUnit"],
+        isNumber,
+        "pixelsPerUnit",
+    );
     const originPx = typed(bag["originPx"], isPair, "originPx");
     const layer =
         bag["layer"] === undefined
