@@ -10,11 +10,9 @@ import {
     valueConsumer,
     type MemberAccess,
 } from "../compiler/syntax.js";
-import { generationValue, unview } from "./engine.js";
+import { unview } from "./engine.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
-import type { IrExpression, IrLocal, IrProgram } from "./model.js";
-import { engineHandleKind } from "./storage.js";
-import { walkFunction } from "./walk.js";
+import type { IrExpression, IrLocal } from "./model.js";
 
 /** The array methods that change the array they are called on. */
 const MUTATING_ARRAY_METHODS: readonly string[] = [
@@ -128,24 +126,6 @@ export function answersSceneNodeIn(
         typeof key === "string" &&
         TESTED_KEYS.has(key)
     );
-}
-
-/** Whether a program tests a key of a scene node held as its handle (`answersSceneNodeIn`). */
-export function testsSceneNodeKeys(program: IrProgram): boolean {
-    let tests = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (value) => {
-            if (
-                value.kind === "binary" &&
-                value.operator === "in" &&
-                answersSceneNodeIn(
-                    engineHandleKind(value.right.type),
-                    generationValue(value.left),
-                )
-            )
-                tests = true;
-        });
-    return tests;
 }
 
 /** The keys of a scene node the IR runtime reads (`ir_engine.hpp`). */

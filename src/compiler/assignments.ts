@@ -3073,6 +3073,7 @@ import {
     absentReceiverMessage,
     cameraRecordField,
     fieldLocation,
+    helperStoreCpp,
 } from "./properties.js";
 import { compileRenderTextureValue } from "./intrinsics/engine-options.js";
 import {
@@ -3338,22 +3339,30 @@ function emitTargetPropertyAssignment(
         });
         return true;
     }
-    if (
-        target.kind === "compute-task" &&
-        ["dispose", "name", "executionEnabled"].includes(property)
-    ) {
-        requireSimpleAssignment(context, expression, `ComputeTask.${property}`);
-        const field =
-            property === "executionEnabled" ? "execution_enabled" : property;
-        const type: import("./data-types.js").DataType =
-            property === "dispose"
-                ? { kind: "function", parameters: [], identity: true }
-                : property === "name"
-                  ? { kind: "string" }
-                  : { kind: "boolean" };
+    if (target.kind === "compute-task" && property === "dispose") {
+        requireSimpleAssignment(context, expression, "ComputeTask.dispose");
         context.emit({
             kind: "expression",
-            code: `bbl::compute_task_${field}(${target.cpp}) = ${context.dataLowerer.compileForSink(expression.right, type)};`,
+            code: `bbl::compute_task_dispose(${target.cpp}) = ${context.dataLowerer.compileForSink(expression.right, { kind: "function", parameters: [], identity: true })};`,
+        });
+        return true;
+    }
+    // A field its helper answers itself (`helperStoreCpp`).
+    const helperStore = helperStoreCpp(target.kind, property);
+    if (
+        helperStore &&
+        (helperStore.value === "boolean" || helperStore.value === "string")
+    ) {
+        requireSimpleAssignment(context, expression, property);
+        context.emit({
+            kind: "expression",
+            code: helperStore.cpp(
+                target.cpp,
+                target.engineCpp ?? "",
+                context.dataLowerer.compileForSink(expression.right, {
+                    kind: helperStore.value,
+                }),
+            ),
         });
         return true;
     }
@@ -3384,14 +3393,6 @@ function emitTargetPropertyAssignment(
     if (target.kind === "engine" && property === "_renderFn") {
         requireSimpleAssignment(context, expression, "engine._renderFn");
         emitEngineRenderFunctionWrite(context, target, expression);
-        return true;
-    }
-    if (target.kind === "compute-dispatch" && property === "enabled") {
-        requireSimpleAssignment(context, expression, "ComputeDispatch.enabled");
-        context.emit({
-            kind: "expression",
-            code: `bbl::compute_dispatch_enabled(${target.cpp}) = ${context.dataLowerer.compileForSink(expression.right, { kind: "boolean" })};`,
-        });
         return true;
     }
     const handler0 = targetPropertyHandlers0.get(property);

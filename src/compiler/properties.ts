@@ -242,6 +242,8 @@ interface PropertyRead {
     helperTakesEngine?: true;
     /** A helper reads a member of the owner's stored resource record. */
     helperOwnerField?: string;
+    /** The helper's answer is the native field itself, which a store assigns (`helperStoreCpp`). */
+    writable?: true;
     /** The helper returns an owning data wrapper by value; backing storage may be shared. */
     helperReturnsFreshData?: true;
     /**
@@ -637,6 +639,27 @@ export function helperDataRead(
 }
 
 /**
+ * A store to an engine object's `owner.property` whose helper answers the
+ * native field itself (`writable`): the kind of value it takes, and the
+ * store of `value` spelled; undefined for another property. Both
+ * pipelines store through it.
+ */
+export function helperStoreCpp(
+    owner: string,
+    property: string,
+): { readonly value: ValueKind; readonly cpp: (ownerCpp: string, engineCpp: string, value: string) => string } | undefined {
+    const rule = helperRule(owner, property);
+    const helper = rule?.helper;
+    return rule?.writable && helper !== undefined
+        ? {
+              value: rule.value,
+              cpp: (ownerCpp, engineCpp, value) =>
+                  `${helperCallCpp(rule, helper, ownerCpp, engineCpp)} = ${value};`,
+          }
+        : undefined;
+}
+
+/**
  * A helper rule's read of an engine object `owner.property` producing a
  * number (`layout.byteLength`): its native call, as `helperHandleRead`'s,
  * and the feature the read reaches.
@@ -928,6 +951,7 @@ export const propertyRules: readonly PropertyRule[] = [
         property: "enabled",
         value: "boolean",
         helper: "bbl::compute_dispatch_enabled",
+        writable: true,
     },
     {
         owner: "compute-dispatch",
@@ -1044,6 +1068,7 @@ export const propertyRules: readonly PropertyRule[] = [
         property: "name",
         value: "string",
         helper: "bbl::compute_task_name",
+        writable: true,
     },
     {
         owner: "compute-one-shot",
@@ -1066,6 +1091,7 @@ export const propertyRules: readonly PropertyRule[] = [
         property: "executionEnabled",
         value: "boolean",
         helper: "bbl::compute_task_execution_enabled",
+        writable: true,
     },
     {
         owner: "compute-task",

@@ -8,8 +8,12 @@
 // other key, or another engine object, stays `Unsupported`. Engine records
 // the pin holds as plain objects (`vat_clips`) are made here too, and the
 // record a texture's UV transform properties write (`texture_uv_record`).
+// Every engine program includes it: a realm engine's canvas
+// (`remember_engine_canvas`), run-time line rows, a sprite render target
+// and a baked readback's pixels are spelled here too.
 
 #include <bblite/ir_runtime.hpp>
+#include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
 
 #include <map>

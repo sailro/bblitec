@@ -41,6 +41,7 @@ import {
     fieldPrimitive,
     accessNumberRead,
     helperDataRead,
+    helperStoreCpp,
     helperNumberRead,
     storedTextureSizeCpp,
     handleCollectionLocation,
@@ -2051,6 +2052,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     String(!none),
                 ).join(" ");
             }
+            // A field its helper answers itself (`helperStoreCpp`).
+            const helperStore =
+                object.handle && helperStoreCpp(object.handle, name);
+            if (helperStore?.value === "boolean")
+                return helperStore.cpp(
+                    object.cpp,
+                    options.engine,
+                    recordBoolean(value, name, node),
+                );
+            if (helperStore?.value === "string")
+                return helperStore.cpp(
+                    object.cpp,
+                    options.engine,
+                    value.text?.() ?? refuse(node, `${name} takes a string here.`),
+                );
             // A task's optional gate (`taskGateStoreCpp`): `undefined`
             // stored is none.
             if (object.handle === "task" && name === "executionEnabled")
