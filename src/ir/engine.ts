@@ -1570,9 +1570,51 @@ function recordParameterArguments(
             );
             if (passed.every((argument) => argument !== undefined))
                 parameterArguments.set(parameter.local, passed);
+            // Object literals each call passes a parameter its function
+            // never writes through (`passedRecordArguments`).
+            const records = list.map((call) =>
+                call.kind === "call" &&
+                call.arguments
+                    .slice(0, index + 1)
+                    .every((each) => !each.spread)
+                    ? call.arguments[index]?.value
+                    : undefined,
+            );
+            if (
+                !parameter.local.captured &&
+                !writesThrough(fn, parameter.local) &&
+                records.every((record) => record && objectFields(record))
+            )
+                passedRecords.set(parameter.local, records as IrExpression[]);
         });
     }
     recordEngineHandedArguments(program);
+}
+
+/**
+ * The object literals every call site passes a parameter nothing
+ * reassigns, no closure captures and its function writes no property
+ * through: what reading one of its fields reads (`parameterFieldFunction`).
+ */
+const passedRecords = new WeakMap<IrLocal, readonly IrExpression[]>();
+
+/** Whether `fn` stores to or deletes a property or element of what `local` holds. */
+function writesThrough(fn: IrFunction, local: IrLocal): boolean {
+    let writes = false;
+    walkFunction(fn, (expression) => {
+        const target =
+            expression.kind === "assign" ||
+            expression.kind === "update" ||
+            expression.kind === "delete"
+                ? expression.target
+                : undefined;
+        const object =
+            target?.kind === "property" || target?.kind === "element"
+                ? unview(target.object)
+                : undefined;
+        if (object?.kind === "local" && object.local === local) writes = true;
+    });
+    return writes;
 }
 
 /**
@@ -8916,7 +8958,11 @@ function foldShaderSources(program: IrProgram): void {
         });
 }
 
-/** The program function a call calls: its callee's, or the function a callee value is (`callbackFunction`). */
+/**
+ * The program function a call calls: its callee's, the function a callee
+ * value is (`callbackFunction`), or the one a parameter's field method
+ * holds (`passedFieldFunction`).
+ */
 export function programCallee(call: IrExpression): IrFunction | undefined {
     return call.kind !== "call"
         ? undefined
@@ -8924,7 +8970,9 @@ export function programCallee(call: IrExpression): IrFunction | undefined {
           ? call.callee.function
           : call.callee.kind === "value"
             ? callbackFunction(call.callee.value)
-            : undefined;
+            : call.callee.kind === "method"
+              ? passedFieldFunction(call.callee.receiver, call.callee.name)
+              : undefined;
 }
 
 /**
@@ -8939,6 +8987,13 @@ export function callbackFunction(
 ): IrFunction | undefined {
     const value = unview(expression);
     if (value.kind === "closure") return value.function;
+    // A parameter's field every call site passes one function in, an
+    // object literal's (`passedFieldFunction`).
+    const passed =
+        value.kind === "property"
+            ? passedFieldFunction(value.object, value.name)
+            : undefined;
+    if (passed) return passed;
     if (value.kind === "property" && program)
         return fieldClosure(program, value.name, fieldOwner(value.object.type));
     // A call of a synchronous program helper (a local's closure too) that
@@ -8973,6 +9028,115 @@ export function callbackFunction(
         : closure?.kind === "call"
           ? callbackFunction(closure, program)
           : undefined;
+}
+
+/**
+ * The function `object.name` is where `object` is a parameter nothing
+ * reassigns and every call site passes it an object literal whose `name`
+ * field is a closure of that one function; undefined otherwise.
+ */
+function passedFieldFunction(
+    object: IrExpression,
+    name: string,
+): IrFunction | undefined {
+    const owner = unview(object);
+    return owner.kind === "local"
+        ? parameterFieldFunction(owner.local, name)
+        : undefined;
+}
+
+/** `passedFieldFunction` of the parameter `parameter`. */
+function parameterFieldFunction(
+    parameter: IrLocal,
+    name: string,
+): IrFunction | undefined {
+    const held = (passedRecords.get(parameter) ?? []).map((argument) => {
+        const field = objectField(argument, name);
+        const closure = field && unview(field);
+        return closure?.kind === "closure" ? closure.function : undefined;
+    });
+    const [first, ...rest] = held;
+    return first && rest.every((each) => each === first) ? first : undefined;
+}
+
+/**
+ * The arrow functions a parameter's field holds (`passedFieldFunction`)
+ * where the function taking the parameter, which no closure captures,
+ * reads it only for its fields and that field only as a function it calls
+ * (`phases.register()`): those calls, the function's only ones, all direct.
+ */
+export function passedFieldCalledFunctions(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const called = new Map<IrFunction, IrExpression[]>();
+    for (const fn of program.functions)
+        for (const { local, rest } of fn.parameters) {
+            if (rest || local.reassigned || local.captured) continue;
+            const isParameter = (expression: IrExpression): boolean => {
+                const read = unview(expression);
+                return read.kind === "local" && read.local === local;
+            };
+            // The field a call calls on the parameter, and the read it
+            // calls through where it calls a field's value.
+            const calledField = (
+                expression: IrExpression,
+            ): { name: string; read?: IrExpression } | undefined => {
+                if (expression.kind !== "call") return undefined;
+                const callee = expression.callee;
+                if (callee.kind === "method")
+                    return isParameter(callee.receiver)
+                        ? { name: callee.name }
+                        : undefined;
+                const read =
+                    callee.kind === "value" ? unview(callee.value) : undefined;
+                return read?.kind === "property" && isParameter(read.object)
+                    ? { name: read.name, read }
+                    : undefined;
+            };
+            const calls = new Map<string, IrExpression[]>();
+            const calleeReads = new Set<IrExpression>();
+            walkFunction(fn, (expression) => {
+                const field = calledField(expression);
+                if (!field) return;
+                calls.set(field.name, [
+                    ...(calls.get(field.name) ?? []),
+                    expression,
+                ]);
+                if (field.read) calleeReads.add(field.read);
+            });
+            let reads = 0;
+            let throughFields = 0;
+            const values = new Set<string>();
+            walkFunction(fn, (expression) => {
+                if (expression.kind === "local" && expression.local === local)
+                    reads++;
+                if (
+                    expression.kind === "property" &&
+                    isParameter(expression.object)
+                ) {
+                    throughFields++;
+                    if (!calleeReads.has(expression))
+                        values.add(expression.name);
+                } else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "method" &&
+                    isParameter(expression.callee.receiver)
+                )
+                    throughFields++;
+            });
+            if (reads !== throughFields) continue;
+            for (const [name, sites] of calls) {
+                const target = values.has(name)
+                    ? undefined
+                    : parameterFieldFunction(local, name);
+                if (target && ts.isArrowFunction(target.declaration))
+                    called.set(target, [
+                        ...(called.get(target) ?? []),
+                        ...sites,
+                    ]);
+            }
+        }
+    return called;
 }
 
 /** The class a field's object is: its type's, through a class's polymorphic `this`. */

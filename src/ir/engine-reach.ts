@@ -333,6 +333,7 @@ import {
     type KnownTruthiness,
     assignedValueRead,
     localCalledFunctions,
+    passedFieldCalledFunctions,
     nestedBlocks,
     withPathValues,
     literalRead,
@@ -15437,7 +15438,11 @@ function reachOnce(
     /** The calls whose results nothing reads: a statement's, or its await's. */
     const discardedCalls = new Set<IrExpression>();
     const referenced = new Set<IrFunction>();
-    /** A function a local is declared with, called only through it (`localCalledFunctions`): its calls are all direct. */
+    /**
+     * A function a local is declared with, called only through it
+     * (`localCalledFunctions`), or a parameter's field method only
+     * (`passedFieldCalledFunctions`): its calls are all direct.
+     */
     const calledDirectly = new Set<IrFunction>();
     /** The stores to a glTF group's field (`gltfGroupFieldStore`). */
     const groupFieldStores: (IrExpression & { kind: "assign" })[] = [];
@@ -15652,7 +15657,10 @@ function reachOnce(
                     );
             },
         );
-    for (const [fn, sites] of localCalledFunctions(program)) {
+    for (const [fn, sites] of [
+        ...localCalledFunctions(program),
+        ...passedFieldCalledFunctions(program),
+    ]) {
         calledDirectly.add(fn);
         callSites.set(fn, sites);
     }

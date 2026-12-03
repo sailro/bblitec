@@ -11792,6 +11792,67 @@ void main();
         HEADLESS_REALM_FLAGS,
     );
 });
+test("follows in run order a callback a helper calls off the record its one call passes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+interface Phases {
+    readonly register: () => Promise<unknown>;
+    readonly start: () => Promise<unknown>;
+    readonly isDisposed: () => boolean;
+    readonly ready: () => void;
+}
+async function finish(phases: Phases): Promise<void> {
+    try {
+        await phases.register();
+        if (phases.isDisposed()) {
+            return;
+        }
+        await phases.start();
+        phases.ready();
+    } catch (reason) {
+        console.error(reason);
+    }
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+async function main(): Promise<void> {
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    let disposed = false;
+    await finish({
+        register: () => registerScene(scene),
+        start: () => startEngine(engine),
+        isDisposed: () => disposed,
+        ready: () => {
+            canvas.dataset.ready = "true";
+        },
+    });
+    disposed = true;
+}
+void main();
+`,
+        hostUiOptions(
+            {
+                elements: [
+                    { tag: "canvas", attributes: { id: "renderCanvas" } },
+                ],
+            },
+            { fileName: "record-callbacks.ts" },
+        ),
+    );
+    assert.match(
+        cpp,
+        /bbl::ir::Value f\d+_register\([^)]*\) \{\s*return \(bblscene::bbl_register_scene\(/,
+    );
+    buildIrNative(
+        t,
+        "record-callbacks",
+        cpp,
+        manifest.features,
+        HEADLESS_REALM_FLAGS,
+    );
+});
+
 test("pushes a function onto a scene's before-render list, finds it by identity and splices it out", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine, type SceneContext } from "babylon-lite";
