@@ -5648,6 +5648,14 @@ class ProgramEmitter {
                         held(this.storage.representation(expression)),
                         node,
                     );
+                // An engine object's method of no result, read as a value
+                // (an arrow's body): its statement, then undefined.
+                const statement = this.engineMethodCall(expression, scope);
+                if (statement !== undefined)
+                    return {
+                        cpp: `[&]() -> bbl::ir::Value { ${statement} return bbl::ir::Value(); }()`,
+                        held: "value",
+                    };
                 this.dynamicReceiver(callee.receiver, "A method call", node);
                 return this.methodCall(
                     this.operand(callee.receiver, scope),

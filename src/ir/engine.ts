@@ -701,13 +701,19 @@ function spillLeadingAwaits(program: IrProgram): boolean {
             };
             // `expression` up to and including its first await, the
             // operands before it spilled; undefined where this does not
-            // reach it, or where an engine operation takes or makes what
-            // is awaited, which the stage settles in place.
+            // reach it, or where an engine operation takes what is awaited
+            // or makes it complete, which the stage settles in place.
             const spill = (expression: IrExpression): IrExpression | undefined => {
                 if (engineCallName(expression) !== undefined) return undefined;
                 switch (expression.kind) {
                     case "await": {
-                        if (engineCallName(unview(expression.value)) !== undefined)
+                        // An engine operation the runtime completes before
+                        // it returns is the stage's to settle in place.
+                        const operation = engineCallName(unview(expression.value));
+                        if (
+                            operation !== undefined &&
+                            engineOperation(operation)?.synchronous !== false
+                        )
                             return undefined;
                         const inner = awaits(expression.value)
                             ? spill(expression.value)
