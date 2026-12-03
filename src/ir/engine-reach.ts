@@ -3899,7 +3899,8 @@ function reachOnce(
                 );
             return [];
         }
-        const list = unview(generators);
+        // The literal itself, or the one a path binds a parameter to.
+        const list = literalOf(generators) ?? unview(generators);
         if (
             list.kind !== "array" ||
             list.elements.some((element) => element.spread)

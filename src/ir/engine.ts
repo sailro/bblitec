@@ -4117,9 +4117,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                     : undefined;
             return helper &&
                 helper !== caller &&
-                (helper.async
-                    ? awaited && !returnsPromise(helper, checker)
-                    : !awaited) &&
+                (helper.async ? awaited : !awaited) &&
                 (sites.get(helper) ?? 0) > 1 &&
                 call?.kind === "call" &&
                 passesEach(call, helper) &&
@@ -4279,7 +4277,19 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 const helper = statementHelper(call, fn, awaited);
                 if (!helper || call?.kind !== "call") return undefined;
                 const last = returnedLast(helper);
-                const returned = last?.returned;
+                // An async helper returning a promise: the caller's await
+                // waits on that promise.
+                const returned =
+                    last && helper.async && returnsPromise(helper, checker)
+                        ? {
+                              node: last.returned.node,
+                              type:
+                                  checker.getAwaitedType(last.returned.type) ??
+                                  last.returned.type,
+                              kind: "await" as const,
+                              value: last.returned,
+                          }
+                        : last?.returned;
                 // A parameter nothing reassigns, passed a local of the
                 // caller nothing reassigns: that local itself, so the moved
                 // body reads what the caller holds, no alias between.
@@ -4496,14 +4506,19 @@ function preparesFromParameters(fn: IrFunction): boolean {
     return prepares;
 }
 
-/** Whether a type is a record (no engine object itself, no array) with a property holding an engine object. */
+/**
+ * Whether a type is a record (no engine object itself, no array) with a
+ * property holding an engine object, or a dictionary of them
+ * (`Record<string, Texture2D>`).
+ */
 function holdsEngineRecord(type: ts.Type, checker: ts.TypeChecker): boolean {
     const record = checker.getNonNullableType(type);
+    const entry = record.getStringIndexType();
     return (
         engineHandleKind(record) === undefined &&
         (record.flags & ts.TypeFlags.Object) !== 0 &&
         !checker.isArrayType(record) &&
-        record
+        (record
             .getProperties()
             .some(
                 (property) =>
@@ -4512,7 +4527,10 @@ function holdsEngineRecord(type: ts.Type, checker: ts.TypeChecker): boolean {
                             checker.getTypeOfSymbol(property),
                         ),
                     ) !== undefined,
-            )
+            ) ||
+            (entry !== undefined &&
+                engineHandleKind(checker.getNonNullableType(entry)) !==
+                    undefined))
     );
 }
 

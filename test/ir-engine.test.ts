@@ -3221,6 +3221,46 @@ main().catch(console.error);
     );
 });
 
+test("inlines an async helper returning a node material per call, its texture dictionary and generator list its arguments", () => {
+    const { manifest } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createEsmDirectionalShadowGenerator, createGround, createHemisphericLight, createSceneContext, loadTexture2D, parseNodeMaterialFromSnippet, registerSceneWithShadowSupport, startEngine, type EngineContext, type NodeMaterial, type ShadowGenerator, type Texture2D } from "babylon-lite";
+async function graph(engine: EngineContext, textures: Readonly<Record<string, Texture2D>>, shadowGenerators: readonly ShadowGenerator[]): Promise<NodeMaterial> {
+    return parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, textures, shadowGenerators });
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("c") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 8, { x: 0, y: 0, z: 0 });
+    addToScene(scene, createHemisphericLight([0, 1, 0], 0.2));
+    const light = createDirectionalLight([-1, -2, -1], 1);
+    addToScene(scene, light);
+    const shadow = createEsmDirectionalShadowGenerator(engine, light, { mapSize: 512 });
+    light.shadowGenerator = shadow;
+    const texel = await loadTexture2D(engine, "https://example.com/base.png");
+    const [first, second] = await Promise.all([graph(engine, { baseColor: texel }, [shadow]), graph(engine, {}, [shadow])]);
+    const ground = createGround(engine, { width: 10, height: 10 });
+    ground.receiveShadows = true;
+    ground.material = first;
+    addToScene(scene, ground);
+    const other = createGround(engine, { width: 2, height: 2 });
+    other.material = second;
+    addToScene(scene, other);
+    await registerSceneWithShadowSupport(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "node-material-helper.ts" },
+    );
+    assert.ok((manifest.nodeMaterials?.length ?? 0) > 0);
+    for (const material of manifest.nodeMaterials ?? [])
+        assert.deepEqual(material.shadowLights, [
+            { lightIndex: 1, generatorIndex: 0 },
+        ]);
+});
+
 test("holds an engine handle's type as the program's stored engine", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
