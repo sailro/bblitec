@@ -8534,6 +8534,35 @@ main().catch(console.error);
     assert.match(cpp, /bbl::remove_billboard_sprite\(/);
 });
 
+test("writes a sprite layer's view zoom and position lanes", (t) => {
+    const { cpp, manifest } = compileIrSource(
+        `import { createEngine, createGridSpriteAtlas, createSprite2DLayer, createSpriteRenderer, createTexture2DFromPixels, registerSpriteRenderer, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    const texture = createTexture2DFromPixels(engine, new Uint8Array([255, 255, 255, 255]), 1, 1);
+    const atlas = createGridSpriteAtlas(texture, { cellWidthPx: 1, cellHeightPx: 1 });
+    const layer = createSprite2DLayer(atlas, { capacity: 4 });
+    const sr = createSpriteRenderer(engine, { layers: [layer] });
+    registerSpriteRenderer(sr);
+    const zoom = Number(location.search.slice(1)) || 1;
+    layer.view.positionPx[0] = zoom * 2;
+    layer.view.positionPx[1] = 3;
+    layer.view.zoom = zoom;
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
+        { fileName: "sprite-view.ts" },
+    );
+    for (const pattern of [
+        /\.sprite_layers, [^;]*\)\.view\.position_px\.x = static_cast<float>\(/,
+        /\.sprite_layers, [^;]*\)\.view\.position_px\.y = static_cast<float>\(3\.0\);/,
+        /\.sprite_layers, [^;]*\)\.view\.zoom = static_cast<float>\(/,
+    ])
+        assert.match(cpp, pattern);
+    buildIrNative(t, "sprite-view", cpp, manifest.features);
+});
+
 test("sets a body's velocities and transform, places a child shape, and removes a body and a shape", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";

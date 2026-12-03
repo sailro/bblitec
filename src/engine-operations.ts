@@ -2616,6 +2616,17 @@ export const SCENE_BEFORE_RENDER_LIST = {
         `bbl::scene_list_splice(${scene}.state->before_render, ${start}, ${count})`,
 } as const;
 
+/**
+ * `layer.view`'s fields a program writes (`Sprite2DLayer.view`): its zoom,
+ * its rotation and its `positionPx` lanes, each the layer record's float.
+ */
+export const SPRITE_LAYER_VIEW = {
+    scalars: ["zoom", "rotation"] as readonly string[],
+    positionLanes: ["position_px.x", "position_px.y"] as readonly string[],
+    writeCpp: (engine: string, layer: string, field: string, value: string): string =>
+        `${recordAt(`${engine}.sprite_layers`, layer)}.view.${field} = static_cast<float>(${value});`,
+} as const;
+
 /** `bbl::EngineOptions`: a window's title and size, and its creation options, in declaration order. */
 export function engineOptionsCpp(
     title: string,

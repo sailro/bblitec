@@ -2274,13 +2274,38 @@ class ProgramEmitter {
         );
     }
 
-    /** `object.<vector>.<component> op= value` on a handle-held object, as statements; undefined for another store. */
+    /**
+     * `object.<vector>.<component> op= value` on a handle-held object, as
+     * statements, a lane of a list member written as `<vector>.<list>` and
+     * its index generation knows (`layer.view.positionPx[0]`); undefined
+     * for another store.
+     */
     private engineVectorComponentStore(
         value: IrExpression,
         scope: Scope,
     ): readonly string[] | undefined {
-        if (value.kind !== "assign" || value.target.kind !== "property")
-            return undefined;
+        if (value.kind !== "assign") return undefined;
+        if (value.target.kind === "element") {
+            const list = unview(value.target.object);
+            const vector = list.kind === "property" ? unview(list.object) : undefined;
+            const index = generationValue(value.target.index);
+            if (
+                list.kind !== "property" ||
+                vector?.kind !== "property" ||
+                typeof index !== "number" ||
+                !this.engineTypeOf(vector.object, true)
+            )
+                return undefined;
+            return this.engine(value.node, scope).vectorComponentWrite(
+                this.propertyObjectOperand(vector.object, scope),
+                `${vector.name}.${list.name}`,
+                String(index),
+                this.engineOperand(value.value, scope),
+                value,
+                value.operator,
+            );
+        }
+        if (value.target.kind !== "property") return undefined;
         // Through a view of the member (`material._anisotropy!.intensity`).
         const vector = unview(value.target.object);
         if (

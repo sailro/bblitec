@@ -142,6 +142,7 @@ import {
 import {
     engineCreationCpp,
     requiredLimitsCpp,
+    SPRITE_LAYER_VIEW,
     type EngineCreationOptions,
     realmEngineCreationCpp,
     realmEngineStartCpp,
@@ -2336,6 +2337,36 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return [
                     `${recordAt(`${options.engine}.materials`, object.cpp)}.${layer.field} = static_cast<float>(${spellArgument({ kind: "number", precision: "double" }, value, component)});`,
+                ];
+            }
+            // A sprite layer's view field (`SPRITE_LAYER_VIEW`): its zoom or
+            // rotation, or a lane of its `positionPx`.
+            const viewField =
+                object.handle !== "sprite-layer"
+                    ? undefined
+                    : vector === "view" &&
+                        SPRITE_LAYER_VIEW.scalars.includes(component)
+                      ? component
+                      : vector === "view.positionPx"
+                        ? SPRITE_LAYER_VIEW.positionLanes[Number(component)]
+                        : undefined;
+            if (viewField) {
+                if (operator !== undefined)
+                    return refuse(
+                        node,
+                        "A compound store to a sprite layer's view is not spelled yet.",
+                    );
+                return [
+                    SPRITE_LAYER_VIEW.writeCpp(
+                        options.engine,
+                        object.cpp,
+                        viewField,
+                        spellArgument(
+                            { kind: "number", precision: "double" },
+                            value,
+                            component,
+                        ),
+                    ),
                 ];
             }
             // A text layer's position lane, the previous value read first

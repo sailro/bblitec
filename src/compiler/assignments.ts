@@ -5,6 +5,7 @@ import {
     renderTextureSamplerCpp,
     SCENE_SKELETON,
     sceneCameraAssignmentCpp,
+    SPRITE_LAYER_VIEW,
     taskGateStoreCpp,
 } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
@@ -1406,7 +1407,7 @@ function emitSpriteLayerViewAssignment(
     let field: string | undefined;
     if (
         ts.isPropertyAccessExpression(left) &&
-        (left.name.text === "zoom" || left.name.text === "rotation") &&
+        SPRITE_LAYER_VIEW.scalars.includes(left.name.text) &&
         ts.isPropertyAccessExpression(context.unwrap(left.expression)) &&
         (context.unwrap(left.expression) as ts.PropertyAccessExpression).name
             .text === "view"
@@ -1441,8 +1442,7 @@ function emitSpriteLayerViewAssignment(
                 );
             }
             layerExpression = position.expression;
-            field =
-                index.staticNumber === 0 ? "position_px.x" : "position_px.y";
+            field = SPRITE_LAYER_VIEW.positionLanes[index.staticNumber];
         }
     }
     if (!layerExpression || !field) return false;
@@ -1451,7 +1451,12 @@ function emitSpriteLayerViewAssignment(
     context.expectKind(layer, "sprite-layer", layerExpression);
     context.emit({
         kind: "expression",
-        code: `${recordAt(`${context.requireEngine(layer, layerExpression)}.sprite_layers`, layer.cpp)}.view.${field} = static_cast<float>(${context.compileNumber(expression.right, "double")});`,
+        code: SPRITE_LAYER_VIEW.writeCpp(
+            context.requireEngine(layer, layerExpression),
+            layer.cpp,
+            field,
+            context.compileNumber(expression.right, "double"),
+        ),
     });
     return true;
 }
