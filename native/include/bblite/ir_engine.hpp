@@ -18,6 +18,36 @@
 namespace bbl::ir {
 
 /**
+ * Polylines a program holds (`Vec3[][]`, or one `Vec3[]` row): the nested
+ * data the generated line flatten reads, each point's x, y and z ToNumber;
+ * a TypeError for a value that is not such a list.
+ */
+[[nodiscard]] inline std::vector<std::vector<Vec3>> line_rows(const Value& lines, bool row) {
+    const auto list = [](const Value& value) -> const Array<Value>& {
+        if (const auto* values = value.get_if<Array<Value>>())
+            return *values;
+        throw js::NamedError("TypeError", "A line's points are not a list.");
+    };
+    const auto points = [&](const Value& value) {
+        std::vector<Vec3> out;
+        for (const Value& point : list(value)) {
+            PropertyCache x, y, z;
+            out.push_back(Vec3{static_cast<float>(to_number(get(point, "x", x))),
+                               static_cast<float>(to_number(get(point, "y", y))),
+                               static_cast<float>(to_number(get(point, "z", z)))});
+        }
+        return out;
+    };
+    std::vector<std::vector<Vec3>> rows;
+    if (row)
+        rows.push_back(points(lines));
+    else
+        for (const Value& each : list(lines))
+            rows.push_back(points(each));
+    return rows;
+}
+
+/**
  * A mesh's `_gpu` as the program sees it: present and truthy for every mesh
  * the loader made; its fields are the engine's, a dynamic read of which is
  * `Unsupported`.

@@ -581,11 +581,12 @@ import {
 import {
     checkLineSystemPermutation,
     checkLineThinInstanceFlags,
-    LINE_SYSTEM_OPTIONS,
     LINE_SYSTEM_SHAPE,
+    LINES_SHAPE,
     lineRowsCpp,
     lineSystemCreationCpp,
     lineMaterialCreationCpp,
+    ownColorLineMaterialCpp,
     lineSystemUpdateCpp,
     lineSystemOwnedOption,
     lineSystemOwnedRefusal,
@@ -8677,23 +8678,27 @@ function reachOnce(
                 textureObjectFacts.set(loaded, { invertY: true });
                 return loaded;
             }
-            // A line system of polylines generation knows, drawn by the line
-            // variant its flags settle.
-            case "createLineSystem": {
+            // A line system of polylines (`createLines`, the pin's one
+            // polyline through it, its points the one row), drawn by the
+            // line variant its flags settle.
+            case "createLineSystem":
+            case "createLines": {
+                const shape =
+                    name === "createLines" ? LINES_SHAPE : LINE_SYSTEM_SHAPE;
                 const options = argument(call, 1);
                 if (!options || unview(options).kind !== "object")
                     return refuse(
                         call.node,
-                        "createLineSystem's options are an object literal here.",
+                        `${name}'s options are an object literal here.`,
                     );
                 const value = lineOptionValues(
                     options,
-                    LINE_SYSTEM_OPTIONS,
-                    LINE_SYSTEM_SHAPE.supported,
+                    shape.options,
+                    shape.supported,
                 );
                 const system = {
-                    name: lineName(options, value, LINE_SYSTEM_SHAPE.name),
-                    ...lineGeometry(options, value, LINE_SYSTEM_SHAPE.missing),
+                    name: lineName(options, value, shape.name),
+                    ...lineGeometry(options, value, shape.missing, shape.points),
                 };
                 const context = { sceneManifest, fail: refuse };
                 // A material the call passes owns every option but the
@@ -8742,11 +8747,11 @@ function reachOnce(
                 preparedCalls.set(call, (_engine, [engine, bag]) => {
                     const owner =
                         engine?.cpp ??
-                        refuse(call.node, "createLineSystem takes its engine.");
+                        refuse(call.node, `${name} takes its engine.`);
                     return lineSystemCreationCpp(
                         owner,
                         stringLiteral(system.name),
-                        lineRowsCpp("bbl::Vec3", system.lines),
+                        linesCpp(system, bag, shape.points, call.node),
                         system.colors &&
                             lineRowsCpp("bbl::Vec4", system.colors),
                         variant
@@ -8783,21 +8788,34 @@ function reachOnce(
                     call.node,
                     flags,
                 );
-                if (
-                    lineMaterialOwnColor(
-                        context,
-                        variant.name,
-                        call.node,
-                        flags.color,
-                    )
-                )
-                    return refuse(
-                        call.node,
-                        "A line material whose colour differs from the one its program registered sets its own lineColor uniform, which is not reached yet.",
-                    );
-                preparedCalls.set(call, (engine) =>
-                    lineMaterialCreationCpp(engine, variant.id),
+                // A colour other than its program's sets its own uniform.
+                const color = lineMaterialOwnColor(
+                    context,
+                    variant.name,
+                    call.node,
+                    flags.color,
                 );
+                const slot =
+                    color &&
+                    shaderUniformSlot(
+                        sceneManifest,
+                        variant.name,
+                        "lineColor",
+                        [4],
+                        call.node,
+                        (message) => refuse(call.node, message),
+                    );
+                preparedCalls.set(call, (engine) => {
+                    const created = lineMaterialCreationCpp(engine, variant.id);
+                    return slot
+                        ? ownColorLineMaterialCpp(
+                              engine,
+                              created,
+                              slot.offset,
+                              color,
+                          )
+                        : created;
+                });
                 return {
                     kind: "material",
                     value: { kind: "material", cpp: "", shaderVariant: variant.name },
@@ -8821,7 +8839,12 @@ function reachOnce(
                     lineSystemUpdateCpp(
                         engine,
                         spelledOperand(call, name, operands)(1).cpp,
-                        lineRowsCpp("bbl::Vec3", geometry.lines),
+                        linesCpp(
+                            geometry,
+                            spelledOperand(call, name, operands)(2),
+                            false,
+                            call.node,
+                        ),
                         geometry.colors &&
                             lineRowsCpp("bbl::Vec4", geometry.colors),
                     ),
@@ -9602,7 +9625,7 @@ function reachOnce(
                         kind: "surface-scene-registration",
                     });
                 } else sceneRegistrations.push(call.node);
-                registered = true;
+                if (!atRunTime) registered = true;
                 registerSceneTopology(
                     registeredTopologies,
                     sceneValue(args[0]),
@@ -14566,7 +14589,15 @@ function reachOnce(
         // walk's selection, the same at every call (`foldedLightmapMeshWalk`).
         const walk =
             name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
+        // A scene the reach knows, registered at a time the run decides:
+        // its topology, the same at every call; whether run order
+        // registered a scene stays run order's (`registered`).
+        const scene =
+            name === "registerScene"
+                ? sceneValue(boundValue(argument(call, 0) ?? call))
+                : undefined;
         if (
+            scene !== undefined ||
             recordsNothingPerCall(operation) ||
             // A texture load the run selects among packaged files records
             // the same candidates at every call (`selectedUrls`).
@@ -17869,7 +17900,35 @@ function lineGeometry(
     options: IrExpression,
     value: ReturnType<typeof lineOptionValues>,
     missing: string,
-): { readonly lines: number[][][]; readonly colors?: number[][][] } {
+    points = false,
+): {
+    /** Its rows generation knows; undefined for rows only the run knows. */
+    readonly lines: number[][][] | undefined;
+    readonly colors?: number[][][];
+} {
+    const key = points ? "points" : "lines";
+    // Rows only the run knows, without colours (whose counts generation
+    // would need), read at run time (`linesCpp`).
+    if (value(key) === UNKNOWN_AT_GENERATION) {
+        if (value("colors") !== undefined)
+            refuse(
+                options.node,
+                "Line colours need their lines' point counts known at generation.",
+            );
+        return { lines: undefined };
+    }
+    // One polyline's points, its one row.
+    if (points) {
+        const known = value(key);
+        const row =
+            known === undefined || known === UNKNOWN_AT_GENERATION
+                ? undefined
+                : knownList(known);
+        const lanes = row?.map((point) => recordLanes(point, ["x", "y", "z"]));
+        if (!lanes || lanes.some((point) => point === undefined))
+            return refuse(options.node, missing);
+        return { lines: [lanes as number[][]] };
+    }
     const rows = (
         name: string,
         lanes: readonly string[],
@@ -17910,6 +17969,24 @@ function lineGeometry(
             );
     }
     return { lines, ...(colors ? { colors } : {}) };
+}
+
+/**
+ * A line call's rows of points as the generated flatten reads them: the
+ * ones generation knows, else the run's (`bbl::ir::line_rows`, a list of
+ * `{ x, y, z }` points, or a list of such lists).
+ */
+function linesCpp(
+    geometry: { readonly lines: number[][][] | undefined },
+    options: SpelledField | undefined,
+    points: boolean,
+    site: ts.Node,
+): string {
+    if (geometry.lines) return lineRowsCpp("bbl::Vec3", geometry.lines);
+    const rows =
+        options?.field?.(points ? "points" : "lines") ??
+        refuse(site, "A line call's rows are not spelled here.");
+    return `bbl::ir::line_rows(${rows.cpp}, ${points})`;
 }
 
 /**

@@ -7151,6 +7151,20 @@ export const ENGINE_OPERATIONS = operations({
         result: "mesh",
         synchronous: true,
     },
+    /** The pin's one polyline through `createLineSystem`, spelled as it is. */
+    createLines: {
+        features: [
+            "mesh:lines",
+            "material:shader",
+            "renderer:scene",
+            "mesh:from-data",
+        ],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: (_engine, [, creation]) => creation ?? "",
+        result: "mesh",
+        synchronous: true,
+    },
     /**
      * The pin's grid, a ShaderMaterial generation folds from its options
      * (`reachFoldedGridMaterial`): the engine reach spells its creation

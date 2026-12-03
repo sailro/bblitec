@@ -2115,13 +2115,25 @@ class ProgramEmitter {
         )
             return undefined;
         const object = this.propertyObjectOperand(value.target.object, scope);
-        return this.engine(value.node, scope).write(
+        // A value read lane by lane whose read runs code is bound once
+        // first, where reading the object runs none.
+        const bindings: EngineBinding[] = [];
+        const write = this.engine(value.node, scope).write(
             object,
             value.target.name,
-            this.engineOperand(value.value, scope),
+            this.engineOperand(
+                value.value,
+                scope,
+                hasEffects(value.target.object, this.accessorsDefined)
+                    ? undefined
+                    : bindings,
+            ),
             value,
             value.operator,
         );
+        return bindings.length === 0 || write === undefined
+            ? write
+            : `{ ${bindings.flatMap((binding) => binding.statements).join(" ")} ${write} }`;
     }
 
     /**

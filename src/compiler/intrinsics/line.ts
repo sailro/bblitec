@@ -164,7 +164,7 @@ export function compileLineIntrinsic(
             return {
                 kind: "material",
                 cpp: slot
-                    ? `[&] { const auto material = ${created}; bbl::set_shader_uniform_value(${engine}, material, ${slot.offset}u, ${color!.map((component) => `${floatLiteral(component)}`).join(", ")}); return material; }()`
+                    ? ownColorLineMaterialCpp(engine, created, slot.offset, color!)
                     : created,
                 engineCpp: engine,
                 shaderVariant: variant.name,
@@ -234,7 +234,7 @@ export const LINE_SYSTEM_SHAPE: LineSystemShape = {
     points: false,
 };
 
-const LINES_SHAPE: LineSystemShape = {
+export const LINES_SHAPE: LineSystemShape = {
     options: LINE_SYSTEM_OPTIONS.map((option) =>
         option === "lines" ? "points" : option,
     ),
@@ -328,6 +328,20 @@ function compileLineSystem(
         ),
         engineCpp: engine.engineCpp ?? engine.cpp,
     };
+}
+
+/**
+ * A line material whose colour differs from its program's registered one
+ * (`lineMaterialOwnColor`): created, then its `lineColor` uniform at
+ * `offset` written, as both pipelines spell it.
+ */
+export function ownColorLineMaterialCpp(
+    engine: string,
+    created: string,
+    offset: number,
+    color: readonly number[],
+): string {
+    return `[&] { const auto material = ${created}; bbl::set_shader_uniform_value(${engine}, material, ${offset}u, ${color.map((component) => floatLiteral(component)).join(", ")}); return material; }()`;
 }
 
 /** A line system's creation: its mesh name, its rows of points and of colours, and its material. */
