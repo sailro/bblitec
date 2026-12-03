@@ -477,7 +477,10 @@ export function registeredPackagedUrl(
 /** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
 export function packagedResponseEntries(
     context: Pick<StaticFetchContext, "cppString" | "options">,
-    assets: readonly { readonly logicalSource: string; readonly output: string }[],
+    assets: readonly {
+        readonly logicalSource: string;
+        readonly output: string;
+    }[],
     spell: (url: string) => string = (url) => url,
 ): string[] {
     return assets.map(({ logicalSource, output }) => {

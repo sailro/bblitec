@@ -55,7 +55,9 @@ export const LIBRARY_URL_SOURCES: ReadonlyMap<
 ]);
 
 /** A declared type's pinned name: `T`, or `T` of `Promise<T>`. */
-export function declaredName(node: ts.TypeNode | undefined): string | undefined {
+export function declaredName(
+    node: ts.TypeNode | undefined,
+): string | undefined {
     if (
         !node ||
         !ts.isTypeReferenceNode(node) ||
@@ -103,7 +105,8 @@ export function compileLoweredLibraryIntrinsic(
                 .cpp;
         };
         const urlSource = LIBRARY_URL_SOURCES.get(type ?? "");
-        if (urlSource) return registeredPackagedUrl(context, call, site, urlSource).url;
+        if (urlSource)
+            return registeredPackagedUrl(context, call, site, urlSource).url;
         switch (type) {
             case "EngineContext":
                 return `bbl::StoredEngine(${held(context.compileValue(site), "engine", "library_engine")})`;

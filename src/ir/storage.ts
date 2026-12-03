@@ -879,11 +879,19 @@ export function analyzeStorage(
 
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
-            const result = representationOf(checker, value.returnType, bakedVideos);
+            const result = representationOf(
+                checker,
+                value.returnType,
+                bakedVideos,
+            );
             return {
                 kind: "function",
                 parameters: value.parameters.map((parameter) =>
-                    representationOf(checker, parameter.local.type, bakedVideos),
+                    representationOf(
+                        checker,
+                        parameter.local.type,
+                        bakedVideos,
+                    ),
                 ),
                 // A result that may be an unchecked undefined is never unboxed.
                 result:
@@ -1058,7 +1066,11 @@ export function analyzeStorage(
         changed = false;
         for (const [local, value] of stores) {
             if (unchecked.has(local)) continue;
-            const held = representationOf(checker, local.type, bakedVideos).kind;
+            const held = representationOf(
+                checker,
+                local.type,
+                bakedVideos,
+            ).kind;
             // An unboxed local holds an unchecked value dynamic; any other but
             // an engine handle (a Value either way) passes its absence on
             // (`last && same(last)` with `last = data[data.length - 1]`).
@@ -1067,7 +1079,9 @@ export function analyzeStorage(
             if (
                 unboxed(representationOf(checker, local.type, bakedVideos))
                     ? representation(value).kind === "dynamic" &&
-                      unboxed(representationOf(checker, value.type, bakedVideos))
+                      unboxed(
+                          representationOf(checker, value.type, bakedVideos),
+                      )
                     : held === "handle"
                       ? otherEngineObject(representation(local), value)
                       : mayBeUnchecked(value)
@@ -1133,7 +1147,9 @@ export function representationOf(
     if (resources.size === 1 && resource !== undefined)
         return { kind: "resource", resource, absent };
     // An engine object is its native handle, whatever its members.
-    const handles = new Set(present.map((member) => nativeHandleKind(member, bakedVideos)));
+    const handles = new Set(
+        present.map((member) => nativeHandleKind(member, bakedVideos)),
+    );
     const handle = [...handles][0];
     if (handles.size === 1 && handle !== undefined)
         return { kind: "handle", handle, absent };
@@ -1172,7 +1188,11 @@ export function representationOf(
                             bakedVideos,
                         ),
                     ),
-                result: representationOf(checker, signature.getReturnType(), bakedVideos),
+                result: representationOf(
+                    checker,
+                    signature.getReturnType(),
+                    bakedVideos,
+                ),
                 absent,
             };
         }

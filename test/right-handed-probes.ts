@@ -36,7 +36,8 @@ const probes = {
             context.store.getSourceFile("src/loader-gltf/gltf-parser.ts"),
         ),
     /** The imported root's TRS setters and their publish over flattened worlds. */
-    assetRootTransform: (context) => assetRootTransformSource(context, false, true),
+    assetRootTransform: (context) =>
+        assetRootTransformSource(context, false, true),
     gltfLoaderAdapter: (context) =>
         new GltfLowerer(context).lowerLoaderAdapter().source,
     /** The IR pipeline's C++ of a program (`{ source, asset }`, the asset the text every load reads). */

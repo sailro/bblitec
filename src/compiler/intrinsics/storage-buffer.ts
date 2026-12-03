@@ -41,7 +41,13 @@ export function isGpuBufferSourceType(type: DataType | undefined): boolean {
 export const COMPUTE_STORAGE_BUFFER = {
     features: ["material:shader-storage", "compute:storage-buffer"] as const,
     /** Its options: `label` a string, each other a flag. */
-    optionNames: ["label", "writable", "vertex", "index", "indirect"] as readonly string[],
+    optionNames: [
+        "label",
+        "writable",
+        "vertex",
+        "index",
+        "indirect",
+    ] as readonly string[],
     optionRefusal: (name: string) => `Unrepresented storage option: ${name}.`,
     realmRefusal: "GPU storage allocations require a realm-owned engine.",
     /** `source` a `bbl::StorageBufferSource`, `options` a `bbl::StorageBufferOptions`. */
@@ -182,7 +188,11 @@ export function compileCreateStorageBuffer(
     if (options) writeOptions(options);
     return {
         kind: "storage-buffer",
-        cpp: COMPUTE_STORAGE_BUFFER.createCpp(engine.ownedEngineCpp, `bbl::storage_buffer_source(${source.cpp})`, `std::move(${target})`),
+        cpp: COMPUTE_STORAGE_BUFFER.createCpp(
+            engine.ownedEngineCpp,
+            `bbl::storage_buffer_source(${source.cpp})`,
+            `std::move(${target})`,
+        ),
         engineCpp: engine.cpp,
     };
 }

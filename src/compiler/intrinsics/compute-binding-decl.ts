@@ -27,7 +27,12 @@ export const COMPUTE_BINDING_DECL = {
     /** An option's native member and its form, by name. */
     option: (
         name: string,
-    ): { readonly cpp: string; readonly form: "number" | "boolean" | "string" } | undefined => {
+    ):
+        | {
+              readonly cpp: string;
+              readonly form: "number" | "boolean" | "string";
+          }
+        | undefined => {
         if (!Object.hasOwn(computeBindingOptionFields, name)) return undefined;
         const field = computeBindingOptionFields[name]!;
         return {
@@ -43,7 +48,8 @@ export const COMPUTE_BINDING_DECL = {
     required: ["group", "binding"] as const,
     requiredRefusal: (key: string) =>
         `Compute binding options require a present numeric ${key}.`,
-    unrepresented: (name: string) => `Unrepresented compute binding option ${name}.`,
+    unrepresented: (name: string) =>
+        `Unrepresented compute binding option ${name}.`,
     callCpp: (factory: string, label: string, options: string) =>
         `bbl::${factory}(${label}, ${options})`,
 };

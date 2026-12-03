@@ -202,7 +202,8 @@ export function resolveConditionalOptions(
             (message) => context.fail(options, message),
         );
     });
-    if (lines.length > 0) context.fail(options, CONDITIONAL_OPTIONS.plainValues);
+    if (lines.length > 0)
+        context.fail(options, CONDITIONAL_OPTIONS.plainValues);
     return resolved;
 }
 

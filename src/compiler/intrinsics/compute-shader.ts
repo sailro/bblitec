@@ -36,7 +36,10 @@ export const COMPUTE_SHADER = {
     }),
     /** Records a program the manifest has not recorded yet (an empty source or entry point records none). */
     record: (
-        manifest: Pick<ComputeShaderIntrinsicContext["sceneManifest"], "reachedComputePrograms">,
+        manifest: Pick<
+            ComputeShaderIntrinsicContext["sceneManifest"],
+            "reachedComputePrograms"
+        >,
         program: ComputeProgram,
     ): void => {
         if (
@@ -55,13 +58,16 @@ export const COMPUTE_SHADER = {
         ["name", "name"],
     ]) as ReadonlyMap<string, string>,
     defaultEntryPoint: computeShaderDefaultEntryPoint,
-    knownRefusal: "Compute shaders require generation-known WGSL and entry points.",
+    knownRefusal:
+        "Compute shaders require generation-known WGSL and entry points.",
     realmRefusal: "Compute shaders require a realm-owned engine.",
-    unrepresented: (name: string) => `Unrepresented compute shader option ${name}.`,
+    unrepresented: (name: string) =>
+        `Unrepresented compute shader option ${name}.`,
     createCpp: (engine: string, options: string) =>
         `bbl::create_compute_shader(${engine}, ${options})`,
     /** The packaged artifact a shader runs (`shader->artifact`). */
-    artifactCpp: (program: ComputeProgram) => stringLiteral(`${program.name}.comp`),
+    artifactCpp: (program: ComputeProgram) =>
+        stringLiteral(`${program.name}.comp`),
     prepareCpp: (shader: string) => `bbl::prepare_compute_shader(${shader})`,
     disposeCpp: (shader: string) => `bbl::dispose_compute_shader(${shader})`,
 };
@@ -137,7 +143,10 @@ export function compileComputeShaderIntrinsic(
                 return;
             }
             if (member.name !== "bindings")
-                return context.fail(site, COMPUTE_SHADER.unrepresented(member.name));
+                return context.fail(
+                    site,
+                    COMPUTE_SHADER.unrepresented(member.name),
+                );
             if (member.value?.kind === "tuple" && member.value.tupleElements) {
                 for (const item of member.value.tupleElements) {
                     context.expectKind(item, "compute-binding-decl", site);

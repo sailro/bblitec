@@ -200,7 +200,11 @@ export function compileSkeletonIntrinsic(
                 kind: "declaration",
                 type: `const ${handleCppType("bone")}`,
                 name: bone,
-                initializer: BONE_CONTROL.boneByName(engine, skeleton.cpp, name),
+                initializer: BONE_CONTROL.boneByName(
+                    engine,
+                    skeleton.cpp,
+                    name,
+                ),
             });
             return {
                 kind: "bone",

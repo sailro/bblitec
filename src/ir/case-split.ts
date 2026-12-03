@@ -135,7 +135,10 @@ export function splitCreationCases(
 const callSiteSelections = new WeakSet<IrExpression>();
 
 /** What each call site passes the parameters of a creation's function, by the creation `splitCallSites` made for the site. */
-const siteArguments = new WeakMap<IrExpression, ReadonlyMap<IrLocal, IrExpression>>();
+const siteArguments = new WeakMap<
+    IrExpression,
+    ReadonlyMap<IrLocal, IrExpression>
+>();
 
 /**
  * The argument the call site a creation was made for (`splitCallSites`)
@@ -234,7 +237,8 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
                 const at = index.get(expression);
                 if (at === undefined || expression.kind !== "call")
                     return undefined;
-                const omitted = fn.parameters.length - expression.arguments.length;
+                const omitted =
+                    fn.parameters.length - expression.arguments.length;
                 return {
                     ...expression,
                     arguments: [
@@ -262,7 +266,10 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
             });
         fn.parameters.push({ local: site, rest: false });
         rewriteFunction(fn, (expression) => {
-            if (!creations.includes(expression) && !setters.includes(expression))
+            if (
+                !creations.includes(expression) &&
+                !setters.includes(expression)
+            )
                 return undefined;
             const selected = selection(
                 expression,
@@ -276,7 +283,9 @@ function splitCallSites(program: IrProgram, checker: ts.TypeChecker): void {
                             new Map(
                                 parameters.flatMap((parameter, position) => {
                                     const passed = call.arguments[position];
-                                    return passed ? [[parameter, passed.value]] : [];
+                                    return passed
+                                        ? [[parameter, passed.value]]
+                                        : [];
                                 }),
                             ),
                         );
@@ -300,7 +309,9 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
                 const name = engineCallName(expression);
                 const first = engineOperation(name ?? "")?.parameters[0];
                 const argument =
-                    expression.kind === "call" ? expression.arguments[0] : undefined;
+                    expression.kind === "call"
+                        ? expression.arguments[0]
+                        : undefined;
                 if (
                     first?.kind === "handle" &&
                     first.handle === "material" &&
@@ -315,7 +326,10 @@ function takenAsMaterial(program: IrProgram): Set<IrExpression> {
                     statement.initializer &&
                     !statement.local.reassigned
                 )
-                    declaredWith.set(statement.local, unview(statement.initializer));
+                    declaredWith.set(
+                        statement.local,
+                        unview(statement.initializer),
+                    );
             },
         ).block(fn.body);
     return new Set(
@@ -341,7 +355,9 @@ function materialSetters(
             const first = engineOperation(engineCallName(expression) ?? "")
                 ?.parameters[0];
             const argument =
-                expression.kind === "call" ? expression.arguments[0] : undefined;
+                expression.kind === "call"
+                    ? expression.arguments[0]
+                    : undefined;
             if (
                 first?.kind !== "handle" ||
                 first.handle !== "material" ||
@@ -354,7 +370,8 @@ function materialSetters(
                 material.kind === "local"
                     ? declaredWith.get(material.local)
                     : material;
-            if (created && creations.includes(created)) setters.push(expression);
+            if (created && creations.includes(created))
+                setters.push(expression);
         },
         (statement) => {
             if (
@@ -362,7 +379,10 @@ function materialSetters(
                 statement.initializer &&
                 !statement.local.reassigned
             )
-                declaredWith.set(statement.local, unview(statement.initializer));
+                declaredWith.set(
+                    statement.local,
+                    unview(statement.initializer),
+                );
         },
     ).block(fn.body);
     return setters;
@@ -372,10 +392,16 @@ function materialSetters(
  * Whether a creation's `plugins` option reads a parameter of `fn`: a list
  * generation folds (`materialPluginFold`), so each call site's own.
  */
-function pluginsReadParameters(creation: IrExpression, fn: IrFunction): boolean {
-    const options = creation.kind === "call" ? creation.arguments[0] : undefined;
+function pluginsReadParameters(
+    creation: IrExpression,
+    fn: IrFunction,
+): boolean {
+    const options =
+        creation.kind === "call" ? creation.arguments[0] : undefined;
     const plugins =
-        options && !options.spread ? objectField(options.value, "plugins") : undefined;
+        options && !options.spread
+            ? objectField(options.value, "plugins")
+            : undefined;
     return plugins !== undefined && readsParameter(plugins, fn);
 }
 
@@ -410,7 +436,10 @@ function returnedCreations(fn: IrFunction): IrExpression[] {
                 statement.initializer &&
                 !statement.local.reassigned
             )
-                declaredWith.set(statement.local, unview(statement.initializer));
+                declaredWith.set(
+                    statement.local,
+                    unview(statement.initializer),
+                );
             if (statement.kind === "return" && statement.value)
                 returned.push(unview(statement.value));
         },
@@ -483,7 +512,8 @@ function splitCreation(
     const [argument] = call.arguments;
     if (!argument || argument.spread) return undefined;
     const options = unview(argument.value);
-    if (options.kind !== "object" || composedKnown(options, checker)) return undefined;
+    if (options.kind !== "object" || composedKnown(options, checker))
+        return undefined;
     const selectors = parameterSelectors(fn, checker);
     const arms = outcomeCombinations(selectors);
     if (arms.length < 2 || arms.length > MAX_ARMS) return undefined;
@@ -611,7 +641,8 @@ function walkedLists(program: IrProgram): Map<IrFunction, IrExpression> {
             )
                 return;
             const [first] = expression.arguments;
-            const callback = first && !first.spread ? unview(first.value) : undefined;
+            const callback =
+                first && !first.spread ? unview(first.value) : undefined;
             if (callback?.kind === "closure")
                 lists.set(callback.function, expression.callee.receiver);
         });
@@ -1265,7 +1296,12 @@ function residualOptions(
         const known = generationValue(part);
         fields.push(
             isPrimitive(known) && part.kind !== "constant"
-                ? { node: part.node, type: part.type, kind: "constant", value: known }
+                ? {
+                      node: part.node,
+                      type: part.type,
+                      kind: "constant",
+                      value: known,
+                  }
                 : part,
         );
     }

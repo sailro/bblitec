@@ -73,19 +73,17 @@ export function bakeCanvasReadbackCalls(
         if (engineHandleKind(argument.type) === "engine")
             return { kind: "engine", cpp: "" };
         const known = generationValue(argument);
-        return (
-            typeof known === "string"
-                ? { kind: "string", cpp: "", staticString: known }
-                : typeof known === "number"
-                  ? { kind: "number", cpp: "", staticNumber: known }
-                  : typeof known === "boolean"
-                    ? { kind: "boolean", cpp: "", staticBoolean: known }
-                    : known !== UNKNOWN_AT_GENERATION &&
-                        known !== undefined &&
-                        known !== null
-                      ? { kind: "data", cpp: "", staticJson: known }
-                      : { kind: "data", cpp: "" }
-        );
+        return typeof known === "string"
+            ? { kind: "string", cpp: "", staticString: known }
+            : typeof known === "number"
+              ? { kind: "number", cpp: "", staticNumber: known }
+              : typeof known === "boolean"
+                ? { kind: "boolean", cpp: "", staticBoolean: known }
+                : known !== UNKNOWN_AT_GENERATION &&
+                    known !== undefined &&
+                    known !== null
+                  ? { kind: "data", cpp: "", staticJson: known }
+                  : { kind: "data", cpp: "" };
     };
     const context = {
         checker,
@@ -159,10 +157,7 @@ export function bakeCanvasReadbackCalls(
  * statements read, declared with an awaited call of a pure image loader
  * (`pureLoader`).
  */
-function eraseBakedDraws(
-    fn: IrFunction,
-    context2d: IrLocal,
-): void {
+function eraseBakedDraws(fn: IrFunction, context2d: IrLocal): void {
     const onContext = (value: IrExpression): boolean => {
         const target =
             value.kind === "assign" && value.target.kind === "property"
@@ -187,7 +182,7 @@ function eraseBakedDraws(
         });
         return count;
     };
-    for (let changed = true; changed; ) {
+    for (let changed = true; changed;) {
         changed = false;
         rewriteBlocks(fn.body, (statement) => {
             if (

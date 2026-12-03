@@ -354,7 +354,9 @@ export function compileCanvasValue(
         };
     if (
         ts.isTypeOfExpression(node) &&
-        NATIVE_FUNCTION_GLOBALS.has(context.libraryGlobal(node.expression) ?? "")
+        NATIVE_FUNCTION_GLOBALS.has(
+            context.libraryGlobal(node.expression) ?? "",
+        )
     ) {
         return {
             kind: "string",

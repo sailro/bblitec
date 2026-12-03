@@ -1141,8 +1141,7 @@ export function audioWrite(
             feature: "audio:buffer-source",
         };
     const loop = SOURCE_LOOP_MEMBERS.find(([name]) => name === property);
-    if (loop)
-        return { record, form: loop[1], feature: "audio:buffer-source" };
+    if (loop) return { record, form: loop[1], feature: "audio:buffer-source" };
     if (PANNER_PROPERTIES.some(([name]) => name === property))
         return { record, form: "number", feature: "audio:panner" };
     if (PANNER_MODELS.some(([name]) => name === property))

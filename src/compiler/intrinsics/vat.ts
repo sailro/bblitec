@@ -40,7 +40,10 @@ export const VAT_BONE_CAPTURE_FIELDS: Readonly<Record<string, string>> = {
  * rgba32float texture, with its texels, and its counts.
  */
 export const VAT_BAKE_FIELDS: Readonly<
-    Record<string, { readonly field: string; readonly value: "gpu-texture" | "number" }>
+    Record<
+        string,
+        { readonly field: string; readonly value: "gpu-texture" | "number" }
+    >
 > = {
     texture: { field: "texture", value: "gpu-texture" },
     boneCount: { field: "bone_count", value: "number" },

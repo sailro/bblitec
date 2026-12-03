@@ -1085,7 +1085,10 @@ export function compileMetallicReflectanceOptions(
             !ts.isArrayLiteralExpression(resolved) ||
             resolved.elements.length !== 3
         ) {
-            context.fail(colorExpression, PBR_METALLIC_REFLECTANCE.colorRefusal);
+            context.fail(
+                colorExpression,
+                PBR_METALLIC_REFLECTANCE.colorRefusal,
+            );
         }
         const values = resolved.elements.map((element) =>
             staticNumberValue(context, element),
@@ -1124,7 +1127,10 @@ export function compileMetallicReflectanceOptions(
         context.fail(expression, PBR_METALLIC_REFLECTANCE.useOnlyRefusal);
     }
     if (colorCpp && !color && !texture && !reflectanceTexture) {
-        context.fail(colorExpression!, PBR_METALLIC_REFLECTANCE.colorOnlyRefusal);
+        context.fail(
+            colorExpression!,
+            PBR_METALLIC_REFLECTANCE.colorOnlyRefusal,
+        );
     }
     return {
         ...(colorCpp ? { colorCpp } : {}),

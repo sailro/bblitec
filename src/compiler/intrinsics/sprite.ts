@@ -983,7 +983,10 @@ function compileCreateSpriteAtlasFromFrames(
         sources.dataType?.kind !== "vector" ||
         sources.dataType.element.kind !== "struct"
     ) {
-        context.fail(argumentAt(call, 1), SPRITE_ATLAS_FROM_FRAMES.refusals.sources);
+        context.fail(
+            argumentAt(call, 1),
+            SPRITE_ATLAS_FROM_FRAMES.refusals.sources,
+        );
     }
     const sourceType = sources.dataType.element;
     const source = context.allocateTemporaryCppName("atlas_source");
@@ -1024,11 +1027,17 @@ function compileCreateSpriteAtlasFromFrames(
         sampling.staticString !== "nearest" &&
         sampling.staticString !== "linear"
     ) {
-        context.fail(argumentAt(call, 2), SPRITE_ATLAS_FROM_FRAMES.refusals.sampling);
+        context.fail(
+            argumentAt(call, 2),
+            SPRITE_ATLAS_FROM_FRAMES.refusals.sampling,
+        );
     }
     const srgb = property(options, "srgb");
     if (srgb && staticBooleanOf(srgb) !== false) {
-        context.fail(argumentAt(call, 2), SPRITE_ATLAS_FROM_FRAMES.refusals.srgb);
+        context.fail(
+            argumentAt(call, 2),
+            SPRITE_ATLAS_FROM_FRAMES.refusals.srgb,
+        );
     }
     const premultiplied = property(options, "premultipliedAlpha");
     if (premultiplied && premultiplied.kind !== "boolean") {
@@ -1983,7 +1992,10 @@ function compileClearBillboardSprites(
 }
 
 /** `clearBillboardSprites(system)`'s native call, in either pipeline. */
-export function clearBillboardSpritesCpp(engine: string, system: string): string {
+export function clearBillboardSpritesCpp(
+    engine: string,
+    system: string,
+): string {
     return `bbl::clear_billboard_sprites(${engine}, ${system})`;
 }
 

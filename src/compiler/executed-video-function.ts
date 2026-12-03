@@ -426,7 +426,10 @@ export function decodeExecutedVideoBake(
 export const BAKED_VIDEO = {
     createCpp: (
         asset: string,
-        video: Pick<ExecutedVideoBake["video"], "width" | "height" | "readyState">,
+        video: Pick<
+            ExecutedVideoBake["video"],
+            "width" | "height" | "readyState"
+        >,
     ): string =>
         `bbl::create_baked_video(${asset}, ${video.width}u, ${video.height}u, ${video.readyState})`,
     readyStateCpp: (video: string, readyState: number | string): string =>

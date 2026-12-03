@@ -502,23 +502,21 @@ export function physicsEventInfoValue(
         kind: "record",
         cpp: "",
         recordProperties: Object.fromEntries(
-            fields.map(
-                ([name, kind, member]): [string, Value] => {
-                    const field = member(cpp);
-                    return [
-                        name,
-                        kind === "string"
-                            ? {
-                                  kind: "data",
-                                  cpp: field,
-                                  dataType: { kind: "string" },
-                              }
-                            : kind === "vec3"
-                              ? vec3Record(field)
-                              : { kind, cpp: field },
-                    ];
-                },
-            ),
+            fields.map(([name, kind, member]): [string, Value] => {
+                const field = member(cpp);
+                return [
+                    name,
+                    kind === "string"
+                        ? {
+                              kind: "data",
+                              cpp: field,
+                              dataType: { kind: "string" },
+                          }
+                        : kind === "vec3"
+                          ? vec3Record(field)
+                          : { kind, cpp: field },
+                ];
+            }),
         ),
     });
 }
@@ -1342,7 +1340,10 @@ function compileAddPhysicsShapeChildFromParent(
             values[index]!.kind !== "mesh" &&
             values[index]!.kind !== "transform-node"
         ) {
-            context.fail(argumentAt(call, index), PHYSICS_CHILD_PLACEMENT_REFUSAL);
+            context.fail(
+                argumentAt(call, index),
+                PHYSICS_CHILD_PLACEMENT_REFUSAL,
+            );
         }
     }
     for (const value of values.slice(1))

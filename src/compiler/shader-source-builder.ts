@@ -56,10 +56,7 @@ export interface ShaderSourceHole {
  * The argument lanes of a builder call generation does not know the
  * numbers of, by argument index: key paths into each argument.
  */
-export type UnreadLanes = ReadonlyMap<
-    number,
-    ReadonlyArray<readonly string[]>
->;
+export type UnreadLanes = ReadonlyMap<number, ReadonlyArray<readonly string[]>>;
 
 /**
  * One fold of a shader stage's text: which run, the holes found so far, and
@@ -382,8 +379,7 @@ export function liftShaderSourceHoles(
         );
     }
     if ("refusal" in lifted) {
-        const hole =
-            lifted.hole === undefined ? undefined : holes[lifted.hole];
+        const hole = lifted.hole === undefined ? undefined : holes[lifted.hole];
         return context.fail(
             hole?.formatter ?? expression,
             hole

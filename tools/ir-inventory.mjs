@@ -19,7 +19,13 @@
 // code 1.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -72,7 +78,8 @@ const inventory = new RefusalInventory(resolve(values.root));
  * takes, and the import conditions its build runs under.
  * @typedef {{ entry: string, file: string, options: () => import("../dist/src/compiler/types.js").CompileOptions, conditions: readonly string[] }} Target
  */
-const part = values.part === undefined ? undefined : new Set(values.part.split(","));
+const part =
+    values.part === undefined ? undefined : new Set(values.part.split(","));
 /** @type {Target[]} */
 const targets = values.registry
     ? scenes
@@ -144,7 +151,9 @@ for (const [key, group] of others) {
         },
     );
     if (child.status !== 0 && child.status !== 1)
-        throw new Error(`The inventory of the scenes built under ${key} exited ${child.status}.`);
+        throw new Error(
+            `The inventory of the scenes built under ${key} exited ${child.status}.`,
+        );
     /** @type {Record<string, EntryResult>} */
     const written = JSON.parse(readFileSync(partOut, "utf8"));
     rmSync(scratch, { recursive: true, force: true });
@@ -152,7 +161,10 @@ for (const [key, group] of others) {
         results.set(entry, result);
 }
 if (values["part-out"] !== undefined) {
-    writeFileSync(values["part-out"], JSON.stringify(Object.fromEntries(results)));
+    writeFileSync(
+        values["part-out"],
+        JSON.stringify(Object.fromEntries(results)),
+    );
     process.exit(0);
 }
 // Tallied in the targets' order, wherever each compiled.

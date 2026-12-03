@@ -164,7 +164,12 @@ export function compileLineIntrinsic(
             return {
                 kind: "material",
                 cpp: slot
-                    ? ownColorLineMaterialCpp(engine, created, slot.offset, color!)
+                    ? ownColorLineMaterialCpp(
+                          engine,
+                          created,
+                          slot.offset,
+                          color!,
+                      )
                     : created,
                 engineCpp: engine,
                 shaderVariant: variant.name,
@@ -277,7 +282,8 @@ function compileLineSystem(
         // options minus the ones that describe its geometry.
         const owned = lineSystemOwnedOption(
             LINE_SYSTEM_OPTIONS.filter(
-                (option) => context.objectProperty(options, option) !== undefined,
+                (option) =>
+                    context.objectProperty(options, option) !== undefined,
             ),
         );
         if (owned) context.fail(options, lineSystemOwnedRefusal(owned));
@@ -356,7 +362,10 @@ export function lineSystemCreationCpp(
 }
 
 /** A line material of a registered permutation (`reachLineMaterialProgram`). */
-export function lineMaterialCreationCpp(engine: string, variant: number): string {
+export function lineMaterialCreationCpp(
+    engine: string,
+    variant: number,
+): string {
     return `bbl::create_shader_material(${engine}, ${variant}u)`;
 }
 

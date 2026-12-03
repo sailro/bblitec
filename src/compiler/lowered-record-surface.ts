@@ -381,7 +381,10 @@ const LIBRARY_NODES = LOWERED_LIBRARIES.map(({ library }) => library.node);
  */
 export const LIBRARY_NODE_PARENT = {
     feature: "mesh:geometry-access",
-    cpp: (node: string, parent: { readonly engine: string; readonly mesh: string } | null): string =>
+    cpp: (
+        node: string,
+        parent: { readonly engine: string; readonly mesh: string } | null,
+    ): string =>
         parent
             ? `bbl::library::set_node_parent(*${node}, bbl::StoredEngine(${parent.engine}), ${parent.mesh});`
             : `bbl::library::clear_node_parent(*${node});`,

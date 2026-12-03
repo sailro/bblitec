@@ -51,7 +51,9 @@ export function hostDatasetSource(
 ): string | undefined {
     const attribute = `data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
     const host = [
-        ...nativeHostUiElements(context.options.hostPage?.hostUi?.elements ?? []),
+        ...nativeHostUiElements(
+            context.options.hostPage?.hostUi?.elements ?? [],
+        ),
     ].find((element) => element.attributes?.id === id);
     const source = host?.attributes?.[attribute];
     if (source === undefined) return undefined;

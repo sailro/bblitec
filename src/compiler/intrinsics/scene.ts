@@ -678,7 +678,10 @@ export function compileSceneIntrinsic(
                 !task.ssaoTask &&
                 !task.copyTask
             )
-                context.fail(argumentAt(call, 1), FRAME_GRAPH_TASK_BUILD.refusal);
+                context.fail(
+                    argumentAt(call, 1),
+                    FRAME_GRAPH_TASK_BUILD.refusal,
+                );
             context.expectSameEngine(frameGraph, task, call);
             context.admissions.noteTemporalRecordBoundary(
                 call,

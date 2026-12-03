@@ -429,7 +429,10 @@ export function storageBufferUpdateCpp(
 }
 
 /** `disposeStorageBuffer(buffer)`. */
-export function storageBufferDisposeCpp(engine: string, buffer: string): string {
+export function storageBufferDisposeCpp(
+    engine: string,
+    buffer: string,
+): string {
     return `bbl::dispose_storage_buffer(${engine}, ${buffer})`;
 }
 
@@ -979,7 +982,12 @@ export const PHYSICS_SHAPE_QUERY = {
         return [
             field("shape"),
             ...(name === "shapeProximity"
-                ? [field("position"), field("rotation"), field("maxDistance"), triggers]
+                ? [
+                      field("position"),
+                      field("rotation"),
+                      field("maxDistance"),
+                      triggers,
+                  ]
                 : [
                       field("rotation"),
                       field("startPosition"),
@@ -1007,20 +1015,31 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
                 // The query's arguments, each field in its native form.
                 spell: (query) => {
                     const names: readonly string[] = [...required, ...optional];
-                    if ((query.names ?? []).some((each) => !names.includes(each)))
+                    if (
+                        (query.names ?? []).some(
+                            (each) => !names.includes(each),
+                        )
+                    )
                         return query.fail(PHYSICS_SHAPE_QUERY.optionRefusal);
                     // A record's lanes: a literal's fields, or a value's read at run time.
-                    const lanes = (value: SpelledField, keys: readonly string[]) =>
+                    const lanes = (
+                        value: SpelledField,
+                        keys: readonly string[],
+                    ) =>
                         value.names
                             ? keys.map((key) =>
                                   spelledNumber(
                                       value.field?.(key) ??
-                                          value.fail(`${name}'s record lacks its ${key}.`),
+                                          value.fail(
+                                              `${name}'s record lacks its ${key}.`,
+                                          ),
                                       `${name}'s ${key}`,
                                   ),
                               )
                             : (value.numberFields?.(keys) ??
-                              value.fail(`${name}'s ${keys.join(", ")} record is not spelled here.`));
+                              value.fail(
+                                  `${name}'s ${keys.join(", ")} record is not spelled here.`,
+                              ));
                     const fields = new Map<string, string>();
                     for (const each of names) {
                         const value = query.field?.(each);
@@ -1032,13 +1051,23 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
                                     : each === "rotation"
                                       ? `std::array<double, 4>{${lanes(value, ["x", "y", "z", "w"]).join(", ")}}`
                                       : each === "maxDistance"
-                                        ? spelledNumber(value, `${name}'s maxDistance`)
+                                        ? spelledNumber(
+                                              value,
+                                              `${name}'s maxDistance`,
+                                          )
                                         : each === "shouldHitTriggers"
-                                          ? spelledBoolean(value, `${name}'s shouldHitTriggers`)
+                                          ? spelledBoolean(
+                                                value,
+                                                `${name}'s shouldHitTriggers`,
+                                            )
                                           : `bbl::Vec3d{${lanes(value, ["x", "y", "z"]).join(", ")}}`,
                             );
                     }
-                    return PHYSICS_SHAPE_QUERY.arguments(name, fields, query.fail);
+                    return PHYSICS_SHAPE_QUERY.arguments(
+                        name,
+                        fields,
+                        query.fail,
+                    );
                 },
             },
         ],
@@ -2622,7 +2651,12 @@ export const SCENE_BEFORE_RENDER_LIST = {
 export const SPRITE_LAYER_VIEW = {
     scalars: ["zoom", "rotation"] as readonly string[],
     positionLanes: ["position_px.x", "position_px.y"] as readonly string[],
-    writeCpp: (engine: string, layer: string, field: string, value: string): string =>
+    writeCpp: (
+        engine: string,
+        layer: string,
+        field: string,
+        value: string,
+    ): string =>
         `${recordAt(`${engine}.sprite_layers`, layer)}.view.${field} = static_cast<float>(${value});`,
 } as const;
 
@@ -2795,7 +2829,8 @@ const COMPUTE_LABEL_OPTIONS: EngineArgument = {
  */
 function computeBindingOptionsCpp(options: SpelledField): string {
     const names =
-        options.names ?? options.fail("its options are an object literal here.");
+        options.names ??
+        options.fail("its options are an object literal here.");
     for (const key of COMPUTE_BINDING_DECL.required)
         if (!names.includes(key))
             options.fail(COMPUTE_BINDING_DECL.requiredRefusal(key));
@@ -2804,7 +2839,8 @@ function computeBindingOptionsCpp(options: SpelledField): string {
             COMPUTE_BINDING_DECL.option(name) ??
             options.fail(COMPUTE_BINDING_DECL.unrepresented(name));
         const field =
-            options.field?.(name) ?? options.fail(`its ${name} is not spelled.`);
+            options.field?.(name) ??
+            options.fail(`its ${name} is not spelled.`);
         if (field.orAbsent)
             field.fail(`its ${name} may be undefined; it is present here.`);
         const value =
@@ -2825,11 +2861,17 @@ function computeBindingOptionsCpp(options: SpelledField): string {
 function computeDispatchOptionsCpp(options: SpelledField): string {
     const literal = (field: SpelledField): readonly string[] =>
         field.names ?? field.fail("it is an object literal here.");
-    const present = (field: SpelledField | undefined, refusal: string): SpelledField => {
+    const present = (
+        field: SpelledField | undefined,
+        refusal: string,
+    ): SpelledField => {
         if (!field || field.orAbsent) return options.fail(refusal);
         return field;
     };
-    const size = present(options.field?.("size"), COMPUTE_DISPATCH.optionsRefusal);
+    const size = present(
+        options.field?.("size"),
+        COMPUTE_DISPATCH.optionsRefusal,
+    );
     const dimensions = literal(size);
     if (!dimensions.includes("x")) size.fail(COMPUTE_DISPATCH.sizeRefusal);
     const writes = dimensions.map((name) => {
@@ -2840,8 +2882,12 @@ function computeDispatchOptionsCpp(options: SpelledField): string {
     });
     for (const name of literal(options)) {
         if (name === "size") continue;
-        if (name !== "enabled") options.fail(COMPUTE_DISPATCH.optionRefusal(name));
-        const value = present(options.field?.(name), COMPUTE_DISPATCH.optionRefusal(name));
+        if (name !== "enabled")
+            options.fail(COMPUTE_DISPATCH.optionRefusal(name));
+        const value = present(
+            options.field?.(name),
+            COMPUTE_DISPATCH.optionRefusal(name),
+        );
         writes.push(`options.enabled = ${spelledBoolean(value, name)}; `);
     }
     return `[&]() { bbl::ComputeDispatchOptions options; ${writes.join("")}return options; }()`;
@@ -2864,7 +2910,11 @@ function computeBindingDeclaration(factory: string): EngineOperation {
     return {
         features: [COMPUTE_BINDING_DECL.feature],
         parameters: [
-            { kind: "bag", spell: (label) => spelledText(label, "A compute binding's name") },
+            {
+                kind: "bag",
+                spell: (label) =>
+                    spelledText(label, "A compute binding's name"),
+            },
             { kind: "bag", spell: computeBindingOptionsCpp },
         ],
         required: 2,
@@ -2881,12 +2931,20 @@ function computeUniformScalarSetter(setter: string): EngineOperation {
         features: COMPUTE_UNIFORM_WRITER.features,
         parameters: [
             handle("compute-uniform-writer"),
-            { kind: "bag", spell: (field) => spelledText(field, "A uniform's field name") },
+            {
+                kind: "bag",
+                spell: (field) => spelledText(field, "A uniform's field name"),
+            },
             { kind: "number", precision: "float" },
         ],
         required: 3,
         spell: (_engine, [writer, field, value]) =>
-            COMPUTE_UNIFORM_WRITER.setCpp(setter, writer ?? "", field ?? "", value ?? ""),
+            COMPUTE_UNIFORM_WRITER.setCpp(
+                setter,
+                writer ?? "",
+                field ?? "",
+                value ?? "",
+            ),
         synchronous: true,
     };
 }
@@ -3107,7 +3165,9 @@ export function sprite2DPropsFromBag(
     // Each scalar converted from the form it is held in.
     const number = (name: string) => {
         const field = bag.field?.(name);
-        return field && (field.number?.() ?? `static_cast<double>(${field.cpp})`);
+        return (
+            field && (field.number?.() ?? `static_cast<double>(${field.cpp})`)
+        );
     };
     const flag = (name: string) => {
         const field = bag.field?.(name);
@@ -3951,7 +4011,9 @@ function proceduralSkyOptionsBag(): EngineArgument {
         spell: (options) =>
             proceduralSkyOptionsFromValueCpp(
                 options.boxed?.() ??
-                    options.fail("Procedural sky options are held as a value here."),
+                    options.fail(
+                        "Procedural sky options are held as a value here.",
+                    ),
             ),
     };
 }
@@ -3978,7 +4040,10 @@ function quaternionTupleOperation(inverse: boolean): EngineOperation {
         })),
         required: count,
         spell: (_engine, lanes) =>
-            `bbl::ir::tuple_value(${quaternionTupleCpp(inverse, lanes.map((lane) => lane ?? ""))})`,
+            `bbl::ir::tuple_value(${quaternionTupleCpp(
+                inverse,
+                lanes.map((lane) => lane ?? ""),
+            )})`,
         value: true,
         synchronous: true,
     };
@@ -4245,7 +4310,10 @@ export const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
  * upload takes them, which the native backends observe at their update.
  */
 export const PIXELS_TEXTURE_UPLOAD = {
-    features: ["texture:pixels", PIXELS_TEXTURE_WRITES_FEATURE] as readonly Feature[],
+    features: [
+        "texture:pixels",
+        PIXELS_TEXTURE_WRITES_FEATURE,
+    ] as readonly Feature[],
     cpp: (engine: string, texture: string, pixels: string): string =>
         `bbl::update_pixels_texture(${engine}, ${texture}, ${pixels})`,
 } as const;
@@ -4348,7 +4416,9 @@ function csgOutput(
         ],
         required: partitioned ? 3 : 2,
         spell: () => "",
-        ...(partitioned ? { value: true as const } : { result: "mesh" as const }),
+        ...(partitioned
+            ? { value: true as const }
+            : { result: "mesh" as const }),
         synchronous: true,
     };
 }
@@ -4379,9 +4449,7 @@ export const CONFIGURABLE_FREE_CONTROL = {
     keysRefusal: "Configurable camera key lists require array literals.",
     /** The options' initializer fields, from each option's spelling: a key list's codes or the multiplier. */
     fields: (
-        option: (
-            name: string,
-        ) => string | readonly string[] | undefined,
+        option: (name: string) => string | readonly string[] | undefined,
     ): string =>
         CONFIGURABLE_FREE_CONTROL.options
             .map((name) => {
@@ -4653,7 +4721,11 @@ export function resolvedBagOptions(
 }
 
 /** A task added to a scene not registered yet, or to a frame-graph context: last, or first (`addTaskAtStart`). */
-export function taskAddCpp(owner: string, task: string, atStart: boolean): string {
+export function taskAddCpp(
+    owner: string,
+    task: string,
+    atStart: boolean,
+): string {
     return `bbl::${atStart ? "add_task_at_start" : "add_task"}(${owner}, ${task})`;
 }
 
@@ -4723,7 +4795,8 @@ export const FRAME_GRAPH_TASK_BUILD: {
     readonly cpp: (graph: string, task: string) => string;
 } = {
     feature: "frame-graph:task-build",
-    refusal: "buildFrameGraphTask lowers render, effect render, SSAO and copy tasks.",
+    refusal:
+        "buildFrameGraphTask lowers render, effect render, SSAO and copy tasks.",
     cpp: (graph, task) => `bbl::build_frame_graph_task(${graph}, ${task})`,
 };
 
@@ -4784,7 +4857,11 @@ export const FRAME_GRAPH_CONTEXT_TASK_OPERATIONS: Readonly<
         {
             features: [],
             spell: (_engine: string, [context, task]: readonly string[]) =>
-                taskAddCpp(`*${context}`, task ?? "", name === "addTaskAtStart"),
+                taskAddCpp(
+                    `*${context}`,
+                    task ?? "",
+                    name === "addTaskAtStart",
+                ),
         },
     ]),
 );
@@ -6164,15 +6241,13 @@ export const PHYSICS_PRIVATE_OPERATIONS: Readonly<
                     parameters: [
                         handle("physics-world"),
                         handle("physics-native-body"),
-                        ...call.args.map(
-                            (shape): EngineArgument => ({
-                                kind: "bag",
-                                spell: (field) =>
-                                    shape === "numbers"
-                                        ? havokNumbersCpp(field)
-                                        : `[](const bbl::ir::Value& transform) { return bbl::upstream::PhysicsNativeTransform{bbl::ir::number_list(bbl::ir::element(transform, 0.0)), bbl::ir::number_list(bbl::ir::element(transform, 1.0))}; }(${field.boxed?.() ?? field.fail("A Havok transform is a value here.")})`,
-                            }),
-                        ),
+                        ...call.args.map((shape): EngineArgument => ({
+                            kind: "bag",
+                            spell: (field) =>
+                                shape === "numbers"
+                                    ? havokNumbersCpp(field)
+                                    : `[](const bbl::ir::Value& transform) { return bbl::upstream::PhysicsNativeTransform{bbl::ir::number_list(bbl::ir::element(transform, 0.0)), bbl::ir::number_list(bbl::ir::element(transform, 1.0))}; }(${field.boxed?.() ?? field.fail("A Havok transform is a value here.")})`,
+                        })),
                     ],
                     required: 2 + call.args.length,
                     spell: (_engine, [, body, ...args]) =>
@@ -6232,7 +6307,10 @@ function physicsVectorCpp(field: SpelledField, what: string): string {
 const QUATERNION_LANES = ["x", "y", "z", "w"] as const;
 
 /** A physics rotation, `bbl::Vec4d`: an object literal's lanes, else those of an object the run holds. */
-export function physicsQuaternionCpp(field: SpelledField, what: string): string {
+export function physicsQuaternionCpp(
+    field: SpelledField,
+    what: string,
+): string {
     const components = QUATERNION_LANES.map((lane) => field.field?.(lane));
     const lanes = components.every((component) => component !== undefined)
         ? components.map((component, index) =>
@@ -6391,7 +6469,11 @@ export const PHYSICS_EVENT_INFO = {
                 "physics-body",
                 (info: string) => `${info}.collider->value`,
             ],
-            ["colliderIndex", "number", (info: string) => `${info}.colliderIndex`],
+            [
+                "colliderIndex",
+                "number",
+                (info: string) => `${info}.colliderIndex`,
+            ],
             ["impulse", "vec3", (info: string) => `(*${info}.impulse)`],
             [
                 "impulsePosition",
@@ -8456,7 +8538,10 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (rotation) =>
-                    physicsQuaternionCpp(rotation, "A body transform's rotation"),
+                    physicsQuaternionCpp(
+                        rotation,
+                        "A body transform's rotation",
+                    ),
             },
         ],
         required: 4,
@@ -8474,12 +8559,19 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (translation) =>
-                    nullablePhysicsFieldCpp(translation, "vec3", "A child's translation"),
+                    nullablePhysicsFieldCpp(
+                        translation,
+                        "vec3",
+                        "A child's translation",
+                    ),
             },
             {
                 kind: "bag",
                 spell: (rotation) =>
-                    nullablePhysicsQuaternionCpp(rotation, "A child's rotation"),
+                    nullablePhysicsQuaternionCpp(
+                        rotation,
+                        "A child's rotation",
+                    ),
             },
             {
                 kind: "bag",
@@ -8488,7 +8580,10 @@ export const ENGINE_OPERATIONS = operations({
             },
         ],
         required: 3,
-        spell: (_engine, [world, container, child, translation, rotation, scale]) =>
+        spell: (
+            _engine,
+            [world, container, child, translation, rotation, scale],
+        ) =>
             `bbl::upstream::add_physics_shape_child(${world}, ${container}, ${child}, ${translation ?? nullablePhysicsLaneCpp("vec3", undefined)}, ${rotation ?? "bbl::js::Nullable<bbl::Vec4d>{}"}, ${scale ?? nullablePhysicsLaneCpp("vec3", undefined)})`,
         synchronous: true,
     },
@@ -8533,16 +8628,16 @@ export const ENGINE_OPERATIONS = operations({
             {
                 kind: "bag",
                 spell: (options) => {
-                    if (
-                        options.names?.some((name) => name !== "groundMesh")
-                    )
+                    if (options.names?.some((name) => name !== "groundMesh"))
                         options.fail(PHYSICS_HEIGHTFIELD_REFUSAL);
                     const mesh =
                         options.field?.("groundMesh") ??
                         options.fail(PHYSICS_HEIGHTFIELD_REFUSAL);
                     return mesh.handle === "mesh"
                         ? mesh.cpp
-                        : mesh.fail("A heightfield's groundMesh is a mesh here.");
+                        : mesh.fail(
+                              "A heightfield's groundMesh is a mesh here.",
+                          );
                 },
             },
         ],
@@ -8737,7 +8832,9 @@ export const ENGINE_OPERATIONS = operations({
                         if (name === "fastMultiplier")
                             return (
                                 field.number?.() ??
-                                field.fail("A configurable camera's fastMultiplier is a number here.")
+                                field.fail(
+                                    "A configurable camera's fastMultiplier is a number here.",
+                                )
                             );
                         const keys =
                             field.elements?.() ??
@@ -9745,7 +9842,8 @@ export const ENGINE_OPERATIONS = operations({
         features: ["material:shader-storage"],
         parameters: [handle("storage-buffer")],
         required: 1,
-        spell: (engine, [buffer]) => storageBufferDisposeCpp(engine, buffer ?? ""),
+        spell: (engine, [buffer]) =>
+            storageBufferDisposeCpp(engine, buffer ?? ""),
         synchronous: true,
     },
     readStorageBuffer: {
@@ -9778,7 +9876,9 @@ export const ENGINE_OPERATIONS = operations({
                 kind: "bag",
                 spell: (enabled) =>
                     enabled.boolean?.() ??
-                    enabled.fail("A shadow generator's switch is a boolean here."),
+                    enabled.fail(
+                        "A shadow generator's switch is a boolean here.",
+                    ),
             },
         ],
         required: 2,
@@ -9918,7 +10018,10 @@ export const ENGINE_OPERATIONS = operations({
             "mesh:thin-instances-dynamic",
             "mesh:parenting",
         ],
-        parameters: [handle("scene-node"), { kind: "number", precision: "double" }],
+        parameters: [
+            handle("scene-node"),
+            { kind: "number", precision: "double" },
+        ],
         required: 2,
         spell: (engine, [root, capacity]) =>
             `bbl::create_hierarchy_instance_pool(${engine}, bbl::cloned_asset_container(${root}), ${capacity})`,
@@ -10205,7 +10308,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 2,
         spell: (_engine, [engine, frames, options]) =>
-            SPRITE_ATLAS_FROM_FRAMES.callCpp(engine ?? "", frames ?? "", options ?? ""),
+            SPRITE_ATLAS_FROM_FRAMES.callCpp(
+                engine ?? "",
+                frames ?? "",
+                options ?? "",
+            ),
         result: "sprite-atlas",
         synchronous: true,
     },
@@ -10583,7 +10690,8 @@ export const ENGINE_OPERATIONS = operations({
         features: ["sprite:billboard"],
         parameters: [handle("billboard-system")],
         required: 1,
-        spell: (engine, [system]) => clearBillboardSpritesCpp(engine, system ?? ""),
+        spell: (engine, [system]) =>
+            clearBillboardSpritesCpp(engine, system ?? ""),
         synchronous: true,
     },
     addBillboardSprite: {
@@ -10950,7 +11058,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("skeleton")],
         required: 1,
-        spell: (engine, [skeleton]) => BONE_CONTROL.bake(engine, skeleton ?? ""),
+        spell: (engine, [skeleton]) =>
+            BONE_CONTROL.bake(engine, skeleton ?? ""),
         synchronous: true,
     },
     /** `SHADOW_ONLY`: its writes over the material, which the engine reach prepares. */
@@ -11121,7 +11230,10 @@ export const ENGINE_OPERATIONS = operations({
     /** Its params' lanes, known or the run's, prepared wherever it runs. */
     setSprite2DShaderParams: {
         features: [],
-        parameters: [handle("sprite-layer"), { kind: "prepared", anywhere: true }],
+        parameters: [
+            handle("sprite-layer"),
+            { kind: "prepared", anywhere: true },
+        ],
         required: 2,
         spell: (engine, [layer, params]) =>
             `bbl::set_sprite_2d_shader_params(${engine}, ${layer}, ${params})`,
@@ -11360,7 +11472,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [],
         parameters: [handle("utility-layer")],
         required: 1,
-        spell: (engine, [layer]) => utilityLayerDisposalCpp(engine, layer ?? ""),
+        spell: (engine, [layer]) =>
+            utilityLayerDisposalCpp(engine, layer ?? ""),
         synchronous: true,
     },
     /** A `{ video }` record of a video, one identity per call (`EXTERNAL_TEXTURE.createCpp`). */
@@ -11467,7 +11580,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (_engine, [arena, slot, layout]) =>
-            COMPUTE_UNIFORM_WRITER.createCpp(arena ?? "", slot ?? "", layout ?? ""),
+            COMPUTE_UNIFORM_WRITER.createCpp(
+                arena ?? "",
+                slot ?? "",
+                layout ?? "",
+            ),
         result: "compute-uniform-writer",
         synchronous: true,
     },
@@ -11509,7 +11626,10 @@ export const ENGINE_OPERATIONS = operations({
     /** Its resources each one its type proves, read at run time as that one (prepared by the engine reach). */
     createComputeBindingSet: {
         features: [COMPUTE_BINDING_SET.feature],
-        parameters: [handle("compute-shader"), { kind: "prepared", anywhere: true }],
+        parameters: [
+            handle("compute-shader"),
+            { kind: "prepared", anywhere: true },
+        ],
         required: 2,
         spell: (_engine, [shader, resources]) =>
             COMPUTE_BINDING_SET.createCpp(shader ?? "", resources ?? ""),
@@ -11520,7 +11640,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_BINDING_SET.feature],
         parameters: [handle("compute-binding-set")],
         required: 1,
-        spell: (_engine, [bindings]) => COMPUTE_BINDING_SET.disposeCpp(bindings ?? ""),
+        spell: (_engine, [bindings]) =>
+            COMPUTE_BINDING_SET.disposeCpp(bindings ?? ""),
         synchronous: true,
     },
     createComputeDispatch: {
@@ -11532,7 +11653,11 @@ export const ENGINE_OPERATIONS = operations({
         ],
         required: 3,
         spell: (_engine, [shader, bindings, options]) =>
-            COMPUTE_DISPATCH.createCpp(shader ?? "", bindings ?? "", options ?? ""),
+            COMPUTE_DISPATCH.createCpp(
+                shader ?? "",
+                bindings ?? "",
+                options ?? "",
+            ),
         result: "compute-dispatch",
         synchronous: true,
     },
@@ -11540,12 +11665,20 @@ export const ENGINE_OPERATIONS = operations({
         features: COMPUTE_DISPATCH.features,
         parameters: [
             handle("compute-dispatch"),
-            { kind: "bag", spell: (binding) => spelledText(binding, "A dispatch's binding name") },
+            {
+                kind: "bag",
+                spell: (binding) =>
+                    spelledText(binding, "A dispatch's binding name"),
+            },
             { kind: "number", precision: "double" },
         ],
         required: 3,
         spell: (_engine, [dispatch, binding, offset]) =>
-            COMPUTE_DISPATCH.dynamicOffsetCpp(dispatch ?? "", binding ?? "", offset ?? ""),
+            COMPUTE_DISPATCH.dynamicOffsetCpp(
+                dispatch ?? "",
+                binding ?? "",
+                offset ?? "",
+            ),
         synchronous: true,
     },
     /** A realm engine's task (the engine reach refuses another), its label optional. */
@@ -11553,11 +11686,17 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_TASK.feature],
         parameters: [
             handle("engine"),
-            { kind: "bag", spell: (label) => spelledText(label, "A compute task's label") },
+            {
+                kind: "bag",
+                spell: (label) => spelledText(label, "A compute task's label"),
+            },
         ],
         required: 1,
         spell: (_engine, [engine, label]) =>
-            COMPUTE_TASK.createCpp(`bbl::pal::owned_engine(${engine ?? ""})`, label),
+            COMPUTE_TASK.createCpp(
+                `bbl::pal::owned_engine(${engine ?? ""})`,
+                label,
+            ),
         result: "compute-task",
         synchronous: true,
     },
@@ -11579,14 +11718,18 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_STORAGE_TEXTURE.feature],
         parameters: [handle("compute-storage-texture")],
         required: 1,
-        spell: (_engine, [texture]) => COMPUTE_STORAGE_TEXTURE.disposeCpp(texture ?? ""),
+        spell: (_engine, [texture]) =>
+            COMPUTE_STORAGE_TEXTURE.disposeCpp(texture ?? ""),
         synchronous: true,
     },
     /** Its textures an array value, each unboxed as a storage texture. */
     createComputeStorageTextureMipmapsTask: {
         features: [COMPUTE_STORAGE_TEXTURE.mipmapsFeature],
         parameters: [
-            { kind: "bag", spell: (label) => spelledText(label, "A mipmap task's label") },
+            {
+                kind: "bag",
+                spell: (label) => spelledText(label, "A mipmap task's label"),
+            },
             engineHandleList(
                 "createComputeStorageTextureMipmapsTask",
                 "textures",
@@ -11621,7 +11764,8 @@ export const ENGINE_OPERATIONS = operations({
         features: [COMPUTE_ONE_SHOT.feature],
         parameters: [handle("compute-one-shot")],
         required: 1,
-        spell: (_engine, [oneShot]) => COMPUTE_ONE_SHOT.disposeCpp(oneShot ?? ""),
+        spell: (_engine, [oneShot]) =>
+            COMPUTE_ONE_SHOT.disposeCpp(oneShot ?? ""),
         synchronous: true,
     },
     addComputeDispatch: computeTaskMembership(true),
@@ -11680,7 +11824,10 @@ export const ENGINE_OPERATIONS = operations({
         features: COMPUTE_UNIFORM_WRITER.features,
         parameters: [
             handle("compute-uniform-writer"),
-            { kind: "bag", spell: (field) => spelledText(field, "A uniform's field name") },
+            {
+                kind: "bag",
+                spell: (field) => spelledText(field, "A uniform's field name"),
+            },
             { kind: "typed-array", element: "f32" },
         ],
         required: 3,

@@ -40,7 +40,8 @@ interface LoweredLibraryFunction {
     readonly urlSources: ReadonlyMap<number, LibraryUrlSource>;
 }
 
-type LibraryUrlSource = typeof LIBRARY_URL_SOURCES extends ReadonlyMap<string, infer V> ? V : never;
+type LibraryUrlSource =
+    typeof LIBRARY_URL_SOURCES extends ReadonlyMap<string, infer V> ? V : never;
 
 const functions = new Map<string, LoweredLibraryFunction | undefined>();
 
@@ -65,17 +66,22 @@ function loweredLibraryFunction(
                       parameters: shape.parameters,
                       required: declaration!.parameters.filter(
                           (parameter) =>
-                              !parameter.questionToken && !parameter.initializer,
+                              !parameter.questionToken &&
+                              !parameter.initializer,
                       ).length,
                       result: shape.result,
                       native: `bbl::${cppIdentifier(snakeCase(name))}`,
                       urlSources: new Map(
-                          declaration!.parameters.flatMap((parameter, index) => {
-                              const source = LIBRARY_URL_SOURCES.get(
-                                  declaredName(parameter.type) ?? "",
-                              );
-                              return source ? [[index, source] as const] : [];
-                          }),
+                          declaration!.parameters.flatMap(
+                              (parameter, index) => {
+                                  const source = LIBRARY_URL_SOURCES.get(
+                                      declaredName(parameter.type) ?? "",
+                                  );
+                                  return source
+                                      ? [[index, source] as const]
+                                      : [];
+                              },
+                          ),
                       ),
                   }
                 : undefined,
@@ -132,9 +138,10 @@ export function loweredLibraryOperation(
             fn.entry.feature,
             ...(handles.includes("scene") ? fn.entry.sceneFeatures : []),
         ],
-        parameters: handles.map(
-            (kind): EngineArgument =>
-                kind ? { kind: "handle", handle: kind } : { kind: "bag", spell: () => "" },
+        parameters: handles.map((kind): EngineArgument =>
+            kind
+                ? { kind: "handle", handle: kind }
+                : { kind: "bag", spell: () => "" },
         ),
         required: fn.required,
         spell: () => "",
@@ -228,7 +235,9 @@ function argumentCpp(
     if (arity !== undefined)
         return `bbl::js::Tuple<${arity}>{${(
             operand.lanes?.(arity) ??
-            operand.fail(`A library argument of ${arity} numbers is not held as a tuple here.`)
+            operand.fail(
+                `A library argument of ${arity} numbers is not held as a tuple here.`,
+            )
         ).join(", ")}}`;
     const scalar = valueCpp(fn.model, value, operand);
     return (
@@ -307,7 +316,10 @@ export function loweredRecordRead(
             // `T | null`: null where the record holds none.
             const value = shape.value;
             if (value.kind === "number")
-                return { cpp: `bbl::ir::nullable_number(${read})`, value: true };
+                return {
+                    cpp: `bbl::ir::nullable_number(${read})`,
+                    value: true,
+                };
             if (value.kind === "error")
                 return {
                     cpp: `bbl::ir::nullable_error(bbl::library::nullable_error(${read}))`,
@@ -403,7 +415,9 @@ function valueCpp(
                     (arm) =>
                         `value.is<${PRIMITIVE_ARMS[arm]}>() ? ${type}(${valueCpp(model, { kind: arm }, { cpp: "value", fail: field.fail })}) : `,
                 )
-                .join("")}${type}(${valueCpp(model, { kind: last }, { cpp: "value", fail: field.fail })}); }(${field.boxed()})`;
+                .join(
+                    "",
+                )}${type}(${valueCpp(model, { kind: last }, { cpp: "value", fail: field.fail })}); }(${field.boxed()})`;
         }
         case "record":
             if (shape.name === "AbortSignal")
@@ -444,16 +458,27 @@ function optionsCpp(
 ): string {
     const members = model.record(record).members();
     // `absent`: a property the run may leave nullish, read at run time.
-    const store = (name: string, field: SpelledField, absent: boolean): string => {
+    const store = (
+        name: string,
+        field: SpelledField,
+        absent: boolean,
+    ): string => {
         const member = members.get(name);
         const value = member && valueCpp(model, present(member.shape), field);
         if (!value)
-            return bag.fail(`${record}.${name} is not an option the IR spells yet.`);
+            return bag.fail(
+                `${record}.${name} is not an option the IR spells yet.`,
+            );
         const write = `${model.memberWrite("options", record, name, value)};`;
-        return absent ? `if (!bbl::ir::is_nullish(${field.cpp})) ${write}` : write;
+        return absent
+            ? `if (!bbl::ir::is_nullish(${field.cpp})) ${write}`
+            : write;
     };
     // A record's properties its type declares, other than `own`.
-    const readOff = (source: SpelledField, own: readonly string[]): string[] => {
+    const readOff = (
+        source: SpelledField,
+        own: readonly string[],
+    ): string[] => {
         const properties = (source.properties?.() ?? []).filter(
             (property) => !own.includes(property.name),
         );

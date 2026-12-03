@@ -44,9 +44,9 @@ export function openEvaluationSite(
                       : undefined;
                 if (site) return site;
             }
-            const base = fn.heritageClauses
-                ?.find((clause) => clause.token === ts.SyntaxKind.ExtendsKeyword)
-                ?.types[0]?.expression;
+            const base = fn.heritageClauses?.find(
+                (clause) => clause.token === ts.SyntaxKind.ExtendsKeyword,
+            )?.types[0]?.expression;
             const declaration = base && resolved(base);
             return declaration && body(declaration);
         }
@@ -72,14 +72,16 @@ export function openEvaluationSite(
         const visit = (node: ts.Node): void => {
             if (found) return;
             // A function literal runs only where it is called (`runs`).
-            if (ts.isFunctionLike(node) && node !== root && !runs(node))
-                return;
-            if (ts.isTypeNode(node) || ts.isTypeAliasDeclaration(node))
-                return;
+            if (ts.isFunctionLike(node) && node !== root && !runs(node)) return;
+            if (ts.isTypeNode(node) || ts.isTypeAliasDeclaration(node)) return;
             if (ts.isIdentifier(node)) {
                 const declaration = resolved(node);
                 const origin = declaration && declarationOrigin(declaration);
-                if (origin === "dom" || origin === "babylon" || origin === "webgpu")
+                if (
+                    origin === "dom" ||
+                    origin === "babylon" ||
+                    origin === "webgpu"
+                )
                     found = node;
                 return;
             }
@@ -88,7 +90,10 @@ export function openEvaluationSite(
                 while (ts.isParenthesizedExpression(callee))
                     callee = callee.expression;
                 // A literal's body is visited where it is written.
-                if (!ts.isFunctionExpression(callee) && !ts.isArrowFunction(callee)) {
+                if (
+                    !ts.isFunctionExpression(callee) &&
+                    !ts.isArrowFunction(callee)
+                ) {
                     const declaration = resolved(
                         ts.isPropertyAccessExpression(callee)
                             ? callee.name

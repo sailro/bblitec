@@ -105,7 +105,11 @@ export function compileComputeTaskIntrinsic(
         context.expectKind(dispatch, "compute-dispatch", call);
         return {
             kind: "void",
-            cpp: COMPUTE_TASK.membershipCpp(name === "addComputeDispatch", task.cpp, dispatch.cpp),
+            cpp: COMPUTE_TASK.membershipCpp(
+                name === "addComputeDispatch",
+                task.cpp,
+                dispatch.cpp,
+            ),
         };
     }
     context.expectArgumentCount(call, 1, 2);

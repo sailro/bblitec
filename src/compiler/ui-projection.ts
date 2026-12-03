@@ -2353,7 +2353,9 @@ export class UiProjection {
                 new Set(
                     substitutions.flatMap((substitution, index) =>
                         unionMembers(
-                            this.context.checker.getTypeAtLocation(substitution),
+                            this.context.checker.getTypeAtLocation(
+                                substitution,
+                            ),
                         ).every((member) => valueKindOf(member) === "number")
                             ? [index]
                             : [],
@@ -3626,7 +3628,11 @@ export class UiProjection {
             return uiSetDownloadNameCpp(
                 engine,
                 element.cpp,
-                this.uiStringCpp(assigned.site, "anchor download", assigned.value),
+                this.uiStringCpp(
+                    assigned.site,
+                    "anchor download",
+                    assigned.value,
+                ),
             );
         }
         return undefined;

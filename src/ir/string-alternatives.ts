@@ -232,7 +232,11 @@ export function stringAlternatives(
     ): readonly string[] | undefined => {
         const value = unview(list);
         if (value.kind === "property") {
-            const each = records(value.object, bound, unwrittenField(program, value.name));
+            const each = records(
+                value.object,
+                bound,
+                unwrittenField(program, value.name),
+            );
             return (
                 each &&
                 union(
@@ -339,7 +343,9 @@ export function stringAlternatives(
             case "element": {
                 const holder = unview(value.object);
                 const made =
-                    holder.kind === "local" ? heldList(holder.local) : undefined;
+                    holder.kind === "local"
+                        ? heldList(holder.local)
+                        : undefined;
                 if (!made) return undefined;
                 const list = unview(made);
                 if (list.kind === "array") return listStrings(list, bound);
@@ -426,7 +432,8 @@ export function stringAlternatives(
                         : strings(argument.value, bound);
                 });
                 if (passed.some((each) => each === undefined)) return undefined;
-                const choices = passed as readonly (readonly GenerationValue[])[];
+                const choices =
+                    passed as readonly (readonly GenerationValue[])[];
                 return union(
                     fns.map((fn) => {
                         // A program function returning one expression of its
@@ -489,11 +496,17 @@ export function stringAlternatives(
         const literals = (value: IrExpression): IrFunction[] | undefined => {
             const read = unview(value);
             if (read.kind === "closure") return [read.function];
-            if (read.kind !== "local" || read.local.reassigned || seen.has(read.local))
+            if (
+                read.kind !== "local" ||
+                read.local.reassigned ||
+                seen.has(read.local)
+            )
                 return undefined;
             seen.add(read.local);
             const each = passedArguments(read.local)?.map(literals);
-            return each && each.length > 0 && each.every((fns) => fns !== undefined)
+            return each &&
+                each.length > 0 &&
+                each.every((fns) => fns !== undefined)
                 ? each.flat()
                 : undefined;
         };

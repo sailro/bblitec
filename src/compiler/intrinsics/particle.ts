@@ -687,7 +687,10 @@ export function recordParticleRegistration(
 }
 
 /** What a pure-2D binding reaches. */
-export const PARTICLE_SPRITE2D_FEATURES = ["sprite:2d", "particle:node"] as const;
+export const PARTICLE_SPRITE2D_FEATURES = [
+    "sprite:2d",
+    "particle:node",
+] as const;
 
 /** A pure-2D binding's options, its origin static (`sprite2dOptions`). */
 export type ParticleSprite2DOptions = Omit<
@@ -783,7 +786,10 @@ export const PARTICLE_2D_BRIDGE_REFUSALS = {
 } as const;
 
 /** `bridge.system.buffer.alive` on a live pure-2D binding's bridge: the simulated count the generated registrar keeps. */
-export function particleSprite2DAliveCpp(request: number, bridge: number): string {
+export function particleSprite2DAliveCpp(
+    request: number,
+    bridge: number,
+): string {
     return `bbl::upstream::node_particle_2d_alive(${request}, ${bridge})`;
 }
 
@@ -1224,7 +1230,9 @@ export function compileParticleIntrinsic(
                     renderer.engineCpp ?? context.requireDefaultEngine(call),
                     renderer.cpp,
                     request,
-                    originCpp ? [`${originCpp}[0]`, `${originCpp}[1]`] : undefined,
+                    originCpp
+                        ? [`${originCpp}[0]`, `${originCpp}[1]`]
+                        : undefined,
                 )};`,
             });
             // The binding upstream owns the hook and the layers it attached,

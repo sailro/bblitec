@@ -20,7 +20,10 @@ import {
 
 /** `ComputeBindingOptions`' fields: each one's native member and form. */
 export const computeBindingOptionFields: Readonly<
-    Record<string, { cpp: string; type: PinnedBinding["type"]; optional?: true }>
+    Record<
+        string,
+        { cpp: string; type: PinnedBinding["type"]; optional?: true }
+    >
 > = {
     group: { cpp: "group", type: "scalar" },
     binding: { cpp: "binding", type: "scalar" },
@@ -36,7 +39,10 @@ export const computeBindingOptionFields: Readonly<
 const optionsSchema = pinnedRecordSchema(
     "ComputeBindingOptions",
     Object.fromEntries(
-        Object.entries(computeBindingOptionFields).map(([name, field]) => [name, field.cpp]),
+        Object.entries(computeBindingOptionFields).map(([name, field]) => [
+            name,
+            field.cpp,
+        ]),
     ),
 );
 const layoutSchema: PinnedRecordSchema = {

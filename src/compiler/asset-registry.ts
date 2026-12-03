@@ -19,7 +19,11 @@ import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import { isKtx2 } from "../compressed-texture-package.js";
 import { contentKey } from "../content-key.js";
 import { isZip, packagedFiles, ZIP_MINIMUM_BYTES } from "../zip-archive.js";
-import { localAssetPath, readFilePrefix, urlFilePath } from "../asset-source.js";
+import {
+    localAssetPath,
+    readFilePrefix,
+    urlFilePath,
+} from "../asset-source.js";
 import { SET_PARENT } from "../engine-operations.js";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";

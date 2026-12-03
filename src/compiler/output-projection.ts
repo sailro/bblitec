@@ -1301,9 +1301,7 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
         preambleSections.length > 0
             ? `\n${preambleSections.join("\n\n")}\n`
             : "";
-    const seedRandom = jsRandomReached
-        ? `        ${JS_RANDOM_SEED_CPP}\n`
-        : "";
+    const seedRandom = jsRandomReached ? `        ${JS_RANDOM_SEED_CPP}\n` : "";
     const workerNamespace = projection.workers?.namespace;
     // A module's initialization returns before timers and native completions.
     // Its direct audio contexts live until the owning realm is torn down.

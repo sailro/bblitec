@@ -358,7 +358,10 @@ const RECORD_EVENTS = {
     touch: { cpp: "bbl::PlatformTouchEvent", members: TOUCH_EVENT_MEMBERS },
     // A GamepadEvent's gamepad, the snapshot `navigator.getGamepads()`
     // makes (`gamepad_value`), over the engine the record takes.
-    gamepad: { cpp: "bbl::PlatformGamepadEvent", members: new Map<string, PlatformEventMember>() },
+    gamepad: {
+        cpp: "bbl::PlatformGamepadEvent",
+        members: new Map<string, PlatformEventMember>(),
+    },
 } as const;
 
 /** The event families whose listeners and predicates a record serves. */

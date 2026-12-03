@@ -59,7 +59,8 @@ export const LOCAL_CUBEMAP_OPERATIONS: readonly string[] = [
 export const LOCAL_CUBEMAP = {
     order: "Local cubemap configuration currently requires static calls before scene registration; live rebuilds are not represented.",
     enableOptions: "enablePbrLocalCubemap accepts only static maxCandidates.",
-    unchanged: "Local cubemap maxCandidates cannot change after initialization.",
+    unchanged:
+        "Local cubemap maxCandidates cannot change after initialization.",
     enabled:
         "Call enablePbrLocalCubemap before configuring local environments.",
     debug: "Local probe debug must be a static boolean on a retained probe set.",
@@ -203,7 +204,10 @@ function optionsJson(
                 ],
             ),
         );
-    return context.fail(node, LOCAL_CUBEMAP.static(`${value.kind}: ${value.cpp}`));
+    return context.fail(
+        node,
+        LOCAL_CUBEMAP.static(`${value.kind}: ${value.cpp}`),
+    );
 }
 
 function packetExpression(

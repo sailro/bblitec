@@ -49,10 +49,14 @@ export const COMPUTE_TEXTURE_OPTIONS = {
     /** An access string appended (`access` takes a string or a list of them). */
     accessCpp: (options: string, access: string) =>
         `${options}.descriptor.accesses.push_back(${access});`,
-    accessSuppliedCpp: (options: string) => `${options}.access_supplied = true;`,
-    requiredRefusal: (name: string) => `Compute texture options require ${name}.`,
-    optionRefusal: (name: string) => `Unrepresented compute texture option: ${name}.`,
-    samplerRefusal: (name: string) => `Unrepresented compute sampler option: ${name}.`,
+    accessSuppliedCpp: (options: string) =>
+        `${options}.access_supplied = true;`,
+    requiredRefusal: (name: string) =>
+        `Compute texture options require ${name}.`,
+    optionRefusal: (name: string) =>
+        `Unrepresented compute texture option: ${name}.`,
+    samplerRefusal: (name: string) =>
+        `Unrepresented compute sampler option: ${name}.`,
 };
 
 /** A retained options bag keeps absent fields absent until the source factory applies defaults. */
@@ -82,16 +86,25 @@ export function compileRetainedComputeTextureOptions(
                   };
         for (const entry of members(value))
             present(entry, (field) => {
-                const mode = COMPUTE_TEXTURE_OPTIONS.samplerModes.get(field.name);
+                const mode = COMPUTE_TEXTURE_OPTIONS.samplerModes.get(
+                    field.name,
+                );
                 if (mode)
-                    scalar(field, "string", `${target}.descriptor.sampler.${mode}`);
+                    scalar(
+                        field,
+                        "string",
+                        `${target}.descriptor.sampler.${mode}`,
+                    );
                 else if (
                     field.name === "maxAnisotropy" &&
                     field.type?.kind === "number"
                 )
                     context.emit({
                         kind: "expression",
-                        code: COMPUTE_TEXTURE_OPTIONS.anisotropyCpp(target, field.cpp),
+                        code: COMPUTE_TEXTURE_OPTIONS.anisotropyCpp(
+                            target,
+                            field.cpp,
+                        ),
                     });
                 else
                     context.emit({
@@ -104,7 +117,16 @@ export function compileRetainedComputeTextureOptions(
     const emitAccess = (member: Member): void => {
         const append = (type: DataType, cpp: string): string => {
             if (type.kind === "string" || type.kind === "enum")
-                return COMPUTE_TEXTURE_OPTIONS.accessCpp(target, type.kind === "enum" ? context.dataTypes.enumToStringCpp(type, cpp, expression) : cpp);
+                return COMPUTE_TEXTURE_OPTIONS.accessCpp(
+                    target,
+                    type.kind === "enum"
+                        ? context.dataTypes.enumToStringCpp(
+                              type,
+                              cpp,
+                              expression,
+                          )
+                        : cpp,
+                );
             if (type.kind === "vector")
                 return `for (const auto& access : ${cpp}) { ${append(type.element, "access")} }`;
             return context.fail(
@@ -131,7 +153,10 @@ export function compileRetainedComputeTextureOptions(
     const fields = members(context.compileValue(expression));
     for (const key of COMPUTE_TEXTURE_OPTIONS.required)
         if (!fields.some((field) => field.name === key))
-            context.fail(expression, COMPUTE_TEXTURE_OPTIONS.requiredRefusal(key));
+            context.fail(
+                expression,
+                COMPUTE_TEXTURE_OPTIONS.requiredRefusal(key),
+            );
     for (const entry of fields)
         present(entry, (field) => {
             const number = COMPUTE_TEXTURE_OPTIONS.numbers.get(field.name);

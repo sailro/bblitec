@@ -1229,7 +1229,9 @@ export class UiStyleLowering {
             .split(/(__BBLITE_UI_(?:STYLE|ASSET)_\d+__)/g)
             .filter(Boolean)
             .map((chunk) => {
-                const hole = /^__BBLITE_UI_(?:STYLE|ASSET)_(\d+)__$/.exec(chunk);
+                const hole = /^__BBLITE_UI_(?:STYLE|ASSET)_(\d+)__$/.exec(
+                    chunk,
+                );
                 return hole ? Number(hole[1]) : chunk;
             });
     }

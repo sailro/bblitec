@@ -14,12 +14,18 @@ import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
  * (a size record and `enabled`), and its spellings and refusals.
  */
 export const COMPUTE_DISPATCH = {
-    features: ["compute:dispatch", "compute:shader", "compute:bindings"] as const,
+    features: [
+        "compute:dispatch",
+        "compute:shader",
+        "compute:bindings",
+    ] as const,
     dimensions: ["x", "y", "z"] as readonly string[],
     sizeRefusal: "Compute dispatch size requires a present x dimension.",
-    dimensionRefusal: (name: string) => `Unrepresented compute dimension ${name}.`,
+    dimensionRefusal: (name: string) =>
+        `Unrepresented compute dimension ${name}.`,
     optionsRefusal: "Compute dispatch options require a present size record.",
-    optionRefusal: (name: string) => `Unrepresented compute dispatch option ${name}.`,
+    optionRefusal: (name: string) =>
+        `Unrepresented compute dispatch option ${name}.`,
     createCpp: (shader: string, bindings: string, options: string) =>
         `bbl::create_compute_dispatch(${shader}, ${bindings}, ${options})`,
     setSizeCpp: (dispatch: string, size: string) =>
@@ -42,7 +48,10 @@ function dispatchSize(
     for (const field of fields)
         emitPresentOption(context, field, (member) => {
             if (!COMPUTE_DISPATCH.dimensions.includes(member.name))
-                return context.fail(site, COMPUTE_DISPATCH.dimensionRefusal(member.name));
+                return context.fail(
+                    site,
+                    COMPUTE_DISPATCH.dimensionRefusal(member.name),
+                );
             emitScalarOption(
                 context,
                 member,
@@ -78,7 +87,11 @@ export function compileComputeDispatchIntrinsic(
         context.expectKind(offset, "number", call);
         return {
             kind: "void",
-            cpp: COMPUTE_DISPATCH.dynamicOffsetCpp(dispatch.cpp, binding.cpp, offset.cpp),
+            cpp: COMPUTE_DISPATCH.dynamicOffsetCpp(
+                dispatch.cpp,
+                binding.cpp,
+                offset.cpp,
+            ),
         };
     }
     if (name === "setComputeDispatchSize") {
@@ -120,7 +133,10 @@ export function compileComputeDispatchIntrinsic(
     for (const field of fields) {
         if (field.name === "size") continue;
         if (field.name !== "enabled")
-            return context.fail(site, COMPUTE_DISPATCH.optionRefusal(field.name));
+            return context.fail(
+                site,
+                COMPUTE_DISPATCH.optionRefusal(field.name),
+            );
         emitPresentOption(context, field, (member) =>
             emitScalarOption(
                 context,

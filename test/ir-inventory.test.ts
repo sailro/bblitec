@@ -185,7 +185,10 @@ test("an option the IR pipeline does not take refuses at the entry, first, the s
     try {
         compileIrSource(
             refusing,
-            { fileName: "ir-inventory.ts", deferredCapabilities: "runtime-throw" },
+            {
+                fileName: "ir-inventory.ts",
+                deferredCapabilities: "runtime-throw",
+            },
             "collect",
         );
     } catch (error) {
@@ -195,7 +198,10 @@ test("an option the IR pipeline does not take refuses at the entry, first, the s
     assert.ok(refused);
     assert.deepEqual(
         refused.refusals.map(({ refusal }) => refusal.construct).slice(0, 2),
-        ["The IR pipeline does not compile with the '…' option yet.", "a namespace"],
+        [
+            "The IR pipeline does not compile with the '…' option yet.",
+            "a namespace",
+        ],
     );
     assert.match(
         refused.refusals[0]?.refusal.detail ?? "",

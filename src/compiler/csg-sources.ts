@@ -250,7 +250,9 @@ export const CSG_OUTPUT_MESH = {
             SceneManifestRecorder,
             "recordSceneMesh" | "recordSceneMeshMaterial"
         >,
-        material: { readonly standardMaterialPluginIndex?: number | undefined } | undefined,
+        material:
+            | { readonly standardMaterialPluginIndex?: number | undefined }
+            | undefined,
     ): number {
         const index = manifest.recordSceneMesh("from-data", {
             hasUv2: false,
@@ -262,7 +264,8 @@ export const CSG_OUTPUT_MESH = {
                 pbrMaterial: null,
                 nodeMaterial: null,
                 standardMaterial: true,
-                standardMaterialPluginIndex: material.standardMaterialPluginIndex,
+                standardMaterialPluginIndex:
+                    material.standardMaterialPluginIndex,
             });
         return index;
     },
@@ -289,7 +292,12 @@ export function csg2MaterialSlot(
     fail: (message: string) => never,
 ): number {
     const count = csg2MaterialSlotCount();
-    if (slot === undefined || !Number.isInteger(slot) || slot < 0 || slot >= count)
+    if (
+        slot === undefined ||
+        !Number.isInteger(slot) ||
+        slot < 0 ||
+        slot >= count
+    )
         return fail(
             `A CSG2 material slot must be a generation-known integer in [0, ${count - 1}].`,
         );

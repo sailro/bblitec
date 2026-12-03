@@ -254,4 +254,3 @@ export function foldedLightmapMeshWalk(
         operand: compileMeshNamePredicate(context, binding, filter.expression),
     };
 }
-

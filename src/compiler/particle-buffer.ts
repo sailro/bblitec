@@ -75,9 +75,9 @@ export const NATIVE_NODE_PARTICLES = {
         name: "alive" | "capacity",
         set: number,
         system: number,
-    ): string => `bbl::upstream::native_node_particle_${name}(${set}, ${system})`,
+    ): string =>
+        `bbl::upstream::native_node_particle_${name}(${set}, ${system})`,
 } as const;
-
 
 /**
  * `set.systems.push(other)`: one built set's systems composed into

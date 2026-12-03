@@ -45,7 +45,12 @@ export function compileComputeUniformArenaIntrinsic(
         return {
             kind: "compute-uniform-arena",
             dataType: { kind: "handle", handle: "compute-uniform-arena" },
-            cpp: COMPUTE_UNIFORM_ARENA.createCpp(task.cpp, length, count, label),
+            cpp: COMPUTE_UNIFORM_ARENA.createCpp(
+                task.cpp,
+                length,
+                count,
+                label,
+            ),
         };
     }
     const update = name === "updateComputeUniformSlot";

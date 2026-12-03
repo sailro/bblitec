@@ -714,7 +714,11 @@ class Frontend {
                 target.valueDeclaration &&
                 ts.getNameOfDeclaration(target.valueDeclaration);
             if (!name || !ts.isIdentifier(name))
-                this.fail(node, "a module export that is no named binding", exported.name);
+                this.fail(
+                    node,
+                    "a module export that is no named binding",
+                    exported.name,
+                );
             fields.push({
                 name: exported.name,
                 type: this.checker.getTypeOfSymbol(target),
@@ -3151,7 +3155,11 @@ class Frontend {
                 match?.name === "RegExpMatchArray") &&
             declaredInDefaultLibrary(match)
         )
-            this.fail(node, "a RegExp match's index, input or groups", node.name.text);
+            this.fail(
+                node,
+                "a RegExp match's index, input or groups",
+                node.name.text,
+            );
         // A namespace import's member is the binding it names.
         if (
             ts.isPropertyAccessExpression(node) &&

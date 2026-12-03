@@ -27,7 +27,11 @@ export interface ParticleSheetContext {
 export function frozenParticleSheetFields(
     context: ParticleSheetContext,
     expression: ts.BinaryExpression,
-): { cellWidth: ts.Expression; cellHeight: ts.Expression; cellIndex: ts.Expression } {
+): {
+    cellWidth: ts.Expression;
+    cellHeight: ts.Expression;
+    cellIndex: ts.Expression;
+} {
     if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
         context.fail(
             expression.operatorToken,

@@ -6,4 +6,5 @@ export const PERFORMANCE_MILLISECONDS_CPP =
     "bbl::pal::performance_milliseconds()";
 
 /** What `performance.timeOrigin` reads: the epoch time of that clock's zero. */
-export const PERFORMANCE_TIME_ORIGIN_CPP = "bbl::pal::performance_time_origin()";
+export const PERFORMANCE_TIME_ORIGIN_CPP =
+    "bbl::pal::performance_time_origin()";

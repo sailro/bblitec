@@ -134,7 +134,10 @@ export function uniformEffectManifest(
     name: string | undefined,
     fragment: string,
     byteLength: number,
-    fail: (option: "fragmentWGSL" | "uniformByteLength", message: string) => never,
+    fail: (
+        option: "fragmentWGSL" | "uniformByteLength",
+        message: string,
+    ) => never,
 ): EffectManifest {
     if (fragment.trim().length === 0)
         fail("fragmentWGSL", UNIFORM_EFFECT.emptyFragment);

@@ -166,9 +166,14 @@ export const SSAO_COMPUTED_KEY_STORE = {
             readonly record: SsaoRecord | undefined;
             readonly byName: boolean;
         },
-        key: () => { readonly known: string | undefined; readonly type: ts.Type },
+        key: () => {
+            readonly known: string | undefined;
+            readonly type: ts.Type;
+        },
         fail: (message: string) => never,
-    ): { readonly names: readonly string[]; readonly known: boolean } | undefined {
+    ):
+        | { readonly names: readonly string[]; readonly known: boolean }
+        | undefined {
         if (!receiver.byName || receiver.record === undefined) return undefined;
         const { known, type } = key();
         if (known !== undefined) return { names: [known], known: true };
@@ -391,7 +396,9 @@ export function decideSsaoTask(
         taskIndex,
         ...(name !== undefined ? { name } : {}),
         options,
-        ...(inputs.normal ? { normalAttachment: inputs.normal.attachment } : {}),
+        ...(inputs.normal
+            ? { normalAttachment: inputs.normal.attachment }
+            : {}),
         initialNormal: inputs.normal !== undefined,
         ...(inputs.temporal.velocity && inputs.velocity
             ? {
@@ -641,7 +648,14 @@ function compileEnablePbrSsao(
     const engine = context.requireEngine(task, call);
     return {
         kind: "promise",
-        cpp: SSAO_CALLS.pbr(engine, scene.cpp, task.cpp, materials, binding, id),
+        cpp: SSAO_CALLS.pbr(
+            engine,
+            scene.cpp,
+            task.cpp,
+            materials,
+            binding,
+            id,
+        ),
         promiseType: "bbl::js::PromiseVoid",
         promiseResult: { kind: "void", cpp: "" },
     };

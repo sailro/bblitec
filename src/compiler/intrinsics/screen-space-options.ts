@@ -125,7 +125,8 @@ function decideLightDirection(
 ): (spellings: TaskSpellings) => string {
     const site = descriptor.property("lightDirection");
     if (!screenSpaceDeclaresOption(intrinsic, "lightDirection")) {
-        if (site) descriptor.fail(site, `${intrinsic} reads no lightDirection.`);
+        if (site)
+            descriptor.fail(site, `${intrinsic} reads no lightDirection.`);
         return () => "bbl::ScreenSpaceLightDirection{}";
     }
     if (!site)

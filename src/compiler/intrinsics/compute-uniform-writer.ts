@@ -18,7 +18,8 @@ export const COMPUTE_UNIFORM_WRITER = {
     /** A setter's write: `value` a number, or a numeric view (`numericViewCpp`) for a vector or matrix. */
     setCpp: (setter: string, writer: string, field: string, value: string) =>
         `bbl::set_compute_uniform_${setter}(${writer}, ${field}, ${value})`,
-    numericViewCpp: (elements: string) => `bbl::UniformNumericView(${elements})`,
+    numericViewCpp: (elements: string) =>
+        `bbl::UniformNumericView(${elements})`,
 };
 
 const COMPUTE_UNIFORM_SETTERS: Readonly<Record<string, string>> = {

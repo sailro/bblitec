@@ -1670,7 +1670,9 @@ function workerListener(
             cpp: `bbl::ir::add_worker_error_listener(${target}, ${callback})`,
             held: "void",
         };
-    return spelling.refuse(`A Worker listener for '${name}' is not spelled yet.`);
+    return spelling.refuse(
+        `A Worker listener for '${name}' is not spelled yet.`,
+    );
 }
 
 /**
@@ -1698,7 +1700,12 @@ function workerRows(): [string, Speller][] {
         [
             "Worker.prototype.postMessage",
             (call, spelling) => {
-                const [message, transfer] = plainArguments(call, spelling, 1, 2);
+                const [message, transfer] = plainArguments(
+                    call,
+                    spelling,
+                    1,
+                    2,
+                );
                 return {
                     cpp: `bbl::ir::post_message(${receiver(call, spelling, "value")}, ${spelling.convert(message!, "value")}, ${optionalValue(spelling, transfer)})`,
                     held: "void",
@@ -2430,7 +2437,10 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
             (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
         ),
         ...[...workerRows().map(([name]) => name), "self"].map(
-            (name): [string, readonly Feature[]] => [name, ["platform:workers"]],
+            (name): [string, readonly Feature[]] => [
+                name,
+                ["platform:workers"],
+            ],
         ),
         ...domListenerRows().map(([name]): [string, readonly Feature[]] => [
             name,

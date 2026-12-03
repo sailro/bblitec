@@ -32,7 +32,10 @@ import {
     LIBRARY_NODE_PARENT,
 } from "../compiler/lowered-record-surface.js";
 import { setPbrTextureCpp } from "../compiler/pbr-texture-slots.js";
-import { MEDIA_QUERY, offscreenCanvasSizeStoreCpp } from "../compiler/canvas.js";
+import {
+    MEDIA_QUERY,
+    offscreenCanvasSizeStoreCpp,
+} from "../compiler/canvas.js";
 import { audioWrite, isAudioNodeType } from "../compiler/audio-surface.js";
 import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
 import { physicsBodyNodeCpp } from "../compiler/physics-surface.js";
@@ -229,7 +232,10 @@ import {
     particleSprite2DAliveCpp,
     particleSprite2DOriginCpp,
 } from "../compiler/intrinsics/particle.js";
-import { VAT_BAKE_FIELDS, vatBakeFieldCpp } from "../compiler/intrinsics/vat.js";
+import {
+    VAT_BAKE_FIELDS,
+    vatBakeFieldCpp,
+} from "../compiler/intrinsics/vat.js";
 import {
     deviceSamplerCpp,
     SAMPLER_DESCRIPTOR_REFUSAL,
@@ -307,7 +313,11 @@ export interface EngineEmission {
         expression: IrExpression,
     ): EngineSpelled | undefined;
     /** A property read on a handle-held object, `site` the read. */
-    read(object: EngineOperand, name: string, site: IrExpression): EngineSpelled;
+    read(
+        object: EngineOperand,
+        name: string,
+        site: IrExpression,
+    ): EngineSpelled;
     /**
      * A read the engine reach spelled whole (a live pure-2D bridge's
      * `system.buffer.alive`, a frozen buffer's count or column element,
@@ -395,7 +405,9 @@ export interface EngineEmission {
     /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
     /** The `fetch` call over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
-    packagedFetch(call: IrExpression): ((selected: string) => string) | undefined;
+    packagedFetch(
+        call: IrExpression,
+    ): ((selected: string) => string) | undefined;
     /**
      * `object.<method>(...)` on a handle-held object yielding a value: a
      * GPU texture's whole view, a device's new sampler; undefined for
@@ -687,7 +699,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const limits = args[1]?.field?.("requiredLimits");
                 const read =
                     (limits && spelledField(limits, name).readOnce) ??
-                    refuse(node, "createEngine's requiredLimits are not read here.");
+                    refuse(
+                        node,
+                        "createEngine's requiredLimits are not read here.",
+                    );
                 return {
                     ...known,
                     requiredLimits: read((property) =>
@@ -748,7 +763,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             // An audio engine's disposal, its native disposal defined once.
             if (name === "disposeAudioEngine")
-                options.native.define(AUDIO_ENGINE_DISPOSAL, lowerEngineSoundsDisposal);
+                options.native.define(
+                    AUDIO_ENGINE_DISPOSAL,
+                    lowerEngineSoundsDisposal,
+                );
             // A realm engine's start is a promise of its first frame, awaited.
             if (options.realm && name === "startEngine" && args[0])
                 return {
@@ -967,7 +985,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             // A physics body's scene node (`physicsBodyNodeCpp`).
             if (object.handle === "physics-body" && name === "node")
-                return { cpp: physicsBodyNodeCpp(object.cpp), handle: "scene-node" };
+                return {
+                    cpp: physicsBodyNodeCpp(object.cpp),
+                    handle: "scene-node",
+                };
             // A utility layer's scene, as the entry compiler reads it.
             if (object.handle === "utility-layer" && name === "scene")
                 return {
@@ -1011,7 +1032,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "pointer-drag") {
                 if (POINTER_DRAG_FLAGS.has(name))
                     return {
-                        cpp: pointerDragFlagCpp(options.engine, object.cpp, name),
+                        cpp: pointerDragFlagCpp(
+                            options.engine,
+                            object.cpp,
+                            name,
+                        ),
                         primitive: "boolean",
                     };
                 if (name === "_colliders")
@@ -1127,10 +1152,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const attachment =
                 object.handle === "render-target-texture" &&
                 (name === "texture" || name === "depthTexture")
-                    ? fieldLocation(object.handle, name, object.cpp, options.engine)
+                    ? fieldLocation(
+                          object.handle,
+                          name,
+                          object.cpp,
+                          options.engine,
+                      )
                     : undefined;
             if (attachment) {
-                const texture = retainedRenderTextureCpp(options.engine, attachment);
+                const texture = retainedRenderTextureCpp(
+                    options.engine,
+                    attachment,
+                );
                 const found = optionalFieldFound("render-target-texture", name);
                 return found
                     ? {
@@ -1164,12 +1197,17 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             // A bake's texture or count (`VAT_BAKE_FIELDS`), off its record.
             const bakeField =
-                object.handle === "vat-bake" && Object.hasOwn(VAT_BAKE_FIELDS, name)
+                object.handle === "vat-bake" &&
+                Object.hasOwn(VAT_BAKE_FIELDS, name)
                     ? VAT_BAKE_FIELDS[name]
                     : undefined;
             if (bakeField?.value === "gpu-texture")
                 return {
-                    cpp: vatBakeFieldCpp(options.engine, object.cpp, bakeField.field),
+                    cpp: vatBakeFieldCpp(
+                        options.engine,
+                        object.cpp,
+                        bakeField.field,
+                    ),
                     handle: "gpu-texture",
                 };
             if (bakeField)
@@ -1250,7 +1288,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     primitive: "number",
                 };
             // A realm engine's canvas, the element it was created on.
-            if (options.realm && object.handle === "engine" && name === "canvas")
+            if (
+                options.realm &&
+                object.handle === "engine" &&
+                name === "canvas"
+            )
                 return {
                     cpp: `bbl::ir::engine_canvas(${object.cpp})`,
                     handle: "ui-element",
@@ -1317,20 +1359,41 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // `executionEnabled`).
             const helperValue =
                 object.handle &&
-                helperPrimitiveRead(object.handle, name, object.cpp, options.engine);
+                helperPrimitiveRead(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
             if (helperValue)
-                return { cpp: helperValue.cpp, primitive: helperValue.primitive };
+                return {
+                    cpp: helperValue.cpp,
+                    primitive: helperValue.primitive,
+                };
             // A helper's native promise (a one-shot's `completion`), as a
             // promise value: each read wraps the same native promise anew.
             const promise =
                 object.handle &&
-                helperPromiseRead(object.handle, name, object.cpp, options.engine);
+                helperPromiseRead(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
             if (promise)
-                return { cpp: `bbl::ir::promise_void(${promise.cpp})`, value: true };
+                return {
+                    cpp: `bbl::ir::promise_void(${promise.cpp})`,
+                    value: true,
+                };
             // A helper's number (a uniform layout's `byteLength`).
             const number =
                 object.handle &&
-                helperNumberRead(object.handle, name, object.cpp, options.engine);
+                helperNumberRead(
+                    object.handle,
+                    name,
+                    object.cpp,
+                    options.engine,
+                );
             if (number) return { cpp: number.cpp, primitive: "number" };
             // A lowered library record's member, by its record model.
             const libraryRead =
@@ -1384,7 +1447,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             const spelling = options.storeSpellings.get(site);
             if (spelling?.kind === "particle-frozen-count")
                 return {
-                    cpp: FROZEN_PARTICLE_READS.countCpp(spelling.field, spelling),
+                    cpp: FROZEN_PARTICLE_READS.countCpp(
+                        spelling.field,
+                        spelling,
+                    ),
                     primitive: "number",
                 };
             if (spelling?.kind === "particle-frozen-column")
@@ -1394,7 +1460,11 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         spelling.column,
                         spellArgument(
                             { kind: "number", precision: "double" },
-                            index?.() ?? refuse(site.node, "A particle column's element read is spelled with its index."),
+                            index?.() ??
+                                refuse(
+                                    site.node,
+                                    "A particle column's element read is spelled with its index.",
+                                ),
                             "index",
                         ),
                     )})`,
@@ -1402,7 +1472,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             return spelling?.kind === "particle-2d-alive"
                 ? {
-                      cpp: particleSprite2DAliveCpp(spelling.request, spelling.bridge),
+                      cpp: particleSprite2DAliveCpp(
+                          spelling.request,
+                          spelling.bridge,
+                      ),
                       primitive: "number",
                   }
                 : undefined;
@@ -1414,8 +1487,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spelling,
                     spelling.width,
                     spelling.height,
-                    value(spelling.indices).typedArray?.("u16", "_spriteSheet.cellIndex") ??
-                        refuse(site.node, PARTICLE_SHEET_INDICES),
+                    value(spelling.indices).typedArray?.(
+                        "u16",
+                        "_spriteSheet.cellIndex",
+                    ) ?? refuse(site.node, PARTICLE_SHEET_INDICES),
                 );
             if (spelling?.kind === "particle-2d-origin")
                 return `${particleSprite2DOriginCpp(
@@ -1619,7 +1694,12 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (operator !== undefined) {
                 const location =
                     object.handle &&
-                    fieldLocation(object.handle, name, object.cpp, options.engine);
+                    fieldLocation(
+                        object.handle,
+                        name,
+                        object.cpp,
+                        options.engine,
+                    );
                 return location &&
                     object.handle &&
                     fieldValueKind(object.handle, name) === "number"
@@ -2198,11 +2278,21 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "An engine's maxDevicePixelRatio is stored in an application realm, whose DOM canvas it sizes.",
                     );
                 if (operator !== undefined)
-                    return refuse(node, "maxDevicePixelRatio takes a plain store.");
+                    return refuse(
+                        node,
+                        "maxDevicePixelRatio takes a plain store.",
+                    );
                 return `${surfaceMaxPixelRatioStoreCpp(
                     object.cpp,
-                    spellArgument({ kind: "number", precision: "double" }, value, name),
-                    options.native.define("native_resize_surface", lowerResizeSurface),
+                    spellArgument(
+                        { kind: "number", precision: "double" },
+                        value,
+                        name,
+                    ),
+                    options.native.define(
+                        "native_resize_surface",
+                        lowerResizeSurface,
+                    ),
                 )};`;
             }
             // A mesh's private primitive state, as the entry compiler
@@ -2239,7 +2329,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                                 !Array.isArray(state) &&
                                 Object.entries(state).every(
                                     ([key, option]) =>
-                                        Object.hasOwn(MESH_PRIMITIVE_OPTIONS, key) &&
+                                        Object.hasOwn(
+                                            MESH_PRIMITIVE_OPTIONS,
+                                            key,
+                                        ) &&
                                         typeof option === "string" &&
                                         Object.hasOwn(
                                             MESH_PRIMITIVE_OPTIONS[key]!.table,
@@ -2350,7 +2443,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return helperStore.cpp(
                     object.cpp,
                     options.engine,
-                    value.text?.() ?? refuse(node, `${name} takes a string here.`),
+                    value.text?.() ??
+                        refuse(node, `${name} takes a string here.`),
                 );
             // A native callback (a compute task's `dispose`): the function value.
             if (
@@ -2467,7 +2561,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         // reads it (no feature reached).
         vectorComponentRead: (object, vector, component) => {
             const cameraVector =
-                object.handle === "camera" ? cameraVectorField(vector) : undefined;
+                object.handle === "camera"
+                    ? cameraVectorField(vector)
+                    : undefined;
             if (cameraVector && ["x", "y", "z"].includes(component))
                 return {
                     cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.${cameraVector}.${component}`,
@@ -3016,9 +3112,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A character controller's vector, the pin's fresh `{ x, y, z }`.
             if (
                 object.handle === "physics-character-controller" &&
-                (CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(
-                    method,
-                ) &&
+                (
+                    CHARACTER_CONTROLLER.vectorGetters as readonly string[]
+                ).includes(method) &&
                 args.length === 0
             )
                 return {
@@ -3038,7 +3134,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             if (object.handle === "gpu-device" && method === "createSampler") {
                 const descriptor = args[0];
-                const known = descriptor && generationValue(descriptor.expression);
+                const known =
+                    descriptor && generationValue(descriptor.expression);
                 if (descriptor && !isPlainRecord(known))
                     return refuse(node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
                 const given = new Map<string, string | number>();
@@ -3097,45 +3194,46 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           method,
                       ),
                   )};`
-                : object.handle === "gpu-device" && method === "addEventListener"
-                ? gpuErrorListenerCpp(object, args, node)
-                : object.handle === "task" &&
-                    method === "updateUniforms" &&
-                    args.length === 0
-                  ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
-                  : // A splat cloud's rows, replaced by a buffer's (the reach
-                    // reached its feature).
-                    object.handle === "splat-mesh" &&
-                      method === "updateData" &&
-                      args.length === 1
-                    ? `${SPLAT_DATA_UPDATE.spell(
-                          options.engine,
-                          object.cpp,
-                          args[0]!.arrayBuffer?.("updateData") ??
-                              refuse(
-                                  node,
-                                  "A splat cloud's updateData of a buffer not held as a value is not spelled.",
-                              ),
-                      )};`
-                    : object.handle === "vat-handle"
-                      ? vatHandleMethodCpp(
+                : object.handle === "gpu-device" &&
+                    method === "addEventListener"
+                  ? gpuErrorListenerCpp(object, args, node)
+                  : object.handle === "task" &&
+                      method === "updateUniforms" &&
+                      args.length === 0
+                    ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
+                    : // A splat cloud's rows, replaced by a buffer's (the reach
+                      // reached its feature).
+                      object.handle === "splat-mesh" &&
+                        method === "updateData" &&
+                        args.length === 1
+                      ? `${SPLAT_DATA_UPDATE.spell(
                             options.engine,
-                            object,
-                            method,
-                            args,
-                            node,
-                        )
-                      : // An edit gizmo part's pointer disposal.
-                        (object.handle === "axis-drag-gizmo" ||
-                            object.handle === "plane-drag-gizmo") &&
-                          method === "_disposePointer" &&
-                          args.length === 0
-                        ? `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`
-                        : (nativeCallbackCall(object, method, args) ??
-                          refuse(
+                            object.cpp,
+                            args[0]!.arrayBuffer?.("updateData") ??
+                                refuse(
+                                    node,
+                                    "A splat cloud's updateData of a buffer not held as a value is not spelled.",
+                                ),
+                        )};`
+                      : object.handle === "vat-handle"
+                        ? vatHandleMethodCpp(
+                              options.engine,
+                              object,
+                              method,
+                              args,
                               node,
-                              `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                          )),
+                          )
+                        : // An edit gizmo part's pointer disposal.
+                          (object.handle === "axis-drag-gizmo" ||
+                                object.handle === "plane-drag-gizmo") &&
+                            method === "_disposePointer" &&
+                            args.length === 0
+                          ? `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`
+                          : (nativeCallbackCall(object, method, args) ??
+                            refuse(
+                                node,
+                                `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                            )),
     };
 }
 
@@ -3145,7 +3243,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
  * is at the call; undefined for another method.
  */
 function nativeCallbackCall(
-    object: { readonly cpp: string; readonly handle?: EngineObjectKind | undefined },
+    object: {
+        readonly cpp: string;
+        readonly handle?: EngineObjectKind | undefined;
+    },
     method: string,
     args: readonly unknown[],
 ): string | undefined {
@@ -3362,7 +3463,8 @@ function spellArgument(
         }
         case "color4": {
             const lanes = colorLanes(generationValue(operand.expression));
-            if (lanes) return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
+            if (lanes)
+                return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;
             // An `{ r, g, b, a }` literal whose lanes the run computes,
             // each read once, in its source order.
             const names = [...(objectFields(operand.expression)?.keys() ?? [])];
@@ -3373,7 +3475,10 @@ function spellArgument(
                     `${operation} takes an { r, g, b, a } colour generation knows, or a literal of those four in that order, here.`,
                 );
             return `bbl::Color4{${fields
-                .map((field) => `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`)
+                .map(
+                    (field) =>
+                        `static_cast<float>(${field!.asNumber?.() ?? field!.cpp})`,
+                )
                 .join(", ")}}`;
         }
         case "vec2":
@@ -3550,7 +3655,10 @@ function spelledField(
         ...(operand.arms
             ? {
                   arms: {
-                      condition: spelledField(operand.arms.condition, operation),
+                      condition: spelledField(
+                          operand.arms.condition,
+                          operation,
+                      ),
                       then: spelledField(
                           operand.arms.then,
                           operation,

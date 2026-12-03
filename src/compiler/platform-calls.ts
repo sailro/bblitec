@@ -513,7 +513,10 @@ export class PlatformCalls {
                 );
                 return {
                     kind: "number",
-                    cpp: SCENE_BEFORE_RENDER_LIST.indexOf(held, String(identity)),
+                    cpp: SCENE_BEFORE_RENDER_LIST.indexOf(
+                        held,
+                        String(identity),
+                    ),
                     impure: true,
                 };
             }

@@ -22,7 +22,8 @@ export const COMPUTE_STORAGE_TEXTURE = {
     /** A `js::Promise` of the texture; `options` a `bbl::ComputeStorageTextureOptions` rvalue. */
     createCpp: (engine: string, options: string) =>
         `bbl::create_compute_storage_texture(${engine}, ${options})`,
-    disposeCpp: (texture: string) => `bbl::dispose_compute_storage_texture(${texture})`,
+    disposeCpp: (texture: string) =>
+        `bbl::dispose_compute_storage_texture(${texture})`,
     /** `textures` a braced list or a vector of storage textures. */
     mipmapsTaskCpp: (label: string, textures: string) =>
         `bbl::create_compute_storage_texture_mipmaps_task(${label}, ${textures})`,
@@ -119,7 +120,10 @@ export function compileComputeTextureIntrinsic(
         : compileRetainedComputeTextureOptions(context, optionExpression);
     return {
         kind: "promise",
-        cpp: COMPUTE_STORAGE_TEXTURE.createCpp(engine.ownedEngineCpp, `std::move(${target})`),
+        cpp: COMPUTE_STORAGE_TEXTURE.createCpp(
+            engine.ownedEngineCpp,
+            `std::move(${target})`,
+        ),
         promiseType: "std::shared_ptr<bbl::ComputeStorageTexture>",
         promiseResult: {
             kind: "compute-storage-texture",
@@ -155,7 +159,10 @@ function compileLiteralComputeTextureOptions(
     );
     for (const required of COMPUTE_TEXTURE_OPTIONS.required)
         if (!context.objectProperty(options, required))
-            context.fail(options, COMPUTE_TEXTURE_OPTIONS.requiredRefusal(required));
+            context.fail(
+                options,
+                COMPUTE_TEXTURE_OPTIONS.requiredRefusal(required),
+            );
     const target = context.allocateTemporaryCppName("compute_texture_options");
     context.emit(`bbl::ComputeStorageTextureOptions ${target};`);
     for (const property of context.objectProperties(options)) {
@@ -176,7 +183,10 @@ function compileLiteralComputeTextureOptions(
             validateObjectProperties(
                 context,
                 sampler,
-                [...COMPUTE_TEXTURE_OPTIONS.samplerModes.keys(), "maxAnisotropy"],
+                [
+                    ...COMPUTE_TEXTURE_OPTIONS.samplerModes.keys(),
+                    "maxAnisotropy",
+                ],
                 "Unrepresented compute sampler option.",
             );
             for (const entry of sampler.properties) {
@@ -221,7 +231,8 @@ function compileLiteralComputeTextureOptions(
                     kind: "expression",
                     code: COMPUTE_TEXTURE_OPTIONS.samplerModeCpp(
                         target,
-                        COMPUTE_TEXTURE_OPTIONS.samplerModes.get(field) ?? "anisotropy",
+                        COMPUTE_TEXTURE_OPTIONS.samplerModes.get(field) ??
+                            "anisotropy",
                         cpp,
                     ),
                 });

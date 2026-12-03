@@ -137,7 +137,11 @@ export const GLTF_GROUP_FIELD_STORES: Readonly<
         {
             readonly features: readonly Feature[];
             readonly value: "number" | "boolean";
-            readonly cpp: (engine: string, group: string, value: string) => string;
+            readonly cpp: (
+                engine: string,
+                group: string,
+                value: string,
+            ) => string;
         }
     >
 > = {
@@ -164,7 +168,9 @@ export const GLTF_GROUP_FIELD_STORES: Readonly<
 /** The glTF group field a store's name is (`GLTF_GROUP_FIELD_STORES`), if any. */
 export function gltfGroupFieldStore(
     name: string,
-): (typeof GLTF_GROUP_FIELD_STORES)[keyof typeof GLTF_GROUP_FIELD_STORES] | undefined {
+):
+    | (typeof GLTF_GROUP_FIELD_STORES)[keyof typeof GLTF_GROUP_FIELD_STORES]
+    | undefined {
     return name === "speedRatio" ||
         name === "loopAnimation" ||
         name === "currentTime"
@@ -3324,7 +3330,10 @@ function emitTargetPropertyAssignment(
             code: helperStore.cpp(
                 target.cpp,
                 target.engineCpp ?? "",
-                context.dataLowerer.compileForSink(expression.right, helperSink),
+                context.dataLowerer.compileForSink(
+                    expression.right,
+                    helperSink,
+                ),
             ),
         });
         return true;

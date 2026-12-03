@@ -45,11 +45,19 @@ export function storesAsTexture2D(value: Value): boolean {
 }
 
 /** A `Texture2D` record's GPU parts, by name, in the native constructor's order. */
-export const TEXTURE2D_PARTS = ["texture", "view", "sampler", "width", "height"] as const;
+export const TEXTURE2D_PARTS = [
+    "texture",
+    "view",
+    "sampler",
+    "width",
+    "height",
+] as const;
 
 /** Whether a literal's fields are exactly a `Texture2D`'s GPU parts. */
 export function texture2DParts(fields: ReadonlyMap<string, unknown>): boolean {
-    return [...fields.keys()].sort().join() === [...TEXTURE2D_PARTS].sort().join();
+    return (
+        [...fields.keys()].sort().join() === [...TEXTURE2D_PARTS].sort().join()
+    );
 }
 
 /** A `Texture2D` of GPU parts (`TEXTURE2D_PARTS`), as the stored texture the pin's bindings sample. */

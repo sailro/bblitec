@@ -32,7 +32,9 @@ export function compileBakedMesh(
         kind: "declaration",
         type: "const auto",
         name: cpp,
-        initializer: bakedGeometryCpp(bakedMeshAsset(context.assetRegistry, mesh)),
+        initializer: bakedGeometryCpp(
+            bakedMeshAsset(context.assetRegistry, mesh),
+        ),
     });
     return {
         positions: `${cpp}.positions`,

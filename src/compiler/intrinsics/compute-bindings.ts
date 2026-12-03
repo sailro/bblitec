@@ -113,7 +113,10 @@ export function compileComputeBindingsIntrinsic(
                             part.type?.kind === "handle"
                                 ? part.type.handle
                                 : part.value?.kind;
-                        if (type && COMPUTE_BINDING_SET.bufferKinds.includes(type))
+                        if (
+                            type &&
+                            COMPUTE_BINDING_SET.bufferKinds.includes(type)
+                        )
                             context.emit({
                                 kind: "expression",
                                 code: `${range}.buffer = ${COMPUTE_BINDING_SET.bufferReferenceCpp(part.cpp)};`,
@@ -122,8 +125,13 @@ export function compileComputeBindingsIntrinsic(
                             part.type?.kind === "struct" ||
                             part.value?.kind === "record"
                         )
-                            context.fail(site, COMPUTE_BINDING_SET.nestedRefusal);
-                    } else if (COMPUTE_BINDING_SET.rangeFields.includes(part.name)) {
+                            context.fail(
+                                site,
+                                COMPUTE_BINDING_SET.nestedRefusal,
+                            );
+                    } else if (
+                        COMPUTE_BINDING_SET.rangeFields.includes(part.name)
+                    ) {
                         emitScalarOption(
                             context,
                             part,
@@ -132,7 +140,10 @@ export function compileComputeBindingsIntrinsic(
                             site,
                         );
                     } else
-                        context.fail(site, COMPUTE_BINDING_SET.rangeFieldRefusal(part.name));
+                        context.fail(
+                            site,
+                            COMPUTE_BINDING_SET.rangeFieldRefusal(part.name),
+                        );
                 });
             context.emit({
                 kind: "expression",

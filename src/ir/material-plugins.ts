@@ -242,9 +242,13 @@ export function materialPluginFold(
 ): MaterialPluginFoldContext {
     // The site the fold reads now: the one its last element resolved to,
     // which the fold folds whole before the next.
-    let current: { site: PluginSite; expressions: ReadonlyMap<ts.Node, IrExpression> } | undefined;
+    let current:
+        | { site: PluginSite; expressions: ReadonlyMap<ts.Node, IrExpression> }
+        | undefined;
     /** The value generation knows an expression of the current site's object at. */
-    const known = (expression: ts.Expression): GenerationValue | typeof UNKNOWN_AT_GENERATION => {
+    const known = (
+        expression: ts.Expression,
+    ): GenerationValue | typeof UNKNOWN_AT_GENERATION => {
         const value = current?.expressions.get(unwrapExpression(expression));
         return current && value
             ? atSite(current.site, () => generationValue(value))
@@ -254,20 +258,33 @@ export function materialPluginFold(
      * A binding the current site's custom code closes over: a parameter or
      * a local of its factory, at the value generation knows on its call.
      */
-    const enclosing = (identifier: ts.Identifier): ExecutedArgument | undefined => {
+    const enclosing = (
+        identifier: ts.Identifier,
+    ): ExecutedArgument | undefined => {
         const factory = current?.site.factory;
-        const declaration = resolvedSymbol(checker, identifier)?.valueDeclaration;
+        const declaration = resolvedSymbol(
+            checker,
+            identifier,
+        )?.valueDeclaration;
         const local =
             factory &&
             declaration &&
-            [...factory.fn.parameters.map((each) => each.local), ...factory.fn.locals].find(
-                (each) => each.declaration === declaration,
-            );
+            [
+                ...factory.fn.parameters.map((each) => each.local),
+                ...factory.fn.locals,
+            ].find((each) => each.declaration === declaration);
         if (!current || !local) return undefined;
         const value = atSite(current.site, () =>
-            generationValue({ kind: "local", local, node: identifier, type: local.type }),
+            generationValue({
+                kind: "local",
+                local,
+                node: identifier,
+                type: local.type,
+            }),
         );
-        return value === UNKNOWN_AT_GENERATION ? undefined : jsonArgument(value)?.argument;
+        return value === UNKNOWN_AT_GENERATION
+            ? undefined
+            : jsonArgument(value)?.argument;
     };
     /**
      * Whether a module's own constant is referenced only as a plugin list

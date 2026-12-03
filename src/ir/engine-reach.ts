@@ -17105,7 +17105,8 @@ function reachOnce(
             if (
                 value.kind !== "call" ||
                 value.callee.kind !== "intrinsic" ||
-                value.callee.name !== "EventTarget.prototype.addEventListener" ||
+                value.callee.name !==
+                    "EventTarget.prototype.addEventListener" ||
                 !value.callee.receiver ||
                 !isWorkerGlobal(value.callee.receiver) ||
                 generationValue(value.arguments[0]?.value ?? value) !==

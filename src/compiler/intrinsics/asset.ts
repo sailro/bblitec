@@ -184,9 +184,7 @@ export const NO_ENVIRONMENT_OPTIONS: EnvironmentLoadOptions = {
  * names (the face size, the options, the call), in the order both
  * pipelines check; undefined for options they lower.
  */
-export function hdrEnvironmentRefusal(
-    options: HdrEnvironmentLoadOptions,
-):
+export function hdrEnvironmentRefusal(options: HdrEnvironmentLoadOptions):
     | {
           readonly site: "faceSize" | "options" | "call";
           readonly message: string;

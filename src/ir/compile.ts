@@ -565,7 +565,8 @@ function engineOriginated(
                 lowered: loweredOf(options.storeSpellings.get(site)),
                 authored: authoredOf(options.storeSpellings.get(site)),
                 linkNavigation: options.location.linkNavigation,
-                pageLink: options.storeSpellings.get(site)?.kind === "link-href",
+                pageLink:
+                    options.storeSpellings.get(site)?.kind === "link-href",
                 imageSource: imageSourceOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
@@ -575,7 +576,9 @@ function engineOriginated(
                 compound: operator !== undefined,
             });
             return written === false
-                ? engine(() => emission.write(object, name, value, site, operator))
+                ? engine(() =>
+                      emission.write(object, name, value, site, operator),
+                  )
                 : written;
         },
         vectorComponentRead: (object, vector, component) =>
@@ -741,72 +744,81 @@ function engineProgram(
             // application's declarations name the workers it constructs.
             get head() {
                 return [
-                renderMainIncludes({
-                    ...includes,
-                    jsDataReached: false,
-                    imageDecodeReached: false,
-                    jsRandomReached: lowered.jsRandomReached,
-                    throwReached: false,
-                    postProcessCompositeCount:
-                        lowered.postProcessCompositeCount,
-                    screenSpaceTaskCount: lowered.screenSpaceTaskCount,
-                    // A realm application's headers: its loop, its realm
-                    // engine; a worker module's, its namespace.
-                    ...(lowered.facts.realm
-                        ? {
-                              workers: {
-                                  namespace: lowered.workers?.namespace,
-                                  declarations: "",
-                                  hasEngine: lowered.facts.engine,
-                              },
-                          }
-                        : {}),
-                }),
-                // A worker application's: its workers' entries, the
-                // messaging and cloning of program values.
-                ...(lowered.workers
-                    ? [
-                          lowered.workers.declarations(),
-                          "#include <bblite/ir_worker.hpp>",
-                      ]
-                    : []),
-                meshProfileFallbackCpp(includes),
-                // The IR's engine helpers (`ir_engine.hpp`), in every
-                // engine program.
-                ...(lowered.facts.engine
-                    ? ["#include <bblite/ir_engine.hpp>"]
-                    : []),
-                // The environments local cubemaps copy from
-                // (`bbl::ir::held_environment`).
-                ...(features.includes("material:local-cubemap")
-                    ? ["#include <bblite/ir_local_cubemap.hpp>"]
-                    : []),
-                // The timing snapshot as the program's object
-                // (`bbl::ir::render_task_gpu_timings`).
-                ...(callsEngineOperation(lowered.ir, "getRenderTaskGpuTimings")
-                    ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
-                    : []),
-                // Prepared VAT payloads the program builds (`bbl::ir::vat_bakes`).
-                ...(callsEngineOperation(lowered.ir, "createVatBakeResults")
-                    ? ["#include <bblite/ir_vat.hpp>"]
-                    : []),
-                // A native node-particle set's provider callback
-                // (`bbl::ir::f32_array_callback`).
-                ...(callsEngineOperation(
-                    lowered.ir,
-                    "withNodeParticleEmitterProvider",
-                )
-                    ? ["#include <bblite/ir_node_particles.hpp>"]
-                    : []),
-                // A compute storage texture's native creation.
-                ...(callsEngineOperation(lowered.ir, "createComputeStorageTexture")
-                    ? ["#include <bblite/ir_compute.hpp>"]
-                    : []),
-                // The frame-graph contexts the engine holds
-                // (`bbl::ir::held_frame_graph_context`).
-                ...(callsEngineOperation(lowered.ir, "createFrameGraphContext")
-                    ? ["#include <bblite/ir_frame_graph_context.hpp>"]
-                    : []),
+                    renderMainIncludes({
+                        ...includes,
+                        jsDataReached: false,
+                        imageDecodeReached: false,
+                        jsRandomReached: lowered.jsRandomReached,
+                        throwReached: false,
+                        postProcessCompositeCount:
+                            lowered.postProcessCompositeCount,
+                        screenSpaceTaskCount: lowered.screenSpaceTaskCount,
+                        // A realm application's headers: its loop, its realm
+                        // engine; a worker module's, its namespace.
+                        ...(lowered.facts.realm
+                            ? {
+                                  workers: {
+                                      namespace: lowered.workers?.namespace,
+                                      declarations: "",
+                                      hasEngine: lowered.facts.engine,
+                                  },
+                              }
+                            : {}),
+                    }),
+                    // A worker application's: its workers' entries, the
+                    // messaging and cloning of program values.
+                    ...(lowered.workers
+                        ? [
+                              lowered.workers.declarations(),
+                              "#include <bblite/ir_worker.hpp>",
+                          ]
+                        : []),
+                    meshProfileFallbackCpp(includes),
+                    // The IR's engine helpers (`ir_engine.hpp`), in every
+                    // engine program.
+                    ...(lowered.facts.engine
+                        ? ["#include <bblite/ir_engine.hpp>"]
+                        : []),
+                    // The environments local cubemaps copy from
+                    // (`bbl::ir::held_environment`).
+                    ...(features.includes("material:local-cubemap")
+                        ? ["#include <bblite/ir_local_cubemap.hpp>"]
+                        : []),
+                    // The timing snapshot as the program's object
+                    // (`bbl::ir::render_task_gpu_timings`).
+                    ...(callsEngineOperation(
+                        lowered.ir,
+                        "getRenderTaskGpuTimings",
+                    )
+                        ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
+                        : []),
+                    // Prepared VAT payloads the program builds (`bbl::ir::vat_bakes`).
+                    ...(callsEngineOperation(lowered.ir, "createVatBakeResults")
+                        ? ["#include <bblite/ir_vat.hpp>"]
+                        : []),
+                    // A native node-particle set's provider callback
+                    // (`bbl::ir::f32_array_callback`).
+                    ...(callsEngineOperation(
+                        lowered.ir,
+                        "withNodeParticleEmitterProvider",
+                    )
+                        ? ["#include <bblite/ir_node_particles.hpp>"]
+                        : []),
+                    // A compute storage texture's native creation.
+                    ...(callsEngineOperation(
+                        lowered.ir,
+                        "createComputeStorageTexture",
+                    )
+                        ? ["#include <bblite/ir_compute.hpp>"]
+                        : []),
+                    // The frame-graph contexts the engine holds
+                    // (`bbl::ir::held_frame_graph_context`).
+                    ...(callsEngineOperation(
+                        lowered.ir,
+                        "createFrameGraphContext",
+                    )
+                        ? ["#include <bblite/ir_frame_graph_context.hpp>"]
+                        : []),
                 ].join("\n");
             },
             scene: [

@@ -387,8 +387,11 @@ export const DISPLAY_GIZMO_OPTIONS_REFUSAL =
 
 /** A display gizmo's factory and attach calls. */
 export const DISPLAY_GIZMO_CPP = {
-    factory: (shape: DisplayGizmoShape, engine: string, layer: string): string =>
-        `bbl::create_${shape.native}_gizmo(${engine}, ${layer})`,
+    factory: (
+        shape: DisplayGizmoShape,
+        engine: string,
+        layer: string,
+    ): string => `bbl::create_${shape.native}_gizmo(${engine}, ${layer})`,
     attach: (
         shape: DisplayGizmoShape,
         engine: string,
@@ -406,7 +409,10 @@ export const DISPLAY_GIZMO_CPP = {
  */
 export const POSITION_GIZMO_PARTS: ReadonlyMap<
     string,
-    { readonly index: number; readonly kind: "axis-drag-gizmo" | "plane-drag-gizmo" }
+    {
+        readonly index: number;
+        readonly kind: "axis-drag-gizmo" | "plane-drag-gizmo";
+    }
 > = new Map([
     ["xGizmo", { index: 0, kind: "axis-drag-gizmo" }],
     ["yGizmo", { index: 1, kind: "axis-drag-gizmo" }],
@@ -435,7 +441,10 @@ export function editGizmoDragCpp(part: string): string {
 }
 
 /** An edit gizmo part's `_disposePointer`: its record's `std::function`. */
-export function editGizmoDisposePointerCpp(engine: string, part: string): string {
+export function editGizmoDisposePointerCpp(
+    engine: string,
+    part: string,
+): string {
     return `${recordAt(`${engine}.edit_gizmos`, part)}.dispose_pointer`;
 }
 
@@ -445,12 +454,14 @@ export function utilityLayerSceneCpp(engine: string, layer: string): string {
 }
 
 /** A pointer drag's flags, each its record's boolean; the program writes `enabled` and `hovering`. */
-export const POINTER_DRAG_FLAGS: ReadonlyMap<string, { readonly writable: boolean }> =
-    new Map([
-        ["enabled", { writable: true }],
-        ["dragging", { writable: false }],
-        ["hovering", { writable: true }],
-    ]);
+export const POINTER_DRAG_FLAGS: ReadonlyMap<
+    string,
+    { readonly writable: boolean }
+> = new Map([
+    ["enabled", { writable: true }],
+    ["dragging", { writable: false }],
+    ["hovering", { writable: true }],
+]);
 
 /** A pointer drag's flag (`POINTER_DRAG_FLAGS`). */
 export function pointerDragFlagCpp(

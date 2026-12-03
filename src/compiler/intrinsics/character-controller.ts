@@ -66,8 +66,7 @@ export const CHARACTER_CONTROLLER = {
         `${owner}->${name}(bbl::character::vector(${vector}))`,
     vectorGetters: ["getPosition", "getVelocity"],
     /** A vector getter of the controller: the pin's `Ref<Vec3>`. */
-    getterCpp: (owner: string, name: string): string =>
-        `${owner}->${name}()`,
+    getterCpp: (owner: string, name: string): string => `${owner}->${name}()`,
     /** `onTriggerCollisionObservable.add(callback)`: its remover. */
     observerAddCpp: (owner: string, callback: string): string =>
         `${owner}->onTriggerCollisionObservable.add(${callback})`,
@@ -200,7 +199,9 @@ export function compileCharacterMethod(
         };
     }
     if (owner.kind !== "physics-character-controller") return;
-    if ((CHARACTER_CONTROLLER.vectorSetters as readonly string[]).includes(name)) {
+    if (
+        (CHARACTER_CONTROLLER.vectorSetters as readonly string[]).includes(name)
+    ) {
         context.expectArgumentCount(call, 1, 1);
         return {
             kind: "void",
@@ -211,7 +212,9 @@ export function compileCharacterMethod(
             ),
         };
     }
-    if ((CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(name)) {
+    if (
+        (CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(name)
+    ) {
         context.expectArgumentCount(call, 0, 0);
         return retainCharacterVector(
             context,

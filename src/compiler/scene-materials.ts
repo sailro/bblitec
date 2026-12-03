@@ -415,7 +415,10 @@ export class SceneMaterialRecorder {
         index: number,
         candidates: number | undefined,
     ): void {
-        const material = this.sceneMaterialForSetter("setPbrLocalEnvironment", index);
+        const material = this.sceneMaterialForSetter(
+            "setPbrLocalEnvironment",
+            index,
+        );
         if (candidates === undefined) delete material.localCubemapCandidates;
         else material.localCubemapCandidates = candidates;
     }

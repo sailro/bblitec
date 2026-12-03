@@ -49,38 +49,38 @@ async function checkRootTransforms(
     source: string,
     start: readonly [number, number, number],
 ): Promise<void> {
-        const { createSceneNode } = await importPinnedModule<{
-            createSceneNode(this: void, name: string, ...trs: number[]): Root;
-        }>("scene/scene-node.js");
-        const root = createSceneNode("root", 0, 0, 0, 0, 0, 0, 1, ...start);
-        const { createPointLight } = await importPinnedModule<{
-            createPointLight(
-                this: void,
-                position: [number, number, number],
-            ): Root & { parent: Root | null };
-        }>("light/point-light.js");
-        const light = createPointLight([-0.5, 0.25, 1]);
-        light.parent = root;
-        const output = resolve(`artifacts/${name}`);
-        mkdirSync(output, { recursive: true });
-        const context = new LoweringContext();
-        const headers = join(output, "bblite/upstream");
-        mkdirSync(headers, { recursive: true });
-        writeFileSync(
-            join(headers, "pinned_matrix.hpp"),
-            pinnedMatrixHeader(context),
-        );
-        const lightMatrix = new LightLowerer(context).lowerMatrix();
-        writeFileSync(join(headers, "light_matrix.hpp"), lightMatrix.header);
-        writeFileSync(
-            join(headers, "pinned_world_transform.hpp"),
-            pinnedWorldTransformHeader(context),
-        );
-        // The light hierarchy's mesh and transform-node arms, which a light
-        // under an imported root never reaches.
-        writeFileSync(
-            join(headers, "renderer_plan.hpp"),
-            `#pragma once
+    const { createSceneNode } = await importPinnedModule<{
+        createSceneNode(this: void, name: string, ...trs: number[]): Root;
+    }>("scene/scene-node.js");
+    const root = createSceneNode("root", 0, 0, 0, 0, 0, 0, 1, ...start);
+    const { createPointLight } = await importPinnedModule<{
+        createPointLight(
+            this: void,
+            position: [number, number, number],
+        ): Root & { parent: Root | null };
+    }>("light/point-light.js");
+    const light = createPointLight([-0.5, 0.25, 1]);
+    light.parent = root;
+    const output = resolve(`artifacts/${name}`);
+    mkdirSync(output, { recursive: true });
+    const context = new LoweringContext();
+    const headers = join(output, "bblite/upstream");
+    mkdirSync(headers, { recursive: true });
+    writeFileSync(
+        join(headers, "pinned_matrix.hpp"),
+        pinnedMatrixHeader(context),
+    );
+    const lightMatrix = new LightLowerer(context).lowerMatrix();
+    writeFileSync(join(headers, "light_matrix.hpp"), lightMatrix.header);
+    writeFileSync(
+        join(headers, "pinned_world_transform.hpp"),
+        pinnedWorldTransformHeader(context),
+    );
+    // The light hierarchy's mesh and transform-node arms, which a light
+    // under an imported root never reaches.
+    writeFileSync(
+        join(headers, "renderer_plan.hpp"),
+        `#pragma once
 #include <bblite/runtime.hpp>
 #include <stdexcept>
 namespace bbl::upstream {
@@ -88,22 +88,22 @@ inline std::array<float, 16> mesh_world_matrix(const Engine&, const MeshRecord&)
 inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHandle) { throw std::logic_error("node parent"); }
 }
 `,
-        );
-        const steps: string[] = [];
-        function snapshot(cpp: string) {
-            const rotation = root.rotation;
-            const quaternion = root.rotationQuaternion;
-            const scaling = root.scaling;
-            const expected = [
-                rotation.x,
-                rotation.y,
-                rotation.z,
-                quaternion.x,
-                quaternion.y,
-                quaternion.z,
-                quaternion.w,
-            ];
-            steps.push(`${cpp}
+    );
+    const steps: string[] = [];
+    function snapshot(cpp: string) {
+        const rotation = root.rotation;
+        const quaternion = root.rotationQuaternion;
+        const scaling = root.scaling;
+        const expected = [
+            rotation.x,
+            rotation.y,
+            rotation.z,
+            quaternion.x,
+            quaternion.y,
+            quaternion.z,
+            quaternion.w,
+        ];
+        steps.push(`${cpp}
         {
             const auto euler = bbl::asset_root_rotation(engine, asset);
             const auto q = engine.assets[0].root_rotation_quaternion;
@@ -131,35 +131,35 @@ inline std::array<float, 16> transform_node_world(const Engine&, TransformNodeHa
                 .join(",")}};
             for (std::size_t i=0; i<16; ++i) assert(std::abs(light_world[i]-expected_light[i]) < 1e-5f);
         }`);
-        }
-        root.position.set(1, 2, -8);
-        root.scaling.set(14, 14, 14);
-        root.rotation.set(0, Math.PI / 3, 0);
-        snapshot(
-            "bbl::set_asset_root_position(engine, asset, {1,2,-8}); bbl::set_asset_root_scaling(engine, asset, {14,14,14}); bbl::set_asset_root_rotation(engine, asset, {0,std::numbers::pi/3,0});",
-        );
-        root.rotationQuaternion.set(0.2, 0.3, -0.1, 0.9);
-        snapshot(
-            "bbl::set_asset_root_rotation_quaternion(engine, asset, {.2,.3,-.1,.9});",
-        );
-        root.rotation.x += 0.05;
-        snapshot(
-            "bbl::set_asset_root_rotation_component(engine, asset, 0, bbl::asset_root_rotation(engine, asset).x + .05);",
-        );
-        root.scaling.x = 0;
-        root.position.y = 4;
-        snapshot(
-            "bbl::set_asset_root_scaling_component(engine, asset, 0, 0); bbl::set_asset_root_position_component(engine, asset, 1, 4);",
-        );
-        root.scaling.set(-2, 3, 4);
-        root.rotationQuaternion.w = 0.8;
-        snapshot(
-            "bbl::set_asset_root_scaling(engine, asset, {-2,3,4}); bbl::set_asset_root_rotation_quaternion_component(engine, asset, 3, .8);",
-        );
-        runGeneratedProgram(
-            tools!,
-            name,
-            `#include <bblite/upstream/pinned_world_transform.hpp>
+    }
+    root.position.set(1, 2, -8);
+    root.scaling.set(14, 14, 14);
+    root.rotation.set(0, Math.PI / 3, 0);
+    snapshot(
+        "bbl::set_asset_root_position(engine, asset, {1,2,-8}); bbl::set_asset_root_scaling(engine, asset, {14,14,14}); bbl::set_asset_root_rotation(engine, asset, {0,std::numbers::pi/3,0});",
+    );
+    root.rotationQuaternion.set(0.2, 0.3, -0.1, 0.9);
+    snapshot(
+        "bbl::set_asset_root_rotation_quaternion(engine, asset, {.2,.3,-.1,.9});",
+    );
+    root.rotation.x += 0.05;
+    snapshot(
+        "bbl::set_asset_root_rotation_component(engine, asset, 0, bbl::asset_root_rotation(engine, asset).x + .05);",
+    );
+    root.scaling.x = 0;
+    root.position.y = 4;
+    snapshot(
+        "bbl::set_asset_root_scaling_component(engine, asset, 0, 0); bbl::set_asset_root_position_component(engine, asset, 1, 4);",
+    );
+    root.scaling.set(-2, 3, 4);
+    root.rotationQuaternion.w = 0.8;
+    snapshot(
+        "bbl::set_asset_root_scaling(engine, asset, {-2,3,4}); bbl::set_asset_root_rotation_quaternion_component(engine, asset, 3, .8);",
+    );
+    runGeneratedProgram(
+        tools!,
+        name,
+        `#include <bblite/upstream/pinned_world_transform.hpp>
 #include <bblite/js_data.hpp>
 #include <cassert>
 #include <numbers>
@@ -199,8 +199,8 @@ int main() {
     assert(bbl::upstream::light_world_matrix(engine.lights[0])[12] == -.5f);
 }
 `,
-            { flags: ["/O2", "/I", output] },
-        );
+        { flags: ["/O2", "/I", output] },
+    );
 }
 
 test(

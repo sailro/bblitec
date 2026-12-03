@@ -694,7 +694,11 @@ export function helperStoreCpp(
     | {
           readonly value: ValueKind;
           readonly dataType?: DataType;
-          readonly cpp: (ownerCpp: string, engineCpp: string, value: string) => string;
+          readonly cpp: (
+              ownerCpp: string,
+              engineCpp: string,
+              value: string,
+          ) => string;
       }
     | undefined {
     const rule = helperRule(owner, property);
@@ -4953,7 +4957,12 @@ export class PropertyAccessLowerer {
             if (read)
                 return {
                     kind: "number",
-                    cpp: vatBakeFieldCpp(engine, owner.cpp, read.field, "number"),
+                    cpp: vatBakeFieldCpp(
+                        engine,
+                        owner.cpp,
+                        read.field,
+                        "number",
+                    ),
                 };
             if (Object.hasOwn(VAT_BONE_CAPTURE_FIELDS, property)) {
                 const type = this.context.dataLowerer.dataTypeAt(expression);

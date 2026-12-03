@@ -23,7 +23,6 @@ export interface ProceduralSkyIntrinsicContext
             | "reachJsData"
         > {}
 
-
 /** Snapshot source options at each call; the pinned functions own atmosphere validation. */
 function compileOptions(
     context: ProceduralSkyIntrinsicContext,
