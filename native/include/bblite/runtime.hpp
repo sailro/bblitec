@@ -5363,8 +5363,6 @@ struct Engine {
     std::function<void(Engine&)> update_surface_layout;
     /** Internal presentation panes; invalid_handle names the primary surface. */
     std::unordered_map<std::uint32_t, PixelViewport> surface_panes;
-    /** Retained primary-canvas dataset, including the harness readiness handshake. */
-    std::unordered_map<std::string, std::string> canvas_dataset;
     /**
      * `stopEngine`: the pin cancels its animation frame and clears
      * `_renderFn`, so no further frame submits. There is no
@@ -6156,7 +6154,6 @@ struct Engine::DeviceRecoveryState {
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> in_flight;
     std::unordered_map<std::uint64_t, std::vector<std::function<void(const std::string&)>>>
         error_listeners;
-    std::unordered_map<std::string, std::function<void()>> globals;
     std::unordered_map<const SceneState*, GpuTextureIdentity> environments;
     std::unordered_map<const SceneState*, std::size_t> renderable_counts;
     std::vector<GpuTextureIdentity> shadows;
@@ -6459,10 +6456,6 @@ std::size_t scene_renderable_count(const Scene& scene);
 void add_gpu_error_listener(GpuDeviceIdentity device,
                             std::function<void(const std::string&)> listener);
 void report_gpu_error(Engine& engine, const std::string& error);
-void set_canvas_dataset(Engine& engine, std::string key, std::string value);
-std::string canvas_dataset(const Engine& engine, const std::string& key);
-js::Nullable<std::string> canvas_dataset_value(const Engine& engine, const std::string& key);
-void set_global_callback(Engine& engine, std::string key, std::function<void()> callback);
 std::shared_ptr<DeviceRecoveryRegistration> enable_device_lost_scene_recovery(Engine& engine);
 void disable_device_recovery(const std::shared_ptr<DeviceRecoveryRegistration>& registration);
 void force_device_loss(Engine& engine);
@@ -9142,11 +9135,6 @@ void set_transform_node_rotation_quaternion(Engine& engine, TransformNodeHandle 
 // reversal from the live world determinant, for the meshes the glTF
 // loader's own load-time pass cannot see.
 void enable_mirrored_meshes(Scene& scene);
-// A bounded multi-frame drain: the scene's own condition, which the frame
-// loops consult before they capture. Upstream the wait sits in front of
-// `canvas.dataset.ready`, and the harness screenshots on that flag -- so a
-// capture taken before the condition holds is a different frame.
-void defer_capture_until(Engine& engine, std::function<bool()> ready);
 void set_mesh_transform_parent(Engine& engine, MeshHandle mesh, TransformNodeHandle parent);
 // The same write where the parent lane a MESH holds is the one taken.
 // Upstream `parent` is one nullable SceneNode field; mesh and transform-node

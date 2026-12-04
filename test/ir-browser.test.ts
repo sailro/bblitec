@@ -849,10 +849,6 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
             "A created <style> element held other than in a local from its creation is not reached yet.",
         ],
         [
-            'const link = document.createElement("a");\n    link.href = "/next";',
-            "A navigation of the window (a link's href, a store to its location, location.assign) outside a window application is not reached yet.",
-        ],
-        [
             'const box = document.createElement("div");\n    box.className += " open";',
             "A compound store to the DOM property className is not spelled yet.",
         ],

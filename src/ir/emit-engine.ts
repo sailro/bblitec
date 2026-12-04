@@ -216,6 +216,7 @@ import {
     SCREEN_SPACE_TASK,
     DEFAULT_RENDER_TASK_READ,
     VAT_HANDLE,
+    deviceRecoveryDisableCpp,
 } from "../engine-operations.js";
 import {
     loweredNodeRotationWrite,
@@ -3259,6 +3260,10 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : object.handle === "gpu-device" &&
                     method === "addEventListener"
                   ? gpuErrorListenerCpp(object, args, node)
+                  : object.handle === "device-recovery" &&
+                      method === "disable" &&
+                      args.length === 0
+                    ? `${deviceRecoveryDisableCpp(object.cpp)};`
                   : object.handle === "task" &&
                       method === "updateUniforms" &&
                       args.length === 0

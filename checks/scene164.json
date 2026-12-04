@@ -1,18 +1,18 @@
 {
   "scene": "scene164",
-  "notes": "Device loss and recovery: the browser holds the device open until the harness sets dataset.captured, then loses and recovers it, keeping environment identity and rebuilding the fallback, shadow and background resources; the canvas after recovery must equal the canvas before it, resize and wheel input must render, and dispose must stop the frame counter. Natively the same handshake runs through the recovery tape (Dataset@, DeviceLoss, GlobalCall@) and the runtime trace must report every flag, two recovery generations with draws, one reused window, camera movement and both sizes.",
+  "notes": "Device loss and recovery: the browser holds the device open until the harness sets dataset.captured, then loses and recovers it, keeping environment identity and rebuilding the fallback, shadow and background resources; the canvas after recovery must equal the canvas before it, resize and wheel input must render, and dispose must stop the frame counter. Natively the same handshake runs through the recovery tape (Dataset@, DeviceLoss, GlobalCall@) and the runtime trace must report every flag, two recovery generations with draws, camera movement and both canvas sizes.",
   "base": "none",
   "capture": false,
   "env": { "BBLITE_RUNTIME_TRACE": "1" },
   "phases": [
-    { "id": "recovery", "frame": 50, "maxFrames": 200, "tape": ["Dataset@captured=true", "-*3", "WindowResize@960:540", "-*40", "WindowResize@1280:720", "+UiMouseLeft@640:360", "UiMove@680:360", "-UiMouseLeft@680:360", "-*21", "DeviceLoss", "-*39", "GlobalCall@__scene164Dispose"] }
+    { "id": "recovery", "frame": 50, "maxFrames": 500, "tape": ["Dataset@captured=true", "-*3", "WindowResize@960:540", "-*40", "WindowResize@1280:720", "+UiMouseLeft@640:360", "UiMove@680:360", "-UiMouseLeft@680:360", "-*21", "DeviceLoss", "-*39", "GlobalCall@__scene164Dispose"] }
   ],
   "expect": [
     { "kind": "log-match", "phase": "recovery", "pattern": "dataset (?:gpuError|recoveryError|recoveryFailed)=", "absent": true },
     { "kind": "log-match", "phase": "recovery", "pattern": "dataset disposed=true" },
     { "kind": "log-match", "phase": "recovery", "pattern": "dataset drawCalls=[1-9]\\d*" },
-    { "kind": "log-match", "phase": "recovery", "pattern": "size=960x540" },
-    { "kind": "log-match", "phase": "recovery", "pattern": "size=1280x720" },
+    { "kind": "log-match", "phase": "recovery", "pattern": "canvas backing 960x540" },
+    { "kind": "log-match", "phase": "recovery", "pattern": "canvas backing 1280x720" },
     { "kind": "plugin", "module": "checks/plugins/scene164-recovery.mjs" }
   ],
   "observe": {

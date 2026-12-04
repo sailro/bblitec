@@ -222,6 +222,46 @@ export interface EngineFacts {
 }
 
 /** Whether the program holds a DOM element (a retained UI element) anywhere. */
+/**
+ * A navigation of the window: `location.assign`, a store to the window's
+ * `location.search` or `location.href`, or a link's href store (an
+ * `HTMLAnchorElement` or `HTMLAreaElement`, which then navigates when
+ * followed). A program that navigates is a window application.
+ */
+export function isWindowNavigation(
+    expression: IrExpression,
+    checker: ts.TypeChecker,
+): boolean {
+    if (
+        expression.kind === "call" &&
+        expression.callee.kind === "intrinsic" &&
+        expression.callee.name === "location.assign"
+    )
+        return true;
+    if (expression.kind !== "assign" || expression.target.kind !== "property")
+        return false;
+    const { name, object } = expression.target;
+    const owner = unview(object);
+    const link = libraryName(checker.getNonNullableType(object.type));
+    return (
+        (name === "href" &&
+            (link === "HTMLAnchorElement" || link === "HTMLAreaElement")) ||
+        (owner.kind === "global" &&
+            owner.name === "location" &&
+            (name === "search" || name === "href"))
+    );
+}
+
+/** Whether the program navigates the window (`isWindowNavigation`). */
+function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
+    let navigates = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (isWindowNavigation(expression, checker)) navigates = true;
+        });
+    return navigates;
+}
+
 function holdsDocumentElement(program: IrProgram): boolean {
     let holds = false;
     for (const fn of program.functions)
@@ -377,11 +417,13 @@ export function engineStage(
     // The split replaced creations locals are declared with.
     recordLocalInitializers(program);
     const generationOnly = nodeBlockLoaderFunctions(program);
-    // A worker application's programs run on their realms' loops.
+    // A worker application's programs run on their realms' loops, and a
+    // program that navigates the window is a window application.
     const realm =
         pageRealm ||
         worker !== undefined ||
-        program.functions.some((fn) => fn.async && !generationOnly.has(fn));
+        program.functions.some((fn) => fn.async && !generationOnly.has(fn)) ||
+        navigatesWindow(program, checker);
     const presentationHost =
         !engine_ && !realm && !canvas.options.hostPage
             ? hostPresentation(program, canvas)
@@ -4318,8 +4360,9 @@ function unrollLiteralMap(program: IrProgram): boolean {
  * expressions of its own, which the reach walks and emission spells per
  * call.
  * - A call that is a statement or a declaration's value, of a helper
- *   passing or returning a record of engine objects (`holdsEngineRecord`)
- *   or loading a texture whose URL a parameter names
+ *   passing or returning a record of engine objects (`holdsEngineRecord`),
+ *   returning an engine object (each call's its own, which the caller may
+ *   deform or dress apart), loading a texture whose URL a parameter names
  *   (`preparesFromParameters`), or copying a parameter onto an object
  *   (`assignsParameter`, whose calls inside a statement are declared
  *   first, `hoistCalls`):
@@ -4429,7 +4472,15 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             helperOf(call, caller, records, awaited) ??
             (call?.kind === "call" &&
             call.callee.kind === "function" &&
-            (preparesFromParameters(call.callee.function) || assigning(call))
+            (preparesFromParameters(call.callee.function) ||
+                assigning(call) ||
+                engineObject(
+                    awaited
+                        ? (checker.getAwaitedType(
+                              call.callee.function.returnType,
+                          ) ?? call.callee.function.returnType)
+                        : call.callee.function.returnType,
+                ))
                 ? helperOf(call, caller, () => true, awaited)
                 : undefined);
         let running: Set<IrFunction> | undefined;
@@ -8170,6 +8221,9 @@ function eraseBrowserHost(
     for (const fn of program.functions)
         rewriteBlocks(fn.body, (statement) => {
             if (statement.kind === "expression") {
+                const hook =
+                    realm && windowHook(statement.value, expandoReads, checker);
+                if (hook) return { ...statement, value: hook };
                 if (
                     isInstrumentationWrite(
                         statement.value,
@@ -9730,6 +9784,48 @@ function globalExpandoReads(program: IrProgram): Set<string> {
                 reads.add(expression.name);
         });
     return reads;
+}
+
+/** The intrinsic a realm's harness hook is (`windowHook`). */
+export const WINDOW_HOOK = "globalThis.<hook>";
+
+/**
+ * `(globalThis as T).__dispose = () => ...` in an application realm: a
+ * function the browser exposes to its test harness, which nothing in the
+ * program reads back: the Window's hook of that name (`WINDOW_HOOK` of the
+ * name and the function), which the native harness calls by name.
+ */
+function windowHook(
+    value: IrExpression,
+    reads: ReadonlySet<string>,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (
+        !isUnreadGlobalExpando(value, reads) ||
+        value.kind !== "assign" ||
+        value.target.kind !== "property" ||
+        unview(value.value).kind !== "closure"
+    )
+        return undefined;
+    return {
+        node: value.node,
+        type: value.type,
+        kind: "call",
+        callee: { kind: "intrinsic", name: WINDOW_HOOK, optional: false },
+        arguments: [
+            {
+                value: {
+                    node: value.node,
+                    type: checker.getStringType(),
+                    kind: "constant",
+                    value: value.target.name,
+                },
+                spread: false,
+            },
+            { value: value.value, spread: false },
+        ],
+        optional: false,
+    };
 }
 
 /**

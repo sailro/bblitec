@@ -1091,9 +1091,6 @@ std::size_t scene_renderable_count(const Scene& scene) {
     if (!scene.engine || !scene.engine->device_recovery) throw std::runtime_error("Scene renderables have not been published.");
     return scene.engine->device_recovery->renderable_counts.at(scene.state.get());
 }
-void set_global_callback(Engine& engine, std::string key, std::function<void()> callback) {
-    recovery_state(engine).globals[std::move(key)] = std::move(callback);
-}
 } // namespace bbl
 `,
     };

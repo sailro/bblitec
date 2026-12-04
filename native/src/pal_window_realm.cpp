@@ -1,3 +1,4 @@
+#include <bblite/features/device_recovery.hpp>
 #include <bblite/features/has_audio.hpp>
 #include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_engine.hpp>
@@ -155,6 +156,10 @@ struct WindowRequest final : CompletionEvent {
 };
 /** The display ended page fullscreen itself: Escape, or the system left window fullscreen. */
 struct WindowFullscreenExit final : ExternalEvent {};
+/** A tape entry the document answers (`PlatformInputReplay::is_document_entry`). */
+struct WindowReplayEntry final : ExternalEvent {
+    std::string code;
+};
 struct WindowPointerLockExit final : ExternalEvent {};
 /** An alert or confirmation the realm waits on while the Window thread shows it. */
 struct MessageBoxRequest {
@@ -686,6 +691,8 @@ struct WindowDocument {
     std::vector<std::shared_ptr<MediaQueryList>> media;
     /** The first canvas an engine was created on. */
     std::optional<std::uint32_t> primary_canvas;
+    /** The functions the program hung on the Window for its harness (`define_window_hook`). */
+    std::unordered_map<std::string, js::Callback<void()>> hooks;
     /** Fullscreen elements, the document's fullscreen element last. */
     std::vector<UiElementHandle> fullscreen;
     PlatformEventListeners<void()> fullscreen_listeners;
@@ -886,19 +893,71 @@ void tick_document() {
 /**
  * A canvas's input for its engine's camera controls, through the dispatcher the standalone
  * drivers use: owned controls (`attachFreeControl` and kin) take pointer and key events first,
- * otherwise the first scene's legacy controls take pointer events.
+ * otherwise the first scene's legacy controls take pointer events. `pane` is the canvas the
+ * event is over (`dispatch_surface_camera_pointer`).
  */
 void dispatch_camera_input(Engine& engine, const SDL_Event& event,
-                           WindowDocument::InputTarget& target) {
+                           WindowDocument::InputTarget& target,
+                           std::optional<UiElementHandle> pane = std::nullopt) {
     CameraRecord* primary = nullptr;
     if (const auto root = composited_root(engine)) {
         const auto camera = root->camera;
         if (camera.value < engine.cameras.size())
             primary = &handle_at(engine.cameras, camera);
     }
-    dispatch_surface_camera_pointer(engine, event, primary, target.camera, target.surfaces);
+    dispatch_surface_camera_pointer(engine, event, primary, target.camera, target.surfaces, pane);
 }
 #endif
+
+/** A dataset member's data attribute (`preLossReady` is `data-pre-loss-ready`). */
+std::string dataset_attribute(std::string_view key) {
+    std::string name = "data-";
+    for (const char character : key) {
+        if (character >= 'A' && character <= 'Z') {
+            name += '-';
+            name += static_cast<char>(character - 'A' + 'a');
+        } else
+            name += character;
+    }
+    return name;
+}
+
+/**
+ * The document's answer to a tape entry: `GlobalCall@name` calls the
+ * Window's hook; `Dataset@key=value` sets the primary canvas's data
+ * attribute; `DeviceLoss` forces the loss of its engine's device.
+ */
+void answer_replay_entry(const std::string& code) {
+    auto& doc = current_document();
+    if (code.starts_with("GlobalCall@")) {
+        const auto hook = doc.hooks.find(code.substr(11));
+        if (hook == doc.hooks.end())
+            throw std::runtime_error("The Window has no hook " + code.substr(11) + ".");
+        hook->second();
+        return;
+    }
+    if (!doc.primary_canvas)
+        throw std::runtime_error("The input replay entry " + code +
+                                 " needs the document's primary canvas.");
+    if (code.starts_with("Dataset@")) {
+        const auto equal = code.find('=', 8);
+        if (equal == std::string::npos || equal == 8)
+            throw std::runtime_error("Dataset replay requires a key and value.");
+        ui_set_attribute(doc.engine, UiElementHandle{*doc.primary_canvas},
+                         dataset_attribute(std::string_view(code).substr(8, equal - 8)),
+                         code.substr(equal + 1));
+        return;
+    }
+#if BBLITE_DEVICE_RECOVERY
+    const auto target = doc.input_targets.find(*doc.primary_canvas);
+    const auto engine = target == doc.input_targets.end() ? nullptr : target->second.engine.lock();
+    if (!engine)
+        throw std::runtime_error("DeviceLoss replay needs the primary canvas's engine.");
+    force_device_loss(*engine);
+#else
+    throw std::runtime_error("DeviceLoss replay needs a device recovery build.");
+#endif
+}
 
 void dispatch_canvas_input(const WindowPointerEvent& packet) {
     auto& doc = current_document();
@@ -932,7 +991,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
         // The document's listeners already had the key; the display forwards it to the canvas
         // holding keyboard focus only when neither they nor the retained UI consumed it.
 #if BBLITE_HAS_PBR_RENDERER
-        dispatch_camera_input(*engine, event, target->second);
+        dispatch_camera_input(*engine, event, target->second, packet.element);
 #endif
         return;
     }
@@ -964,7 +1023,7 @@ void dispatch_canvas_input(const WindowPointerEvent& packet) {
                                       event.wheel.mouse_x, event.wheel.mouse_y);
     }
 #if BBLITE_HAS_PBR_RENDERER
-    dispatch_camera_input(*engine, event, target->second);
+    dispatch_camera_input(*engine, event, target->second, packet.element);
 #endif
 }
 } // namespace
@@ -1055,6 +1114,10 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
             throw InvalidCanvasState("Canvas already belongs to an engine surface.");
         run->set_presenting(true);
         surfaces->push_back({element, std::move(run), std::move(disposed)});
+        // Input over the surface's canvas reaches the engine's controls,
+        // which route it to the scene drawing there.
+        current_document().input_targets.insert_or_assign(element.value,
+                                                          WindowDocument::InputTarget(target));
         if (!target->update_surface_layout)
             target->update_surface_layout = [surfaces](Engine& target) {
                 update_window_surfaces(target, *surfaces);
@@ -1068,6 +1131,10 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
 }
 
 Engine& window_document_engine() { return current_document().engine; }
+
+void define_window_hook(std::string name, js::Callback<void()> hook) {
+    current_document().hooks.insert_or_assign(std::move(name), std::move(hook));
+}
 const void* window_document_identity() { return std::addressof(current_document()); }
 void window_location_reload() {
     current_document().host->reload_requested = true;
@@ -1787,6 +1854,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                             });
                             return;
                         }
+                        if (const auto* entry = dynamic_cast<WindowReplayEntry*>(packet.get())) {
+                            EventLoop::current().dispatch_callback(
+                                [&] { answer_replay_entry(entry->code); });
+                            return;
+                        }
                         if (dynamic_cast<WindowFullscreenExit*>(packet.get())) {
                             exit_page_fullscreen();
                             return;
@@ -1909,6 +1981,11 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
             std::unordered_map<std::uint32_t, OffscreenFrame> latest;
             PageFullscreen page_fullscreen;
             PlatformInputReplay input_replay;
+            input_replay.forward_document_entries([services](const std::string& code) {
+                auto entry = std::make_unique<WindowReplayEntry>();
+                entry->code = code;
+                services->inbox->post(std::move(entry));
+            });
             LayoutSnapshot next_layout;
             std::shared_ptr<const LayoutSnapshot> layout;
             std::vector<std::uint8_t> next_pointer_states;
@@ -2324,13 +2401,13 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                 // frames without engine-frame capture or canvases.
                 const bool engine_count = capture_frame_count && !frames.empty();
                 const std::uint64_t engine_frames =
-                    engine_count
-                        ? std::min_element(frames.begin(), frames.end(),
+                    frames.empty()
+                        ? 0
+                        : std::min_element(frames.begin(), frames.end(),
                                            [](const auto& left, const auto& right) {
                                                return left.frame.sequence < right.frame.sequence;
                                            })
-                              ->frame.sequence
-                        : 0;
+                              ->frame.sequence;
                 // Every canvas whose engine stopped has drawn its last frame,
                 // which is the one the capture waits for.
                 const bool frozen = !frames.empty() &&
@@ -2409,7 +2486,12 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                                      presented, input_finished - started,
                                      layout_finished - input_finished, record_ms, present_ms,
                                      monotonic_milliseconds() - started);
-                    input_replay.dispatch(presented, window.get(), display);
+                    // The tape steps once per engine frame, as the browser's
+                    // steps once per animation frame; a page with no live
+                    // canvas steps once per presented frame.
+                    input_replay.dispatch(
+                        frames.empty() || frozen ? presented : static_cast<long>(engine_frames),
+                        window.get(), display);
                     if (trace_window && presented % runtime_trace_interval() == 0) {
                         std::ostringstream trace;
                         trace << std::setprecision(15)

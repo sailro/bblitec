@@ -48,6 +48,9 @@ std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
     auto engine = std::make_shared<Engine>(bbl::create_engine(std::move(options)));
     engine->realm_owner = engine;
     engine->offscreen_run = std::move(context);
+    // The render capture waits for the canvas readiness the Window's screenshot waits for.
+    engine->capture_ready.push_back(
+        [run = engine->offscreen_run] { return run->capture_ready_now(); });
     engine->source_gpu_device =
         std::shared_ptr<OffscreenDevice>(engine->offscreen_run, &engine->offscreen_run->device());
 #if BBLITE_ENGINE_WEBGPU

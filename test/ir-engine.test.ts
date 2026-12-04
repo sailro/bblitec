@@ -5949,14 +5949,15 @@ main().catch(console.error);
             readAssetBytes: () => document,
         }).cpp;
     const cpp = compile("");
-    // The helpers run in order to completion: no realm, no promise.
+    // The helpers run in order to completion: no realm, no promise, each
+    // call inlined where it is awaited, its load its own.
     assert.doesNotMatch(cpp, /run_window_application|promise/i);
-    assert.equal([...cpp.matchAll(/\bf\d+_load\(\w+, /g)].length, 2, cpp);
-    // A helper also called without awaiting it runs its load out of run
-    // order: refused.
+    assert.equal([...cpp.matchAll(/bbl::load_gltf\(/g)].length, 2, cpp);
+    // A helper also called without awaiting it keeps the program
+    // asynchronous past it: a window realm, which needs a ready gate.
     assert.throws(
         () => compile('    void load(engine, "https://example.com/c.gltf");'),
-        /An engine operation that records per call, where the engine reach does not walk it once in run order, is not reached yet/,
+        /kept asynchronous past an await the IR does not settle, without a canvas ready gate/,
     );
 });
 
@@ -18301,4 +18302,73 @@ main().catch(console.error);
     } finally {
         rmSync(directory, { recursive: true, force: true });
     }
+});
+
+test("makes a program that navigates the window a window application", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    const retry = document.createElement("a");
+    retry.href = "?retry=1";
+    document.body.append(retry);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "navigates.ts" },
+    );
+    assert.match(cpp, /bbl::pal::run_window_application\(/);
+});
+
+test("hangs a function a realm's program stores on the Window as its harness hook", () => {
+    const { cpp } = compileIrSource(
+        `import { createEngine, createSceneContext, registerScene, startEngine, stopEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await registerScene(createSceneContext(engine));
+    await startEngine(engine);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    (globalThis as { __dispose?: () => void }).__dispose = () => stopEngine(engine);
+    canvas.dataset.ready = "true";
+}
+void main();
+`,
+        { fileName: "hook.ts" },
+    );
+    assert.match(
+        cpp,
+        /bbl::pal::define_window_hook\("__dispose", bbl::ir::void_callback\(/,
+    );
+});
+
+test("inlines each call of a helper returning an engine object, which its callers then dress apart", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Mesh } from "babylon-lite";
+function makeBox(engine: EngineContext, name: string): Mesh {
+    const box = createBox(engine, 1);
+    box.name = name;
+    return box;
+}
+const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+const engine = await createEngine(canvas);
+const scene = createSceneContext(engine);
+const left = makeBox(engine, "left");
+left.position.x = -1;
+const right = makeBox(engine, "right");
+right.position.x = 1;
+addToScene(scene, left);
+addToScene(scene, right);
+await registerScene(scene);
+await startEngine(engine);
+`,
+        { fileName: "boxes.ts" },
+    );
+    assert.equal(cpp.match(/bbl::create_box\(/g)?.length, 2);
+    assert.doesNotMatch(cpp, /f\d+_makeBox/);
 });

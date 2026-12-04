@@ -3,6 +3,7 @@
   "notes": "The Khronos Calculator asset with a static camera: a short settle of 30 frames (the graph attached at add and started on the first tick), then the same 7 and x taps as the calculator demo at scene 304's key and digit positions.",
   "capture": false,
   "timeoutMs": 30000,
+  "env": { "BBLITE_CAPTURE_ENGINE_FRAMES": "1" },
   "phases": [
     { "id": "press", "frame": 40, "tape": ["-*30", "+UiMouseLeft@500:378"] },
     { "id": "seven", "frame": 40, "tape": ["-*30", "+UiMouseLeft@500:378", "-UiMouseLeft@500:378"] },

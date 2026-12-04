@@ -336,6 +336,7 @@ import {
     possibleObjectFields,
     literalOf,
     isReadOnlyLiteral,
+    isWindowNavigation,
     localInitializer,
     heldValue,
     moduleRelativeAssetUrls,
@@ -772,7 +773,11 @@ import {
 } from "./refusal.js";
 import { rewriteFunction, walkFunction, walker } from "./walk.js";
 import { closedCallValue, liftedUniformName } from "./shader-builders.js";
-import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
+import {
+    engineHandleKind,
+    helperReadHandle,
+    presentEngineHandleKind,
+} from "./storage.js";
 import {
     recordAnimationPaths,
     recordAnimationTargetCpp,
@@ -1917,11 +1922,7 @@ function reachInnerMarkup(
     };
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic" &&
-                expression.callee.name === "location.assign"
-            )
+            if (isWindowNavigation(expression, checker))
                 navigates(expression.node);
             if (
                 expression.kind !== "assign" ||
@@ -1933,33 +1934,19 @@ function reachInnerMarkup(
                 isUiElement(checker, expression.target.object.type)
             )
                 stores.push(expression);
-            // A link's href store installs its navigation (`uiElementWrite`),
-            // as `location.search` and `location.href` stores navigate. A
-            // host page's link looked up by its id is one whatever its
-            // declared type (`link-href`).
-            const link = libraryName(
-                checker.getNonNullableType(expression.target.object.type),
-            );
-            const pageLink =
+            // A host page's link looked up by its id is a link whatever its
+            // declared type (`link-href`): its href store navigates.
+            if (
                 expression.target.name === "href" &&
                 ["a", "area"].includes(
                     location.hostTags.get(
                         pageElementId(expression.target.object) ?? "",
                     ) ?? "",
-                );
-            if (pageLink) storeSpellings.set(expression, { kind: "link-href" });
-            const owner = unview(expression.target.object);
-            if (
-                pageLink ||
-                (expression.target.name === "href" &&
-                    (link === "HTMLAnchorElement" ||
-                        link === "HTMLAreaElement")) ||
-                (owner.kind === "global" &&
-                    owner.name === "location" &&
-                    (expression.target.name === "search" ||
-                        expression.target.name === "href"))
-            )
+                )
+            ) {
+                storeSpellings.set(expression, { kind: "link-href" });
                 navigates(expression.node);
+            }
         });
     if (stores.length === 0) return;
     // A flat markup a store builds, as the entry compiler's
@@ -12377,22 +12364,6 @@ function reachOnce(
             : reached;
     };
     /**
-     * The feature an engine object's member reaches where the program reads,
-     * calls or stores it, in run order or out of it: a helper read's
-     * (`engine.scRT`, `splat.splatsData`), a splat cloud's `updateData`'s,
-     * a light's `parent`'s.
-     */
-    /** The engine object a helper reads off an engine object (`engine._device`). */
-    const helperHandleKind = (read: IrExpression) => {
-        const owner =
-            read.kind === "property"
-                ? engineHandleKind(read.object.type)
-                : undefined;
-        return owner && read.kind === "property"
-            ? helperHandleRead(owner, read.name, "", "")?.handle
-            : undefined;
-    };
-    /**
      * The imported roots `setParent` moved in run order, by asset and
      * container, or every one (`undefined` in the set) where it moved a
      * scene node only the run knows: a later write through one is stale
@@ -12697,7 +12668,7 @@ function reachOnce(
             value.kind === "call" &&
             value.callee.kind === "method" &&
             value.callee.name === "addEventListener" &&
-            helperHandleKind(unview(value.callee.receiver)) === "gpu-device"
+            helperReadHandle(value.callee.receiver) === "gpu-device"
         )
             reachFeature(GPU_ERROR_LISTENER.feature, value.node);
         else if (
@@ -15068,6 +15039,45 @@ function reachOnce(
      * leaves no run-time Math.random read behind.
      */
     const eraseGenerated = (): void => {
+        // A pure-2D binding reports its state only through the canvas
+        // dataset (`node-particle-2d-binding`): a local read off one
+        // (`binding.bridges[0]`) is generation's, and a dataset write
+        // reading either erases with the instrumentation around it.
+        const bindingReads = new Set<IrLocal>();
+        for (const fn of program.functions)
+            for (const local of fn.locals)
+                if (bound(local)?.kind === "particle-2d-binding")
+                    bindingReads.add(local);
+        const readsBinding = (value: IrExpression): boolean => {
+            let reads = false;
+            walker((each) => {
+                if (each.kind === "local" && bindingReads.has(each.local))
+                    reads = true;
+            }).expression(value);
+            return reads;
+        };
+        for (let grew = bindingReads.size > 0; grew;) {
+            grew = false;
+            for (const fn of program.functions)
+                for (const local of fn.locals) {
+                    const initializer = localInitializer(local);
+                    if (
+                        bindingReads.has(local) ||
+                        local.reassigned ||
+                        !initializer ||
+                        !readsBinding(initializer)
+                    )
+                        continue;
+                    bindingReads.add(local);
+                    generationLocals.add(local);
+                    grew = true;
+                }
+        }
+        const bindingReport = (value: IrExpression): boolean =>
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            libraryName(value.target.object.type) === "DOMStringMap" &&
+            readsBinding(value.value);
         /**
          * What stays of a value a local only generation holds is given (its
          * declaration's initializer, a later write's value): the operation
@@ -15113,7 +15123,8 @@ function reachOnce(
         for (const fn of program.functions)
             rewriteBlocks(fn.body, (each) => {
                 if (each.kind === "expression") {
-                    if (generated.has(each.value)) return null;
+                    if (generated.has(each.value) || bindingReport(each.value))
+                        return null;
                     // A mark stores the arrays its material holds again
                     // first (`materialArrayRestores`).
                     const restores = uboRestores.get(each.value);

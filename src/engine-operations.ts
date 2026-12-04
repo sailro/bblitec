@@ -338,6 +338,11 @@ export function deviceRecoveryRegistrationCpp(engine: string): string {
     return `bbl::enable_device_lost_scene_recovery(${engine})`;
 }
 
+/** A recovery handle's `disable()`. */
+export function deviceRecoveryDisableCpp(registration: string): string {
+    return `bbl::disable_device_recovery(${registration})`;
+}
+
 /** `forceWebGpuDeviceLossForTesting(engine)`. */
 export function forcedDeviceLossCpp(engine: string): string {
     return `bbl::force_device_loss(${engine})`;

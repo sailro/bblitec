@@ -15,6 +15,7 @@ import {
     recordMember,
     UNKNOWN_AT_GENERATION,
     unview,
+    WINDOW_HOOK,
 } from "./engine.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
 import {
@@ -2132,6 +2133,21 @@ function hostAccessorRows(): [string, Speller][] {
                     );
                 return {
                     cpp: `[&](const bbl::ir::Value descriptor) { bbl::ir::PropertyCache getter; ${defineHostAccessor(name, 'bbl::ir::number_callback(bbl::ir::get(descriptor, "get", getter))', known === true)} }(${spelling.convert(descriptor!, "value")})`,
+                    held: "void",
+                };
+            },
+        ],
+        [
+            WINDOW_HOOK,
+            (call, spelling) => {
+                const [name, hook] = plainArguments(call, spelling, 2, 2);
+                const key = name?.constant?.value;
+                if (typeof key !== "string")
+                    return spelling.refuse(
+                        "A Window hook needs a name known at generation.",
+                    );
+                return {
+                    cpp: `bbl::pal::define_window_hook(${cppStringLiteral(key)}, bbl::ir::void_callback(${spelling.convert(hook!, "value")}))`,
                     held: "void",
                 };
             },

@@ -36,7 +36,8 @@ import {
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
 import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
-import { engineCallName, unview } from "./engine.js";
+import { engineCallName, localInitializer, unview } from "./engine.js";
+import { helperHandleRead } from "../compiler/properties.js";
 import {
     declaredIn,
     declaredInDomLibrary,
@@ -64,9 +65,53 @@ function producedHandle(value: IrExpression): HandleKind | undefined {
             ? read.arguments[operation.cloneOf]?.value
             : undefined;
     if (cloned && engineHandleKind(cloned.type) === "mesh") return "mesh";
-    const result = operation?.result;
+    const result = operation?.result ?? helperReadHandle(read);
     return result !== undefined && isHandleKind(result) ? result : undefined;
 }
+
+/**
+ * The engine object a property rule's helper reads off an engine object
+ * (`engine._device`), through a local bound once to such a read.
+ */
+export function helperReadHandle(
+    value: IrExpression,
+): EngineObjectKind | undefined {
+    const read = unview(value);
+    if (read.kind === "local") {
+        const initializer = read.local.reassigned
+            ? undefined
+            : localInitializer(read.local);
+        return initializer && helperReadHandle(initializer);
+    }
+    const owner =
+        read.kind === "property" ? engineHandleKind(read.object.type) : undefined;
+    return owner && read.kind === "property"
+        ? helperHandleRead(owner, read.name, "", "")?.handle
+        : undefined;
+}
+
+/** The program function a value is: a closure, or a binding nothing reassigns holding one. */
+function calledFunction(value: IrExpression): IrFunction | undefined {
+    const read = unview(value);
+    if (read.kind === "closure") return read.function;
+    if (read.kind === "local" && !read.local.reassigned) {
+        const initializer = localInitializer(read.local);
+        return initializer && calledFunction(initializer);
+    }
+    return undefined;
+}
+
+/** The array methods whose callback's first parameter is called with each element. */
+const ELEMENT_CALLBACKS: readonly string[] = [
+    "Array.prototype.map",
+    "Array.prototype.forEach",
+    "Array.prototype.filter",
+    "Array.prototype.some",
+    "Array.prototype.every",
+    "Array.prototype.find",
+    "Array.prototype.findIndex",
+    "Array.prototype.flatMap",
+];
 
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
@@ -871,14 +916,80 @@ export function analyzeStorage(
                     produce(statement.local, statement.initializer);
             },
         );
-    /** A handle-held representation as the native object a producer yields. */
+    // A parameter whose type names engine objects of several kinds
+    // (`SceneNode`) holds the one kind every call passes it (a MeshLoD
+    // instance): a direct call's argument, or an element of the array an
+    // element callback (`instances.map(determinantSign)`) is called over.
+    const passed = new Map<IrLocal, HandleKind | undefined>();
+    const pass = (local: IrLocal, kind: HandleKind | undefined): void =>
+        void passed.set(
+            local,
+            passed.has(local) && passed.get(local) !== kind ? undefined : kind,
+        );
+    const handleOf = (type: ts.Type): HandleKind | undefined => {
+        const held = representationOf(checker, type, bakedVideos);
+        return held.kind === "handle" ? held.handle : undefined;
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "call") return;
+            const { callee } = expression;
+            if (callee.kind === "function")
+                callee.function.parameters.forEach((parameter, index) => {
+                    const argument = expression.arguments[index];
+                    pass(
+                        parameter.local,
+                        argument && !argument.spread
+                            ? (produces(argument.value) ??
+                                  handleOf(argument.value.type))
+                            : undefined,
+                    );
+                });
+            const callback = expression.arguments[0]?.value;
+            const element =
+                callee.kind === "intrinsic" &&
+                callee.receiver &&
+                ELEMENT_CALLBACKS.includes(callee.name)
+                    ? arrayElementType(checker, callee.receiver.type)
+                    : undefined;
+            const [parameter] =
+                (callback && calledFunction(callback)?.parameters) ?? [];
+            if (element && parameter) pass(parameter.local, handleOf(element));
+        });
+    // Only a kind the declared one cannot hold (a scene node's handle holds
+    // a mesh's) changes how the parameter is held.
+    for (const [local, kind] of passed) {
+        const declared = handleOf(local.type);
+        if (
+            kind !== undefined &&
+            declared !== undefined &&
+            kind !== declared &&
+            !(
+                declared === "scene-node" &&
+                SCENE_NODE_HANDLES.some((each) => each === kind)
+            ) &&
+            !producedLocals.has(local)
+        )
+            producedLocals.set(local, kind);
+    }
+    /**
+     * A value of `type` held as the native object a producer yields: a
+     * handle-held one, or one whose type does not say (a member the
+     * typings keep private, `engine._device`, checks as the error type).
+     */
     const produced = (
-        checked: IrRepresentation,
+        type: ts.Type,
         handle: HandleKind | undefined,
-    ): IrRepresentation =>
-        checked.kind === "handle" && handle !== undefined
-            ? { ...checked, handle }
-            : checked;
+    ): IrRepresentation => {
+        const checked = representationOf(checker, type, bakedVideos);
+        return handle === undefined
+            ? checked
+            : checked.kind === "handle"
+              ? { ...checked, handle }
+              : type.flags & ts.TypeFlags.Any
+                ? { kind: "handle", handle, absent: "none" }
+                : checked;
+    };
 
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
@@ -909,10 +1020,7 @@ export function analyzeStorage(
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
-                : produced(
-                      representationOf(checker, value.type, bakedVideos),
-                      producedLocals.get(value),
-                  );
+                : produced(value.type, producedLocals.get(value));
         // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
         if (value.kind === "view") return representation(value.value);
         // A frame-graph context's graph is natively the context itself.
@@ -928,7 +1036,7 @@ export function analyzeStorage(
                 return object;
         }
         const checked = produced(
-            representationOf(checker, value.type, bakedVideos),
+            value.type,
             value.kind === "local"
                 ? producedLocals.get(value.local)
                 : produces(value),
@@ -1097,11 +1205,7 @@ export function analyzeStorage(
         changed = false;
         for (const [local, value] of stores) {
             if (unchecked.has(local)) continue;
-            const held = representationOf(
-                checker,
-                local.type,
-                bakedVideos,
-            ).kind;
+            const held = produced(local.type, producedLocals.get(local));
             // An unboxed local holds an unchecked value dynamic; any other but
             // an engine handle (a Value either way) passes its absence on
             // (`last && same(last)` with `last = data[data.length - 1]`).
@@ -1110,12 +1214,12 @@ export function analyzeStorage(
             // object a cast names one (`{ ... } as unknown as
             // HTMLCanvasElement`, a proxy), holds it dynamic.
             if (
-                unboxed(representationOf(checker, local.type, bakedVideos))
+                unboxed(held)
                     ? representation(value).kind === "dynamic" &&
                       unboxed(
                           representationOf(checker, value.type, bakedVideos),
                       )
-                    : held === "handle"
+                    : held.kind === "handle"
                       ? otherEngineObject(representation(local), value) ||
                         ["object", "object-members", "array"].includes(
                             unview(value).kind,

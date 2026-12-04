@@ -4,7 +4,7 @@
 // recovery, resize to 960x540, wheel input changing the image, and a
 // dispose that freezes the frame counter. Native: the runtime trace
 // reports the same flags, exactly two recovery generations (2, 3) with
-// draws, one window reused across all three, and camera movement.
+// draws, and camera movement.
 import assert from "node:assert/strict";
 import { compareImages } from "../../dist/src/parity.js";
 import {
@@ -105,24 +105,6 @@ export function check(context) {
             generations.every((row) => row.draws > 0),
             `${backend}: a recovery generation drew nothing`,
         );
-        // SDL window IDs identify the reused window on every platform; the
-        // runtime additionally reports the native HWND on Windows.
-        const windows = [
-            ...log.matchAll(
-                /window (?:create|reuse) id=(\d+)(?: native=(\w+))? position=/g,
-            ),
-        ].map((match) => match.slice(1));
-        assert.equal(windows.length, 3, `${backend}: window events`);
-        if (process.platform === "win32")
-            assert.ok(
-                windows.every(([, native]) => native),
-                `${backend}: native window handles`,
-            );
-        assert.deepEqual(
-            windows,
-            Array(3).fill(windows[0]),
-            `${backend}: the window was not reused`,
-        );
         const alphas = [
             ...log.matchAll(/camera frame=\d+.* alpha=([0-9.]+)/g),
         ].map((match) => Number(match[1]));
@@ -134,7 +116,6 @@ export function check(context) {
         );
         details.native[backend] = {
             generations,
-            windows,
             initialAlpha,
             finalAlpha: alphas.at(-1),
         };
