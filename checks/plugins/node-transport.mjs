@@ -955,8 +955,11 @@ function checkScene149Native(capture, reference, { allowStale = false } = {}) {
 /**
  * @param {RecordedObservation} observation
  * @param {NativeCapture[]} captures
+ * @param {boolean} liveNodeTransforms whether the build reached
+ *     `scene:node-transforms`, which composes the imported nodes live from
+ *     their native float TRS storage instead of the loader's world
  */
-async function checkNodeLocal(observation, captures) {
+async function checkNodeLocal(observation, captures, liveNodeTransforms) {
     const asset = /** @type {NodeLocalAsset} */ (
         readJson(
             resolve("examples/assets/regression/node-local-attributes.gltf"),
@@ -1205,8 +1208,13 @@ async function checkNodeLocal(observation, captures) {
                 const ulps = signedZero
                     ? 0
                     : Math.abs(orderedWord(nativeWord) - orderedWord(pinWord));
+                // A world composed from native TRS storage carries its
+                // float narrowing: the scene's own mesh always, the
+                // imported nodes when they compose live.
+                const narrowed =
+                    object.name === "scene-local" || liveNodeTransforms;
                 assert(
-                    signedZero || (object.name === "scene-local" && ulps <= 2),
+                    signedZero || (narrowed && ulps <= 2),
                     `Unexpected world transport difference: ${object.name} lane ${lane} native ${native} pin ${pin} (${ulps} ulps)`,
                 );
                 differences.push({
@@ -1285,6 +1293,11 @@ export async function check(context) {
             details: await checkNodeLocal(
                 /** @type {RecordedObservation} */ (recorded),
                 captures,
+                /** @type {Pick<CompileManifest, "features">} */ (
+                    readJson(
+                        join(resolve(context.target.output), "manifest.json"),
+                    )
+                ).features.includes("scene:node-transforms"),
             ),
         };
     }
