@@ -1461,7 +1461,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`,
+                `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::(?:get|field)\\(\\w+\\.ref\\("CLEAR"\\), (?:shape_\\d+\\(\\), \\d+, )?"${channel}"`,
             ),
         );
     const tools = optionalNativeFixtureTools(false);
@@ -1870,7 +1870,9 @@ main().catch(console.error);
     for (const channel of ["r", "g", "b", "a"])
         assert.match(
             cpp,
-            new RegExp(`bbl::ir::get\\(\\w+\\.ref\\("CLEAR"\\), "${channel}"`),
+            new RegExp(
+                `bbl::ir::(?:get|field)\\(\\w+\\.ref\\("CLEAR"\\), (?:shape_\\d+\\(\\), \\d+, )?"${channel}"`,
+            ),
         );
     // A literal local stored whole to an engine property never read back.
     assert.match(
@@ -2578,7 +2580,7 @@ main().catch(console.error);
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
             ),
         );
 });
@@ -2861,7 +2863,7 @@ test("unrolls a loop over a decoded graph's blocks at generation, one load per t
         assert.match(
             cpp,
             new RegExp(
-                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::get\\(l\\d+_textures, "${name}"`,
+                `bbl::node_material_texture\\("${name}", bbl::ir::unbox_engine<bbl::StoredTexture>\\(bbl::ir::(?:get|field)\\(l\\d+_textures, (?:shape_\\d+\\(\\), \\d+, )?"${name}"`,
             ),
         );
     }
@@ -6991,7 +6993,7 @@ void main();
     );
     assert.match(
         cpp,
-        /bbl::stop_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::get\(/,
+        /bbl::stop_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::(?:get|field)\(/,
     );
     assert.match(cpp, /\w+->loop\b/);
     assert.match(cpp, /\w+->current_time = 0(?:\.0)?;/);
@@ -11206,7 +11208,7 @@ main().catch(console.error);
     // the scene the field declares, which would throw.
     assert.match(
         cpp,
-        /-> bbl::ir::Value \{ const bbl::ir::Value& t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set\([^;]*"scene", \1, [^;]*\); return \1; \}/,
+        /-> bbl::ir::Value \{ const bbl::ir::Value& t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set(?:_field)?\([^;]*"scene", \1, [^;]*\); return \1; \}/,
     );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {

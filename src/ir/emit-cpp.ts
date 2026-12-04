@@ -696,6 +696,8 @@ function webHeaders(
 class ProgramEmitter {
     private readonly shapeNames = new Map<IrLayout, string>();
     private readonly shapeDefinitions: string[] = [];
+    /** The shapes direct field access checks a class's instances against (`fieldSlot`). */
+    private readonly classShapes = new Map<IrClass, string>();
     /**
      * The C++ names whose value nothing changes once declared: the
      * receiver, the temporaries, the plain locals nothing reassigns.
@@ -896,6 +898,7 @@ class ProgramEmitter {
             ...classes.flatMap((cls) =>
                 this.lines(cls, () => this.privateDefinitionsOf(cls)),
             ),
+            ...this.classShapes.values(),
             ...definitions.flat(),
             "} // namespace bbl_program",
             frame
@@ -3078,10 +3081,41 @@ class ProgramEmitter {
     }
 
     private parameterType(parameter: IrParameter): string {
+        if (this.referenceParameter(parameter)) return "const bbl::ir::Value&";
         const type = parameter.rest
             ? "bbl::ir::Value"
             : this.heldType(this.localHeld(parameter.local));
         return parameter.initializer ? `std::optional<${type}>` : type;
+    }
+
+    /**
+     * Whether a parameter takes its dynamic argument by reference: nothing
+     * reassigns or captures it, and its function returns before its caller
+     * goes on (no coroutine keeps it). A caller passes such a parameter a
+     * copy of storage the call could change (`referenceArgument`).
+     */
+    private referenceParameter(parameter: IrParameter): boolean {
+        const local = parameter.local;
+        return (
+            !parameter.rest &&
+            !parameter.initializer &&
+            !local.reassigned &&
+            !this.celled(local) &&
+            !local.function.async &&
+            !local.function.generator &&
+            this.localHeld(local) === "value"
+        );
+    }
+
+    /**
+     * An argument for a reference parameter: a read of a global or a cell,
+     * which the call could store over, copied.
+     */
+    private referenceArgument(operand: Operand, cpp: string): string {
+        const local = operand.local;
+        return local && (this.globals.has(local) || this.celled(local))
+            ? `bbl::ir::Value(${cpp})`
+            : cpp;
     }
 
     private parameterName(parameter: IrParameter): string {
@@ -4205,8 +4239,23 @@ class ProgramEmitter {
         if (target === "number" && spelled.held === "value" && spelled.checked)
             return spelled.checked;
         return target
-            ? this.convert(spelled.cpp, spelled.held, target, expression.node)
+            ? this.converted(spelled, target, expression.node)
             : spelled.cpp;
+    }
+
+    /**
+     * `convert` of a spelled value: a read unboxed from where it is
+     * (`Spelled.borrowed`), the conversion reading it at once.
+     */
+    private converted(spelled: Spelled, to: Held, node: ts.Node): string {
+        return this.convert(
+            spelled.held === "value" && to !== "value" && spelled.borrowed
+                ? spelled.borrowed
+                : spelled.cpp,
+            spelled.held,
+            to,
+            node,
+        );
     }
 
     /** The expression held as storage decided for it. */
@@ -4546,7 +4595,12 @@ class ProgramEmitter {
                 const kindRead = this.engineKindRead(expression, scope);
                 if (kindRead) return kindRead;
                 const object = this.spell(expression.object, scope);
-                return this.propertyRead(object, expression.name, node);
+                return this.propertyRead(
+                    object,
+                    expression.name,
+                    node,
+                    expression,
+                );
             }
             case "element": {
                 if (expression.optional)
@@ -4830,6 +4884,7 @@ class ProgramEmitter {
         object: Spelled,
         name: string,
         node: ts.Node,
+        site?: { readonly object: IrExpression; readonly name: string },
     ): Spelled {
         if (object.held === "string" && name === "length")
             return {
@@ -4838,12 +4893,49 @@ class ProgramEmitter {
             };
         const receiver = this.receiver(object, node);
         const cache = this.cache("PropertyCache");
+        const key = stringLiteral(name);
+        // One layout reaches the object: its field's slot, guarded by its
+        // shape (`IrStorage.field`).
+        const field = site && this.fieldSlot(site);
+        if (field)
+            return {
+                cpp: `bbl::ir::field(${receiver}, ${field}, ${key}, ${cache})`,
+                held: "value",
+                borrowed: `bbl::ir::field_in(${receiver}, ${field}, ${key}, ${cache})`,
+                numeric: `bbl::ir::field_number(${receiver}, ${field}, ${key}, ${cache})`,
+                checked: `bbl::ir::field_number_checked(${receiver}, ${field}, ${key}, ${cache})`,
+            };
         return {
-            cpp: `bbl::ir::get(${receiver}, ${stringLiteral(name)}, ${cache})`,
+            cpp: `bbl::ir::get(${receiver}, ${key}, ${cache})`,
             held: "value",
-            borrowed: `bbl::ir::get_in(${receiver}, ${stringLiteral(name)}, ${cache})`,
-            numeric: `bbl::ir::number_or_nan(bbl::ir::get_in(${receiver}, ${stringLiteral(name)}, ${cache}))`,
+            borrowed: `bbl::ir::get_in(${receiver}, ${key}, ${cache})`,
+            numeric: `bbl::ir::number_or_nan(bbl::ir::get_in(${receiver}, ${key}, ${cache}))`,
         };
+    }
+
+    /**
+     * A property site's field as `shape(), slot` where one layout reaches
+     * its object (`IrStorage.field`): a literal's shape, or the shape a
+     * class's constructor leaves its fields in.
+     */
+    private fieldSlot(site: {
+        readonly object: IrExpression;
+        readonly name: string;
+    }): string | undefined {
+        const field = this.storage.field(site);
+        if (!field) return undefined;
+        const layout = field.layout;
+        let shape = this.shapeNames.get(layout);
+        if (!shape && layout.class) {
+            const cls = layout.class;
+            shape = `class_shape_${cls.id}`;
+            if (!this.classShapes.has(cls))
+                this.classShapes.set(
+                    cls,
+                    `inline const bbl::ir::Shape& ${shape}() { static const bbl::ir::Shape& shape = bbl::ir::Shape::root(&${this.classNames.get(cls)!})${layout.fields.map((each) => `.with(${stringLiteral(each.name)})`).join("")}; return shape; }`,
+                );
+        }
+        return shape && `${shape}(), ${field.slot}`;
     }
 
     /**
@@ -4860,8 +4952,12 @@ class ProgramEmitter {
         name: string,
         value: string,
         scope: Scope,
+        site?: { readonly object: IrExpression; readonly name: string },
     ): string {
-        return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
+        const field = site && this.fieldSlot(site);
+        return field
+            ? `bbl::ir::set_field(${object}, ${field}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`
+            : `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
     }
 
     /**
@@ -4977,9 +5073,16 @@ class ProgramEmitter {
                         { cpp: holder, held: "value" },
                         target.name,
                         node,
+                        target,
                     ).cpp,
                     write: (value) =>
-                        this.propertyWrite(holder, target.name, value, scope),
+                        this.propertyWrite(
+                            holder,
+                            target.name,
+                            value,
+                            scope,
+                            target,
+                        ),
                     held: "value",
                     lvalue: false,
                 };
@@ -5938,16 +6041,16 @@ class ProgramEmitter {
     } {
         const operands: Operand[] = [];
         const slots: ((values: string[]) => string)[] = [];
-        const take = (argument: IrArgument, kind: Held): number => {
+        const take = (
+            argument: IrArgument,
+            kind: Held,
+            reference = false,
+        ): number => {
             const spelled = this.operand(argument.value, scope);
+            const cpp = this.converted(spelled, kind, argument.value.node);
             operands.push({
                 ...spelled,
-                cpp: this.convert(
-                    spelled.cpp,
-                    spelled.held,
-                    kind,
-                    argument.value.node,
-                ),
+                cpp: reference ? this.referenceArgument(spelled, cpp) : cpp,
                 held: kind,
             });
             return operands.length - 1;
@@ -5995,7 +6098,11 @@ class ProgramEmitter {
             const dynamic =
                 parameter.initializer !== undefined &&
                 held(this.storage.representation(argument.value)) === "value";
-            const index = take(argument, dynamic ? "value" : kind);
+            const index = take(
+                argument,
+                dynamic ? "value" : kind,
+                this.referenceParameter(parameter),
+            );
             slots.push((values) =>
                 !parameter.initializer
                     ? values[index]!

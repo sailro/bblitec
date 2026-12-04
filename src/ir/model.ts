@@ -775,6 +775,15 @@ export interface IrStorage {
      */
     lenient(value: IrExpression): boolean;
     /**
+     * The slot of a property read or store's field where one layout, never
+     * reshaped, reaches its object (`property` and `place` reads): emission
+     * reads that slot directly, guarded by the layout's shape.
+     */
+    field(value: {
+        readonly object: IrExpression;
+        readonly name: string;
+    }): { readonly layout: IrLayout; readonly slot: number } | undefined;
+    /**
      * The library class (`MutationObserver`) whose construction is every
      * value a variable read holds, absence aside.
      */

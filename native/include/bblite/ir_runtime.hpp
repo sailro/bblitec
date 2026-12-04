@@ -2097,6 +2097,47 @@ inline std::map<std::size_t, Value>& function_properties() {
     return holder;
 }
 
+/**
+ * `object.key` where the analysis proves one layout reaches the site
+ * (`IrStorage.field`): an object of that layout's `shape` holds the field
+ * in `slot`; another (a flow the analysis missed) is read through `cache`.
+ */
+[[nodiscard]] inline const Value& field_in(const Value& object, const Shape& shape,
+                                           std::uint32_t slot, std::string_view key,
+                                           PropertyCache& cache, Value&& holder = Value()) {
+    if (const auto* reference = object.get_if<ObjectRef>())
+        if ((*reference)->shape == &shape)
+            return (*reference)->slots[slot];
+    return get_in(object, key, cache, std::move(holder));
+}
+
+[[nodiscard]] inline Value field(const Value& object, const Shape& shape, std::uint32_t slot,
+                                 std::string_view key, PropertyCache& cache) {
+    return field_in(object, shape, slot, key, cache);
+}
+
+/** `field_in` read as a number, its undefined NaN (`number_or_nan`). */
+[[nodiscard]] inline double field_number(const Value& object, const Shape& shape,
+                                         std::uint32_t slot, std::string_view key,
+                                         PropertyCache& cache) {
+    Value holder;
+    const Value& value = field_in(object, shape, slot, key, cache, std::move(holder));
+    if (const auto* number = value.get_if<double>())
+        return *number;
+    return value.is<Undefined>() ? std::numeric_limits<double>::quiet_NaN() : unbox<double>(value);
+}
+
+/** `field_in` read as a number, checked as `unbox<double>` checks it. */
+[[nodiscard]] inline double field_number_checked(const Value& object, const Shape& shape,
+                                                 std::uint32_t slot, std::string_view key,
+                                                 PropertyCache& cache) {
+    Value holder;
+    const Value& value = field_in(object, shape, slot, key, cache, std::move(holder));
+    if (const auto* number = value.get_if<double>())
+        return *number;
+    return unbox<double>(value);
+}
+
 namespace detail {
 /** Adds a data property: a transition of a shared shape, or in place in a dictionary. */
 inline void add_property(Object& target, std::string_view key, const Value& value, bool accessor,
@@ -2197,6 +2238,22 @@ inline void set(const Value& object, std::string_view key, const Value& value, P
     }
     detail::failed_write(strictness, "Cannot create property '" + std::string(key) + "' on " +
                                          type_name(object));
+}
+
+/**
+ * `object.key = value` where the analysis proves one layout reaches the
+ * site (`IrStorage.field`): an object of that layout's `shape` stores the
+ * field in `slot`; another is written through `cache`.
+ */
+inline void set_field(const Value& object, const Shape& shape, std::uint32_t slot,
+                      std::string_view key, const Value& value, PropertyCache& cache,
+                      Strictness strictness = Strictness::strict) {
+    if (const auto* reference = object.get_if<ObjectRef>())
+        if ((*reference)->shape == &shape) {
+            (*reference)->slots[slot] = value;
+            return;
+        }
+    set(object, key, value, cache, strictness);
 }
 
 /** A property key: its string. */

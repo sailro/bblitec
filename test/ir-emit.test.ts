@@ -765,7 +765,7 @@ console.log(a.size + b.id, all.length);
     // Objects are shaped at run time: each property site reads through its inline cache.
     assert.match(
         cpp,
-        /bbl::ir::get(?:_in)?\(g\d+_a\.ref\("a"\), "size", cache_\d+\)/,
+        /bbl::ir::(?:get(?:_in)?|field_number)\(g\d+_a\.ref\("a"\), (?:shape_\d+\(\), \d+, )?"size", cache_\d+\)/,
     );
     assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
     await check(t, "records", b);

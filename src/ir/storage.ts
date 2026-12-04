@@ -214,6 +214,18 @@ export function analyzeStorage(
         if (stores) stores.push(value);
         else slotStores.set(slot, [value]);
     };
+    /**
+     * The layouts whose objects may hold other properties than their
+     * fields, or not in their order: a store of another name, a run-time
+     * key, a delete, a spread, a computed member or an accessor, or a
+     * library call that defines properties. Their reads go through the
+     * object's shape (`IrStorage.field`).
+     */
+    const reshaped = new Set<IrLayout>();
+    const reshapes = (on: FlowNode): void =>
+        rule(on, (allocation) => {
+            if (isLayout(allocation)) reshaped.add(allocation);
+        });
     const add = (into: FlowNode, value: Allocation): void => {
         if (into.values.has(value)) return;
         into.values.add(value);
@@ -288,6 +300,12 @@ export function analyzeStorage(
                         flow(into, slot);
                         flow(slot, into);
                         storeInto(slot, stored);
+                        if (
+                            !allocation.fields.some(
+                                (each) => each.name === target.name,
+                            )
+                        )
+                            reshaped.add(allocation);
                     }
                 });
                 return into;
@@ -313,6 +331,7 @@ export function analyzeStorage(
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
+                    if (isLayout(allocation)) reshaped.add(allocation);
                 });
                 return into;
             }
@@ -404,6 +423,8 @@ export function analyzeStorage(
                 break;
             case "object-members":
                 add(result, value.layout);
+                if (value.members.some((member) => member.kind !== "field"))
+                    reshaped.add(value.layout);
                 for (const member of value.members) {
                     if (member.kind === "spread") {
                         copyFields(
@@ -443,6 +464,7 @@ export function analyzeStorage(
                 break;
             case "delete":
                 place(value.target, fn, undefined);
+                reshapes(node(value.target.object));
                 break;
             case "optional-chain":
                 flow(expression(value.value, fn), result);
@@ -492,6 +514,7 @@ export function analyzeStorage(
                 break;
             case "object-rest":
                 add(result, value.layout);
+                reshaped.add(value.layout);
                 copyFields(
                     expression(value.value, fn),
                     value.layout,
@@ -635,6 +658,8 @@ export function analyzeStorage(
             }
             case "intrinsic":
                 intrinsic(target.name, target.receiver, args, result, at, fn);
+                if (PROPERTY_DEFINING_INTRINSICS.has(target.name) && args[0])
+                    reshapes(args[0]);
                 return;
         }
     }
@@ -1304,9 +1329,26 @@ export function analyzeStorage(
             return undefined;
         return constructed.get(local) || undefined;
     };
+    // A layout whose objects run accessors or whose class adds them holds
+    // more than plain fields.
+    for (const layout of program.layouts)
+        if (layout.class && layout.class.accessors.size > 0)
+            reshaped.add(layout);
     return {
         libraryClass,
         lenient,
+        field: (value) => {
+            const [layout, ...others] = [
+                ...(nodes.get(value.object)?.values ?? []),
+            ];
+            if (!layout || others.length > 0 || !isLayout(layout))
+                return undefined;
+            if (reshaped.has(layout)) return undefined;
+            const slot = layout.fields.findIndex(
+                (each) => each.name === value.name,
+            );
+            return slot < 0 ? undefined : { layout, slot };
+        },
         // A program holding no engine holds no engine object: a value its
         // type names one of is any value (an empty list typed as handles).
         representation: (value) => {
@@ -1576,6 +1618,21 @@ function heldKind(
             return "dynamic";
     }
 }
+
+/** The library calls that define or delete properties of their first argument. */
+const PROPERTY_DEFINING_INTRINSICS: ReadonlySet<string> = new Set([
+    "Object.assign",
+    "Object.defineProperty",
+    "Object.defineProperties",
+    "Object.setPrototypeOf",
+    "Object.freeze",
+    "Object.seal",
+    "Object.preventExtensions",
+    "Reflect.set",
+    "Reflect.defineProperty",
+    "Reflect.deleteProperty",
+    "Reflect.setPrototypeOf",
+]);
 
 /** The binary operators that take each operand as ToNumber (or ToNumeric) takes it. */
 const NUMERIC_OPERATORS: ReadonlySet<string> = new Set([
