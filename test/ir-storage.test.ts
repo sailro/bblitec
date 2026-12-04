@@ -300,3 +300,49 @@ new Counter();
     // The declared field's first value, before the constructor stores 1.
     assert.deepEqual(stores, ["dynamic"]);
 });
+
+test("holds natively what the program keeps to itself: literals, arrays, maps, typed arrays and class instances", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Point { x: number; y: number }
+class Grid {
+    readonly cells = new Uint8Array(16);
+    readonly names = new Map<string, Point>();
+    at(index: number): number { return this.cells[index]!; }
+}
+const points: Point[] = [{ x: 1, y: 2 }];
+const grid = new Grid();
+grid.names.set("a", points[0]!);
+const shown = { label: "points" };
+console.log(grid.at(1), points.length, shown);
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const held = (name: string) => {
+        const found = ir.entry.locals.find((each) => each.name === name);
+        assert.ok(found, name);
+        return storage.representation(found);
+    };
+    const grid = ir.classes.find((cls) => cls.name === "Grid")!;
+    const instances = storage.instances(grid);
+    assert.equal(instances.kind, "struct");
+    // Its fields: a typed array of bytes, a map of strings to the points.
+    const fields =
+        instances.kind === "struct"
+            ? storage
+                  .nativeStructs()
+                  .find((struct) => struct.id === instances.id)!
+                  .fields.map((field) => field.representation.kind)
+            : [];
+    assert.deepEqual(fields, ["typed-numbers", "typed-map"]);
+    const points = held("points");
+    assert.equal(points.kind, "typed-array");
+    assert.equal(
+        points.kind === "typed-array" ? points.element.kind : undefined,
+        "struct",
+    );
+    // A literal a library operation reads is a dynamic object.
+    assert.notEqual(held("shown").kind, "struct");
+});

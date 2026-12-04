@@ -26,6 +26,7 @@ import {
     svgCreationFeatures,
     svgCreationRefusal,
 } from "../compiler/ui-authored-markup.js";
+import { IR_TYPED_ARRAYS, typedArrayElement } from "./typed-arrays.js";
 import { walkFunction } from "./walk.js";
 import {
     STORAGE_METHODS,
@@ -152,7 +153,15 @@ export type Held =
     | "bigint"
     | "value"
     | "void"
-    | `handle:${EngineObjectKind}`;
+    | `handle:${EngineObjectKind}`
+    /** A native struct (`IrStorage.nativeStructs`), by reference. */
+    | `struct:${number}`
+    /** A native typed array of the elements its suffix holds. */
+    | `array:${string}`
+    /** A native map of the keys and values its suffix holds (`key|value`). */
+    | `map:${string}`
+    /** A native typed array of the C++ elements its suffix names. */
+    | `typed:${string}`;
 
 /** A constant operand's value. */
 export type IntrinsicConstant =
@@ -200,6 +209,8 @@ export interface IntrinsicCall {
     readonly construct: boolean;
     readonly receiver: IntrinsicOperand | undefined;
     readonly arguments: readonly IntrinsicOperand[];
+    /** How storage holds the call's value. */
+    readonly result?: Held;
 }
 
 /** What spelling an intrinsic takes from emission. */
@@ -343,6 +354,262 @@ function receiver(
     return held === "value" && operand.borrowed !== undefined
         ? operand.borrowed
         : spelling.convert(operand, held);
+}
+
+/** The elements a native array receiver holds (`array:${element}`). */
+function nativeElements(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+): Held {
+    const held = call.receiver?.held ?? "value";
+    return held.startsWith("array:")
+        ? (held.slice(6) as Held)
+        : spelling.refuse(`${call.name} is called without a native array.`);
+}
+
+/**
+ * The `Array.prototype` methods of a native array (storage's typed
+ * array): its elements held as they are; a callback is the direct lambda
+ * emission spells (`directCallback`), taking an element and its index.
+ */
+export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
+    string,
+    Speller
+>([
+    [
+        "Array.prototype.push",
+        (call, spelling) => {
+            const element = nativeElements(call, spelling);
+            const items = plainArguments(call, spelling, 0, Infinity);
+            return {
+                cpp: `bbl::ir::native_push(${[call.receiver!.cpp, ...items.map((item) => spelling.convert(item, element))].join(", ")})`,
+                held: "number",
+            };
+        },
+    ],
+    [
+        "Array.prototype.pop",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::native_pop(${call.receiver!.cpp})`,
+                held: nativeElements(call, spelling),
+            };
+        },
+    ],
+    [
+        "Array.prototype.splice",
+        (call, spelling) => {
+            const element = nativeElements(call, spelling);
+            const [start, count, ...items] = plainArguments(
+                call,
+                spelling,
+                1,
+                Infinity,
+            );
+            return {
+                cpp: `bbl::ir::native_splice(${[
+                    call.receiver!.cpp,
+                    spelling.convert(start!, "number"),
+                    count
+                        ? `std::optional<double>(${spelling.convert(count, "number")})`
+                        : "std::optional<double>()",
+                    ...items.map((item) => spelling.convert(item, element)),
+                ].join(", ")})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    [
+        "Array.prototype.fill",
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::native_fill(${call.receiver!.cpp}, ${spelling.convert(value!, nativeElements(call, spelling))})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    [
+        "Array.prototype.slice",
+        (call, spelling) => {
+            const bounds = plainArguments(call, spelling, 0, 2).map(
+                (bound) =>
+                    `std::optional<double>(${spelling.convert(bound, "number")})`,
+            );
+            return {
+                cpp: `bbl::ir::native_slice(${[call.receiver!.cpp, ...bounds].join(", ")})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    ...(["indexOf", "includes"] as const).map((method): [string, Speller] => [
+        `Array.prototype.${method}`,
+        (call, spelling) => {
+            const [value] = plainArguments(call, spelling, 1, 1);
+            const index = `bbl::ir::native_index_of(${call.receiver!.cpp}, ${spelling.convert(value!, nativeElements(call, spelling))})`;
+            return method === "indexOf"
+                ? { cpp: index, held: "number" }
+                : { cpp: `(${index} >= 0)`, held: "boolean" };
+        },
+    ]),
+    ...(
+        [
+            ["forEach", "void"],
+            ["some", "boolean"],
+            ["every", "boolean"],
+            ["findIndex", "number"],
+            ["find", undefined],
+            ["filter", undefined],
+            ["map", undefined],
+        ] as const
+    ).map(([method, result]): [string, Speller] => [
+        `Array.prototype.${method}`,
+        (call, spelling) => {
+            const [callback] = plainArguments(call, spelling, 1, 1);
+            if (
+                method === "find" &&
+                !nativeElements(call, spelling).startsWith("struct:")
+            )
+                spelling.refuse(
+                    "find over native primitives is not spelled yet.",
+                );
+            return {
+                cpp: `bbl::ir::native_${identifierOf(method)}(${call.receiver!.cpp}, ${callback!.cpp})`,
+                held:
+                    result ??
+                    (method === "map"
+                        ? (call.result ??
+                          spelling.refuse(
+                              "A native map's result is not native.",
+                          ))
+                        : method === "find"
+                          ? nativeElements(call, spelling)
+                          : call.receiver!.held),
+            };
+        },
+    ]),
+]);
+
+/** A native map receiver's keys and values. */
+function nativeEntries(
+    call: IntrinsicCall,
+    spelling: IntrinsicSpelling,
+): { readonly key: Held; readonly value: Held } {
+    const held = call.receiver?.held ?? "value";
+    if (!held.startsWith("map:"))
+        return spelling.refuse(`${call.name} is called without a native map.`);
+    const separator = held.indexOf("|");
+    return {
+        key: held.slice(4, separator) as Held,
+        value: held.slice(separator + 1) as Held,
+    };
+}
+
+/**
+ * The `Map.prototype` methods of a native map (storage's typed map): its
+ * keys and values held as they are; a missing key's value is none, or
+ * undefined where the read is dynamic (`call.result`).
+ */
+export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
+    string,
+    Speller
+>([
+    [
+        "Map.prototype.get",
+        (call, spelling) => {
+            const { key, value } = nativeEntries(call, spelling);
+            const [given] = plainArguments(call, spelling, 1, 1);
+            const read = `(${call.receiver!.cpp}, ${spelling.convert(given!, key)})`;
+            return call.result === "value" && !value.startsWith("struct:")
+                ? { cpp: `bbl::ir::native_map_value${read}`, held: "value" }
+                : { cpp: `bbl::ir::native_map_get${read}`, held: value };
+        },
+    ],
+    [
+        "Map.prototype.set",
+        (call, spelling) => {
+            const { key, value } = nativeEntries(call, spelling);
+            const [given, stored] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::native_map_set(${call.receiver!.cpp}, ${spelling.convert(given!, key)}, ${spelling.convert(stored!, value)})`,
+                held: call.receiver!.held,
+            };
+        },
+    ],
+    ...(["has", "delete"] as const).map((method): [string, Speller] => [
+        `Map.prototype.${method}`,
+        (call, spelling) => {
+            const { key } = nativeEntries(call, spelling);
+            const [given] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(${spelling.convert(given!, key)})`,
+                held: "boolean",
+            };
+        },
+    ]),
+    [
+        "Map.prototype.clear",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            nativeEntries(call, spelling);
+            return { cpp: `${call.receiver!.cpp}.clear()`, held: "void" };
+        },
+    ],
+]);
+
+/** A method's runtime name: `findIndex` as `find_index`. */
+function identifierOf(method: string): string {
+    return method.replace(/[A-Z]/g, (upper) => `_${upper.toLowerCase()}`);
+}
+
+/**
+ * A construction storage holds as the native array `result`, of C++
+ * `type` (`new Array(n)`: its holes none); undefined for another.
+ */
+export function nativeArrayConstruction(
+    name: string,
+    result: Held,
+    type: string,
+): Speller | undefined {
+    if (name === "Array.from")
+        // `Array.from({ length }, f)`: f's results (`directCallback`).
+        return (call, spelling) => {
+            const [length, callback] = plainArguments(call, spelling, 2, 2);
+            return {
+                cpp: `bbl::ir::native_from_length(${length!.cpp}, ${callback!.cpp})`,
+                held: result,
+            };
+        };
+    const typed = typedArrayElement(name);
+    if (typed && result.startsWith("typed:"))
+        // A typed array of a length, or of a native number array's elements.
+        return (call, spelling) => {
+            const [source] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: !source
+                    ? `${type}()`
+                    : source.held === "array:number"
+                      ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
+                      : `bbl::ir::native_typed_of_length<${typed}>(${spelling.convert(source, "number")})`,
+                held: result,
+            };
+        };
+    if (name === "Map" && result.startsWith("map:"))
+        return (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return { cpp: `${type}()`, held: result };
+        };
+    if (name !== "Array" || !result.startsWith("array:")) return undefined;
+    return (call, spelling) => {
+        const [length] = plainArguments(call, spelling, 0, 1);
+        return {
+            cpp: length
+                ? `${type}(bbl::js::array_from_length(${spelling.convert(length, "number")}))`
+                : `${type}()`,
+            held: result,
+        };
+    };
 }
 
 function mathRows(): [string, Speller][] {
@@ -3010,25 +3277,32 @@ function collectionRows(): [string, Speller][] {
     return rows;
 }
 
-/** The typed array classes, each with its element type in `bbl::js::TypedArray`. */
-const IR_TYPED_ARRAYS: ReadonlyMap<string, string> = new Map([
-    ["Int8Array", "std::int8_t"],
-    ["Uint8Array", "std::uint8_t"],
-    ["Uint8ClampedArray", "bbl::js::ClampedByte"],
-    ["Int16Array", "std::int16_t"],
-    ["Uint16Array", "std::uint16_t"],
-    ["Int32Array", "std::int32_t"],
-    ["Uint32Array", "std::uint32_t"],
-    ["Float32Array", "float"],
-    ["Float64Array", "double"],
-]);
-
 /** Each typed array class: its construction, `from`, `of` and its methods. */
 function typedArrayRows(): [string, Speller][] {
     const infinity = "std::numeric_limits<double>::infinity()";
     return [...IR_TYPED_ARRAYS].flatMap(
         ([name, element]): [string, Speller][] => [
-            [name, dynamicFunction(`make_typed<${element}>`, 0, 3, "value")],
+            [
+                name,
+                (call, spelling) => {
+                    // A native number array's elements, copied.
+                    const [source] = call.arguments;
+                    if (
+                        call.arguments.length === 1 &&
+                        source?.held === "array:number"
+                    )
+                        return {
+                            cpp: `bbl::ir::make_typed_from<${element}>(${source.cpp})`,
+                            held: "value",
+                        };
+                    return dynamicFunction(
+                        `make_typed<${element}>`,
+                        0,
+                        3,
+                        "value",
+                    )(call, spelling);
+                },
+            ],
             [
                 `${name}.from`,
                 (call, spelling) => {

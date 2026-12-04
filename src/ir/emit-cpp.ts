@@ -57,6 +57,9 @@ import {
     IR_GLOBAL_FUNCTIONS,
     IR_GLOBAL_VALUES,
     IR_INTRINSICS,
+    NATIVE_ARRAY_INTRINSICS,
+    NATIVE_MAP_INTRINSICS,
+    nativeArrayConstruction,
     IR_WEB_COMPRESSION_CLASSES,
     IR_WEB_DATA_CLASSES,
     IR_WEB_FILE_CLASSES,
@@ -70,6 +73,7 @@ import {
 } from "./intrinsics.js";
 import { eventMethodCalled, eventParameterUse } from "./event-records.js";
 import type {
+    IrAccessor,
     IrArgument,
     IrBinaryOperator,
     IrBlock,
@@ -81,6 +85,7 @@ import type {
     IrLayout,
     IrLocal,
     IrLogicalOperator,
+    IrNativeStruct,
     IrParameter,
     IrPlace,
     IrPrivateName,
@@ -164,7 +169,12 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
-import { engineHandleKind, presentEngineHandleKind } from "./storage.js";
+import {
+    directCallback,
+    localClosure,
+    engineHandleKind,
+    presentEngineHandleKind,
+} from "./storage.js";
 import {
     enginePathRead,
     helperDataRead,
@@ -266,9 +276,73 @@ function held(representation: Representation): Held {
             return representation.absent === "none"
                 ? `handle:${representation.resource}`
                 : "value";
+        case "struct":
+            return `struct:${representation.id}`;
+        case "typed-array":
+            return `array:${held(representation.element)}`;
+        case "typed-map":
+            return `map:${held(representation.key)}|${held(representation.value)}`;
+        case "typed-numbers":
+            return `typed:${representation.type}`;
         default:
             return "value";
     }
+}
+
+/** A read's source location, for a refusal at run time. */
+function siteLiteral(node: ts.Node): string {
+    const file = node.getSourceFile();
+    const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+    return stringLiteral(`${file.fileName.split("/").at(-1)!}:${line}`);
+}
+
+/** A native struct's member for field `name`, its `index` keeping it unique. */
+function nativeFieldName(name: string, index: number): string {
+    return `f${index}_${identifier(name)}`;
+}
+
+/** The struct a native struct reference holds. */
+function structOf(kind: Held): number | undefined {
+    return kind.startsWith("struct:") ? Number(kind.slice(7)) : undefined;
+}
+
+/** The elements a native typed array holds. */
+function elementsOf(kind: Held): Held | undefined {
+    return kind.startsWith("array:") ? (kind.slice(6) as Held) : undefined;
+}
+
+/** The keys and values a native map holds. */
+function entriesOf(
+    kind: Held,
+): { readonly key: Held; readonly value: Held } | undefined {
+    if (!kind.startsWith("map:")) return undefined;
+    const separator = kind.indexOf("|");
+    return {
+        key: kind.slice(4, separator) as Held,
+        value: kind.slice(separator + 1) as Held,
+    };
+}
+
+/** How a native array's or typed array's elements are held, read by index. */
+function indexedElements(kind: Held): Held | undefined {
+    return (
+        elementsOf(kind) ?? (typedOf(kind) !== undefined ? "number" : undefined)
+    );
+}
+
+/** The C++ elements of a native typed array (`bbl::js::TypedArray`). */
+function typedOf(kind: Held): string | undefined {
+    return kind.startsWith("typed:") ? kind.slice(6) : undefined;
+}
+
+/** Whether a value is held natively: a struct reference, a typed array or map. */
+function nativeHeld(kind: Held): boolean {
+    return (
+        structOf(kind) !== undefined ||
+        elementsOf(kind) !== undefined ||
+        entriesOf(kind) !== undefined ||
+        typedOf(kind) !== undefined
+    );
 }
 
 /**
@@ -435,6 +509,8 @@ function numberLiteral(value: number): string {
 interface Spelled {
     readonly cpp: string;
     readonly held: Held;
+    /** A concatenation's operands (`bbl::js::concat`'s), which an enclosing one joins into its own. */
+    readonly parts?: readonly string[];
     /**
      * A read's spelling as a `const bbl::ir::Value&` its consumer reads at
      * once in the same full expression (the receiver of another read),
@@ -561,6 +637,10 @@ const storedEngine = STORED_ENGINE_HANDLE_CPP;
 
 /** The program's engine through its stored engine, which any function reaches once the engine is created. */
 export const STORED_ENGINE_CPP = `(*${storedEngine})`;
+
+/** The absent constants, as dynamic values. */
+const NULL_VALUE_CPP = "bbl::ir::Value(bbl::js::Null{})";
+const UNDEFINED_VALUE_CPP = "bbl::ir::Value()";
 
 /** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
 function condition(cpp: string): string {
@@ -777,6 +857,10 @@ function webHeaders(
 
 class ProgramEmitter {
     private readonly shapeNames = new Map<IrLayout, string>();
+    /** The native structs storage holds object literals in, by id. */
+    private readonly nativeStructs: ReadonlyMap<number, IrNativeStruct>;
+    /** The readers of the native records read by index (`recordRead`), by struct. */
+    private readonly recordReaders = new Map<number, string>();
     private readonly shapeDefinitions: string[] = [];
     /** The shapes direct field access checks a class's instances against (`fieldSlot`). */
     private readonly classShapes = new Map<IrClass, string>();
@@ -790,7 +874,6 @@ class ProgramEmitter {
     private readonly constructorNames = new Map<IrClass, string>();
     private readonly constructors = new Set<IrFunction>();
     /** The locals declared holding a closure nothing replaces: their closure's function. */
-    private readonly closureLocals = new Map<IrLocal, IrFunction>();
     /** The top level's own locals and the classes' statics, at namespace scope. */
     private readonly globals = new Set<IrLocal>();
     /** The classes' statics: globals no declaration initializes. */
@@ -836,6 +919,9 @@ class ProgramEmitter {
         private readonly storage: IrStorage,
         private readonly engineProgram: EngineProgram | undefined,
     ) {
+        this.nativeStructs = new Map(
+            storage.nativeStructs().map((struct) => [struct.id, struct]),
+        );
         // Literal layouts of one key list share one shape, as
         // `Shape::literal` does.
         const shapesByKeys = new Map<string, string>();
@@ -924,6 +1010,9 @@ class ProgramEmitter {
                 return [];
             });
         const classes = this.classOrder();
+        const dynamicClasses = classes.filter(
+            (cls) => this.nativeClass(cls) === undefined,
+        );
         const definitions = [
             ...functions.map((fn) =>
                 this.lines(fn, () => this.functionDefinition(fn)),
@@ -931,7 +1020,7 @@ class ProgramEmitter {
             ...classes.map((cls) =>
                 this.lines(cls, () => this.constructorDefinition(cls)),
             ),
-            ...classes.map((cls) =>
+            ...dynamicClasses.map((cls) =>
                 this.lines(cls, () => this.constructionThunk(cls)),
             ),
             this.lines(entry, () => this.entryDefinition()),
@@ -954,12 +1043,25 @@ class ProgramEmitter {
             "namespace bbl_program {",
             "",
             ...this.shapeDefinitions,
+            ...this.nativeStructDefinitions(),
+            ...this.recordReaders.values(),
             ...[...this.globals].flatMap((local) =>
-                this.lines(local, () => [
-                    this.statics.has(local)
-                        ? `${this.storedType(this.storage.representation(local))} ${this.localName(local)}{};`
-                        : `bbl::ir::Binding<${this.storedType(this.storage.representation(local))}> ${this.localName(local)};`,
-                ]),
+                this.lines(local, () => {
+                    const stored = this.storedType(
+                        this.storage.representation(local),
+                    );
+                    const type = this.statics.has(local)
+                        ? stored
+                        : `bbl::ir::Binding<${stored}>`;
+                    const name = this.localName(local);
+                    return [
+                        this.lazyGlobal(local)
+                            ? `inline ${type}& ${name.slice(0, -2)}() { static ${type} value{}; return value; }`
+                            : this.statics.has(local)
+                              ? `${type} ${name}{};`
+                              : `${type} ${name};`,
+                    ];
+                }),
             ),
             ...(this.engineProgram?.facts.engineLocal
                 ? [`bbl::StoredEngine ${storedEngine};`]
@@ -974,11 +1076,16 @@ class ProgramEmitter {
             ...classes.flatMap((cls) =>
                 this.lines(cls, () => [
                     `${this.constructorHead(cls)};`,
-                    `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                    ...(this.nativeClass(cls) === undefined
+                        ? [
+                              `bbl::ir::Value ${this.constructorNames.get(cls)!}_new(bbl::js::Array<bbl::ir::Value> arguments);`,
+                          ]
+                        : []),
                 ]),
             ),
             "",
-            ...classes.flatMap((cls) =>
+            // A native class has no table: its methods are called directly.
+            ...dynamicClasses.flatMap((cls) =>
                 this.lines(cls, () => this.classDefinition(cls)),
             ),
             ...classes.flatMap((cls) =>
@@ -1131,7 +1238,7 @@ class ProgramEmitter {
         const parameters = this.constructorParameters(cls).map(
             (parameter, index) => `${this.parameterType(parameter)} a${index}`,
         );
-        return `void ${name}(${["[[maybe_unused]] const bbl::ir::Value& self", ...parameters].join(", ")})`;
+        return `void ${name}(${[`[[maybe_unused]] const ${this.heldType(held(this.storage.instances(cls)))}& self`, ...parameters].join(", ")})`;
     }
 
     /** A class's constructor; an implicit one passes its arguments to the base's. */
@@ -2772,6 +2879,15 @@ class ProgramEmitter {
         // holds engine objects too (a typed list of them).
         const handle = handleOf(kind);
         if (handle) return engineObjectCppType(handle);
+        const struct = structOf(kind);
+        if (struct !== undefined) return `bbl::js::Ref<native_${struct}>`;
+        const elements = elementsOf(kind);
+        if (elements) return `bbl::js::Array<${this.heldType(elements)}>`;
+        const entries = entriesOf(kind);
+        if (entries)
+            return `bbl::js::Map<${this.heldType(entries.key)}, ${this.heldType(entries.value)}>`;
+        const typed = typedOf(kind);
+        if (typed) return `bbl::js::TypedArray<${typed}>`;
         return kind === "void"
             ? "void"
             : (unboxedTypes.get(kind) ?? "bbl::ir::Value");
@@ -2790,6 +2906,19 @@ class ProgramEmitter {
         if (from === "void") {
             if (to === "value") return `(${cpp}, bbl::ir::Value())`;
             return refuse(node, `A value of no type is used as a ${to}.`);
+        }
+        // A native value is never boxed: storage proved no dynamic place
+        // holds it. An absent constant is a struct reference to none.
+        if (nativeHeld(from) || nativeHeld(to)) {
+            if (
+                structOf(to) !== undefined &&
+                (cpp === NULL_VALUE_CPP || cpp === UNDEFINED_VALUE_CPP)
+            )
+                return `${this.heldType(to)}{}`;
+            return refuse(
+                node,
+                `A native ${from} is used as a ${to}; storage holds no conversion.`,
+            );
         }
         // An engine object is its native handle; in a dynamic place, its handle
         // boxed (`bbl::ir::EngineObject`) as its held type (a loaded file
@@ -2878,8 +3007,33 @@ class ProgramEmitter {
         }
     }
 
+    /**
+     * An expression's truthiness as a test: `&&`, `||` and `!` of
+     * tests, short-circuiting as they do, with no value between.
+     */
+    private test(expression: IrExpression, scope: Scope): string {
+        const read = unview(expression);
+        if (
+            read.kind === "logical" &&
+            (read.operator === "&&" || read.operator === "||")
+        )
+            return `(${this.test(read.left, scope)} ${read.operator} ${this.test(read.right, scope)})`;
+        if (read.kind === "unary" && read.operator === "!")
+            return `(!${this.test(read.operand, scope)})`;
+        return this.truthy(this.spell(expression, scope));
+    }
+
     private truthy(operand: Spelled): string {
         if (operand.held === "boolean") return operand.cpp;
+        // A struct reference is truthy unless absent; an array always is.
+        if (structOf(operand.held) !== undefined)
+            return `static_cast<bool>(${operand.cpp})`;
+        if (
+            elementsOf(operand.held) ||
+            entriesOf(operand.held) ||
+            typedOf(operand.held)
+        )
+            return `(static_cast<void>(${operand.cpp}), true)`;
         // An engine object is truthy, unless its handle names none (`box_engine`).
         if (handleOf(operand.held))
             return `bbl::ir::truthy(bbl::ir::box_engine<${this.heldType(operand.held)}>(${operand.cpp}))`;
@@ -2912,6 +3066,13 @@ class ProgramEmitter {
         operand: Spelled,
         which: "null" | "undefined" | "nullish",
     ): string {
+        // A struct reference to none is its struct's one absent value.
+        const struct = structOf(operand.held);
+        if (
+            struct !== undefined &&
+            (which === "nullish" || which === this.nativeStruct(struct).absent)
+        )
+            return `!${operand.cpp}`;
         if (operand.held !== "value")
             return `(static_cast<void>(${operand.cpp}), false)`;
         return which === "nullish"
@@ -2929,7 +3090,20 @@ class ProgramEmitter {
     // ── naming and scope ──────────────────────────────────────────────
 
     private localName(local: IrLocal): string {
-        return `${this.globals.has(local) ? "g" : "l"}${local.id}_${identifier(local.name)}`;
+        const name = `${this.globals.has(local) ? "g" : "l"}${local.id}_${identifier(local.name)}`;
+        return this.lazyGlobal(local) ? `${name}()` : name;
+    }
+
+    /**
+     * Whether a global holds a native array or map: storage its default
+     * value already allocates, which static initialization would register
+     * with the main thread's collector. Its accessor makes it on first use,
+     * on the thread that runs the program.
+     */
+    private lazyGlobal(local: IrLocal): boolean {
+        if (!this.globals.has(local)) return false;
+        const kind = this.localHeld(local);
+        return elementsOf(kind) !== undefined || entriesOf(kind) !== undefined;
     }
 
     /** Whether the local lives in a shared cell (`bbl::js::Ref`) its closures reach. */
@@ -3227,7 +3401,9 @@ class ProgramEmitter {
                     `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
-                ? ["[[maybe_unused]] const bbl::ir::Value& self"]
+                ? [
+                      `[[maybe_unused]] const ${this.heldType(this.selfHeld(fn))}& self`,
+                  ]
                 : []),
             ...fn.parameters.map(
                 (parameter) =>
@@ -3708,14 +3884,14 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
+                // A closure every read calls directly holds no value.
+                if (this.storage.calledOnly(local)) return [];
                 // `await createEngine(canvas)`: the native creation completes
                 // before it returns, as the entry compiler spells it; the
                 // engine is held as its creation holds it, not as the promise
                 // its call's type says.
                 const created =
                     statement.initializer && unview(statement.initializer);
-                if (created?.kind === "closure" && !local.reassigned)
-                    this.closureLocals.set(local, created.function);
                 const creation =
                     local === this.engineProgram?.facts.engineLocal &&
                     created?.kind === "await"
@@ -3750,7 +3926,7 @@ class ProgramEmitter {
                 return this.braced(this.block(statement.body, scope));
             case "if":
                 return [
-                    `if (${condition(this.truthy(this.spell(statement.test, scope)))}) {`,
+                    `if (${condition(this.test(statement.test, scope))}) {`,
                     ...indent(this.block(statement.then, scope)),
                     ...(statement.otherwise
                         ? [
@@ -3979,7 +4155,7 @@ class ProgramEmitter {
     ): string[] {
         return this.withTarget(scope, "loop", statement.label, (target) => {
             const test = statement.test
-                ? this.truthy(this.spell(statement.test, scope))
+                ? this.test(statement.test, scope)
                 : "true";
             const update = statement.update
                 ? `static_cast<void>(${this.expression(statement.update, undefined, scope)})`
@@ -4100,6 +4276,39 @@ class ProgramEmitter {
                 entities,
             );
         if (filled) return [filled];
+        const iterable = held(this.storage.representation(statement.iterable));
+        const elements = elementsOf(iterable);
+        if (elements) {
+            // A native array's elements by index, to its live length.
+            const values = this.temporary();
+            const index = this.temporary();
+            const local = statement.local;
+            return this.withTarget(scope, "loop", statement.label, (target) => [
+                "{",
+                ...indent([
+                    `const auto ${values} = ${this.expression(statement.iterable, iterable, scope)};`,
+                    `for (std::size_t ${index} = 0; ${index} < ${values}.size(); ++${index}) {`,
+                    ...indent([
+                        this.declaration(
+                            local,
+                            this.convert(
+                                `${values}[${index}]`,
+                                elements,
+                                this.localHeld(local),
+                                local.declaration,
+                            ),
+                        ),
+                        ...this.loopBody(
+                            this.block(statement.body, scope),
+                            target,
+                        ),
+                    ]),
+                    "}",
+                ]),
+                "}",
+                ...this.breakLabel(target),
+            ]);
+        }
         return this.elementLoop(
             this.expression(statement.iterable, "value", scope),
             statement.local,
@@ -4365,6 +4574,7 @@ class ProgramEmitter {
                 held: kind,
                 ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
                 ...(natural.checked ? { checked: natural.checked } : {}),
+                ...(natural.parts ? { parts: natural.parts } : {}),
             };
         return {
             cpp: this.convert(natural.cpp, natural.held, kind, expression.node),
@@ -4510,7 +4720,7 @@ class ProgramEmitter {
                         node,
                         "`this` outside a method is not spelled.",
                     );
-                return { cpp: "self", held: "value" };
+                return { cpp: "self", held: this.selfHeld(scope.function) };
             case "unbound":
                 return refuse(
                     node,
@@ -4708,6 +4918,20 @@ class ProgramEmitter {
                     );
                 const named = this.namedEngineRead(expression, scope);
                 if (named) return named;
+                const container = held(
+                    this.storage.representation(expression.object),
+                );
+                const record = structOf(container);
+                if (record !== undefined) {
+                    const object = this.operand(expression.object, scope);
+                    const index = this.operand(expression.index, scope);
+                    return this.sequenced([object, index], ([values, key]) =>
+                        this.recordRead(record, values!, key!, node),
+                    );
+                }
+                const elements = indexedElements(container);
+                if (elements)
+                    return this.nativeElementRead(expression, elements, scope);
                 this.dynamicReceiver(
                     expression.object,
                     "An element read",
@@ -4824,7 +5048,7 @@ class ProgramEmitter {
                     node,
                 );
             case "conditional": {
-                const test = this.truthy(this.spell(expression.test, scope));
+                const test = this.test(expression.test, scope);
                 const then = this.expression(expression.then, kind, scope);
                 const otherwise = this.expression(
                     expression.otherwise,
@@ -4919,10 +5143,7 @@ class ProgramEmitter {
                 };
             default:
                 return {
-                    cpp:
-                        value === null
-                            ? "bbl::ir::Value(bbl::js::Null{})"
-                            : "bbl::ir::Value()",
+                    cpp: value === null ? NULL_VALUE_CPP : UNDEFINED_VALUE_CPP,
                     held: "value",
                 };
         }
@@ -4977,6 +5198,44 @@ class ProgramEmitter {
                 cpp: `bbl::js::string_length(${object.cpp})`,
                 held: "number",
             };
+        // A native struct's field; a native array's length.
+        const struct = structOf(object.held);
+        if (struct !== undefined) {
+            const getter = this.nativeAccessor(struct, name)?.get;
+            if (getter)
+                return {
+                    cpp: `${this.functionNames.get(getter)!}(${object.cpp})`,
+                    held: held(this.resultRepresentation(getter)),
+                };
+            // A field read at once reads its object in place.
+            const field = this.nativeField(struct, name, node);
+            return {
+                cpp: `${object.borrowed ?? object.cpp}->${field.cpp}`,
+                held: field.held,
+            };
+        }
+        if (entriesOf(object.held)) {
+            if (name !== "size")
+                return refuse(
+                    node,
+                    `A native map's '${name}' is not spelled yet.`,
+                );
+            return {
+                cpp: `static_cast<double>(${object.cpp}.size())`,
+                held: "number",
+            };
+        }
+        if (elementsOf(object.held) || typedOf(object.held)) {
+            if (name !== "length")
+                return refuse(
+                    node,
+                    `A native array's '${name}' is not spelled yet.`,
+                );
+            return {
+                cpp: `static_cast<double>(${object.cpp}.size())`,
+                held: "number",
+            };
+        }
         const receiver = this.receiver(object, node);
         // An array's length, read off its elements.
         if (
@@ -5097,6 +5356,73 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A native array's element: checked to be in range where the read is
+     * held as the element is (JavaScript's undefined has no native form),
+     * none for a struct, undefined for a dynamic read.
+     */
+    private nativeElementRead(
+        expression: IrExpression & { kind: "element" },
+        elements: Held,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const kind = held(this.storage.representation(expression));
+        const object = this.operand(expression.object, scope);
+        const given = this.operand(expression.index, scope);
+        // A key its type says is a number, held dynamically, is read as one.
+        const index: Operand =
+            given.held === "number" ||
+            (expression.index.type.flags & ts.TypeFlags.NumberLike) === 0
+                ? given
+                : {
+                      cpp: this.numeric(given, node),
+                      held: "number",
+                      node: given.node,
+                      effects: given.effects,
+                      constant: given.constant,
+                  };
+        if (index.held !== "number")
+            return refuse(node, "A native array's key is not a number.");
+        return this.sequenced([object, index], ([values, key]) =>
+            this.nativeElement(values!, key!, elements, kind, node),
+        );
+    }
+
+    /** `values[key]` of a native array, both evaluated, the read held as `kind` (`nativeElementRead`). */
+    private nativeElement(
+        values: string,
+        key: string,
+        elements: Held,
+        kind: Held,
+        node: ts.Node,
+    ): Spelled {
+        if (structOf(elements) !== undefined)
+            return {
+                cpp: `bbl::ir::native_element_or_none(${values}, ${key})`,
+                held: elements,
+                borrowed: `bbl::ir::native_element_in(${values}, ${key})`,
+            };
+        // A typed array's element reads as its number.
+        const read = `bbl::js::array_index_checked(${values}, ${key}, ${siteLiteral(node)})`;
+        const checked =
+            elements === "number" ? `static_cast<double>(${read})` : read;
+        const numbers =
+            elements === "number"
+                ? {
+                      numeric: `bbl::ir::native_number_or_nan(${values}, ${key})`,
+                  }
+                : {};
+        if (kind === "value" && !nativeHeld(elements))
+            return {
+                cpp: `bbl::ir::native_element(${values}, ${key})`,
+                held: "value",
+                ...numbers,
+                ...(elements === "number" ? { checked } : {}),
+            };
+        return { cpp: checked, held: elements, ...numbers };
+    }
+
     // ── places ────────────────────────────────────────────────────────
 
     private place(target: IrPlace, scope: Scope, node: ts.Node): SpelledPlace {
@@ -5161,6 +5487,44 @@ class ProgramEmitter {
                         lvalue: true,
                     };
                 }
+                const struct = structOf(
+                    held(this.storage.representation(target.object)),
+                );
+                if (struct !== undefined) {
+                    const holder = this.nativeHolder(target.object, scope);
+                    // A native class's accessor, called directly.
+                    const accessor = this.nativeAccessor(struct, target.name);
+                    if (accessor) {
+                        const setter =
+                            accessor.set ??
+                            refuse(node, `'${target.name}' has no setter.`);
+                        const parameter = setter.parameters[0];
+                        return {
+                            prelude: holder.prelude,
+                            read: accessor.get
+                                ? `${this.functionNames.get(accessor.get)!}(${holder.cpp})`
+                                : refuse(
+                                      node,
+                                      `'${target.name}' has no getter.`,
+                                  ),
+                            write: (value) =>
+                                `${this.functionNames.get(setter)!}(${[holder.cpp, ...(parameter ? [value] : [])].join(", ")});`,
+                            held: parameter
+                                ? this.localHeld(parameter.local)
+                                : "value",
+                            lvalue: false,
+                        };
+                    }
+                    const field = this.nativeField(struct, target.name, node);
+                    return {
+                        prelude: holder.prelude,
+                        read: `${holder.cpp}->${field.cpp}`,
+                        write: (value) =>
+                            `${holder.cpp}->${field.cpp} = ${value};`,
+                        held: field.held,
+                        lvalue: true,
+                    };
+                }
                 this.dynamicReceiver(target.object, "A property store", node);
                 const holder = this.temporary();
                 return {
@@ -5218,6 +5582,32 @@ class ProgramEmitter {
                 };
             }
             case "element": {
+                const container = held(
+                    this.storage.representation(target.object),
+                );
+                const elements = indexedElements(container);
+                if (elements) {
+                    const holder = this.nativeHolder(target.object, scope);
+                    const key = this.temporary();
+                    const typed = typedOf(container) !== undefined;
+                    return {
+                        prelude: [
+                            ...holder.prelude,
+                            `const double ${key} = ${this.expression(target.index, "number", scope)};`,
+                        ],
+                        read: typed
+                            ? `static_cast<double>(bbl::js::array_index_checked(${holder.cpp}, ${key}, ${siteLiteral(node)}))`
+                            : `bbl::js::array_index_checked(${holder.cpp}, ${key}, ${siteLiteral(node)})`,
+                        // JavaScript grows an array to the index written, and
+                        // drops a typed array's store out of its range.
+                        write: (value) =>
+                            typed
+                                ? `bbl::js::typed_array_write(${holder.cpp}, ${key}, ${value});`
+                                : `bbl::js::array_index_write(${holder.cpp}, bbl::js::array_index(${key})) = ${value};`,
+                        held: elements,
+                        lvalue: false,
+                    };
+                }
                 this.dynamicReceiver(target.object, "An element store", node);
                 const index = this.spell(target.index, scope);
                 const holder = this.temporary();
@@ -5255,6 +5645,25 @@ class ProgramEmitter {
         );
     }
 
+    /**
+     * A native object a place writes into, evaluated once: a local is
+     * itself; another value is held by reference (a struct reference and
+     * an array share their object).
+     */
+    private nativeHolder(
+        object: IrExpression,
+        scope: Scope,
+    ): { readonly prelude: readonly string[]; readonly cpp: string } {
+        const cpp = this.expression(
+            object,
+            held(this.storage.representation(object)),
+            scope,
+        );
+        if (/^[A-Za-z_]\w*$/.test(cpp)) return { prelude: [], cpp };
+        const holder = this.temporary();
+        return { prelude: [`auto ${holder} = ${cpp};`], cpp: holder };
+    }
+
     /** A place's operands, then `body`, as a lambda returning `kind`. */
     private placeLambda(place: SpelledPlace, kind: Held, body: string): string {
         return this.immediate(
@@ -5281,7 +5690,22 @@ class ProgramEmitter {
         const store = (value: Spelled): string =>
             `${place.write(this.convert(value.cpp, value.held, place.held, node))} return ${this.convert(value.cpp, value.held, kind, node)};`;
         if (operator === undefined) {
-            const value = this.spell(expression.value, scope);
+            const spelled = this.spell(expression.value, scope);
+            // An absent constant stored as a native struct reference is none.
+            const value: Spelled =
+                structOf(place.held) !== undefined &&
+                (spelled.cpp === NULL_VALUE_CPP ||
+                    spelled.cpp === UNDEFINED_VALUE_CPP)
+                    ? {
+                          cpp: this.convert(
+                              spelled.cpp,
+                              "value",
+                              place.held,
+                              node,
+                          ),
+                          held: place.held,
+                      }
+                    : spelled;
             if (
                 place.lvalue &&
                 place.prelude.length === 0 &&
@@ -5450,11 +5874,26 @@ class ProgramEmitter {
                         kind === "number"
                             ? `bbl::js::NumberPart(${value})`
                             : this.stringOf({ cpp: value, held: kind }, node);
-                    return combine(
-                        "string",
-                        (l, r) =>
-                            `bbl::js::concat(${part(l, left.held)}, ${part(r, right.held)})`,
-                    );
+                    // A concatenation's operands join the one it is in, read
+                    // where they are (not taken first by a temporary).
+                    const partsOf = (
+                        operand: Operand,
+                        cpp: string,
+                    ): string[] =>
+                        operand.parts && cpp === operand.cpp
+                            ? [...operand.parts]
+                            : [part(cpp, operand.held)];
+                    return this.sequenced([left, right], ([l, r]) => {
+                        const parts = [
+                            ...partsOf(left, l!),
+                            ...partsOf(right, r!),
+                        ];
+                        return {
+                            cpp: `bbl::js::concat(${parts.join(", ")})`,
+                            held: "string",
+                            parts,
+                        };
+                    });
                 }
                 return boxedBoth("value", (l, r) => `bbl::ir::add(${l}, ${r})`);
             }
@@ -5631,6 +6070,12 @@ class ProgramEmitter {
                 cpp: spell(a!, b!),
                 held: "boolean",
             }));
+        // Arrays are the same where their elements are.
+        if (left.held === right.held && elementsOf(left.held))
+            return compare(
+                (a, b) =>
+                    `(${a}.retained_storage() == ${b}.retained_storage())`,
+            );
         if (left.held === right.held)
             return compare((a, b) => `(${a} == ${b})`);
         if (left.held !== "value" && right.held !== "value")
@@ -5759,13 +6204,13 @@ class ProgramEmitter {
                           ]),
                 ];
             });
-            return {
-                cpp:
-                    parts.length === 0
-                        ? "std::string()"
-                        : `bbl::js::concat(${parts.join(", ")})`,
-                held: "string",
-            };
+            return parts.length === 0
+                ? { cpp: "std::string()", held: "string" }
+                : {
+                      cpp: `bbl::js::concat(${parts.join(", ")})`,
+                      held: "string",
+                      parts,
+                  };
         });
     }
 
@@ -5987,11 +6432,143 @@ class ProgramEmitter {
         );
     }
 
+    /**
+     * The native structs, declared first since their fields reference each
+     * other; one whose fields reference others traces them.
+     */
+    private nativeStructDefinitions(): string[] {
+        const structs = [...this.nativeStructs.values()];
+        return [
+            ...structs.map((struct) => `struct native_${struct.id};`),
+            ...structs.flatMap((struct) => {
+                const fields = struct.fields.map((field, index) => ({
+                    cpp: nativeFieldName(field.name, index),
+                    held: this.storedHeld(field.representation),
+                }));
+                const traced = this.tracedFields(struct);
+                return [
+                    `struct native_${struct.id} {`,
+                    // A struct is made value-initialized; a native container
+                    // field takes no initializer of its own, which would
+                    // need the structs it holds complete here.
+                    ...fields.map(
+                        (field) =>
+                            `    ${this.heldType(field.held)} ${field.cpp}${nativeHeld(field.held) ? "" : "{}"};`,
+                    ),
+                    ...(traced.length > 0
+                        ? [
+                              "    void gc_trace(const bbl::js::TraceVisitor& visitor) const;",
+                          ]
+                        : []),
+                    "};",
+                ];
+            }),
+            // Traced once every struct is complete: a field's traceability
+            // is its struct's.
+            ...structs.flatMap((struct) => {
+                const traced = this.tracedFields(struct);
+                return traced.length > 0
+                    ? [
+                          `inline void native_${struct.id}::gc_trace(const bbl::js::TraceVisitor& visitor) const { ${traced.map((field) => `visitor(${field});`).join(" ")} }`,
+                      ]
+                    : [];
+            }),
+        ];
+    }
+
+    /** The members of a native struct that may hold a traced edge: neither numbers, booleans nor strings. */
+    private tracedFields(struct: IrNativeStruct): string[] {
+        return struct.fields.flatMap((field, index) => {
+            const kind = this.storedHeld(field.representation);
+            return kind === "number" || kind === "boolean" || kind === "string"
+                ? []
+                : [nativeFieldName(field.name, index)];
+        });
+    }
+
+    /**
+     * `record[index]` of a native struct whose keys are array indices
+     * (`IrStorage`'s record by index): its field the index names, none
+     * where it names no field. Its reader is defined once
+     * (`recordReaders`).
+     */
+    private recordRead(
+        struct: number,
+        record: string,
+        index: string,
+        node: ts.Node,
+    ): Spelled {
+        const fields = this.nativeStruct(struct).fields;
+        if (
+            fields.length === 0 ||
+            !fields.every((field) => /^(?:0|[1-9]\d{0,8})$/.test(field.name))
+        )
+            return refuse(node, "A native struct is read at a computed key.");
+        const kind = this.storedHeld(fields[0]!.representation);
+        const name = `native_${struct}_at`;
+        if (!this.recordReaders.has(struct))
+            this.recordReaders.set(
+                struct,
+                [
+                    `inline ${this.heldType(kind)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
+                    ...fields.map(
+                        (field, slot) =>
+                            `    if (index == ${field.name}.0) return record->${nativeFieldName(field.name, slot)};`,
+                    ),
+                    `    return ${this.heldType(kind)}{};`,
+                    "}",
+                ].join("\n"),
+            );
+        return { cpp: `${name}(${record}, ${index})`, held: kind };
+    }
+
+    /** A native class's accessor `name`, where the struct is a class's. */
+    private nativeAccessor(
+        struct: number,
+        name: string,
+    ): IrAccessor | undefined {
+        return this.program.classes
+            .find((cls) => this.nativeClass(cls) === struct)
+            ?.accessors.get(name);
+    }
+
+    private nativeStruct(id: number): IrNativeStruct {
+        return this.nativeStructs.get(id)!;
+    }
+
+    /** A native struct's field `name`: its member and how it is held. */
+    private nativeField(
+        struct: number,
+        name: string,
+        node: ts.Node,
+    ): { readonly cpp: string; readonly held: Held } {
+        const fields = this.nativeStruct(struct).fields;
+        const index = fields.findIndex((field) => field.name === name);
+        if (index < 0)
+            return refuse(
+                node,
+                `The native struct of this object has no field '${name}'.`,
+            );
+        return {
+            cpp: nativeFieldName(name, index),
+            held: this.storedHeld(fields[index]!.representation),
+        };
+    }
+
+    /** How a stored value is held: `void` stores as a value. */
+    private storedHeld(representation: Representation): Held {
+        const kind = held(representation);
+        return kind === "void" ? "value" : kind;
+    }
+
     /** A literal: its layout's shape, the values in order (a braced list evaluates in order). */
     private objectLiteral(
         expression: IrExpression & { kind: "object" },
         scope: Scope,
     ): Spelled {
+        const native = structOf(held(this.storage.representation(expression)));
+        if (native !== undefined)
+            return this.nativeObjectLiteral(expression, native, scope);
         const layout = expression.layout;
         const shape = this.shapeNames.get(layout);
         if (!shape || expression.fields.length !== layout.fields.length)
@@ -6008,10 +6585,74 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A literal storage holds natively: its struct, the values evaluated in
+     * the literal's order, into temporaries where the struct's differs.
+     */
+    private nativeObjectLiteral(
+        expression: IrExpression & { kind: "object" },
+        struct: number,
+        scope: Scope,
+    ): Spelled {
+        const kind: Held = `struct:${struct}`;
+        const type = `native_${struct}`;
+        const fields = this.nativeStruct(struct).fields;
+        const values = expression.layout.fields.map((field, index) => {
+            const member = this.nativeField(
+                struct,
+                field.name,
+                expression.node,
+            );
+            return {
+                member,
+                order: fields.findIndex((each) => each.name === field.name),
+                cpp: this.expression(
+                    expression.fields[index]!,
+                    member.held,
+                    scope,
+                ),
+            };
+        });
+        const ordered = [...values].sort((a, b) => a.order - b.order);
+        const initializers = (spell: (index: number) => string): string =>
+            ordered
+                .map(
+                    (value) =>
+                        `.${value.member.cpp} = ${spell(values.indexOf(value))}`,
+                )
+                .join(", ");
+        if (ordered.every((value, index) => value === values[index]))
+            return {
+                cpp: `bbl::js::make_ref<${type}>(${type}{${initializers((index) => values[index]!.cpp)}})`,
+                held: kind,
+            };
+        const temporaries = values.map(() => this.temporary());
+        return {
+            cpp: this.immediate(
+                this.heldType(kind),
+                `${values.map((value, index) => `auto ${temporaries[index]!} = ${value.cpp};`).join(" ")} return bbl::js::make_ref<${type}>(${type}{${initializers((index) => `std::move(${temporaries[index]!})`)}});`,
+            ),
+            held: kind,
+        };
+    }
+
     private arrayLiteral(
         expression: IrExpression & { kind: "array" },
         scope: Scope,
     ): Spelled {
+        const kind = held(this.storage.representation(expression));
+        const native = elementsOf(kind);
+        if (native) {
+            if (expression.elements.some((element) => element.spread))
+                return refuse(
+                    expression.node,
+                    "A spread into a native array is not spelled yet.",
+                );
+            return {
+                cpp: `${this.heldType(kind)}{${expression.elements.map((element) => this.expression(element.value, native, scope)).join(", ")}}`,
+                held: kind,
+            };
+        }
         const elements = expression.elements.map((element) =>
             this.expression(element.value, "value", scope),
         );
@@ -6033,6 +6674,40 @@ class ProgramEmitter {
             ),
             held: "value",
         };
+    }
+
+    /**
+     * A callback native code calls directly (`directCallback`): a lambda of
+     * an element held as `element` (undefined where none is given) and its
+     * index, calling `fn`'s definition, its result held as `result`
+     * (`truthy`: its truthiness; `void`: dropped).
+     */
+    private directLambda(
+        fn: IrFunction,
+        element: Held | undefined,
+        result: Held | "truthy",
+        scope: Scope,
+        node: ts.Node,
+    ): string {
+        const receiver =
+            this.withSelf.has(fn) && !this.lexicalThis(fn)
+                ? [UNDEFINED_VALUE_CPP]
+                : [];
+        const parameters = fn.parameters.map((parameter, index) => {
+            const kind = this.localHeld(parameter.local);
+            return index === 1
+                ? this.convert("index", "number", kind, node)
+                : element
+                  ? this.convert("element", element, kind, node)
+                  : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node);
+        });
+        const call = `${this.functionNames.get(fn)!}(${[...this.environment(fn, scope, node), ...receiver, ...parameters].join(", ")})`;
+        const returned = held(this.resultRepresentation(fn));
+        const body =
+            result === "void"
+                ? `${call};`
+                : `return ${result === "truthy" ? this.truthy({ cpp: call, held: returned }) : this.convert(call, returned, result, node)};`;
+        return `[&]([[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] double index) { ${body} }`;
     }
 
     /** The cells (and the receiver of an arrow function) a function takes from its creator's or caller's scope. */
@@ -6487,12 +7162,7 @@ class ProgramEmitter {
             case "value": {
                 // A local the function declares holding a closure it never
                 // replaces: that closure's definition, called directly.
-                const local = unview(callee.value);
-                const closure =
-                    local.kind === "local" &&
-                    local.local.function === scope.function
-                        ? this.closureLocals.get(local.local)
-                        : undefined;
+                const closure = localClosure(callee.value, scope.function);
                 if (closure)
                     return this.call(
                         {
@@ -6731,6 +7401,44 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
+        // A native class's method, called directly on its struct.
+        const struct = structOf(receiver.held);
+        if (struct !== undefined) {
+            const method = this.program.classes
+                .find((cls) => this.nativeClass(cls) === struct)
+                ?.methods.get(name);
+            // A field holding functions that read no `this`: called as a value.
+            if (!method) {
+                const field = this.propertyRead(receiver, name, node);
+                const { operands, array } = this.dynamicCallArguments(
+                    args,
+                    scope,
+                    node,
+                );
+                return this.sequenced(operands, (values) => ({
+                    cpp: `bbl::ir::call(${this.boxed(field, node)}, ${UNDEFINED_VALUE_CPP}, ${array(values)})`,
+                    held: "value",
+                }));
+            }
+            if (this.cellCaptures(method).length > 0)
+                return refuse(
+                    node,
+                    "A method capturing a local is not spelled yet.",
+                );
+            const { operands, spell } = this.callArguments(
+                method.parameters,
+                args,
+                scope,
+                node,
+            );
+            return this.sequenced(
+                [receiver, ...operands],
+                ([object, ...values]) => ({
+                    cpp: `${this.functionNames.get(method)!}(${[object!, ...spell(values)].join(", ")})`,
+                    held: held(this.resultRepresentation(method)),
+                }),
+            );
+        }
         const receiverKind =
             this.storage.representation(receiverExpression).kind;
         if (
@@ -7272,6 +7980,29 @@ class ProgramEmitter {
                     node,
                 );
                 const target = object(link.object, link.optional);
+                const record = structOf(target.held);
+                if (record !== undefined)
+                    return as(
+                        this.recordRead(
+                            record,
+                            target.cpp,
+                            this.numeric(this.spell(link.index, scope), node),
+                            node,
+                        ),
+                    );
+                const elements = indexedElements(target.held);
+                if (elements) {
+                    const index = this.spell(link.index, scope);
+                    return as(
+                        this.nativeElement(
+                            target.cpp,
+                            this.numeric(index, node),
+                            elements,
+                            held(this.storage.representation(link)),
+                            node,
+                        ),
+                    );
+                }
                 return as(
                     this.elementRead(
                         target,
@@ -7369,7 +8100,8 @@ class ProgramEmitter {
                             node,
                         );
                         return as({
-                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
+                            // A native struct's field holds functions reading no `this`.
+                            cpp: `bbl::ir::call(${this.boxed(method, node)}, ${nativeHeld(receiver.held) ? UNDEFINED_VALUE_CPP : this.boxed(receiver, node)}, ${array(operands.map((operand) => operand.cpp))})`,
                             held: "value",
                         });
                     }
@@ -7704,6 +8436,31 @@ class ProgramEmitter {
         speller = IR_INTRINSICS.get(name),
     ): Spelled {
         const node = site.node;
+        // A native array's construction and methods are the native array's.
+        const result = held(this.storage.representation(site));
+        if (
+            !receiver &&
+            (elementsOf(result) || entriesOf(result) || typedOf(result))
+        ) {
+            speller = nativeArrayConstruction(
+                name,
+                result,
+                this.heldType(result),
+            );
+            if (!speller)
+                return refuse(
+                    node,
+                    `${name} as a native array is not spelled yet.`,
+                );
+        }
+        if (receiver && elementsOf(receiver.held)) {
+            speller = NATIVE_ARRAY_INTRINSICS.get(name);
+            if (!speller)
+                return refuse(
+                    node,
+                    `${name} of a native array is not spelled yet.`,
+                );
+        }
         if (PROPERTY_READING_INTRINSICS.has(name))
             for (const argument of args)
                 this.dynamicReceiver(
@@ -7716,7 +8473,85 @@ class ProgramEmitter {
                 node,
                 `The library operation ${name} is not spelled yet.`,
             );
-        const operands = args.map((argument): Operand => {
+        // A native array operation calls its callback directly, and
+        // `Array.from({ length }, f)` takes the length alone.
+        // A native struct's keys: its fields' names, as JavaScript orders
+        // them (array indices ascending first).
+        const keyed = args.length === 1 ? args[0]! : undefined;
+        if (name === "Object.keys" && keyed && !keyed.spread) {
+            const struct = structOf(
+                held(this.storage.representation(keyed.value)),
+            );
+            if (struct !== undefined) {
+                const names = this.nativeStruct(struct).fields.map(
+                    (field) => field.name,
+                );
+                const index = (key: string) =>
+                    /^(?:0|[1-9]\d{0,8})$/.test(key) ? Number(key) : undefined;
+                const ordered = [
+                    ...names
+                        .filter((key) => index(key) !== undefined)
+                        .sort((a, b) => index(a)! - index(b)!),
+                    ...names.filter((key) => index(key) === undefined),
+                ];
+                const object = this.operand(keyed.value, scope);
+                return {
+                    cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,
+                    held: "value",
+                };
+            }
+        }
+        // A native typed array's fill: its elements, each stored.
+        if (receiver && typedOf(receiver.held)) {
+            if (!name.endsWith(".prototype.fill"))
+                return refuse(
+                    node,
+                    `${name} of a native typed array is not spelled yet.`,
+                );
+            speller = (call, spelling) => ({
+                cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
+                held: call.receiver!.held,
+            });
+        }
+        if (receiver && entriesOf(receiver.held)) {
+            speller = NATIVE_MAP_INTRINSICS.get(name);
+            if (!speller)
+                return refuse(
+                    node,
+                    `${name} of a native map is not spelled yet.`,
+                );
+        }
+        const native =
+            elementsOf(result) !== undefined ||
+            (receiver !== undefined && elementsOf(receiver.held) !== undefined);
+        const callback =
+            native && site.kind === "call" ? directCallback(site) : undefined;
+        const operands = args.map((argument, index): Operand => {
+            const read = unview(argument.value);
+            if (
+                callback &&
+                read.kind === "closure" &&
+                read.function === callback
+            )
+                return {
+                    cpp: this.directLambda(
+                        callback,
+                        receiver && elementsOf(receiver.held),
+                        name === "Array.prototype.map" || !receiver
+                            ? elementsOf(result)!
+                            : name === "Array.prototype.forEach"
+                              ? "void"
+                              : "truthy",
+                        scope,
+                        argument.value.node,
+                    ),
+                    held: "value",
+                    node: argument.value.node,
+                    effects: false,
+                    constant: false,
+                };
+            if (callback && !receiver && index === 0 && read.kind === "object")
+                return this.operand(read.fields[0]!, scope);
             const spelled = this.operand(argument.value, scope);
             return argument.spread
                 ? {
@@ -7798,6 +8633,7 @@ class ProgramEmitter {
                 return speller(
                     {
                         name,
+                        result,
                         construct: ts.isNewExpression(node),
                         receiver: receiver
                             ? {
@@ -7846,9 +8682,17 @@ class ProgramEmitter {
         );
         const names = operands.map(() => this.temporary());
         const object = this.temporary();
+        // A native class's instance is its struct, made empty for its
+        // constructor to fill.
+        const native = this.nativeClass(cls);
+        const kind: Held = native === undefined ? "value" : `struct:${native}`;
+        const instance =
+            native === undefined
+                ? `bbl::ir::make_instance(${this.classNames.get(cls)!})`
+                : `bbl::js::make_ref<native_${native}>()`;
         return {
             cpp: this.immediate(
-                "bbl::ir::Value",
+                this.heldType(kind),
                 `${operands
                     .map((operand, index) =>
                         this.evaluatedOnce(
@@ -7859,12 +8703,22 @@ class ProgramEmitter {
                     )
                     .join(
                         " ",
-                    )} auto ${object} = bbl::ir::make_instance(${this.classNames.get(cls)!}); ${this.constructorNames.get(cls)!}(${[
+                    )} auto ${object} = ${instance}; ${this.constructorNames.get(cls)!}(${[
                     object,
                     ...spell(names),
                 ].join(", ")}); return ${object};`,
             ),
-            held: "value",
+            held: kind,
         };
+    }
+
+    /** The native struct a class's instances are, where storage holds them natively. */
+    private nativeClass(cls: IrClass): number | undefined {
+        return structOf(held(this.storage.instances(cls)));
+    }
+
+    /** How a function's `this` is held: its class's instance, or a value. */
+    private selfHeld(fn: IrFunction): Held {
+        return fn.owner ? held(this.storage.instances(fn.owner)) : "value";
     }
 }

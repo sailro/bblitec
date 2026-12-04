@@ -22,9 +22,11 @@ Other thrown values are unsupported.
 
 Rules:
 
-- A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed; any other value is a
-  dynamic value. An object is one allocation with a runtime shape (its property names and slots); a property access
-  goes through the shape, with an inline cache at its site.
+- A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed. An object literal,
+  array, `Map`, typed array or class instance whose every use native code spells (its fields and elements, its
+  class's methods, the array, map and typed-array operations it lowers, direct calls) is held natively: a struct, a
+  typed array or a typed map. Any other value is a dynamic value: an object is one allocation with a runtime shape
+  (its property names and slots); a property access goes through the shape, with an inline cache at its site.
 - Operands evaluate left to right; one a later operand may change is read into a temporary first.
 - Generation-known positions fold through `const` literals, settled conditionals, inlined helpers' arguments and module
   constants run at generation. A fold reaching the host, the clock, `Math.random` or the locale refuses.
@@ -35,8 +37,6 @@ Rules:
 - Without a realm, timers and microtasks need no engine; RAF needs a Window repaint source.
 - A construct the compiler does not lower refuses at its site;
   [`tools/ir-inventory.mjs`](development.md#sizing-a-capability-before-implementing-it) lists an entry's refusals.
-
-
 
 ## Standard library
 

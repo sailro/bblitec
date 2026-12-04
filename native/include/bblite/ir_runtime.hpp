@@ -576,6 +576,16 @@ public:
         return slot - 1;
     }
 
+    /**
+     * Whether a shared shape lacks the array index `index` names: one
+     * `integer_slots_` covers (an object keyed by ids read at an id it
+     * lacks).
+     */
+    [[nodiscard]] bool lacks_integer(double index) const {
+        return !dictionary_ && index >= 0 && index < static_cast<double>(integer_keys) &&
+               index == std::floor(index) && !integer_slot(index);
+    }
+
     [[nodiscard]] const std::vector<Property>& properties() const { return properties_; }
     [[nodiscard]] const Class* owner() const { return class_; }
 
@@ -2398,13 +2408,18 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
         return detail::array_element(*values, index);
     if (const auto* numbers = detail::typed_numbers(object))
         return detail::typed_element(*numbers, index);
-    // A literal keyed by ids: its own data property, read by its slot.
+    // A literal keyed by ids: its own data property, read by its slot; an
+    // id it lacks is undefined (no Object.prototype property is an index).
     if (const auto* reference = object.get_if<ObjectRef>()) {
         const Object& target = **reference;
-        if (target.internal.index() == 0 && target.shape->owner() == nullptr)
-            if (const auto slot = target.shape->integer_slot(index))
+        if (target.internal.index() == 0 && target.shape->owner() == nullptr) {
+            if (const auto slot = target.shape->integer_slot(index)) {
                 if (!target.shape->properties()[*slot].accessor)
                     return target.slots[*slot];
+            } else if (target.shape->lacks_integer(index)) {
+                return Value();
+            }
+        }
     }
     return detail::with_index_key(index, [&](std::string_view key) {
         PropertyCache cache;
@@ -2447,6 +2462,214 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
     if (value.is<Undefined>() || value.is<Hole>())
         return std::numeric_limits<double>::quiet_NaN();
     return unbox<double>(value);
+}
+
+/** `values.push(items...)` of a native array: its new length. */
+template <typename T, typename... Items> double native_push(js::Array<T> values, Items&&... items) {
+    (values.push_back(T(std::forward<Items>(items))), ...);
+    return static_cast<double>(values.size());
+}
+
+/** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
+template <typename T> T native_pop(js::Array<T> values) {
+    if (values.empty()) {
+        if constexpr (std::is_same_v<T, double>)
+            return std::numeric_limits<double>::quiet_NaN();
+        else
+            return T();
+    }
+    T last = std::move(values.back());
+    values.pop_back();
+    return last;
+}
+
+/** `values.splice(start, count?, items...)` of a native array: the elements it removed. */
+template <typename T, typename... Items>
+js::Array<T> native_splice(js::Array<T> values, double start, std::optional<double> count,
+                           Items&&... items) {
+    const auto size = static_cast<double>(values.size());
+    const double relative = std::isnan(start) ? 0.0 : std::trunc(start);
+    const auto from = static_cast<std::size_t>(relative < 0 ? std::max(size + relative, 0.0)
+                                                            : std::min(relative, size));
+    const double wanted =
+        count ? (std::isnan(*count) ? 0.0 : std::trunc(*count)) : size - static_cast<double>(from);
+    const auto removed =
+        static_cast<std::size_t>(std::clamp(wanted, 0.0, size - static_cast<double>(from)));
+    auto& storage = *values.retained_storage();
+    js::Array<T> taken(storage.begin() + static_cast<std::ptrdiff_t>(from),
+                       storage.begin() + static_cast<std::ptrdiff_t>(from + removed));
+    storage.erase(storage.begin() + static_cast<std::ptrdiff_t>(from),
+                  storage.begin() + static_cast<std::ptrdiff_t>(from + removed));
+    storage.insert(storage.begin() + static_cast<std::ptrdiff_t>(from),
+                   {T(std::forward<Items>(items))...});
+    return taken;
+}
+
+/** `values.fill(value)` of a native array: the array. */
+template <typename T> js::Array<T> native_fill(js::Array<T> values, const T& value) {
+    std::fill(values.begin(), values.end(), value);
+    return values;
+}
+
+/** `values.slice(start?, end?)` of a native array. */
+template <typename T>
+js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> start = std::nullopt,
+                          std::optional<double> end = std::nullopt) {
+    const auto size = static_cast<double>(values.size());
+    const auto bound = [&](std::optional<double> given, double otherwise) {
+        if (!given)
+            return otherwise;
+        const double relative = std::isnan(*given) ? 0.0 : std::trunc(*given);
+        return relative < 0 ? std::max(size + relative, 0.0) : std::min(relative, size);
+    };
+    const double from = bound(start, 0.0);
+    const double to = std::max(bound(end, size), from);
+    return js::Array<T>(values.begin() + static_cast<std::ptrdiff_t>(from),
+                        values.begin() + static_cast<std::ptrdiff_t>(to));
+}
+
+/** `values.indexOf(value)` of a native array (strict equality: NaN is never found). */
+template <typename T> double native_index_of(const js::Array<T>& values, const T& value) {
+    for (std::size_t index = 0; index < values.size(); ++index)
+        if (values[index] == value)
+            return static_cast<double>(index);
+    return -1.0;
+}
+
+// The callback methods of a native array: `callback(element, index)` over
+// the length the call starts with, each element copied before the call (a
+// callback may grow the array).
+template <typename T, typename F> void native_for_each(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = values[index];
+        callback(element, static_cast<double>(index));
+    }
+}
+template <typename T, typename F> bool native_some(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            return true;
+    }
+    return false;
+}
+template <typename T, typename F> bool native_every(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = values[index];
+        if (!callback(element, static_cast<double>(index)))
+            return false;
+    }
+    return true;
+}
+template <typename T, typename F> double native_find_index(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            return static_cast<double>(index);
+    }
+    return -1.0;
+}
+template <typename T, typename F> T native_find(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            return element;
+    }
+    return T();
+}
+template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
+    js::Array<T> kept;
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            kept.push_back(std::move(element));
+    }
+    return kept;
+}
+template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
+    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>> mapped;
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        const T element = values[index];
+        mapped.push_back(callback(element, static_cast<double>(index)));
+    }
+    return mapped;
+}
+
+/** `Array.from({ length }, callback)`: the callback's result for each index. */
+template <typename F> auto native_from_length(double length, F&& callback) {
+    js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const Value&, double>>> made;
+    const auto size = js::array_from_length(length);
+    const Value none;
+    for (std::size_t index = 0; index < size; ++index)
+        made.push_back(callback(none, static_cast<double>(index)));
+    return made;
+}
+
+/** A native primitive array's `values[index]` as a value: undefined out of range. */
+template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& values, double index) {
+    return js::array_has_index(values, index) ? box(T(values[js::array_index(index)])) : Value();
+}
+
+/** A native map's `map.get(key)`: none (NaN as a number) where absent. */
+template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, const K& key) {
+    const auto found = map.get(key);
+    // A reference's lookup is the reference, none where absent.
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>) {
+        return found;
+    } else {
+        if (found.has_value())
+            return *found;
+        if constexpr (std::is_same_v<V, double>)
+            return std::numeric_limits<double>::quiet_NaN();
+        else
+            return V();
+    }
+}
+
+/** A native map's `map.get(key)` as a value: undefined where absent. */
+template <typename K, typename V> Value native_map_value(const js::Map<K, V>& map, const K& key) {
+    const auto found = map.get(key);
+    return found.has_value() ? box(V(*found)) : Value();
+}
+
+/** A native map's `map.set(key, value)`: the map. */
+template <typename K, typename V>
+js::Map<K, V> native_map_set(js::Map<K, V> map, const K& key, V value) {
+    map.set(key, std::move(value));
+    return map;
+}
+
+/** A native number array's `values[index]` as `number_or_nan` reads it. */
+[[nodiscard]] inline double native_number_or_nan(const js::Array<double>& values, double index) {
+    return js::array_has_index(values, index) ? values[js::array_index(index)]
+                                              : std::numeric_limits<double>::quiet_NaN();
+}
+
+/**
+ * A native struct array's `values[index]`: a reference to none out of
+ * range (undefined).
+ */
+template <typename T>
+[[nodiscard]] js::Ref<T> native_element_or_none(const js::Array<js::Ref<T>>& values, double index) {
+    return js::array_has_index(values, index) ? values[js::array_index(index)] : js::Ref<T>();
+}
+
+/**
+ * `native_element_or_none` read in place, for a read its expression
+ * consumes at once (a field of the element): no reference count moves.
+ */
+template <typename T>
+[[nodiscard]] const js::Ref<T>& native_element_in(const js::Array<js::Ref<T>>& values,
+                                                  double index) {
+    static const js::Ref<T> none;
+    return js::array_has_index(values, index) ? values[js::array_index(index)] : none;
 }
 
 /** `object[index]` as `number_or_nan` reads it: a typed array's element without a value between. */
@@ -3450,6 +3673,58 @@ template <typename T>
     for (std::size_t index = 0; index < values.size(); ++index)
         js::typed_array_write(numbers, static_cast<double>(index), to_number(values[index]));
     return detail::make_typed_object(cls, std::move(numbers));
+}
+
+/** `new Uint8Array(length)` held natively. */
+template <typename T> [[nodiscard]] js::TypedArray<T> native_typed_of_length(double count) {
+    const auto size = js::to_index(count);
+    if (!size)
+        throw js::NamedError("RangeError",
+                             "Invalid typed array length: " + js::number_to_string(count));
+    return js::TypedArray<T>(*size);
+}
+
+/** `new Float32Array(numbers)` of a native number array, held natively. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_from(const js::Array<double>& values) {
+    js::TypedArray<T> numbers(values.size());
+    for (std::size_t index = 0; index < values.size(); ++index)
+        js::typed_array_write(numbers, static_cast<double>(index), values[index]);
+    return numbers;
+}
+
+/** `values.fill(value)` of a native typed array: the array. */
+template <typename T> js::TypedArray<T> native_typed_fill(js::TypedArray<T> values, double value) {
+    if (values.empty())
+        return values;
+    // The value converted once (the first store), then copied.
+    js::typed_array_write(values, 0.0, value);
+    std::fill(values.begin() + 1, values.end(), values.load(0));
+    return values;
+}
+
+/** A native typed array's `values[index]` as a value: undefined out of range. */
+template <typename T>
+[[nodiscard]] Value native_element(const js::TypedArray<T>& values, double index) {
+    return js::array_has_index(values, index)
+               ? Value(static_cast<double>(values.load(js::array_index(index))))
+               : Value();
+}
+
+/** A native typed array's `values[index]` as `number_or_nan` reads it. */
+template <typename T>
+[[nodiscard]] double native_number_or_nan(const js::TypedArray<T>& values, double index) {
+    return js::array_has_index(values, index)
+               ? static_cast<double>(values.load(js::array_index(index)))
+               : std::numeric_limits<double>::quiet_NaN();
+}
+
+/** `new Float32Array(numbers)` of a native number array: its elements, each stored. */
+template <typename T> [[nodiscard]] Value make_typed_from(const js::Array<double>& values) {
+    js::TypedArray<T> numbers(values.size());
+    for (std::size_t index = 0; index < values.size(); ++index)
+        js::typed_array_write(numbers, static_cast<double>(index), values[index]);
+    return detail::make_typed_object(detail::TypedClass<T>::table, std::move(numbers));
 }
 
 /** `Float32Array.of(...values)`. */

@@ -6277,7 +6277,7 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     // One bake per row, chosen by the row's operation; no solid reaches the run.
     assert.match(
         cpp,
-        /bbl::ir::(?:get|field)\(\w+, (?:shape_\d+\(\), \d+, )?"op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) return bbl::ir::engine_array\(/,
+        /\w+->f\d+_op == std::string\("subtract"\)\) return bbl::ir::engine_array\(/,
     );
     assert.match(cpp, /"csg-subtract/);
     assert.match(cpp, /"csg-union/);
@@ -6431,7 +6431,7 @@ main().catch(console.error);
     );
 });
 
-test("passes an engine object to a defaulted parameter of a function value, or its default", (t) => {
+test("passes an engine object to a defaulted parameter of a local closure, or its default", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
 import type { PbrMaterialProps } from "babylon-lite";
@@ -6462,10 +6462,15 @@ main().catch(console.error);
 `,
         { fileName: "defaulted-material.ts" },
     );
-    // The thunk converts a given argument as an undefaulted one, undefined taking the default.
+    // The closure called directly: a missing argument takes the default.
+    assert.match(cpp, /f\d+_box\([^;]*\(-1\.0\), std::nullopt\)/);
     assert.match(
         cpp,
-        /bbl::ir::present<bbl::MaterialHandle>\(bbl::ir::argument\(arguments, 1\), \[&\]\(const bbl::ir::Value& given\) \{ return bbl::ir::unbox_engine<bbl::MaterialHandle>\(given, /,
+        /f\d+_box\([^;]*, std::optional<bbl::MaterialHandle>\(l\d+_blue\)\)/,
+    );
+    assert.match(
+        cpp,
+        /l\d+_mat_in\.has_value\(\) \? bbl::js::take_temporary\(\*l\d+_mat_in\) : bbl::MaterialHandle\(l\d+_white->ref\("white"\)\)/,
     );
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
@@ -7102,7 +7107,7 @@ void main();
     // The colour read again off the array, then the mark.
     assert.match(
         cpp,
-        /\.emissive_factor = bbl::Color3\{[^;]*bbl::ir::(?:get|field)\(self, (?:class_shape_\d+\(\), \d+, )?"emissive"[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+        /\.emissive_factor = bbl::Color3\{[^;]*self->f\d+_emissive[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
     );
     buildIrNative(t, "material-array-mark", cpp, manifest.features);
     // A mark the array is not read at refuses.
@@ -11206,10 +11211,7 @@ main().catch(console.error);
     );
     // The field's definition stores undefined, its value: never unboxed as
     // the scene the field declares, which would throw.
-    assert.match(
-        cpp,
-        /-> bbl::ir::Value \{ const bbl::ir::Value& t\d+ = self; auto (t\d+) = bbl::ir::Value\(\); bbl::ir::set(?:_field)?\([^;]*"scene", \1, [^;]*\); return \1; \}/,
-    );
+    assert.match(cpp, /self->f\d+_scene = bbl::ir::Value\(\)/);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/getter-scene-field");
@@ -13071,7 +13073,7 @@ main().catch(console.error);
     assert.deepEqual(created, ["input", "span", "label"]);
 });
 
-test("calls a program class's method body where the site's cache finds that method, and a local closure's definition directly", () => {
+test("calls a native class's method body directly on its instance, and a local closure's definition directly", () => {
     const { cpp } = compileIrSource(
         `class Grid {
     private readonly cells = new Uint8Array(16);
@@ -13089,16 +13091,12 @@ console.log(new Grid().sum());
 `,
         { fileName: "direct-calls.ts" },
     );
-    // The method's typed body where the cache finds it, its result as the
-    // body holds it, else the boxed call converted to it.
+    // The method's typed body, called on the struct the instance is.
     assert.match(
         cpp,
-        /bbl::ir::calls_method\(object, "at", cache_\d+, &(f\d+_Grid_at)_thunk\)\) return \1\(object, /,
+        /return f\d+_Grid_at\(l\d+_this->ref\("this"\), l\d+_x, l\d+_y\);/,
     );
-    assert.match(
-        cpp,
-        /return bbl::ir::unbox<double>\(bbl::ir::call_method\(object, "at", cache_\d+, /,
-    );
+    assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     // The closure's definition, its captured receiver passed.
     assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);
     assert.doesNotMatch(cpp, /bbl::ir::call\(l\d+_read/);
@@ -15868,7 +15866,7 @@ await startEngine(engine);
     // One creation per row, selected by the row's name at run time.
     assert.ok(
         selected.includes(
-            '(bbl::ir::field(l3_row, shape_0(), 0, "name", cache_0) == bbl::ir::box(std::string("plain"))) ? bbl::create_pbr_material(',
+            '((l3_row->f0_name == std::string("plain")) ? bbl::create_pbr_material(',
         ),
         selected,
     );

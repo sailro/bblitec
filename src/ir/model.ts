@@ -744,7 +744,47 @@ export type IrRepresentation =
           readonly resource: ResourceKind;
           readonly absent: "none" | "null" | "undefined" | "both";
       }
+    /**
+     * An object literal storage holds natively (plan step 4): a struct of
+     * its group's fields (`IrStorage.nativeStructs`), by reference; null
+     * where it may be absent (one absent kind).
+     */
+    | {
+          readonly kind: "struct";
+          readonly id: number;
+          readonly absent: "none" | "null" | "undefined";
+      }
+    /** An array storage holds natively: a typed array of its elements. */
+    | {
+          readonly kind: "typed-array";
+          readonly id: number;
+          readonly element: IrRepresentation;
+      }
+    /** A typed array storage holds natively, of C++ elements `type`. */
+    | {
+          readonly kind: "typed-numbers";
+          readonly id: number;
+          readonly type: string;
+      }
+    /** A `Map` storage holds natively: its keys' and values' kinds. */
+    | {
+          readonly kind: "typed-map";
+          readonly id: number;
+          readonly key: IrRepresentation;
+          readonly value: IrRepresentation;
+      }
     | { readonly kind: "dynamic" };
+
+/** A native struct: its fields, each held as its representation says. */
+export interface IrNativeStruct {
+    readonly id: number;
+    /** What a reference to none is: the one absent value its places may hold. */
+    readonly absent: "none" | "null" | "undefined";
+    readonly fields: readonly {
+        readonly name: string;
+        readonly representation: IrRepresentation;
+    }[];
+}
 
 /**
  * A value whose storage the analysis decides. A function stands for itself
@@ -774,6 +814,12 @@ export interface IrStorage {
      * condition, a local only such places read).
      */
     lenient(value: IrExpression): boolean;
+    /** How a class's instances are held: a native struct, or dynamically. */
+    instances(cls: IrClass): IrRepresentation;
+    /** Whether every read of a local holding a closure calls it directly (`localClosure`): it holds no value. */
+    calledOnly(local: IrLocal): boolean;
+    /** The native structs storage holds object literals in, in id order (`struct` representations). */
+    nativeStructs(): readonly IrNativeStruct[];
     /**
      * The slot of a property read or store's field where one layout, never
      * reshaped, reaches its object (`property` and `place` reads): emission
