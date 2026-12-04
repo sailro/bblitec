@@ -3424,10 +3424,13 @@ class ProgramEmitter {
     }
 
     /**
-     * Whether a parameter takes its dynamic or closure argument by reference: nothing
-     * reassigns or captures it, and its function returns before its caller
-     * goes on (no coroutine keeps it). A caller passes such a parameter a
-     * copy of storage the call could change (`referenceArgument`).
+     * Whether a parameter takes its argument by reference (a dynamic value,
+     * a string, a native struct or closure; a native container's elements
+     * are written through a handle of its own): nothing reassigns or
+     * captures it, and its
+     * function returns before its caller goes on (no coroutine keeps it).
+     * A caller passes such a parameter a copy of storage the call could
+     * change (`referenceArgument`).
      */
     private referenceParameter(parameter: IrParameter): boolean {
         const local = parameter.local;
@@ -3439,13 +3442,17 @@ class ProgramEmitter {
             !local.function.async &&
             !local.function.generator &&
             (this.localHeld(local) === "value" ||
+                this.localHeld(local) === "string" ||
+                structOf(this.localHeld(local)) !== undefined ||
                 closureOf(this.localHeld(local)) !== undefined)
         );
     }
 
     /**
      * An argument for a reference parameter: a read of a global or a cell,
-     * which the call could store over, copied.
+     * which the call could store over, copied; and a string's, a struct's
+     * or a closure's other than a local's read (a field the call could
+     * store over), copied, which a temporary's is for free.
      */
     private referenceArgument(
         operand: Operand,
@@ -3453,7 +3460,8 @@ class ProgramEmitter {
         kind: Held,
     ): string {
         const local = operand.local;
-        return local && (this.globals.has(local) || this.celled(local))
+        return (local && (this.globals.has(local) || this.celled(local))) ||
+            (!local && kind !== "value")
             ? `${this.heldType(kind)}(${cpp})`
             : cpp;
     }
