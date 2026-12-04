@@ -99,8 +99,6 @@ export const textTransformSetCpp = (
         args,
     );
 
-
-
 /** A text data's laid-out `width` or `height`, which the pin's layout settled. */
 export function textDataExtentCpp(
     owner: string,
@@ -113,4 +111,3 @@ export function textDataExtentCpp(
 export function textDataRunsCpp(owner: string): string {
     return `(${owner})->runs`;
 }
-

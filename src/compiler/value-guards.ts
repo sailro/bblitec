@@ -82,7 +82,6 @@ export function writeGuardRejects(
     return false;
 }
 
-
 /** The key a slot access names: a property's name, a literal key, or the symbol of a key variable. */
 function slotKey(
     checker: ts.TypeChecker,

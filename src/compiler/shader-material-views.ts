@@ -40,25 +40,3 @@ export interface ShaderMaterialView {
      */
     readonly runtimeSource?: true;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

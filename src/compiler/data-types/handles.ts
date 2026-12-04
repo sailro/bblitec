@@ -141,9 +141,6 @@ export function handleCppType(kind: HandleKind): string {
     return handleCppTypes[kind];
 }
 
-
-
-
 /** The DOM library interfaces whose values are platform objects, each held as its handle. */
 export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
     ["OffscreenCanvas", "offscreen-canvas"],
@@ -152,8 +149,6 @@ export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
     ["MessagePort", "message-port"],
     ["MessageChannel", "message-channel"],
 ]);
-
-
 
 /**
  * Resource values outside the data model whose native value has exactly one
@@ -271,7 +266,6 @@ export type ResourceKind = keyof typeof resourceValues;
 function isResourceKind(kind: string): kind is ResourceKind {
     return Object.hasOwn(resourceValues, kind);
 }
-
 
 /** An engine object a value holds natively: a handle or a resource value. */
 export type EngineObjectKind = HandleKind | ResourceKind;

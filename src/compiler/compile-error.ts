@@ -49,5 +49,3 @@ export function refusalClass(message: string): string {
         .replace(/\([^()]*\)/g, "(…)")
         .replace(/\b\d+(?:\.\d+)?\b/g, "N");
 }
-
-

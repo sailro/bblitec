@@ -68,7 +68,6 @@ export function pngDimensions(
     };
 }
 
-
 function readUncached(source: string): Uint8Array {
     const inline = parseDataUrl(source);
     if (inline) return inline.bytes;

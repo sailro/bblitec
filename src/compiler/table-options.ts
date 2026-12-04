@@ -45,5 +45,3 @@ export function tableEntryOr(
                   : option.refusal(key),
           );
 }
-
-

@@ -18,25 +18,3 @@ export type DynamicBindingStorage =
     | { elements: DataType }
     | { callable: NativeRecordStorageDemand }
     | { nativeType: ts.Type; node: ts.Expression };
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

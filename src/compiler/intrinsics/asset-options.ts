@@ -1,5 +1,3 @@
-
-
 /** `loadHdrEnvironment`'s options; its skybox's size and position as C++ where given. */
 export interface HdrEnvironmentLoadOptions {
     readonly faceSize: number;
@@ -42,7 +40,6 @@ export const DDS_ENVIRONMENT_OPTION_NAMES: readonly string[] = [
     "skipGround",
 ];
 
-
 /**
  * `addDdsEnvironmentBackground`'s own options.
  *
@@ -61,6 +58,3 @@ export const DDS_ENVIRONMENT_BACKGROUND_OPTIONS = {
     /** The pin's own default, which every `loadEnvironment` background carries too. */
     enableNoise: true,
 } as const;
-
-
-

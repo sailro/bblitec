@@ -128,7 +128,6 @@ function remembered(
     return known;
 }
 
-
 /**
  * Whether a reaction `call` registers may run its callbacks at once:
  * they and what JavaScript runs before them touch disjoint state.
@@ -158,8 +157,6 @@ export function reactionOrderIsUnobservable(
         );
     });
 }
-
-
 
 /** A binding no code can assign: a `const`, a function, class, enum or import. */
 function isImmutableBinding(declaration: ts.Declaration): boolean {

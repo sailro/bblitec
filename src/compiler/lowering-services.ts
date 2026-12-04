@@ -1,6 +1,10 @@
 import type ts from "typescript";
 import type { CompileError } from "./compile-error.js";
-import type { DataIterationElement, DataType, TypedArrayKind } from "./data-types.js";
+import type {
+    DataIterationElement,
+    DataType,
+    TypedArrayKind,
+} from "./data-types.js";
 import type { CompilerSymbols } from "./symbols.js";
 import type { CallbackInvocationOptions } from "./user-functions.js";
 import type {
@@ -35,7 +39,6 @@ import type {
     ExecutedResult,
     ExecutedTarget,
 } from "./executed-application-function.js";
-
 
 /**
  * Entry-lifetime storage (`LoweringServices.entryStorage`): its binding,
@@ -92,7 +95,6 @@ export interface LoweringStatement {
      */
     readonly hoistsForward: boolean;
 }
-
 
 /** Execution facts for one native function body. */
 export interface NativeFunctionBodyOptions {

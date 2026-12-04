@@ -1,8 +1,3 @@
-
-
-
-
-
 /**
  * The default-library Error constructors a scene throws, holds and
  * catches. Owned exception pointers preserve identity, names and represented
@@ -18,10 +13,3 @@ export const ERROR_CONSTRUCTORS: ReadonlySet<string> = new Set([
     "URIError",
     "AggregateError",
 ]);
-
-
-
-
-
-
-

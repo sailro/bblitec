@@ -278,8 +278,6 @@ export function svgCreationFeatures(tag: string): readonly Feature[] {
         : ["ui:inline-svg"];
 }
 
-
-
 /** What spelling an authored element tree reads of its pipeline. */
 export interface AuthoredMarkupSpelling<
     Element extends { readonly cpp: string },

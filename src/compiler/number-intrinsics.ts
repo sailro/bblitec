@@ -48,7 +48,6 @@ export function numberPredicateCpp(name: string): string | undefined {
     return predicates.get(name)?.cpp;
 }
 
-
 /** A Number formatting method a generation-time string folds. */
 export type NumberFormat = "toFixed" | "toPrecision" | "toExponential";
 
@@ -82,4 +81,3 @@ export function foldNumberFormat(
         ? value[format](digits)
         : undefined;
 }
-

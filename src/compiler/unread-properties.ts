@@ -58,7 +58,6 @@ export function propertyNeverObserved(
     return unobserved(program, checker, name, false);
 }
 
-
 function unobserved(
     program: ts.Program,
     checker: ts.TypeChecker,
@@ -192,4 +191,3 @@ function observePropertyNames(
         answers: { observed: new Map(), read: new Map() },
     };
 }
-

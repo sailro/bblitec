@@ -14,7 +14,10 @@ import type {
     GeometryTextureTypeName,
     Value,
 } from "../types.js";
-import { type DecidedTask, type TaskDescriptor } from "./post-process-options.js";
+import {
+    type DecidedTask,
+    type TaskDescriptor,
+} from "./post-process-options.js";
 
 const GEOMETRY_TASK_OPTIONS = [
     "name",
@@ -243,7 +246,6 @@ export function decideGeometryRendererTask(
             `${clearColorSite ? spellings.color4("targetTextureClearColor") : "bbl::Color4{}"}, {}}`,
     };
 }
-
 
 /** A render texture a task publishes: its spelling over the task's handle, and what a slot it fills checks. */
 export interface TaskTexture {

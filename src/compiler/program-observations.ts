@@ -293,11 +293,7 @@ const FOREIGN_PROTOTYPE_STATICS = new Set([
 const MATCH_RESULTS = new Set(["RegExpMatchArray", "RegExpExecArray"]);
 
 /** The array methods that compare their argument with elements by identity. */
-const IDENTITY_SEARCHES = new Set([
-    "includes",
-    "indexOf",
-    "lastIndexOf",
-]);
+const IDENTITY_SEARCHES = new Set(["includes", "indexOf", "lastIndexOf"]);
 const ENUMERATING_STATICS = new Set([
     "keys",
     "values",

@@ -219,9 +219,6 @@ export function parseUiSelectorSequence(
     return steps.length ? steps : undefined;
 }
 
-
-
-
 /** The id a selector names when it is one ID selector (`"#id"`). */
 export function uiSelectorId(selector: string): string | undefined {
     const steps = parseUiSelectorSequence(selector);

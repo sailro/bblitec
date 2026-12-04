@@ -1,4 +1,3 @@
-
 import type { LoweringServices } from "./lowering-services.js";
 import type { CompilerSymbols } from "./symbols.js";
 import type { ResolvedCompileOptions } from "./types.js";
@@ -9,10 +8,14 @@ import type { ResolvedCompileOptions } from "./types.js";
 import ts from "typescript";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import { argumentAt, stringLiteralText } from "./syntax.js";
-import { namedMember, libraryStaticMember, isLibraryStatic, constInitializerOf } from "./symbols.js";
+import {
+    namedMember,
+    libraryStaticMember,
+    isLibraryStatic,
+    constInitializerOf,
+} from "./symbols.js";
 import { documentLookupId } from "../ui-selector.js";
 import { HOST_PRIMARY_CANVAS_ID } from "../host-primary-canvas.js";
-
 
 /**
  * Each program's primary canvas ids, keyed by its entry: a fact of the
@@ -154,7 +157,6 @@ function hasImplicitCanvasHost(context: PrimaryCanvasContext): boolean {
     return context.options.hostPage === undefined;
 }
 
-
 /**
  * The engine canvases a window application's main creates in its window
  * document before the entry runs: the engine canvas ids no host element
@@ -265,10 +267,3 @@ export function constInitializer(
     const initializer = constInitializerOf(context.checker, identifier);
     return initializer && context.unwrap(initializer);
 }
-
-
-
-
-
-
-

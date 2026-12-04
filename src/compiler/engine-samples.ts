@@ -8,4 +8,3 @@ export function knownEngineSampleCount(
         ? undefined
         : (value.msaaSamples ?? 4);
 }
-

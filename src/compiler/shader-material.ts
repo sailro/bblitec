@@ -20,7 +20,10 @@ import {
     shaderUniformValueLayout,
     typeComponents,
 } from "../shader-material-programs.js";
-import { type StaticBooleanContext, type ObjectValidationContext } from "./option-helpers.js";
+import {
+    type StaticBooleanContext,
+    type ObjectValidationContext,
+} from "./option-helpers.js";
 import type {
     CompiledShaderDefine,
     CompiledShaderProgram,
@@ -56,9 +59,28 @@ export interface ShaderMaterialContext
         StaticBooleanContext,
         Pick<
             LoweringServices,
-            "checker" | "sceneManifest" | "expectObjectLiteral" | "expectStaticArrayLiteral" | "staticListItems" | "resolveStaticLiteral" | "objectProperty" | "compileValue" | "compileNumber" | "compileStaticString" | "castNumber" | "compileShaderSource" | "compileStringLiteral" | "symbols" | "emit" | "emitDiscardedValue" | "probeEmission" | "program" | "evaluationOrder" | "unwrap" | "fail"
+            | "checker"
+            | "sceneManifest"
+            | "expectObjectLiteral"
+            | "expectStaticArrayLiteral"
+            | "staticListItems"
+            | "resolveStaticLiteral"
+            | "objectProperty"
+            | "compileValue"
+            | "compileNumber"
+            | "compileStaticString"
+            | "castNumber"
+            | "compileShaderSource"
+            | "compileStringLiteral"
+            | "symbols"
+            | "emit"
+            | "emitDiscardedValue"
+            | "probeEmission"
+            | "program"
+            | "evaluationOrder"
+            | "unwrap"
+            | "fail"
         > {}
-
 
 /** Constructor checks apply even when no draw compiles the material's stages. */
 export function validateShaderAttributes(
@@ -103,9 +125,6 @@ export function validateShaderAttributes(
         fail("Shader attributes must include 'position'.");
 }
 
-
-
-
 /** A sampler declaration's `sampleType`, one the reached shader pipelines bind. */
 export function shaderSamplerSampleType(
     candidate: string,
@@ -140,7 +159,6 @@ export function checkShaderSamplerCount(
             `Reached shader materials declare at most ${MAX_SHADER_SAMPLERS} samplers; this one declares ${count}.`,
         );
 }
-
 
 /**
  * Each external texture binds a texture/sampler pair after the samplers',
@@ -185,7 +203,6 @@ export function reserveSamplerPair(
     }
 }
 
-
 /**
  * A storage-buffer declaration of a shader material, `{ name, type }`:
  * its name a WGSL identifier no other generated one takes (`used`, which
@@ -228,7 +245,6 @@ export function checkShaderStorageBufferCount(
         );
 }
 
-
 /** A define's name: a WGSL identifier, unique among the generated names. */
 export function reserveShaderDefine(
     name: string,
@@ -255,7 +271,6 @@ export function sortShaderDefines(
 ): CompiledShaderDefine[] {
     return defines.sort((left, right) => left.name.localeCompare(right.name));
 }
-
 
 /**
  * A typed `uniforms` entry's signature, and the lane count a default
@@ -439,7 +454,6 @@ export function reachFoldedShaderProgram(
     return reachShaderProgram(context, program);
 }
 
-
 /**
  * The slot a uniform name generation knows writes in a shader variant's
  * value layout, the entry compiler's and the IR's engine reach alike: the
@@ -482,7 +496,6 @@ export interface ShaderUniformSlot {
     readonly type: string;
 }
 
-
 /** The sampler slot `name` is in the program of a shader `variant` (`resolveShaderTextureSlot`). */
 export function shaderTextureSlot(
     sceneManifest: Pick<SceneManifestRecorder, "reachedShaderProgram">,
@@ -497,7 +510,6 @@ export function shaderTextureSlot(
         fail(`Shader variant '${program.name}' declares no sampler '${name}'.`);
     return slot;
 }
-
 
 /**
  * The slot of external texture `name` in shader variant `variant`: its
@@ -521,12 +533,6 @@ export function shaderExternalTextureSlot(
         );
     return slot;
 }
-
-
-
-
-
-
 
 /**
  * The instance lanes a program's own vertex source reads. The pin appends

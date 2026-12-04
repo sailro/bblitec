@@ -53,8 +53,6 @@ export const tripleOptions = ["mainColor", "lineColor", "gridOffset"] as const;
 export const GRID_MATERIAL_OPTIONS_REFUSAL =
     "Grid material options fold at generation: name, colors, spacing, offset, line frequency and visibility, opacity, antialiasing, premultiplication, max-line composition, visibility and culling, each static; an opacity texture is not supported.";
 
-
-
 function member(value: unknown, key: string): unknown {
     return typeof value === "object" && value !== null
         ? Reflect.get(value, key)
@@ -177,7 +175,6 @@ function foldGridMaterial(options: Record<string, unknown>): {
         uniforms,
     };
 }
-
 
 /** The grid a `createGridMaterial` call built from its options, each one generation knows (`reachGridMaterial`). */
 export function reachFoldedGridMaterial(

@@ -29,7 +29,6 @@ import {
 } from "./type-facts.js";
 import { TYPED_ARRAY_KINDS } from "./data-types/typed-arrays.js";
 
-
 /**
  * {@link literalHeldValues} with the key path each sits at below the
  * literal: a property under its key, an element under {@link ANY_KEY}.
@@ -64,7 +63,6 @@ export function literalHeldValuesAt(
         ...literalHeldValuesAt(held.value, held.path),
     ]);
 }
-
 
 /**
  * Whether `new` builds an object that may keep its arguments for its
@@ -166,8 +164,6 @@ export function valueDestination(
         held ||= use.held;
     }
 }
-
-
 
 /** Typed-array and view constructors: a view of a buffer, a copy of anything else. */
 const BINARY_VIEWS: ReadonlySet<string> = new Set([

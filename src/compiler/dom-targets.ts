@@ -1,13 +1,5 @@
 import { stringLiteral } from "../cpp-literals.js";
 
-
-
-
-
-
-
-
-
 /** What an element interface's `instanceof` tests on a native DOM target. */
 type ElementInterfaceTest =
     | { readonly kind: "tag"; readonly tag: string }
@@ -94,9 +86,6 @@ export function elementInterfaceTag(name: string): string | undefined {
         : undefined;
 }
 
-
-
-
 /** An element interface's test on a native DOM target (`bbl::DomEventTargetValue`), as both pipelines spell it. */
 function elementInterfaceTestCpp(
     test: ElementInterfaceTest,
@@ -127,4 +116,3 @@ export function domInstanceOfCpp(
         ? elementInterfaceTestCpp(entry.test, target)
         : undefined;
 }
-

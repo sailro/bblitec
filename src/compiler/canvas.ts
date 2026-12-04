@@ -1,4 +1,3 @@
-
 import { parseMediaQuery } from "../media-query.js";
 
 /** The globals natively a function whatever the realm (`typeof Worker`). */
@@ -8,10 +7,6 @@ export const NATIVE_FUNCTION_GLOBALS: ReadonlySet<string> = new Set(["Worker"]);
 export const CANVAS_FUNCTION_MEMBERS: ReadonlySet<string> = new Set([
     "transferControlToOffscreen",
 ]);
-
-
-
-
 
 /**
  * `matchMedia(query)` and its result's reads, as both pipelines spell
@@ -26,7 +21,6 @@ export const MEDIA_QUERY = {
     create: (query: string): string => `bbl::pal::create_media_query(${query})`,
     read: (owner: string, name: string): string => `(${owner})->${name}()`,
 } as const;
-
 
 /**
  * A canvas size read, and which of the engine's two dimensions answers it.
@@ -74,7 +68,6 @@ export function windowViewportAxis(
           : undefined;
 }
 
-
 /**
  * The window's size along `axis`, as both pipelines read it: the Window
  * host's viewport in an application realm (no `engine`), else the engine's
@@ -88,9 +81,6 @@ export function windowViewportSizeCpp(
         ? `bbl::pal::window_viewport_size().${axis}`
         : canvasSizeCpp(engine, { axis, client: false });
 }
-
-
-
 
 /** An OffscreenCanvas's `width` or `height` store, in both pipelines. */
 export function offscreenCanvasSizeStoreCpp(

@@ -2,7 +2,6 @@ import type { LoweringServices } from "../lowering-services.js";
 
 import { type Value } from "../types.js";
 
-
 export const HIERARCHY_POOL_ROOT_REFUSAL =
     "createHierarchyInstancePool currently lowers a cloned imported glTF root hierarchy.";
 

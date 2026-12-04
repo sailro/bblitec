@@ -250,7 +250,6 @@ export type ValueMetadataPayloads = {
 
 export type ValueMetadataKey = keyof ValueMetadataPayloads["data"];
 
-
 export function metadataFieldsForKind(
     kind: ValueKind,
 ): readonly ValueMetadataKey[] {

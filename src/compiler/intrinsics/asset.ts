@@ -330,7 +330,6 @@ export function environmentLoad(
     };
 }
 
-
 /** Why a scene's splat fragment refuses where a field is not a string generation knows. */
 export const SPLAT_FRAGMENT_STRINGS =
     "Splat fragments require generation-known strings.";
@@ -590,8 +589,6 @@ export function generatedGltfExternalRefusal(external: string): string {
         "it must be a GLB or use data: URIs."
     );
 }
-
-
 
 /**
  * `loadSkybox`'s six faces, `<base><suffix><extension>` in the pinned

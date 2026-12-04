@@ -1,33 +1,19 @@
 // Handle collections carry engine identity, generation-known members and asset traversal contracts.
 import { writable } from "./emission-transaction.js";
 import ts from "typescript";
+import { resolveFunctionDeclaration } from "./user-functions.js";
+import { isLibraryStatic } from "./symbols.js";
 import {
-    resolveFunctionDeclaration,
-} from "./user-functions.js";
-import {
-    isLibraryStatic,
-} from "./symbols.js";
-import { argumentAt, unwrapExpression as unwrapWalkExpression, equalityOperator, functionKind, isSuspensionPoint, variableKind } from "./syntax.js";
-import type {
-    CompileAsset,
-} from "./types.js";
+    argumentAt,
+    unwrapExpression as unwrapWalkExpression,
+    equalityOperator,
+    functionKind,
+    isSuspensionPoint,
+    variableKind,
+} from "./syntax.js";
+import type { CompileAsset } from "./types.js";
 
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /** A loop body's statements, whether or not it was written as a block. */
 function walkBodyStatements(
@@ -90,9 +76,6 @@ function singleExpressionStatement(
 ): ts.Expression | undefined {
     return singleStatement(statement, ts.isExpressionStatement)?.expression;
 }
-
-
-
 
 /**
  * Proves the exact Scene 12 hierarchy visitor that flattening preserves:

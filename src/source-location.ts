@@ -36,7 +36,6 @@ export function sourceLocation(node: ts.Node): SourceLocation {
     };
 }
 
-
 let kindNames: Map<number, string> | undefined;
 
 /**
@@ -60,4 +59,3 @@ export function syntaxKindName(kind: ts.SyntaxKind): string {
     }
     return kindNames.get(kind) ?? String(kind);
 }
-

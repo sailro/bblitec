@@ -133,11 +133,6 @@ export const BUFFER_VIEW_KINDS: ReadonlyMap<
     ["DataView", "dataview"],
 ]);
 
-
-
-
-
-
 export function typedArrayStem(kind: TypedArrayKind): string {
     return TYPED_ARRAYS[kind].stem;
 }
@@ -152,7 +147,6 @@ export function typedArrayElement(
 ): Pick<TypedArrayRecord, "elementCppType" | "storeLiteral"> {
     return TYPED_ARRAYS[kind];
 }
-
 
 /**
  * The shortest `float` literal that a C++ compiler reads back as exactly

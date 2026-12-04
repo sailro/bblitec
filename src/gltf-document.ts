@@ -63,7 +63,6 @@ export function instantiatedPrimitiveRecords(
     });
 }
 
-
 /**
  * Whether one primitive is a Gaussian-splat primitive, by the pin's own
  * test.

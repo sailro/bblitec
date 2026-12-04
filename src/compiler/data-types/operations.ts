@@ -1,19 +1,14 @@
 import { containerKinds } from "./containers.js";
-import type {
-    DataKindOperations,
-    StructFieldTypes,
-} from "./contracts.js";
+import type { DataKindOperations, StructFieldTypes } from "./contracts.js";
 import type { DataKind, DataType } from "./model.js";
 import { namedKinds } from "./named.js";
 import { scalarKinds } from "./scalars.js";
-
 
 const kinds: DataKindOperations = {
     ...scalarKinds,
     ...containerKinds,
     ...namedKinds,
 };
-
 
 export function dataTypeKey<K extends DataKind>(type: DataType<K>): string {
     return kinds[type.kind].key(type, dataTypeKey);
@@ -28,8 +23,6 @@ export function dataTypesEqual<K extends DataKind>(
         kinds[left.kind].equal(left, right, dataTypesEqual)
     );
 }
-
-
 
 /** The index of a union's one member of `kind`; -1 where it has none or several. */
 function soleMemberIndex(
@@ -86,20 +79,6 @@ export function functionArmIndex(
           )
         : -1;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /** Walk stored members, optionally including the types in a function signature. */
 export function containsDataKind(
@@ -164,7 +143,6 @@ function anyTraceCondition(
     return predicates.length ? predicates.join(" || ") : false;
 }
 
-
 /** The types a type holds: a struct's through `fields`, a callable's signature with `signatures`. */
 function dataTypeChildren<K extends DataKind>(
     type: DataType<K>,
@@ -173,4 +151,3 @@ function dataTypeChildren<K extends DataKind>(
 ): readonly DataType[] {
     return kinds[type.kind].children(type, fields, signatures);
 }
-

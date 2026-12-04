@@ -5,11 +5,6 @@ import { SPLAT_STREAM_LIBRARY } from "../lowering/splat-stream-library.js";
 import { pinnedRecordHandleKind } from "./data-types.js";
 import type { Feature } from "./types.js";
 
-
-
-
-
-
 /**
  * The lowered libraries a program calls, each with the feature its calls
  * reach and what a scene argument reaches (the library draws in the
@@ -31,10 +26,6 @@ export const LOWERED_LIBRARIES: readonly {
         sceneFeatures: ["renderer:scene"],
     },
 ];
-
-
-
-
 
 /** The lowered library record a handle kind names, with its library. */
 export function loweredRecordOfHandle(

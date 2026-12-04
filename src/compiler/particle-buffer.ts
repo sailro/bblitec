@@ -181,8 +181,6 @@ export function requireParticleBakeWritable(
     }
 }
 
-
-
 /**
  * A frozen system's native reads after the bake: its live count or
  * capacity, and one column's element (absent past the column). The entry

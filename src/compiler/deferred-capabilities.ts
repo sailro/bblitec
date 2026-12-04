@@ -1,4 +1,3 @@
-
 export interface DeferredCapabilitySite {
     id: string;
     origin: "dom" | "babylon" | "default-lib" | "css";
@@ -15,11 +14,3 @@ export interface DeferredCapabilitySite {
     realm: "window" | "worker" | "entry";
     timing: "throw" | "reject";
 }
-
-
-
-
-
-
-
-

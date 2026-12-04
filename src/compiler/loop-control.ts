@@ -23,7 +23,6 @@ import {
     findAnalysisNodeWithState,
 } from "./analysis-walk.js";
 
-
 interface LoopControlQuery {
     /** Count `break` (default true). */
     readonly breaks?: boolean;
@@ -116,5 +115,3 @@ export function firstReturn(
     }
     return undefined;
 }
-
-

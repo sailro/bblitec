@@ -42,7 +42,6 @@ export function sourceFileNodes(file: ts.SourceFile): readonly ts.Node[] {
     return nodes;
 }
 
-
 /** @unjournaled Parsed syntax is immutable: each file's identifiers by name, kept. */
 const fileIdentifiers = new WeakMap<
     ts.SourceFile,

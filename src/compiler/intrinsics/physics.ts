@@ -35,7 +35,6 @@ import { argumentAt } from "../syntax.js";
 import { unionMembers } from "../type-facts.js";
 import { SHAPE_PARAMETERS } from "../../physics-shape-parameters.js";
 
-
 /**
  * The shape types `createPrimitivePhysicsShapeHandle` answers for, by the
  * pinned `PhysicsShapeType` enumerator name. A `const enum` has no runtime
@@ -84,8 +83,6 @@ export const AGGREGATE_OPTIONS = [
 export const PHYSICS_AGGREGATE_OPTIONS_REFUSAL =
     "A physics aggregate option outside this prototype's reached " +
     `slice (${AGGREGATE_OPTIONS.join(", ")}).`;
-
-
 
 /**
  * The `PhysicsShapeType` member a shape is built as, by its pinned name:

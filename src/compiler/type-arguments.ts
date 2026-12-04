@@ -1,11 +1,6 @@
 import ts from "typescript";
-import {
-    isTypeReference,
-    callSignatures,
-    unionMembers,
-} from "./type-facts.js";
+import { isTypeReference, callSignatures, unionMembers } from "./type-facts.js";
 import { calledDeclaration } from "./symbols.js";
-
 
 /**
  * A function's type parameters: those it declares, else those of the generic
@@ -33,9 +28,6 @@ function typeParameterDeclarations(
         return node ? [node] : [];
     });
 }
-
-
-
 
 /**
  * The type parameters of `declaration` one call determines, each with the

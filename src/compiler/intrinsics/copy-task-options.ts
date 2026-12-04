@@ -8,7 +8,10 @@
 import ts from "typescript";
 import { stringLiteral } from "../../cpp-literals.js";
 import { knownCondition } from "../values/model.js";
-import { type TaskDescriptor, type TaskSpellings } from "./post-process-options.js";
+import {
+    type TaskDescriptor,
+    type TaskSpellings,
+} from "./post-process-options.js";
 
 const COPY_TASK_OPTIONS = [
     "name",
@@ -81,4 +84,3 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
         },
     };
 }
-

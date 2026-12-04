@@ -53,11 +53,6 @@ export function promiseReactionOf(
         : undefined;
 }
 
-
-
-
-
-
 /**
  * A call's promise, rejected instead with `refused` (a native
  * `std::optional<bbl::js::Error>`) when that holds an error; `otherwise`

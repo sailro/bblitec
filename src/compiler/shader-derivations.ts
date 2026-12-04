@@ -19,9 +19,7 @@ import {
     EmissionMap,
     EmissionSet,
 } from "./emission-transaction.js";
-import type {
-    LoweringServices,
-} from "./lowering-services.js";
+import type { LoweringServices } from "./lowering-services.js";
 import { sourceFilesWalk } from "./analysis-walk.js";
 import {
     isSuspensionPoint,
@@ -43,14 +41,6 @@ export type RecordFact =
     | { readonly partial: unknown }
     | "undefined"
     | "runtime";
-
-
-
-
-
-
-
-
 
 /** A record's own keys in order, with what each holds. */
 export type RecordFacts = ReadonlyMap<string, RecordFact>;
@@ -99,10 +89,26 @@ export type ShaderCreationLedger = readonly {
 
 export type ShaderDerivationContext = Pick<
     LoweringServices,
-    "captureEmittedLines" | "checker" | "compileValue" | "cppString" | "evaluationOrder" | "fail" | "hasStableNativeBinding" | "memberLiteral" | "objectProperties" | "objectProperty" | "probeEmission" | "program" | "propertyName" | "resolveStaticLiteral" | "sceneManifest" | "staticListItems" | "staticLiteralData" | "symbols" | "unwrap"
+    | "captureEmittedLines"
+    | "checker"
+    | "compileValue"
+    | "cppString"
+    | "evaluationOrder"
+    | "fail"
+    | "hasStableNativeBinding"
+    | "memberLiteral"
+    | "objectProperties"
+    | "objectProperty"
+    | "probeEmission"
+    | "program"
+    | "propertyName"
+    | "resolveStaticLiteral"
+    | "sceneManifest"
+    | "staticListItems"
+    | "staticLiteralData"
+    | "symbols"
+    | "unwrap"
 >;
-
-
 
 /**
  * Creation-owned side-table facts and recipe stores, by material and map.
@@ -481,14 +487,11 @@ const SHADER_MATERIAL_FIELDS: Readonly<Record<string, ShaderMaterialField>> = {
 };
 
 /** The ShaderMaterial field `name` names, when `createShaderMaterial` builds one. */
-function shaderMaterialField(
-    name: string,
-): ShaderMaterialField | undefined {
+function shaderMaterialField(name: string): ShaderMaterialField | undefined {
     return Object.hasOwn(SHADER_MATERIAL_FIELDS, name)
         ? SHADER_MATERIAL_FIELDS[name]
         : undefined;
 }
-
 
 /**
  * Whether the native declaration list of field `list` lowers `method` over
@@ -583,25 +586,3 @@ export function keepsShaderCreations(
         ).length > 0
     );
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

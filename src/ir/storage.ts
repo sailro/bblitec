@@ -84,7 +84,9 @@ export function helperReadHandle(
         return initializer && helperReadHandle(initializer);
     }
     const owner =
-        read.kind === "property" ? engineHandleKind(read.object.type) : undefined;
+        read.kind === "property"
+            ? engineHandleKind(read.object.type)
+            : undefined;
     return owner && read.kind === "property"
         ? helperHandleRead(owner, read.name, "", "")?.handle
         : undefined;

@@ -21,7 +21,24 @@ import {
     memberAccessors,
     namedMember,
 } from "./symbols.js";
-import { isAssignmentExpression, isOperandSelection, unwrapExpression, valueOperands, writeSites, ANY_KEY, accessKey, aliasKey, keysMayMatch, arrayLiteralSlots, patternSlots, parameterForArgument, isSuspensionPoint, isSupportedFunction, isFunctionWithBody, objectLiteralMembers } from "./syntax.js";
+import {
+    isAssignmentExpression,
+    isOperandSelection,
+    unwrapExpression,
+    valueOperands,
+    writeSites,
+    ANY_KEY,
+    accessKey,
+    aliasKey,
+    keysMayMatch,
+    arrayLiteralSlots,
+    patternSlots,
+    parameterForArgument,
+    isSuspensionPoint,
+    isSupportedFunction,
+    isFunctionWithBody,
+    objectLiteralMembers,
+} from "./syntax.js";
 import {
     typeCanCarryReference,
     arrayElementType,
@@ -62,9 +79,6 @@ function optionalCalls(
     optionalCallNames.set(declaration, names);
     return names;
 }
-
-
-
 
 function callProjection(
     checker: ts.TypeChecker,

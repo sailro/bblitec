@@ -12,9 +12,6 @@ const trackInterpolation: TableOption = {
     label: "interpolation",
 };
 
-
-
-
 export type PropertyAnimationTargetKind = "mesh" | "camera" | "record";
 
 interface PropertyAnimationLane {
@@ -226,7 +223,6 @@ export interface AnimationDocument {
     knownString(refusal: string): string;
 }
 
-
 /** A property animation clip as both pipelines lower it (`propertyAnimationClip`). */
 export interface PropertyAnimationClip {
     readonly cpp: string;
@@ -301,7 +297,6 @@ export function propertyAnimationGroupCpp(
 ): string {
     return `bbl::create_property_animation_group(${manager}, ${engine}, ${targets}, ${clip}, ${options})`;
 }
-
 
 /**
  * `createPropertyAnimationClip(name, tracks, options?)`: a clip's tracks
@@ -462,7 +457,6 @@ function propertyAnimationKeyValue(
     }
     return values;
 }
-
 
 /**
  * A group's options (`bbl::PropertyAnimationGroupOptions`): its range,

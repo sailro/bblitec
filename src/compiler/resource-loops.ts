@@ -1,15 +1,5 @@
 import ts from "typescript";
 
-
-
-
-
-
-
-
-
-
-
 export interface ParameterizedResourceLoop {
     iterations: number;
 }

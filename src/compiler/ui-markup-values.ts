@@ -20,8 +20,6 @@ export interface UiMarkupSpan {
 /** Fixed authored fragments around run-time spans. */
 export type UiMarkupShape = readonly (string | UiMarkupSpan)[];
 
-
-
 /** The most shapes one value is followed through; past it the value is runtime text. */
 const shapeLimit = 32;
 

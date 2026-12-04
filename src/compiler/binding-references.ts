@@ -70,8 +70,6 @@ export function bindingReferences(
     });
 }
 
-
-
 /**
  * Whether a module binding leaves a module under a name other than its
  * own: a default export, or an export of one of its local names under

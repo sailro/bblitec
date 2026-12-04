@@ -1,4 +1,3 @@
-
 /**
  * The request cache modes native fetches honour. Native transport and
  * packaged responses keep no HTTP cache, so each of these reads the network
@@ -12,6 +11,3 @@ export const CACHE_MODES: ReadonlySet<string> = new Set([
     "no-cache",
     "force-cache",
 ]);
-
-
-

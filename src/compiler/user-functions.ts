@@ -1,14 +1,20 @@
-import {
-    someAnalysisNode,
-} from "./analysis-walk.js";
+import { someAnalysisNode } from "./analysis-walk.js";
 import { EmissionSet } from "./emission-transaction.js";
 import ts from "typescript";
 import { typeCanCarryReference } from "./type-facts.js";
 import { type DataType } from "./data-types.js";
 import { readOnlyDataMethods } from "./receiver-methods.js";
 import { isReadOnlyRegExpCall } from "./regexp-call-effects.js";
-import { callWritesReceiver, libraryWrittenArgument } from "./parameter-effects.js";
-import { resolvedSymbol, calledFunction, namedMember, type MemberReader } from "./symbols.js";
+import {
+    callWritesReceiver,
+    libraryWrittenArgument,
+} from "./parameter-effects.js";
+import {
+    resolvedSymbol,
+    calledFunction,
+    namedMember,
+    type MemberReader,
+} from "./symbols.js";
 import {
     mutatingCallTarget,
     rootIdentifier,
@@ -30,21 +36,7 @@ export interface CallbackInvocationOptions {
     resultType?: DataType;
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
 type Fail = (node: ts.Node, message: string) => never;
-
-
 
 /**
  * The three shapes that write through a target this walk is tracking: an
@@ -130,7 +122,6 @@ export interface TrackedWriteOptions {
 /** `writesThroughRoot`, for a caller outside this module. */
 export const writesThroughTrackedRoot = writesThroughRoot;
 
-
 /** The name of the function declaration a `return` leaves, if it has one. */
 function returningFunctionName(
     statement: ts.ReturnStatement,
@@ -138,7 +129,6 @@ function returningFunctionName(
     const owner = jumpBinding(statement);
     return owner && ts.isFunctionDeclaration(owner) ? owner.name : undefined;
 }
-
 
 /** A name one node binds to what an expression yields. */
 export interface AliasSite {
@@ -211,20 +201,6 @@ export function aliasSites(node: ts.Node): readonly AliasSite[] {
     }
     return sites;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /**
  * The expression a supported function's own final `return` yields, if any.
@@ -399,9 +375,6 @@ export function resolveFunctionDeclaration(
     return declaration;
 }
 
-
-
-
 /**
  * Resolve only a function this lowerer could call directly, without turning a
  * speculative probe into the diagnostic site.
@@ -431,20 +404,3 @@ export function tryResolveFunctionDeclaration(
         throw error;
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

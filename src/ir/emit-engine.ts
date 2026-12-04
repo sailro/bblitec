@@ -3264,43 +3264,43 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       method === "disable" &&
                       args.length === 0
                     ? `${deviceRecoveryDisableCpp(object.cpp)};`
-                  : object.handle === "task" &&
-                      method === "updateUniforms" &&
-                      args.length === 0
-                    ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
-                    : // A splat cloud's rows, replaced by a buffer's (the reach
-                      // reached its feature).
-                      object.handle === "splat-mesh" &&
-                        method === "updateData" &&
-                        args.length === 1
-                      ? `${SPLAT_DATA_UPDATE.spell(
-                            options.engine,
-                            object.cpp,
-                            args[0]!.arrayBuffer?.("updateData") ??
-                                refuse(
-                                    node,
-                                    "A splat cloud's updateData of a buffer not held as a value is not spelled.",
-                                ),
-                        )};`
-                      : object.handle === "vat-handle"
-                        ? vatHandleMethodCpp(
+                    : object.handle === "task" &&
+                        method === "updateUniforms" &&
+                        args.length === 0
+                      ? postProcessUniformsUpdateCpp(options.engine, object.cpp)
+                      : // A splat cloud's rows, replaced by a buffer's (the reach
+                        // reached its feature).
+                        object.handle === "splat-mesh" &&
+                          method === "updateData" &&
+                          args.length === 1
+                        ? `${SPLAT_DATA_UPDATE.spell(
                               options.engine,
-                              object,
-                              method,
-                              args,
-                              node,
-                          )
-                        : // An edit gizmo part's pointer disposal.
-                          (object.handle === "axis-drag-gizmo" ||
-                                object.handle === "plane-drag-gizmo") &&
-                            method === "_disposePointer" &&
-                            args.length === 0
-                          ? `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`
-                          : (nativeCallbackCall(object, method, args) ??
-                            refuse(
+                              object.cpp,
+                              args[0]!.arrayBuffer?.("updateData") ??
+                                  refuse(
+                                      node,
+                                      "A splat cloud's updateData of a buffer not held as a value is not spelled.",
+                                  ),
+                          )};`
+                        : object.handle === "vat-handle"
+                          ? vatHandleMethodCpp(
+                                options.engine,
+                                object,
+                                method,
+                                args,
                                 node,
-                                `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
-                            )),
+                            )
+                          : // An edit gizmo part's pointer disposal.
+                            (object.handle === "axis-drag-gizmo" ||
+                                  object.handle === "plane-drag-gizmo") &&
+                              method === "_disposePointer" &&
+                              args.length === 0
+                            ? `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`
+                            : (nativeCallbackCall(object, method, args) ??
+                              refuse(
+                                  node,
+                                  `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+                              )),
     };
 }
 

@@ -3,7 +3,6 @@ import { fileTypes } from "../file-types.js";
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
 
-
 /**
  * The bounded browser file surface is a host service, like Web Storage.  This
  * module owns its value shapes so Blob/object-URL/File handling does not become
@@ -11,14 +10,29 @@ import ts from "typescript";
  */
 export interface BrowserFileContext extends Pick<
     LoweringServices,
-    "objectProperty" | "checker" | "dynamicBindings" | "options" | "defaultEngine" | "unwrap" | "resolveStaticExpression" | "libraryGlobal" | "propertyName" | "compileValue" | "compileStringLiteral" | "compileNumber" | "cppString" | "expectArgumentCount" | "expectKind" | "expectSameEngine" | "requireEngine" | "requireDefaultEngine" | "reachFeature" | "reachJsData" | "reachFileReader" | "fail"
+    | "objectProperty"
+    | "checker"
+    | "dynamicBindings"
+    | "options"
+    | "defaultEngine"
+    | "unwrap"
+    | "resolveStaticExpression"
+    | "libraryGlobal"
+    | "propertyName"
+    | "compileValue"
+    | "compileStringLiteral"
+    | "compileNumber"
+    | "cppString"
+    | "expectArgumentCount"
+    | "expectKind"
+    | "expectSameEngine"
+    | "requireEngine"
+    | "requireDefaultEngine"
+    | "reachFeature"
+    | "reachJsData"
+    | "reachFileReader"
+    | "fail"
 > {}
-
-
-
-
-
-
 
 /**
  * Validate and canonicalize the static `<input accept>` list. Exact MIME
@@ -77,4 +91,3 @@ export function validateFileAccept(
     }
     return [...new EmissionSet(canonical)].join(",");
 }
-

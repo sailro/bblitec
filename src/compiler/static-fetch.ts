@@ -13,12 +13,25 @@ import {
 
 export interface StaticFetchContext extends Pick<
     LoweringServices,
-    "options" | "compileValue" | "unwrap" | "compileStringLiteral" | "staticAssetUrlCandidates" | "cppString" | "libraryGlobal" | "assetRegistry" | "reachJsData" | "reachFeature" | "probeEmission" | "propertyName" | "fail" | "checker" | "sourceFiles" | "inlinedCallArgument" | "inlinedParameterArgument" | "runCallOverHeldData"
+    | "options"
+    | "compileValue"
+    | "unwrap"
+    | "compileStringLiteral"
+    | "staticAssetUrlCandidates"
+    | "cppString"
+    | "libraryGlobal"
+    | "assetRegistry"
+    | "reachJsData"
+    | "reachFeature"
+    | "probeEmission"
+    | "propertyName"
+    | "fail"
+    | "checker"
+    | "sourceFiles"
+    | "inlinedCallArgument"
+    | "inlinedParameterArgument"
+    | "runCallOverHeldData"
 > {}
-
-
-
-
 
 export function readablePackagedAsset(
     context: Pick<StaticFetchContext, "options">,
@@ -34,9 +47,6 @@ export function readablePackagedAsset(
         return false;
     }
 }
-
-
-
 
 /** A packaged candidate a fetch selects by its key. */
 export interface PackagedFetchCandidate {
@@ -100,8 +110,6 @@ function packagedFetchEntry(
     return `bbl::pal::PackagedFetchEntry{${context.cppString(key)}, ${context.cppString(packagedResponseUrl(context.options, requested))}, ${context.cppString(output)}}`;
 }
 
-
-
 /** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
 export function packagedResponseEntries(
     context: Pick<StaticFetchContext, "cppString" | "options">,
@@ -128,7 +136,6 @@ export function packagedResponsesRegistrationCpp(
 ): string {
     return `bbl::pal::register_packaged_responses(${context.cppString(deploymentUrl(context.options).href)}, &bbl::asset_path, ${table})`;
 }
-
 
 /**
  * The readable files of the local directory a URL prefix generation knows
@@ -201,7 +208,6 @@ export function packagedDirectory(
     };
 }
 
-
 /**
  * The packaged-asset path the `std::string` `keyCpp` selects among the
  * `(key, output)` string pairs `tableCpp` holds, an unknown key throwing.
@@ -243,7 +249,6 @@ function listFiles(directory: string): string[] {
     return result;
 }
 
-
 /**
  * The file a packaged response's bytes come from, resolved: a registered
  * source is entry-relative, and registering it again must not read it as a
@@ -255,7 +260,6 @@ function fetchedFile(
 ): string {
     return localAssetPath(source, context.options.fileName) ?? source;
 }
-
 
 /** The file a packaged fetch of `logicalSource` serves, as its bytes are read at generation. */
 export function packagedFetchedFile(

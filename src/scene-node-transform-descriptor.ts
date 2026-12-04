@@ -258,4 +258,3 @@ export const SPLAT_TRANSFORM_LANES: readonly string[] = [
     "rotation",
     "scaling",
 ];
-

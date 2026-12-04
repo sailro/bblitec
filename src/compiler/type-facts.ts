@@ -1,7 +1,6 @@
 import ts from "typescript";
 import { libraryName } from "./symbols.js";
 
-
 /**
  * What a value of one member of a type is at run time. `void` is its own
  * kind: a result its caller is not meant to read, whose run-time value only
@@ -49,7 +48,6 @@ export function valueKindOf(member: ts.Type): ValueKind {
         ? "object"
         : "unknown";
 }
-
 
 /** The kinds of value a type's members hold; `never` holds none. */
 export function valueKinds(type: ts.Type): ReadonlySet<ValueKind> {
@@ -118,13 +116,10 @@ function absentFlags(member: ts.Type): number {
     );
 }
 
-
 /** A union's members, or the type itself. */
 export function unionMembers(type: ts.Type): readonly ts.Type[] {
     return type.isUnion() ? type.types : [type];
 }
-
-
 
 /**
  * The members of a type that stand for a present value: a union's members
@@ -184,8 +179,6 @@ export function weakTypeProperties(
         : undefined;
 }
 
-
-
 /** Which JavaScript absent values a type admits: one of the two, or "either". */
 type AbsentValueKind = "undefined" | "null" | "either";
 
@@ -196,8 +189,6 @@ export function absentValueKind(
     if (absent.null) return absent.undefined ? "either" : "null";
     return absent.undefined ? "undefined" : undefined;
 }
-
-
 
 /**
  * The class whose instances a type describes: a class's instance type (a
@@ -332,7 +323,6 @@ export function arrayElementType(
     );
 }
 
-
 /** A tuple type's elements: each one's type and its required/optional/rest/variadic flags. */
 function tupleElements(
     checker: ts.TypeChecker,
@@ -413,7 +403,6 @@ export function callableParameterCount(
     );
 }
 
-
 export interface ArrayShape {
     readonly element: ts.Type;
     readonly mutable: boolean;
@@ -467,16 +456,11 @@ export function isVoid(type: ts.Type): boolean {
     return (type.flags & ts.TypeFlags.Void) !== 0;
 }
 
-
-
 /**
  * Whether `type` is an empty object type such as `{}`: anonymous, with no
  * properties, signatures or index signatures of its own.
  */
-function isEmptyObjectType(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
+function isEmptyObjectType(checker: ts.TypeChecker, type: ts.Type): boolean {
     return (
         (type.flags & ts.TypeFlags.Object) !== 0 &&
         ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Anonymous) !==
@@ -516,8 +500,6 @@ export function isObjectLiteralType(type: ts.Type): boolean {
             0
     );
 }
-
-
 
 /**
  * Whether every member of a type is `undefined` or `void`: a value of it is
@@ -567,11 +549,8 @@ export function recordObjectType(
     );
 }
 
-
 /** The texts a string literal type, or a union of them, admits; undefined for any other type. */
-function stringLiteralValues(
-    type: ts.Type,
-): ReadonlySet<string> | undefined {
+function stringLiteralValues(type: ts.Type): ReadonlySet<string> | undefined {
     const values = new Set<string>();
     for (const member of unionMembers(type)) {
         if (!member.isStringLiteral()) return undefined;
@@ -592,9 +571,6 @@ export function finiteScalarValues(
     return strings && strings.size > 0 ? [...strings] : undefined;
 }
 
-
-
-
 /** Whether a value of `type` may be `undefined`: it names it, or it is `unknown` or `any`. */
 export function admitsUndefined(type: ts.Type): boolean {
     return (
@@ -603,15 +579,8 @@ export function admitsUndefined(type: ts.Type): boolean {
     );
 }
 
-
-
 /** Whether a type admits `null`, `undefined` or `void`. */
 export function isNullable(type: ts.Type): boolean {
     const absent = nullability(type);
     return absent.null || absent.undefined;
 }
-
-
-
-
-

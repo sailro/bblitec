@@ -1,5 +1,3 @@
-
-
 /** The lanes of the pin's `NormalizedViewport`, in its native order. */
 export const CAMERA_VIEWPORT_LANES = ["x", "y", "width", "height"] as const;
 

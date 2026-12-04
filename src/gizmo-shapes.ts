@@ -472,8 +472,6 @@ export function pointerDragFlagCpp(
     return `${recordAt(`${engine}.edit_gizmos`, drag)}.${flag}`;
 }
 
-
-
 /** `isGizmoDragging`, `isGizmoPickPending` and `isGizmoInteracting(canvas)`, by the dispatcher state each reads. */
 export const GIZMO_POINTER_QUERIES = [
     "isGizmoDragging",

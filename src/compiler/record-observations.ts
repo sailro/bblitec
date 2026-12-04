@@ -15,7 +15,11 @@ import {
 import { bindingReferences } from "./binding-references.js";
 import { OPEN_HOLDER_FLAGS } from "./written-holders.js";
 import { declaredSymbol } from "./symbols.js";
-import { outermostWrapper, variableKind, isGeneratorFunction } from "./syntax.js";
+import {
+    outermostWrapper,
+    variableKind,
+    isGeneratorFunction,
+} from "./syntax.js";
 
 /** What a record-observation question reads: the program and the code its calls run. */
 interface RecordObservationContext {
@@ -29,21 +33,6 @@ export type FieldWriteContext = Pick<
     RecordObservationContext,
     "program" | "checker"
 >;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /**
  * Whether any write in the program can replace `property` on a record of
@@ -74,8 +63,6 @@ export function recordFieldIsWritten(
         holding,
     );
 }
-
-
 
 /** {@link recordFieldIsWritten} or {@link builtRecordFieldIsWritten}, kept per type and question. */
 function cachedFieldWrite(
@@ -228,51 +215,6 @@ function fieldWriteFound(
     );
 }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 /**
  * What a function's type parameter stands for over the program: the type
  * each call binds it to (`determinedTypeArguments`), where every reference
@@ -352,7 +294,6 @@ function boundTypeArguments(
     }
     return types;
 }
-
 
 /**
  * The first write, in program order, of an object whose static type
@@ -449,12 +390,3 @@ function holdsRecord(
         }),
     );
 }
-
-
-
-
-
-
-
-
-

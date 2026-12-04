@@ -1,7 +1,15 @@
-import { metadataFieldsForKind, type ValueMetadataKey } from "./values/metadata.js";
+import {
+    metadataFieldsForKind,
+    type ValueMetadataKey,
+} from "./values/metadata.js";
 import type { Value } from "./values/model.js";
 export type { Value } from "./values/model.js";
-export { nativeDataMetadata, optionalPresentCpp, valueForKind, withNativeMetadata } from "./values/model.js";
+export {
+    nativeDataMetadata,
+    optionalPresentCpp,
+    valueForKind,
+    withNativeMetadata,
+} from "./values/model.js";
 import { EmissionSet } from "./emission-transaction.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
@@ -2102,11 +2110,6 @@ export interface ClusteredContainerState {
     readonly frozen: boolean;
 }
 
-
-
-
-
-
 /** One symbol binding in the compiler's lexical scope stack. */
 export interface VariableBinding {
     name: string;
@@ -2205,7 +2208,6 @@ export interface DefaultRenderTaskEmission {
     setup: string;
 }
 
-
 interface AssetRootState {
     readonly reparented: boolean;
     readonly alternatives?: readonly AssetRootState[];
@@ -2223,9 +2225,6 @@ export function assetRootMutationStates(
     if (value.assetRootState) visit(value.assetRootState);
     return [...states];
 }
-
-
-
 
 /** A runtime choice retains only facts shared by every possible resource. */
 export function commonResourceValue(
@@ -2355,9 +2354,6 @@ export function commonResourceValue(
     }
     return common;
 }
-
-
-
 
 /** Storage, capture and expression facts shared by value kinds. */
 export type ValueBase = Omit<ValueFields, ValueMetadataKey>;

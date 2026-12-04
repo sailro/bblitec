@@ -21,10 +21,12 @@ import ts from "typescript";
 import { knownCondition } from "../values/model.js";
 import { recordAt } from "../record-access.js";
 import { setPbrTextureCpp, type PbrTextureSlot } from "../pbr-texture-slots.js";
-import type {
-    Value,
-} from "../types.js";
-import { type DiscardOptionContext, type ObjectValidationContext, type PositiveIntegerContext } from "../option-helpers.js";
+import type { Value } from "../types.js";
+import {
+    type DiscardOptionContext,
+    type ObjectValidationContext,
+    type PositiveIntegerContext,
+} from "../option-helpers.js";
 // The pin's own `?? d` fallbacks, stated once: the UBO-writer lowerer
 // asserts each discarded pinned default against this table, and the
 // defaults below read the same entries, so the record seed IS the number
@@ -43,7 +45,22 @@ interface MaterialOptionContext
         DiscardOptionContext,
         Pick<
             LoweringServices,
-            "sceneManifest" | "checker" | "compileValue" | "compileForDataSink" | "expectKind" | "expectObjectLiteral" | "objectProperty" | "compileNumber" | "compileBoolean" | "probeEmission" | "compileColor3" | "compileColor4" | "compileVec3" | "allocateTemporaryCppName" | "emit" | "program"
+            | "sceneManifest"
+            | "checker"
+            | "compileValue"
+            | "compileForDataSink"
+            | "expectKind"
+            | "expectObjectLiteral"
+            | "objectProperty"
+            | "compileNumber"
+            | "compileBoolean"
+            | "probeEmission"
+            | "compileColor3"
+            | "compileColor4"
+            | "compileVec3"
+            | "allocateTemporaryCppName"
+            | "emit"
+            | "program"
         > {}
 
 /**
@@ -101,13 +118,6 @@ interface CompiledPbrMaterialOptions {
     scenePbrMaterialIndex: number;
 }
 
-
-
-
-
-
-
-
 /** The `createPbrMaterial` props generation reaches. */
 export const PBR_MATERIAL_OPTION_NAMES = [
     "baseColorTexture",
@@ -129,7 +139,6 @@ export const PBR_MATERIAL_OPTION_NAMES = [
     "usePhysicalLightFalloff",
     "plugins",
 ] as const;
-
 
 /** The textures a created PBR material attaches through its slots, as `bbl::StoredTexture`s. */
 export interface PbrSlotTextures {
@@ -444,8 +453,3 @@ export function decidePbrMaterialOptions(
         scenePbrMaterialIndex: sceneMaterialIndex,
     };
 }
-
-
-
-
-

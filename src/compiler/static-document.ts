@@ -3,7 +3,6 @@ import { readAssetTextSync } from "./asset-bytes-sync.js";
 import { resolveBundledAsset } from "./assets.js";
 import type { DeploymentOptions } from "./deployment.js";
 
-
 /** The text a packaged fetch of `logicalSource` serves, read at generation. */
 export function packagedBodyText(
     options: DeploymentOptions & { readonly fileName: string },
@@ -46,4 +45,3 @@ export function writeDocumentMember(
     });
     return true;
 }
-

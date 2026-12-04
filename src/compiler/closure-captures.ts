@@ -1,4 +1,3 @@
-
 /** An emitted native binding, shared by every expression that reads it. */
 export interface NativeCaptureBinding {
     readonly name: string;
@@ -37,11 +36,6 @@ export interface CapturedClosure {
     environmentType?: string;
 }
 
-
-
-
-
-
 /**
  * Which captures an environment borrows rather than owns. `true` borrows the
  * bindings that allow a reference, `"entry"` only those living as long as the
@@ -50,4 +44,3 @@ export interface CapturedClosure {
  * outlives the call, so it borrows them all and a call copies no owner.
  */
 export type ClosureBorrowing = boolean | "entry" | "call";
-

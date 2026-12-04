@@ -199,7 +199,6 @@ function servedInPlace(
     });
 }
 
-
 /** The function directly in `scope` that `node` lies in, if any. */
 function functionIn(scope: VarScope, node: ts.Node): ts.Node | undefined {
     return ts.findAncestor(node, (candidate) =>
@@ -249,5 +248,3 @@ export function hoistedVarWrites(
                   },
         );
 }
-
-

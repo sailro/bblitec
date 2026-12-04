@@ -1,4 +1,3 @@
-
 /** The Encoding Standard's labels of UTF-8, the one encoding lowered. */
 const UTF8_LABELS: ReadonlySet<string> = new Set([
     "unicode-1-1-utf-8",
@@ -15,5 +14,3 @@ export function isUtf8Label(label: string): boolean {
         label.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "").toLowerCase(),
     );
 }
-
-

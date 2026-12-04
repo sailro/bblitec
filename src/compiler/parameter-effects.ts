@@ -12,10 +12,7 @@ import {
     type Projection,
 } from "./projections.js";
 import { bindingIsOnlyCalledDirectly } from "./binding-rebinds.js";
-import {
-    forEachAnalysisNode,
-    someAnalysisNode,
-} from "./analysis-walk.js";
+import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
 import { engineBodies, isEngineDeclaration } from "./engine-bodies.js";
 import {
     callbackTakesReceiver,
@@ -295,8 +292,6 @@ function argumentBinding(
         ? bound.parameter.name
         : undefined;
 }
-
-
 
 function summarize(
     checker: ts.TypeChecker,
@@ -1282,7 +1277,6 @@ function libraryCallLeavesIntact(
     );
 }
 
-
 /**
  * One predicate's answers per checker and parameter binding. A query that
  * reaches itself through recursion assumes `assumed` for the inner one (the
@@ -1605,8 +1599,6 @@ function parameterIsMutated(
     );
 }
 
-
-
 /**
  * Engine functions that retain an object and write it after the call
  * returns, by their typing's name and the argument they retain.
@@ -1916,7 +1908,6 @@ function callFixedLengthWrites(
     return lanes;
 }
 
-
 /** Array methods that read their receiver's elements and return none of them. */
 const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
     "every",
@@ -2053,9 +2044,6 @@ function argumentUseOnlyRead(
         )
     );
 }
-
-
-
 
 /**
  * Whether an engine function may write or keep the object a call hands it
@@ -2223,9 +2211,6 @@ function literalMemberFunction(
         ? value
         : namedFunction(checker, value);
 }
-
-
-
 
 type ArgumentEffect = "intact" | "returned" | "changed";
 

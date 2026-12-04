@@ -61,7 +61,6 @@ export function runsArgumentAfterReturn(
     return index === 0 && schedulerOf(checker, node.expression) !== undefined;
 }
 
-
 /**
  * How an engine runs `setTimeout(callback, delay)`, by the delay generation
  * knows: a zero delay on the deferred queue the engine drains at the next

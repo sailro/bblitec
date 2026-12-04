@@ -37,7 +37,21 @@ export type MaterialPluginFamily = "standard" | "pbr";
 /** The compiler surface a fold needs; the entry orchestrator supplies it. */
 interface MaterialPluginContext extends Pick<
     LoweringServices,
-    "objectProperty" | "checker" | "program" | "resolveStaticExpression" | "unwrap" | "propertyName" | "probeStaticArrayLiteral" | "expectStaticArrayElements" | "compileStaticString" | "compileValue" | "withRecordScopes" | "compileStoredDataFunction" | "dataValue" | "runGenerationFunction" | "fail"
+    | "objectProperty"
+    | "checker"
+    | "program"
+    | "resolveStaticExpression"
+    | "unwrap"
+    | "propertyName"
+    | "probeStaticArrayLiteral"
+    | "expectStaticArrayElements"
+    | "compileStaticString"
+    | "compileValue"
+    | "withRecordScopes"
+    | "compileStoredDataFunction"
+    | "dataValue"
+    | "runGenerationFunction"
+    | "fail"
 > {}
 
 /**

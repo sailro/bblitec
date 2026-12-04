@@ -20,9 +20,6 @@ import type {
     NodeShadowLight,
 } from "./types.js";
 
-
-
-
 /** How a recorded graph is compared, so two reaches of one share an index. */
 function nodeMaterialKey(material: CompiledNodeMaterial): string {
     const document =
@@ -71,7 +68,6 @@ export function selectedBlockEmitters(
 
 /** The pin's geometry block loader, which owns its registry fallback: a node material's `blockLoader` both pipelines take whole. */
 export const PINNED_GEOMETRY_BLOCK_LOADER = "loadNodeBlockEmitterWithGeometry";
-
 
 /**
  * A closed switch block loader's emitters: one class-name parameter and
@@ -226,7 +222,6 @@ export function closedSwitchBlockEmitters(
     return emitters;
 }
 
-
 /**
  * A reached node material's index in the composed variant table: the
  * entry compiler's and the IR's engine reach alike. Two calls naming the
@@ -248,7 +243,6 @@ export function registerNodeMaterial(
     manifest.reachedNodeMaterials.push(material);
     return manifest.reachedNodeMaterials.length - 1;
 }
-
 
 /**
  * A node material's shadow generator, paired with the `scene.lights` slot
@@ -282,4 +276,3 @@ export function nodeShadowLight(
         );
     return { lightIndex, generatorIndex };
 }
-

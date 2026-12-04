@@ -1,5 +1,8 @@
 import ts from "typescript";
-import { type InstantiatedRecord, type RecordJoin } from "./record-components.js";
+import {
+    type InstantiatedRecord,
+    type RecordJoin,
+} from "./record-components.js";
 import type { DataType } from "./data-types/model.js";
 
 /** The source type and generic environment that produced a native record. */
@@ -91,12 +94,6 @@ export interface RecordStorageSite {
     readonly node: ts.Node;
 }
 
-
-
-
-
-
-
 /** A property a converted record reads through a getter, and writes through a setter. */
 export interface RecordAccessorDemand {
     readonly name: string;
@@ -104,12 +101,3 @@ export interface RecordAccessorDemand {
     /** A property definition installs an own accessor, not a class prototype accessor. */
     readonly own?: true;
 }
-
-
-
-
-
-
-
-
-

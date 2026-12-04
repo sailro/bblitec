@@ -68,8 +68,6 @@ function scanRegExpSource(
     }
 }
 
-
-
 /** Whether a pattern has a `^` or `$` assertion (outside classes and escapes). */
 export function regexpHasLineAnchor(pattern: string): boolean {
     let anchored = false;

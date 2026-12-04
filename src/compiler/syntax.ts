@@ -59,7 +59,6 @@ export function expressionHasEffects(
     );
 }
 
-
 interface UnwrapOptions {
     /**
      * Strip `await` as well. Only a reader that already knows the awaited
@@ -110,7 +109,6 @@ export function isTypePreservingWrapper(
     return ts.isParenthesizedExpression(node) || ts.isSatisfiesExpression(node);
 }
 
-
 /** Strip the wrappers that keep the value and its static type. */
 export function unwrapTypePreserving(expression: ts.Expression): ts.Expression {
     let current = expression;
@@ -146,7 +144,6 @@ export function isTypeAssertion(
     return ts.isAsExpression(node) || ts.isTypeAssertionExpression(node);
 }
 
-
 /** The wrappers under an expression, outermost first, down to the value they wrap. */
 export function wrappersUnder(
     expression: ts.Expression,
@@ -176,8 +173,6 @@ export function wrappersAround(
         wrappers.push(parent);
     return wrappers;
 }
-
-
 
 /** Whether `outer` lexically contains `inner`. */
 export function encloses(outer: ts.Node, inner: ts.Node): boolean {
@@ -388,8 +383,6 @@ export function outermostWrapper(
     return current;
 }
 
-
-
 function climbsOperand(
     parent: ts.Node,
     operand: ts.Node,
@@ -403,13 +396,10 @@ function climbsOperand(
 }
 
 /** A callback the lowering inlines per call: a local function's name or a function literal. */
-type LocalCallback =
-    ts.Identifier | ts.ArrowFunction | ts.FunctionExpression;
+type LocalCallback = ts.Identifier | ts.ArrowFunction | ts.FunctionExpression;
 
 /** The callback `expression` is when the lowering can inline it per call. */
-function localCallback(
-    expression: ts.Expression,
-): LocalCallback | undefined {
+function localCallback(expression: ts.Expression): LocalCallback | undefined {
     return ts.isIdentifier(expression) ||
         ts.isArrowFunction(expression) ||
         ts.isFunctionExpression(expression)
@@ -710,7 +700,6 @@ export function valueUse(value: ts.Expression): ValueUse {
     }
 }
 
-
 /**
  * The expression a property/element-access chain is rooted at.
  *
@@ -780,7 +769,6 @@ export function directCallOf(
         ? call
         : undefined;
 }
-
 
 /** The identifier a property/element-access chain is rooted at, if any. */
 export function rootIdentifier(
@@ -932,7 +920,6 @@ export function mutatingCallTarget(
         ? callee.expression
         : undefined;
 }
-
 
 /**
  * A binary expression whose operator assigns. The predicate names the
@@ -1908,8 +1895,6 @@ function spreadLiterals(
     return arms;
 }
 
-
-
 /** An array literal element and the index it lands at. */
 export interface ArraySlot {
     readonly element: ts.Expression;
@@ -2105,7 +2090,6 @@ export function patternSlots(
     }
     return slots;
 }
-
 
 /**
  * The names a statement declares in its scope: a variable statement's
@@ -2304,7 +2288,6 @@ function declarationNameText(
         : name.getText();
 }
 
-
 export type SupportedFunction =
     | ts.FunctionDeclaration
     | ts.FunctionExpression
@@ -2324,7 +2307,6 @@ export function thisMember(node: ts.Node): ts.Node | undefined {
             ts.isClassStaticBlockDeclaration(ancestor),
     );
 }
-
 
 /** The four declaration shapes this compiler inlines, as one narrowing. */
 export function isSupportedFunction(
@@ -2484,8 +2466,6 @@ export function isConstDeclaration(
     );
 }
 
-
-
 /**
  * Whether a function is a module's own: a `function` statement of a source
  * file, or the function literal a file's `const` is initialized with,
@@ -2545,7 +2525,6 @@ export function labeledBody(statement: ts.LabeledStatement): ts.Statement {
     while (ts.isLabeledStatement(body)) body = body.statement;
     return body;
 }
-
 
 /**
  * What calling a function-like starts: its body at once (`plain`), or a
@@ -2717,7 +2696,6 @@ function fingerprintIn(
         .map((child) => fingerprintIn(child, file, identifier))
         .join(",")})`;
 }
-
 
 /** A name's or literal's fingerprint. */
 function fingerprintLeaf(node: ts.Node): string | undefined {

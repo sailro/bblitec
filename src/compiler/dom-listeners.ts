@@ -1,6 +1,5 @@
 import { type Feature } from "./types.js";
 
-
 const pointerNames = new Set([
     "click",
     "dblclick",
@@ -147,13 +146,6 @@ const NAMED_FAMILIES: readonly NamedDomListenerFamily[] = [
     "drag",
 ];
 
-
-
-
-
-
-
-
 /** These names already carry a distinct native payload/service contract. */
 export function isCustomDomEventName(type: string): boolean {
     return (
@@ -238,10 +230,6 @@ export function windowListenerFamily(
     return pageLifecycleNames.has(type) ? "pointer" : domListenerFamily(type);
 }
 
-
-
-
-
 /** Flattened listener options: flag conditions and, when present, `signal`. */
 export interface ListenerOptions {
     capture: string;
@@ -250,12 +238,3 @@ export interface ListenerOptions {
     /** A `bbl::js::AbortSignal`, empty when the member is absent at run time. */
     signal?: string;
 }
-
-
-
-
-
-
-
-
-

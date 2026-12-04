@@ -31,9 +31,7 @@ interface CanvasReadbackContext extends Pick<
     readonly userFunctions: {
         invocationFor(
             declaration: ts.FunctionDeclaration,
-        ):
-            | { call: ts.CallExpression; arguments: readonly Value[] }
-            | undefined;
+        ): { call: ts.CallExpression; arguments: readonly Value[] } | undefined;
     };
 }
 

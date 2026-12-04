@@ -1,11 +1,9 @@
-
 /** Reached mutable query state invalidates earlier deployment-query folds. */
 export class RuntimeSearchParamsRequired extends Error {
     constructor(readonly location = false) {
         super("Query state requires retained runtime storage.");
     }
 }
-
 
 /**
  * `new URLSearchParams(search).get(key)` for a query generation knows,
@@ -30,7 +28,3 @@ export function foldedSearchParamHas(
         ? parameters.has(key)
         : parameters.has(key, value);
 }
-
-
-
-

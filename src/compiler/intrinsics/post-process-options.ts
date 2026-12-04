@@ -360,8 +360,6 @@ export function descriptorOptions(
     return options;
 }
 
-
-
 /**
  * One parameter slot, from the forwarded options or the pin's fallback.
  *
@@ -400,7 +398,6 @@ function paramValue(
     }
     return (value as { x: number; y: number })[component];
 }
-
 
 /**
  * The pin's own default name for a pass, which is the effect's own kebab-case

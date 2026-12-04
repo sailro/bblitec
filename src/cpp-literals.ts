@@ -238,12 +238,6 @@ export function lazyStaticAccessor(options: {
  */
 export const cppIdentifierPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-
-
-
-
-
-
 /**
  * A string as a C++ literal.
  *

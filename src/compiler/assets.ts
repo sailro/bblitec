@@ -533,6 +533,3 @@ function hash(value: string): string {
     }
     return (hash >>> 0).toString(16).padStart(8, "0");
 }
-
-
-

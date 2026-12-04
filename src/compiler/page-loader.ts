@@ -13,7 +13,6 @@ import type { PageLoaderProgram } from "./types.js";
 import { unwrapExpression } from "./syntax.js";
 import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
 
-
 /** The script's entry import: `import(entry)`, `await import(entry)` or `void import(entry)`. */
 export function pageLoaderEntryImport(
     loader: PageLoaderProgram,
@@ -64,4 +63,3 @@ export const PAGE_ENTRY_IMPORT_UNREACHED =
 /** Why an entry import runs under a condition the run decides. */
 export const PAGE_ENTRY_IMPORT_UNDECIDED =
     "The page's entry import runs under a condition generation does not decide.";
-

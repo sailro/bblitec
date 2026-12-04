@@ -1,7 +1,5 @@
 import type { Value } from "./types.js";
 
-
-
 /**
  * A scene's registration in the registered scenes' light topologies, in
  * registration order (`registeredSceneLightKinds`): its topology once, or

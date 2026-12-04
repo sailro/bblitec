@@ -1,9 +1,5 @@
 import ts from "typescript";
-import {
-    aliasTarget,
-    declaredIn,
-    declaredSymbol,
-} from "./symbols.js";
+import { aliasTarget, declaredIn, declaredSymbol } from "./symbols.js";
 
 /**
  * Whether evaluating a declaration-only module needs no implementation:
@@ -24,7 +20,3 @@ export function declarationEvaluatesNothing(
             }))
     );
 }
-
-
-
-

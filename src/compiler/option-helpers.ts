@@ -15,12 +15,6 @@ export interface ObjectValidationContext extends Pick<
     "propertyName" | "fail" | "objectProperties"
 > {}
 
-
-
-
-
-
-
 /** What evaluating an option the pin never reads needs. */
 export interface DiscardOptionContext extends Pick<
     LoweringServices,
@@ -31,22 +25,16 @@ export interface DiscardOptionContext extends Pick<
     | "fail"
 > {}
 
-
 /** What the static folds read, as a lowering context carries it. */
 export interface PositiveIntegerContext extends Pick<
     LoweringServices,
     "resolveStaticExpression" | "libraryGlobal" | "fail" | "checker"
 > {}
 
-
-
-
 /** The sample counts WebGPU takes, as the pin types them (`1 | 4`). */
 export function isSampleCount(count: number): count is 1 | 4 {
     return count === 1 || count === 4;
 }
-
-
 
 /** A positive count as its native literal (`512u`); `fail` refuses another number. */
 export function positiveCountLiteral(
@@ -68,11 +56,6 @@ export interface StaticBooleanContext extends Pick<
     "resolveStaticExpression" | "compileBoolean" | "fail"
 > {}
 
-
-
-
-
-
 /**
  * A number an option carries as a value rather than as an expression.
  *
@@ -85,7 +68,6 @@ export interface StaticBooleanContext extends Pick<
 /** A value an option needs static that is not, by its `label`, in either pipeline. */
 export const STATIC_NUMBER_REFUSAL = (label: string): string =>
     `${label} must be a static number.`;
-
 
 /** What reading a JSON literal out of the source needs. */
 interface StaticJsonContext extends Pick<
@@ -154,7 +136,6 @@ function staticJsonData(
     return jsonScalarLiteral(node);
 }
 
-
 /**
  * The member of the pinned `enumName` an expression names: the member it
  * reads (`PhysicsShapeType.SPHERE`), else the one whose value it has where
@@ -193,6 +174,3 @@ function pinnedEnumMember(
         ? expression.name.text
         : undefined;
 }
-
-
-

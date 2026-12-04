@@ -114,7 +114,6 @@ export function writtenSsaoSetting(
     return field.derived ? refuse("the pin derives it") : field;
 }
 
-
 /** The native record an SSAO value names: the task's frame record, or the one its reference names. */
 export function ssaoRecordCpp(
     record: SsaoRecord,

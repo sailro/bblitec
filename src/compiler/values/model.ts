@@ -26,8 +26,6 @@ export type Value<K extends ValueKind = ValueKind> = Readonly<
           >)
 >;
 
-
-
 const payloadFields = new Map<ValueKind, ReadonlySet<string>>(
     Object.entries({ ...valueMetadataFields, ...generationPayloadFields }).map(
         ([kind, fields]) => [kind as ValueKind, new Set<string>(fields)],
@@ -65,11 +63,6 @@ export function withNativeMetadata(
     });
 }
 
-
-
-
-
-
 /** The shader variants a material may draw, when generation knows them. */
 export function shaderVariantsOf(value: Value): readonly string[] | undefined {
     if (value.sceneShaderVariant !== undefined)
@@ -98,15 +91,6 @@ export function shaderVariantFacts(
     return distinct.length > 1 ? { possibleSceneShaderVariants: distinct } : {};
 }
 
-
-
-
-
-
-
-
-
-
 /**
  * The boolean a compiled condition is known to be: the `true` / `false`
  * spelling a condition, presence or truthiness lowering folds to.
@@ -114,8 +98,6 @@ export function shaderVariantFacts(
 export function knownCondition(cpp: string | undefined): boolean | undefined {
     return cpp === "true" ? true : cpp === "false" ? false : undefined;
 }
-
-
 
 /** A JsonValue holding an absence: `undefined` is the empty value, `null` JSON null. */
 export function jsonAbsenceCpp(
@@ -127,29 +109,10 @@ export function jsonAbsenceCpp(
         : `${namespace}::JsonValue::null_value()`;
 }
 
-
-
-
-
-
-
-
-
-
 /** The native test that an optional expression holds a value. */
 export function optionalPresentCpp(cpp: string): string {
     return `${cpp}.has_value()`;
 }
-
-
-
-
-
-
-
-
-
-
 
 /** Native data views retain shared metadata, without generation-only payloads. */
 export function nativeDataMetadata(value: Value | undefined): ValueFields {
@@ -169,9 +132,6 @@ export function nativeDataMetadata(value: Value | undefined): ValueFields {
     } = value;
     return metadata;
 }
-
-
-
 
 /** Whether a material value is a PBR material's: a scene creation or a loaded asset's. */
 export function isPbrMaterialValue(value: {

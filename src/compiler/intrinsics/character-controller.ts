@@ -1,6 +1,3 @@
-
-
-
 /**
  * The pin's character controller (`bbl::character`, lowered from it) as
  * both pipelines spell it: its creation and capsule options, its vector
@@ -38,8 +35,3 @@ export const CHARACTER_CONTROLLER = {
     observerAddCpp: (owner: string, callback: string): string =>
         `${owner}->onTriggerCollisionObservable.add(${callback})`,
 } as const;
-
-
-
-
-

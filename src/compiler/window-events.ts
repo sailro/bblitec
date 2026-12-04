@@ -59,12 +59,6 @@ export function windowLocationStoreCpp(
         : `bbl::pal::window_location_assign(${value}, ${href})`;
 }
 
-
-
-
-
-
-
 /**
  * `document.hidden` (a bool) or `document.visibilityState` (a string) over
  * the document's hidden state `hiddenCpp`. Both pipelines read it.
@@ -77,7 +71,3 @@ export function documentVisibilityCpp(
         ? hiddenCpp
         : `std::string(${hiddenCpp} ? "hidden" : "visible")`;
 }
-
-
-
-

@@ -17,7 +17,6 @@ const blendOperation: TableOption = {
     label: "blend_operation",
 };
 
-
 /** One `GPUBlendComponent` as generation knows it: its pinned literals. */
 export interface BlendComponentLiterals {
     readonly operation?: string | undefined;
@@ -52,4 +51,3 @@ export function blendStateOf(
     };
     return [...factors("color"), ...factors("alpha")];
 }
-

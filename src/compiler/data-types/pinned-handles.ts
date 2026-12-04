@@ -129,9 +129,6 @@ export function pinnedHandleKind(type: ts.Type): HandleKind | undefined {
     return pinnedHandle(type, false);
 }
 
-
-
-
 /** Effect analysis also reads the exact implementation files registered by the pin. */
 export function pinnedSourceHandleKind(type: ts.Type): HandleKind | undefined {
     return pinnedHandle(type, true);
@@ -167,7 +164,6 @@ export function pinnedResourceValueKind(
     const kind = symbol ? pinnedResourceKind(symbol.name) : undefined;
     return kind && declaredIn(symbol, "babylon") ? kind : undefined;
 }
-
 
 /** The handle kind a lowered library's record of this pinned name is held as. */
 export function pinnedRecordHandleKind(name: string): HandleKind | undefined {

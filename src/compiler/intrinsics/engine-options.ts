@@ -10,26 +10,10 @@ import ts from "typescript";
 import type { Feature, Value } from "../types.js";
 import { isSampleCount } from "../option-helpers.js";
 
-
-
 /** A render target's extent the run computes, as a `double`: its dimension, snapshot when the target is created. */
 export function renderTargetDimensionCpp(number: string): string {
     return `bbl::render_target_dimension(${number})`;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 /** Which render textures a slot accepts (`compileRenderTextureValue`). */
 export interface RenderTextureSlot {
@@ -86,10 +70,6 @@ export function compileRenderTextureValue(
     }
     return value.cpp;
 }
-
-
-
-
 
 /** The engine's precision policy, as `createEngine` reads it. */
 interface EnginePrecisionPolicy {

@@ -9,7 +9,12 @@ import {
     accessedPropertySymbol,
     resolvedSymbol,
 } from "./symbols.js";
-import { isOperandSelection, unwrapExpression, valueOperands, variableKind } from "./syntax.js";
+import {
+    isOperandSelection,
+    unwrapExpression,
+    valueOperands,
+    variableKind,
+} from "./syntax.js";
 
 /**
  * The object or array literal whose object `node` names through `const`
@@ -93,17 +98,6 @@ export function yieldsFreshObject(
 ): boolean {
     return fresh(checker, node, new Set());
 }
-
-
-
-
-
-
-
-
-
-
-
 
 function fresh(
     checker: ts.TypeChecker,
@@ -236,7 +230,6 @@ function callsFreshArrayBuiltin(
         )
     );
 }
-
 
 /**
  * Whether an array expression evaluates to an array no other reference

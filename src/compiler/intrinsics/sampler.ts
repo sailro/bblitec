@@ -5,7 +5,6 @@ import {
 } from "../../lowering/gpu-schema.js";
 import { pinnedSamplerKey } from "../../lowering/sampler-pool.js";
 
-
 /**
  * The state of the pool's sampler for a descriptor's members
  * (`getOrCreateSampler`): each member the pool's key reads given or the
@@ -62,5 +61,3 @@ export function deviceSamplerCpp(
 ): string {
     return `bbl::create_device_sampler(${device}, ${gpuSamplerDescriptorCpp(given)})`;
 }
-
-

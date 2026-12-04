@@ -46,7 +46,6 @@ export function localClassOfSymbol(
     return undefined;
 }
 
-
 /** Instance fields include the properties declared by constructor parameters. */
 function classInstanceProperties(
     declaration: ts.ClassLikeDeclaration,
@@ -299,8 +298,6 @@ export function classMemberTable(
     return table;
 }
 
-
-
 /** The class and every class it extends, most derived first. */
 export function classChain(table: ClassMemberTable): ClassMemberTable[] {
     const chain: ClassMemberTable[] = [];
@@ -313,7 +310,6 @@ export function classChain(table: ClassMemberTable): ClassMemberTable[] {
     }
     return chain;
 }
-
 
 /** Whether `table`'s class is `ancestor` or extends it. */
 function classExtends(
@@ -341,14 +337,6 @@ export function classMethod(
     }
     return declared;
 }
-
-
-
-
-
-
-
-
 
 /** Methods the language calls on any object it is handed, by name. */
 const LANGUAGE_PROTOCOL_METHODS: ReadonlySet<string> = new Set([
@@ -596,14 +584,6 @@ function memberHolder(
         ? checker.getTypeOfSymbol(symbol)
         : checker.getDeclaredTypeOfSymbol(symbol);
 }
-
-
-
-
-
-
-
-
 
 /**
  * Each program's subclass edges (`ClassHierarchy.subclasses`): derived

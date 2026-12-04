@@ -1,7 +1,5 @@
-
 import ts from "typescript";
 import { type UiMarkupShape } from "./ui-markup-values.js";
-
 
 type UiMarkupPart =
     | string
@@ -34,19 +32,3 @@ type UiMarkupBranching =
           expression: ts.Expression;
           alternatives: readonly string[];
       };
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

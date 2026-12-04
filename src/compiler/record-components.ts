@@ -5,8 +5,14 @@ import {
     type DeclarationOrigin,
 } from "./symbols.js";
 import { TYPED_ARRAY_KINDS } from "./data-types/typed-arrays.js";
-import { holdsOnly, arrayElementType, callSignatures, classInstanceDeclaration, isObjectLiteralType, unionMembers } from "./type-facts.js";
-
+import {
+    holdsOnly,
+    arrayElementType,
+    callSignatures,
+    classInstanceDeclaration,
+    isObjectLiteralType,
+    unionMembers,
+} from "./type-facts.js";
 
 /**
  * The identity a record type keeps across the program: its declared name,
@@ -180,7 +186,6 @@ function isPlainRecord(checker: ts.TypeChecker, type: ts.Type): boolean {
     return recordShape(checker, type, false);
 }
 
-
 function recordShape(
     checker: ts.TypeChecker,
     type: ts.Type,
@@ -247,7 +252,6 @@ function isRecordLike(checker: ts.TypeChecker, type: ts.Type): boolean {
     return isPlainRecord(checker, type) || isRecordUnion(checker, type);
 }
 
-
 /**
  * The types a record type's property holds: its own; a union's, the
  * union of its arms' where every arm declares it, and each declaring
@@ -295,12 +299,6 @@ export interface RecordJoin {
         "value" | "element" | "assertion" | "spread" | "construction";
 }
 
-
-
-
-
-
-
 /** One assignable stored signature on each side, with corresponding slots. */
 function compatibleSignatures(
     checker: ts.TypeChecker,
@@ -319,10 +317,6 @@ function compatibleSignatures(
         ? [a, b]
         : undefined;
 }
-
-
-
-
 
 /**
  * Whether no write replaces `property` on records of `owner`: a pure

@@ -40,15 +40,10 @@ import {
     ANY_KEY,
 } from "./syntax.js";
 import { pathStartsWith, type KeyPath } from "./projections.js";
-import {
-    typeCanCarryReference,
-    unionMembers,
-} from "./type-facts.js";
+import { typeCanCarryReference, unionMembers } from "./type-facts.js";
 import { bindingRebinds, fileRebinds } from "./binding-rebinds.js";
 import { literalHeldValuesAt } from "./kept-values.js";
 import { aliasSites, type AliasSite } from "./user-functions.js";
-
-
 
 interface Origin {
     expression: ts.Expression;
@@ -58,11 +53,6 @@ interface Origin {
     absent?: true;
 }
 type Environment = ReadonlyMap<ts.Symbol, Origin>;
-
-
-
-
-
 
 /**
  * An array method call that stores no element the array did not hold: one
@@ -185,9 +175,6 @@ interface SourceGraph {
     >;
 }
 
-
-
-
 interface MemberWrite {
     readonly path: KeyPath;
     /** Absent: a write whose value the source does not spell (a method writing its receiver). */
@@ -216,16 +203,10 @@ function storedValue(
     return kind === "assign" || kind === "logical" ? stored : undefined;
 }
 
-
-
-
 /** The step a key takes: itself, or any element for an index or a run-time key. */
 function keyStep(key: string | undefined): string {
     return key === undefined || keyIndex(key) !== undefined ? ANY_KEY : key;
 }
-
-
-
 
 /** The step an access takes. */
 function memberStep(
@@ -1109,8 +1090,6 @@ function sourceGraph(
     sourceGraphs.set(checker, graph);
     return graph;
 }
-
-
 
 /**
  * Whether `symbol` is assigned, and every assignment sits in a named

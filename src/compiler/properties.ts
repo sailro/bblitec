@@ -1,8 +1,5 @@
-
 import { snakeCase } from "../cpp-literals.js";
-import {
-    CAMERA_LIMIT_PROPERTIES,
-} from "./camera-setters.js";
+import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 import { type DataType } from "./data-types.js";
 import { EmissionMap } from "./emission-transaction.js";
 import {
@@ -20,11 +17,14 @@ import {
     PANNER_PROPERTIES,
     SOURCE_LOOP_MEMBERS,
 } from "./web-audio-members.js";
-import {
-    type TypedArrayElement,
-} from "../engine-operations.js";
+import { type TypedArrayElement } from "../engine-operations.js";
 import { recordAt } from "./record-access.js";
-import { optionalPresentCpp, type Feature, type Value, type ValueKind } from "./types.js";
+import {
+    optionalPresentCpp,
+    type Feature,
+    type Value,
+    type ValueKind,
+} from "./types.js";
 import { RENDER_TARGET_FACADE_FEATURE } from "./render-target-options.js";
 
 /** A property the compiled surface deliberately does not serve. */
@@ -279,7 +279,6 @@ const handleCollections: readonly HandleCollectionRead[] = [
 ];
 
 const handleCollectionsByKey = indexRules(handleCollections);
-
 
 /** `node.<name>`: every automatable parameter the PAL serves (`web-audio-members.ts`). */
 const AUDIO_PARAM_RULES: readonly PropertyRule[] = AUDIO_PARAM_NAMES.map(
@@ -845,7 +844,6 @@ export function handleCollectionLocation(
     const rule = ruleFor(handleCollectionsByKey, { kind: owner }, property);
     return rule && nativeLocation(rule, ownerCpp, engineCpp);
 }
-
 
 /**
  * A Touch snapshot's numbers (`bbl::DomTouch`), by member: pageX/pageY read
@@ -2459,8 +2457,6 @@ const propertyRules: readonly PropertyRule[] = [
     })),
 ];
 
-
-
 /**
  * The native field a camera property stores into, or undefined when the
  * property is not one of them.
@@ -2509,9 +2505,6 @@ export function cameraRecordRule(
     return CAMERA_RECORD_FIELDS.get(property);
 }
 
-
-
-
 /**
  * The material facts a read of a mesh's `material` carries from its owner
  * (`carriesScenePbrMaterial`): the scene PBR material or the Standard
@@ -2550,10 +2543,6 @@ export function carriedMaterialFacts(
     };
 }
 
-
-
-
-
 /** The modifier keys keyboard, mouse and touch events report (`bbl::PlatformModifierKeys`). */
 const MODIFIER_FIELDS = new EmissionMap<string, string>([
     ["shiftKey", "shift_key"],
@@ -2572,9 +2561,6 @@ const TOUCH_EVENT_LISTS: ReadonlyMap<string, string> = new Map([
     ["targetTouches", "TargetTouches"],
     ["changedTouches", "ChangedTouches"],
 ]);
-
-
-
 
 /** A mouse event's number members and their `bbl::PlatformMouseEvent` fields. */
 const MOUSE_EVENT_NUMBERS: ReadonlyMap<string, string> = new Map([
@@ -2666,11 +2652,6 @@ export const TOUCH_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
         ),
     ]);
 
-
-
-
-
-
 /** `element.<name>` of a tree read (`parentNode`): the `std::optional` element; undefined for another member. */
 export function uiTreeReadCpp(
     engine: string,
@@ -2699,5 +2680,3 @@ const UI_TREE_READS: ReadonlyMap<string, string> = new Map([
     ["previousSibling", "PreviousNode"],
     ["nextSibling", "NextNode"],
 ]);
-
-

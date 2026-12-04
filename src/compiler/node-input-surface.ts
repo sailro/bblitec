@@ -1,4 +1,3 @@
-
 /** The feature a node material's public inputs reach. */
 export const NODE_INPUTS_FEATURE = "material:node-inputs";
 
@@ -26,6 +25,3 @@ export const NODE_INPUT_REFUSALS = {
         "Node inputs support direct texture or scalar value assignment only; computed mutation is not represented.",
     order: "Node input texture changes require setup before scene registration; captured bind-group replacement is not represented.",
 } as const;
-
-
-

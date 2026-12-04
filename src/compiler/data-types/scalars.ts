@@ -44,7 +44,6 @@ function typedArray(kind: TypedArrayKind) {
 const BASE_EVENT_REF = "bbl::js::BaseEventRef";
 const EVENT_REF = "bbl::js::EventRef";
 
-
 /**
  * The C++ type a platform event reference reads (`.get()`): the base event
  * reads as its reference, the others as their payload.

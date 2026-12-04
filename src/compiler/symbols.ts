@@ -142,7 +142,6 @@ export function pinnedInterfaceType(
     return type;
 }
 
-
 /** See {@link DeclarationOrigin}. */
 export function declarationOrigin(declaration: ts.Node): DeclarationOrigin {
     const file = declaration.getSourceFile();
@@ -153,10 +152,6 @@ export function declarationOrigin(declaration: ts.Node): DeclarationOrigin {
     }
     return origin;
 }
-
-
-
-
 
 /**
  * Whether any declaration of a symbol has one of `origins`. Any, because a
@@ -171,7 +166,6 @@ export function declaredIn(
         origins.includes(declarationOrigin(declaration)),
     );
 }
-
 
 /** Whether a symbol is declared by the browser document's library files. */
 export function declaredInDomLibrary(symbol: ts.Symbol | undefined): boolean {
@@ -681,8 +675,6 @@ export function valueSymbolNames(
     return namesBySymbol(checker, file, valueSymbolOf);
 }
 
-
-
 /**
  * The declaration a call, construction or tag resolves to: a function,
  * method, constructor or signature; a JSDoc signature declares none.
@@ -730,8 +722,6 @@ export function calledFunction(
         ? functionOfDeclaration(binding)
         : undefined;
 }
-
-
 
 /** The member a dotted access or a literal-typed computed key names. */
 export function accessedPropertySymbol(
@@ -783,7 +773,6 @@ export function sameReference(
     }
     return false;
 }
-
 
 /**
  * The user accessors a member access runs: getters for a read (`"get"`),
@@ -1121,7 +1110,6 @@ export function isLibraryStatic(
     return member?.owner === owner && member.name === name;
 }
 
-
 /** A reader's view of {@link namedMember}, bound to its program. */
 export type MemberReader = (node: ts.Node) => NamedMember | undefined;
 
@@ -1157,8 +1145,6 @@ export function typeMayHoldKey(
         checker.getIndexInfosOfType(type).length > 0
     );
 }
-
-
 
 /** The names the library binds the global object itself to. */
 export const GLOBAL_OBJECT_NAMES: ReadonlySet<string> = new Set([

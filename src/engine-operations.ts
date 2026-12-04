@@ -1803,27 +1803,26 @@ export const SPHERE_OPTIONS: EngineOptions<[string, string, string, string]> = {
 };
 
 /** `createFlatGroundData`'s options, in the order the native record takes them. */
-const GROUND_OPTIONS: EngineOptions<
-    [string, string, string, string, string]
-> = {
-    names: ["width", "height", "subdivisions", "uvScale"],
-    forms: {
-        width: "double",
-        height: "double",
-        subdivisions: "count",
-        uvScale: "float2",
-    },
-    fields: (option) => [
-        option("width") ?? "1.0",
-        option("height") ?? "1.0",
-        option("subdivisions") ?? "1u",
-        option("uvScale.0") ?? "1.0f",
-        option("uvScale.1") ?? "1.0f",
-    ],
-    // The UV scale's lanes are a `bbl::Vec2`.
-    initializer: ([width, height, subdivisions, u, v]) =>
-        `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
-};
+const GROUND_OPTIONS: EngineOptions<[string, string, string, string, string]> =
+    {
+        names: ["width", "height", "subdivisions", "uvScale"],
+        forms: {
+            width: "double",
+            height: "double",
+            subdivisions: "count",
+            uvScale: "float2",
+        },
+        fields: (option) => [
+            option("width") ?? "1.0",
+            option("height") ?? "1.0",
+            option("subdivisions") ?? "1u",
+            option("uvScale.0") ?? "1.0f",
+            option("uvScale.1") ?? "1.0f",
+        ],
+        // The UV scale's lanes are a `bbl::Vec2`.
+        initializer: ([width, height, subdivisions, u, v]) =>
+            `${width}, ${height}, ${subdivisions}, bbl::Vec2{${u}, ${v}}`,
+    };
 
 /** The height range a height map displaces its grid by: `minHeight` and `maxHeight`, the pin's 0 and 1 where omitted. */
 function heightRangeFields(

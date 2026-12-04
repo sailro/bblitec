@@ -1,4 +1,3 @@
-
 /**
  * The global object's host properties programs redefine, and how each is
  * represented:
@@ -31,7 +30,6 @@ const ACCESSOR_NAMES = [...HOST_GLOBALS]
     .map(([name]) => `'${name}'`)
     .join(", ");
 
-
 function accessorRow(
     name: string,
 ): Extract<HostGlobal, { kind: "accessor" }> | undefined {
@@ -49,7 +47,6 @@ function realmHostAccessorSlot(name: string): string {
 export function realmHostAccessorCpp(name: string): string {
     return `bbl::pal::realm_host_accessor(${realmHostAccessorSlot(name)})`;
 }
-
 
 /**
  * A read of the host accessor `name` as a double: a Window realm's current

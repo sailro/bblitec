@@ -2430,10 +2430,6 @@ export class EvaluationOrder {
     }
 }
 
-
-
-
-
 /** A number literal, or arithmetic over number literals, folded. */
 function literalNumber(expression: ts.Expression): number | undefined {
     const node = unwrapExpression(expression);

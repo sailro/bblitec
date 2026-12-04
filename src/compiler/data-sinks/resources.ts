@@ -1,6 +1,3 @@
-
-
-
 /** A `Texture2D` record's GPU parts, by name, in the native constructor's order. */
 export const TEXTURE2D_PARTS = [
     "texture",
@@ -29,22 +26,3 @@ export function texture2DFromPartsCpp(
 export function gpuTextureViewCpp(engine: string, texture: string): string {
     return `bbl::create_texture_view(${engine}, ${texture})`;
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

@@ -1,9 +1,5 @@
 import { EmissionMap } from "./emission-transaction.js";
 
-
-
-
-
 /** The calendar and clock fields the `get<Field>`/`getUTC<Field>` getters read. */
 const DATE_FIELDS: ReadonlyMap<string, string> = new EmissionMap([
     ["FullYear", "year"],
@@ -79,9 +75,6 @@ export function dateFieldMethodCpp(
         : `bbl::${method.utc ? "js::date_utc_field" : "pal::date_local_field"}(${date}, ${field})`;
 }
 
-
-
-
 /**
  * `bbl::js::date_utc`'s seven arguments from up to seven given fields (the
  * C++ of numbers): a missing year is NaN, a missing month 0, a missing day
@@ -94,4 +87,3 @@ export function dateUtcArgumentsCpp(fields: readonly string[]): string {
         (_, index) => fields[index] ?? defaults[index] ?? "0.0",
     ).join(", ");
 }
-
