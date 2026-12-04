@@ -10,10 +10,8 @@
  * spelling needs.
  *
  * `Math.max`/`Math.min` are deliberately absent: they are n-ary and lower a
- * spread over a numeric container as a loop, so `DataLowerer.compileMathCall`
- * owns them as one arm rather than this table pretending they are one call.
- * That arm spells an argument list through `mathExtremeCall`, the spelling
- * pinned bodies lower `Math.max`/`Math.min` through too.
+ * spread over a numeric container as a loop: `mathExtremeCall` spells their
+ * argument list, for programs and pinned bodies alike.
  */
 import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";

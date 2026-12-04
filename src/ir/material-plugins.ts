@@ -450,12 +450,6 @@ export function materialPluginFold(
                 label,
             ),
         fail: (node, message) => refuse(node, message),
-        bindings: {
-            withBoundParameters: (_parameters, work) => work(),
-        },
-        dataLowerer: {
-            fixedTupleElement: (_value, _index, node) => refuse(node, UNFOLDED),
-        },
     };
 }
 

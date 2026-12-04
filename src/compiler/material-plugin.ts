@@ -15,7 +15,7 @@ import {
  * Standard retains its existing fragment texture contract.
  */
 import ts from "typescript";
-import { argumentAt, isSuspensionPoint, yieldedOperands } from "./syntax.js";
+import { isSuspensionPoint, yieldedOperands } from "./syntax.js";
 import { LoweringContext, sharedPinnedContext } from "../lowering/context.js";
 import { tryResolveFunctionDeclaration } from "./user-functions.js";
 import type {
@@ -55,33 +55,10 @@ interface MaterialPluginContext extends Pick<
 > {}
 
 /**
- * What a fold reads of its compiler (`MaterialPluginContext`'s members it
- * calls); the IR's engine reach supplies what its closed runs answer.
+ * What a fold reads of its compiler; the IR's engine reach supplies what
+ * its closed runs answer.
  */
-export interface MaterialPluginFoldContext extends Omit<
-    MaterialPluginContext,
-    "bindings" | "dataLowerer"
-> {
-    /** Binds a bounded factory's parameters while `work` folds its body. */
-    readonly bindings: {
-        withBoundParameters<T>(
-            parameters: readonly {
-                name: ts.Identifier;
-                value: Value;
-                compileTime?: boolean;
-            }[],
-            work: () => T,
-        ): T;
-    };
-    /** A product-typed array's element at a fixed index. */
-    readonly dataLowerer: {
-        fixedTupleElement(
-            value: Value,
-            index: number,
-            node: ts.Node,
-        ): Value | undefined;
-    };
-}
+export type MaterialPluginFoldContext = MaterialPluginContext;
 
 /**
  * The family whose bridge reads a material's `plugins`, or undefined
@@ -468,16 +445,13 @@ interface FoldedMaterialPlugin {
  * members read.
  *
  * The module header states why the factory call is seen through; what this
- * carries is the result of doing so — the object literal, plus the
- * parameter bindings its members resolve against. A body with anything but
+ * carries is the result of doing so: the object literal. A body with anything but
  * one return in it refuses: a statement could compute a name or a sampler
  * list this fold has no way to observe, and a branch would make the
  * composed fragment depend on which arm ran.
  */
 interface PluginObjectSite {
     object: ts.ObjectLiteralExpression;
-    /** The factory parameters, bound while the object's members are folded. */
-    bindings: readonly { name: ts.Identifier; value: Value }[];
     owner?: Value;
 }
 
@@ -489,7 +463,7 @@ function pluginObjectSite(
         context.resolveStaticExpression(expression),
     );
     if (ts.isObjectLiteralExpression(resolved)) {
-        return { object: resolved, bindings: [] };
+        return { object: resolved };
     }
     if (ts.isCallExpression(resolved)) {
         return pluginFactorySite(context, resolved);
@@ -500,7 +474,7 @@ function pluginObjectSite(
             !ts.isIdentifier(method) &&
             ts.isObjectLiteralExpression(method.parent)
         )
-            return { object: method.parent, bindings: [], owner };
+            return { object: method.parent, owner };
     }
     context.fail(
         expression,
@@ -560,7 +534,7 @@ function pluginFactorySite(
                 "never saw.",
         );
     }
-    const bindings = declaration.parameters.map((parameter, index) => {
+    for (const parameter of declaration.parameters)
         if (
             !ts.isIdentifier(parameter.name) ||
             parameter.dotDotDotToken ||
@@ -573,12 +547,7 @@ function pluginFactorySite(
                     "parameter is not folded.",
             );
         }
-        return {
-            name: parameter.name,
-            value: context.compileValue(argumentAt(call, index)),
-        };
-    });
-    return { object, bindings };
+    return { object };
 }
 
 /** One `MaterialPlugin` object literal, inline or from a bounded factory. */
@@ -590,15 +559,13 @@ function foldMaterialPlugin(
 ): FoldedMaterialPlugin {
     const site = pluginObjectSite(context, expression);
     const fold = () =>
-        context.bindings.withBoundParameters(site.bindings, () =>
-            foldPluginObject(
-                context,
-                expression,
-                site.object,
-                family,
-                declared,
-                site.owner,
-            ),
+        foldPluginObject(
+            context,
+            expression,
+            site.object,
+            family,
+            declared,
+            site.owner,
         );
     return site.owner ? context.withRecordScopes(site.owner, fold) : fold();
 }
@@ -1272,11 +1239,6 @@ function foldTexturePushes(
         const array = context.compileValue(node);
         if (array.tupleElements || array.staticElements)
             return array.tupleElements ?? array.staticElements!;
-        if (array.dataType?.kind === "product") {
-            return array.dataType.elements.map((_type, index) =>
-                context.dataLowerer.fixedTupleElement(array, index, node)!,
-            );
-        }
         const cardinality = array.collectionCardinality;
         const sourceType = context.checker.getTypeAtLocation(node);
         if (
@@ -1324,21 +1286,17 @@ function foldTexturePushes(
                     );
                 const identity = identityFor(statement.expression);
                 const elements = elementsFor(statement.expression);
-                elements.forEach((value, index) => {
+                elements.forEach((_element, index) => {
                     aliases.set(symbol, {
                         root: identity.root,
                         path: [...identity.path, `[${index}]`],
                     });
                     // This fold accepts only pushes of existing texture
                     // identities; no runtime iteration binding is needed.
-                    context.bindings.withBoundParameters(
-                        [{ name, value, compileTime: true }],
-                        () =>
-                            walk(
-                                ts.isBlock(statement.statement)
-                                    ? statement.statement.statements
-                                    : [statement.statement],
-                            ),
+                    walk(
+                        ts.isBlock(statement.statement)
+                            ? statement.statement.statements
+                            : [statement.statement],
                     );
                 });
                 aliases.delete(symbol);

@@ -710,10 +710,7 @@ export interface LoweringServices {
     readonly unwrap: (expression: ts.Expression) => ts.Expression;
     /** As unwrap, but an await that suspends (a worker realm's) is kept. */
     readonly unwrapValue: (expression: ts.Expression) => ts.Expression;
-    /**
-     * The argument a parameter `identifier` reads in the inlined call being
-     * lowered (`UserFunctionLowerer.inlinedArgument`), if it reads one.
-     */
+    /** The argument a parameter `identifier` reads in the inlined call being lowered, if it reads one. */
     inlinedParameterArgument(
         identifier: ts.Identifier,
     ): ts.Expression | undefined;
