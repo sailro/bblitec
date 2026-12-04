@@ -4356,6 +4356,14 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                         (sites.get(expression.callee.function) ?? 0) + 1,
                     );
             });
+        // Whether a helper copies a parameter onto an object, once per pass.
+        const assigns = new Map<IrFunction, boolean>();
+        const copies = (fn: IrFunction): boolean => {
+            let known = assigns.get(fn);
+            if (known === undefined)
+                assigns.set(fn, (known = assignsParameter(fn)));
+            return known;
+        };
         // An async helper only where its call is awaited, handing back no
         // promise: its awaits then run in the caller's, the awaited value
         // the one it returns.
@@ -4376,7 +4384,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
                 (helper.async ? awaited : !awaited) &&
                 // A copying helper's last call too: its argument is the
                 // literal its stores spell.
-                ((sites.get(helper) ?? 0) > 1 || assignsParameter(helper)) &&
+                ((sites.get(helper) ?? 0) > 1 || copies(helper)) &&
                 call?.kind === "call" &&
                 passesEach(call, helper) &&
                 inlinedHelper(
@@ -4412,7 +4420,7 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
         const assigning = (call: IrExpression | undefined): boolean =>
             call?.kind === "call" &&
             call.callee.kind === "function" &&
-            assignsParameter(call.callee.function);
+            copies(call.callee.function);
         const statementHelper = (
             call: IrExpression | undefined,
             caller: IrFunction,
