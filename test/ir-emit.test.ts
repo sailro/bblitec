@@ -763,7 +763,10 @@ console.log(a.size + b.id, all.length);
     const program = b.program();
     const cpp = emitProgram(program, analyzeStorage(program, b.checker));
     // Objects are shaped at run time: each property site reads through its inline cache.
-    assert.match(cpp, /bbl::ir::get\(g\d+_a\.ref\("a"\), "size", cache_\d+\)/);
+    assert.match(
+        cpp,
+        /bbl::ir::get(?:_in)?\(g\d+_a\.ref\("a"\), "size", cache_\d+\)/,
+    );
     assert.match(cpp, /bbl::ir::get\(l\d+_n, "name", cache_\d+\)/);
     await check(t, "records", b);
 });

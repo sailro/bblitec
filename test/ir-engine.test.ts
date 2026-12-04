@@ -4682,7 +4682,7 @@ await startEngine(engine);
     // `p` and `q` are the live vectors of the node read once into a local of
     // its own, read where they are (`inlineEngineAliases`).
     assert.match(cpp, /\.rotation_quaternion\.w\)/);
-    assert.match(cpp, /\w+_node\)\.position\.x\)/);
+    assert.match(cpp, /\w+_node\)\.position\.x[ )]/);
     assert.doesNotMatch(cpp, /\w+_p = /);
 });
 
@@ -7839,7 +7839,7 @@ main().catch(console.error);
     ])
         assert.match(
             compile(body).cpp,
-            /bbl::handle_at\([^;]*\.meshes, \w+_node\)\.position = bbl::Vec3d\{[^;]*\w+_node\)\.position\.x\)/,
+            /bbl::handle_at\([^;]*\.meshes, \w+_node\)\.position = bbl::Vec3d\{[^;]*\w+_node\)\.position\.x[ )]/,
         );
     const refusal =
         /The engine property position of a mesh is not spelled yet\./;

@@ -993,6 +993,8 @@ export function analyzeStorage(
                 : checked;
     };
 
+    const numericOperands = lenientNumberReads(program, checker);
+
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -1023,8 +1025,16 @@ export function analyzeStorage(
             return unchecked.has(value)
                 ? { kind: "dynamic" }
                 : produced(value.type, producedLocals.get(value));
-        // A view (`!`, `as`) has no run-time effect: it holds its value as the value is held.
-        if (value.kind === "view") return representation(value.value);
+        // A view (`!`, `as`) has no run-time effect: it holds its value as
+        // the value is held. A primitive the program asserts present
+        // (`buf[i]!`) is held unboxed, checked when it is read.
+        if (value.kind === "view") {
+            const inner = representation(value.value);
+            if (inner.kind !== "dynamic" || !ts.isNonNullExpression(value.node))
+                return inner;
+            const checked = representationOf(checker, value.type, bakedVideos);
+            return unboxed(checked) ? checked : inner;
+        }
         // A frame-graph context's graph is natively the context itself.
         if (
             value.kind === "property" &&
@@ -1044,8 +1054,12 @@ export function analyzeStorage(
                 : produces(value),
         );
         // A handle local given other engine objects, or a field given a
-        // value held dynamic, is read as it is held.
-        return (unboxed(checked) && mayBeUnchecked(value)) ||
+        // value held dynamic, is read as it is held. A number read whose
+        // consumer takes undefined as NaN is held as a number, its
+        // undefined NaN (`IrStorage.lenient`).
+        return (unboxed(checked) &&
+            mayBeUnchecked(value) &&
+            !(checked.kind === "number" && lenient(value))) ||
             (checked.kind === "handle" &&
                 ((value.kind === "local" && unchecked.has(value.local)) ||
                     (value.kind === "property" &&
@@ -1159,6 +1173,15 @@ export function analyzeStorage(
                 (from.kind === "handle" && from.handle !== into.handle))
         );
     };
+
+    /** A property or element read of a number whose consumer takes undefined as NaN. */
+    function lenient(value: IrExpression): boolean {
+        return (
+            (value.kind === "element" || value.kind === "property") &&
+            numericOperands.has(value) &&
+            representationOf(checker, value.type, bakedVideos).kind === "number"
+        );
+    }
 
     // The locals an unchecked value may be stored in, to a fixed point.
     const unchecked = new Set<IrLocal>();
@@ -1283,6 +1306,7 @@ export function analyzeStorage(
     };
     return {
         libraryClass,
+        lenient,
         // A program holding no engine holds no engine object: a value its
         // type names one of is any value (an empty list typed as handles).
         representation: (value) => {
@@ -1551,4 +1575,171 @@ function heldKind(
         default:
             return "dynamic";
     }
+}
+
+/** The binary operators that take each operand as ToNumber (or ToNumeric) takes it. */
+const NUMERIC_OPERATORS: ReadonlySet<string> = new Set([
+    "-",
+    "*",
+    "/",
+    "%",
+    "**",
+    "<<",
+    ">>",
+    ">>>",
+    "&",
+    "|",
+    "^",
+    "<",
+    "<=",
+    ">",
+    ">=",
+]);
+
+/**
+ * The expressions whose consumer cannot tell undefined from NaN, so a
+ * number read that may be undefined (an element past the end, a property
+ * an object lacks) can be held as a number, its undefined NaN: an operand
+ * of an arithmetic, bitwise or relational operator, of `+` or an equality
+ * whose other operand is a number, of unary `-`, `+`, `~` or `!`, a
+ * condition, the left of `||`, the value of a compound numeric store, and
+ * a store into a number local every read of which is one of these. A view
+ * or a conditional in such a place passes it on to its value or its arms.
+ */
+function lenientNumberReads(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ReadonlySet<IrExpression> {
+    const operands = new Set<IrExpression>();
+    const reads = new Map<IrLocal, IrExpression[]>();
+    const stores = new Map<IrLocal, IrExpression[]>();
+    const isNumber = (value: IrExpression): boolean =>
+        representationOf(checker, value.type).kind === "number";
+    // An object read by number keys only (an array, a typed array, a
+    // `Record<number, T>`): undefined and NaN both name a key it lacks.
+    const numberKeyed = (value: IrExpression): boolean => {
+        const type = checker.getNonNullableType(value.type);
+        return (
+            checker.getIndexInfoOfType(type, ts.IndexKind.Number) !==
+                undefined &&
+            checker.getIndexInfoOfType(type, ts.IndexKind.String) === undefined
+        );
+    };
+    const absent = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "constant" &&
+            (read.value === null || read.value === undefined)
+        );
+    };
+    const store = (local: IrLocal, value: IrExpression): void => {
+        const known = stores.get(local);
+        if (known) known.push(value);
+        else stores.set(local, [value]);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                switch (value.kind) {
+                    case "local": {
+                        const known = reads.get(value.local);
+                        if (known) known.push(value);
+                        else reads.set(value.local, [value]);
+                        break;
+                    }
+                    case "binary":
+                        if (NUMERIC_OPERATORS.has(value.operator)) {
+                            operands.add(value.left);
+                            operands.add(value.right);
+                        } else if (
+                            value.operator === "+" ||
+                            value.operator === "===" ||
+                            value.operator === "!==" ||
+                            value.operator === "==" ||
+                            value.operator === "!="
+                        ) {
+                            if (isNumber(value.right) && !absent(value.right))
+                                operands.add(value.left);
+                            if (isNumber(value.left) && !absent(value.left))
+                                operands.add(value.right);
+                        }
+                        break;
+                    case "unary":
+                        if (
+                            value.operator !== "typeof" &&
+                            value.operator !== "void"
+                        )
+                            operands.add(value.operand);
+                        break;
+                    case "conditional":
+                        operands.add(value.test);
+                        break;
+                    case "element":
+                        if (numberKeyed(value.object))
+                            operands.add(value.index);
+                        break;
+                    case "logical":
+                        if (value.operator === "||") operands.add(value.left);
+                        break;
+                    case "update":
+                        if (
+                            value.target.kind === "element" &&
+                            numberKeyed(value.target.object)
+                        )
+                            operands.add(value.target.index);
+                        break;
+                    case "assign":
+                        if (
+                            value.target.kind === "element" &&
+                            numberKeyed(value.target.object)
+                        )
+                            operands.add(value.target.index);
+                        if (
+                            value.operator !== undefined &&
+                            (NUMERIC_OPERATORS.has(value.operator) ||
+                                value.operator === "+") &&
+                            isNumber(value.value) &&
+                            isNumber(value)
+                        )
+                            operands.add(value.value);
+                        else if (
+                            value.operator === undefined &&
+                            value.target.kind === "local"
+                        )
+                            store(value.target.local, value.value);
+                        break;
+                }
+            },
+            (statement) => {
+                if (statement.kind === "if") operands.add(statement.test);
+                else if (statement.kind === "loop" && statement.test)
+                    operands.add(statement.test);
+                else if (statement.kind === "declare" && statement.initializer)
+                    store(statement.local, statement.initializer);
+            },
+        );
+    // A number local every read of which takes undefined as NaN takes its
+    // stores so; a view or a conditional passes its place on.
+    for (let changed = true; changed;) {
+        changed = false;
+        const add = (value: IrExpression): void => {
+            if (operands.has(value)) return;
+            operands.add(value);
+            changed = true;
+        };
+        for (const value of [...operands])
+            if (value.kind === "view") add(value.value);
+            else if (value.kind === "conditional") {
+                add(value.then);
+                add(value.otherwise);
+            }
+        for (const [local, values] of stores)
+            if (
+                representationOf(checker, local.type).kind === "number" &&
+                (reads.get(local) ?? []).every((read) => operands.has(read))
+            )
+                values.forEach(add);
+    }
+    return operands;
 }

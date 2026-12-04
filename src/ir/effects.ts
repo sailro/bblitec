@@ -4,7 +4,7 @@
  * decide with.
  */
 import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
-import type { IrExpression, IrProgram } from "./model.js";
+import type { IrExpression, IrFunction, IrProgram } from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import { walker, walkFunction } from "./walk.js";
 
@@ -126,6 +126,101 @@ export function readsRunAccessor(
     return runs;
 }
 
+/** The expression kinds whose evaluation may write state or run program code. */
+const EFFECT_KINDS: ReadonlySet<string> = new Set([
+    "call",
+    "new",
+    "new-intrinsic",
+    "construct",
+    "assign",
+    "update",
+    "delete",
+    "await",
+    "yield",
+    "tagged-template",
+    // A module's evaluation runs its top level.
+    "dynamic-import",
+]);
+
+/** The expression kinds that read only their operands. */
+const OPERATOR_KINDS: ReadonlySet<string> = new Set([
+    "constant",
+    "closure",
+    "binary",
+    "unary",
+    "logical",
+    "conditional",
+    "view",
+    "sequence",
+    "template",
+]);
+
+/**
+ * Whether one expression, its operands aside, reads no state a write
+ * could change: an operator, a read of a local nothing reassigns (or of
+ * `own`'s own local), a pure library call, a call of a function that
+ * reads none (`statelessFunction`), or a store into `own`'s own local.
+ */
+function stateless(value: IrExpression, own?: IrFunction): boolean {
+    if (OPERATOR_KINDS.has(value.kind)) return true;
+    if (value.kind === "local")
+        return !value.local.reassigned || value.local.function === own;
+    if (pureStringCall(value) || pureNumberCall(value)) return true;
+    if (value.kind === "call")
+        return (
+            value.callee.kind === "function" &&
+            !value.optional &&
+            value.callee.receiver === undefined &&
+            statelessFunction(value.callee.function)
+        );
+    return (
+        own !== undefined &&
+        (value.kind === "assign" || value.kind === "update") &&
+        value.target.kind === "local" &&
+        value.target.local.function === own &&
+        !value.target.local.captured
+    );
+}
+
+/**
+ * Whether a program function computes its result from its arguments and
+ * from locals nothing reassigns alone (`stateless` throughout), throwing
+ * nothing. A function in the middle of its own question is not.
+ */
+const statelessFunctions = new WeakMap<IrFunction, boolean>();
+function statelessFunction(fn: IrFunction): boolean {
+    const answer = statelessFunctions.get(fn);
+    if (answer !== undefined) return answer;
+    statelessFunctions.set(fn, false);
+    let result = !fn.async && !fn.generator;
+    if (result)
+        walkFunction(
+            fn,
+            (value) => {
+                if (result && !stateless(value, fn)) result = false;
+            },
+            (statement) => {
+                if (statement.kind === "throw" || statement.kind === "try")
+                    result = false;
+            },
+        );
+    statelessFunctions.set(fn, result);
+    return result;
+}
+
+/**
+ * Whether evaluating the expression reads nothing a write could change
+ * (`stateless` throughout): its value is the same before and after any
+ * other operand runs.
+ */
+export function readsNoState(expression: IrExpression): boolean {
+    let result = true;
+    walker((value) => {
+        if (result && !stateless(value)) result = false;
+    }).expression(expression);
+    return result;
+}
+
 /**
  * Whether evaluating the expression may write state: a call, an
  * assignment, a construction; and, where `reads` (the program defines
@@ -135,20 +230,7 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
     let effects = false;
     walker((value) => {
         if (
-            ([
-                "call",
-                "new",
-                "new-intrinsic",
-                "construct",
-                "assign",
-                "update",
-                "delete",
-                "await",
-                "yield",
-                "tagged-template",
-                // A module's evaluation runs its top level.
-                "dynamic-import",
-            ].includes(value.kind) &&
+            (EFFECT_KINDS.has(value.kind) &&
                 !pureStringCall(value) &&
                 !pureNumberCall(value)) ||
             (reads &&

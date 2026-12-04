@@ -155,6 +155,7 @@ import {
     accessorNames,
     definesAccessors,
     hasEffects,
+    readsNoState,
     readsRunAccessor,
 } from "./effects.js";
 import {
@@ -434,6 +435,16 @@ function numberLiteral(value: number): string {
 interface Spelled {
     readonly cpp: string;
     readonly held: Held;
+    /**
+     * A read's spelling as a `const bbl::ir::Value&` its consumer reads at
+     * once in the same full expression (the receiver of another read),
+     * borrowed where the runtime can (`get_in`, `element_in`).
+     */
+    readonly borrowed?: string;
+    /** A read's spelling as a double, its undefined NaN (`IrStorage.lenient`). */
+    readonly numeric?: string;
+    /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
+    readonly checked?: string;
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -4183,6 +4194,9 @@ class ProgramEmitter {
         if (entity)
             return `bbl::cloned_asset_container(${this.expression(entity, "handle:scene-node", scope)})`;
         const spelled = this.spell(expression, scope);
+        // A read unboxed as a number without a value between.
+        if (target === "number" && spelled.held === "value" && spelled.checked)
+            return spelled.checked;
         return target
             ? this.convert(spelled.cpp, spelled.held, target, expression.node)
             : spelled.cpp;
@@ -4192,6 +4206,24 @@ class ProgramEmitter {
     private spell(expression: IrExpression, scope: Scope): Spelled {
         const kind = held(this.storage.representation(expression));
         const natural = this.natural(expression, kind, scope);
+        if (
+            kind === "number" &&
+            natural.held === "value" &&
+            this.storage.lenient(expression)
+        )
+            return {
+                cpp:
+                    natural.numeric ?? `bbl::ir::number_or_nan(${natural.cpp})`,
+                held: "number",
+            };
+        // A read held as it is naturally keeps its borrowed spelling.
+        if (natural.held === kind)
+            return {
+                cpp: natural.cpp,
+                held: kind,
+                ...(natural.borrowed ? { borrowed: natural.borrowed } : {}),
+                ...(natural.checked ? { checked: natural.checked } : {}),
+            };
         return {
             cpp: this.convert(natural.cpp, natural.held, kind, expression.node),
             held: kind,
@@ -4232,7 +4264,7 @@ class ProgramEmitter {
             ...spelled,
             node: expression.node,
             effects: hasEffects(expression, this.accessorsDefined),
-            constant: isConstant(expression),
+            constant: isConstant(expression) || readsNoState(expression),
             ...(expression.kind === "local" ? { local: expression.local } : {}),
             assigns,
         };
@@ -4538,9 +4570,17 @@ class ProgramEmitter {
                 const key = this.operand(expression.index, scope);
                 return this.sequenced([object, key], ([held, value]) =>
                     this.elementRead(
-                        { cpp: held!, held: object.held },
+                        {
+                            cpp: held!,
+                            held: object.held,
+                            // Read in place (no temporary took it first).
+                            ...(held === object.cpp && object.borrowed
+                                ? { borrowed: object.borrowed }
+                                : {}),
+                        },
                         { cpp: value!, held: key.held },
                         node,
+                        !key.effects,
                     ),
                 );
             }
@@ -4789,10 +4829,22 @@ class ProgramEmitter {
                 cpp: `bbl::js::string_length(${object.cpp})`,
                 held: "number",
             };
+        const receiver = this.receiver(object, node);
+        const cache = this.cache("PropertyCache");
         return {
-            cpp: `bbl::ir::get(${this.boxed(object, node)}, ${stringLiteral(name)}, ${this.cache("PropertyCache")})`,
+            cpp: `bbl::ir::get(${receiver}, ${stringLiteral(name)}, ${cache})`,
             held: "value",
+            borrowed: `bbl::ir::get_in(${receiver}, ${stringLiteral(name)}, ${cache})`,
+            numeric: `bbl::ir::number_or_nan(bbl::ir::get_in(${receiver}, ${stringLiteral(name)}, ${cache}))`,
         };
+    }
+
+    /**
+     * The object a read reads from, boxed: a read the object is, borrowed
+     * (`Spelled.borrowed`), since the read consumes it at once.
+     */
+    private receiver(object: Spelled, node: ts.Node): string {
+        return object.borrowed ?? this.boxed(object, node);
     }
 
     /** `object.name = value` (the one owner of property writes), as `propertyRead`. */
@@ -4805,11 +4857,15 @@ class ProgramEmitter {
         return `bbl::ir::set(${object}, ${stringLiteral(name)}, ${value}, ${this.cache("PropertyCache")}${scope.strictness});`;
     }
 
-    /** `object[index]`: an array's element directly for a number index. */
+    /**
+     * `object[index]`: an array's element directly for a number index.
+     * `stateless`: the index evaluates no write (`hasEffects`).
+     */
     private elementRead(
         object: Spelled,
         index: Spelled,
         node: ts.Node,
+        stateless = false,
     ): Spelled {
         const key =
             index.held === "number" ? index.cpp : this.boxed(index, node);
@@ -4819,9 +4875,26 @@ class ProgramEmitter {
                 cpp: `bbl::ir::string_element(${object.cpp}, ${key})`,
                 held: "value",
             };
+        // A key that writes nothing (a local, a literal, a stateless
+        // computation) cannot store over a borrowed receiver before the read
+        // takes it.
+        const simple =
+            stateless || /^(?:[A-Za-z_]\w*|\d+(?:\.\d+)?)$/.test(key);
+        const receiver = simple
+            ? this.receiver(object, node)
+            : this.boxed(object, node);
         return {
-            cpp: `bbl::ir::element(${this.boxed(object, node)}, ${key})`,
+            cpp: `bbl::ir::element(${receiver}, ${key})`,
             held: "value",
+            ...(index.held === "number" && simple
+                ? { borrowed: `bbl::ir::element_in(${receiver}, ${key})` }
+                : {}),
+            ...(index.held === "number"
+                ? {
+                      numeric: `bbl::ir::element_number(${receiver}, ${key})`,
+                      checked: `bbl::ir::element_number_checked(${receiver}, ${key})`,
+                  }
+                : {}),
         };
     }
 

@@ -768,6 +768,13 @@ export interface IrStorage {
      */
     layouts(value: IrStored): readonly IrLayout[];
     /**
+     * Whether a property or element read of a number, which may be the
+     * undefined of a missing key, is held as a number, its undefined NaN:
+     * its consumer takes undefined as NaN (an arithmetic operand, a
+     * condition, a local only such places read).
+     */
+    lenient(value: IrExpression): boolean;
+    /**
      * The library class (`MutationObserver`) whose construction is every
      * value a variable read holds, absence aside.
      */

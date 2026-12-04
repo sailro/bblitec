@@ -417,6 +417,9 @@ public:
     [[nodiscard]] std::unique_ptr<Shape> dictionary() const {
         auto copy = std::unique_ptr<Shape>(new Shape(class_, properties_));
         copy->dictionary_ = true;
+        // A dictionary's properties change in place: it finds keys in them.
+        copy->index_.clear();
+        copy->integer_slots_.clear();
         return copy;
     }
 
@@ -437,21 +440,68 @@ public:
     }
 
     [[nodiscard]] std::optional<std::uint32_t> find(std::string_view key) const {
+        if (!index_.empty()) {
+            const auto found = index_.find(key);
+            if (found == index_.end())
+                return std::nullopt;
+            return found->second;
+        }
         for (std::size_t slot = 0; slot < properties_.size(); ++slot)
             if (properties_[slot].key == key)
                 return static_cast<std::uint32_t>(slot);
         return std::nullopt;
     }
 
+    /**
+     * The slot of the property an array index names (`"7"` for 7), where
+     * the shape has one: an object keyed by ids reads it without spelling
+     * the key.
+     */
+    [[nodiscard]] std::optional<std::uint32_t> integer_slot(double index) const {
+        if (!(index >= 0 && index < static_cast<double>(integer_slots_.size())))
+            return std::nullopt;
+        const auto slot = integer_slots_[static_cast<std::size_t>(index)];
+        if (slot == 0 || static_cast<double>(static_cast<std::size_t>(index)) != index)
+            return std::nullopt;
+        return slot - 1;
+    }
+
     [[nodiscard]] const std::vector<Property>& properties() const { return properties_; }
     [[nodiscard]] const Class* owner() const { return class_; }
 
 private:
+    /** The property count from which a shape finds a key by an index (an object keyed by ids). */
+    static constexpr std::size_t indexed_from = 8;
+
+    /** The array indices below which a shape keeps `integer_slots_`. */
+    static constexpr std::size_t integer_keys = 1024;
+
     Shape(const Class* cls, std::vector<Property> properties)
-        : class_(cls), properties_(std::move(properties)) {}
+        : class_(cls), properties_(std::move(properties)) {
+        if (properties_.size() >= indexed_from)
+            for (std::size_t slot = 0; slot < properties_.size(); ++slot)
+                index_.emplace(properties_[slot].key, static_cast<std::uint32_t>(slot));
+        for (std::size_t slot = 0; slot < properties_.size(); ++slot) {
+            const std::string& key = properties_[slot].key;
+            // A canonical array index: digits, no leading zero but "0".
+            if (key.empty() || key.size() > 4 || (key.size() > 1 && key[0] == '0') ||
+                !std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                continue;
+            const auto index = static_cast<std::size_t>(std::stoul(key));
+            if (index >= integer_keys)
+                continue;
+            if (integer_slots_.size() <= index)
+                integer_slots_.resize(index + 1, 0);
+            integer_slots_[index] = static_cast<std::uint32_t>(slot + 1);
+        }
+    }
 
     const Class* class_;
     std::vector<Property> properties_;
+    /** Each key's slot, over `properties_`'s own strings, which a shared shape never changes. */
+    std::unordered_map<std::string_view, std::uint32_t> index_;
+    /** Each small array index's slot plus one (`integer_slot`); 0 where the shape lacks it. */
+    std::vector<std::uint32_t> integer_slots_;
     mutable std::vector<std::pair<Property, std::unique_ptr<Shape>>> transitions_;
     bool dictionary_ = false;
 };
@@ -1869,11 +1919,18 @@ inline std::map<std::size_t, Value>& function_properties() {
         if (target.internal.index() != 0)
             if (auto answered = detail::internal_get(target, key))
                 return *answered;
-        if (const auto* accessor = find_accessor(target.shape->owner(), key))
-            return detail::read_class_accessor(object, *accessor);
+        // An accessor runs program code, which may store over a borrowed
+        // receiver (`get_in`): it runs on its own copy.
+        if (const auto* accessor = find_accessor(target.shape->owner(), key)) {
+            const Value self = object;
+            return detail::read_class_accessor(self, *accessor);
+        }
         if (const auto slot = target.shape->find(key)) {
-            if (target.shape->properties()[*slot].accessor)
-                return detail::read_accessor(object, target.slots[*slot]);
+            if (target.shape->properties()[*slot].accessor) {
+                const Value self = object;
+                const Value pair = target.slots[*slot];
+                return detail::read_accessor(self, pair);
+            }
             if (!target.shape->is_dictionary())
                 cache = {target.shape, nullptr, *slot};
             return target.slots[*slot];
@@ -1985,6 +2042,23 @@ inline std::map<std::size_t, Value>& function_properties() {
 [[nodiscard]] inline Value get(const Value& object, std::string_view key) {
     PropertyCache cache;
     return get(object, key, cache);
+}
+
+/**
+ * `object.key` for a consumer that reads it at once, in the same full
+ * expression (the receiver of another read): a data property the site's
+ * cache knows is the object's own slot, borrowed without a copy; any other
+ * read is kept in `holder`, a temporary of that full expression.
+ */
+[[nodiscard]] inline const Value& get_in(const Value& object, std::string_view key,
+                                         PropertyCache& cache, Value&& holder = Value()) {
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        const Object& target = **reference;
+        if (target.shape == cache.shape && cache.next == nullptr)
+            return target.slots[cache.slot];
+    }
+    holder = get(object, key, cache);
+    return holder;
 }
 
 namespace detail {
@@ -2140,6 +2214,14 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
         return detail::array_element(*values, index);
     if (const auto* numbers = detail::typed_numbers(object))
         return detail::typed_element(*numbers, index);
+    // A literal keyed by ids: its own data property, read by its slot.
+    if (const auto* reference = object.get_if<ObjectRef>()) {
+        const Object& target = **reference;
+        if (target.internal.index() == 0 && target.shape->owner() == nullptr)
+            if (const auto slot = target.shape->integer_slot(index))
+                if (!target.shape->properties()[*slot].accessor)
+                    return target.slots[*slot];
+    }
     return detail::with_index_key(index, [&](std::string_view key) {
         PropertyCache cache;
         return get(object, key, cache);
@@ -2152,6 +2234,68 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
         return element(object, *index);
     PropertyCache cache;
     return get(object, property_key(key), cache);
+}
+
+/**
+ * `object[index]` for a consumer that reads it at once, as `get_in`: an
+ * array's element borrowed in place, any other read kept in `holder`.
+ */
+[[nodiscard]] inline const Value& element_in(const Value& object, double index,
+                                             Value&& holder = Value()) {
+    if (const auto* values = object.get_if<Array<Value>>())
+        if (js::array_has_index(*values, index)) {
+            const Value& slot = (*values)[js::array_index(index)];
+            if (!slot.is<Hole>())
+                return slot;
+        }
+    holder = element(object, index);
+    return holder;
+}
+
+/**
+ * A number read whose consumer takes undefined as NaN (`IrStorage.lenient`):
+ * undefined (a missing key, an element past the end) is NaN, a number is
+ * itself; anything else breaks the read's number type.
+ */
+[[nodiscard]] inline double number_or_nan(const Value& value) {
+    if (const auto* number = value.get_if<double>())
+        return *number;
+    if (value.is<Undefined>() || value.is<Hole>())
+        return std::numeric_limits<double>::quiet_NaN();
+    return unbox<double>(value);
+}
+
+/** `object[index]` as `number_or_nan` reads it: a typed array's element without a value between. */
+[[nodiscard]] inline double element_number(const Value& object, double index) {
+    if (const auto* numbers = detail::typed_numbers(object))
+        return std::visit(
+            [&](const auto& values) -> double {
+                return js::array_has_index(values, index)
+                           ? static_cast<double>(values.load(js::array_index(index)))
+                           : std::numeric_limits<double>::quiet_NaN();
+            },
+            *numbers);
+    if (const auto* values = object.get_if<Array<Value>>())
+        return js::array_has_index(*values, index)
+                   ? number_or_nan((*values)[js::array_index(index)])
+                   : std::numeric_limits<double>::quiet_NaN();
+    return number_or_nan(element(object, index));
+}
+
+/** `object[index]` as `unbox<double>` reads it: a typed array's element without a value between. */
+[[nodiscard]] inline double element_number_checked(const Value& object, double index) {
+    if (const auto* numbers = detail::typed_numbers(object)) {
+        const auto read = std::visit(
+            [&](const auto& values) -> std::optional<double> {
+                if (!js::array_has_index(values, index))
+                    return std::nullopt;
+                return static_cast<double>(values.load(js::array_index(index)));
+            },
+            *numbers);
+        if (read)
+            return *read;
+    }
+    return unbox<double>(element(object, index));
 }
 
 /** `object[index] = value` for a number index: an array's or a typed array's element directly. */
