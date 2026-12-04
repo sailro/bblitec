@@ -126,9 +126,16 @@ function unboxed(representation: IrRepresentation): boolean {
  * What a value can be, as the analysis tracks it: an object of a layout, a
  * function the program defines, or an array created at a site.
  */
-type Allocation = IrLayout | IrFunction | ArraySite;
+type Allocation = IrLayout | IrFunction | ArraySite | MapSite;
 
-/** An array the program creates: a literal, or an intrinsic's result. */
+/** A `Map` the program creates empty (`new Map()`): `element` its values. */
+interface MapSite {
+    readonly kind: "map-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/** An array the program creates: a literal, or an intrinsic's result (a `Set` created empty is one). */
 interface ArraySite {
     readonly kind: "array-site";
     readonly node: ts.Node;
@@ -246,6 +253,22 @@ export function analyzeStorage(
         "body" in value;
     const isArraySite = (value: Allocation): value is ArraySite =>
         "kind" in value && value.kind === "array-site";
+    const isMapSite = (value: Allocation): value is MapSite =>
+        "kind" in value && value.kind === "map-site";
+    const mapSites = new Map<ts.Node, MapSite>();
+    const mapSite = (at: ts.Node): MapSite => {
+        let found = mapSites.get(at);
+        if (!found)
+            mapSites.set(
+                at,
+                (found = {
+                    kind: "map-site",
+                    node: at,
+                    element: new FlowNode(),
+                }),
+            );
+        return found;
+    };
 
     /** Binds a call's arguments to `fn`'s parameters and its result to `result`. */
     const call = (
@@ -300,10 +323,13 @@ export function analyzeStorage(
                         flow(into, slot);
                         flow(slot, into);
                         storeInto(slot, stored);
+                        // A store of another name adds a property, but where a
+                        // class accessor of that name takes it.
                         if (
                             !allocation.fields.some(
                                 (each) => each.name === target.name,
-                            )
+                            ) &&
+                            !classAccessor(allocation, target.name)
                         )
                             reshaped.add(allocation);
                     }
@@ -408,11 +434,22 @@ export function analyzeStorage(
                     );
                 break;
             }
-            case "new-intrinsic":
-                // A library object (`Error`, `Map`) holds no program
-                // allocation the analysis follows.
-                argumentNodes(value.arguments);
+            case "new-intrinsic": {
+                const args = argumentNodes(value.arguments);
+                // An array (`new Array(n)` or of its arguments), and a Map
+                // or a Set created empty, whose stores the analysis sees;
+                // another library object holds no program allocation it
+                // follows.
+                if (value.name === "Array") {
+                    const site = arraySite(value.node);
+                    add(result, site);
+                    for (const arg of args) flow(arg, site.element);
+                } else if (value.name === "Set" && args.length === 0)
+                    add(result, arraySite(value.node));
+                else if (value.name === "Map" && args.length === 0)
+                    add(result, mapSite(value.node));
                 break;
+            }
             case "object":
                 add(result, value.layout);
                 value.layout.fields.forEach((slot, index) => {
@@ -696,12 +733,75 @@ export function analyzeStorage(
                         call(allocation, parameters, callbackResult);
                 });
         };
+        const values = (each: (element: FlowNode) => void): void => {
+            if (self)
+                rule(self, (allocation) => {
+                    if (isMapSite(allocation)) each(allocation.element);
+                });
+        };
         switch (name) {
             case "Array.prototype.push":
             case "Array.prototype.unshift":
+            case "Set.prototype.add":
                 elements((element) => {
                     for (const arg of args) flow(arg, element);
                 });
+                // `set.add(v)` returns the set.
+                if (self && name === "Set.prototype.add") flow(self, result);
+                return;
+            case "Array.prototype.fill":
+                elements((element) => {
+                    if (args[0]) flow(args[0], element);
+                });
+                return;
+            case "Array.prototype.splice": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => {
+                    flow(element, site.element);
+                    for (const arg of args.slice(2)) flow(arg, element);
+                });
+                return;
+            }
+            case "Array.from":
+            case "Array.of": {
+                const site = arraySite(at.node);
+                add(result, site);
+                if (name === "Array.of")
+                    for (const arg of args) flow(arg, site.element);
+                else if (args[1]) {
+                    // The mapping function's result for each element.
+                    const element = new FlowNode();
+                    if (args[0])
+                        rule(args[0], (allocation) => {
+                            if (isArraySite(allocation))
+                                flow(allocation.element, element);
+                        });
+                    callback(1, [element, new FlowNode()], site.element);
+                } else if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isArraySite(allocation))
+                            flow(allocation.element, site.element);
+                    });
+                return;
+            }
+            case "Map.prototype.set":
+                values((element) => {
+                    if (args[1]) flow(args[1], element);
+                });
+                // `map.set(k, v)` returns the map.
+                if (self) flow(self, result);
+                return;
+            case "Map.prototype.get":
+                values((element) => flow(element, result));
+                return;
+            case "Map.prototype.forEach":
+                values((element) => callback(0, [element], new FlowNode()));
+                return;
+            case "Set.prototype.forEach":
+                elements((element) =>
+                    callback(0, [element, element], new FlowNode()),
+                );
                 return;
             case "Array.prototype.pop":
             case "Array.prototype.shift":
@@ -1329,11 +1429,6 @@ export function analyzeStorage(
             return undefined;
         return constructed.get(local) || undefined;
     };
-    // A layout whose objects run accessors or whose class adds them holds
-    // more than plain fields.
-    for (const layout of program.layouts)
-        if (layout.class && layout.class.accessors.size > 0)
-            reshaped.add(layout);
     return {
         libraryClass,
         lenient,
@@ -1341,12 +1436,28 @@ export function analyzeStorage(
             const [layout, ...others] = [
                 ...(nodes.get(value.object)?.values ?? []),
             ];
-            if (!layout || others.length > 0 || !isLayout(layout))
+            // One layout, or literals of one key list, which share a shape.
+            const keys = (each: IrLayout) =>
+                each.fields.map((field) => field.name).join("\0");
+            if (
+                !layout ||
+                !isLayout(layout) ||
+                reshaped.has(layout) ||
+                !others.every(
+                    (other) =>
+                        isLayout(other) &&
+                        other.kind === "literal" &&
+                        layout.kind === "literal" &&
+                        keys(other) === keys(layout) &&
+                        !reshaped.has(other),
+                )
+            )
                 return undefined;
-            if (reshaped.has(layout)) return undefined;
             const slot = layout.fields.findIndex(
                 (each) => each.name === value.name,
             );
+            // A class accessor of the name runs before an own property.
+            if (classAccessor(layout, value.name)) return undefined;
             return slot < 0 ? undefined : { layout, slot };
         },
         // A program holding no engine holds no engine object: a value its
@@ -1617,6 +1728,13 @@ function heldKind(
         default:
             return "dynamic";
     }
+}
+
+/** Whether the class of a layout's objects (or a base) declares an accessor `name`. */
+function classAccessor(layout: IrLayout, name: string): boolean {
+    for (let cls = layout.class; cls; cls = cls.base)
+        if (cls.accessors.has(name)) return true;
+    return false;
 }
 
 /** The library calls that define or delete properties of their first argument. */

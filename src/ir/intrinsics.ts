@@ -3761,10 +3761,16 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ]),
     [
         "Array.prototype.push",
-        (call, spelling) => ({
-            cpp: `bbl::ir::array_push(${receiver(call, spelling, "value")}, ${spelling.array(spreadableArguments(call, spelling, 0))})`,
-            held: "number",
-        }),
+        (call, spelling) => {
+            const items = spreadableArguments(call, spelling, 0);
+            // Values pushed as they are, without an array of them between.
+            return {
+                cpp: items.some((item) => item.spread)
+                    ? `bbl::ir::array_push(${receiver(call, spelling, "value")}, ${spelling.array(items)})`
+                    : `bbl::ir::array_push_values(${[receiver(call, spelling, "value"), ...items.map((item) => spelling.convert(item, "value"))].join(", ")})`,
+                held: "number",
+            };
+        },
     ],
     ["Array.prototype.pop", arrayMethod("array_pop", [], 0, "value")],
     [

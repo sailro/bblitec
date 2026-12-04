@@ -220,38 +220,57 @@ public:
     using Storage = std::variant<Undefined, Null, bool, double, std::string, BigInt, ObjectRef,
                                  Array<Value>, Function, Hole, EngineObject>;
 
-    Value() = default;
-    explicit Value(Undefined) {}
-    explicit Value(Null) : storage_(Null{}) {}
-    explicit Value(bool value) : storage_(value) {}
-    explicit Value(double value) : storage_(value) {}
-    explicit Value(std::string value) : storage_(std::move(value)) {}
+    Value() { new (&storage_) Storage(); }
+    explicit Value(Undefined) : Value() {}
+    explicit Value(Null) { new (&storage_) Storage(std::in_place_type<Null>); }
+    explicit Value(bool value) { new (&storage_) Storage(std::in_place_type<bool>, value); }
+    explicit Value(double value) { new (&storage_) Storage(std::in_place_type<double>, value); }
+    explicit Value(std::string value) {
+        new (&storage_) Storage(std::in_place_type<std::string>, std::move(value));
+    }
     explicit Value(const char*) = delete;
-    explicit Value(BigInt value) : storage_(std::move(value)) {}
-    explicit Value(ObjectRef value)
-        : storage_(std::in_place_type<ObjectRef>,
-                   present(std::move(value), "An object value without its object.")) {}
-    explicit Value(Array<Value> value) : storage_(std::move(value)) {}
-    explicit Value(Hole) : storage_(Hole{}) {}
-    explicit Value(EngineObject value) : storage_(std::move(value)) {}
-    explicit Value(Function value)
-        : storage_(std::in_place_type<Function>,
-                   present(std::move(value), "A function value without its function.")) {}
-    // A primitive held without a reference count is copied without visiting
-    // the variant's alternatives: most copies are numbers.
-    Value(const Value& other) : storage_(copy_of(other.storage_)) {}
-    Value(Value&& other) noexcept : storage_(move_of(std::move(other.storage_))) {}
+    explicit Value(BigInt value) {
+        new (&storage_) Storage(std::in_place_type<BigInt>, std::move(value));
+    }
+    explicit Value(ObjectRef value) {
+        new (&storage_) Storage(std::in_place_type<ObjectRef>,
+                                present(std::move(value), "An object value without its object."));
+    }
+    explicit Value(Array<Value> value) {
+        new (&storage_) Storage(std::in_place_type<Array<Value>>, std::move(value));
+    }
+    explicit Value(Hole) { new (&storage_) Storage(std::in_place_type<Hole>); }
+    explicit Value(EngineObject value) {
+        new (&storage_) Storage(std::in_place_type<EngineObject>, std::move(value));
+    }
+    explicit Value(Function value) {
+        new (&storage_)
+            Storage(std::in_place_type<Function>,
+                    present(std::move(value), "A function value without its function."));
+    }
+    // Copies, moves and destruction name the held alternative directly: the
+    // variant's own visit is a dispatch most values (numbers, objects) need
+    // not pay, and a primitive holds nothing to destroy.
+    Value(const Value& other) { copy_from(other.storage_); }
+    Value(Value&& other) noexcept { move_from(std::move(other.storage_)); }
     Value& operator=(const Value& other) {
-        if (this != &other)
-            storage_ = copy_of(other.storage_);
+        if (this != &other) {
+            // A copy first: `other` may be held by what this value holds.
+            Value copy(other);
+            destroy();
+            move_from(std::move(copy.storage_));
+        }
         return *this;
     }
     Value& operator=(Value&& other) noexcept {
-        if (this != &other)
-            storage_ = move_of(std::move(other.storage_));
+        if (this != &other) {
+            Value moved(std::move(other));
+            destroy();
+            move_from(std::move(moved.storage_));
+        }
         return *this;
     }
-    ~Value() = default;
+    ~Value() { destroy(); }
 
     [[nodiscard]] const Storage& storage() const { return storage_; }
     template <typename T> [[nodiscard]] const T* get_if() const {
@@ -285,27 +304,82 @@ private:
             throw std::logic_error(message);
         return value;
     }
-    /** A copy of `held`: a primitive with no reference count built in place, another copied. */
-    static Storage copy_of(const Storage& held) {
-        if (const auto* number = std::get_if<double>(&held))
-            return Storage(std::in_place_type<double>, *number);
-        if (std::holds_alternative<Undefined>(held))
-            return Storage(std::in_place_type<Undefined>);
-        if (const auto* flag = std::get_if<bool>(&held))
-            return Storage(std::in_place_type<bool>, *flag);
-        if (std::holds_alternative<Null>(held))
-            return Storage(std::in_place_type<Null>);
-        return held;
+    template <typename T, std::size_t index = 0> static constexpr std::size_t index_of() {
+        if constexpr (std::is_same_v<std::variant_alternative_t<index, Storage>, T>)
+            return index;
+        else
+            return index_of<T, index + 1>();
     }
-    static Storage move_of(Storage&& held) {
-        if (const auto* number = std::get_if<double>(&held))
-            return Storage(std::in_place_type<double>, *number);
-        if (std::holds_alternative<Undefined>(held))
-            return Storage(std::in_place_type<Undefined>);
-        return std::move(held);
+    /** Builds `storage_` as a copy of `held`'s alternative, named directly. */
+    void copy_from(const Storage& held) {
+        switch (held.index()) {
+        case index_of<double>():
+            new (&storage_) Storage(std::in_place_type<double>, *std::get_if<double>(&held));
+            return;
+        case index_of<ObjectRef>():
+            new (&storage_) Storage(std::in_place_type<ObjectRef>, *std::get_if<ObjectRef>(&held));
+            return;
+        case index_of<Undefined>():
+            new (&storage_) Storage();
+            return;
+        case index_of<bool>():
+            new (&storage_) Storage(std::in_place_type<bool>, *std::get_if<bool>(&held));
+            return;
+        case index_of<Array<Value>>():
+            new (&storage_)
+                Storage(std::in_place_type<Array<Value>>, *std::get_if<Array<Value>>(&held));
+            return;
+        default:
+            new (&storage_) Storage(held);
+        }
+    }
+    /** Builds `storage_` from `held`'s alternative, moved. */
+    void move_from(Storage&& held) noexcept {
+        switch (held.index()) {
+        case index_of<double>():
+            new (&storage_) Storage(std::in_place_type<double>, *std::get_if<double>(&held));
+            return;
+        case index_of<ObjectRef>():
+            new (&storage_)
+                Storage(std::in_place_type<ObjectRef>, std::move(*std::get_if<ObjectRef>(&held)));
+            return;
+        case index_of<Undefined>():
+            new (&storage_) Storage();
+            return;
+        case index_of<Array<Value>>():
+            new (&storage_) Storage(std::in_place_type<Array<Value>>,
+                                    std::move(*std::get_if<Array<Value>>(&held)));
+            return;
+        default:
+            new (&storage_) Storage(std::move(held));
+        }
+    }
+    /**
+     * Ends `storage_`: a primitive has nothing to destroy, an object or an
+     * array its reference, named directly; another runs the variant's own.
+     */
+    void destroy() noexcept {
+        switch (storage_.index()) {
+        case index_of<Undefined>():
+        case index_of<Null>():
+        case index_of<bool>():
+        case index_of<double>():
+        case index_of<Hole>():
+            return;
+        case index_of<ObjectRef>():
+            std::get_if<ObjectRef>(&storage_)->~ObjectRef();
+            return;
+        case index_of<Array<Value>>():
+            std::get_if<Array<Value>>(&storage_)->~Array();
+            return;
+        default:
+            storage_.~Storage();
+        }
     }
 
-    Storage storage_;
+    union {
+        Storage storage_;
+    };
 };
 
 /**
@@ -797,11 +871,21 @@ struct Object {
     }
 };
 
-/** A literal: its properties' values, in the order of its shape. */
-[[nodiscard]] inline Value make_object(const Shape& shape, std::initializer_list<Value> values) {
-    if (values.size() != shape.properties().size())
+/** A literal: its properties' values, in the order of its shape, moved into its slots. */
+template <std::size_t count>
+[[nodiscard]] Value make_object(const Shape& shape, Value (&&values)[count]) {
+    if (count != shape.properties().size())
         throw std::logic_error("An object literal gives one value per property of its shape.");
-    return Value(js::make_gc_shared<Object>(shape, std::vector<Value>(values)));
+    return Value(js::make_gc_shared<Object>(
+        shape, std::vector<Value>(std::make_move_iterator(std::begin(values)),
+                                  std::make_move_iterator(std::end(values)))));
+}
+
+/** A literal of no properties (`make_object(shape, {})`). */
+[[nodiscard]] inline Value make_object(const Shape& shape, std::nullptr_t = nullptr) {
+    if (!shape.properties().empty())
+        throw std::logic_error("An object literal gives one value per property of its shape.");
+    return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{}));
 }
 
 /** A new instance of `cls`, before its constructor adds its properties. */
@@ -2095,6 +2179,13 @@ inline std::map<std::size_t, Value>& function_properties() {
     }
     holder = get(object, key, cache);
     return holder;
+}
+
+/** `value.length` of a value held as an array: its element count, read off the array. */
+[[nodiscard]] inline double length_of(const Value& value) {
+    if (const auto* values = value.get_if<Array<Value>>())
+        return js::array_length(*values);
+    return unbox<double>(get(value, "length"));
 }
 
 /**
@@ -4569,10 +4660,17 @@ inline void construct_error(const Value& self, const Value& message) {
 
 // ── arrays ────────────────────────────────────────────────────────────
 
-/** An array literal's value. */
-[[nodiscard]] inline Value make_array(std::initializer_list<Value> values) {
-    return Value(Array<Value>(values));
+/** An array literal's value, its elements moved into it. */
+template <std::size_t count> [[nodiscard]] Value make_array(Value (&&values)[count]) {
+    Array<Value> array;
+    array.reserve(count);
+    for (auto& value : values)
+        array.push_back(std::move(value));
+    return Value(std::move(array));
 }
+
+/** An empty array literal (`make_array({})`). */
+[[nodiscard]] inline Value make_array(std::nullptr_t = nullptr) { return Value(Array<Value>{}); }
 
 /** The array a value holds; another value is a TypeError. */
 [[nodiscard]] inline Array<Value> array_of(const Value& value) {
@@ -4601,6 +4699,13 @@ inline double array_push(const Value& array, const Array<Value>& items) {
     auto values = detail::writable_array(array, "push");
     for (const auto& item : items)
         values.push_back(item);
+    return js::array_length(values);
+}
+
+/** `Array.prototype.push` of values passed as they are (no spread): the new length. */
+template <typename... Items> double array_push_values(const Value& array, Items&&... items) {
+    auto values = detail::writable_array(array, "push");
+    (values.push_back(Value(std::forward<Items>(items))), ...);
     return js::array_length(values);
 }
 

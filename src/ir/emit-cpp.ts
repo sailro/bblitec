@@ -4235,9 +4235,6 @@ class ProgramEmitter {
         if (entity)
             return `bbl::cloned_asset_container(${this.expression(entity, "handle:scene-node", scope)})`;
         const spelled = this.spell(expression, scope);
-        // A read unboxed as a number without a value between.
-        if (target === "number" && spelled.held === "value" && spelled.checked)
-            return spelled.checked;
         return target
             ? this.converted(spelled, target, expression.node)
             : spelled.cpp;
@@ -4248,6 +4245,9 @@ class ProgramEmitter {
      * (`Spelled.borrowed`), the conversion reading it at once.
      */
     private converted(spelled: Spelled, to: Held, node: ts.Node): string {
+        // A read unboxed as a number without a value between.
+        if (to === "number" && spelled.held === "value" && spelled.checked)
+            return spelled.checked;
         return this.convert(
             spelled.held === "value" && to !== "value" && spelled.borrowed
                 ? spelled.borrowed
@@ -4892,6 +4892,16 @@ class ProgramEmitter {
                 held: "number",
             };
         const receiver = this.receiver(object, node);
+        // An array's length, read off its elements.
+        if (
+            name === "length" &&
+            site &&
+            this.storage.representation(site.object).kind === "array"
+        )
+            return {
+                cpp: `bbl::ir::length_of(${receiver})`,
+                held: "number",
+            };
         const cache = this.cache("PropertyCache");
         const key = stringLiteral(name);
         // One layout reaches the object: its field's slot, guarded by its

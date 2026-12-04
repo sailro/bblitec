@@ -6277,7 +6277,7 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
     // One bake per row, chosen by the row's operation; no solid reaches the run.
     assert.match(
         cpp,
-        /bbl::ir::get\(\w+, "op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) return bbl::ir::engine_array\(/,
+        /bbl::ir::(?:get|field)\(\w+, (?:shape_\d+\(\), \d+, )?"op", \w+\) == bbl::ir::box\(std::string\("subtract"\)\)\) return bbl::ir::engine_array\(/,
     );
     assert.match(cpp, /"csg-subtract/);
     assert.match(cpp, /"csg-union/);
@@ -7102,7 +7102,7 @@ void main();
     // The colour read again off the array, then the mark.
     assert.match(
         cpp,
-        /\.emissive_factor = bbl::Color3\{[^;]*bbl::ir::get\(self, "emissive"[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
+        /\.emissive_factor = bbl::Color3\{[^;]*bbl::ir::(?:get|field)\(self, (?:class_shape_\d+\(\), \d+, )?"emissive"[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
     );
     buildIrNative(t, "material-array-mark", cpp, manifest.features);
     // A mark the array is not read at refuses.
@@ -15868,7 +15868,7 @@ await startEngine(engine);
     // One creation per row, selected by the row's name at run time.
     assert.ok(
         selected.includes(
-            '(bbl::ir::get(l3_row, "name", cache_0) == bbl::ir::box(std::string("plain"))) ? bbl::create_pbr_material(',
+            '(bbl::ir::field(l3_row, shape_0(), 0, "name", cache_0) == bbl::ir::box(std::string("plain"))) ? bbl::create_pbr_material(',
         ),
         selected,
     );
