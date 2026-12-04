@@ -609,6 +609,88 @@ function constantOf(
 }
 
 /** Whether the expression reads nothing a write could change. */
+/**
+ * The top-level constants (a constant initializer, nothing reassigns them)
+ * no code reads before their declaration runs: the statements before it
+ * read none of them, and run (call, construct, pass as a callback) only
+ * functions that read none of them, each found statically; a call the
+ * analysis cannot follow (a method, a function value, an accessor's read)
+ * before it leaves the constants after it bound.
+ */
+function initializedConstants(program: IrProgram): IrLocal[] {
+    const readers = new Map<IrLocal, Set<IrFunction>>();
+    for (const fn of program.functions)
+        if (fn !== program.entry)
+            walkFunction(fn, (expression) => {
+                if (expression.kind !== "local") return;
+                const known = readers.get(expression.local);
+                if (known) known.add(fn);
+                else readers.set(expression.local, new Set([fn]));
+            });
+    const accessors = accessorNames(program);
+    const ran = new Set<IrFunction>();
+    const read = new Set<IrLocal>();
+    let unknown = false;
+    const runs = (fn: IrFunction): void => {
+        if (ran.has(fn)) return;
+        ran.add(fn);
+        walkFunction(fn, visit);
+    };
+    const visit = (expression: IrExpression): void => {
+        if (unknown) return;
+        switch (expression.kind) {
+            case "call":
+                if (expression.callee.kind === "function")
+                    runs(expression.callee.function);
+                else if (expression.callee.kind !== "intrinsic") unknown = true;
+                for (const argument of expression.arguments) {
+                    const value = unview(argument.value);
+                    if (value.kind === "closure") runs(value.function);
+                }
+                return;
+            case "new":
+                if (expression.class.construct)
+                    runs(expression.class.construct);
+                return;
+            case "await":
+            case "yield":
+            case "tagged-template":
+            case "dynamic-import":
+            case "construct":
+            case "super-property":
+                unknown = true;
+                return;
+            case "property":
+            case "element":
+                // A read that may run an accessor (`readsRunAccessor`).
+                if (readsRunAccessor(expression, accessors)) unknown = true;
+                return;
+        }
+    };
+    const result: IrLocal[] = [];
+    const walk = walker(
+        (expression) => {
+            if (expression.kind === "local") read.add(expression.local);
+            visit(expression);
+        },
+        () => undefined,
+    );
+    for (const statement of program.entry.body.statements) {
+        if (
+            statement.kind === "declare" &&
+            statement.initializer &&
+            constantOf(statement.initializer) !== undefined &&
+            !statement.local.reassigned &&
+            !unknown &&
+            !read.has(statement.local) &&
+            ![...(readers.get(statement.local) ?? [])].some((fn) => ran.has(fn))
+        )
+            result.push(statement.local);
+        walk.block({ statements: [statement] });
+    }
+    return result;
+}
+
 function isConstant(expression: IrExpression): boolean {
     return (
         constantOf(expression) !== undefined || expression.kind === "closure"
@@ -801,6 +883,10 @@ class ProgramEmitter {
                 statement.local !== engineProgram?.facts.engineLocal
             )
                 this.globals.add(statement.local);
+        // A global no code can read before its declaration runs needs no
+        // binding to check: a plain global.
+        for (const local of initializedConstants(program))
+            if (this.globals.has(local)) this.statics.add(local);
         this.findReceivers();
         this.findPrivateNames();
         this.accessorsDefined = definesAccessors(program);
