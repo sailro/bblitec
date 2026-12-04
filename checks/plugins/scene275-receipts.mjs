@@ -95,6 +95,11 @@ const ROLES = new Map([
     ["text-slug-curves", "curves"],
     ["text-slug-bands", "bands"],
 ]);
+/** The bytes of one texel of the text textures' formats. */
+const TEXEL_BYTES = /** @type {Record<string, number>} */ ({
+    rgba32float: 16,
+    rg32uint: 8,
+});
 /** @param {Record<string, number> | undefined} value */
 const constants = (value) =>
     Object.entries(value ?? {})
@@ -160,8 +165,13 @@ function verifyReceipts(capture, observed, backend, where) {
                 `${where}: ${label} is a ${resource.kind}, not an allocation`,
             );
             const texture = resource.kind === "texture";
+            const texel = texture ? TEXEL_BYTES[resource.format] : 0;
+            assert(
+                !texture || texel,
+                `${where}: ${label}'s format ${resource.format} has no known texel size`,
+            );
             const size = texture
-                ? resource.size.width * resource.size.height * 16
+                ? resource.size.width * resource.size.height * texel
                 : resource.size;
             assert.equal(
                 native.allocationBytes,

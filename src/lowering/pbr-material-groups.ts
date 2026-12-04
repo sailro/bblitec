@@ -190,6 +190,9 @@ export function lowerPbrMaterialGroups(
             `${indent}    const auto state = owner.lock();`,
             `${indent}    if (!state || state->disposed) return;`,
             `${indent}    auto scene = Scene::from_state(state);`,
+            // A node group's own build (\`complete_scene_material_group\`)
+            // may have published the group first: it is published once.
+            `${indent}    if (group->rebuild_ready) return;`,
             body,
             `${indent}}, SceneDeferredFailure::promise_rejection);`,
         ];
@@ -436,9 +439,8 @@ void store_scene_material_group(Scene& scene, std::uint64_t builder, const std::
 void complete_scene_material_group(Scene& scene, MaterialHandle material) {
     const auto group = scene_material_group(scene, source_material_group_key(${recordAt("scene.engine->materials", "material")}));
     if (group) {
-        const auto outputs = capture_material_outputs(scene, group->meshes);
-        append_material_outputs(scene, outputs);
-        group->outputs = outputs;
+        // The group's outputs replace any its build already published.
+        publish_full_material_outputs(scene, group, capture_material_outputs(scene, group->meshes));
         group->rebuild_ready = true;
     }
 }

@@ -1207,7 +1207,7 @@ async function checkNodeLocal(observation, captures) {
                     : Math.abs(orderedWord(nativeWord) - orderedWord(pinWord));
                 assert(
                     signedZero || (object.name === "scene-local" && ulps <= 2),
-                    "Unexpected world transport difference",
+                    `Unexpected world transport difference: ${object.name} lane ${lane} native ${native} pin ${pin} (${ulps} ulps)`,
                 );
                 differences.push({
                     lane,
