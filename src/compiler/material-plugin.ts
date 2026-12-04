@@ -1,8 +1,6 @@
 import { isPbrMaterialValue } from "./values/model.js";
 import { EmissionSet, EmissionMap, writable } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
-import type { BindingScopes } from "./binding-scopes.js";
-import type { DataLowerer } from "./data-lowering.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import {
     declaredSymbol,
@@ -39,23 +37,7 @@ export type MaterialPluginFamily = "standard" | "pbr";
 /** The compiler surface a fold needs; the entry orchestrator supplies it. */
 interface MaterialPluginContext extends Pick<
     LoweringServices,
-    | "objectProperty"
-    | "checker"
-    | "program"
-    | "resolveStaticExpression"
-    | "unwrap"
-    | "propertyName"
-    | "probeStaticArrayLiteral"
-    | "expectStaticArrayElements"
-    | "compileStaticString"
-    | "compileValue"
-    | "bindings"
-    | "withRecordScopes"
-    | "compileStoredDataFunction"
-    | "dataLowerer"
-    | "dataValue"
-    | "runGenerationFunction"
-    | "fail"
+    "objectProperty" | "checker" | "program" | "resolveStaticExpression" | "unwrap" | "propertyName" | "probeStaticArrayLiteral" | "expectStaticArrayElements" | "compileStaticString" | "compileValue" | "withRecordScopes" | "compileStoredDataFunction" | "dataValue" | "runGenerationFunction" | "fail"
 > {}
 
 /**
@@ -66,8 +48,25 @@ export interface MaterialPluginFoldContext extends Omit<
     MaterialPluginContext,
     "bindings" | "dataLowerer"
 > {
-    readonly bindings: Pick<BindingScopes, "withBoundParameters">;
-    readonly dataLowerer: Pick<DataLowerer, "fixedTupleElement">;
+    /** Binds a bounded factory's parameters while `work` folds its body. */
+    readonly bindings: {
+        withBoundParameters<T>(
+            parameters: readonly {
+                name: ts.Identifier;
+                value: Value;
+                compileTime?: boolean;
+            }[],
+            work: () => T,
+        ): T;
+    };
+    /** A product-typed array's element at a fixed index. */
+    readonly dataLowerer: {
+        fixedTupleElement(
+            value: Value,
+            index: number,
+            node: ts.Node,
+        ): Value | undefined;
+    };
 }
 
 /**

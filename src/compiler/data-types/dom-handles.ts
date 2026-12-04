@@ -2,7 +2,7 @@ import type ts from "typescript";
 import { declaredInDomLibrary, libraryName } from "../symbols.js";
 
 /** Whether a DOM interface is an element's: `Element` or an HTML or SVG element interface. */
-export function isDomElementType(symbol: ts.Symbol): boolean {
+function isDomElementType(symbol: ts.Symbol): boolean {
     return (
         declaredInDomLibrary(symbol) &&
         (libraryName(symbol) === "Element" ||

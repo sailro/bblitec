@@ -22,29 +22,7 @@ import {
     findAnalysisNode,
     findAnalysisNodeWithState,
 } from "./analysis-walk.js";
-import { unwrapExpression } from "./syntax.js";
-import { calledDeclaration } from "./symbols.js";
 
-/**
- * Emit one body until its lowered control flow leaves (true) or, given
- * `staticIterationCompleted`, a static unrolled iteration completes (false):
- * what follows either is unreachable in this emission.
- */
-export function emitReachableStatements(
-    context: {
-        emitStatement(statement: ts.Statement): void;
-        statementTerminatesAfterLowering(statement: ts.Statement): boolean;
-        staticIterationCompleted?(): boolean;
-    },
-    statements: readonly ts.Statement[],
-): boolean {
-    for (const statement of statements) {
-        context.emitStatement(statement);
-        if (context.statementTerminatesAfterLowering(statement)) return true;
-        if (context.staticIterationCompleted?.()) return false;
-    }
-    return false;
-}
 
 interface LoopControlQuery {
     /** Count `break` (default true). */
@@ -139,33 +117,4 @@ export function firstReturn(
     return undefined;
 }
 
-/**
- * A call that cannot return: TypeScript's own rule, a callee whose declared
- * return type is written `never`. A call typed never only because an argument
- * narrowed to never (`appendChild<T>(node: T)` over a narrowed `T`) still
- * returns: that narrowing assumes property reads that run time can change.
- */
-function callsNever(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): boolean {
-    const call = unwrapExpression(expression, { await: true });
-    if (!ts.isCallExpression(call)) return false;
-    const declaration = calledDeclaration(checker, call);
-    return (
-        declaration !== undefined &&
-        "type" in declaration &&
-        declaration.type?.kind === ts.SyntaxKind.NeverKeyword
-    );
-}
 
-/** A `return` of a never-typed call: it throws where it stands. */
-export function returnsNever(
-    checker: ts.TypeChecker,
-    statement: ts.ReturnStatement,
-): boolean {
-    return (
-        statement.expression !== undefined &&
-        callsNever(checker, statement.expression)
-    );
-}

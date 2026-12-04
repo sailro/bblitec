@@ -193,7 +193,7 @@ export function isBrowserOnlyHelperCall(
 }
 
 /** Whether a module names no pinned API anywhere: a browser utility module. */
-export function isBrowserUtilitySource(
+function isBrowserUtilitySource(
     facts: Pick<BrowserHelperFacts, "importedName" | "utilitySources">,
     source: ts.SourceFile,
 ): boolean {

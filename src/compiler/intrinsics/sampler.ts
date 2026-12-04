@@ -1,7 +1,3 @@
-import type ts from "typescript";
-import type { LoweringServices } from "../lowering-services.js";
-import type { Value } from "../types.js";
-import { absenceOf } from "../values/model.js";
 import { sharedPinnedContext } from "../../lowering/context.js";
 import {
     gpuSamplerDescriptorCpp,
@@ -9,7 +5,6 @@ import {
 } from "../../lowering/gpu-schema.js";
 import { pinnedSamplerKey } from "../../lowering/sampler-pool.js";
 
-type SamplerDescriptorContext = Pick<LoweringServices, "compileValue" | "fail">;
 
 /**
  * The state of the pool's sampler for a descriptor's members
@@ -68,52 +63,4 @@ export function deviceSamplerCpp(
     return `bbl::create_device_sampler(${device}, ${gpuSamplerDescriptorCpp(given)})`;
 }
 
-/**
- * `device.createSampler(descriptor?)` on the engine's device: a new sampler
- * object each call, its state the descriptor as WebGPU resolves it.
- */
-export function compileDeviceSampler(
-    context: SamplerDescriptorContext &
-        Pick<LoweringServices, "expectArgumentCount" | "requireEngine">,
-    call: ts.CallExpression,
-    device: Value,
-): Value {
-    context.expectArgumentCount(call, 0, 1);
-    return {
-        kind: "gpu-sampler",
-        cpp: deviceSamplerCpp(
-            device.cpp,
-            samplerDescriptor(context, call.arguments[0]),
-        ),
-        engineCpp: context.requireEngine(device, call),
-        dataType: { kind: "handle", handle: "gpu-sampler" },
-    };
-}
 
-/**
- * A `GPUSamplerDescriptor`'s present members, each known at generation;
- * the native sampler applies WebGPU's defaults and validation.
- */
-function samplerDescriptor(
-    context: SamplerDescriptorContext,
-    descriptor: ts.Expression | undefined,
-): Map<string, string | number> {
-    const given = new Map<string, string | number>();
-    if (!descriptor) return given;
-    const value = context.compileValue(descriptor);
-    if (value.kind !== "record" || !value.recordProperties)
-        return context.fail(descriptor, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
-    for (const [name, field] of Object.entries(value.recordProperties)) {
-        if (absenceOf(field) === "undefined") continue;
-        const kind = gpuSamplerDescriptorMembers.get(name)?.kind;
-        given.set(
-            name,
-            samplerDescriptorMember(
-                name,
-                kind === "string" ? field.staticString : field.staticNumber,
-                (message) => context.fail(descriptor, message),
-            ),
-        );
-    }
-    return given;
-}

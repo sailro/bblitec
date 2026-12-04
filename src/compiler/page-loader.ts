@@ -9,16 +9,10 @@
  * after it would run after the entry, which is not represented.
  */
 import ts from "typescript";
-import { journaled } from "./emission-transaction.js";
 import type { PageLoaderProgram } from "./types.js";
-import type { LoweringServices } from "./lowering-services.js";
 import { unwrapExpression } from "./syntax.js";
 import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
 
-type PageLoaderContext = Pick<
-    LoweringServices,
-    "fail" | "isInRuntimeControlFlow"
->;
 
 /** The script's entry import: `import(entry)`, `await import(entry)` or `void import(entry)`. */
 export function pageLoaderEntryImport(
@@ -71,39 +65,3 @@ export const PAGE_ENTRY_IMPORT_UNREACHED =
 export const PAGE_ENTRY_IMPORT_UNDECIDED =
     "The page's entry import runs under a condition generation does not decide.";
 
-export class PageLoader {
-    @journaled private accessor reached = false;
-    private readonly entryImport: ts.ExpressionStatement | undefined;
-
-    public constructor(
-        private readonly context: PageLoaderContext,
-        private readonly loader: PageLoaderProgram,
-    ) {
-        this.entryImport = pageLoaderEntryImport(loader);
-    }
-
-    /** Lower the script's statements; its entry import ends them. */
-    public emit(emitStatement: (statement: ts.Statement) => void): void {
-        this.loader.sourceFile.statements.forEach(emitStatement);
-        if (!this.reached)
-            this.context.fail(
-                this.entryImport ?? this.loader.sourceFile,
-                PAGE_ENTRY_IMPORT_UNREACHED,
-            );
-    }
-
-    /**
-     * Whether `statement` is the entry import, which lowers to nothing: the
-     * entry's own evaluation follows the script.
-     */
-    public lowerEntryImport(statement: ts.ExpressionStatement): boolean {
-        if (statement !== this.entryImport) return false;
-        if (this.context.isInRuntimeControlFlow())
-            this.context.fail(statement, PAGE_ENTRY_IMPORT_UNDECIDED);
-        const misplaced = pageEntryImportMisplaced(statement);
-        if (misplaced)
-            this.context.fail(misplaced, PAGE_ENTRY_IMPORT_MISPLACED);
-        this.reached = true;
-        return true;
-    }
-}

@@ -8,13 +8,7 @@
 import ts from "typescript";
 import { stringLiteral } from "../../cpp-literals.js";
 import { knownCondition } from "../values/model.js";
-import type { EngineOptionContext } from "./engine-options.js";
-import {
-    compilerTaskDescriptor,
-    compilerTaskSpellings,
-    type TaskDescriptor,
-    type TaskSpellings,
-} from "./post-process-options.js";
+import { type TaskDescriptor, type TaskSpellings } from "./post-process-options.js";
 
 const COPY_TASK_OPTIONS = [
     "name",
@@ -88,14 +82,3 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
     };
 }
 
-/** `createCopyToTextureTask`'s descriptor literal, as the entry compiler compiles it over `engine`. */
-export function compileCopyTaskOptions(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-    engine: string,
-): string {
-    const object = context.expectObjectLiteral(expression);
-    const decided = decideCopyTask(compilerTaskDescriptor(context, object));
-    context.sceneManifest.recordCopyTask(decided.name);
-    return decided.cpp(compilerTaskSpellings(context, object), engine);
-}

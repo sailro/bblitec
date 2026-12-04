@@ -67,7 +67,7 @@ export function commonSourceDirectory(
 }
 
 /** A source's path from `root`, spelled the same on every platform. */
-export function sourcePath(root: string, source: string): string {
+function sourcePath(root: string, source: string): string {
     return relative(root, resolve(source)).replaceAll("\\", "/");
 }
 

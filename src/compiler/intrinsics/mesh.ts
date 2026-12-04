@@ -2,18 +2,6 @@ import type { LoweringServices } from "../lowering-services.js";
 
 import { type Value } from "../types.js";
 
-/** An `{x, y, z}` record over a native vector's members. */
-export function vec3Record(cpp: string): Value {
-    return {
-        kind: "record",
-        cpp: "",
-        recordProperties: {
-            x: { kind: "number", cpp: `${cpp}.x` },
-            y: { kind: "number", cpp: `${cpp}.y` },
-            z: { kind: "number", cpp: `${cpp}.z` },
-        },
-    };
-}
 
 export const HIERARCHY_POOL_ROOT_REFUSAL =
     "createHierarchyInstancePool currently lowers a cloned imported glTF root hierarchy.";

@@ -16,42 +16,18 @@ import { EmissionMap, EmissionWeakMap } from "./emission-transaction.js";
 import { engineBodies, isEngineDeclaration } from "./engine-bodies.js";
 import {
     declarationInDefaultLibrary,
-    isNullishLiteral,
     declaredSymbol,
     calledDeclaration,
     memberAccessors,
     namedMember,
 } from "./symbols.js";
-import {
-    isAssignmentExpression,
-    isOperandSelection,
-    literalDataKeys,
-    literalPropertyValues,
-    propertyKey,
-    unwrapExpression,
-    valueOperands,
-    writeSites,
-    ANY_KEY,
-    accessKey,
-    aliasKey,
-    keysMayMatch,
-    arrayLiteralSlots,
-    patternSlots,
-    plainDataMembers,
-    parameterForArgument,
-    isSuspensionPoint,
-    isSupportedFunction,
-    isFunctionWithBody,
-    objectLiteralMembers,
-} from "./syntax.js";
+import { isAssignmentExpression, isOperandSelection, unwrapExpression, valueOperands, writeSites, ANY_KEY, accessKey, aliasKey, keysMayMatch, arrayLiteralSlots, patternSlots, parameterForArgument, isSuspensionPoint, isSupportedFunction, isFunctionWithBody, objectLiteralMembers } from "./syntax.js";
 import {
     typeCanCarryReference,
     arrayElementType,
     callSignatures,
     inheritsFrom,
 } from "./type-facts.js";
-import { concreteArgumentIdentityPaths } from "./concrete-argument-identities.js";
-import { callResultCanHoldReceiver } from "./kept-values.js";
 
 const results = new EmissionWeakMap<
     ts.TypeChecker,
@@ -87,183 +63,8 @@ function optionalCalls(
     return names;
 }
 
-/** Visit argument references whose concrete consumer projection can mutate or retain them. */
-export function visitMutableArgumentReferences(
-    checker: ts.TypeChecker,
-    node: ts.CallExpression,
-    index: number,
-    reference: (value: ts.Expression) => void,
-    selectedIdentity?: (value: ts.Expression) => boolean,
-    selectedRecordKeys?: ReadonlySet<string>,
-): void {
-    const argument = node.arguments[index];
-    if (!argument) return;
-    const concreteIdentities = new Map<
-        ts.Expression,
-        readonly KeyPath[] | undefined
-    >();
-    const visit = (
-        value: ts.Expression,
-        path: readonly string[],
-        consumer: ts.CallExpression = node,
-        parameterIndex = index,
-    ): void => {
-        if (!typeCanCarryReference(checker.getTypeAtLocation(value))) return;
-        const source = consumer.arguments[parameterIndex]!;
-        if (selectedIdentity && !concreteIdentities.has(source))
-            concreteIdentities.set(
-                source,
-                concreteArgumentIdentityPaths(
-                    checker,
-                    source,
-                    selectedIdentity,
-                    selectedRecordKeys,
-                ),
-            );
-        const identityPaths = concreteIdentities.get(source);
-        if (identityPaths?.length === 0) return;
-        if (
-            callProjection(
-                checker,
-                consumer,
-                parameterIndex,
-                path,
-                new Set(),
-                identityPaths,
-            )
-        )
-            return;
-        const current = unwrapExpression(value);
-        if (
-            ts.isObjectLiteralExpression(current) &&
-            plainDataMembers(current) !== undefined
-        ) {
-            for (const property of current.properties) {
-                if (
-                    ts.isPropertyAssignment(property) ||
-                    ts.isShorthandPropertyAssignment(property)
-                )
-                    visit(
-                        ts.isPropertyAssignment(property)
-                            ? property.initializer
-                            : property.name,
-                        [...path, propertyKey(property.name)!],
-                        consumer,
-                        parameterIndex,
-                    );
-            }
-            return;
-        }
-        if (
-            ts.isArrayLiteralExpression(current) &&
-            !current.elements.some(ts.isSpreadElement)
-        ) {
-            current.elements.forEach((element, i) => {
-                if (!ts.isOmittedExpression(element))
-                    visit(
-                        element,
-                        [...path, String(i)],
-                        consumer,
-                        parameterIndex,
-                    );
-            });
-            return;
-        }
-        const collect = (part: ts.Node): "skip" | undefined => {
-            // A copied scalar cannot carry its containing object's
-            // identity. Nested calls still receive their own analysis.
-            if (
-                ts.isExpression(part) &&
-                !typeCanCarryReference(checker.getTypeAtLocation(part))
-            )
-                return "skip";
-            if (ts.isCallExpression(part)) {
-                // The outer consumer receives this call's result, not
-                // every reference used to compute it. Only inputs the
-                // nested call can retain propagate to that result.
-                part.arguments.forEach((argument, argumentIndex) =>
-                    visit(argument, [], part, argumentIndex),
-                );
-                if (callResultCanHoldReceiver(checker, part))
-                    forEachAnalysisNode(part.expression, collect, {
-                        functions: "skip",
-                    });
-                return "skip";
-            }
-            if (
-                ts.isIdentifier(part) ||
-                ts.isPropertyAccessExpression(part) ||
-                ts.isElementAccessExpression(part)
-            ) {
-                reference(part);
-            }
-            return undefined;
-        };
-        forEachAnalysisNode(value, collect, { functions: "skip" });
-    };
-    visit(argument, []);
-}
 
-export function parameterProjectionIsReadOnly(
-    checker: ts.TypeChecker,
-    declaration: ts.Node,
-    index: number,
-    path: KeyPath,
-    independentFields = false,
-    argument?: ts.Expression,
-    capturedScalarFacts = false,
-): boolean {
-    const literal = argument && unwrapExpression(argument);
-    const absent = (operand: ts.Expression): boolean =>
-        isNullishLiteral(checker, operand);
-    const keys =
-        independentFields && literal && ts.isObjectLiteralExpression(literal)
-            ? literalDataKeys(literal, absent)
-            : undefined;
-    return parameterProjection(
-        checker,
-        declaration,
-        index,
-        path,
-        new Set(),
-        independentFields,
-        undefined,
-        keys,
-        capturedScalarFacts &&
-            independentFields &&
-            literal !== undefined &&
-            freshOwners(literal, path.slice(0, -1), absent),
-    );
-}
 
-/**
- * Whether every object a path's projection can reach in a literal argument
- * is itself a literal, whichever spread arm supplies it: a fresh wrapper may
- * still hold a caller-owned child, so captured scalar facts need a literal
- * owner at every enclosing projection.
- */
-function freshOwners(
-    literal: ts.Expression,
-    keys: KeyPath,
-    absent: (operand: ts.Expression) => boolean,
-): boolean {
-    let owners = [literal];
-    for (const key of keys) {
-        const next: ts.Expression[] = [];
-        for (const owner of owners) {
-            const values = ts.isObjectLiteralExpression(owner)
-                ? literalPropertyValues(owner, key, absent)
-                : undefined;
-            if (!values) return false;
-            next.push(...values.values.map((value) => unwrapExpression(value)));
-        }
-        owners = next;
-    }
-    return (
-        owners.length > 0 &&
-        owners.every((owner) => ts.isObjectLiteralExpression(owner))
-    );
-}
 
 function callProjection(
     checker: ts.TypeChecker,

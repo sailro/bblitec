@@ -11,14 +11,14 @@ import {
 } from "./syntax.js";
 
 /** A comparison of a loop counter against its bound, the counter on the left. */
-export type LoopComparison = "<" | "<=" | ">" | ">=";
+type LoopComparison = "<" | "<=" | ">" | ">=";
 
 /**
  * `for (let i = start; i < bound; i++)` read as a counted loop's parts,
  * before any caller's policy: which starts, bounds and steps a caller
  * accepts (a literal start, a `.length` bound, an integer step) is its own.
  */
-export interface CountedLoopShape {
+interface CountedLoopShape {
     readonly binding: ts.Identifier;
     readonly symbol: ts.Symbol;
     readonly keyword: VariableKind | undefined;
@@ -37,7 +37,7 @@ export interface CountedLoopShape {
  * Whether a loop counts up by one: `i++`, `++i` or `i += 1`. `valueOf` reads
  * a step amount's number: its literal's, unless the caller folds more.
  */
-export function stepsUpByOne(
+function stepsUpByOne(
     shape: CountedLoopShape,
     valueOf: (amount: ts.Expression) => number | undefined = (amount) =>
         ts.isNumericLiteral(amount) ? Number(amount.text) : undefined,
@@ -83,7 +83,7 @@ const mirror: Readonly<Record<LoopComparison, LoopComparison>> = {
  * initializer, or undefined. `symbolOf` resolves the counter the caller's
  * way; a condition or step that does not name it is left out.
  */
-export function countedLoopShape(
+function countedLoopShape(
     loop: ts.ForStatement,
     symbolOf: (identifier: ts.Identifier) => ts.Symbol | undefined,
 ): CountedLoopShape | undefined {

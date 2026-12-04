@@ -61,14 +61,6 @@ export function runsArgumentAfterReturn(
     return index === 0 && schedulerOf(checker, node.expression) !== undefined;
 }
 
-/** The scheduler whose registration a library cancel function (`clearTimeout`) undoes. */
-export function cancelledSchedulerOf(
-    checker: ts.TypeChecker,
-    callee: ts.Expression,
-): SchedulerKind | undefined {
-    const name = libraryGlobal(checker, callee);
-    return name === undefined ? undefined : CANCELS.get(name);
-}
 
 /**
  * How an engine runs `setTimeout(callback, delay)`, by the delay generation

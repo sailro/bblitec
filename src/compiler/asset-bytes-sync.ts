@@ -68,12 +68,6 @@ export function pngDimensions(
     };
 }
 
-export function readPngDimensionsSync(
-    source: string,
-    entryFileName: string,
-): { width: number; height: number } | undefined {
-    return pngDimensions(readAssetBytesSync(source, entryFileName));
-}
 
 function readUncached(source: string): Uint8Array {
     const inline = parseDataUrl(source);

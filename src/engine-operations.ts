@@ -297,13 +297,13 @@ export interface BagCallback {
  * delivers is always the `destroy()` a forced loss asked for
  * (`device-recovery-lowerer`), which gives no message.
  */
-export const DEVICE_LOST_INFO = { reason: "destroyed", message: "" } as const;
+const DEVICE_LOST_INFO = { reason: "destroyed", message: "" } as const;
 
 /**
  * `enableDeviceLostSceneRecovery`'s option callbacks, in order: each one's
  * `bbl::DeviceRecoveryRegistration` field, and what its function takes.
  */
-export const DEVICE_RECOVERY_CALLBACKS = [
+const DEVICE_RECOVERY_CALLBACKS = [
     {
         name: "onLost",
         field: "on_lost",
@@ -334,7 +334,7 @@ const DEVICE_RECOVERY_OPTION_REFUSAL =
     "A device recovery's options are onLost, onRecovered and onRecoveryFailed only.";
 
 /** `enableDeviceLostSceneRecovery(engine)`: the engine's registration. */
-export function deviceRecoveryRegistrationCpp(engine: string): string {
+function deviceRecoveryRegistrationCpp(engine: string): string {
     return `bbl::enable_device_lost_scene_recovery(${engine})`;
 }
 
@@ -344,7 +344,7 @@ export function deviceRecoveryDisableCpp(registration: string): string {
 }
 
 /** `forceWebGpuDeviceLossForTesting(engine)`. */
-export function forcedDeviceLossCpp(engine: string): string {
+function forcedDeviceLossCpp(engine: string): string {
     return `bbl::force_device_loss(${engine})`;
 }
 
@@ -1803,7 +1803,7 @@ export const SPHERE_OPTIONS: EngineOptions<[string, string, string, string]> = {
 };
 
 /** `createFlatGroundData`'s options, in the order the native record takes them. */
-export const GROUND_OPTIONS: EngineOptions<
+const GROUND_OPTIONS: EngineOptions<
     [string, string, string, string, string]
 > = {
     names: ["width", "height", "subdivisions", "uvScale"],
@@ -1826,7 +1826,7 @@ export const GROUND_OPTIONS: EngineOptions<
 };
 
 /** The height range a height map displaces its grid by: `minHeight` and `maxHeight`, the pin's 0 and 1 where omitted. */
-export function heightRangeFields(
+function heightRangeFields(
     option: (name: string) => string | undefined,
 ): [string, string] {
     return [option("minHeight") ?? "0.0", option("maxHeight") ?? "1.0"];
@@ -1973,7 +1973,7 @@ const CAPSULE_OPTIONS: EngineOptions<
 };
 
 /** `PlaneOptions`: each side defaulting to `size`, which defaults to 1; floats. */
-export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
+const PLANE_OPTIONS: EngineOptions<[string, string]> = {
     names: ["size", "width", "height"],
     forms: { size: "float", width: "float", height: "float" },
     fields: (option) => {
@@ -1984,7 +1984,7 @@ export const PLANE_OPTIONS: EngineOptions<[string, string]> = {
 };
 
 /** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
-export const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
+const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
     names: ["diameter", "thickness", "tessellation"],
     forms: { diameter: "double", thickness: "double", tessellation: "count" },
     fields: (option) => [
@@ -2272,7 +2272,7 @@ const SCENE_REGISTRATION = {
 } as const;
 
 /** `disposeEngine(engine)`, as both pipelines spell it. */
-export const ENGINE_DISPOSAL = {
+const ENGINE_DISPOSAL = {
     feature: "engine:dispose",
     cpp: (engine: string): string => `bbl::dispose_engine(${engine})`,
 } as const;
@@ -3963,7 +3963,7 @@ export const DEFAULT_RENDER_TASK_READ = {
 };
 
 /** A scene's default render task's handle, once built. */
-export function defaultRenderTaskHandleCpp(scene: string): string {
+function defaultRenderTaskHandleCpp(scene: string): string {
     return `${scene}.state->default_render_task_handle`;
 }
 
@@ -4606,7 +4606,7 @@ function effectTaskOptionsCpp(
 }
 
 /** `bbl::RenderTaskOptions`'s parts, spelled: what `renderTaskOptionsCpp` assembles. */
-export interface RenderTaskSpelling {
+interface RenderTaskSpelling {
     readonly name: string;
     readonly target: string;
     readonly clearColor: string;
@@ -4622,7 +4622,7 @@ export interface RenderTaskSpelling {
 }
 
 /** `bbl::RenderTaskOptions` from its parts. */
-export function renderTaskOptionsCpp(task: RenderTaskSpelling): string {
+function renderTaskOptionsCpp(task: RenderTaskSpelling): string {
     const options = `bbl::RenderTaskOptions{${task.name}, ${task.target}, ${task.clearColor}, ${task.clear}, ${task.camera}, ${task.hasCamera ? "true" : "false"}, ${task.canvasSize}, ${task.autoMirror}, false, ${task.depth}, ${task.resolve}}`;
     if (!task.depthClear && !task.sharedTarget) return options;
     return `[&]() { auto options = ${options}; ${task.depthClear ? `options.depth_clear = ${task.depthClear};` : ""} ${task.sharedTarget ? `options.shared_target = ${task.sharedTarget};` : ""} return options; }()`;
@@ -6379,7 +6379,7 @@ function physicsShapeFilterMaskOperation(
 }
 
 /** A field of a pinned physics event record: its name, what it holds, its C++ on the generated record. */
-export type PhysicsInfoField = readonly [
+type PhysicsInfoField = readonly [
     string,
     "string" | "vec3" | "number" | "physics-body",
     (info: string) => string,
@@ -6421,7 +6421,7 @@ const PHYSICS_COLLISION_INFO_FIELDS = [
  * character controller's (`bbl::character`) holds its vectors by
  * reference.
  */
-export const PHYSICS_EVENT_INFO = {
+const PHYSICS_EVENT_INFO = {
     collision: {
         type: "bbl::upstream::PhysicsCollisionInfo",
         fields: PHYSICS_COLLISION_INFO_FIELDS,

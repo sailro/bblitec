@@ -18,10 +18,10 @@ import {
 import { isUiMetadataAttribute } from "./ui-authored-markup.js";
 
 /** The spelling that opens a runtime value's placeholder in a markup source. */
-export const UI_MARKUP_HOLE_PREFIX = "__BBLITE_UI_MARKUP_";
+const UI_MARKUP_HOLE_PREFIX = "__BBLITE_UI_MARKUP_";
 
 /** Any placeholder in a markup source. */
-export const UI_MARKUP_HOLE_PATTERN = `${UI_MARKUP_HOLE_PREFIX}\\d+__`;
+const UI_MARKUP_HOLE_PATTERN = `${UI_MARKUP_HOLE_PREFIX}\\d+__`;
 
 /** The placeholder a runtime value takes in a markup source, by its order. */
 export function uiMarkupHole(index: number): string {
@@ -37,7 +37,7 @@ export function uiMarkupChunks(text: string): (string | number)[] {
 }
 
 /** The order of the runtime value whose placeholder `text` is as a whole. */
-export function uiMarkupHoleIndex(text: string): number | undefined {
+function uiMarkupHoleIndex(text: string): number | undefined {
     const hole = new RegExp(`^${UI_MARKUP_HOLE_PREFIX}(\\d+)__$`).exec(text);
     return hole ? Number(hole[1]) : undefined;
 }

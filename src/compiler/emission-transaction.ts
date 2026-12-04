@@ -471,7 +471,7 @@ interface WeakSetOriginals<K extends WeakKey> extends Originals {
     readonly saved: Map<K, boolean>;
 }
 
-export class EmissionWeakSet<K extends WeakKey> extends WeakSet<K> {
+class EmissionWeakSet<K extends WeakKey> extends WeakSet<K> {
     readonly #born = innermostId();
     #journal: Journal<WeakSetOriginals<K>> | undefined;
 

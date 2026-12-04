@@ -20,29 +20,7 @@ export interface UiMarkupSpan {
 /** Fixed authored fragments around run-time spans. */
 export type UiMarkupShape = readonly (string | UiMarkupSpan)[];
 
-/** The fixed text of fragments; a span spells nothing. */
-export function uiMarkupText(parts: UiMarkupShape): string {
-    return parts.map((part) => (typeof part === "string" ? part : "")).join("");
-}
 
-/**
- * A shape split at its first run-time span: the fixed text before it, the
- * span, and the fixed text after it. Undefined for a shape without a span,
- * whose whole text is `uiMarkupText(shape)`.
- */
-export function uiMarkupSplit(
-    shape: UiMarkupShape,
-): { before: string; span: UiMarkupSpan; after: string } | undefined {
-    const index = shape.findIndex((part) => typeof part !== "string");
-    const span = shape[index];
-    return span === undefined || typeof span === "string"
-        ? undefined
-        : {
-              before: uiMarkupText(shape.slice(0, index)),
-              span,
-              after: uiMarkupText(shape.slice(index + 1)),
-          };
-}
 
 /** The most shapes one value is followed through; past it the value is runtime text. */
 const shapeLimit = 32;
@@ -132,7 +110,7 @@ function concatenated(
  * consumer reads the already evaluated string. A value that is run-time text
  * as a whole is one span of the expression itself.
  */
-export function uiMarkupValueShapes(
+function uiMarkupValueShapes(
     expression: ts.Expression,
     context: ShapeContext,
     active: ReadonlySet<ts.Node> = new Set(),

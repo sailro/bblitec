@@ -29,7 +29,7 @@ import {
  */
 
 /** Array methods that can change its length and invalidate element aliases. */
-export const resizingArrayMethods: ReadonlySet<string> = new EmissionSet([
+const resizingArrayMethods: ReadonlySet<string> = new EmissionSet([
     "push",
     "pop",
     "shift",

@@ -114,12 +114,6 @@ export function writtenSsaoSetting(
     return field.derived ? refuse("the pin derives it") : field;
 }
 
-/** The record an SSAO value names, if it names one. */
-export function ssaoRecordOf(value: Value): SsaoRecord | undefined {
-    if (!value.ssaoTask) return undefined;
-    if (value.kind === "task") return "task";
-    return value.kind === "task-record" ? value.taskRecord : undefined;
-}
 
 /** The native record an SSAO value names: the task's frame record, or the one its reference names. */
 export function ssaoRecordCpp(

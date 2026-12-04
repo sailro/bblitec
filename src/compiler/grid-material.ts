@@ -17,7 +17,6 @@ import ts from "typescript";
 import { pinnedModuleFunction } from "../lowering/pinned-shader-builders.js";
 import { isShaderSystemMatrix } from "../shader-ir.js";
 import { shaderUniformValueLayout } from "../shader-material-programs.js";
-import { validateObjectProperties } from "./option-helpers.js";
 import {
     reachFoldedShaderProgram,
     type ShaderMaterialContext,
@@ -54,77 +53,7 @@ export const tripleOptions = ["mainColor", "lineColor", "gridOffset"] as const;
 export const GRID_MATERIAL_OPTIONS_REFUSAL =
     "Grid material options fold at generation: name, colors, spacing, offset, line frequency and visibility, opacity, antialiasing, premultiplication, max-line composition, visibility and culling, each static; an opacity texture is not supported.";
 
-/**
- * The scene's options object, evaluated at generation. The factory builds
- * its sources and computes its uniform values from every one of them, so
- * each must be static; `opacityTexture` binds a runtime texture through
- * `setShaderTexture`, which the fold does not carry.
- */
-function staticGridOptions(
-    context: ShaderMaterialContext,
-    expression: ts.Expression,
-): Record<string, unknown> {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        ["name", ...numberOptions, ...booleanOptions, ...tripleOptions],
-        GRID_MATERIAL_OPTIONS_REFUSAL,
-    );
-    const options: Record<string, unknown> = {};
-    const name = context.objectProperty(object, "name");
-    if (name) options.name = context.compileStaticString(name);
-    for (const key of numberOptions) {
-        const property = context.objectProperty(object, key);
-        if (!property) continue;
-        options[key] = staticGridNumber(context, property, key);
-    }
-    for (const key of booleanOptions) {
-        const property = context.objectProperty(object, key);
-        if (!property) continue;
-        const value = context.compileValue(property).staticBoolean;
-        if (value === undefined) {
-            context.fail(
-                property,
-                `GridMaterial option '${key}' must be a static boolean; the pinned factory selects its sources and state from it at generation.`,
-            );
-        }
-        options[key] = value;
-    }
-    for (const key of tripleOptions) {
-        const property = context.objectProperty(object, key);
-        if (!property) continue;
-        const resolved = context.resolveStaticExpression(property);
-        if (
-            !ts.isArrayLiteralExpression(resolved) ||
-            resolved.elements.length !== 3
-        ) {
-            context.fail(
-                property,
-                `GridMaterial option '${key}' must be a static three-component array.`,
-            );
-        }
-        options[key] = resolved.elements.map((element) =>
-            staticGridNumber(context, element, key),
-        );
-    }
-    return options;
-}
 
-function staticGridNumber(
-    context: ShaderMaterialContext,
-    expression: ts.Expression,
-    key: string,
-): number {
-    const value = context.compileValue(expression).staticNumber;
-    if (value === undefined) {
-        context.fail(
-            expression,
-            `GridMaterial option '${key}' must be a static number; the pinned factory computes its uniform values from it at generation.`,
-        );
-    }
-    return value;
-}
 
 function member(value: unknown, key: string): unknown {
     return typeof value === "object" && value !== null
@@ -249,22 +178,6 @@ function foldGridMaterial(options: Record<string, unknown>): {
     };
 }
 
-/**
- * Registers the grid a `createGridMaterial` call built: one program per
- * source and state permutation, named by that identity, and the material's
- * own uniform values at their offsets.
- */
-export function reachGridMaterial(
-    context: ShaderMaterialContext,
-    call: ts.CallExpression,
-    optionsExpression: ts.Expression | undefined,
-): ReachedGridMaterial {
-    return reachFoldedGridMaterial(
-        context,
-        call,
-        optionsExpression ? staticGridOptions(context, optionsExpression) : {},
-    );
-}
 
 /** The grid a `createGridMaterial` call built from its options, each one generation knows (`reachGridMaterial`). */
 export function reachFoldedGridMaterial(

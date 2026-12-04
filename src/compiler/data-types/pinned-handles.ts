@@ -129,24 +129,8 @@ export function pinnedHandleKind(type: ts.Type): HandleKind | undefined {
     return pinnedHandle(type, false);
 }
 
-/** Whether `type` is one of the pin's engine object types (`pinnedHandleKind`). */
-export function isPinnedHandleType(type: ts.Type): boolean {
-    return pinnedHandleKind(type) !== undefined;
-}
 
-/**
- * The kinds of the engine objects the pinned package declares. The package
- * makes each as an object literal (or `Object.create` of one) and declares
- * no class of its own (`test/pinned-engine-objects.test.ts`).
- */
-const pinnedEngineObjectKinds: ReadonlySet<string> = new Set(
-    Object.values(pinnedHandleTypes),
-);
 
-/** Whether a value of `kind` is an engine object the pinned package makes. */
-export function isPinnedEngineObjectKind(kind: string): boolean {
-    return pinnedEngineObjectKinds.has(kind);
-}
 
 /** Effect analysis also reads the exact implementation files registered by the pin. */
 export function pinnedSourceHandleKind(type: ts.Type): HandleKind | undefined {
@@ -184,12 +168,6 @@ export function pinnedResourceValueKind(
     return kind && declaredIn(symbol, "babylon") ? kind : undefined;
 }
 
-/** The pinned type names whose values are `kind` handles. */
-export function pinnedHandleTypeNames(kind: HandleKind): readonly string[] {
-    return Object.entries(pinnedHandleTypes).flatMap(([name, handle]) =>
-        handle === kind ? [name] : [],
-    );
-}
 
 /** The handle kind a lowered library's record of this pinned name is held as. */
 export function pinnedRecordHandleKind(name: string): HandleKind | undefined {

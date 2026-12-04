@@ -1,6 +1,6 @@
 import type { DataKind, DataType } from "./model.js";
 
-export interface DataTypeCppContext {
+interface DataTypeCppContext {
     cppType(type: DataType): string;
     namedType(name: string): string;
     isReferenceStruct(name: string): boolean;
@@ -16,7 +16,7 @@ export type StructFieldTypes = (name: string) => readonly DataType[];
  * What JavaScript observes of a primitive whose native value is a class (a
  * BigInt, a symbol), which is a value: writing a copy of one rebinds it.
  */
-export interface PrimitiveTraits {
+interface PrimitiveTraits {
     /** Its `typeof` answer. */
     readonly typeofTag: "bigint" | "symbol";
     /** Its truthiness, as a native condition over `cpp`. */

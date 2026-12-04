@@ -1,6 +1,6 @@
 import ts from "typescript";
 import { identifiersByName } from "./analysis-walk.js";
-import { declaredSymbol, resolvedSymbol } from "./symbols.js";
+import { resolvedSymbol } from "./symbols.js";
 import { referenceSite, specifierSourceName } from "./syntax.js";
 
 /** Whether a declaration binds a name of its module's top level. */
@@ -70,52 +70,7 @@ export function bindingReferences(
     });
 }
 
-/**
- * The expressions reading a variable declared by name, when each runs in
- * the activation that runs the declaration: no function lies between the
- * declaration's statement and a read. `repeated` says whether the binding
- * may be read more than once: more than one read, or a loop between the
- * statement and a read. Undefined otherwise.
- */
-export function activationBindingReads(
-    program: ts.Program,
-    checker: ts.TypeChecker,
-    declaration: ts.VariableDeclaration,
-): { reads: readonly ts.Expression[]; repeated: boolean } | undefined {
-    const symbol = ts.isIdentifier(declaration.name)
-        ? declaredSymbol(checker, declaration.name)
-        : undefined;
-    const references = symbol
-        ? bindingReferences(program, checker, symbol)
-        : [];
-    if (references.length === 0) return undefined;
-    const block = declaration.parent.parent.parent;
-    let repeated = references.length > 1;
-    for (const reference of references)
-        for (
-            let node: ts.Node = reference.parent;
-            node !== block;
-            node = node.parent
-        ) {
-            if (!node.parent || ts.isFunctionLike(node)) return undefined;
-            if (ts.isIterationStatement(node, false)) repeated = true;
-        }
-    return { reads: references, repeated };
-}
 
-/**
- * The one expression reading a variable declared by name, when it is read
- * once per binding: no function or loop lies between the declaration's
- * statement and the read. Undefined otherwise.
- */
-export function soleBindingRead(
-    program: ts.Program,
-    checker: ts.TypeChecker,
-    declaration: ts.VariableDeclaration,
-): ts.Expression | undefined {
-    const found = activationBindingReads(program, checker, declaration);
-    return found && !found.repeated ? found.reads[0] : undefined;
-}
 
 /**
  * Whether a module binding leaves a module under a name other than its

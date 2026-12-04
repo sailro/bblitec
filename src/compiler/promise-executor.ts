@@ -3,7 +3,7 @@ import { argumentAt } from "./syntax.js";
 import type { LibraryGlobal } from "./symbols.js";
 
 /** The default-library Promise constructor with one named arrow-executor parameter. */
-export function promiseExecutor(
+function promiseExecutor(
     expression: ts.Expression,
     libraryGlobal: LibraryGlobal,
 ): { executor: ts.ArrowFunction; resolve: ts.Identifier } | undefined {

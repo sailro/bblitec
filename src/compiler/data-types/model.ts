@@ -119,7 +119,7 @@ type AudioHandleKind =
     "audio-node" | "audio-param" | "media-stream" | "media-stream-track";
 export type { TypedArrayKind } from "../../typed-array-classes.js";
 /** DOM interfaces with no native instance (`bblite/pal_media_stream.hpp`). */
-export const UNINHABITED_DOM_OBJECTS = ["MediaRecorder", "BlobEvent"] as const;
+const UNINHABITED_DOM_OBJECTS = ["MediaRecorder", "BlobEvent"] as const;
 
 interface DataKinds {
     "module-namespace": { kind: "module-namespace"; module: string };

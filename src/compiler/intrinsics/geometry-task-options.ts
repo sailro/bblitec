@@ -14,14 +14,7 @@ import type {
     GeometryTextureTypeName,
     Value,
 } from "../types.js";
-import {
-    compilerTaskDescriptor,
-    compilerTaskSpellings,
-    type DecidedTask,
-    type TaskDescriptor,
-} from "./post-process-options.js";
-import type { EngineOptionContext } from "./engine-options.js";
-import type ts from "typescript";
+import { type DecidedTask, type TaskDescriptor } from "./post-process-options.js";
 
 const GEOMETRY_TASK_OPTIONS = [
     "name",
@@ -251,21 +244,6 @@ export function decideGeometryRendererTask(
     };
 }
 
-/** `createGeometryRendererTask`'s descriptor literal, as the entry compiler compiles it. */
-export function compileGeometryTaskOptions(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-): { cpp: string; manifest: GeometryOutputTaskManifest } {
-    const object = context.expectObjectLiteral(expression);
-    const decided = decideGeometryRendererTask(
-        compilerTaskDescriptor(context, object),
-        context.sceneManifest.geometryOutputTasks.length,
-    );
-    return {
-        cpp: decided.cpp(compilerTaskSpellings(context, object)),
-        manifest: decided.manifest,
-    };
-}
 
 /** A render texture a task publishes: its spelling over the task's handle, and what a slot it fills checks. */
 export interface TaskTexture {

@@ -239,7 +239,7 @@ export function pinnedDepthResolveModule(): PinnedUtilityModule {
 }
 
 /** `name: config.name ?? <default>` on the task the factory returns. */
-export function pinnedDepthResolveTaskName(context: LoweringContext): string {
+function pinnedDepthResolveTaskName(context: LoweringContext): string {
     const { declaration } = context.functionDeclaration(
         depthResolveModule,
         factory,

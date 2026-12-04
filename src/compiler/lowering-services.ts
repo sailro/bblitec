@@ -1,21 +1,8 @@
 import type ts from "typescript";
 import type { CompileError } from "./compile-error.js";
-import type { DataLowerer } from "./data-lowering.js";
-import type { EngineObjectProperties } from "./engine-object-properties.js";
-import type {
-    DataTypeRegistry,
-    DataIterationElement,
-    DataType,
-    TypedArrayKind,
-} from "./data-types.js";
-import type { NativeFunctionLowerer } from "./native-functions.js";
+import type { DataIterationElement, DataType, TypedArrayKind } from "./data-types.js";
 import type { CompilerSymbols } from "./symbols.js";
-import type { StaticEvaluator } from "./static-evaluator.js";
-import type { HandleCollections } from "./handle-collections.js";
-import type {
-    CallbackInvocationOptions,
-    UserFunctionLowerer,
-} from "./user-functions.js";
+import type { CallbackInvocationOptions } from "./user-functions.js";
 import type {
     CompileAsset,
     DefaultRenderTaskEmission,
@@ -38,38 +25,17 @@ import type {
     ParameterizedResourceLoop,
     ResourceLoop,
 } from "./resource-loops.js";
-import type { ClassLowerer } from "./classes.js";
 import type { EvaluationOrder } from "./evaluation-order.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
-import type { BindingScopes } from "./binding-scopes.js";
-import type { ConditionLowerer } from "./conditions.js";
-import type { BrowserErasure } from "./browser-erasure.js";
-import type { DeclarationLowerer } from "./declarations.js";
-import type { VarBindings } from "./var-bindings.js";
-import type { PropertyAccessLowerer } from "./properties.js";
-import type { CallbackLowerer } from "./callbacks.js";
-import type { AsyncActivations } from "./async-activations.js";
-import type { PageLoader } from "./page-loader.js";
-import type { EngineLifecycle } from "./engine-lifecycle.js";
-import type { SharedClosureAnalysis } from "./shared-closure-analysis.js";
 import type { DynamicBindingStorage } from "./dynamic-binding-storage.js";
-import type { NativeEmissionRegistry } from "./native-emission-registry.js";
 import type { ShaderStage } from "../shader-ir.js";
 import type { AssetRegistry } from "./asset-registry.js";
-import type { AdmissionRecorder } from "./admissions.js";
-import type { IntrinsicOptions } from "./intrinsic-options.js";
 import type {
     ExecutedArgument,
     ExecutedResult,
     ExecutedTarget,
 } from "./executed-application-function.js";
 
-/** Convert an already evaluated return value, including adopted promise results. */
-export type NativeReturnValueCompiler = (
-    value: Value,
-    type: DataType,
-    node: ts.Node,
-) => string;
 
 /**
  * Entry-lifetime storage (`LoweringServices.entryStorage`): its binding,
@@ -127,14 +93,6 @@ export interface LoweringStatement {
     readonly hoistsForward: boolean;
 }
 
-/** A later binding of `owner`'s block that a refusal under `owner` read. */
-export interface ForwardBindingMissed {
-    readonly owner: LoweringStatement;
-    readonly symbol: ts.Symbol;
-    /** The declaration, or the name a later pattern declares. */
-    readonly declared:
-        import("./declarations.js").ForwardDeclaration | ts.Identifier;
-}
 
 /** Execution facts for one native function body. */
 export interface NativeFunctionBodyOptions {
@@ -161,8 +119,6 @@ export interface LoweringServices {
     attributeRefusalsTo<T>(site: RefusalSite, materialize: () => T): T;
     readonly sourceFile: ts.SourceFile;
     readonly program: ts.Program;
-    readonly moduleNamespaces: import("./module-namespaces.js").ModuleNamespaces;
-    readonly recordProxies: import("./proxies.js").RecordProxies;
     moduleContainerIsMutated(name: ts.Identifier): boolean;
     readonly checker: ts.TypeChecker;
     /** Source storages that keep `null` and `undefined` apart (`DataType<"tagged">`). */
@@ -170,10 +126,7 @@ export interface LoweringServices {
     readonly thrownValueKinds: ReadonlySet<"string">;
     readonly options: ResolvedCompileOptions;
     readonly symbols: CompilerSymbols;
-    readonly evaluator: StaticEvaluator;
-    readonly handleCollections: HandleCollections;
     readonly sceneManifest: SceneManifestRecorder;
-    readonly bindings: BindingScopes;
     /** Declarations a storage demand retyped, by declaration. */
     readonly dynamicBindings: ReadonlyMap<
         ts.VariableDeclaration,
@@ -185,31 +138,8 @@ export interface LoweringServices {
     storageTakenDuringAttempt(declaration: ts.Declaration): boolean;
     /** The storage's revision (`ReplayStorage.revision`): the same while what it holds is. */
     storageRevision(): number;
-    readonly conditions: ConditionLowerer;
-    readonly browserErasure: BrowserErasure;
-    readonly declarations: DeclarationLowerer;
-    /** Hoisted `var` storage and its declaration-site assignments. */
-    readonly varBindings: VarBindings;
-    readonly propertyAccess: PropertyAccessLowerer;
-    readonly callbacks: CallbackLowerer;
-    readonly asyncActivations: AsyncActivations;
-    /** The host page's inline module script, when it imports the entry. */
-    readonly pageLoader: PageLoader | undefined;
-    readonly engineLifecycle: EngineLifecycle;
-    readonly sharedClosures: SharedClosureAnalysis;
-    readonly nativeEmission: NativeEmissionRegistry;
     readonly assetRegistry: AssetRegistry;
-    readonly admissions: AdmissionRecorder;
-    readonly intrinsicOptions: IntrinsicOptions;
-    readonly deferredCapabilities: import("./deferred-capabilities.js").DeferredCapabilities;
-    readonly userFunctions: UserFunctionLowerer;
-    readonly dataTypes: DataTypeRegistry;
-    readonly dataLowerer: DataLowerer;
-    /** The properties a program adds to engine objects. */
-    readonly engineObjectProperties: EngineObjectProperties;
-    readonly classLowerer: ClassLowerer;
     readonly evaluationOrder: EvaluationOrder;
-    readonly nativeFunctions: NativeFunctionLowerer;
     jsDataReached: boolean;
     fileReaderReached: boolean;
     jsRandomReached: boolean;
@@ -937,10 +867,5 @@ export interface LoweringServices {
         node: ts.Node,
         message: string,
         reason?: import("./compile-error.js").CompileError["reason"],
-    ): never;
-    refuseWithDemand(
-        node: ts.Node,
-        message: string,
-        demand: import("./storage-demand.js").StorageDemand,
     ): never;
 }

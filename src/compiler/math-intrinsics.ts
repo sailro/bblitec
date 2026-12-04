@@ -307,7 +307,7 @@ export function mathMemberAccess(
 }
 
 /** A call of one such member, with the member's name. */
-export function mathMemberCall(
+function mathMemberCall(
     expression: ts.Expression,
     libraryGlobal: LibraryGlobal,
     member: MemberReader,

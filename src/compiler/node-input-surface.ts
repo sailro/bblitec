@@ -1,8 +1,3 @@
-import type { LoweringServices } from "./lowering-services.js";
-/** Public node inputs retain their source slot; graphs alone are deduplicated. */
-import ts from "typescript";
-import { type DataType } from "./data-types.js";
-import type { Value } from "./types.js";
 
 /** The feature a node material's public inputs reach. */
 export const NODE_INPUTS_FEATURE = "material:node-inputs";
@@ -32,66 +27,5 @@ export const NODE_INPUT_REFUSALS = {
     order: "Node input texture changes require setup before scene registration; captured bind-group replacement is not represented.",
 } as const;
 
-const textureType: DataType = {
-    kind: "optional",
-    inner: { kind: "handle", handle: "texture" },
-};
 
-export interface NodeInputContext extends Pick<
-    LoweringServices,
-    | "checker"
-    | "unwrap"
-    | "compileValue"
-    | "bindings"
-    | "allocateTemporaryCppName"
-    | "emit"
-    | "dataLowerer"
-    | "fail"
-    | "reachFeature"
-    | "reachJsData"
-    | "admissions"
-    | "libraryGlobal"
-> {}
 
-export function readNodeInputProperty(
-    context: NodeInputContext,
-    owner: Value,
-    name: string,
-    site: ts.Node,
-): Value | undefined {
-    if (owner.kind === "material" && name === "inputs") {
-        context.reachFeature(NODE_INPUTS_FEATURE, site);
-        context.reachJsData();
-        return {
-            kind: "data",
-            cpp: nodeMaterialInputsCpp(owner.engineCpp ?? "", owner.cpp),
-            dataType: {
-                kind: "map",
-                key: { kind: "string" },
-                value: { kind: "handle", handle: "node-input" },
-            },
-            freshData: true,
-        };
-    }
-    if (owner.kind !== "node-input") return undefined;
-    context.reachFeature(NODE_INPUTS_FEATURE, site);
-    context.reachJsData();
-    if (name === "texture")
-        return {
-            kind: "data",
-            cpp: `bbl::node_input_texture(${owner.cpp})`,
-            dataType: textureType,
-            freshData: true,
-        };
-    if (name === "type")
-        return {
-            kind: "string",
-            cpp: `bbl::node_input_type(${owner.cpp})`,
-            dataType: { kind: "string" },
-            freshData: true,
-        };
-    context.fail(
-        site,
-        `Node input '${name}' reads require numeric value projection that is not represented; type and texture reads are supported.`,
-    );
-}

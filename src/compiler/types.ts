@@ -1,31 +1,7 @@
-import {
-    metadataFieldsForKind,
-    spelledMetadataFields,
-    type ValueMetadataKey,
-} from "./values/metadata.js";
+import { metadataFieldsForKind, type ValueMetadataKey } from "./values/metadata.js";
 import type { Value } from "./values/model.js";
 export type { Value } from "./values/model.js";
-export {
-    nativeDataMetadata,
-    objectTruthinessCpp,
-    optionalPresentCpp,
-    optionalValueCpp,
-    contextCanvas,
-    isAbsentValue,
-    isPresentValue,
-    hasLiteralStringCpp,
-    hasScalarFacts,
-    keepsStaticMember,
-    presenceCpp,
-    presenceFlagCpp,
-    readsNativeStorage,
-    representedStorage,
-    scalarFacts,
-    snapshotReadCpp,
-    statedTruthinessCpp,
-    valueForKind,
-    withNativeMetadata,
-} from "./values/model.js";
+export { nativeDataMetadata, optionalPresentCpp, valueForKind, withNativeMetadata } from "./values/model.js";
 import { EmissionSet } from "./emission-transaction.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
@@ -64,7 +40,7 @@ import type { CompiledTextData } from "../pinned-text-data.js";
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import type { LocalCubemapPlan } from "../pinned-local-cubemap.js";
 import type { DeploymentOptions } from "./deployment.js";
-import { knownCondition, shaderVariantsOf } from "./values/model.js";
+import { shaderVariantsOf } from "./values/model.js";
 
 /** A static host-page element projected beside scene-created retained UI. */
 export interface NativeHostUiElement {
@@ -2126,99 +2102,10 @@ export interface ClusteredContainerState {
     readonly frozen: boolean;
 }
 
-export function isCompileTimeOnlyValue(kind: ValueKind): boolean {
-    return (
-        kind === "text-font" ||
-        kind === "tuple" ||
-        kind === "record" ||
-        // A worker-global alias resolves to the current realm; it has no copyable
-        // native object and must not become a closure capture.
-        kind === "worker-scope" ||
-        kind === "static-fetch-response" ||
-        kind === "json-null" ||
-        kind === "morph-targets" ||
-        // The clip row map names the bake; the row itself is a native read.
-        kind === "vat-clip-map" ||
-        // A handle collection binds a name to the container the loader
-        // already owns; nothing native is declared for the binding itself.
-        kind === "handle-collection" ||
-        // A custom-shader descriptor is compile-time data: the program it
-        // names is composed at generation and the layer it is passed to
-        // carries only that it has one.
-        kind === "sprite-custom-shader" ||
-        kind === "billboard-custom-shader" ||
-        // A splat shader plugin is WGSL the pin splices at generation.
-        kind === "splat-fragment" ||
-        // The mask a group is about to be given: names and a mode, both
-        // known at generation.
-        kind === "animation-group-mask" ||
-        kind === "typed-array-constructor" ||
-        // A BSP solid. It never reaches the runtime: `createMeshFromCsg`
-        // replays the plan it carries against the pin's own modules and
-        // bakes the geometry, so the binding declares nothing native.
-        kind === "csg-solid" ||
-        kind === "csg2-solid" ||
-        // The solver module a physics scene loads. The pin hands it to
-        // `createHavokWorld`; a native build reaches its solver through
-        // the PAL, so the binding exists for that call to accept.
-        kind === "physics-engine-module" ||
-        // A part of plain data generation cannot read: it passes on with
-        // the data holding it, and a read of it refuses.
-        kind === "unreadable" ||
-        isNodeParticleValue(kind)
-    );
-}
 
-/**
- * The node-particle values are compile-time records: a graph, the set built
- * from it and one of its systems name entries in the scene's own particle
- * program, and nothing native holds them -- the simulation is baked at
- * generation. Both binding paths ask the same question, so they ask it here.
- */
-function isNodeParticleValue(kind: ValueKind): boolean {
-    return (
-        kind === "node-particle-graph" ||
-        kind === "node-particle-set" ||
-        kind === "node-particle-system" ||
-        kind === "node-particle-buffer" ||
-        kind === "node-particle-column"
-    );
-}
 
-/**
- * Whether two compiled values name the same thing.
- *
- * A compile-time record is its property table -- the same object travels
- * through every alias of one record -- and everything else is its native
- * spelling, which is what makes two reads of one local, one handle or one
- * shared object equal.
- */
-export function sameCompiledValue(left: Value, right: Value): boolean {
-    if (left === right) return true;
-    if (left.kind !== right.kind) return false;
-    if (left.kind === "text-font") return left.textFont === right.textFont;
-    if (left.recordProperties || right.recordProperties) {
-        return left.recordProperties === right.recordProperties;
-    }
-    return left.cpp === right.cpp;
-}
 
-/**
- * What a native callback entry passes its callback. `delta` is the frame
- * delta as the native frame hooks pass it, a `float`; `double-delta` is a
- * delta a native entry passes at the pin's own double precision (a
- * SpriteRenderer's `_beforeUpdate` hooks); `timestamp` is a double time;
- * `interval` and `void` pass nothing.
- */
-export type FrameCallbackSignature =
-    "delta" | "double-delta" | "timestamp" | "interval" | "void";
 
-/** The native type of a frame callback's number parameter. */
-export function frameCallbackParameterType(
-    signature: FrameCallbackSignature,
-): "float" | "double" {
-    return signature === "delta" ? "float" : "double";
-}
 
 /** One symbol binding in the compiler's lexical scope stack. */
 export interface VariableBinding {
@@ -2318,43 +2205,6 @@ export interface DefaultRenderTaskEmission {
     setup: string;
 }
 
-/** A runtime mesh element carries capabilities, never a prototype's identity. */
-export function runtimeMeshValue(value: Value): Value {
-    if (value.kind !== "mesh") return value;
-    return {
-        kind: "mesh",
-        cpp: value.cpp,
-        ...(value.engineCpp !== undefined
-            ? { engineCpp: value.engineCpp }
-            : {}),
-        ...(value.dataType ? { dataType: value.dataType } : {}),
-        ...(value.dataType?.kind === "handle" && value.dataType.ownedEngine
-            ? {
-                  ...(value.resourceStorageCpp
-                      ? { resourceStorageCpp: value.resourceStorageCpp }
-                      : {}),
-                  ...(value.ownedCpp ? { ownedCpp: value.ownedCpp } : {}),
-                  ...(value.nativeCaptures
-                      ? { nativeCaptures: value.nativeCaptures }
-                      : {}),
-                  ...(value.nativeCompanionCaptures
-                      ? {
-                            nativeCompanionCaptures:
-                                value.nativeCompanionCaptures,
-                        }
-                      : {}),
-              }
-            : {}),
-        ...(value.runtimeIteration ? { runtimeIteration: true } : {}),
-        ...(value.runtimeMeshStreams
-            ? { runtimeMeshStreams: value.runtimeMeshStreams }
-            : {}),
-        ...(value.sceneMeshProfileIndex !== undefined
-            ? { sceneMeshProfileIndex: value.sceneMeshProfileIndex }
-            : {}),
-        ...(value.directMorphCompatible ? { directMorphCompatible: true } : {}),
-    };
-}
 
 interface AssetRootState {
     readonly reparented: boolean;
@@ -2374,50 +2224,8 @@ export function assetRootMutationStates(
     return [...states];
 }
 
-/** A generation-known string as a value: its C++ literal beside its text. */
-export function staticStringValue(
-    text: string,
-    cppString: (text: string) => string,
-): Value {
-    return { kind: "string", cpp: cppString(text), staticString: text };
-}
 
-/** A record's own function member as a value: a call through it resolves as the record's method does. */
-export function recordMethodValue(
-    owner: Value,
-    method: NonNullable<Value["recordMethods"]>[string],
-): Value {
-    return {
-        kind: "callback",
-        cpp: "",
-        callbackDeclaration: method,
-        callbackRecordOwner: owner,
-    };
-}
 
-/** A string as the program sees it: a plain string value or a data leaf typed string. */
-export function isStringValue(value: Value): boolean {
-    return (
-        value.kind === "string" ||
-        (value.kind === "data" && value.dataType?.kind === "string")
-    );
-}
-
-/** A boolean as the program sees it: a boolean value or one stored as boolean data. */
-export function isBooleanValue(value: Value): boolean {
-    return value.kind === "boolean" || value.dataType?.kind === "boolean";
-}
-
-/** A boolean-kinded value; a literal `true`/`false` spelling is static. */
-export function booleanValue(cpp: string): Value {
-    const known = knownCondition(cpp);
-    return {
-        kind: "boolean",
-        cpp,
-        ...(known === undefined ? {} : { staticBoolean: known }),
-        dataType: { kind: "boolean" },
-    };
-}
 
 /** A runtime choice retains only facts shared by every possible resource. */
 export function commonResourceValue(
@@ -2548,49 +2356,8 @@ export function commonResourceValue(
     return common;
 }
 
-/** Restore common resource facts without replacing the selected native storage. */
-export function withCommonResourceMetadata(
-    value: Value,
-    candidates: readonly Value[],
-): Value {
-    const first = candidates[0];
-    if (!first) return value;
-    const facts = commonResourceValue(first, candidates);
-    const result = { ...value };
-    for (const key of metadataFieldsForKind(value.kind)) {
-        const metadata = facts[key];
-        if (metadata !== undefined) Object.assign(result, { [key]: metadata });
-    }
-    return result;
-}
 
-/**
- * `value` with the plain generation facts (numbers, booleans and named
- * strings) of its kind that `source` holds. Spelled facts name the source's
- * own storage and do not follow the value into other storage.
- */
-export function withKindValueFacts(value: Value, source: Value): Value {
-    const result = { ...value };
-    for (const key of metadataFieldsForKind(source.kind)) {
-        const fact: unknown = source[key];
-        if (
-            typeof fact === "number" ||
-            typeof fact === "boolean" ||
-            (typeof fact === "string" && !spelledMetadataFields.has(key))
-        )
-            Object.assign(result, { [key]: fact });
-    }
-    return result;
-}
 
-/** A nullable resource's native payload, including an engine owner when stored. */
-export interface NullableResourceType {
-    kind: ValueKind;
-    cppType: string;
-    dataType?: DataType<"handle">;
-    /** Facts the declared type proves for every value the name holds. */
-    implied?: Pick<Value, "renderTask">;
-}
 
 /** Storage, capture and expression facts shared by value kinds. */
 export type ValueBase = Omit<ValueFields, ValueMetadataKey>;

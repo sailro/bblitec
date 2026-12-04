@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { findAnalysisNode } from "./analysis-walk.js";
 import { sourceFileNodes } from "./analysis-walk.js";
 import {
     footprintsConflict,
@@ -7,7 +6,6 @@ import {
     lookedUpElementId,
     touchesNoState,
     type PageNests,
-    type Access,
     type CodePart,
 } from "./evaluation-order.js";
 import type { LoweringServices } from "./lowering-services.js";
@@ -75,7 +73,7 @@ const suspendingActivations = new WeakMap<ts.Node, boolean>();
  * suspend: its body awaits (a settled value included), or it returns an
  * activation that can (`return load()`).
  */
-export function activationMaySuspend(
+function activationMaySuspend(
     checker: ts.TypeChecker,
     declaration: SupportedFunction,
     active = new Set<ts.Node>(),
@@ -130,39 +128,6 @@ function remembered(
     return known;
 }
 
-/**
- * Whether the activation of `declaration` that `start` begins may run to
- * its end where it starts: what it runs after first suspending and what
- * JavaScript runs before that touch disjoint state. `start` is the call,
- * a call that runs `declaration` once per element (`items.map(load)`),
- * or `declaration` itself when the platform runs it (a listener).
- */
-export function activationOrderIsUnobservable(
-    context: OrderContext,
-    start: ts.Node,
-    declaration: SupportedFunction,
-): boolean {
-    return remembered(context, start, declaration, () => {
-        const later = afterSuspension(context, declaration);
-        if (touchesNoState(later)) return true;
-        const first = new InterveningCode(context);
-        const direct =
-            start === declaration ||
-            (ts.isCallExpression(start) &&
-                calledFunction(context.checker, start) === declaration);
-        // Each element's run starts before an earlier one resumes.
-        if (!direct) first.code.push({ node: declaration });
-        first.after(start);
-        return (
-            !first.open &&
-            !footprintsConflict(
-                later,
-                context.evaluationOrder.footprint(first.code),
-                pageNests(context),
-            )
-        );
-    });
-}
 
 /**
  * Whether a reaction `call` registers may run its callbacks at once:
@@ -194,59 +159,7 @@ export function reactionOrderIsUnobservable(
     });
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
-const deferredFootprints = new WeakMap<ts.Node, Access>();
 
-/**
- * What an activation runs from its first suspension on: the statement
- * that first suspends, less the operand it first awaits when no loop runs
- * that again, and every statement after it. What runs before is the
- * start's.
- */
-function afterSuspension(
-    context: OrderContext,
-    declaration: SupportedFunction,
-): Access {
-    const known = deferredFootprints.get(declaration);
-    if (known) return known;
-    const body = declaration.body;
-    const statements = body
-        ? ts.isBlock(body)
-            ? body.statements
-            : [body]
-        : [];
-    const index = statements.findIndex((statement) =>
-        containsSuspension(statement),
-    );
-    const first = statements[index];
-    let parts: CodePart[] = [{ node: declaration }];
-    if (first) {
-        const awaited = findAnalysisNode(first, ts.isAwaitExpression, {
-            functions: "skip",
-            types: "skip",
-        });
-        const repeated =
-            awaited !== undefined &&
-            ts.findAncestor(awaited, (node) =>
-                node === first.parent
-                    ? "quit"
-                    : ts.isIterationStatement(node, false),
-            ) !== undefined;
-        parts = [
-            {
-                node: first,
-                owner: declaration,
-                without: awaited && !repeated ? awaited.expression : undefined,
-            },
-            ...statements
-                .slice(index + 1)
-                .map((node) => ({ node, owner: declaration })),
-        ];
-    }
-    const result = context.evaluationOrder.footprint(parts);
-    deferredFootprints.set(declaration, result);
-    return result;
-}
 
 /** A binding no code can assign: a `const`, a function, class, enum or import. */
 function isImmutableBinding(declaration: ts.Declaration): boolean {

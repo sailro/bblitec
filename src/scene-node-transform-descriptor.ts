@@ -259,8 +259,3 @@ export const SPLAT_TRANSFORM_LANES: readonly string[] = [
     "scaling",
 ];
 
-export function isTrsVectorName(
-    name: string,
-): name is SceneNodeTransformDescriptor["sourceProperty"] {
-    return sceneNodeTransformDescriptor(name) !== undefined;
-}

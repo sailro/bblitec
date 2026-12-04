@@ -1,9 +1,7 @@
 import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";
-import { doubleLiteral } from "../cpp-literals.js";
 import { typedArrayClassBytesPerElement } from "./data-types/typed-arrays.js";
 import type { LibraryGlobal } from "./symbols.js";
-import { booleanValue, staticStringValue, type Value } from "./types.js";
 
 const constants: ReadonlyMap<string, number> = new EmissionMap([
     ["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
@@ -50,19 +48,6 @@ export function numberPredicateCpp(name: string): string | undefined {
     return predicates.get(name)?.cpp;
 }
 
-/** A scalar generation knows, as its own literal; undefined for any other value. */
-export function staticScalarValue(
-    value: Value,
-    cppString: (text: string) => string,
-): Value | undefined {
-    if (value.staticNumber !== undefined)
-        return numberConstantValue(value.staticNumber);
-    if (value.staticBoolean !== undefined)
-        return booleanValue(value.staticBoolean ? "true" : "false");
-    if (value.staticString !== undefined)
-        return staticStringValue(value.staticString, cppString);
-    return undefined;
-}
 
 /** A Number formatting method a generation-time string folds. */
 export type NumberFormat = "toFixed" | "toPrecision" | "toExponential";
@@ -98,16 +83,3 @@ export function foldNumberFormat(
         : undefined;
 }
 
-export function numberConstantValue(value: number): Value {
-    const cpp = Number.isNaN(value)
-        ? "std::numeric_limits<double>::quiet_NaN()"
-        : !Number.isFinite(value)
-          ? `${value < 0 ? "-" : ""}std::numeric_limits<double>::infinity()`
-          : doubleLiteral(value);
-    return {
-        kind: "number",
-        cpp,
-        staticNumber: value,
-        dataType: { kind: "number" },
-    };
-}

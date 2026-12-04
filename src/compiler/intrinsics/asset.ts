@@ -1,9 +1,6 @@
 import { EmissionWeakMap, writable } from "../emission-transaction.js";
-import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { knownCondition } from "../values/model.js";
-import { argumentAt } from "../syntax.js";
-import { objectUrlMethod } from "../browser-file.js";
 import type {
     CompileAsset,
     Feature,
@@ -18,7 +15,6 @@ import {
 } from "../../engine-operations.js";
 import { stringLiteral } from "../../cpp-literals.js";
 import { type HdrEnvironmentLoadOptions } from "./asset-options.js";
-import type { IntrinsicCallContext } from "./context.js";
 import { assetPathCpp } from "../assets.js";
 import { compressedTextureUrls } from "../compressed-texture.js";
 import {
@@ -29,7 +25,6 @@ import {
     textureFilterByPin,
 } from "../../pinned-address-modes.js";
 import { type TableOption } from "../table-options.js";
-import { compileDynamicPackagedAsset } from "../static-fetch.js";
 import { readAssetBytesSync } from "../asset-bytes-sync.js";
 import {
     declaresPunctualLights,
@@ -38,7 +33,6 @@ import {
 } from "../../gltf-document.js";
 import type { JsonObject } from "../../json-fields.js";
 import { pinnedGltfThinInstanceSelection } from "../../pinned-gltf-feature-selection.js";
-import { type ObjectValidationContext } from "../option-helpers.js";
 
 /** Where the loader's CPU tangent retention is enabled after a glTF load. */
 export const GLTF_CPU_TANGENTS_ORDER_REFUSAL =
@@ -336,50 +330,6 @@ export function environmentLoad(
     };
 }
 
-interface AssetIntrinsicContext
-    extends
-        IntrinsicCallContext,
-        ObjectValidationContext,
-        Pick<
-            LoweringServices,
-            | "options"
-            | "checker"
-            | "symbols"
-            | "dataLowerer"
-            | "dataTypes"
-            | "expectObjectLiteral"
-            | "compileStringLiteral"
-            | "compileNumber"
-            | "intrinsicOptions"
-            | "assetRegistry"
-            | "assetPayloads"
-            | "emitDiscardedValue"
-            | "hasFeature"
-            | "unwrap"
-            | "libraryGlobal"
-            | "cppString"
-            | "objectProperty"
-            | "compileBoolean"
-            | "conditions"
-            | "bindings"
-            | "staticAssetUrlCandidates"
-            | "sourceFiles"
-            | "inlinedCallArgument"
-            | "inlinedParameterArgument"
-            | "reachJsData"
-            | "probeEmission"
-            | "runCallOverHeldData"
-            | "runGenerationFunction"
-            | "requireEngine"
-            | "requireDefaultEngine"
-            | "withRecordScopes"
-            | "expectSameEngine"
-            | "fail"
-            | "resolveStaticExpression"
-            | "expectStaticArrayLiteral"
-            | "sceneManifest"
-            | "handleCollections"
-        > {}
 
 /** Why a scene's splat fragment refuses where a field is not a string generation knows. */
 export const SPLAT_FRAGMENT_STRINGS =
@@ -641,72 +591,7 @@ export function generatedGltfExternalRefusal(external: string): string {
     );
 }
 
-/**
- * The object URL a loader's URL argument holds: a name bound to one, or
- * `URL.createObjectURL(...)` itself.
- */
-function objectUrlArgument(
-    context: AssetIntrinsicContext,
-    expression: ts.Expression,
-): Value | undefined {
-    const node = context.unwrap(expression);
-    const held = ts.isIdentifier(node)
-        ? context.bindings.lookupOptional(node)?.kind === "object-url"
-        : ts.isCallExpression(node) &&
-          objectUrlMethod(context, node.expression) === "createObjectURL";
-    if (!held) return undefined;
-    const value = context.compileValue(expression);
-    return value.kind === "object-url" ? value : undefined;
-}
 
-/** The file a loader's URL argument names ({@link loaderFile}). */
-interface LoaderFile {
-    /** The C++ path the native loader reads. */
-    readonly pathCpp: string;
-    /** The argument is an object URL, which can fail to resolve at the call. */
-    readonly objectUrl: boolean;
-    /** The literal URL and its packaged asset, where the argument is one. */
-    readonly literal?: { readonly url: string; readonly asset: CompileAsset };
-}
-
-/**
- * Where a loader's URL argument reads its file: the bytes an object URL
- * holds, through the native `bbl::js` function `objectUrl.reads` names,
- * once `objectUrl.demand` states what they need; the packaged file of
- * `kind` a run-time URL selects among those `packaged` matches; or the
- * packaged asset a literal URL names.
- */
-function loaderFile(
-    context: AssetIntrinsicContext,
-    call: ts.CallExpression,
-    kind: "texture" | "ktx2",
-    packaged: RegExp,
-    objectUrl: { readonly reads: string; readonly demand: () => void },
-): LoaderFile {
-    const argument = argumentAt(call, 1);
-    const held = objectUrlArgument(context, argument);
-    if (held) {
-        objectUrl.demand();
-        return {
-            pathCpp: `bbl::js::${objectUrl.reads}(${context.requireEngine(held, call)}, ${held.cpp})`,
-            objectUrl: true,
-        };
-    }
-    const dynamic = compileDynamicPackagedAsset(
-        context,
-        argument,
-        kind,
-        (source) => packaged.test(source),
-    )?.dynamicAssetPathCpp;
-    if (dynamic) return { pathCpp: dynamic, objectUrl: false };
-    const url = context.compileStringLiteral(argument);
-    const asset = context.assetRegistry.registerAsset(url, kind);
-    return {
-        pathCpp: `${assetPathCpp(asset.output)}`,
-        objectUrl: false,
-        literal: { url, asset },
-    };
-}
 
 /**
  * `loadSkybox`'s six faces, `<base><suffix><extension>` in the pinned

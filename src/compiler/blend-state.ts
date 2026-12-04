@@ -1,11 +1,5 @@
-import type ts from "typescript";
 import { blendFactorByPin } from "../lowering/pinned-blend-table.js";
-import type { LoweringServices } from "./lowering-services.js";
-import {
-    validateObjectProperties,
-    type ObjectValidationContext,
-} from "./option-helpers.js";
-import { staticTableOption, type TableOption } from "./table-options.js";
+import { type TableOption } from "./table-options.js";
 import type { CompiledBlendState } from "./types.js";
 
 const blendFactor: TableOption = {
@@ -23,13 +17,6 @@ const blendOperation: TableOption = {
     label: "blend_operation",
 };
 
-export interface BlendStateContext
-    extends
-        ObjectValidationContext,
-        Pick<
-            LoweringServices,
-            "expectObjectLiteral" | "objectProperty" | "compileStringLiteral"
-        > {}
 
 /** One `GPUBlendComponent` as generation knows it: its pinned literals. */
 export interface BlendComponentLiterals {
@@ -66,45 +53,3 @@ export function blendStateOf(
     return [...factors("color"), ...factors("alpha")];
 }
 
-/**
- * A descriptor's `GPUBlendState`: its color and alpha components replace
- * both defaults (`blendStateOf`).
- */
-export function compileBlendState(
-    context: BlendStateContext,
-    expression: ts.Expression,
-): CompiledBlendState {
-    const object = context.expectObjectLiteral(expression);
-    validateObjectProperties(
-        context,
-        object,
-        ["color", "alpha"],
-        "A blend state requires color and alpha components.",
-    );
-    return blendStateOf(
-        (side) => {
-            const value = context.objectProperty(object, side);
-            if (!value) context.fail(object, `A blend state requires ${side}.`);
-            const literal = context.expectObjectLiteral(value);
-            validateObjectProperties(
-                context,
-                literal,
-                ["operation", "srcFactor", "dstFactor"],
-                "Blend components accept operation, srcFactor and dstFactor.",
-            );
-            const text = (
-                name: keyof BlendComponentLiterals,
-                option: TableOption,
-            ) => {
-                const field = context.objectProperty(literal, name);
-                return field && staticTableOption(context, option, field);
-            };
-            return {
-                operation: text("operation", blendOperation),
-                srcFactor: text("srcFactor", blendFactor),
-                dstFactor: text("dstFactor", blendFactor),
-            };
-        },
-        (message) => context.fail(object, message),
-    );
-}

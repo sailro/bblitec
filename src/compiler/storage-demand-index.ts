@@ -48,7 +48,7 @@ export function sourceTypeRequiresReferenceStorage(
 }
 
 /** Returned aliases retain one object even without a containing storage lane. */
-export function sourceTypeHasObservedIdentity(
+function sourceTypeHasObservedIdentity(
     checker: ts.TypeChecker,
     sourceType: ts.Type,
     observedIdentities: ReadonlySet<ts.Type>,

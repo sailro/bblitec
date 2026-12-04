@@ -1,4 +1,4 @@
-import type { DataType, HandleKind } from "./model.js";
+import type { HandleKind } from "./model.js";
 
 const handleCppTypes: Record<HandleKind, string> = {
     "custom-event": "bbl::PlatformCustomEvent",
@@ -141,59 +141,8 @@ export function handleCppType(kind: HandleKind): string {
     return handleCppTypes[kind];
 }
 
-const engineScopedHandleKinds = new Set<HandleKind>([
-    "asset",
-    "mesh",
-    "effect-wrapper",
-    "thin-instance-pool",
-    "material",
-    "camera",
-    "camera-ortho",
-    "light",
-    "clustered-light",
-    "clustered-light-container",
-    "animation-group",
-    "vat-bake",
-    "transform-node",
-    "scene-node",
-    "hierarchy-instance-pool",
-    "render-target",
-    "render-target-texture",
-    "transmission-grab",
-    "sprite-atlas",
-    "sprite-layer",
-    "billboard-system",
-    "billboard-sprite",
-    "skeleton",
-    "scene-skeleton",
-    "bone",
-    "splat-mesh",
-    "shadow-generator",
-    "shadow-generator-config",
-    "utility-layer",
-    "pointer-drag",
-    "ui-element",
-    "flow-graph",
-]);
 
-/** These native handles name slots inside one Engine, not process-wide identities. */
-export function isEngineScopedHandleKind(kind: HandleKind): boolean {
-    return engineScopedHandleKinds.has(kind);
-}
 
-/**
- * Whether a plain handle of this kind lives in the entry point's engine. A
- * picking result names its picker's engine, a UI element the Window
- * document's, and text runs and node inputs belong to no engine.
- */
-export function belongsToEntryEngine(kind: HandleKind): boolean {
-    return (
-        !kind.startsWith("text-") &&
-        kind !== "node-input" &&
-        kind !== "picking-info" &&
-        kind !== "ui-element"
-    );
-}
 
 /** The DOM library interfaces whose values are platform objects, each held as its handle. */
 export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
@@ -204,86 +153,7 @@ export const DOM_PLATFORM_HANDLES: ReadonlyMap<string, HandleKind> = new Map([
     ["MessageChannel", "message-channel"],
 ]);
 
-/**
- * Window platform objects (`MediaQueryList`, `MutationObserver`): each is
- * one shared runtime object the Window realm owns, so a nullable binding
- * holds it in ordinary nullable storage.
- */
-export function isWindowHandleKind(kind: HandleKind): boolean {
-    return kind === "worker-media-query" || kind === "worker-mutation-observer";
-}
 
-/**
- * Messaging objects (`MessagePort`, `MessageChannel`): the worker runtime
- * declares them, as their messages are tasks of a realm's event loop, so
- * storage holding one needs the application realm.
- */
-export function isWorkerHandleKind(kind: HandleKind): boolean {
-    return kind === "message-port" || kind === "message-channel";
-}
-
-/**
- * Platform input state the native input model answers though the DOM
- * declares it (a gamepad, its buttons, a Touch): never browser-only, and a
- * function parameter keeps it as its handle.
- */
-export function isInputSnapshotHandleKind(kind: HandleKind): boolean {
-    return kind === "gamepad" || kind === "gamepad-button" || kind === "touch";
-}
-
-/**
- * A handle whose value is its runtime identity alone, nothing generation-
- * known: an input snapshot, a decoded audio buffer, or an owned DOM event. A
- * shared body takes one as a native parameter instead of specializing on its
- * value.
- */
-export function isRuntimeIdentityHandleKind(kind: HandleKind): boolean {
-    return (
-        isInputSnapshotHandleKind(kind) ||
-        kind === "audio-buffer" ||
-        kind === "dom-event"
-    );
-}
-
-/** Whether a data type lists input snapshots, as a TouchEvent's TouchList does. */
-export function isInputSnapshotList(type: DataType | undefined): boolean {
-    return (
-        type?.kind === "vector" &&
-        type.element.kind === "handle" &&
-        isInputSnapshotHandleKind(type.element.handle)
-    );
-}
-
-/**
- * Whether a stored handle of this kind is one native handle. A texture's
- * storage converts between its stored, file and solid forms.
- */
-export function storesOneHandle(kind: HandleKind): boolean {
-    return kind !== "texture";
-}
-
-/**
- * Whether a data type lists handles that wrap values of other kinds and
- * cannot give them back: a transfer list's entry (`Transferable`) holds a
- * MessagePort, an OffscreenCanvas or a fresh wrapper of an ArrayBuffer, which
- * neither compares with the buffer nor reads as it. A binding annotated so
- * keeps its initializer's own elements, as under an unrepresented annotation;
- * a transfer list sink converts them.
- */
-export function listsWrappedValues(type: DataType | undefined): boolean {
-    return (
-        type?.kind === "vector" &&
-        type.element.kind === "handle" &&
-        type.element.handle === "transferable"
-    );
-}
-
-/** The node value kinds a `scene-node` handle slot holds. */
-export function convertsToSceneNode(kind: string): boolean {
-    return (
-        kind === "mesh" || kind === "transform-node" || kind === "asset-root"
-    );
-}
 
 /**
  * Resource values outside the data model whose native value has exactly one
@@ -402,9 +272,6 @@ function isResourceKind(kind: string): kind is ResourceKind {
     return Object.hasOwn(resourceValues, kind);
 }
 
-export function resourceValueCppType(kind: string): string | undefined {
-    return isResourceKind(kind) ? resourceValues[kind].cppType : undefined;
-}
 
 /** An engine object a value holds natively: a handle or a resource value. */
 export type EngineObjectKind = HandleKind | ResourceKind;

@@ -52,12 +52,7 @@ import {
 
 export interface DeterministicRandomContext extends Pick<
     LoweringServices,
-    | "libraryGlobal"
-    | "sceneManifest"
-    | "bindings"
-    | "compileForDataSink"
-    | "emit"
-    | "fail"
+    "libraryGlobal" | "sceneManifest" | "compileForDataSink" | "emit" | "fail"
 > {}
 
 /** Whether an expression is the bare `Math.random` function reference. */

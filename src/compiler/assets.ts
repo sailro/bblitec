@@ -1,6 +1,5 @@
 import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
-import type { BindingLookup } from "./binding-scopes.js";
 // Asset registration: from a scene URL to a packaged local file.
 //
 // A reached asset URL registers once per (kind, source) pair and maps
@@ -25,8 +24,6 @@ import { pinnedLabPublicUrl } from "../pinned-lab-public.js";
 import { pinnedLabPublicAsset } from "../pinned-lab-materializers.js";
 import { dataUrlAssetName, isDataUrl } from "../data-url.js";
 import { hostPageDocumentAsset } from "../host-page.js";
-import { staticJsonValue, type StaticJsonContext } from "./option-helpers.js";
-import { notJson } from "./syntax.js";
 import type { CompileAsset, Feature, ResolvedCompileOptions } from "./types.js";
 import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
@@ -537,95 +534,5 @@ function hash(value: string): string {
     return (hash >>> 0).toString(16).padStart(8, "0");
 }
 
-/**
- * A serialized graph document the scene hands a pinned parser, resolved the
- * one way this compiler resolves them.
- *
- * Two families take one: a node material's NME document and a node
- * particle's NPE document. The corpus writes each of them both ways, and
- * each way gets the answer it deserves — a module exporting the document
- * outright is read as data, which is the fold and cannot drift, while a
- * module that BUILDS its document at load is code this compiler does not
- * lower, so generation runs it instead. Only the reason for the refusal
- * differs between the families, which is why the label is a parameter.
- *
- * `factory` says whether a module that *computes* the document is accepted:
- * a node particle's is (`createSceneNNNNpeJson()`), and a node material's is
- * not, because the pin's own graph loader is what would have to run.
- */
-interface StaticGraphDocumentContext
-    extends
-        ExecutedModuleReferenceContext,
-        StaticJsonContext,
-        Pick<LoweringServices, "fail"> {
-    readonly bindings: BindingLookup;
-}
 
-type StaticGraphDocument =
-    | { kind: "literal"; graph: Record<string, unknown> }
-    | {
-          kind: "module";
-          module: string;
-          exportName: string;
-          /** The factory's own call, when it was one. */
-          call?: ts.CallExpression;
-      };
 
-export function staticGraphDocument(
-    context: StaticGraphDocumentContext,
-    expression: ts.Expression,
-    label: string,
-    factory: "factory" | "export-only",
-): StaticGraphDocument {
-    const literal = staticJsonValue(context, expression);
-    if (literal !== notJson) {
-        if (
-            typeof literal !== "object" ||
-            literal === null ||
-            Array.isArray(literal)
-        ) {
-            context.fail(expression, `A ${label} graph is a JSON object.`);
-        }
-        return {
-            kind: "literal",
-            graph: literal as Record<string, unknown>,
-        };
-    }
-    const unwrapped = context.unwrap(expression);
-    const carried = ts.isIdentifier(unwrapped)
-        ? context.bindings.lookupOptional(unwrapped)?.staticJson
-        : undefined;
-    if (carried !== undefined) {
-        if (
-            typeof carried !== "object" ||
-            carried === null ||
-            Array.isArray(carried)
-        ) {
-            context.fail(expression, `A ${label} graph is a JSON object.`);
-        }
-        return {
-            kind: "literal",
-            graph: carried as Record<string, unknown>,
-        };
-    }
-    const call =
-        factory === "factory" && ts.isCallExpression(unwrapped)
-            ? unwrapped
-            : undefined;
-    const reference = executedModuleReference(
-        context,
-        call ? call.expression : expression,
-    );
-    if (!reference) {
-        context.fail(
-            expression,
-            `A ${label} graph must be a static JSON literal or a module ` +
-                "export this compiler can run at generation.",
-        );
-    }
-    return {
-        kind: "module",
-        ...reference,
-        ...(call ? { call } : {}),
-    };
-}

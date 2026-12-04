@@ -1,5 +1,4 @@
 import type ts from "typescript";
-import type { StorageDemand } from "./storage-demand.js";
 
 /**
  * A refusal the compiler raises at a scene-source location: what `fail`
@@ -15,12 +14,6 @@ export class CompileError extends Error {
     public readonly detail: string;
     /** The node the refusal was raised at, when the raiser had one. */
     public readonly subject: ts.Node | undefined;
-    /**
-     * @unjournaled The storage that would lower the refused construct, set
-     * once on the refusal that carries it: a probe declines on the refusal,
-     * and one that leaves every probe replays with it.
-     */
-    public demand: StorageDemand | undefined;
 
     public constructor(
         fileName: string,
@@ -57,26 +50,4 @@ export function refusalClass(message: string): string {
         .replace(/\b\d+(?:\.\d+)?\b/g, "N");
 }
 
-/** `attempt`'s result, or nothing where it refuses (other errors propagate). */
-export function unlessRefused<T>(attempt: () => T): T | undefined {
-    try {
-        return attempt();
-    } catch (error) {
-        if (error instanceof CompileError) return undefined;
-        throw error;
-    }
-}
 
-/** `attempt`'s result, or nothing where it needs a value known only at run time. */
-export function unlessRuntimeValue<T>(attempt: () => T): T | undefined {
-    try {
-        return attempt();
-    } catch (error) {
-        if (
-            error instanceof CompileError &&
-            error.reason === "static-value-required"
-        )
-            return undefined;
-        throw error;
-    }
-}

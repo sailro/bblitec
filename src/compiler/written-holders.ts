@@ -62,7 +62,7 @@ const callsOf = new WeakMap<
  * function go (stored, passed, called through `call`), or it leaves its
  * module under another name.
  */
-export function onlyDirectCalls(
+function onlyDirectCalls(
     program: ts.Program,
     checker: ts.TypeChecker,
     fn: ts.SignatureDeclaration,
@@ -153,7 +153,7 @@ function readParameter(
  * `active` holds the declarations being read: one reached again adds
  * nothing its other sources do not.
  */
-export function instantiatedTypes(
+function instantiatedTypes(
     program: ts.Program,
     checker: ts.TypeChecker,
     type: ts.Type,

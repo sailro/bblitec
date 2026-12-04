@@ -9,7 +9,6 @@ import type { LoweringServices } from "./lowering-services.js";
  */
 import ts from "typescript";
 import { type PositiveIntegerContext } from "./option-helpers.js";
-import type { Value } from "./types.js";
 import {
     nodeParticleColumnWidths,
     type NodeParticleColumn,
@@ -182,82 +181,7 @@ export function requireParticleBakeWritable(
     }
 }
 
-function identity(value: Value | undefined): BufferIdentity | undefined {
-    return value &&
-        !value.nodeParticleLive &&
-        value.nodeParticleSetIndex !== undefined &&
-        value.nodeParticleSystemIndex !== undefined
-        ? {
-              set: value.nodeParticleSetIndex,
-              system: value.nodeParticleSystemIndex,
-          }
-        : undefined;
-}
 
-export function readFrozenParticleProperty(
-    context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
-    owner: Value,
-    name: string,
-    node: ts.Node,
-): Value | undefined {
-    const buffer = identity(owner);
-    if (!buffer) return undefined;
-    if (owner.kind === "node-particle-system" && name === "buffer") {
-        return { ...owner, kind: "node-particle-buffer" };
-    }
-    if (
-        owner.kind !== "node-particle-buffer" &&
-        owner.kind !== "node-particle-column"
-    )
-        return undefined;
-    if (context.sceneManifest.reachedNodeParticles.sets[buffer.set]?.native) {
-        if (
-            owner.kind === "node-particle-buffer" &&
-            (name === "alive" || name === "capacity")
-        ) {
-            return {
-                kind: "number",
-                cpp: NATIVE_NODE_PARTICLES.bufferCpp(
-                    name,
-                    buffer.set,
-                    buffer.system,
-                ),
-                dataType: { kind: "number" },
-            };
-        }
-        context.fail(
-            node,
-            `Native provider-backed particle buffer property '${name}' is not lowered.`,
-        );
-    }
-    if (
-        owner.kind === "node-particle-buffer" &&
-        Object.hasOwn(nodeParticleColumnWidths, name)
-    ) {
-        return {
-            ...owner,
-            kind: "node-particle-column",
-            nodeParticleColumn: name as NodeParticleColumn,
-        };
-    }
-    if (
-        (owner.kind === "node-particle-buffer" &&
-            (name === "alive" || name === "capacity")) ||
-        (owner.kind === "node-particle-column" && name === "length")
-    ) {
-        const field = name === "alive" ? "alive" : "capacity";
-        observeFrozenParticleCount(context, buffer, field, node);
-        return {
-            kind: "number",
-            cpp: FROZEN_PARTICLE_READS.countCpp(field, buffer),
-            dataType: { kind: "number" },
-        };
-    }
-    context.fail(
-        node,
-        `Frozen particle ${owner.kind === "node-particle-buffer" ? "buffer" : "column"} property '${name}' is not lowered.`,
-    );
-}
 
 /**
  * A frozen system's native reads after the bake: its live count or

@@ -7,8 +7,6 @@ import {
 import { staticAccessKey, libraryStaticMember } from "./symbols.js";
 import { unionMembers, valueKindOf } from "./type-facts.js";
 import type { PatternRead } from "./syntax.js";
-import { unlessRefused } from "./compile-error.js";
-import type { LoweringServices } from "./lowering-services.js";
 
 const reflectiveObjectMethods = new Set([
     "assign",
@@ -60,17 +58,6 @@ export function propertyNeverObserved(
     return unobserved(program, checker, name, false);
 }
 
-/**
- * {@link propertyNeverObserved}, where a plain write (`owner.name = value`)
- * is not an observation: no reached source reads the value back.
- */
-export function propertyNeverRead(
-    program: ts.Program,
-    checker: ts.TypeChecker,
-    name: string,
-): boolean {
-    return unobserved(program, checker, name, true);
-}
 
 function unobserved(
     program: ts.Program,
@@ -206,17 +193,3 @@ function observePropertyNames(
     };
 }
 
-/**
- * What `compile` makes for a property named `name`, or undefined when that
- * compile refuses and {@link propertyNeverObserved}: nothing would read the
- * value back, so no storage needs it. A read property compiles unprobed.
- */
-export function compiledUnlessUnobserved<T>(
-    context: Pick<LoweringServices, "probeEmission" | "program" | "checker">,
-    name: string,
-    compile: () => T,
-): T | undefined {
-    if (!propertyNeverObserved(context.program, context.checker, name))
-        return compile();
-    return unlessRefused(() => context.probeEmission(compile, () => true));
-}

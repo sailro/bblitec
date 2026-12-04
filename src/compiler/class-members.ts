@@ -12,13 +12,11 @@ import {
     namedMember,
     resolvedSymbol,
     staticPropertyKey,
-    type NamedMember,
 } from "./symbols.js";
 import { ERROR_CONSTRUCTORS } from "./error-values.js";
 import { unionMembers } from "./type-facts.js";
 import {
     unwrapExpression,
-    wrappedParent,
     expressionHasEffects,
     variableKind,
     classBaseExpression,
@@ -48,30 +46,9 @@ export function localClassOfSymbol(
     return undefined;
 }
 
-/**
- * The names a class binds: its own, and for a class expression the `const`
- * it initializes (the name the class's static members are read through).
- */
-export function classBindingNames(
-    declaration: ts.ClassLikeDeclaration,
-): ts.Identifier[] {
-    const parent = ts.isClassExpression(declaration)
-        ? wrappedParent(declaration)
-        : undefined;
-    const bound =
-        parent &&
-        ts.isVariableDeclaration(parent) &&
-        ts.isIdentifier(parent.name)
-            ? parent.name
-            : undefined;
-    return [
-        ...(bound ? [bound] : []),
-        ...(declaration.name ? [declaration.name] : []),
-    ];
-}
 
 /** Instance fields include the properties declared by constructor parameters. */
-export function classInstanceProperties(
+function classInstanceProperties(
     declaration: ts.ClassLikeDeclaration,
 ): (ts.PropertyDeclaration | ts.ParameterDeclaration)[] {
     return declaration.members.flatMap<
@@ -322,26 +299,7 @@ export function classMemberTable(
     return table;
 }
 
-export function classErrorBase(table: ClassMemberTable): string | undefined {
-    return (
-        table.errorBase ?? (table.base ? classErrorBase(table.base) : undefined)
-    );
-}
 
-/**
- * Whether evaluating the class declaration runs or stores anything: its own
- * static blocks, or static field storage it declares or inherits.
- */
-export function classHasStaticState(
-    checker: ts.TypeChecker,
-    declaration: ts.ClassLikeDeclaration,
-): boolean {
-    return classChain(classMemberTable(checker, declaration)).some(
-        (link, index) =>
-            (index === 0 && link.staticElements.length > 0) ||
-            link.staticFields.size > 0,
-    );
-}
 
 /** The class and every class it extends, most derived first. */
 export function classChain(table: ClassMemberTable): ClassMemberTable[] {
@@ -356,24 +314,9 @@ export function classChain(table: ClassMemberTable): ClassMemberTable[] {
     return chain;
 }
 
-/**
- * The names an instance of `table`'s class inherits from its prototype
- * chain: its classes' methods and accessors (fields are own properties).
- */
-export function classPrototypeKeys(table: ClassMemberTable): Set<string> {
-    const keys = new Set<string>();
-    for (const link of classChain(table))
-        for (const name of [
-            ...link.methods.keys(),
-            ...Object.keys(link.getters),
-            ...Object.keys(link.setters),
-        ])
-            keys.add(name);
-    return keys;
-}
 
 /** Whether `table`'s class is `ancestor` or extends it. */
-export function classExtends(
+function classExtends(
     table: ClassMemberTable,
     ancestor: ts.ClassLikeDeclaration,
 ): boolean {
@@ -399,162 +342,13 @@ export function classMethod(
     return declared;
 }
 
-/** Whether a member's name is the library's well-known `[Symbol.iterator]`. */
-export function namesSymbolIterator(
-    checker: ts.TypeChecker,
-    name: ts.DeclarationName | undefined,
-): boolean {
-    return (
-        name !== undefined &&
-        ts.isComputedPropertyName(name) &&
-        ts.isPropertyAccessExpression(name.expression) &&
-        name.expression.name.text === "iterator" &&
-        ts.isIdentifier(name.expression.expression) &&
-        name.expression.expression.text === "Symbol" &&
-        declaredInDefaultLibrary(
-            resolvedSymbol(checker, name.expression.expression),
-        )
-    );
-}
 
-/** The `[Symbol.iterator]` method an instance of `table`'s class sees. */
-export function classIteratorMethod(
-    checker: ts.TypeChecker,
-    table: ClassMemberTable,
-): ts.MethodDeclaration | undefined {
-    for (const link of classChain(table))
-        for (const method of link.methods.values())
-            if (namesSymbolIterator(checker, method.name)) return method;
-    return undefined;
-}
 
-/**
- * The accessors an instance of `table`'s class sees: the nearest class that
- * declares either half of a name owns both halves, as a property descriptor
- * does, so a getter-only override hides the base setter.
- */
-export function classAccessors(table: ClassMemberTable): {
-    getters: Record<string, ts.GetAccessorDeclaration>;
-    setters: Record<string, ts.SetAccessorDeclaration>;
-} {
-    const getters: Record<string, ts.GetAccessorDeclaration> = {};
-    const setters: Record<string, ts.SetAccessorDeclaration> = {};
-    for (const link of classChain(table).reverse()) {
-        for (const name of [
-            ...Object.keys(link.getters),
-            ...Object.keys(link.setters),
-        ]) {
-            delete getters[name];
-            delete setters[name];
-        }
-        Object.assign(getters, link.getters);
-        Object.assign(setters, link.setters);
-    }
-    return { getters, setters };
-}
 
-/**
- * Instance properties of the whole chain, base class first. A property a
- * subclass redeclares is the base's property -- one JavaScript property --
- * so only its first declaration is listed.
- */
-export function classChainInstanceProperties(
-    table: ClassMemberTable,
-): InstanceProperty[] {
-    const seen = new Set<string>();
-    const properties: InstanceProperty[] = [];
-    for (const link of classChain(table).reverse()) {
-        for (const property of link.instanceProperties) {
-            if (seen.has(property.name.text)) continue;
-            seen.add(property.name.text);
-            properties.push(property);
-        }
-    }
-    return properties;
-}
 
-/** A constructor's direct write of one of its parameters to a field. */
-export interface ConstructorFieldParameter {
-    readonly field: string;
-    readonly parameter: number;
-    readonly assignment: ts.BinaryExpression;
-    readonly statement: ts.ExpressionStatement;
-}
 
-/**
- * The constructor's top-level `this.field = parameter` statements, in
- * source order, each with its parameter's index.
- */
-export function constructorFieldParameters(
-    constructorDeclaration: ts.ConstructorDeclaration,
-): readonly ConstructorFieldParameter[] {
-    const parameters = new Map<string, number>();
-    constructorDeclaration.parameters.forEach((parameter, index) => {
-        if (ts.isIdentifier(parameter.name))
-            parameters.set(parameter.name.text, index);
-    });
-    const writes: ConstructorFieldParameter[] = [];
-    for (const statement of constructorDeclaration.body?.statements ?? []) {
-        if (!ts.isExpressionStatement(statement)) continue;
-        const assignment = unwrapExpression(statement.expression);
-        if (
-            !ts.isBinaryExpression(assignment) ||
-            assignment.operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
-            !ts.isPropertyAccessExpression(assignment.left) ||
-            assignment.left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
-            !ts.isIdentifier(assignment.left.name) ||
-            !ts.isIdentifier(assignment.right)
-        )
-            continue;
-        const parameter = parameters.get(assignment.right.text);
-        if (parameter !== undefined)
-            writes.push({
-                field: assignment.left.name.text,
-                parameter,
-                assignment,
-                statement,
-            });
-    }
-    return writes;
-}
 
-/** The class whose constructor runs for `new` of `table`'s class, following implicit constructors. */
-export function effectiveConstructor(
-    table: ClassMemberTable,
-): ts.ConstructorDeclaration | undefined {
-    for (const link of classChain(table)) {
-        if (link.constructorDeclaration) return link.constructorDeclaration;
-    }
-    return undefined;
-}
 
-/**
- * The class a static member access `Owner.name` reads, with the member's
- * name, resolved by the checker so imports, aliases and inherited statics
- * resolve as TypeScript resolves them. The owner must be a plain name: a
- * static member read through `this` is not this shape.
- */
-export function staticClassMember(
-    checker: ts.TypeChecker,
-    owner: ts.Expression,
-    access: NamedMember,
-): { table: ClassMemberTable; name: string } | undefined {
-    if (!ts.isIdentifier(owner)) return undefined;
-    const member = accessedPropertySymbol(
-        checker,
-        access.access,
-    )?.declarations?.find(
-        (candidate): candidate is ts.ClassElement =>
-            ts.isClassElement(candidate) &&
-            ts.isClassLike(candidate.parent) &&
-            isStaticMember(candidate),
-    );
-    if (!member || !ts.isClassLike(member.parent)) return undefined;
-    return {
-        table: classMemberTable(checker, member.parent),
-        name: access.name,
-    };
-}
 
 /** Methods the language calls on any object it is handed, by name. */
 const LANGUAGE_PROTOCOL_METHODS: ReadonlySet<string> = new Set([
@@ -803,115 +597,13 @@ function memberHolder(
         : checker.getDeclaredTypeOfSymbol(symbol);
 }
 
-/** A class method or accessor with a body, and its {@link memberHolder}. */
-interface ClassCodeMember {
-    readonly code: ts.MethodDeclaration | ts.AccessorDeclaration;
-    readonly holder: ts.Type | undefined;
-}
 
-/** A program's class methods and accessors with a body. */
-interface ClassCode {
-    /** By the key a member access names them with. */
-    readonly named: ReadonlyMap<string, readonly ClassCodeMember[]>;
-    /**
-     * The ones the language may call on a value no access names: a
-     * protocol method (`then`, `toString`) or a computed key
-     * (`[Symbol.iterator]`, `[Symbol.toPrimitive]`).
-     */
-    readonly protocol: readonly ClassCodeMember[];
-    /** Each distinct holder of any of them; undefined for an anonymous class's. */
-    readonly holders: ReadonlySet<ts.Type | undefined>;
-}
 
-/** @unjournaled Derived from the program alone, on first use. */
-const classCodeByProgram = new WeakMap<ts.Program, ClassCode>();
 
-function classCode(checker: ts.TypeChecker, program: ts.Program): ClassCode {
-    const known = classCodeByProgram.get(program);
-    if (known) return known;
-    const named = new Map<string, ClassCodeMember[]>();
-    const protocol: ClassCodeMember[] = [];
-    const holders = new Set<ts.Type | undefined>();
-    for (const file of program.getSourceFiles()) {
-        if (
-            file.isDeclarationFile ||
-            program.isSourceFileFromExternalLibrary(file)
-        )
-            continue;
-        for (const node of sourceFileNodes(file)) {
-            if (
-                !(ts.isMethodDeclaration(node) || ts.isAccessor(node)) ||
-                !node.body ||
-                !ts.isClassLike(node.parent)
-            )
-                continue;
-            const member = { code: node, holder: memberHolder(checker, node) };
-            holders.add(member.holder);
-            const name = staticPropertyKey(checker, node.name);
-            if (name !== undefined) {
-                const list = named.get(name);
-                if (list) list.push(member);
-                else named.set(name, [member]);
-            }
-            if (
-                name === undefined ||
-                ts.isComputedPropertyName(node.name) ||
-                LANGUAGE_PROTOCOL_METHODS.has(name)
-            )
-                protocol.push(member);
-        }
-    }
-    const code = { named, protocol, holders };
-    classCodeByProgram.set(program, code);
-    return code;
-}
 
-/** Whether a receiver of type `receiver` may hold a member's {@link memberHolder}. */
-function mayReach(
-    checker: ts.TypeChecker,
-    receiver: ts.Type,
-    holder: ts.Type | undefined,
-): boolean {
-    return holder === undefined || mayHold(checker, receiver, holder);
-}
 
-/**
- * The class methods and accessors a member access named `name` may run on
- * a receiver of type `receiver`: dispatch forward, the converse of
- * {@link ClassHierarchy.methodCallers}. A member is reached when the
- * receiver may hold its class's instance ({@link mayHold}), whatever type
- * it is read through: the class, a base, an interface, `this` or `any`.
- */
-export function dispatchedClassMembers(
-    checker: ts.TypeChecker,
-    program: ts.Program,
-    name: string,
-    receiver: ts.Type,
-): (ts.MethodDeclaration | ts.AccessorDeclaration)[] {
-    return (classCode(checker, program).named.get(name) ?? []).flatMap(
-        (member) =>
-            mayReach(checker, receiver, member.holder) ? [member.code] : [],
-    );
-}
 
-/** The class members the language itself may call on any value ({@link ClassCode.protocol}). */
-export function protocolClassMembers(
-    checker: ts.TypeChecker,
-    program: ts.Program,
-): (ts.MethodDeclaration | ts.AccessorDeclaration)[] {
-    return classCode(checker, program).protocol.map((member) => member.code);
-}
 
-/** Whether a key only the run time knows, read on a receiver of type `receiver`, may run a class's code. */
-export function runTimeKeyMayRunClassCode(
-    checker: ts.TypeChecker,
-    program: ts.Program,
-    receiver: ts.Type,
-): boolean {
-    for (const holder of classCode(checker, program).holders)
-        if (mayReach(checker, receiver, holder)) return true;
-    return false;
-}
 
 /**
  * Each program's subclass edges (`ClassHierarchy.subclasses`): derived

@@ -472,23 +472,7 @@ export function pointerDragFlagCpp(
     return `${recordAt(`${engine}.edit_gizmos`, drag)}.${flag}`;
 }
 
-/** `drag._colliders.includes(mesh)`. */
-export function pointerDragHasColliderCpp(
-    engine: string,
-    drag: string,
-    mesh: string,
-): string {
-    return `bbl::pointer_drag_has_collider(${engine}, ${drag}, ${mesh})`;
-}
 
-/** `drag.onHoverStart.notify()` (`start`) or `drag.onHoverEnd.notify()`. */
-export function pointerDragHoverCpp(
-    engine: string,
-    drag: string,
-    start: boolean,
-): string {
-    return `bbl::pointer_drag_hover(${engine}, ${drag}, ${start})`;
-}
 
 /** `isGizmoDragging`, `isGizmoPickPending` and `isGizmoInteracting(canvas)`, by the dispatcher state each reads. */
 export const GIZMO_POINTER_QUERIES = [

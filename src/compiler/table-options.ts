@@ -5,7 +5,6 @@
 // union selects among its members' entries. A string outside the table
 // refuses with the reader's own message.
 import type ts from "typescript";
-import { unlessRuntimeValue } from "./compile-error.js";
 import type { LoweringServices } from "./lowering-services.js";
 
 /** Each accepted string's native spelling. */
@@ -47,35 +46,4 @@ export function tableEntryOr(
           );
 }
 
-/**
- * The generation-known string an option expression names, checked against
- * the table: for an option a generation-time decision reads.
- */
-export function staticTableOption(
-    context: Pick<LoweringServices, "compileStringLiteral" | "fail">,
-    option: TableOption,
-    expression: ts.Expression,
-): string {
-    const key =
-        unlessRuntimeValue(() => context.compileStringLiteral(expression)) ??
-        context.fail(
-            expression,
-            `A ${option.name} must be a generation-known string.`,
-        );
-    tableEntry(context, option, key, expression);
-    return key;
-}
 
-/** The native spelling of a generation-known option string. */
-export function staticTableEntry(
-    context: Pick<LoweringServices, "compileStringLiteral" | "fail">,
-    option: TableOption,
-    expression: ts.Expression,
-): string {
-    return tableEntry(
-        context,
-        option,
-        staticTableOption(context, option, expression),
-        expression,
-    );
-}

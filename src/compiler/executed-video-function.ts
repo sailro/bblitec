@@ -463,23 +463,3 @@ export function programBakesVideos(
     return bakes;
 }
 
-/**
- * Whether `node` lies in the same-file closure of a bounded video producer:
- * the video element it creates is the one generation bakes.
- */
-export function inVideoProducer(
-    checker: ts.TypeChecker,
-    node: ts.Node,
-): boolean {
-    return node
-        .getSourceFile()
-        .statements.some(
-            (statement) =>
-                ts.isFunctionDeclaration(statement) &&
-                executedVideoFunctionShape(checker, statement) !== undefined &&
-                (sameFileClosure(checker, statement, () => false) ?? []).some(
-                    (member) =>
-                        member.pos <= node.pos && node.end <= member.end,
-                ),
-        );
-}

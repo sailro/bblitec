@@ -78,15 +78,13 @@ export interface SceneManifestContext extends Pick<
     | "isInRuntimeControlFlow"
     | "sourceFile"
 > {
-    readonly admissions: Pick<
-        LoweringServices["admissions"],
-        "temporalRegisteredScenes"
-    >;
+    /** The scene topologies registration recorded in run order. */
+    readonly admissions: {
+        readonly temporalRegisteredScenes: readonly Value["sceneTopologyState"][];
+    };
     readonly assets: Pick<LoweringServices["assets"], "values">;
-    readonly engineLifecycle: Pick<
-        LoweringServices["engineLifecycle"],
-        "engineHasStarted"
-    >;
+    /** Whether the program's engine started before the current site. */
+    readonly engineLifecycle: { engineHasStarted(): boolean };
 }
 
 /** The generation-owned construction ordinals a resource checkpoint compares. */

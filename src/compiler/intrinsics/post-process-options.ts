@@ -29,25 +29,12 @@ import {
 } from "../../post-process-effects.js";
 import { doubleLiteral, stringLiteral } from "../../cpp-literals.js";
 import type { LoweringServices } from "../lowering-services.js";
-import {
-    compileRenderTargetSampleCount,
-    compileStaticNumber,
-    pinnedEnumMemberName,
-    staticNumberValue,
-} from "../option-helpers.js";
 import { tableEntry, type TableOption } from "../table-options.js";
 import type {
     PostProcessCompositeManifest,
     PostProcessOptionValue,
     PostProcessTaskManifest,
 } from "../types.js";
-import {
-    compileTextureReference,
-    noteSampledTextureSamples,
-    optionalRenderTarget,
-    requiredObjectNumber,
-    type EngineOptionContext,
-} from "./engine-options.js";
 
 const postProcessSampling: TableOption = {
     table: {
@@ -373,138 +360,7 @@ export function descriptorOptions(
     return options;
 }
 
-/** A descriptor literal as the entry compiler reads it at generation. */
-export function compilerTaskDescriptor(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
-): TaskDescriptor {
-    const property = (name: string) => context.objectProperty(object, name);
-    const value = (name: string) =>
-        property(name) ??
-        context.fail(object, `Frame-graph task requires ${name}.`);
-    const targets = new Map<string, ReturnType<typeof optionalRenderTarget>>();
-    return {
-        fail: (node, message, reason) => context.fail(node, message, reason),
-        site: object,
-        get names() {
-            return object.properties.map((member) => {
-                const key =
-                    ts.isPropertyAssignment(member) ||
-                    ts.isShorthandPropertyAssignment(member)
-                        ? context.propertyName(member.name)
-                        : undefined;
-                return (
-                    key ??
-                    context.fail(
-                        member,
-                        "Reached task descriptors support named properties only.",
-                    )
-                );
-            });
-        },
-        property,
-        knownString: (name) => context.compileStringLiteral(value(name)),
-        knownNumber: (name, label) =>
-            compileStaticNumber(context, value(name), label),
-        generationNumber: (name) => staticNumberValue(context, value(name)),
-        isObject: (name) =>
-            ts.isObjectLiteralExpression(context.unwrap(value(name))),
-        optionValue: (name, label, kind) =>
-            compileOptionValue(context, value(name), label, kind),
-        namesTarget: (name) => {
-            const target =
-                targets.get(name) ??
-                optionalRenderTarget(context, object, name, true);
-            targets.set(name, target);
-            return target.value !== undefined;
-        },
-        enumMember: (name, enumName) =>
-            pinnedEnumMemberName(
-                context,
-                context.unwrap(value(name)),
-                enumName,
-            ),
-        object: (name) =>
-            compilerTaskDescriptor(
-                context,
-                context.expectObjectLiteral(value(name)),
-            ),
-        elements: (name) => {
-            const array = context.unwrap(value(name));
-            if (!ts.isArrayLiteralExpression(array))
-                return context.fail(
-                    array,
-                    `A frame-graph task's ${name} must be an array literal.`,
-                );
-            return array.elements.map((element) =>
-                compilerTaskDescriptor(
-                    context,
-                    context.expectObjectLiteral(element),
-                ),
-            );
-        },
-    };
-}
 
-/** A descriptor literal's run-time spellings, as the entry compiler compiles them. */
-export function compilerTaskSpellings(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
-): TaskSpellings {
-    const value = (name: string) => context.objectProperty(object, name)!;
-    return {
-        texture: (name, use) =>
-            compileTextureReference(
-                context,
-                object,
-                name,
-                use === "copied" ? "any" : "color",
-                use === "pass-source",
-            ),
-        target: (name) => optionalRenderTarget(context, object, name, true).cpp,
-        sourceTarget: (name) => {
-            const expression = value(name);
-            const source = context.compileValue(expression);
-            context.expectKind(source, "render-target", expression);
-            noteSampledTextureSamples(context, expression, source, true);
-            return source.cpp;
-        },
-        camera: (name) => {
-            const expression = value(name);
-            const camera = context.compileValue(expression);
-            context.expectKind(camera, "camera", expression);
-            return camera.cpp;
-        },
-        light: (name) => {
-            const read = context.unwrap(value(name));
-            const owner =
-                ts.isPropertyAccessExpression(read) &&
-                read.name.text === "direction"
-                    ? context.compileValue(read.expression)
-                    : undefined;
-            return owner?.kind === "light"
-                ? owner.cpp
-                : context.fail(
-                      read,
-                      `${name} must be a light's own direction or an {x, y, z} literal.`,
-                  );
-        },
-        task: (name) => context.compileValue(value(name)).cpp,
-        condition: (name) => context.compileBoolean(value(name)),
-        // The entry compiler spells each call it folds on its own.
-        string: (_name, known) => stringLiteral(known),
-        number: (name, field) =>
-            requiredObjectNumber(
-                context,
-                context.expectObjectLiteral(value(name)),
-                field,
-                "double",
-            ),
-        sampleCount: (name) =>
-            compileRenderTargetSampleCount(context, value(name)).cpp,
-        color4: (name) => context.compileColor4(value(name)),
-    };
-}
 
 /**
  * One parameter slot, from the forwarded options or the pin's fallback.
@@ -545,105 +401,6 @@ function paramValue(
     return (value as { x: number; y: number })[component];
 }
 
-/**
- * One effect option, as the pin's own factory would receive it: a number, a
- * boolean, a string, the `{x, y}` pair its vector options are written as,
- * the four-field normalized viewport a composite forwards to its last pass,
- * a numeric triple, or a member of one of the pin's enums.
- *
- * Which of those the option IS comes from the pin's config interface
- * (`pinnedOptionKind`), never from the literal's shape: a viewport read as
- * the vector its first two fields spell would cover the whole target
- * instead of the half the scene asked for, with nothing said, so a literal
- * that does not spell the declared shape is refused by name.
- */
-function compileOptionValue(
-    context: EngineOptionContext,
-    expression: ts.Expression,
-    label: string,
-    kind: PinnedOptionKind,
-): PostProcessOptionValue {
-    const unwrapped = context.unwrap(expression);
-    switch (kind.kind) {
-        case "triple": {
-            // The contact shadows' `tint`: a numeric array forwarded whole.
-            if (!ts.isArrayLiteralExpression(unwrapped)) {
-                context.fail(unwrapped, `${label} is a numeric triple.`);
-            }
-            return unwrapped.elements.map((element) =>
-                compileStaticNumber(context, element, label),
-            );
-        }
-        case "vector":
-        case "viewport": {
-            const fields =
-                kind.kind === "vector"
-                    ? ["x", "y"]
-                    : ["x", "y", "width", "height"];
-            const spelled = fields.map((field) => `'${field}'`).join(", ");
-            if (
-                !ts.isObjectLiteralExpression(unwrapped) ||
-                unwrapped.properties.length !== fields.length
-            ) {
-                context.fail(
-                    unwrapped,
-                    `${label} names a ${kind.kind}, which is exactly ${spelled}.`,
-                );
-            }
-            const component = (field: string): number => {
-                const value = context.objectProperty(unwrapped, field);
-                if (!value) {
-                    context.fail(unwrapped, `${label} is missing '${field}'.`);
-                }
-                return compileStaticNumber(context, value, label);
-            };
-            return kind.kind === "vector"
-                ? { x: component("x"), y: component("y") }
-                : {
-                      x: component("x"),
-                      y: component("y"),
-                      width: component("width"),
-                      height: component("height"),
-                  };
-        }
-        case "boolean":
-            if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) return true;
-            if (unwrapped.kind === ts.SyntaxKind.FalseKeyword) return false;
-            return context.fail(unwrapped, `${label} is a boolean.`);
-        case "string":
-            // A composite forwards its own pass settings to the pass it ends
-            // on, and `sourceSamplingMode` is a string among them. It reaches
-            // the factory unread: which of its options the composed text
-            // branches on is the pin's question, not this table's. The
-            // evaluator resolves a bound constant and a concatenation too,
-            // which is what every other string this file reads goes through.
-            return context.compileStringLiteral(unwrapped);
-        case "enum": {
-            // `DepthOfFieldBlurLevel.High`: an enum the scene imported from
-            // Babylon Lite, whose value the pinned module decides at
-            // composition.
-            const access = ts.isPropertyAccessExpression(unwrapped)
-                ? unwrapped
-                : undefined;
-            const owner =
-                access && ts.isIdentifier(access.expression)
-                    ? access.expression
-                    : undefined;
-            const imported = owner
-                ? context.symbols.importedName(owner)
-                : undefined;
-            if (!access || imported !== kind.name) {
-                context.fail(
-                    unwrapped,
-                    `${label} is a member of the pin's ${kind.name}.`,
-                );
-            }
-            return { pinnedEnum: imported, member: access.name.text };
-        }
-        case "number":
-            return compileStaticNumber(context, unwrapped, label);
-    }
-}
 
 /**
  * The pin's own default name for a pass, which is the effect's own kebab-case

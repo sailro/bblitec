@@ -45,11 +45,8 @@ import {
     accessedPropertySymbol,
 } from "./symbols.js";
 import { collectionViews } from "./program-observations.js";
-import { doubleCpp } from "../cpp-literals.js";
 import { foldNumericBinary } from "../lowering/pinned-operators.js";
 import { numberFormatOf } from "./number-intrinsics.js";
-import type { LoweringServices } from "./lowering-services.js";
-import { readsNativeStorage, snapshotReadCpp, type Value } from "./types.js";
 import { isRebound } from "./binding-rebinds.js";
 import {
     evaluationContainer,
@@ -2433,104 +2430,9 @@ export class EvaluationOrder {
     }
 }
 
-/** `cpp` evaluated here, in source order, into a temporary named after `label`. */
-export function pinCpp(
-    context: Pick<LoweringServices, "allocateTemporaryCppName" | "emit">,
-    cpp: string,
-    label: string,
-    type = "const auto",
-): string {
-    const name = context.allocateTemporaryCppName(label);
-    context.emit({ kind: "declaration", type, name, initializer: cpp });
-    return name;
-}
 
-/**
- * An operand read where JavaScript reads it: a value the compiler already
- * knows is that value's literal, anything else a temporary.
- */
-export function pinOperand(
-    context: Pick<LoweringServices, "bindings"> & ScalarReadContext,
-    value: Value,
-    node: ts.Expression,
-    label: string,
-): Value {
-    return (
-        readScalarOperand(context, value, label) ??
-        context.bindings.pinValueToTemporary(value, label, node)
-    );
-}
 
-type ScalarReadContext = Pick<
-    LoweringServices,
-    | "cppString"
-    | "dataTypes"
-    | "allocateTemporaryCppName"
-    | "emit"
-    | "registerNativeConstBinding"
-    | "registerNativeBindingType"
-    | "reachJsData"
->;
 
-/**
- * A scalar operand read where it stands: its literal when generation knows
- * it, otherwise a constant temporary. Undefined for any other value.
- */
-export function readScalarOperand(
-    context: ScalarReadContext,
-    value: Value,
-    label: string,
-): Value | undefined {
-    // A known payload does not replace its optional or union container:
-    // later consumers still inspect that storage's presence or active arm.
-    const representation = value.dataType?.kind ?? value.kind;
-    if (representation === "number" && value.staticNumber !== undefined)
-        return { ...value, cpp: doubleCpp(value.staticNumber) };
-    if (representation === "boolean" && value.staticBoolean !== undefined)
-        return { ...value, cpp: value.staticBoolean ? "true" : "false" };
-    if (representation === "string" && value.staticString !== undefined)
-        return { ...value, cpp: context.cppString(value.staticString) };
-    // A scalar is copied where it stands. Its variable may be written by
-    // the later operand, so its binding's own stability cannot stand in
-    // for the read.
-    const type =
-        value.kind === "number"
-            ? "double"
-            : value.kind === "boolean"
-              ? "bool"
-              : value.kind === "string"
-                ? "std::string"
-                : value.kind === "data" &&
-                    value.dataType &&
-                    [
-                        "number",
-                        "boolean",
-                        "string",
-                        "enum",
-                        "bigint",
-                        "symbol",
-                    ].includes(value.dataType.kind)
-                  ? context.dataTypes.cppType(value.dataType)
-                  : undefined;
-    if (!type) return undefined;
-    const name = context.allocateTemporaryCppName(label);
-    const snapshot = type === "std::string" && readsNativeStorage(value);
-    if (snapshot) context.reachJsData();
-    context.emit({
-        kind: "declaration",
-        type: `const ${type}`,
-        name,
-        initializer: snapshot ? snapshotReadCpp(value) : value.cpp,
-        attributes: "[[maybe_unused]] ",
-    });
-    context.registerNativeBindingType(name, `const ${type}`);
-    return {
-        ...value,
-        cpp: name,
-        nativeCaptures: [context.registerNativeConstBinding(name)],
-        nativeBinding: true,
-    };
-}
 
 /** A number literal, or arithmetic over number literals, folded. */
 function literalNumber(expression: ts.Expression): number | undefined {

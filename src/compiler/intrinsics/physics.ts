@@ -1,5 +1,3 @@
-import type { LoweringServices } from "../lowering-services.js";
-import type { NativeCaptureBinding } from "../closure-captures.js";
 // The physics family: `createHavokWorld`, `createPhysicsAggregate`,
 // `onPhysicsAfterStep`.
 //
@@ -34,47 +32,9 @@ import type { NativeCaptureBinding } from "../closure-captures.js";
 // sees the WASM the browser loaded.
 import ts from "typescript";
 import { argumentAt } from "../syntax.js";
-import { vec3Record } from "./mesh.js";
-import { type ObjectValidationContext } from "../option-helpers.js";
-import { type Value } from "../types.js";
-import type { IntrinsicCallContext } from "./context.js";
-import { type RequiredObjectNumberContext } from "./engine-options.js";
 import { unionMembers } from "../type-facts.js";
-import {
-    PHYSICS_EVENT_INFO,
-    type PhysicsInfoField,
-} from "../../engine-operations.js";
 import { SHAPE_PARAMETERS } from "../../physics-shape-parameters.js";
 
-export interface PhysicsIntrinsicContext
-    extends
-        IntrinsicCallContext,
-        ObjectValidationContext,
-        RequiredObjectNumberContext,
-        Pick<
-            LoweringServices,
-            | "symbols"
-            | "checker"
-            | "dataTypes"
-            | "unwrap"
-            | "compileVec3"
-            | "compileBoolean"
-            | "castNumber"
-            | "vec3FromRecord"
-            | "bindings"
-            | "propertyAccess"
-            | "expectSameEngine"
-            | "expectObjectLiteral"
-            | "callbacks"
-            | "allocateTemporaryCppName"
-            | "registerNativeBinding"
-            | "emit"
-            | "resolveStaticExpression"
-            | "dataLowerer"
-            | "intrinsicOptions"
-            | "reachJsData"
-            | "sceneManifest"
-        > {}
 
 /**
  * The shape types `createPrimitivePhysicsShapeHandle` answers for, by the
@@ -125,61 +85,7 @@ export const PHYSICS_AGGREGATE_OPTIONS_REFUSAL =
     "A physics aggregate option outside this prototype's reached " +
     `slice (${AGGREGATE_OPTIONS.join(", ")}).`;
 
-/** The generated info record one pinned physics event stream hands over. */
-export function physicsEventInfoType(
-    event: "collision" | "trigger" | "character",
-): string {
-    return PHYSICS_EVENT_INFO[event].type;
-}
 
-/**
- * The value a physics event handler's own parameter binds to.
- *
- * Collision records include body identities, instance indices and contact
- * data; a character controller's its collider and impulse vectors. Trigger
- * records carry their type. Enum strings use the pinned names
- * (`PHYSICS_EVENT_INFO`).
- */
-export function physicsEventInfoValue(
-    event: "collision" | "trigger" | "character",
-    cpp: string,
-    binding: NativeCaptureBinding,
-): Value {
-    const retained = (value: Value): Value =>
-        value.kind === "record"
-            ? {
-                  ...value,
-                  recordProperties: Object.fromEntries(
-                      Object.entries(value.recordProperties ?? {}).map(
-                          ([name, field]) => [name, retained(field)],
-                      ),
-                  ),
-              }
-            : { ...value, nativeCaptures: [binding] };
-    const fields: readonly PhysicsInfoField[] =
-        PHYSICS_EVENT_INFO[event].fields;
-    return retained({
-        kind: "record",
-        cpp: "",
-        recordProperties: Object.fromEntries(
-            fields.map(([name, kind, member]): [string, Value] => {
-                const field = member(cpp);
-                return [
-                    name,
-                    kind === "string"
-                        ? {
-                              kind: "data",
-                              cpp: field,
-                              dataType: { kind: "string" },
-                          }
-                        : kind === "vec3"
-                          ? vec3Record(field)
-                          : { kind, cpp: field },
-                ];
-            }),
-        ),
-    });
-}
 
 /**
  * The `PhysicsShapeType` member a shape is built as, by its pinned name:

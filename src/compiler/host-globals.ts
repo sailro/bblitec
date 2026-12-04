@@ -1,7 +1,3 @@
-import ts from "typescript";
-import type { LoweringServices } from "./lowering-services.js";
-import type { Value } from "./types.js";
-import { unwrapExpression } from "./syntax.js";
 
 /**
  * The global object's host properties programs redefine, and how each is
@@ -35,7 +31,6 @@ const ACCESSOR_NAMES = [...HOST_GLOBALS]
     .map(([name]) => `'${name}'`)
     .join(", ");
 
-type Context = Pick<LoweringServices, "libraryGlobal" | "options">;
 
 function accessorRow(
     name: string,
@@ -55,32 +50,6 @@ export function realmHostAccessorCpp(name: string): string {
     return `bbl::pal::realm_host_accessor(${realmHostAccessorSlot(name)})`;
 }
 
-/**
- * A read of a host accessor (`devicePixelRatio`, `window.devicePixelRatio`):
- * the single surface's constant, or the Window realm's current value, which
- * a display change or a definition changes.
- */
-export function hostAccessorValue(
-    context: Context,
-    node: ts.Expression,
-): Value | undefined {
-    node = unwrapExpression(node);
-    const name = ts.isIdentifier(node)
-        ? node.text
-        : ts.isPropertyAccessExpression(node)
-          ? node.name.text
-          : undefined;
-    const row = name === undefined ? undefined : accessorRow(name);
-    if (!row || context.libraryGlobal(node) !== name) return undefined;
-    const realm = context.options.workers !== undefined;
-    const cpp = hostAccessorCpp(name!, realm)!;
-    return {
-        kind: "number",
-        dataType: { kind: "number" },
-        cpp,
-        ...(realm ? { impure: true as const } : { staticNumber: row.surface }),
-    };
-}
 
 /**
  * A read of the host accessor `name` as a double: a Window realm's current

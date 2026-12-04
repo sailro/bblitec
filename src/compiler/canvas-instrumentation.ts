@@ -769,7 +769,7 @@ export function writesUnobservedCanvasMetadata(
  * naming the attribute. `ignore` excludes the writes being judged: a whole
  * subtree, or one node whose children are still read.
  */
-export function observesDatasetFields(
+function observesDatasetFields(
     checker: ts.TypeChecker,
     sourceFiles: readonly ts.SourceFile[],
     fields: ReadonlySet<string>,

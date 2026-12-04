@@ -5,7 +5,7 @@ import {
 import { float32Literal } from "../../cpp-literals.js";
 import { EmissionMap } from "../emission-transaction.js";
 import { TYPED_ARRAY_CLASSES } from "../../typed-array-classes.js";
-import type { DataType, TypedArrayKind } from "./model.js";
+import type { TypedArrayKind } from "./model.js";
 
 interface TypedArrayRecord {
     readonly stem: string;
@@ -106,7 +106,7 @@ export const BIGINT_ARRAY_KINDS: ReadonlyMap<string, "i64array" | "u64array"> =
     ]);
 
 /** `BYTES_PER_ELEMENT` of a typed-array kind, the BigInt kinds included. */
-export function typedArrayBytesPerElement(
+function typedArrayBytesPerElement(
     kind: TypedArrayKind | "i64array" | "u64array",
 ): number {
     return kind === "i64array" || kind === "u64array"
@@ -133,53 +133,10 @@ export const BUFFER_VIEW_KINDS: ReadonlyMap<
     ["DataView", "dataview"],
 ]);
 
-export function isTypedArrayType(
-    dataType: DataType | undefined,
-): dataType is DataType & { kind: TypedArrayKind } {
-    return (
-        dataType !== undefined &&
-        Object.prototype.hasOwnProperty.call(TYPED_ARRAYS, dataType.kind)
-    );
-}
 
-/** A union every member of which is a typed array. */
-export function isTypedArrayUnion(
-    type: DataType | undefined,
-): type is DataType<"union"> {
-    return type?.kind === "union" && type.members.every(isTypedArrayType);
-}
 
-/**
- * A sequence of numbers a typed array is built or filled from, read
- * element by element: a typed array, a number array or a numeric tuple.
- */
-export function isNumericSequenceType(dataType: DataType): boolean {
-    return (
-        isTypedArrayType(dataType) ||
-        dataType.kind === "tuple" ||
-        ((dataType.kind === "vector" || dataType.kind === "span") &&
-            dataType.element.kind === "number")
-    );
-}
 
-/** An ArrayBuffer, a DataView, an ArrayBufferView or a typed array. */
-export function isBinaryDataType(
-    dataType: DataType | undefined,
-): dataType is DataType<
-    "arraybuffer" | "dataview" | "bufferview" | TypedArrayKind
-> {
-    return (
-        dataType?.kind === "arraybuffer" ||
-        dataType?.kind === "dataview" ||
-        dataType?.kind === "bufferview" ||
-        isTypedArrayType(dataType)
-    );
-}
 
-/** The global constructor of a typed-array kind: `Float32Array`, ... */
-export function typedArrayConstructorName(kind: TypedArrayKind): string {
-    return TYPED_ARRAY_CLASSES[kind].name;
-}
 
 export function typedArrayStem(kind: TypedArrayKind): string {
     return TYPED_ARRAYS[kind].stem;
@@ -196,12 +153,6 @@ export function typedArrayElement(
     return TYPED_ARRAYS[kind];
 }
 
-export function typedArrayStoreExpression(
-    kind: TypedArrayKind | "numberindex",
-    value: string,
-): string {
-    return kind === "numberindex" ? value : TYPED_ARRAYS[kind].store(value);
-}
 
 /**
  * The shortest `float` literal that a C++ compiler reads back as exactly

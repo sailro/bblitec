@@ -1,21 +1,6 @@
 import ts from "typescript";
-import { declaredSymbol, libraryName, calledDeclaration } from "./symbols.js";
-import {
-    nonNullOperand,
-    outermostWrapper,
-    truthinessSelection,
-    unwrapExpression,
-    valueConsumer,
-    wrappedParent,
-    objectLiteralMembers,
-    optionalChainReceivers,
-} from "./syntax.js";
-import { presenceFlagCpp, type Value } from "./values/model.js";
+import { libraryName } from "./symbols.js";
 
-/** Includes auto-typed JavaScript bindings whose checker type is `any`. */
-export function isAnyTyped(type: ts.Type): boolean {
-    return (type.flags & ts.TypeFlags.Any) !== 0;
-}
 
 /**
  * What a value of one member of a type is at run time. `void` is its own
@@ -65,37 +50,6 @@ export function valueKindOf(member: ts.Type): ValueKind {
         : "unknown";
 }
 
-/**
- * The operands a string `+` joins, left to right, or undefined when `node`
- * is no `+` whose type is a string. Every nested `+` whose own type is a
- * string joins the same concatenation; a nested numeric `+` -- `1 + 2 + "x"`
- * -- stays one operand, because its sum is what JavaScript spells.
- */
-export function stringPlusOperands(
-    checker: ts.TypeChecker,
-    node: ts.Expression,
-    unwrap: (expression: ts.Expression) => ts.Expression,
-): ts.Expression[] | undefined {
-    const joins = (expression: ts.Expression): boolean => {
-        const unwrapped = unwrap(expression);
-        return (
-            ts.isBinaryExpression(unwrapped) &&
-            unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken &&
-            valueKindOf(checker.getTypeAtLocation(unwrapped)) === "string"
-        );
-    };
-    if (!joins(node)) return undefined;
-    const operands: ts.Expression[] = [];
-    const collect = (expression: ts.Expression): void => {
-        const unwrapped = unwrap(expression);
-        if (joins(unwrapped) && ts.isBinaryExpression(unwrapped)) {
-            collect(unwrapped.left);
-            collect(unwrapped.right);
-        } else operands.push(expression);
-    };
-    collect(node);
-    return operands;
-}
 
 /** The kinds of value a type's members hold; `never` holds none. */
 export function valueKinds(type: ts.Type): ReadonlySet<ValueKind> {
@@ -164,92 +118,13 @@ function absentFlags(member: ts.Type): number {
     );
 }
 
-/**
- * The name a record type is declared under: its alias's, or its own
- * symbol's. Undefined for the anonymous type of a type literal or of an
- * object literal.
- */
-export function declaredRecordName(type: ts.Type): string | undefined {
-    return (
-        type.aliasSymbol?.name ??
-        (type.symbol &&
-        type.symbol.name !== "__type" &&
-        type.symbol.name !== "__object"
-            ? type.symbol.name
-            : undefined)
-    );
-}
 
 /** A union's members, or the type itself. */
 export function unionMembers(type: ts.Type): readonly ts.Type[] {
     return type.isUnion() ? type.types : [type];
 }
 
-/**
- * A type's properties in an order its source fixes. The checker lists
- * declared properties as they are declared, but the properties a mapped
- * type makes of a union of literal keys (`Record<"a" | "b", T>`, and a
- * `Partial` of one) carry no declaration and follow the union's members,
- * whose order is the order the checker happened to create the key literals
- * in. Those take the order an alias the type is spelled with declares the
- * key union in (`type Key = "b" | "a"`), else the keys' names.
- */
-export function sourceOrderedProperties(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): readonly ts.Symbol[] {
-    const properties = checker.getPropertiesOfType(type);
-    if (
-        properties.length < 2 ||
-        properties.some((property) => property.declarations?.length)
-    )
-        return properties;
-    const names = new Set(properties.map((property) => property.name));
-    const declared = declaredKeyOrder(type, names);
-    const at = (name: string): number => declared?.indexOf(name) ?? -1;
-    return [...properties].sort((left, right) =>
-        declared
-            ? at(left.name) - at(right.name)
-            : left.name < right.name
-              ? -1
-              : left.name > right.name
-                ? 1
-                : 0,
-    );
-}
 
-/**
- * The keys of `names` in the order an alias of the union of exactly their
- * literals declares them, found among `type`'s alias arguments (`ToolId`
- * in `Partial<Record<ToolId, Tool>>`); undefined where none spells them.
- */
-function declaredKeyOrder(
-    type: ts.Type,
-    names: ReadonlySet<string>,
-    depth = 0,
-): readonly string[] | undefined {
-    const declaration = type.aliasSymbol?.declarations?.find(
-        ts.isTypeAliasDeclaration,
-    );
-    if (declaration && ts.isUnionTypeNode(declaration.type)) {
-        const keys = declaration.type.types.map((member) =>
-            ts.isLiteralTypeNode(member) && ts.isStringLiteral(member.literal)
-                ? member.literal.text
-                : undefined,
-        );
-        if (
-            keys.length === names.size &&
-            keys.every((key) => key !== undefined && names.has(key))
-        )
-            return keys as string[];
-    }
-    if (depth >= 2) return undefined;
-    for (const argument of type.aliasTypeArguments ?? []) {
-        const order = declaredKeyOrder(argument, names, depth + 1);
-        if (order) return order;
-    }
-    return undefined;
-}
 
 /**
  * The members of a type that stand for a present value: a union's members
@@ -309,29 +184,10 @@ export function weakTypeProperties(
         : undefined;
 }
 
-/**
- * Whether a slot of this type -- a Map value, an array element, an object
- * field -- can hold `null` but never `undefined`: its absent content is
- * then `null`, so a missing slot is the only `undefined` a read yields.
- */
-export function slotHoldsOnlyNull(type: ts.Type): boolean {
-    const absent = nullability(type);
-    return absent.null && !absent.undefined;
-}
 
-/**
- * Which JavaScript absent value a native absence is ({@link absenceKind}):
- * one of the two, a run-time answer from whether the read's slot existed
- * (a missing slot is `undefined`, a stored absence `null`), "either",
- * which the caller refuses because nothing says which one it is, or
- * "unconstrained" when the type names neither (`any`, or narrowed past
- * both), so only the native representation can say.
- */
-export type Absence =
-    AbsentValueKind | "unconstrained" | { readonly slotFoundCpp: string };
 
 /** Which JavaScript absent values a type admits: one of the two, or "either". */
-export type AbsentValueKind = "undefined" | "null" | "either";
+type AbsentValueKind = "undefined" | "null" | "either";
 
 /** The absent values `absent` admits; undefined when it admits neither. */
 export function absentValueKind(
@@ -341,95 +197,7 @@ export function absentValueKind(
     return absent.undefined ? "undefined" : undefined;
 }
 
-/** Whether a `?.` link of an optional chain has a receiver that may be nullish. */
-function shortCircuits(
-    checker: ts.TypeChecker,
-    chain: ts.OptionalChain,
-): boolean {
-    return optionalChainReceivers(chain).some((linked) => {
-        const receiver = checker.getTypeAtLocation(linked);
-        const { null: isNull, undefined: isUndefined } = nullability(receiver);
-        return (
-            isNull ||
-            isUndefined ||
-            (receiver.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
-        );
-    });
-}
 
-/**
- * The one rule for which absent value `value`, read at `node`, is when it
- * is absent -- for strict comparisons, text and `typeof` alike. The native
- * storage has one absent state, so the answer comes from what the value
- * records and what its type admits, in order:
- * - a read that records whether its slot existed (`Value.slotFoundCpp`)
- *   answers at run time;
- * - an unchecked lookup (`Value.preserveUncheckedLookup`) misses as
- *   `undefined`, unless its values may be `null` too ("either");
- * - a type that admits only `undefined` is `undefined`, only `null` is
- *   `null`, both is "either" unless the storage knows its absent state is
- *   `undefined` (`undefinedOnly`: a function stored in a slot whose
- *   signature admits `null` too returns none) and what it holds has no
- *   absent state of its own (an iterator's completion around a yielded
- *   tagged, optional or dynamic value is not); an optional chain that can short-circuit (a `?.`
- *   receiver that may be nullish) admits `undefined`, and so does one whose
- *   type names neither: it is absent only where a receiver's storage is;
- * - a type that names neither leaves the representation to say: a
- *   presence flag marks a slot that is not there (`undefined`); otherwise
- *   "unconstrained" -- a comparison keeps its absence test, text spells
- *   what the optional holds, `typeof` answers "undefined".
- */
-export function absenceKind(
-    checker: ts.TypeChecker,
-    value: Value,
-    node: ts.Node,
-): Absence {
-    if (value.slotFoundCpp) return { slotFoundCpp: value.slotFoundCpp };
-    if (value.absence) return value.absence;
-    // A non-null assertion is erased: an absence the value still holds is
-    // one its operand's type admits.
-    let absent = nullability(checker.getTypeAtLocation(nonNullOperand(node)));
-    // An optional chain that can short-circuit is undefined, whatever its
-    // type names; one whose `?.` receivers are all present cannot, so an
-    // absence its type does not name is a receiver's storage short-circuiting.
-    const unwrapped = ts.isExpression(node) ? unwrapExpression(node) : node;
-    if (
-        ts.isOptionalChain(unwrapped) &&
-        (shortCircuits(checker, unwrapped) ||
-            (!absent.null && !absent.undefined))
-    )
-        absent = { ...absent, undefined: true };
-    if (
-        !absent.null &&
-        !absent.undefined &&
-        presenceFlagCpp(value) !== undefined
-    ) {
-        // A write through an alias can invalidate TypeScript's flow narrowing.
-        // The native slot still carries its declared kind of absence.
-        const symbol = declaredSymbol(checker, node);
-        if (symbol?.valueDeclaration)
-            absent = nullability(
-                checker.getTypeOfSymbolAtLocation(
-                    symbol,
-                    symbol.valueDeclaration,
-                ),
-            );
-    }
-    if (value.preserveUncheckedLookup)
-        return absent.null ? "either" : "undefined";
-    if (
-        absent.null &&
-        absent.undefined &&
-        value.dataType?.kind === "optional" &&
-        value.dataType.undefinedOnly &&
-        !["optional", "tagged", "json"].includes(value.dataType.inner.kind)
-    )
-        return "undefined";
-    return (
-        absentValueKind(absent) ??
-        (presenceFlagCpp(value) !== undefined ? "undefined" : "unconstrained")
-    );
-}
 
 /**
  * The class whose instances a type describes: a class's instance type (a
@@ -489,7 +257,7 @@ export function isTypeReference(type: ts.Type): type is ts.TypeReference {
 }
 
 /** Whether a type is declared by a library: a declaration file declares its symbol. */
-export function libraryDeclaredType(type: ts.Type): boolean {
+function libraryDeclaredType(type: ts.Type): boolean {
     return (type.getSymbol()?.declarations ?? []).some(
         (declaration) => declaration.getSourceFile().isDeclarationFile,
     );
@@ -503,7 +271,7 @@ export function libraryDeclaredType(type: ts.Type): boolean {
  * program declares. A library type's members are not followed: it holds a
  * program's values only through its type arguments.
  */
-export function reachedTypes(
+function reachedTypes(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): readonly ts.Type[] {
@@ -564,16 +332,9 @@ export function arrayElementType(
     );
 }
 
-/** The value type of a type's string index signature, or undefined without one. */
-export function stringIndexType(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): ts.Type | undefined {
-    return checker.getIndexTypeOfType(type, ts.IndexKind.String);
-}
 
 /** A tuple type's elements: each one's type and its required/optional/rest/variadic flags. */
-export function tupleElements(
+function tupleElements(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): readonly { type: ts.Type; flags: ts.ElementFlags }[] | undefined {
@@ -616,7 +377,7 @@ export function fixedTupleElements(
  * parameter of a tuple type without a rest element (how TypeScript spells
  * a bound function) as its elements.
  */
-export function signatureParameterTypes(
+function signatureParameterTypes(
     checker: ts.TypeChecker,
     signature: ts.Signature,
     location: ts.Node,
@@ -652,27 +413,6 @@ export function callableParameterCount(
     );
 }
 
-/** An array or tuple type: its element type, whether writes through it are allowed, and whether it is a tuple. */
-/**
- * Whether the record type `type` is, or the array it is holds, declares a
- * member typed `unknown` (`readonly { material?: unknown }[]`): storage
- * the values written to it settle.
- */
-export function holdsUnknownMember(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    const present = checker.getNonNullableType(type);
-    const record = arrayShape(checker, present)?.element ?? present;
-    return record
-        .getProperties()
-        .some(
-            (member) =>
-                (checker.getTypeOfSymbol(member).flags &
-                    ts.TypeFlags.Unknown) !==
-                0,
-        );
-}
 
 export interface ArrayShape {
     readonly element: ts.Type;
@@ -727,53 +467,13 @@ export function isVoid(type: ts.Type): boolean {
     return (type.flags & ts.TypeFlags.Void) !== 0;
 }
 
-/**
- * Whether a slot of this type is typed `object` (`null` and `undefined`
- * aside): it holds any non-primitive value, as a dynamic value whose
- * records keep their identity.
- */
-export function holdsObjectKeyword(type: ts.Type): boolean {
-    const present = presentMembers(type);
-    return (
-        present.length === 1 &&
-        (present[0]!.flags & ts.TypeFlags.NonPrimitive) !== 0
-    );
-}
 
-/**
- * Whether a slot of this type may view a record of any declared type:
- * `any`, `unknown`, `object`, an object type with no member (`{}`, an opaque
- * interface), a type with a string index signature, or an intersection with
- * such a part (`object & Record<"texture", unknown>`, what an `in` test
- * narrows `unknown` to).
- */
-export function viewsAnyRecord(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    return unionMembers(type).some(
-        (member) =>
-            (member.isIntersection() &&
-                member.types.some((part) => viewsAnyRecord(checker, part))) ||
-            (member.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
-            holdsObjectKeyword(member) ||
-            ((member.flags & ts.TypeFlags.Object) !== 0 &&
-                checker.getPropertiesOfType(member).length === 0 &&
-                member.getCallSignatures().length === 0 &&
-                member.getConstructSignatures().length === 0) ||
-            checker
-                .getIndexInfosOfType(member)
-                .some(
-                    (info) => (info.keyType.flags & ts.TypeFlags.String) !== 0,
-                ),
-    );
-}
 
 /**
  * Whether `type` is an empty object type such as `{}`: anonymous, with no
  * properties, signatures or index signatures of its own.
  */
-export function isEmptyObjectType(
+function isEmptyObjectType(
     checker: ts.TypeChecker,
     type: ts.Type,
 ): boolean {
@@ -817,21 +517,7 @@ export function isObjectLiteralType(type: ts.Type): boolean {
     );
 }
 
-/**
- * Whether a slot of this type holds no payload: `void` or `never`. Such a
- * parameter only fills a position; its argument is erased.
- */
-export function holdsNoPayload(type: ts.Type): boolean {
-    return isVoid(type) || (type.flags & ts.TypeFlags.Never) !== 0;
-}
 
-/**
- * Whether a parameter declared as this type is erased: it holds no payload,
- * or only `undefined` (`founder?: undefined`), its one value.
- */
-export function erasedParameterType(type: ts.Type): boolean {
-    return holdsNoPayload(type) || (type.flags & ts.TypeFlags.Undefined) !== 0;
-}
 
 /**
  * Whether every member of a type is `undefined` or `void`: a value of it is
@@ -861,7 +547,7 @@ export function nullability(type: ts.Type): Nullability {
 }
 
 /** An object type, or an intersection of them (`{ committed: true } & Moved`), which is one object. */
-export function objectLikeType(type: ts.Type): boolean {
+function objectLikeType(type: ts.Type): boolean {
     return (
         (type.flags & ts.TypeFlags.Object) !== 0 ||
         (type.isIntersection() && type.types.every(objectLikeType))
@@ -881,22 +567,9 @@ export function recordObjectType(
     );
 }
 
-/**
- * An intersection a union keeps although the checker reduced it to
- * `never` (`B & { ok: true }` of `(A | B) & { ok: true }`, whose `ok` is
- * `false & true`): it holds no value, and lists none of its members'
- * properties.
- */
-export function impossibleIntersection(type: ts.Type): boolean {
-    return (
-        type.isIntersection() &&
-        type.getProperties().length === 0 &&
-        type.types.some((member) => member.getProperties().length > 0)
-    );
-}
 
 /** The texts a string literal type, or a union of them, admits; undefined for any other type. */
-export function stringLiteralValues(
+function stringLiteralValues(
     type: ts.Type,
 ): ReadonlySet<string> | undefined {
     const values = new Set<string>();
@@ -919,65 +592,8 @@ export function finiteScalarValues(
     return strings && strings.size > 0 ? [...strings] : undefined;
 }
 
-/**
- * The literal's named keys whose value types admit neither `null` nor
- * `undefined`: each is present on the object the literal builds.
- */
-export function presentLiteralKeys(
-    checker: ts.TypeChecker,
-    literal: ts.ObjectLiteralExpression,
-): string[] {
-    const keys: string[] = [];
-    for (const member of objectLiteralMembers(literal)) {
-        if (
-            (member.kind !== "property" && member.kind !== "shorthand") ||
-            member.key === undefined
-        )
-            continue;
-        const absent = nullability(checker.getTypeAtLocation(member.value));
-        if (!absent.null && !absent.undefined) keys.push(member.key);
-    }
-    return keys;
-}
 
-/**
- * Whether the slot `expression` is stored into is typed so that nothing can
- * change an array's length through it: its contextual type is known and
- * holds no growable array (`readonlyArrayType`).
- */
-export function storedAsReadonlyArray(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): boolean {
-    const type = checker.getContextualType(expression);
-    return type !== undefined && readonlyArrayType(checker, type);
-}
 
-/**
- * Whether nothing can change an array's length through a slot of `type`:
- * no present member is a growable array (`readonly number[]`, `ArrayLike`,
- * primitives).
- */
-export function readonlyArrayType(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    const members = presentMembers(type);
-    return (
-        members.length > 0 &&
-        members.every(
-            (member) =>
-                (member.flags &
-                    (ts.TypeFlags.Any |
-                        ts.TypeFlags.Unknown |
-                        ts.TypeFlags.TypeParameter |
-                        ts.TypeFlags.Index |
-                        ts.TypeFlags.IndexedAccess)) ===
-                    0 &&
-                checker.getPropertyOfType(member, "push") === undefined,
-        )
-    );
-}
 
 /** Whether a value of `type` may be `undefined`: it names it, or it is `unknown` or `any`. */
 export function admitsUndefined(type: ts.Type): boolean {
@@ -987,47 +603,7 @@ export function admitsUndefined(type: ts.Type): boolean {
     );
 }
 
-/**
- * Whether the type a position expects rules out a colour written as an
- * object of named channels (`{ r, g, b[, a] }`): the type is known (not
- * `any` or `unknown`) and no present member has an `r`. The pin types every
- * RGB option and field and `baseColorFactor` as number tuples, and only its
- * Color4 dictionaries (a `GPUColorDict` clear colour, line colours) as
- * objects, so the checker's contextual type at the use decides -- the same
- * fact an assignability diagnostic reports there.
- */
-export function excludesObjectColour(expected: ts.Type | undefined): boolean {
-    if (
-        expected === undefined ||
-        (expected.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0
-    )
-        return false;
-    return !presentMembers(expected).some(
-        (member) => member.getProperty("r") !== undefined,
-    );
-}
 
-/**
- * Whether every present value of a type is truthy: objects, non-empty string
- * and non-zero number literals, and `true`. Its absent values are then its
- * only falsy ones.
- */
-export function presentValuesTruthy(
-    checker: ts.TypeChecker,
-    type: ts.Type,
-): boolean {
-    return presentMembers(type).every((member) => {
-        if (member.isStringLiteral()) return member.value !== "";
-        if (member.isNumberLiteral()) return member.value !== 0;
-        if ((member.flags & ts.TypeFlags.BooleanLiteral) !== 0)
-            return member === checker.getTrueType();
-        return (
-            (member.flags &
-                (ts.TypeFlags.Object | ts.TypeFlags.NonPrimitive)) !==
-            0
-        );
-    });
-}
 
 /** Whether a type admits `null`, `undefined` or `void`. */
 export function isNullable(type: ts.Type): boolean {
@@ -1035,134 +611,7 @@ export function isNullable(type: ts.Type): boolean {
     return absent.null || absent.undefined;
 }
 
-/** The operators whose operands ToNumeric reads, `undefined` as NaN. */
-const numericOperators: ReadonlySet<ts.SyntaxKind> = new Set([
-    ts.SyntaxKind.LessThanToken,
-    ts.SyntaxKind.LessThanEqualsToken,
-    ts.SyntaxKind.GreaterThanToken,
-    ts.SyntaxKind.GreaterThanEqualsToken,
-    ts.SyntaxKind.MinusToken,
-    ts.SyntaxKind.AsteriskToken,
-    ts.SyntaxKind.SlashToken,
-    ts.SyntaxKind.PercentToken,
-    ts.SyntaxKind.AsteriskAsteriskToken,
-    ts.SyntaxKind.AmpersandToken,
-    ts.SyntaxKind.BarToken,
-    ts.SyntaxKind.CaretToken,
-    ts.SyntaxKind.LessThanLessThanToken,
-    ts.SyntaxKind.GreaterThanGreaterThanToken,
-    ts.SyntaxKind.GreaterThanGreaterThanGreaterThanToken,
-    ts.SyntaxKind.MinusEqualsToken,
-    ts.SyntaxKind.AsteriskEqualsToken,
-    ts.SyntaxKind.SlashEqualsToken,
-    ts.SyntaxKind.PercentEqualsToken,
-    ts.SyntaxKind.AsteriskAsteriskEqualsToken,
-    ts.SyntaxKind.AmpersandEqualsToken,
-    ts.SyntaxKind.BarEqualsToken,
-    ts.SyntaxKind.CaretEqualsToken,
-    ts.SyntaxKind.LessThanLessThanEqualsToken,
-    ts.SyntaxKind.GreaterThanGreaterThanEqualsToken,
-    ts.SyntaxKind.GreaterThanGreaterThanGreaterThanEqualsToken,
-]);
 
-/**
- * Whether JavaScript's `undefined` and NaN give one result wherever the
- * number `read` yields goes, so a read that misses its element may yield
- * NaN for `undefined`: an operand of an arithmetic, bitwise or relational
- * operator, of `+` beside a number, of an equality with a number that is no
- * other element read (two missed reads are equal `undefined`s but unequal
- * NaNs), of `-`, `+`, `~` or `!`, a condition, or the left of `||`.
- */
-export function readsUndefinedAsNaN(
-    checker: ts.TypeChecker,
-    read: ts.Expression,
-): boolean {
-    const at = outermostWrapper(read);
-    // A synthesized read has no consumer in the source.
-    const consumed: ts.Node | undefined = at.parent;
-    if (!consumed) return false;
-    const isNumber = (other: ts.Expression): boolean =>
-        holdsOnly(checker.getTypeAtLocation(other), ["number"]);
-    const consumer = valueConsumer(at);
-    switch (consumer.kind) {
-        case "tested":
-            return !ts.isTypeOfExpression(consumed);
-        case "operand":
-            return (
-                consumer.yielded === undefined ||
-                (truthinessSelection(consumer.selection) === "||" &&
-                    ts.isBinaryExpression(consumer.selection) &&
-                    consumer.selection.left === at)
-            );
-        case "compared": {
-            const { left, right } = consumer.comparison;
-            const other = left === at ? right : left;
-            return (
-                isNumber(other) &&
-                !ts.isElementAccessExpression(unwrapExpression(other))
-            );
-        }
-        case "operator": {
-            const { left, right, operatorToken } = consumer.operator;
-            return operatorToken.kind === ts.SyntaxKind.PlusToken
-                ? isNumber(left === at ? right : left)
-                : numericOperators.has(operatorToken.kind);
-        }
-        case "assigned": {
-            const { left, operatorToken } = consumer.assignment;
-            return operatorToken.kind === ts.SyntaxKind.PlusEqualsToken
-                ? isNumber(left)
-                : numericOperators.has(operatorToken.kind);
-        }
-        default:
-            return false;
-    }
-}
 
-/** A type the checker's flow narrowed to exclude null and undefined. */
-export function provenPresent(type: ts.Type): boolean {
-    return (
-        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0 &&
-        !isNullable(type)
-    );
-}
 
-/**
- * The type an expression's position declares for it: its contextual type,
- * except as an argument of a generic call or construction, whose parameter
- * type TypeScript inferred from the argument itself.
- */
-export function declaredContextualType(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): ts.Type | undefined {
-    const parent = wrappedParent(expression);
-    const callee =
-        (ts.isCallExpression(parent) || ts.isNewExpression(parent)) &&
-        parent.arguments?.some(
-            (argument) => unwrapExpression(argument) === expression,
-        )
-            ? calledDeclaration(checker, parent)
-            : undefined;
-    // A constructor's signature carries its class's type parameters.
-    return callee &&
-        checker.getSignatureFromDeclaration(callee)?.typeParameters?.length
-        ? undefined
-        : checker.getContextualType(expression);
-}
 
-/**
- * The property `name` of the type an object literal is stored as: its
- * contextual type, absent members aside.
- */
-export function contextualProperty(
-    checker: ts.TypeChecker,
-    literal: ts.ObjectLiteralExpression,
-    name: string,
-): ts.Symbol | undefined {
-    const owner = checker.getContextualType(literal);
-    return (
-        owner &&
-        checker.getPropertyOfType(checker.getNonNullableType(owner), name)
-    );
-}

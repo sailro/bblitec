@@ -44,14 +44,6 @@ function typedArray(kind: TypedArrayKind) {
 const BASE_EVENT_REF = "bbl::js::BaseEventRef";
 const EVENT_REF = "bbl::js::EventRef";
 
-/**
- * Whether native type `cpp` is a platform event reference, which has no
- * empty value: whoever holds one is built from an event.
- */
-export function isPlatformEventReferenceCpp(cpp: string): boolean {
-    const type = cpp.replace(/^const /, "");
-    return type === BASE_EVENT_REF || type.startsWith(`${EVENT_REF}<`);
-}
 
 /**
  * The C++ type a platform event reference reads (`.get()`): the base event

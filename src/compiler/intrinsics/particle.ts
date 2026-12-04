@@ -51,17 +51,7 @@ interface ParticleIntrinsicContext
         StaticBooleanContext,
         Pick<
             LoweringServices,
-            | "sceneManifest"
-            | "requireDefaultEngine"
-            | "compileStaticString"
-            | "bindings"
-            | "reachJsRandom"
-            | "expectObjectLiteral"
-            | "objectProperty"
-            | "emit"
-            | "allocateTemporaryCppName"
-            | "compileForDataSink"
-            | "compileNumber"
+            "sceneManifest" | "requireDefaultEngine" | "compileStaticString" | "reachJsRandom" | "expectObjectLiteral" | "objectProperty" | "emit" | "allocateTemporaryCppName" | "compileForDataSink" | "compileNumber"
         > {}
 
 /** The options a node-particle build takes. */

@@ -278,68 +278,7 @@ export function svgCreationFeatures(tag: string): readonly Feature[] {
         : ["ui:inline-svg"];
 }
 
-/**
- * The document an SVG element's innerHTML parses in: the markup inside an
- * `<svg>`, which Chromium parses in that element's context. Content that
- * breaks out of it (an HTML element) becomes the svg's sibling.
- */
-export function svgContentDocument(markup: string): string {
-    return `<svg>${markup}</svg>`;
-}
 
-/**
- * Markup assigned to an SVG element's innerHTML: the retained SVG children
- * createElementNS and setAttribute would build, whose attributes the
- * retained SVG checks as it does theirs. Whitespace between shapes renders
- * nothing and is not retained; other text belongs to a text.
- */
-export function parseAuthoredSvgMarkup(
-    markup: string,
-    fail: (message: string) => never,
-): UiAuthoredMarkupNode[] {
-    const parsed = parseHtmlFragment(svgContentDocument(markup));
-    const root = parsed.length === 1 ? parsed[0] : undefined;
-    if (
-        root === undefined ||
-        !("namespace" in root) ||
-        root.namespace !== SVG_NAMESPACE
-    )
-        fail("on an SVG element holds HTML content, which retained SVG lacks.");
-    const convert = (
-        nodes: readonly HtmlFragmentNode[],
-        parent: string | undefined,
-    ): UiAuthoredMarkupNode[] => {
-        const result: UiAuthoredMarkupNode[] = [];
-        const inText = parent === "text" || parent === "textPath";
-        for (const node of nodes) {
-            if ("comment" in node)
-                fail(
-                    "on an SVG element has comments, which retained elements do not hold.",
-                );
-            if (node.tag === undefined) {
-                if (inText) result.push({ kind: "text", text: node.text });
-                else if (node.text.trim().length > 0)
-                    fail("on an SVG element has text outside a <text>.");
-                continue;
-            }
-            if (node.tag === "svg" || !RETAINED_SVG_TAGS.has(node.tag))
-                fail(
-                    `tag '<${node.tag}>' is outside the retained SVG shape, text and image subset.`,
-                );
-            result.push({
-                kind: "element",
-                tag: node.tag,
-                svg: true,
-                attributes: Object.entries(node.attributes ?? {}).map(
-                    ([name, value]) => ({ name, value }),
-                ),
-                children: convert(node.children ?? [], node.tag),
-            });
-        }
-        return result;
-    };
-    return convert(root.children ?? [], undefined);
-}
 
 /** What spelling an authored element tree reads of its pipeline. */
 export interface AuthoredMarkupSpelling<
