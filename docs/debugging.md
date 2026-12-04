@@ -52,7 +52,8 @@ Commands follow `npm run scene --`. `diagnose <id>` runs parity, `diff` and `dif
   1800`, `--max-frames`, `--runtime-trace`; staged bundles need `--build-directory`. iOS 16.2 WebKit has no WebGPU.
 - Fresh drivers can pass `applied-group-pose-v1` as the final `suiteBrowserModule`/`suiteBrowserModuleDigest` argument to
   apply property poses; active groups must share one manager.
-- `BBLITE_TEST_PASS` windows are visible: run Windows captures on an inactive desktop. A `platform:window` scene paces on
+- `BBLITE_TEST_PASS` windows are visible; measured runs set `SDL_WINDOW_ACTIVATE_WHEN_SHOWN=0`, so they never take focus.
+  Run Windows captures on an inactive desktop to keep them out of sight. A `platform:window` scene paces on
   the compositor clock, which stops while the session is locked: bounded runs fail after 30 s without a heartbeat.
   Capture runs have a five-minute backstop.
 
