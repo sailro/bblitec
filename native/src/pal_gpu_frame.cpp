@@ -3,7 +3,6 @@
 // activation macros, so it compiles once for every scene whose macros agree.
 #include <bblite/features/device_recovery.hpp>
 #include <bblite/features/has_audio.hpp>
-#include <bblite/features/source_profile.hpp>
 #include <bblite/features/workers.hpp>
 
 #include "pal_gpu_frame.hpp"
@@ -13,10 +12,6 @@
 #include <bblite/pal_texture_texels.hpp>
 
 #include <iostream>
-
-#if BBLITE_SOURCE_PROFILE
-#include <bblite/source_profile.hpp>
-#endif
 
 namespace bbl::pal {
 
@@ -112,13 +107,6 @@ void run_animation_frame_callbacks(Engine& engine) {
 }
 
 namespace {
-/** Restart the frame's source-profile records (bblite/source_profile.hpp). */
-void begin_profiled_frame() {
-#if BBLITE_SOURCE_PROFILE
-    profile::begin_frame();
-#endif
-}
-
 /** One scene's `_update`: its before-render callbacks, then its material-group drain. */
 void update_scene(Scene& scene, double delta_ms) {
     run_scene_before_render(scene, delta_ms);
@@ -136,7 +124,6 @@ std::optional<double> begin_animation_turn(Engine& engine, FrameClock& frame_clo
         engine.current_delta_ms = 0.0;
         return std::nullopt;
     }
-    begin_profiled_frame();
     const double delta_ms = frame_clock.advance(frame_delta_ms);
     engine.current_delta_ms = delta_ms;
     run_animation_frame_callbacks(engine);
@@ -213,13 +200,7 @@ void finish_frame(Engine& engine) {
 #if BBLITE_DEVICE_RECOVERY
     complete_device_recovery(engine);
 #endif
-#if BBLITE_SOURCE_PROFILE
-    const std::uint64_t collection_start = profile::ticks();
-#endif
     js::collect_at_frame_boundary();
-#if BBLITE_SOURCE_PROFILE
-    profile::allocation_totals.collection_ticks += profile::ticks() - collection_start;
-#endif
     if (!engine.animation_turn_conducted)
         finish_animation_turn(engine);
 }
@@ -284,9 +265,6 @@ void print_cpu_frame_profile(long frame, double total_ms, double acquire_ms, dou
     line << " encode_submit_ms=" << encode_submit_ms << " render_items=" << render_items
          << " draw_commands=" << draw_commands << '\n';
     std::fputs(line.str().c_str(), stderr);
-#if BBLITE_SOURCE_PROFILE
-    profile::report_frame(frame);
-#endif
 }
 
 void MemoryProfile::print(std::uint64_t frame, const bbl::Engine& engine, std::size_t scene_meshes,

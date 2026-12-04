@@ -24,7 +24,6 @@ import type {
     NativeExpression,
 } from "./closure-captures.js";
 import type { NativeStatement, NativeEmission } from "./native-statements.js";
-import type { NativeDeclaration } from "./native-declarations.js";
 import type {
     ParameterizedResourceLoop,
     ResourceLoop,
@@ -829,13 +828,6 @@ export interface LoweringServices {
     entryStorage(owner: ts.Node, stem: string, cppType: string): EntryStorage;
     pbrLightmapEnabled(): boolean;
     reachFeature(feature: Feature, site?: ts.Node | string): void;
-    /**
-     * The locals that open a CPU profile scope ahead of a native body, when
-     * `--source-profile` names its function; none otherwise.
-     */
-    sourceProfileScopeDeclarations(
-        declaration: ts.SignatureDeclaration,
-    ): NativeDeclaration[];
     compileSceneRegistration(scene: Value, node: ts.Node): string;
     ensureDefaultRenderTask(
         scene: Value,

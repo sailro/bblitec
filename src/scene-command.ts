@@ -315,9 +315,6 @@ function compilerArguments(scene: SceneDefinition): string[] {
         arguments_.push("--search", scene.parity.referenceSearch);
         arguments_.push("--initial-search", "");
     }
-    if (scene.deferredCapabilities !== undefined) {
-        arguments_.push("--deferred-capabilities", scene.deferredCapabilities);
-    }
     for (const condition of scene.conditions ?? [])
         arguments_.push("--condition", condition);
     if (

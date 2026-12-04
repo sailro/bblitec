@@ -54,7 +54,6 @@ export const featureSources: Record<Feature, string[]> = {
     "engine:webgpu-device": ["src/pal_sdl_gpu_webgpu_device.cpp"],
     "engine:gpu-task-timing": [],
     "engine:screenshot": [],
-    "profile:source": ["src/pal_source_profile.cpp"],
     "compute:storage-texture": [],
     "compute:texture-mipmaps": [],
     "compute:storage-buffer": [],
@@ -689,7 +688,6 @@ interface MainCppProjection {
     };
     features: readonly Feature[];
     jsDataReached: boolean;
-    deferredCapabilitiesReached?: boolean;
     windowStorageReached?: boolean;
     responseStorageReached?: boolean;
     /** Header-only web platform storage the program reaches (`bblite/<name>.hpp`). */
@@ -726,7 +724,6 @@ export type MainIncludeProjection = Pick<
     | "features"
     | "workers"
     | "jsDataReached"
-    | "deferredCapabilitiesReached"
     | "windowStorageReached"
     | "responseStorageReached"
     | "webPlatformHeaders"
@@ -951,9 +948,6 @@ export function renderMainIncludes(projection: MainIncludeProjection): string {
             : "") +
         (projection.windowStorageReached
             ? "#include <bblite/pal_window_objects.hpp>\n"
-            : "") +
-        (features.includes("profile:source")
-            ? "#include <bblite/source_profile.hpp>\n"
             : "");
     // A composite's factory is generated, so the scene calls it by a name
     // only its own generated header declares; a screen-space task's is the
@@ -1016,7 +1010,7 @@ ${(
     .join("")}\
 ${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
 ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
-${projection.deferredCapabilitiesReached ? "#include <bblite/deferred_capability.hpp>\n" : ""}#include <bblite/uncaught_error.hpp>
+#include <bblite/uncaught_error.hpp>
 #include <cmath>
 #include <exception>
 #include <iostream>${throwReached ? "\n#include <stdexcept>" : ""}

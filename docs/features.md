@@ -3,11 +3,6 @@
 Admitted source surface and its limits. Anything else refuses at generation or throws at an explicit
 runtime check. There is no JavaScript interpreter or dynamic module loader.
 
-## Deferred capabilities
-
-`--deferred-capabilities runtime-throw` (`CompileOptions.deferredCapabilities`, a registry scene's `deferredCapabilities`)
-is accepted; the compiler lowers no deferred boundary, so a missing API refuses at its site.
-
 ## Language
 
 Throws retain Error identity and string values through catches, rethrows and promise reactions.

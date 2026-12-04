@@ -14,12 +14,10 @@ export interface CompileResultParts {
     readonly source: string;
     readonly assets: CompileManifest["assets"];
     readonly assetPayloads: CompileResult["assetPayloads"];
-    readonly deferredCapabilities?: CompileManifest["deferredCapabilities"];
     readonly canvasReadyGate?: true;
     readonly engineMsaaSamples?: CompileManifest["engineMsaaSamples"];
     readonly assetDecoders?: CompileManifest["assetDecoders"];
     readonly nodeParticles?: CompileResult["nodeParticles"];
-    readonly sourceProfileScopes?: CompileResult["sourceProfileScopes"];
 }
 
 /**
@@ -50,13 +48,7 @@ export function projectCompileResult(parts: CompileResultParts): CompileResult {
         cmake,
         assetPayloads: parts.assetPayloads,
         ...(parts.nodeParticles ? { nodeParticles: parts.nodeParticles } : {}),
-        ...(parts.sourceProfileScopes
-            ? { sourceProfileScopes: parts.sourceProfileScopes }
-            : {}),
         manifest: {
-            ...(parts.deferredCapabilities
-                ? { deferredCapabilities: parts.deferredCapabilities }
-                : {}),
             source: parts.source,
             // The compiler's half of the reached-file list is the
             // program's, filled in by its caller; generation appends the

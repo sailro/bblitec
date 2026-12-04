@@ -100,8 +100,6 @@ export interface SceneDefinition {
     output: string;
     title: string;
     buildDirectory: string;
-    /** Compile registered missing APIs the source reaches as throwing boundaries (docs/features.md). */
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     /** The bundler conditions the program builds under (`babylon-lite-rh` for a right-handed twin). */
     conditions?: readonly string[];
     /**
@@ -179,9 +177,6 @@ export function registrySceneCompileOptions(
             `Scene '${scene.id}' page '${scene.page?.path}' loads '${page.entry}', not its source.`,
         );
     return {
-        ...(scene.deferredCapabilities === undefined
-            ? {}
-            : { deferredCapabilities: scene.deferredCapabilities }),
         ...(page ? hostPageCompileOptions(page) : {}),
         fileName: resolve(scene.source),
         title: scene.title,
@@ -5810,9 +5805,6 @@ const authoredInputs: readonly SceneInput[] = [
         ...labDemo("trogir-streaming"),
         sourceOrigin: "babylon-lite-application",
         title: "Babylon Lite Native - Trogir Gaussian Splat Streaming",
-        // The HUD's point-sampling toggle reaches the pin's Gaussian point
-        // splatting, which the demo catches to keep classic rendering.
-        deferredCapabilities: "runtime-throw",
         parity: {
             neutralityPartition: {
                 width: 1280,

@@ -218,9 +218,6 @@ export function compileWorkerApplication(
         features,
         sourceUnits.map(({ path }) => path),
     );
-    const sourceProfileScopes = new EmissionSet(
-        results.flatMap((result) => result.sourceProfileScopes ?? []),
-    );
     // Capture readiness belongs to the Window, even when a worker owns
     // the rendering tables selected for the combined program.
     const { canvasReadyGate, ...renderingManifest } = rendering.manifest;
@@ -235,25 +232,12 @@ export function compileWorkerApplication(
         ...(rendering.nodeParticles
             ? { nodeParticles: rendering.nodeParticles }
             : {}),
-        ...(sourceProfileScopes.size > 0
-            ? { sourceProfileScopes: [...sourceProfileScopes] }
-            : {}),
         manifest: {
             ...renderingManifest,
             ...(application.manifest.canvasReadyGate
                 ? { canvasReadyGate: true as const }
                 : {}),
             source: application.manifest.source,
-            ...(results.some(
-                (result) => result.manifest.deferredCapabilities?.length,
-            )
-                ? {
-                      deferredCapabilities: results.flatMap(
-                          (result) =>
-                              result.manifest.deferredCapabilities ?? [],
-                      ),
-                  }
-                : {}),
             ...(audioLibraryRoots.length > 0 ? { audioLibraryRoots } : {}),
             assets: [...assets.values()],
             adaptations: results.flatMap(
@@ -286,7 +270,6 @@ function renderingProduct(manifest: CompileManifest): string {
         adaptations,
         assetDecoders,
         canvasReadyGate,
-        deferredCapabilities,
         audioLibraryRoots,
         ...products
     } = manifest;
@@ -301,7 +284,6 @@ function renderingProduct(manifest: CompileManifest): string {
     void adaptations;
     void assetDecoders;
     void canvasReadyGate;
-    void deferredCapabilities;
     void audioLibraryRoots;
     return JSON.stringify(products);
 }

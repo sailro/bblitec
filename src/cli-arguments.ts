@@ -2,8 +2,6 @@
  * The compiler command line. Parsing it loads nothing of the compiler, so
  * `bblitec` reads the conditions a run builds under before starting it.
  */
-import type { CompileOptions } from "./compiler/types.js";
-
 export interface CliOptions {
     input: string;
     /** The generated tree's directory. */
@@ -23,7 +21,6 @@ export interface CliOptions {
     /** The module an HTML page's module script loads in place of its URL. */
     pageEntry?: string;
     idDiagnostics: boolean;
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     /** The bundler conditions the run builds under (`compiler-node-flags.ts`). */
     conditions: string[];
 }
@@ -47,7 +44,6 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--site-public-dir", value: "<directory>" },
     { flag: "--page-entry", value: "<module.ts>" },
     { flag: "--id-diagnostics" },
-    { flag: "--deferred-capabilities", value: "runtime-throw" },
     { flag: "--condition", value: "<name>" },
 ];
 
@@ -91,7 +87,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let sitePublicDir: string | undefined;
     let pageEntry: string | undefined;
     let idDiagnostics = false;
-    let deferredCapabilities: CompileOptions["deferredCapabilities"];
     const conditions: string[] = [];
 
     for (let index = 1; index < arguments_.length; index += 1) {
@@ -101,14 +96,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
             case "--out":
                 if (!value) usage();
                 output = value;
-                index += 1;
-                break;
-            case "--deferred-capabilities":
-                if (value !== "runtime-throw")
-                    throw new Error(
-                        "--deferred-capabilities expects runtime-throw.",
-                    );
-                deferredCapabilities = value;
                 index += 1;
                 break;
             case "--title":
@@ -206,7 +193,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         ...(siteRoot ? { siteRoot } : {}),
         ...(sitePublicDir ? { sitePublicDir } : {}),
         ...(pageEntry ? { pageEntry } : {}),
-        ...(deferredCapabilities ? { deferredCapabilities } : {}),
         conditions,
     };
 }

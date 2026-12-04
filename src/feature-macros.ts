@@ -45,7 +45,6 @@ export const featureMacros: readonly FeatureMacro[] = [
         anyOf: ["scene:node-transforms", "scene:node-hierarchy"],
     },
     { macro: "BBLITE_MESH_OPACITY", anyOf: ["mesh:opacity"] },
-    { macro: "BBLITE_SOURCE_PROFILE", anyOf: ["profile:source"] },
     { macro: "BBLITE_COMPUTE_TEXTURES", anyOf: ["compute:storage-texture"] },
     { macro: "BBLITE_COMPUTE_MIPMAPS", anyOf: ["compute:texture-mipmaps"] },
     {

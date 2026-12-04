@@ -166,8 +166,6 @@ export interface RefusalSite {
 export interface CompileOptions extends DeploymentOptions {
     /** Generation supplies resource bytes for source-derived loader feature discovery. */
     readAssetBytes?: (source: string, entryFileName: string) => Uint8Array;
-    /** Emit explicit typed runtime failures for registered missing capabilities. */
-    deferredCapabilities?: "runtime-throw";
     fileName?: string;
     hostPage?: HostPage;
     title?: string;
@@ -180,7 +178,6 @@ export interface CompileOptions extends DeploymentOptions {
 }
 
 export interface CompileManifest {
-    deferredCapabilities?: readonly import("./deferred-capabilities.js").DeferredCapabilitySite[];
     assetDecoders?: AssetDecoderConfiguration;
     source: string;
     /**
@@ -1635,8 +1632,6 @@ export interface CompileResult {
      * a reader of the tree actually wants.
      */
     nodeParticles?: CompiledNodeParticles;
-    /** The `--source-profile` names whose native bodies carry a timing scope. */
-    sourceProfileScopes?: readonly string[];
 }
 
 /** What `manifest.json` records about a node-particle program. */
@@ -3295,7 +3290,6 @@ export type Feature =
     | "engine:screenshot"
     // Per-source-function CPU scopes and allocation counters, reached only by
     // the `--source-profile` generation option (docs/debugging.md).
-    | "profile:source"
     | "compute:storage-texture"
     | "compute:texture-mipmaps"
     | "compute:binding-decl"
@@ -3718,7 +3712,6 @@ export interface ResolvedCompileOptions extends DeploymentOptions {
     readAssetBytes?: CompileOptions["readAssetBytes"];
     /** An authored page replaces the default host, including its implicit canvas. */
     hostPage?: HostPage;
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     workers?: WorkerCompilation;
     /** Reached query mutation requires native identities throughout this realm. */
     runtimeSearchParams?: boolean;
@@ -3737,5 +3730,4 @@ export interface ResolvedCompileOptions extends DeploymentOptions {
     height: number;
     search: string;
     initialSearch?: string;
-    sourceProfile?: readonly string[];
 }

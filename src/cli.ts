@@ -728,9 +728,6 @@ async function main(): Promise<void> {
     const inputPath = evaluatedEntryPath(resolve(page?.entry ?? options.input));
     const source = readFileSync(inputPath, "utf8");
     const compileOptions: CompileOptions = {
-        ...(options.deferredCapabilities
-            ? { deferredCapabilities: options.deferredCapabilities }
-            : {}),
         fileName: inputPath,
         environment: options.environment,
         ...(page ? hostPageCompileOptions(page) : {}),
