@@ -1425,6 +1425,64 @@ try {
     );
 });
 
+test("indexes a string through its code units, appends to a string in place, calls native closures directly and remembers key strings, as Node does", (t) => {
+    const source = `
+function count(text: string, mark: string): number {
+    let found = 0;
+    for (let i = 0; i < text.length; i++) if (text[i] === mark) found++;
+    return found;
+}
+function letters(n: number): string {
+    let s = "";
+    for (let i = 0; i < n; i++) {
+        s += String.fromCharCode(97 + i);
+        s += i;
+    }
+    return s;
+}
+function key(x: number, z: number): string {
+    return \`\${x},\${z}\`;
+}
+function visit(n: number, at: (i: number) => number): number {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += at(i);
+    return total;
+}
+function run(scale: number): number {
+    const at = (i: number) => i * scale;
+    return visit(4, at);
+}
+function grow(): number {
+    const queue = new Int32Array(2);
+    queue[0] = 7;
+    queue[1] = 8;
+    const bigger = new Int32Array(4);
+    bigger.set(queue, 1);
+    return bigger[1]! * 10 + bigger[2]!;
+}
+console.log(count("{a}{b}{é}", "{"), count("x".repeat(100) + "é{", "{"));
+console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "string-index.ts" });
+    assert.match(cpp, /bbl::js::StringIndex \w+_units\(/);
+    assert.match(cpp, /bbl::js::RecentStrings<2>/);
+    assert.match(cpp, /std::tuple</);
+    assert.match(cpp, /bbl::js::typed_array_set\(/);
+    assert.match(cpp, /bbl::js::concat_append\(/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/string-index", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

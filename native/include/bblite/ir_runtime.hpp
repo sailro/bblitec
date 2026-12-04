@@ -2836,6 +2836,12 @@ inline constexpr std::size_t short_text = 64;
     return Value(js::string_from_code_units(std::u16string(1, units[js::array_index(index)])));
 }
 
+/** `text[index]` of a string a function indexes through its code units (`js::StringIndex`). */
+[[nodiscard]] inline Value string_element(js::StringIndex& text, double index) {
+    const auto unit = text.at(index);
+    return unit ? Value(js::string_from_code_units(std::u16string(1, *unit))) : Value();
+}
+
 /** `String.prototype.charCodeAt`: NaN out of range. */
 [[nodiscard]] inline double string_char_code_at(const std::string& text, double index) {
     if (text.size() <= detail::short_text)
@@ -3286,6 +3292,11 @@ template <typename T>
  */
 [[nodiscard]] inline js::U8Array u8_array(const Value& value, const char* what) {
     const auto pixels = typed_array<std::uint8_t>(value, what);
+    return js::U8Array(pixels.buffer(), pixels.byte_offset(), pixels.size());
+}
+
+/** The same view of a native Uint8Array, sharing its bytes. */
+[[nodiscard]] inline js::U8Array u8_array(const js::TypedArray<std::uint8_t>& pixels, const char*) {
     return js::U8Array(pixels.buffer(), pixels.byte_offset(), pixels.size());
 }
 

@@ -929,6 +929,8 @@ class ProgramEmitter {
     private readonly statics = new Set<IrLocal>();
     /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
     private readonly withSelf = new Set<IrFunction>();
+    /** The string locals read through their code units (`findStringIndexes`). */
+    private readonly stringIndexes = new Set<IrLocal>();
     /** The inline caches of the property and method access sites. */
     private readonly caches: string[] = [];
     /** The library globals read as values, each one namespace-scope function. */
@@ -1801,13 +1803,24 @@ class ProgramEmitter {
                 expression,
                 ...(record ? { record } : {}),
                 ...(entry ? { entry } : {}),
+                // A dynamic value checked to be the typed array, or a native
+                // typed array of its elements as it is.
                 typedArray: (element, what) => {
                     const spelled = spelledValue();
-                    return spelled.held === "value"
-                        ? element === "u8"
-                            ? `bbl::ir::u8_array(${spelled.cpp}, ${stringLiteral(what)})`
-                            : `bbl::ir::typed_array<${TYPED_ARRAY_ELEMENTS[element].cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
-                        : undefined;
+                    const cpp =
+                        element === "u8"
+                            ? "std::uint8_t"
+                            : TYPED_ARRAY_ELEMENTS[element].cpp;
+                    if (
+                        spelled.held !== "value" &&
+                        typedOf(spelled.held) !== cpp
+                    )
+                        return undefined;
+                    return element === "u8"
+                        ? `bbl::ir::u8_array(${spelled.cpp}, ${stringLiteral(what)})`
+                        : spelled.held === "value"
+                          ? `bbl::ir::typed_array<${cpp}>(${spelled.cpp}, ${stringLiteral(what)})`
+                          : spelled.cpp;
                 },
                 arrayBuffer: (what) => {
                     const spelled = spelledValue();
@@ -3552,7 +3565,7 @@ class ProgramEmitter {
         if (value === undefined) return `[[maybe_unused]] ${type} ${name}{};`;
         // A value nothing reassigns, named by storage that keeps it: that
         // storage, by reference.
-        return evaluatedOnceCpp(
+        const declared = evaluatedOnceCpp(
             `[[maybe_unused]] ${type}`,
             name,
             value,
@@ -3560,13 +3573,50 @@ class ProgramEmitter {
                 type === "bbl::ir::Value" &&
                 this.unchanging.has(value),
         );
+        return this.stringIndexes.has(local)
+            ? `${declared} ${this.stringIndex(local)}`
+            : declared;
     }
 
     private functionBody(fn: IrFunction, scope: Scope): string[] {
+        this.findStringIndexes(fn);
         return [
             ...this.parameterPrologue(fn, scope),
+            ...fn.parameters.flatMap((parameter) =>
+                this.stringIndexes.has(parameter.local)
+                    ? [this.stringIndex(parameter.local)]
+                    : [],
+            ),
             ...this.bodyStatements(fn, scope),
         ];
+    }
+
+    /**
+     * The string locals a function indexes by number (`text[i]`), which
+     * nothing reassigns or captures: each reads its UTF-16 code units
+     * through a `bbl::js::StringIndex` declared with it, counted once.
+     */
+    private findStringIndexes(fn: IrFunction): void {
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "element" || expression.optional) return;
+            const object = unview(expression.object);
+            if (
+                object.kind === "local" &&
+                object.local.function === fn &&
+                !object.local.reassigned &&
+                !this.celled(object.local) &&
+                !this.globals.has(object.local) &&
+                this.localHeld(object.local) === "string" &&
+                held(this.storage.representation(expression.index)) === "number"
+            )
+                this.stringIndexes.add(object.local);
+        });
+    }
+
+    /** The `bbl::js::StringIndex` over a string local's code units (`findStringIndexes`). */
+    private stringIndex(local: IrLocal): string {
+        const name = this.localName(local);
+        return `bbl::js::StringIndex ${name}_units(${name});`;
     }
 
     /** The body's statements, then its end: running off it returns undefined, which only a dynamic result holds. */
@@ -3976,6 +4026,8 @@ class ProgramEmitter {
                 if (method) return [method];
                 if (statement.value.kind === "yield")
                     return this.yieldStatement(statement.value, scope);
+                const appended = this.stringAppend(statement.value, scope);
+                if (appended) return [appended];
                 // Its value is discarded: spelled as it is naturally held.
                 return [
                     `static_cast<void>(${this.unconverted(statement.value, scope).cpp});`,
@@ -5036,6 +5088,18 @@ class ProgramEmitter {
                     "An element read",
                     node,
                 );
+                // A string a function indexes, through its code units.
+                const indexed = unview(expression.object);
+                if (
+                    indexed.kind === "local" &&
+                    this.stringIndexes.has(indexed.local) &&
+                    held(this.storage.representation(expression.index)) ===
+                        "number"
+                )
+                    return {
+                        cpp: `bbl::ir::string_element(${this.localName(indexed.local)}_units, ${this.expression(expression.index, "number", scope)})`,
+                        held: "value",
+                    };
                 const object = this.operand(expression.object, scope);
                 const key = this.operand(expression.index, scope);
                 return this.sequenced([object, key], ([held, value]) =>
@@ -5875,6 +5939,45 @@ class ProgramEmitter {
             ),
             held: kind,
         };
+    }
+
+    /**
+     * `s += part` as a statement, `s` a string local no function writes
+     * (neither captured nor global) and `part` a string or a number that
+     * neither reads nor writes `s`: appended in place, copying nothing.
+     */
+    private stringAppend(
+        expression: IrExpression,
+        scope: Scope,
+    ): string | undefined {
+        if (
+            expression.kind !== "assign" ||
+            expression.operator !== "+" ||
+            expression.target.kind !== "local"
+        )
+            return undefined;
+        const local = expression.target.local;
+        if (
+            this.localHeld(local) !== "string" ||
+            this.celled(local) ||
+            this.globals.has(local)
+        )
+            return undefined;
+        let touches = false;
+        walker((value) => {
+            if (
+                (value.kind === "local" && value.local === local) ||
+                ((value.kind === "assign" || value.kind === "update") &&
+                    value.target.kind === "local" &&
+                    value.target.local === local)
+            )
+                touches = true;
+        }).expression(expression.value);
+        const part = held(this.storage.representation(expression.value));
+        if (touches || (part !== "string" && part !== "number"))
+            return undefined;
+        const value = this.expression(expression.value, part, scope);
+        return `bbl::js::concat_append(${this.localName(local)}, ${part === "number" ? `bbl::js::NumberPart(${value})` : value});`;
     }
 
     private update(

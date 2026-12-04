@@ -5146,7 +5146,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
     assert.match(
         cpp,
-        /bbl::set_morph_target_weights\(.*bbl::ir::typed_array<float>\(/,
+        /bbl::set_morph_target_weights\(.*l\d+_weights->ref\("weights"\)\)/,
     );
     assert.ok(manifest.features.includes("mesh:morph-targets"));
     assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
@@ -16086,7 +16086,7 @@ await startEngine(engine);
     );
     assert.match(
         cpp,
-        /bbl::create_scene_skeleton\(.*bbl::ir::typed_array<std::uint16_t>\(/,
+        /bbl::create_scene_skeleton\(l\d+_engine, bbl::ir::native_typed_of_length<std::uint16_t>\(/,
     );
     assert.match(cpp, /bbl::attach_scene_skeleton\(/);
     assert.match(cpp, /bbl::update_scene_skeleton_bone_matrices\(/);

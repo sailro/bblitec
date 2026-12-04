@@ -36,7 +36,11 @@ import {
     isHandleKind,
     SCENE_NODE_HANDLES,
 } from "../compiler/data-types/handles.js";
-import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
+import {
+    engineOperation,
+    FRAME_GRAPH_CONTEXT,
+    TYPED_ARRAY_ELEMENTS,
+} from "../engine-operations.js";
 import { engineCallName, localInitializer, unview } from "./engine.js";
 import { typedArrayElement } from "./typed-arrays.js";
 import { helperHandleRead } from "../compiler/properties.js";
@@ -2055,6 +2059,31 @@ export function analyzeStorage(
             for (const value of returns.get(fn)?.values ?? []) escape(value);
         };
         dynamicFunctions.forEach(calledDynamically);
+        // An engine operation takes a typed array of its parameter's
+        // elements (`EngineArgument` "typed-array", "pixels") as it is.
+        const engineTypedArguments = (
+            call: IrExpression & { kind: "call" },
+        ): void => {
+            const name = engineCallName(call);
+            const operation =
+                name === undefined ? undefined : engineOperation(name);
+            if (!operation) return;
+            call.arguments.forEach((argument, index) => {
+                const parameter = operation.parameters[index];
+                const element =
+                    parameter?.kind === "typed-array"
+                        ? TYPED_ARRAY_ELEMENTS[parameter.element].cpp
+                        : parameter?.kind === "pixels"
+                          ? "std::uint8_t"
+                          : undefined;
+                if (element && !argument.spread)
+                    use(
+                        argument.value,
+                        (native) =>
+                            isTypedSite(native) && native.type === element,
+                    );
+            });
+        };
         // The typed arrays copied one into the other (`target.set(source)`):
         // native together, or dynamic together.
         const typedCopies: [IrExpression, IrExpression][] = [];
@@ -2324,6 +2353,7 @@ export function analyzeStorage(
                                             use(argument.value);
                                     });
                             }
+                            engineTypedArguments(value);
                             return;
                         // A typed array copies a native number array's elements.
                         case "new-intrinsic":
