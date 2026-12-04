@@ -1496,6 +1496,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             }
             const primitive = fieldPrimitive(object.handle, name);
+            // A native integer field reads as the number it holds.
+            if (primitive === "number")
+                return { cpp: `static_cast<double>(${location})`, primitive };
             if (primitive) return { cpp: location, primitive };
             // A primitive the field may leave absent: undefined, or it.
             return fieldOptionalScalar(object.handle, name)
