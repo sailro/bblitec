@@ -13087,12 +13087,16 @@ console.log(new Grid().sum());
 `,
         { fileName: "direct-calls.ts" },
     );
-    // The method's typed body where the cache finds it, else the boxed call.
+    // The method's typed body where the cache finds it, its result as the
+    // body holds it, else the boxed call converted to it.
     assert.match(
         cpp,
-        /bbl::ir::calls_method\(object, "at", cache_\d+, &(f\d+_Grid_at)_thunk\)\) return bbl::ir::box\(\1\(object, /,
+        /bbl::ir::calls_method\(object, "at", cache_\d+, &(f\d+_Grid_at)_thunk\)\) return \1\(object, /,
     );
-    assert.match(cpp, /return bbl::ir::call_method\(object, "at", cache_\d+, /);
+    assert.match(
+        cpp,
+        /return bbl::ir::unbox<double>\(bbl::ir::call_method\(object, "at", cache_\d+, /,
+    );
     // The closure's definition, its captured receiver passed.
     assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);
     assert.doesNotMatch(cpp, /bbl::ir::call\(l\d+_read/);

@@ -228,19 +228,30 @@ public:
     explicit Value(std::string value) : storage_(std::move(value)) {}
     explicit Value(const char*) = delete;
     explicit Value(BigInt value) : storage_(std::move(value)) {}
-    explicit Value(ObjectRef value) {
-        if (!value)
-            throw std::logic_error("An object value without its object.");
-        storage_ = std::move(value);
-    }
+    explicit Value(ObjectRef value)
+        : storage_(std::in_place_type<ObjectRef>,
+                   present(std::move(value), "An object value without its object.")) {}
     explicit Value(Array<Value> value) : storage_(std::move(value)) {}
     explicit Value(Hole) : storage_(Hole{}) {}
     explicit Value(EngineObject value) : storage_(std::move(value)) {}
-    explicit Value(Function value) {
-        if (!value)
-            throw std::logic_error("A function value without its function.");
-        storage_ = std::move(value);
+    explicit Value(Function value)
+        : storage_(std::in_place_type<Function>,
+                   present(std::move(value), "A function value without its function.")) {}
+    // A primitive held without a reference count is copied without visiting
+    // the variant's alternatives: most copies are numbers.
+    Value(const Value& other) : storage_(copy_of(other.storage_)) {}
+    Value(Value&& other) noexcept : storage_(move_of(std::move(other.storage_))) {}
+    Value& operator=(const Value& other) {
+        if (this != &other)
+            storage_ = copy_of(other.storage_);
+        return *this;
     }
+    Value& operator=(Value&& other) noexcept {
+        if (this != &other)
+            storage_ = move_of(std::move(other.storage_));
+        return *this;
+    }
+    ~Value() = default;
 
     [[nodiscard]] const Storage& storage() const { return storage_; }
     template <typename T> [[nodiscard]] const T* get_if() const {
@@ -269,6 +280,31 @@ public:
     }
 
 private:
+    template <typename T> static T present(T value, const char* message) {
+        if (!value)
+            throw std::logic_error(message);
+        return value;
+    }
+    /** A copy of `held`: a primitive with no reference count built in place, another copied. */
+    static Storage copy_of(const Storage& held) {
+        if (const auto* number = std::get_if<double>(&held))
+            return Storage(std::in_place_type<double>, *number);
+        if (std::holds_alternative<Undefined>(held))
+            return Storage(std::in_place_type<Undefined>);
+        if (const auto* flag = std::get_if<bool>(&held))
+            return Storage(std::in_place_type<bool>, *flag);
+        if (std::holds_alternative<Null>(held))
+            return Storage(std::in_place_type<Null>);
+        return held;
+    }
+    static Storage move_of(Storage&& held) {
+        if (const auto* number = std::get_if<double>(&held))
+            return Storage(std::in_place_type<double>, *number);
+        if (std::holds_alternative<Undefined>(held))
+            return Storage(std::in_place_type<Undefined>);
+        return std::move(held);
+    }
+
     Storage storage_;
 };
 
@@ -3538,8 +3574,11 @@ inline Value typed_fill(const Value& typed, double value, double begin, double e
     std::visit(
         [&](auto& values) {
             const auto [first, last] = js::relative_slice_bounds(values.size(), begin, end);
+            // The value converted once, as each store would convert it.
+            const auto stored =
+                js::numeric_store_value<typename std::decay_t<decltype(values)>::value_type>(value);
             for (std::size_t index = first; index < last; ++index)
-                js::typed_array_write(values, static_cast<double>(index), value);
+                values.store(index, stored);
         },
         typed_numbers(typed, "fill"));
     return typed;

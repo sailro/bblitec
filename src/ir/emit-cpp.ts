@@ -531,6 +531,13 @@ interface SpelledPlace {
 
 const indentUnit = "    ";
 
+/** The library lookups that read their receiver and run no program code. */
+const BORROWING_LOOKUPS: ReadonlySet<string> = new Set([
+    "Map.prototype.get",
+    "Map.prototype.has",
+    "Set.prototype.has",
+]);
+
 /**
  * The library operations that read every property of their arguments (a
  * dynamic access): an engine object, whose properties are the engine's, is
@@ -4580,7 +4587,7 @@ class ProgramEmitter {
                         },
                         { cpp: value!, held: key.held },
                         node,
-                        !key.effects,
+                        !key.effects || key.constant,
                     ),
                 );
             }
@@ -4859,7 +4866,7 @@ class ProgramEmitter {
 
     /**
      * `object[index]`: an array's element directly for a number index.
-     * `stateless`: the index evaluates no write (`hasEffects`).
+     * `stateless`: the index evaluates no write (`hasEffects`, `readsNoState`).
      */
     private elementRead(
         object: Spelled,
@@ -6620,8 +6627,18 @@ class ProgramEmitter {
         const boxed = operands.map((operand) =>
             this.convert(operand.cpp, operand.held, "value", node),
         );
+        const fast = `${fn}(${["object", ...values].join(", ")})`;
+        const slow = `bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${boxed.join(", ")}})`;
+        const receiverCpp = `bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key})`;
+        // The method's result held as its body holds it: an override's,
+        // which the boxed call returns, is converted, checked, to it.
+        if (result !== "value")
+            return {
+                cpp: `[&](const bbl::ir::Value& object) -> ${this.heldType(result)} { if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)) return ${fast}; return ${this.convert(slow, "value", result, node)}; }(${receiverCpp})`,
+                held: result,
+            };
         return {
-            cpp: `[&](const bbl::ir::Value& object) -> bbl::ir::Value { if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)) return ${this.convert(`${fn}(${["object", ...values].join(", ")})`, result, "value", node)}; return bbl::ir::call_method(object, ${key}, ${cache}, bbl::js::Array<bbl::ir::Value>{${boxed.join(", ")}}); }(bbl::ir::checked_receiver(${this.boxed(receiver, node)}, ${key}))`,
+            cpp: `[&](const bbl::ir::Value& object) -> bbl::ir::Value { if (bbl::ir::calls_method(object, ${key}, ${cache}, &${fn}_thunk)) return ${fast}; return ${slow}; }(${receiverCpp})`,
             held: "value",
         };
     }
@@ -7566,12 +7583,24 @@ class ProgramEmitter {
             receiver ? [receiver, ...operands] : operands,
             (values) => {
                 const offset = receiver ? 1 : 0;
+                // A lookup that runs no program code reads a receiver read in
+                // place, its arguments writing nothing.
+                const borrowed =
+                    receiver?.borrowed !== undefined &&
+                    values[0] === receiver.cpp &&
+                    BORROWING_LOOKUPS.has(name) &&
+                    operands.every((operand) => !operand.effects)
+                        ? { borrowed: receiver.borrowed }
+                        : {};
                 return speller(
                     {
                         name,
                         construct: ts.isNewExpression(node),
                         receiver: receiver
-                            ? intrinsic(receiver, values[0]!, undefined)
+                            ? {
+                                  ...intrinsic(receiver, values[0]!, undefined),
+                                  ...borrowed,
+                              }
                             : undefined,
                         arguments: operands.map((operand, index) =>
                             intrinsic(

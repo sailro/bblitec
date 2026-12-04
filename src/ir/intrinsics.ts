@@ -162,6 +162,8 @@ export type IntrinsicConstant =
 export interface IntrinsicOperand {
     readonly cpp: string;
     readonly held: Held;
+    /** A receiver read the call reads in place (`Spelled.borrowed`). */
+    readonly borrowed?: string;
     readonly spread: boolean;
     /** Its value where it is a constant. */
     readonly constant: { readonly value: IntrinsicConstant } | undefined;
@@ -338,7 +340,9 @@ function receiver(
     const operand =
         call.receiver ??
         spelling.refuse(`${call.name} is called without its receiver.`);
-    return spelling.convert(operand, held);
+    return held === "value" && operand.borrowed !== undefined
+        ? operand.borrowed
+        : spelling.convert(operand, held);
 }
 
 function mathRows(): [string, Speller][] {
