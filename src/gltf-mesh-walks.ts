@@ -53,7 +53,7 @@ function indices(value: unknown, limit: number): number[] {
 }
 
 /** Keep native document-order mesh storage and observe source traversal separately. */
-export async function gltfMeshWalks(
+async function gltfMeshWalks(
     document: JsonObject,
     walks: readonly CompiledMeshWalk[],
 ): Promise<number[][]> {

@@ -1461,7 +1461,7 @@ export function writeSiteOf(expression: ts.Expression): WriteSite | undefined {
  * or an operand it yields ({@link yieldedOperands}). A value computed from
  * an identifier (a call's result) holds none of them.
  */
-export function heldIdentifiers(
+function heldIdentifiers(
     expression: ts.Expression,
     unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
 ): readonly ts.Identifier[] {
@@ -2798,34 +2798,6 @@ export function isModuleScopeFunction(declaration: ts.Node): boolean {
         ts.isVariableStatement(binding.parent.parent) &&
         ts.isSourceFile(binding.parent.parent.parent)
     );
-}
-
-/**
- * The synchronous, non-generator source function a declaration names: a
- * function declaration, or a `const` bound to a function literal.
- */
-export function localSyncFunction(
-    declaration: ts.Declaration | undefined,
-):
-    | ts.FunctionDeclaration
-    | ts.ArrowFunction
-    | ts.FunctionExpression
-    | undefined {
-    if (!declaration || declaration.getSourceFile().isDeclarationFile)
-        return undefined;
-    const fn = ts.isVariableDeclaration(declaration)
-        ? variableKind(declaration) === "const"
-            ? functionOfDeclaration(declaration)
-            : undefined
-        : declaration;
-    return fn &&
-        (ts.isFunctionDeclaration(fn) ||
-            ts.isArrowFunction(fn) ||
-            ts.isFunctionExpression(fn)) &&
-        fn.body !== undefined &&
-        functionKind(fn) === "plain"
-        ? fn
-        : undefined;
 }
 
 /**

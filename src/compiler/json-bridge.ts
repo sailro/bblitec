@@ -1,4 +1,3 @@
-import { isUndefinedDataType } from "./data-types.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { authoredErrorValue } from "./error-values.js";
 import { NativeRecordStorageRequired } from "./native-record-storage.js";
@@ -16,13 +15,11 @@ import { NativeRecordStorageRequired } from "./native-record-storage.js";
 // `JSON.parse` and by reads that descend into one, and it converts at a
 // sink (a number, a string, a condition) exactly where JavaScript coerces.
 import ts from "typescript";
-import { undefinedValue, absenceOfNull } from "./values/model.js";
-import { argumentAt, accessKey } from "./syntax.js";
-import { functionUsesDynamicThis } from "./user-functions.js";
-import { calledSignature, isNullishLiteral, namedMember } from "./symbols.js";
+import { absenceOfNull } from "./values/model.js";
+import { accessKey } from "./syntax.js";
+import { calledSignature } from "./symbols.js";
 import {
     absenceKind,
-    admitsUndefined,
     holdsOnly,
     isVoid,
     PRIMITIVE_KINDS,
@@ -84,20 +81,6 @@ export function isJsonValue(value: Value | undefined): value is Value & {
 
 function jsonValue(cpp: string): Value {
     return { kind: "data", cpp, dataType: jsonType };
-}
-
-/** Actual dynamic fields survive a surrounding record or tuple annotation. */
-function containsJsonValue(value: Value, seen = new Set<Value>()): boolean {
-    if (isJsonValue(value)) return true;
-    if (seen.has(value)) return false;
-    seen.add(value);
-    const children =
-        value.kind === "record"
-            ? Object.values(value.recordProperties ?? {})
-            : value.kind === "tuple"
-              ? (value.tupleElements ?? [])
-              : [];
-    return children.some((child) => containsJsonValue(child, seen));
 }
 
 /** Property keys use JavaScript string conversion, including numeric object keys. */
@@ -222,150 +205,6 @@ export function compileJsonElementRead(
 }
 
 /**
- * `JSON` resolved to the global object rather than to something a scene
- * bound itself.
- */
-function isJsonGlobal(
-    context: JsonBridgeContext,
-    expression: ts.Expression,
-): boolean {
-    return context.libraryGlobal(expression) === "JSON";
-}
-
-/**
- * `JSON.stringify(value)` and `JSON.stringify(value, null, n)`.
- *
- * The replacer is the reached subset: `null` and `undefined` are the two
- * spellings of "no replacer", and a function or an allow-list would change
- * what the document holds, so it refuses instead of ignoring one.
- */
-function compileStringify(
-    context: JsonBridgeContext,
-    call: ts.CallExpression,
-): Value {
-    context.expectArgumentCount(call, 1, 3);
-    const replacer = call.arguments[1];
-    if (replacer !== undefined) {
-        if (!isNullishLiteral(context.checker, context.unwrap(replacer))) {
-            context.fail(
-                replacer,
-                "JSON.stringify lowers with no replacer; a replacer " +
-                    "function or key list decides the document's shape at " +
-                    "run time and is not reached.",
-            );
-        }
-    }
-    let indent = 0;
-    const spacing = call.arguments[2];
-    if (spacing !== undefined) {
-        const compiled = context.compileValue(context.unwrap(spacing));
-        const staticNumber = compiled.staticNumber;
-        if (
-            staticNumber === undefined ||
-            !Number.isInteger(staticNumber) ||
-            staticNumber < 0
-        ) {
-            context.fail(
-                spacing,
-                "JSON.stringify indentation must be a generation-known " +
-                    "non-negative whole number; the emitted document's " +
-                    "shape is decided when it is written.",
-            );
-        }
-        // The specification clamps the indent at ten spaces.
-        indent = Math.min(staticNumber, 10);
-    }
-    const argument = argumentAt(call, 0);
-    const represented = context.compileValue(argument);
-    if (isUndefinedDataType(represented.dataType)) {
-        context.emitDiscardedValue(represented);
-        return undefinedValue();
-    }
-    const dataType = containsJsonValue(represented)
-        ? jsonType
-        : (represented.dataType ??
-          context.dataLowerer.dataTypeAt(argument) ??
-          (represented.kind === "record" || represented.kind === "tuple"
-              ? jsonType
-              : undefined));
-    if (!dataType) {
-        context.fail(
-            argument,
-            "JSON.stringify serializes a plain-data value; this argument " +
-                "has no data type in the model.",
-        );
-    }
-    context.reachJson();
-    context.reachJsData();
-    context.dataTypes.markJsonSerialized(dataType, argument);
-    const value = context.dataLowerer.compileKnownValueForSink(
-        represented,
-        dataType,
-        argument,
-    );
-    // A document value the program types as possibly undefined, `any` or
-    // `unknown` included, serializes to `undefined` where it is
-    // (`bbl::js::json_stringify_value`).
-    if (
-        isJsonValue(represented) &&
-        admitsUndefined(context.checker.getTypeAtLocation(argument))
-    )
-        return jsonValue(
-            indent > 0
-                ? `bbl::js::json_stringify_value(${value}, ${indent})`
-                : `bbl::js::json_stringify_value(${value})`,
-        );
-    // A closed Record is written by its own helper, keys in its union's order.
-    const writer = indent > 0 ? `writer(${indent})` : "writer";
-    return {
-        kind: "data",
-        cpp:
-            dataType.kind === "enummap"
-                ? `[](const auto& record) { bbl::js::JsonWriter ${writer}; ${context.dataTypes.jsonWriteCpp(dataType, "record")} return writer.take(); }(${value})`
-                : indent > 0
-                  ? `bbl::js::json_stringify(${value}, ${indent})`
-                  : `bbl::js::json_stringify(${value})`,
-        dataType: { kind: "string" },
-    };
-}
-
-/**
- * `JSON.parse(text, reviver?)`: the parser owns the grammar and throws on a
- * bad one. A reviver runs over the parsed document, children before their
- * holder (`bbl::js::json_parse_revived`); its `this` (the holder) and the
- * source-text context argument are not represented.
- */
-function compileParse(
-    context: JsonBridgeContext,
-    call: ts.CallExpression,
-): Value {
-    context.expectArgumentCount(call, 1, 2);
-    context.reachJson();
-    context.reachJsData();
-    const text = context.dataLowerer.compileForSink(argumentAt(call, 0), {
-        kind: "string",
-    });
-    const reviverNode = call.arguments[1];
-    if (reviverNode === undefined)
-        return jsonValue(`bbl::js::json_parse(${text})`);
-    const reviver = context.unwrap(reviverNode);
-    if (
-        (ts.isArrowFunction(reviver) || ts.isFunctionExpression(reviver)) &&
-        (reviver.parameters.length > 2 || functionUsesDynamicThis(reviver))
-    )
-        context.fail(
-            reviverNode,
-            "A JSON.parse reviver reading its holder (`this`) or the source-text context is not lowered.",
-        );
-    const callback = context.dataLowerer.compileForSink(reviverNode, {
-        kind: "function",
-        parameters: [{ kind: "string" }, jsonType],
-        result: jsonType,
-    });
-    return jsonValue(`bbl::js::json_parse_revived(${text}, ${callback})`);
-}
-
-/**
  * `value.member(...args)` on a dynamic value whose declared type is a record
  * holding `member` as a function: the function the document holds, called
  * with that declared signature (`bbl::js::json_call`, which throws as
@@ -481,31 +320,6 @@ export function compileJsonMemberCall(
     );
 }
 
-/** The two `JSON` methods, recognized by the global they are read from. */
-export function compileJsonCall(
-    context: JsonBridgeContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    const callee = namedMember(
-        context.checker,
-        context.unwrap(call.expression),
-    );
-    if (!callee || !isJsonGlobal(context, context.unwrap(callee.expression))) {
-        return undefined;
-    }
-    if (callee.name === "stringify") {
-        return compileStringify(context, call);
-    }
-    if (callee.name === "parse") {
-        return compileParse(context, call);
-    }
-    context.fail(
-        callee.key,
-        `JSON.${callee.name} is not lowered; the bridge implements ` +
-            "stringify and parse.",
-    );
-}
-
 function representedReadType(
     context: Pick<JsonBridgeContext, "unwrap" | "bindings" | "dataTypes">,
     expression: ts.Expression,
@@ -587,73 +401,6 @@ export function hasDynamicObjectSpread(
             context.dataTypes.fromTsType(type, source)?.kind === "json"
         );
     });
-}
-
-/**
- * The value a chain rooted in a parsed document produces, or `undefined`
- * when the expression is not one.
- *
- * Only descent is handled here, because descent is what has no static type
- * to consult: `file.parts[0].s` is three reads over a document whose shape
- * the source has not proven yet. Everything the chain reaches is another
- * dynamic value, including an object's own `length` property, except a
- * record that stays native (`documentMemberRead`).
- */
-export function compileJsonRead(
-    context: JsonBridgeContext,
-    expression: ts.Expression,
-): Value | undefined {
-    const unwrapped = context.unwrap(expression);
-    if (ts.isIdentifier(unwrapped)) {
-        const bound = context.bindings.lookupOptional(unwrapped);
-        return isJsonValue(bound) ? bound : undefined;
-    }
-    // A private name is no property of a document: the read asserts the
-    // instance the document holds first.
-    if (
-        ts.isPropertyAccessExpression(unwrapped) &&
-        !ts.isPrivateIdentifier(unwrapped.name)
-    ) {
-        const owner = compileJsonRead(context, unwrapped.expression);
-        if (!isJsonValue(owner)) {
-            return undefined;
-        }
-        if (context.classLowerer.errorView(owner, unwrapped.expression))
-            return undefined;
-        const read = (selected: Value): Value =>
-            jsonValue(
-                `${selected.cpp}.read_property(${context.cppString(unwrapped.name.text)})`,
-            );
-        return ts.isOptionalChain(unwrapped)
-            ? context.dataLowerer.optionalAccess(owner, unwrapped, read)
-            : (context.dataLowerer.packagedPrimitive(unwrapped) ??
-                  context.dataLowerer.documentMemberRead(
-                      read(owner),
-                      unwrapped,
-                  ));
-    }
-    if (ts.isElementAccessExpression(unwrapped)) {
-        const owner = compileJsonRead(context, unwrapped.expression);
-        if (!isJsonValue(owner)) {
-            return undefined;
-        }
-        if (context.classLowerer.errorView(owner, unwrapped.expression))
-            return undefined;
-        const read = (selected: Value): Value =>
-            compileJsonElementRead(
-                context,
-                selected,
-                unwrapped.argumentExpression,
-            );
-        return ts.isOptionalChain(unwrapped)
-            ? context.dataLowerer.optionalAccess(owner, unwrapped, read)
-            : context.dataLowerer.documentMemberRead(read(owner), unwrapped);
-    }
-    if (ts.isCallExpression(unwrapped)) {
-        const parsed = compileJsonCall(context, unwrapped);
-        return isJsonValue(parsed) ? parsed : undefined;
-    }
-    return undefined;
 }
 
 /**
@@ -746,19 +493,4 @@ export function compileJsonStrictComparison(
         return `${documentCpp}.strict_equals(${retained})`;
     }
     return undefined;
-}
-
-/**
- * `typeof document`, which is the operator over a value whose type is only
- * known at run time -- exactly the case the operator exists for.
- */
-export function compileJsonTypeOf(value: Value): Value | undefined {
-    if (!isJsonValue(value)) {
-        return undefined;
-    }
-    return {
-        kind: "data",
-        cpp: `${value.cpp}.type_of()`,
-        dataType: { kind: "string" },
-    };
 }

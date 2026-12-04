@@ -48,7 +48,7 @@ import {
     hasDeclareModifier,
     isDeclaredInside,
 } from "./syntax.js";
-import { typeCanCarryReference, unionMembers } from "./type-facts.js";
+import { typeCanCarryReference } from "./type-facts.js";
 import { writesThroughTrackedRoot } from "./user-functions.js";
 import { writtenOnlyInDeadFunctions } from "./string-domain.js";
 import { pinnedModuleBinding } from "../lowering/pinned-shader-builders.js";
@@ -61,7 +61,7 @@ import { GenerationBlob } from "./generation-blob.js";
 import { isStaticMember } from "./class-members.js";
 
 /** A value generation hands the function or binds to a name it closes over. */
-export type ExecutedScalar = string | number | boolean;
+type ExecutedScalar = string | number | boolean;
 
 /** Fresh literal data passed into the closed generation realm. */
 export type ExecutedArgument =
@@ -231,7 +231,7 @@ export interface ExecutedResult {
  * or call's value (no arguments), with the realm's own JSON parser.
  * `label` names the target in refusals.
  */
-export function runApplicationFunction(
+function runApplicationFunction(
     context: ExecutedFunctionContext,
     target: ExecutedTarget,
     args: readonly (ExecutedArgument | undefined)[],
@@ -1344,27 +1344,6 @@ function opaqueValue(name: string): unknown {
         setPrototypeOf: () => refuse("changes"),
         apply: () => opaqueValue(`${name}()`),
         construct: () => opaqueValue(`new ${name}`) as object,
-    });
-}
-
-/**
- * Whether every value a name's type admits is an object the engine or the
- * host platform declares (a context, a mesh, a canvas): what a model run
- * holds opaque.
- */
-export function holdsEngineValue(
-    checker: ts.TypeChecker,
-    identifier: ts.Identifier,
-): boolean {
-    const type = checker.getNonNullableType(
-        checker.getTypeAtLocation(identifier),
-    );
-    const members = unionMembers(type);
-    return members.every((member) => {
-        const declaration = (member.aliasSymbol ?? member.getSymbol())
-            ?.declarations?.[0];
-        const origin = declaration && declarationOrigin(declaration);
-        return origin === "babylon" || origin === "dom" || origin === "webgpu";
     });
 }
 

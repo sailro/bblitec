@@ -7,7 +7,7 @@ import {
     listenerOptions,
     signalListener,
 } from "./dom-listeners.js";
-import { authoredErrorBase, errorValue } from "./error-values.js";
+import { authoredErrorBase } from "./error-values.js";
 import type { LoweringServices } from "./lowering-services.js";
 import type { Value } from "./types.js";
 import { libraryName, namedMember } from "./symbols.js";
@@ -20,89 +20,6 @@ import { callableParameterCount } from "./type-facts.js";
  */
 
 const ABORT_SIGNAL = { kind: "abort-signal" } as const;
-const ABORT_CONTROLLER = { kind: "abort-controller" } as const;
-
-/** `new AbortController()` and `new DOMException(message?, name?)`. */
-export function compileAbortNew(
-    lowerer: DataLowerer,
-    node: ts.NewExpression,
-): Value | undefined {
-    const context = lowerer.context;
-    const name = context.libraryGlobal(node.expression);
-    const arguments_ = node.arguments ?? [];
-    if (name === "AbortController") {
-        if (arguments_.length !== 0)
-            return context.fail(
-                node,
-                "new AbortController takes no arguments.",
-            );
-        context.reachJsData();
-        return {
-            ...lowerer.leafValue(
-                "bbl::js::AbortController::create()",
-                ABORT_CONTROLLER,
-            ),
-            impure: true,
-        };
-    }
-    if (name === "AbortSignal")
-        return context.fail(node, "AbortSignal has no public constructor.");
-    if (name !== "DOMException") return undefined;
-    if (arguments_.length > 2)
-        return context.fail(
-            node,
-            "new DOMException takes a message and a name.",
-        );
-    context.reachJsData();
-    // Each argument converts to a string in order, then the exception is built.
-    const [message, errorName] = [0, 1].map((index) => {
-        const argument = arguments_[index];
-        const fallback = index === 0 ? "" : "Error";
-        if (!argument)
-            return {
-                kind: "string" as const,
-                cpp: context.cppString(fallback),
-                staticString: fallback,
-            };
-        const value = context.compileValue(argument);
-        if (absenceOf(value) === "undefined") {
-            context.emitDiscardedValue(value);
-            return {
-                kind: "string" as const,
-                cpp: context.cppString(fallback),
-                staticString: fallback,
-            };
-        }
-        const cpp = context.allocateTemporaryCppName("dom_exception_text");
-        context.emit({
-            kind: "declaration",
-            type: "const std::string",
-            name: cpp,
-            initializer: lowerer.compileKnownValueForSink(
-                value,
-                { kind: "string" },
-                argument,
-            ),
-        });
-        return { kind: "string" as const, cpp };
-    }) as [Value, Value];
-    const base = lowerer.leafValue(
-        `bbl::js::Error(bbl::js::dom_exception_error(${message.cpp}, ${errorName.cpp}))`,
-        { kind: "error" },
-    );
-    if (base.kind !== "data") return base;
-    return {
-        ...errorValue(
-            message,
-            errorName.staticString ?? "",
-            context.cppString,
-            {
-                ...base,
-            },
-        ),
-        impure: true,
-    };
-}
 
 /**
  * `instanceof DOMException`: only the DOMException constructor and platform

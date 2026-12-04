@@ -8,12 +8,7 @@ import {
     type TypedArrayKind,
 } from "../data-types.js";
 import { convertsToSceneNode } from "../data-types/handles.js";
-import {
-    isStringValue,
-    representedStorage,
-    withNativeMetadata,
-    type Value,
-} from "../types.js";
+import { isStringValue, representedStorage, type Value } from "../types.js";
 
 import { isJsonValue } from "../json-bridge.js";
 import { pickedMeshHandle } from "../properties.js";
@@ -143,7 +138,7 @@ function memberGetterReceiver(
  * `renderTargetColorViewTexture` reads as a render target's colour view,
  * which a conditional selects as stored Texture2D.
  */
-export function statesViewGetter(value: Value): boolean {
+function statesViewGetter(value: Value): boolean {
     return value.kind === "record" && value.recordGetters?.view !== undefined;
 }
 
@@ -357,7 +352,7 @@ function renderTargetColorSnapshotTexture(
  * (`renderTargetColorViewTexture`) or once
  * (`renderTargetColorSnapshotTexture`). Undefined for any other value.
  */
-export function texture2DFromRecord(
+function texture2DFromRecord(
     context: Texture2DRecordServices,
     value: Value,
     node: ts.Node,
@@ -367,63 +362,6 @@ export function texture2DFromRecord(
         renderTargetColorViewTexture(context, value, node) ??
         renderTargetColorSnapshotTexture(context, value, node)
     );
-}
-
-/** A singleton cloned-root container shares the clone's mesh-only asset record. */
-export function projectAssetContainer(
-    context: Pick<LoweringServices, "requireEngine" | "dataLowerer">,
-    value: Value,
-    node: ts.Node,
-): Value | undefined {
-    if (value.kind === "asset") return value;
-    if (value.kind !== "record") return undefined;
-    const properties = value.recordProperties ?? {};
-    const entities = properties.entities;
-    const root =
-        Object.keys(properties).length === 1 &&
-        entities?.kind === "tuple" &&
-        entities.tupleElements?.length === 1
-            ? entities.tupleElements[0]
-            : undefined;
-    if (root?.kind === "asset-root" && root.assetRootClone)
-        return { ...root, kind: "asset" };
-    if (root?.kind === "scene-node" && root.sceneNodeClone) {
-        const projected: Value = {
-            kind: "asset",
-            cpp: `bbl::cloned_asset_container(${root.cpp})`,
-            engineCpp: context.requireEngine(root, node),
-            assetKind: "gltf",
-            assetRootClone: true,
-            assetRootState: { reparented: false },
-            ...(root.nativeCaptures
-                ? { nativeCaptures: root.nativeCaptures }
-                : {}),
-            ...(root.nativeCompanionCaptures?.engineCpp
-                ? {
-                      nativeCompanionCaptures: {
-                          engineCpp: root.nativeCompanionCaptures.engineCpp,
-                      },
-                  }
-                : {}),
-        };
-        const storage: DataType<"handle"> = {
-            kind: "handle",
-            handle: "asset",
-            ownedEngine: true,
-        };
-        return withNativeMetadata(
-            context.dataLowerer.leafValue(
-                context.dataLowerer.compileKnownValueForSink(
-                    projected,
-                    storage,
-                    node,
-                ),
-                storage,
-            ),
-            projected,
-        );
-    }
-    return undefined;
 }
 
 function expressionHandle(

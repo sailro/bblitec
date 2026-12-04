@@ -207,7 +207,7 @@ export function typedArrayStoreExpression(
  * The shortest `float` literal that a C++ compiler reads back as exactly
  * the float32 `value`, or undefined where no finite float names it.
  */
-export function float32TableLiteral(value: number): string | undefined {
+function float32TableLiteral(value: number): string | undefined {
     return Number.isFinite(Math.fround(value))
         ? float32Literal(value)
         : undefined;

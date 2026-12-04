@@ -71,13 +71,6 @@ export class EmissionMutationObserver {
     }
 }
 
-export function emissionMutationVersion(value: object): number {
-    const target = emissionTarget(value);
-    let version = mutationVersions.get(target);
-    if (version === undefined) mutationVersions.set(target, (version = 0));
-    return version;
-}
-
 function changed(value: object): void {
     const version = mutationVersions.get(value);
     if (version !== undefined) mutationVersions.set(value, version + 1);
@@ -103,10 +96,6 @@ const statistics: EmissionTransactionStatistics = {
     journaledSlots: 0,
     restoredContainers: 0,
 };
-
-export function emissionTransactionStatistics(): EmissionTransactionStatistics {
-    return { ...statistics };
-}
 
 /** A container that wrote in a transaction and settles with it. */
 interface Participant {

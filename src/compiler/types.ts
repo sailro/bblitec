@@ -182,13 +182,6 @@ export interface RefusalSite {
 export interface CompileOptions extends DeploymentOptions {
     /** Generation supplies resource bytes for source-derived loader feature discovery. */
     readAssetBytes?: (source: string, entryFileName: string) => Uint8Array;
-    /** Told one line per lowering attempt a replay ends: a long compile says how it goes. */
-    compileProgress?: (line: string) => void;
-    /**
-     * Before strict lowering, converge storage in at most `passes` survey
-     * passes of the entry's own lowering (`lowerSourceApplication`).
-     */
-    convergeStorage?: { readonly passes: number };
     /** Emit explicit typed runtime failures for registered missing capabilities. */
     deferredCapabilities?: "runtime-throw";
     fileName?: string;
@@ -200,8 +193,6 @@ export interface CompileOptions extends DeploymentOptions {
     search?: string;
     /** Initial query for a runtime Window; defaults to the generation query. */
     initialSearch?: string;
-    /** Source functions whose native bodies open a CPU profile scope (`--source-profile`). */
-    sourceProfile?: readonly string[];
 }
 
 export interface CompileManifest {

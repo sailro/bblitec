@@ -28,11 +28,6 @@ import { apiCoverageReport, apiReportHtml } from "./api-report.js";
 import { scenes } from "./scene-registry.js";
 import { listFiles, writeJsonRecord } from "./tooling/records.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
-import {
-    apiBaselineCurrent,
-    readApiBaseline,
-    runApiBaseline,
-} from "./api-baseline.js";
 import { inspectApiBindings } from "./api-bindings.js";
 
 /** The parser and the help line read one table. */
@@ -241,20 +236,12 @@ async function writeApiReport(request: ApiReportRequest): Promise<void> {
     const receiptPath = join(coverage, "evidence.json");
     const inputs = apiEvidenceInputs(root, snapshot);
     let receipt = readApiReceipt(receiptPath);
-    const baselinePath = join(coverage, "baseline.json");
-    let collected = readApiBaseline(baselinePath);
     if (request.run) {
         const stale = staleApiCases(cases, snapshot);
         if (stale.length)
             throw new Error(
                 `Review changed declarations before running evidence: ${stale.join(", ")}`,
             );
-        collected = await runApiBaseline(root, coverage, inputs, snapshot);
-        if (apiEvidenceInputs(root, snapshot) !== inputs)
-            throw new Error(
-                "API baseline inputs changed while collecting coverage.",
-            );
-        writeJsonRecord(baselinePath, collected);
         console.log(`Running ${cases.length} scoped API evidence cases.`);
         receipt = await runApiCases(root, cases, inputs);
         if (apiEvidenceInputs(root, snapshot) !== inputs)
@@ -268,12 +255,7 @@ async function writeApiReport(request: ApiReportRequest): Promise<void> {
             ? repositoryUsage(root, surface)
             : projectUsage(entry, surface);
     const assessed = assessApiCases(cases, snapshot, receipt, inputs);
-    const currentBaseline = apiBaselineCurrent(collected, inputs, root)
-        ? collected
-        : undefined;
-    console.log(
-        "Inspecting exported function routes through the intrinsic registry.",
-    );
+    console.log("Inspecting exported function routes: the engine operations.");
     const bindings = inspectApiBindings(
         snapshot,
         entry === undefined
@@ -285,7 +267,6 @@ async function writeApiReport(request: ApiReportRequest): Promise<void> {
         usage,
         assessed,
         request.filter,
-        currentBaseline,
         bindings,
         entry !== undefined,
     );
@@ -297,7 +278,6 @@ async function writeApiReport(request: ApiReportRequest): Promise<void> {
                 total: report.total,
                 counts: report.counts,
                 adapters: report.adapters,
-                automatic: report.automatic,
                 exerciseMetrics: report.metrics,
                 readiness: report.readiness,
                 cases: assessed.map((entry) => ({

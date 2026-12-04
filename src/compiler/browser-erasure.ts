@@ -132,14 +132,14 @@ import { constObjectLiteral } from "./fresh-records.js";
  * scene's own local `parseFloat`, or its own `Number`, still lowers as
  * itself.
  */
-export function isParseFloatCallee(
+function isParseFloatCallee(
     callee: ts.Expression,
     context: Pick<LoweringServices, "libraryGlobal" | "checker">,
 ): boolean {
     return isNumberParserCallee(callee, context, "parseFloat");
 }
 
-export function isNumberParserCallee(
+function isNumberParserCallee(
     callee: ts.Expression,
     context: Pick<LoweringServices, "libraryGlobal" | "checker">,
     method: "parseFloat" | "parseInt",
@@ -632,7 +632,7 @@ function nativeNavigatorProperties(): Record<string, Value> {
 }
 
 /** Native environment properties can travel through an aliased host object. */
-export function browserEnvironmentValue(
+function browserEnvironmentValue(
     context: BrowserGlobalContext & Pick<LoweringServices, "options">,
     expression: ts.Expression,
 ): Value | undefined {

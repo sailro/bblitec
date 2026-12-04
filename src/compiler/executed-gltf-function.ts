@@ -21,18 +21,11 @@
 import ts from "typescript";
 import { GLB_MAGIC } from "../gltf-document.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
-import { EmissionWeakMap } from "./emission-transaction.js";
 import { generationBlobBytes } from "./generation-blob.js";
-import {
-    compileGeneratedGltfLoad,
-    type AssetIntrinsicContext,
-} from "./intrinsics/asset.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { declaredSymbol, libraryGlobal } from "./symbols.js";
 import { isValueReference, unwrapExpression } from "./syntax.js";
 import { finalReturn } from "./loop-control.js";
-import type { Value } from "./types.js";
-import { tryResolveFunctionDeclaration } from "./user-functions.js";
 
 export interface GltfProducerShape {
     declaration: ts.FunctionDeclaration;
@@ -46,11 +39,6 @@ export type GltfProducerContext = Pick<
     LoweringServices,
     "checker" | "symbols" | "fail"
 >;
-
-type ExecutedGltfCallContext = AssetIntrinsicContext &
-    Pick<LoweringServices, "runGenerationFunction">;
-
-const shapes = new EmissionWeakMap<ts.Node, GltfProducerShape | null>();
 
 function unwrapped(expression: ts.Expression): ts.Expression {
     return unwrapExpression(expression, { await: true });
@@ -139,39 +127,6 @@ export function gltfProducerShape(
         { types: "skip" },
     );
     return { declaration, name, engine };
-}
-
-/**
- * Lower a call of a glTF producer as the load of the document it builds.
- * Undefined when the callee is no producer, so ordinary inlining owns it.
- */
-export function compileExecutedGltfFunctionCall(
-    context: ExecutedGltfCallContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    const declaration = tryResolveFunctionDeclaration(context.checker, callee);
-    if (!declaration) return undefined;
-    let shape = shapes.get(declaration);
-    if (shape === undefined) {
-        shape = gltfProducerShape(context, declaration) ?? null;
-        shapes.set(declaration, shape);
-    }
-    if (!shape) return undefined;
-    const engineArgument = call.arguments[shape.engine];
-    if (!engineArgument || call.arguments.length !== 1)
-        context.fail(call, gltfProducerCallRefusal(shape));
-    const engine = context.compileValue(engineArgument);
-    context.expectKind(engine, "engine", engineArgument);
-    const document = producedGltfDocument(shape, call, context.fail, (label) =>
-        context.runGenerationFunction(
-            shape.declaration,
-            [null],
-            label,
-            gltfProducerStandIn,
-        ),
-    );
-    return compileGeneratedGltfLoad(context, call, engine, document);
 }
 
 /** Why a producer's call other than of the engine alone is not lowered. */

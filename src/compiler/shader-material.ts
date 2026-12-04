@@ -53,7 +53,6 @@ import {
     shaderOptionFacts,
     sourceTextFact,
     type RecordFacts,
-    type ShaderCreationLedger,
 } from "./shader-derivations.js";
 
 /** A shader material's depth comparison, which its pipeline reads at generation. */
@@ -1095,30 +1094,6 @@ function reachShaderProgram(
         name,
         id: context.sceneManifest.reachedShaderPrograms.length - 1,
     };
-}
-
-/**
- * Registers a program a previous compile attempt's `createShaderMaterial`
- * created, with the options it read: a run-time variant split compiled
- * before the creation reads them (`ShaderCreationLedger`).
- */
-export function reachLedgerProgram(
-    context: Pick<ShaderMaterialContext, "sceneManifest">,
-    entry: ShaderCreationLedger[number],
-): string {
-    const { name } = reachShaderProgram(context, entry.program);
-    if (entry.sideTables)
-        context.sceneManifest.shaderDerivations.seedSideTables(
-            name,
-            entry.sideTables,
-        );
-    for (const facts of entry.creations)
-        context.sceneManifest.shaderDerivations.recordCreation(
-            name,
-            new Map(facts),
-            true,
-        );
-    return name;
 }
 
 /**

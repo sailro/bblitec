@@ -131,49 +131,6 @@ function retainCharacterVector(
     };
 }
 
-export function compileCharacterIntrinsic(
-    context: PhysicsIntrinsicContext,
-    name: string,
-    call: ts.CallExpression,
-): Value | undefined {
-    if (name === "createPhysicsCharacterController") {
-        context.expectArgumentCount(call, 3, 3);
-        const world = context.compileValue(argumentAt(call, 0));
-        context.expectKind(world, "physics-world", argumentAt(call, 0));
-        for (const feature of CHARACTER_CONTROLLER.features)
-            context.reachFeature(feature, call);
-        return {
-            kind: "physics-character-controller",
-            cpp: CHARACTER_CONTROLLER.createCpp(
-                world.cpp,
-                context.compileVec3(argumentAt(call, 1), "double"),
-                options(context, argumentAt(call, 2)),
-            ),
-            dataType: {
-                kind: "handle",
-                handle: "physics-character-controller",
-            },
-            ...(world.engineCpp ? { engineCpp: world.engineCpp } : {}),
-        };
-    }
-    if (name === "getPhysicsCharacterControllerBody") {
-        context.expectArgumentCount(call, 1, 1);
-        const controller = context.compileValue(argumentAt(call, 0));
-        context.expectKind(
-            controller,
-            "physics-character-controller",
-            argumentAt(call, 0),
-        );
-        return {
-            kind: "physics-body",
-            cpp: `${controller.cpp}->getBody()->value`,
-            ...(controller.engineCpp
-                ? { engineCpp: controller.engineCpp }
-                : {}),
-        };
-    }
-}
-
 export function compileCharacterMethod(
     context: CharacterIntrinsicContext,
     call: ts.CallExpression,

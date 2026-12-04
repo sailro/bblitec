@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import ts from "typescript";
-import { CompileError } from "./compile-error.js";
 import { EmissionMap } from "./emission-transaction.js";
 import { sourceFunctionName } from "./syntax.js";
 import { sourceLocation, syntaxKindName } from "../source-location.js";
@@ -42,7 +41,7 @@ interface SourceSite {
     column: number;
 }
 
-export interface SourceCoverageReport {
+interface SourceCoverageReport {
     schemaVersion: 1;
     /** Lowering observations only: neither generated output nor native build proof. */
     measure: "statement-lowering";
@@ -98,7 +97,7 @@ let current: RealmCoverage | undefined;
  * its realm; an attempt that ends short of an earlier one leaves that one,
  * so a compile stopped before it finished reports its furthest attempt.
  */
-export class SourceCoverage {
+class SourceCoverage {
     /** @unjournaled Each realm keeps one observation attempt; retained sites journal separately. */
     private readonly realms = new Map<string, RealmCoverage>();
 
@@ -230,112 +229,5 @@ export class SourceCoverage {
                 };
             }),
         };
-    }
-}
-
-export function sourceCoverageActive(): boolean {
-    return current !== undefined;
-}
-
-/**
- * Opens a mark for `coverRollback`, which `endCoverageMark` closes: the
- * statements whose lowering ended so far.
- */
-export function coverageMark(): number {
-    if (!current) return 0;
-    current.marks++;
-    return current.lowered.length;
-}
-
-/** Closes the last mark `coverageMark` opened; with the outermost, the log ends. */
-export function endCoverageMark(): void {
-    if (current && --current.marks === 0) current.lowered.length = 0;
-}
-
-/**
- * Records `cause` as what rolled back the statements whose lowering ended
- * since `mark`: a survey's statement attempt that a refusal or a storage
- * demand undid. An enclosing rollback attributes only what this one did not.
- */
-export function coverRollback(mark: number, cause: () => string): void {
-    const realm = current;
-    if (!realm) return;
-    const rolledBack = realm.lowered.splice(mark);
-    if (!rolledBack.length) return;
-    const text = cause();
-    for (const statement of rolledBack) {
-        let causes = realm.rolledBackBy.get(statement);
-        if (!causes) realm.rolledBackBy.set(statement, (causes = new Set()));
-        causes.add(text);
-    }
-}
-
-/** Keep normal compilation independent of the optional collector. */
-export function coverSourceRealm<T>(
-    program: ts.Program,
-    entry: string,
-    work: () => T,
-): T {
-    return active ? active.realm(program, entry, work) : work();
-}
-
-/**
- * Runs `work`, whose state an enclosing transaction will roll back, keeping
- * the sites it lowered as lowered.
- */
-export function keepingCoverage(work: () => void): void {
-    work();
-    const realm = current;
-    if (realm)
-        for (const [statement, state] of realm.retained)
-            realm.kept.set(statement, state);
-}
-
-/**
- * Records `statements` as lowered in the current emission transaction: a
- * survey's probe that stands on an earlier probe's lowering of them, rolled
- * back since (`touchProbed`).
- */
-export function coverLoweredAgain(statements: readonly ts.Statement[]): void {
-    const realm = current;
-    if (!realm) return;
-    for (const statement of statements) {
-        const node = ts.getOriginalNode(statement, ts.isStatement);
-        if (realm.retained.get(node) !== "partial")
-            realm.retained.set(node, "lowered");
-    }
-}
-
-/** Record successful lowering inside its existing emission transaction. */
-export function coverSourceStatement(
-    statement: ts.Statement,
-    speculating: boolean,
-    lower: () => void,
-): void {
-    const realm = current;
-    if (!realm) return lower();
-    const node = ts.getOriginalNode(statement, ts.isStatement);
-    let observation = realm.observed.get(node);
-    if (!speculating) {
-        if (!observation) {
-            observation = { attempts: 0, refusals: new Set() };
-            realm.observed.set(node, observation);
-        }
-        observation.attempts++;
-    }
-    const failures = realm.failures;
-    try {
-        lower();
-        const partial =
-            realm.failures !== failures ||
-            realm.retained.get(node) === "partial";
-        realm.retained.set(node, partial ? "partial" : "lowered");
-        if (realm.marks > 0) realm.lowered.push(node);
-    } catch (error) {
-        if (!speculating && error instanceof CompileError) {
-            observation?.refusals.add(error.message);
-            realm.failures++;
-        }
-        throw error;
     }
 }

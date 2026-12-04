@@ -42,7 +42,7 @@ export type ReachedLineMaterial = Omit<LineMaterialOptions, "color"> & {
 };
 
 /** A line material's colour: the call's, or the pin's default. */
-export function resolvedLineColor(
+function resolvedLineColor(
     color: readonly [number, number, number, number] | undefined,
 ): readonly [number, number, number, number] {
     return color ?? lineLowerer().defaultColor();

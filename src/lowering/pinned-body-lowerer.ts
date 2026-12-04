@@ -3,7 +3,6 @@ import {
     PinnedNumericLowerer,
     type PinnedNumericScope,
 } from "./pinned-numeric-lowerer.js";
-import { tracePinnedTranslation } from "./translation-trace.js";
 
 export type PinnedBodyScope = Omit<PinnedNumericScope, "returnValue"> & {
     returnValue?: (
@@ -36,16 +35,5 @@ export function lowerPinnedStatements(
     indent = "    ",
 ): string {
     const result = lowerer.statements(statements, indent).join("\n");
-    for (const owner of lowerer.translationActivity?.owners ?? []) {
-        const symbolName = owner.name?.text;
-        if (symbolName)
-            tracePinnedTranslation(() => ({
-                file: owner.getSourceFile(),
-                symbolName,
-                extent: "selected-body",
-                adapters: ["body-scope"],
-                requests: [...lowerer.translationActivity!.requests].sort(),
-            }));
-    }
     return result;
 }

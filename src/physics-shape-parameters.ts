@@ -39,15 +39,13 @@ export const shapeParameterStorage = (shape: ShapeParameterKind): string =>
  * record type needs no qualifier; the calls the compilers emit name it
  * from the global scope. `double` is the language's own either way.
  */
-export const qualifiedShapeParameterStorage = (
-    shape: ShapeParameterKind,
-): string => {
+const qualifiedShapeParameterStorage = (shape: ShapeParameterKind): string => {
     const storage = shapeParameterStorage(shape);
     return storage === "double" ? storage : `bbl::${storage}`;
 };
 
 /** How one of those members compiles: a number or an `{ x, y, z }`. */
-export type ShapeParameterKind = (typeof SHAPE_PARAMETERS)[number][2];
+type ShapeParameterKind = (typeof SHAPE_PARAMETERS)[number][2];
 
 /** An optional physics lane (`SHAPE_PARAMETERS`' storage): absent, or the value spelled. */
 export function nullablePhysicsLaneCpp(

@@ -211,7 +211,7 @@ function stringKeyedEntries(
 }
 
 /** Consume key/value entries for Map constructors and Object.fromEntries. */
-export function compileCollectionEntries(
+function compileCollectionEntries(
     lowerer: DataLowerer,
     expression: ts.Expression,
     type: DataType<"map"> | undefined,
@@ -247,7 +247,7 @@ export function compileCollectionEntries(
     );
 }
 
-export function compileEntryCollection(
+function compileEntryCollection(
     lowerer: DataLowerer,
     expression: ts.Expression,
     type: DataType & { kind: "map" },

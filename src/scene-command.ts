@@ -288,26 +288,7 @@ async function runBuffered(
 
 /** The bblitec invocation for a scene: its entry, its output and the
  *  options its registry entry declares. */
-/** The compiler pipeline a registry compile runs (`--pipeline`, the compiler's own flag). */
-type CompilePipeline = "current" | "ir";
-
-/** A command's `--pipeline`: the current pipeline unless it names the IR. */
-function compilePipeline(
-    command: string,
-    parsed: ParsedFlags,
-): CompilePipeline {
-    const pipeline = parsed.values.get("--pipeline") ?? "current";
-    if (pipeline !== "current" && pipeline !== "ir")
-        throw new Error(
-            `${command}: --pipeline is current or ir, not ${pipeline}.`,
-        );
-    return pipeline;
-}
-
-function compilerArguments(
-    scene: SceneDefinition,
-    pipeline: CompilePipeline = "current",
-): string[] {
+function compilerArguments(scene: SceneDefinition): string[] {
     const arguments_ = [
         join(compilerDistSource(), "cli.js"),
         ...(scene.page
@@ -345,10 +326,6 @@ function compilerArguments(
     ) {
         arguments_.push("--id-diagnostics");
     }
-    // Diagnostic CPU scopes for the named source functions (docs/debugging.md).
-    const sourceProfile = process.env.BBLITE_SOURCE_PROFILE;
-    if (sourceProfile) arguments_.push("--source-profile", sourceProfile);
-    if (pipeline === "ir") arguments_.push("--pipeline", "ir");
     return arguments_;
 }
 
@@ -358,25 +335,19 @@ function coldBuild(): boolean {
     return process.env.BBLITE_COLD_BUILD === "1";
 }
 
-async function compile(
-    idOrSource: string,
-    pipeline: CompilePipeline = "current",
-): Promise<void> {
+async function compile(idOrSource: string): Promise<void> {
     await compileScenes(
         idOrSource === "all" ? scenes : [resolveScene(idOrSource)],
-        pipeline,
     );
 }
 
 /**
- * Generates each stale scene through `pipeline`, then specializes the
- * physics debug geometry of each one a physics viewer reaches from its
- * own build's construction (`specializePhysicsDebugGeometry`), whichever
- * pipeline generated it.
+ * Generates each stale scene, then specializes the physics debug geometry
+ * of each one a physics viewer reaches from its own build's construction
+ * (`specializePhysicsDebugGeometry`).
  */
 async function compileScenes(
     selected: readonly SceneDefinition[],
-    pipeline: CompilePipeline = "current",
 ): Promise<void> {
     // A scene whose recorded inputs are unchanged is not generated again:
     // its tree already holds what the compiler would write. What a hit
@@ -386,10 +357,7 @@ async function compileScenes(
     const stale: SceneDefinition[] = [];
     let refreshedStamps = 0;
     for (const scene of selected) {
-        if (
-            !cold &&
-            generationIsCurrent(scene, compilerArguments(scene, pipeline))
-        ) {
+        if (!cold && generationIsCurrent(scene, compilerArguments(scene))) {
             if (refreshBuildStamp(scene.output)) refreshedStamps += 1;
         } else {
             stale.push(scene);
@@ -430,7 +398,7 @@ async function compileScenes(
         (scene) => scene.id,
         (scene) =>
             runBuffered({ buffer: stale.length > 1 }, async (run) => {
-                const arguments_ = compilerArguments(scene, pipeline);
+                const arguments_ = compilerArguments(scene);
                 const startedAt = Date.now();
                 await run(
                     process.execPath,
@@ -459,7 +427,7 @@ async function compileScenes(
         // for the rest of the pool between them.
         recordGeneration(
             scene,
-            compilerArguments(scene, pipeline),
+            compilerArguments(scene),
             generation.startedAt,
             {
                 durationMs: generation.durationMs + Date.now() - specializedAt,
@@ -1685,10 +1653,7 @@ function shaderStage(selected: readonly SceneDefinition[]): Stage {
     };
 }
 
-async function processScene(
-    idOrSource: string,
-    pipeline: CompilePipeline,
-): Promise<void> {
+async function processScene(idOrSource: string): Promise<void> {
     requireDevelopmentPreflight({
         browser: true,
         labSound: idOrSource === "all",
@@ -1696,7 +1661,7 @@ async function processScene(
         shaders: true,
     });
     const selected = idOrSource === "all" ? scenes : [resolveScene(idOrSource)];
-    await compile(idOrSource, pipeline);
+    await compile(idOrSource);
     await shaderStage(selected).body();
     if (idOrSource === "all") {
         await buildScenes(scenes);
@@ -2614,15 +2579,11 @@ async function runCapture(
 
 /**
  * `scene -- survey <entry.ts>`: how far an external entry is from
- * compiling, before any work on it. Two readings into
- * `artifacts/survey/<directory>-<stem>/`: the compile census (`census.json`:
- * every refusal the lowering reaches, with its site, message and cascades,
- * from `bblitec --survey`; no tree is written) and the API readiness
- * (`api/report.html`: the pinned declarations the entry references, credited
- * by the collected evidence). The census exits nonzero when the survey ran
- * incomplete; the readiness report still follows.
+ * compiling, before any work on it: its API readiness
+ * (`artifacts/survey/<directory>-<stem>/api/report.html`: the pinned
+ * declarations the entry references, credited by the collected evidence).
  */
-async function runSurvey(entry: string): Promise<boolean> {
+async function runSurvey(entry: string): Promise<void> {
     const entryPath = resolve(entry);
     if (!existsSync(entryPath) || !statSync(entryPath).isFile()) {
         throw new Error(
@@ -2636,20 +2597,6 @@ async function runSurvey(entry: string): Promise<boolean> {
         ),
     );
     mkdirSync(directory, { recursive: true });
-    const census = join(directory, "census.json");
-    let completed = true;
-    try {
-        run(process.execPath, [
-            ...COMPILER_NODE_FLAGS,
-            join(compilerDistSource(), "cli.js"),
-            entryPath,
-            "--survey",
-            census,
-        ]);
-    } catch (error) {
-        completed = false;
-        console.error(`survey: census incomplete: ${(error as Error).message}`);
-    }
     const { writeProjectApiReport } = await import("./api-command.js");
     // A page's readiness is its entry's, whatever the page holds.
     const { isHostPagePath, readHostPageEntry } =
@@ -2659,7 +2606,6 @@ async function runSurvey(entry: string): Promise<boolean> {
         : entryPath;
     await writeProjectApiReport(apiEntry, join(directory, "api"));
     console.log(`Survey: ${directory}`);
-    return completed;
 }
 
 /**
@@ -3196,11 +3142,10 @@ const COMMANDS: readonly CommandSpec[] = [
         name: "compile",
         argument: SCENE_OR_ALL_ARGUMENT,
         flags: {
-            value: [...AD_HOC_SOURCE_FLAGS, "--pipeline"],
+            value: [...AD_HOC_SOURCE_FLAGS],
             boolean: ["--cold"],
         },
-        summary:
-            "generate C++, WGSL, assets and manifests (--pipeline current|ir, the compiler's)",
+        summary: "generate C++, WGSL, assets and manifests",
         lock: true,
     },
     {
@@ -3222,13 +3167,12 @@ const COMMANDS: readonly CommandSpec[] = [
                 "--backend",
                 "--compiler",
                 "--shader",
-                "--pipeline",
                 ...AD_HOC_SOURCE_FLAGS,
             ],
             boolean: ["--cold"],
         },
         summary:
-            "compile (--pipeline current|ir), compile shaders (--shader d3d12|vulkan|metal|all|reflection) and build",
+            "compile, compile shaders (--shader d3d12|vulkan|metal|all|reflection) and build",
         lock: true,
     },
     {
@@ -3350,7 +3294,7 @@ const COMMANDS: readonly CommandSpec[] = [
         argument: "<entry.ts|page.html>",
         flags: {},
         summary:
-            "compile census and API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
+            "API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
         lock: true,
     },
 ];
@@ -3458,18 +3402,14 @@ async function main(): Promise<void> {
             if (!runStatus(id!, parsed.flags.has("--run")))
                 process.exitCode = 1;
             return;
-        case "compile": {
-            const pipeline = compilePipeline(command, parsed);
-            await withColdBuild(parsed, () => compile(id!, pipeline));
+        case "compile":
+            await withColdBuild(parsed, () => compile(id!));
             return;
-        }
         case "build":
             await withBuildOptions("build", parsed, () => build(id!));
             return;
         case "process":
-            await withBuildOptions("process", parsed, () =>
-                processScene(id!, compilePipeline(command, parsed)),
-            );
+            await withBuildOptions("process", parsed, () => processScene(id!));
             return;
         case "validate":
             await withColdBuild(parsed, () => runValidate(id!));
@@ -3567,7 +3507,7 @@ async function main(): Promise<void> {
             if (!runNeutralityReport(id!).neutral) process.exitCode = 1;
             return;
         case "survey":
-            if (!(await runSurvey(id!))) process.exitCode = 1;
+            await runSurvey(id!);
             return;
         default:
             throw new Error(`Unknown command '${command}'.\n\n${usage()}`);

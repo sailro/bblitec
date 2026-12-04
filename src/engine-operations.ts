@@ -330,7 +330,7 @@ export const DEVICE_RECOVERY_CALLBACKS = [
 ] as const satisfies readonly (BagCallback & { readonly field: string })[];
 
 /** A recovery's options bag naming another member refuses with this. */
-export const DEVICE_RECOVERY_OPTION_REFUSAL =
+const DEVICE_RECOVERY_OPTION_REFUSAL =
     "A device recovery's options are onLost, onRecovered and onRecoveryFailed only.";
 
 /** `enableDeviceLostSceneRecovery(engine)`: the engine's registration. */
@@ -348,14 +348,14 @@ export function forcedDeviceLossCpp(engine: string): string {
  * `math:mat4-create` header lowers from its pinned body: their native
  * functions and arities.
  */
-export const MAT4_FACTORIES = {
+const MAT4_FACTORIES = {
     createIdentityMat4: { native: "create_identity_mat4", arity: 0 },
     createTranslationMat4: { native: "create_translation_mat4", arity: 3 },
     composeMat4: { native: "compose_mat4", arity: 10 },
 } as const;
 
 /** A pinned matrix factory's call (`MAT4_FACTORIES`) over its arguments as doubles. */
-export function mat4FactoryCpp(
+function mat4FactoryCpp(
     name: keyof typeof MAT4_FACTORIES,
     args: readonly string[],
 ): string {
@@ -429,33 +429,27 @@ export function storageBufferUpdateCpp(
 }
 
 /** `disposeStorageBuffer(buffer)`. */
-export function storageBufferDisposeCpp(
-    engine: string,
-    buffer: string,
-): string {
+function storageBufferDisposeCpp(engine: string, buffer: string): string {
     return `bbl::dispose_storage_buffer(${engine}, ${buffer})`;
 }
 
 /** `readStorageBuffer(buffer, offset, length)`'s native promise of the bytes, each range bound optional. */
-export function storageReadbackCpp(
-    buffer: string,
-    range: readonly string[],
-): string {
+function storageReadbackCpp(buffer: string, range: readonly string[]): string {
     return `bbl::read_gpu_storage_buffer(${[buffer, ...range].join(", ")})`;
 }
 
 /** `waitForGpuIdle`'s promise of the GPU work a realm-owned engine submitted. */
-export function gpuIdleCpp(ownedEngine: string): string {
+function gpuIdleCpp(ownedEngine: string): string {
     return `bbl::pal::submitted_gpu_work(${ownedEngine}.offscreen_run)`;
 }
 
 /** `waitForGpuResourceRetirements`' promise of a realm-owned engine's retired resources. */
-export function gpuResourceRetirementsCpp(ownedEngine: string): string {
+function gpuResourceRetirementsCpp(ownedEngine: string): string {
     return `bbl::wait_for_gpu_resource_retirements(bbl::pal::gpu_retirement_state(${ownedEngine}))`;
 }
 
 /** `setShadowGeneratorEnabled(generator, enabled)`. */
-export function shadowGeneratorEnabledCpp(
+function shadowGeneratorEnabledCpp(
     engine: string,
     generator: string,
     enabled: string,
@@ -464,7 +458,7 @@ export function shadowGeneratorEnabledCpp(
 }
 
 /** `markMeshRenderableDirty(mesh)`. */
-export function meshRenderableDirtyCpp(engine: string, mesh: string): string {
+function meshRenderableDirtyCpp(engine: string, mesh: string): string {
     return `bbl::mark_mesh_renderable_dirty(${engine}, ${mesh})`;
 }
 
@@ -506,7 +500,7 @@ export const PHYSICS_CONSTRAINT_REFUSALS = {
  * options' designated fields and the limits' `{ axis, min, max }` rows,
  * each joined.
  */
-export function physicsConstraintCpp(
+function physicsConstraintCpp(
     world: string,
     parent: string,
     child: string,
@@ -578,7 +572,7 @@ export const ORTHOGRAPHIC_PLANES = ["left", "right", "bottom", "top"] as const;
  * `enableOrthographicCamera`'s bounds after the camera: the half height,
  * then the planes (`ORTHOGRAPHIC_PLANES`, each an optional) where one is set.
  */
-export function orthographicBoundsCpp(
+function orthographicBoundsCpp(
     halfHeight: string,
     planes: readonly string[],
 ): string {
@@ -685,7 +679,7 @@ export const SET_PARENT = {
  * it, and requiring radius and tessellation keeps their defaults
  * unduplicated). It records a mesh made from data.
  */
-export const TUBE = {
+const TUBE = {
     features: ["mesh:tube", "mesh:from-data"],
     options: ["path", "radius", "tessellation"],
     optionsRefusal:
@@ -709,7 +703,7 @@ export const TUBE = {
  * own `??` defaults, and `cap` is not lowered. It records a mesh made
  * from data.
  */
-export const EXTRUDE_SHAPE = {
+const EXTRUDE_SHAPE = {
     features: ["mesh:extrude", "mesh:from-data"],
     options: ["shape", "path", "scale", "rotation"],
     optionsRefusal:
@@ -741,7 +735,7 @@ export const EXTRUDE_SHAPE = {
  * array alone; `closeArray` and `closePath` are the pin's own defaults,
  * which the record carries. It records a mesh made from data.
  */
-export const RIBBON = {
+const RIBBON = {
     features: ["mesh:ribbon"] satisfies Feature[],
     options: ["pathArray"],
     optionsRefusal:
@@ -818,7 +812,7 @@ function vec3PathFromField(path: SpelledField, what: string): string {
  * `createSurface(engine, canvas)` as both pipelines spell it: a surface
  * presenting into a canvas element of the page, beside the engine's own.
  */
-export const ADDITIONAL_SURFACE = {
+const ADDITIONAL_SURFACE = {
     feature: "renderer:surface",
     canvasRefusal: "Additional surfaces require retained canvas elements.",
     cpp: (engine: string, canvas: string): string =>
@@ -834,7 +828,7 @@ export const ADDITIONAL_SURFACE = {
  * as both pipelines spell it over `bbl::Vec3d` operands `a`, `b`, `v`: each
  * result's lanes, or its number, in the pin's own arithmetic.
  */
-export const VEC3_MATH = {
+const VEC3_MATH = {
     add: (a: string, b: string): [string, string, string] => [
         `${a}.x + ${b}.x`,
         `${a}.y + ${b}.y`,
@@ -892,7 +886,7 @@ function physicsRaycastFilter(
     ].join(", ");
 }
 
-export const PHYSICS_RAYCAST = {
+const PHYSICS_RAYCAST = {
     /** The options of the reached filter slice. */
     options: ["membership", "collideWith", "shouldHitTriggers"],
     optionRefusal: "A physics raycast option outside the reached filter slice.",
@@ -907,7 +901,7 @@ export const PHYSICS_RAYCAST = {
 } as const;
 
 /** A physics body's linear or angular velocity as both pipelines read it: the generated getter's `bbl::Vec3d`. */
-export function physicsBodyVelocityCpp(
+function physicsBodyVelocityCpp(
     which: "linear" | "angular",
     world: string,
     body: string,
@@ -945,7 +939,7 @@ function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
 }
 
 /** The physics shape queries both pipelines reach (`PHYSICS_SHAPE_QUERY`). */
-export type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
+type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
 
 /**
  * `shapeProximity(world, query)` and `shapeCast(world, query)` as both
@@ -955,7 +949,7 @@ export type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
  * and no body excluded where the record names neither. Its result's scalar
  * is the proximity's `distance` or the cast's `fraction`.
  */
-export const PHYSICS_SHAPE_QUERY = {
+const PHYSICS_SHAPE_QUERY = {
     fields: {
         shapeProximity: {
             required: ["shape", "position", "rotation", "maxDistance"],
@@ -1280,7 +1274,7 @@ export const GPU_PICKING = {
  * `normalizeVec3TupleOrUp(x, y, z, epsilon?)` as both pipelines spell it:
  * the pinned body's triple, as the fresh tuple a scene holds.
  */
-export const NORMALIZE_VEC3 = {
+const NORMALIZE_VEC3 = {
     feature: "math:normalize-vec3",
     tuple: (lanes: readonly string[]): string =>
         `bbl::js::Tuple<3>(bbl::upstream::normalize_vec3(${lanes.join(", ")}))`,
@@ -1735,7 +1729,7 @@ export interface SpelledOptions {
 }
 
 /** A builder's options as an options argument spells them. */
-export function spelledOptions<Fields extends readonly string[]>(
+function spelledOptions<Fields extends readonly string[]>(
     options: EngineOptions<Fields>,
 ): SpelledOptions {
     return {
@@ -1771,7 +1765,7 @@ export const BOX_OPTIONS: EngineOptions<[string, string, string]> = {
 };
 
 /** The pinned mesh-data factories' native calls, over their options' fields (`BOX_OPTIONS`, `SPHERE_OPTIONS`). */
-export const MESH_DATA_CPP = {
+const MESH_DATA_CPP = {
     box: (fields: string): string => `bbl::create_box_data(${fields})`,
     sphere: (fields: string): string =>
         `bbl::create_sphere_data(bbl::SphereOptions{${fields}})`,
@@ -1838,7 +1832,7 @@ export function heightRangeFields(
  * (`GROUND_OPTIONS`), which the pin builds first, then its height range
  * (`heightRangeFields`).
  */
-export const GROUND_HEIGHT_MAP_OPTIONS: EngineOptions<
+const GROUND_HEIGHT_MAP_OPTIONS: EngineOptions<
     [string, string, string, string, string, string, string]
 > = {
     names: [...GROUND_OPTIONS.names, "minHeight", "maxHeight"],
@@ -1861,7 +1855,7 @@ export const GROUND_HEIGHT_MAP_OPTIONS: EngineOptions<
  * subdivisions, each default the factory's own `??` value; and whether
  * the scene named a zero top, a question about the named option.
  */
-export const CYLINDER_OPTIONS: EngineOptions<
+const CYLINDER_OPTIONS: EngineOptions<
     [string, string, string, string, string, string]
 > = {
     // In the order the entry compiler compiles them: the shorthand first.
@@ -1908,7 +1902,7 @@ export const CYLINDER_OPTIONS: EngineOptions<
  * `DiscOptions`: the whole pinned option set (radius, tessellation, arc),
  * each default the factory's own `??` value folded at generation.
  */
-export const DISC_OPTIONS: EngineOptions<[string, string, string]> = {
+const DISC_OPTIONS: EngineOptions<[string, string, string]> = {
     names: ["radius", "tessellation", "arc"],
     forms: { radius: "double", tessellation: "double", arc: "double" },
     fields: (option) => {
@@ -1934,7 +1928,7 @@ export const DISC_OPTIONS: EngineOptions<[string, string, string]> = {
  * name, and the native body supplies every default itself (`radiusTop` to
  * `radius`, each cap to `capSubdivisions`).
  */
-export const CAPSULE_OPTIONS: EngineOptions<
+const CAPSULE_OPTIONS: EngineOptions<
     [string, string, string, string, string, string, string, string, string]
 > = {
     names: [
@@ -2010,7 +2004,7 @@ const TORUS_KNOT_FIELDS = [
  * `TorusKnotOptions`, doubles: an omitted option is the pinned factory's
  * own `??` default, folded at generation (`pinnedMeshOptionDefault`).
  */
-export const TORUS_KNOT_OPTIONS: EngineOptions<string[]> = {
+const TORUS_KNOT_OPTIONS: EngineOptions<string[]> = {
     names: TORUS_KNOT_FIELDS,
     forms: Object.fromEntries(
         TORUS_KNOT_FIELDS.map((name) => [name, "double"] as const),
@@ -2034,9 +2028,7 @@ export const TORUS_KNOT_OPTIONS: EngineOptions<string[]> = {
  * `setFog`'s config: every field required; `mode` is 0 (none), 1 (exp),
  * 2 (exp2) or 3 (linear), which the native setter takes as a float.
  */
-export const FOG_OPTIONS: EngineOptions<
-    [string, string, string, string, string]
-> = {
+const FOG_OPTIONS: EngineOptions<[string, string, string, string, string]> = {
     names: ["mode", "density", "start", "end", "color"],
     forms: {
         mode: "float",
@@ -2062,7 +2054,7 @@ export const FOG_OPTIONS: EngineOptions<
  * call; else the engine they name, if any, and its
  * `bbl::PropertyAnimationManagerOptions` fields (`animationManagerFields`).
  */
-export function animationManagerCpp(options?: {
+function animationManagerCpp(options?: {
     readonly engine?: string;
     readonly fields: readonly string[];
 }): string {
@@ -2076,7 +2068,7 @@ export function animationManagerCpp(options?: {
  * step and an update callback, each spelled: a designated list names every
  * member without a default initializer once it names any.
  */
-export function animationManagerFields(
+function animationManagerFields(
     fixedDelta: string | undefined,
     onUpdate: string | undefined,
     engineNamed: boolean,
@@ -2093,14 +2085,14 @@ export function animationManagerFields(
 }
 
 /** The animation manager options the pin reads; a bag naming another refuses with `refusal`. */
-export const ANIMATION_MANAGER_OPTIONS = {
+const ANIMATION_MANAGER_OPTIONS = {
     names: ["engine", "fixedDeltaMs", "onUpdate"],
     refusal:
         "Animation manager options support engine, fixedDeltaMs and onUpdate.",
 } as const;
 
 /** An animation manager's `onUpdate`, called each frame with the frame's timestamp. */
-export const ANIMATION_MANAGER_UPDATE = {
+const ANIMATION_MANAGER_UPDATE = {
     name: "onUpdate",
     natives: ["double"],
     argument: ([timestamp]) => `bbl::ir::Value(${timestamp})`,
@@ -2255,7 +2247,7 @@ function clusteredOptionsFromBag(
  * stored on the scene, its UBO lane's writer registered at the same call,
  * which importing the setter opts into.
  */
-export const SCENE_CLIP_PLANE = {
+const SCENE_CLIP_PLANE = {
     feature: "renderer:clip-plane" satisfies Feature,
     /** The plane a `bbl::Vec4` of four float lanes. */
     cpp: (scene: string, plane: string): string =>
@@ -2267,7 +2259,7 @@ export const SCENE_CLIP_PLANE = {
  * its renderables a topology change armed (`rebuildSceneRenderables`),
  * and its disposal (`disposeScene`).
  */
-export const SCENE_REGISTRATION = {
+const SCENE_REGISTRATION = {
     unregisterCpp: (scene: string): string => `bbl::unregister_scene(${scene})`,
     disposeCpp: (scene: string): string => `bbl::dispose_scene(${scene})`,
     rebuildCpp: (scene: string): string =>
@@ -2321,7 +2313,7 @@ export const THIN_INSTANCE_UPDATES = {
  * each resize of a surface-sized target's texture, until the native
  * unsubscribe its result is runs.
  */
-export const RENDER_TARGET_TEXTURE_RESIZE = {
+const RENDER_TARGET_TEXTURE_RESIZE = {
     features: [
         "frame-graph:resources",
         "frame-graph:surface-target",
@@ -2354,7 +2346,7 @@ export const RENDER_TASK_MESH_REFRESH = {
  * becomes the awaited promise's. `refitAngle` is required; each other
  * option is the native call's optional, absent where the scene names none.
  */
-export const CSM_STATIC_CACHE = {
+const CSM_STATIC_CACHE = {
     feature: "shadow:csm-static-cache",
     options: [
         "refitAngle",
@@ -2455,7 +2447,7 @@ function engineHandleList(
  * of meshes sharing one geometry: its streams replaced, the four optional
  * ones (`std::optional<js::F32Array>`) after the indices.
  */
-export function meshGeometryResizeCpp(
+function meshGeometryResizeCpp(
     shared: boolean,
     engine: string,
     meshes: string,
@@ -2506,7 +2498,7 @@ function animationGroupList(operation: string): EngineArgument {
 }
 
 /** A builder's native struct's initializer with no options passed. */
-export function defaultOptionFields<Fields extends readonly string[]>(
+function defaultOptionFields<Fields extends readonly string[]>(
     options: EngineOptions<Fields>,
     precision: "float" | "double",
 ): string {
@@ -2514,7 +2506,7 @@ export function defaultOptionFields<Fields extends readonly string[]>(
 }
 
 /** `createDirectionalLight`'s and the other positional lights' default intensity. */
-export const LIGHT_INTENSITY_DEFAULT = "1.0f";
+const LIGHT_INTENSITY_DEFAULT = "1.0f";
 
 /**
  * `attachControl`'s camera-deferral callbacks (the pinned
@@ -2523,7 +2515,7 @@ export const LIGHT_INTENSITY_DEFAULT = "1.0f";
  * `shouldHandlePointerDown` with the press's PointerEvent
  * (`onPointerDown`), the other two with nothing.
  */
-export const CAMERA_DEFERRALS = [
+const CAMERA_DEFERRALS = [
     {
         name: "shouldHandlePointerDown",
         member: "should_handle_pointer_down",
@@ -2542,22 +2534,22 @@ export const CAMERA_DEFERRALS = [
 ] as const;
 
 /** A predicate of no argument as a deferral the runtime calls with the press's event (`CAMERA_DEFERRALS`' `takesEvent`), which it ignores. */
-export function pointerPredicateCpp(predicate: string): string {
+function pointerPredicateCpp(predicate: string): string {
     return `[predicate = ${predicate}](const bbl::PlatformMouseEvent&) { return static_cast<bool>(predicate()); }`;
 }
 
 /** An options bag naming a member `CAMERA_DEFERRALS` lacks refuses with this. */
-export const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
+const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
 
 /** The camera control options `attachControl` passes: each deferral in `CAMERA_DEFERRALS` order, an absent one unset. */
-export function cameraControlOptionsCpp(
+function cameraControlOptionsCpp(
     deferrals: readonly (string | undefined)[] = [],
 ): string {
     return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}}`;
 }
 
 /** `attachControl(camera, canvas, scene)`: the camera's pointer and keyboard controls. */
-export function attachControlCpp(
+function attachControlCpp(
     engine: string,
     camera: string,
     scene: string,
@@ -2570,7 +2562,7 @@ export function attachControlCpp(
  * The geospatial camera family as both pipelines spell it
  * (src/camera/geospatial-camera.ts, geospatial-camera-controls.ts).
  */
-export const GEOSPATIAL_CAMERA = {
+const GEOSPATIAL_CAMERA = {
     feature: "camera:geospatial",
     create: (engine: string, planetRadius: string): string =>
         `bbl::create_geospatial_camera(${engine}, ${planetRadius})`,
@@ -2750,7 +2742,7 @@ export function nodeMaterialCreation(index: number, textures: string): string {
  * on (the add arm defaults an unnamed field, the update arm keeps the
  * slot's). The lanes and scalars come spelled at their native precision.
  */
-export interface Sprite2DPropsSpelling {
+interface Sprite2DPropsSpelling {
     positionPx?: readonly string[];
     sizePx?: readonly string[];
     color?: readonly string[];
@@ -2762,7 +2754,7 @@ export interface Sprite2DPropsSpelling {
     z?: string;
 }
 
-export function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
+function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
     const named = (value: string | undefined, fallback: string) =>
         value === undefined ? `${fallback}, false` : `${value}, true`;
     const lanes = (value: readonly string[] | undefined, fallback: string) =>
@@ -2787,7 +2779,7 @@ export const SPRITE_RENDERER_DEPTH_REFUSAL =
     'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.';
 
 /** Why a sprite animation manager's options refuse: the pin's fields are this port's caller's. */
-export const SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL =
+const SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL =
     "createSpriteAnimationManager's options are unreached: fixedDeltaMs overrides the caller's own step, and onUpdate is a per-tick callback of the autonomous loop this port does not run.";
 
 /** The pin's `Sprite2DHandle` (`sprite-2d-handle.ts`): a plain record of the sprite's layer and its stable id, which survives the layer's swap-remove. */
@@ -3015,7 +3007,7 @@ export const SPRITE_DEPTH_HOST_REFUSAL =
  * order, its read and its form (an engine object's handle, a number, a
  * point that may be absent).
  */
-export interface HitRecord {
+interface HitRecord {
     readonly result: string;
     readonly miss: string;
     readonly fields: readonly (readonly [
@@ -3031,7 +3023,7 @@ function pickingRayLanes(ray: string, member: "origin" | "direction"): string {
 }
 
 /** `createPickingRay`: the pin's ray (`create_picking_ray_array`), or null where none passes. */
-export const PICKING_RAY = {
+const PICKING_RAY = {
     create: (args: readonly string[]): string =>
         `bbl::upstream::picking_ray::create_picking_ray_array(${args.join(", ")})`,
     lanes: pickingRayLanes,
@@ -3047,7 +3039,7 @@ export const PICKING_RAY = {
 } as const;
 
 /** `pickSprite2D`'s hit, off its `std::optional<bbl::Sprite2DPickResult>`. */
-export const SPRITE_2D_HIT: HitRecord = {
+const SPRITE_2D_HIT: HitRecord = {
     result: "hit",
     miss: "!hit",
     fields: [
@@ -3059,7 +3051,7 @@ export const SPRITE_2D_HIT: HitRecord = {
 };
 
 /** `pickBillboardSprite`'s hit, off its `bbl::PickingInfo`. */
-export const BILLBOARD_SPRITE_HIT: HitRecord = {
+const BILLBOARD_SPRITE_HIT: HitRecord = {
     result: "info",
     miss: "info.picked_kind != bbl::PickedNodeKind::billboard_sprite",
     fields: [
@@ -3075,12 +3067,12 @@ export const BILLBOARD_SPRITE_HIT: HitRecord = {
 };
 
 /** A camera's world position (`getCameraPosition`), off its world matrix: a `bbl::Vec3d`. */
-export function cameraPositionCpp(engine: string, camera: string): string {
+function cameraPositionCpp(engine: string, camera: string): string {
     return `bbl::upstream::camera_position(${recordAt(`${engine}.cameras`, camera)})`;
 }
 
 /** The pin's camera matrix getters: each its native getter, and whether it takes an aspect ratio. */
-export const CAMERA_MATRIX_GETTERS = {
+const CAMERA_MATRIX_GETTERS = {
     getViewMatrix: { native: "get_camera_view_matrix", aspect: false },
     getProjectionMatrix: {
         native: "get_camera_projection_matrix",
@@ -3093,13 +3085,13 @@ export const CAMERA_MATRIX_GETTERS = {
 } as const;
 
 /** The feature a camera matrix getter's call reaches. */
-export const CAMERA_MATRIX_FEATURE = "camera:view-projection";
+const CAMERA_MATRIX_FEATURE = "camera:view-projection";
 
 /**
  * A camera matrix getter's call (`CAMERA_MATRIX_GETTERS`): the pin's
  * Float32Array of the camera's matrix, at `aspect` where it takes one.
  */
-export function cameraMatrixCpp(
+function cameraMatrixCpp(
     name: keyof typeof CAMERA_MATRIX_GETTERS,
     engine: string,
     camera: string,
@@ -3130,7 +3122,7 @@ function cameraMatrixOperation(
 }
 
 /** `pick`, the native result of a pick, as a plain value: null, or its `hit` record. */
-export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
+function hitRecordValueCpp(hit: HitRecord, pick: string): string {
     const names = hit.fields.map(([name]) => `"${name}"`);
     const values = hit.fields.map(([, read, form]) =>
         form === "handle"
@@ -3149,7 +3141,7 @@ export function hitRecordValueCpp(hit: HitRecord, pick: string): string {
  * from an array literal, the numbers as doubles. `positionRequired` names
  * the add that throws without a position.
  */
-export function sprite2DPropsFromBag(
+function sprite2DPropsFromBag(
     bag: SpelledField,
     positionRequired: string | undefined,
 ): string {
@@ -3243,14 +3235,14 @@ export function sprite2DLayerOptionsCpp(layer: Sprite2DLayerSpelling): string {
 }
 
 /** The pinned opaque black a sprite renderer clears to without a `clearValue`. */
-export const SPRITE_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
+const SPRITE_CLEAR_COLOR_DEFAULT = "bbl::Color4{0.0f, 0.0f, 0.0f, 1.0f}";
 
 /**
  * `bbl::SpriteRendererOptions`: its layers, the clear flag, the colour and
  * the colour's reader when the program retains the colour (`"{}"` when it
  * does not).
  */
-export function spriteRendererOptionsCpp(
+function spriteRendererOptionsCpp(
     layers: string,
     clear: string,
     clearValue: { readonly color: string; readonly reader: string },
@@ -3263,7 +3255,7 @@ export function spriteRendererOptionsCpp(
 }
 
 /** A clear colour's `bbl::Color4` from its spelled channels, each absent one the pinned default's. */
-export function spriteClearColorCpp(
+function spriteClearColorCpp(
     channel: (name: "r" | "g" | "b" | "a") => string | undefined,
 ): string {
     const lane = (name: "r" | "g" | "b" | "a", fallback: string) => {
@@ -3307,7 +3299,7 @@ function spriteRendererOptionsFromBag(options: SpelledField): string {
 }
 
 /** One billboard sprite prop: its native field, and a vector's lanes and type. */
-export type BillboardOption = {
+type BillboardOption = {
     field: string;
 } & (
     | {
@@ -3319,7 +3311,7 @@ export type BillboardOption = {
 );
 
 /** The billboard sprite props the pinned writer reads. */
-export const billboardOptions: ReadonlyMap<string, BillboardOption> = new Map<
+const billboardOptions: ReadonlyMap<string, BillboardOption> = new Map<
     string,
     BillboardOption
 >([
@@ -3389,7 +3381,7 @@ export interface BillboardSystemSpelling {
  * reordered header field fails the build; the second-pass blend is the
  * node-particle enabler's arm and stays empty here.
  */
-export function billboardSystemCreationCpp(
+function billboardSystemCreationCpp(
     engine: string,
     atlas: string,
     axis: string | undefined,
@@ -3427,7 +3419,7 @@ export function billboardSystemOptionsCpp(
 }
 
 /** One `BillboardSpriteProps` patch, each field spelled at its native precision; absent when unnamed. */
-export interface BillboardPropsSpelling {
+interface BillboardPropsSpelling {
     position?: readonly string[];
     sizeWorld?: readonly string[];
     frame?: string;
@@ -3443,7 +3435,7 @@ export interface BillboardPropsSpelling {
  * `bbl::BillboardSpriteProps`: each field a value and whether the caller
  * named it (an add defaults an unnamed one, an update keeps the slot's).
  */
-export function billboardPropsStructCpp(props: BillboardPropsSpelling): string {
+function billboardPropsStructCpp(props: BillboardPropsSpelling): string {
     const named = (value: string | undefined, fallback: string) =>
         `${value ?? fallback}, ${value === undefined ? "false" : "true"}`;
     const lanes = (value: readonly string[] | undefined, fallback: string) =>
@@ -3488,7 +3480,7 @@ function bagLanes(
  * named, each carrying its presence; an absent one takes the pin's own
  * `??` in the lowered partition (pinned-grid-atlas.ts).
  */
-export interface GridSpriteAtlasSpelling {
+interface GridSpriteAtlasSpelling {
     readonly cellWidthPx: string;
     readonly cellHeightPx: string;
     readonly columns?: string;
@@ -3512,7 +3504,7 @@ const GRID_SPRITE_ATLAS_OPTIONS: ReadonlySet<string> = new Set([
 ]);
 
 /** `createGridSpriteAtlas`'s native call over a texture and its options struct (`gridSpriteAtlasOptionsCpp`). */
-export function gridSpriteAtlasCpp(
+function gridSpriteAtlasCpp(
     engine: string,
     texture: string,
     options: string,
@@ -3521,9 +3513,7 @@ export function gridSpriteAtlasCpp(
 }
 
 /** `bbl::GridSpriteAtlasOptions` of the options the scene named. */
-export function gridSpriteAtlasOptionsCpp(
-    options: GridSpriteAtlasSpelling,
-): string {
+function gridSpriteAtlasOptionsCpp(options: GridSpriteAtlasSpelling): string {
     const named: string[] = [
         `.cell_width_px = ${options.cellWidthPx}`,
         `.cell_height_px = ${options.cellHeightPx}`,
@@ -3671,7 +3661,7 @@ export function thinInstanceGpuCullingDefault(): boolean {
  * transform node's handle, or a `SceneNodeHandle` (`sceneNode`) the
  * reach proved holds one of them, never an imported root.
  */
-export function physicsNodeCpp(node: string, sceneNode = false): string {
+function physicsNodeCpp(node: string, sceneNode = false): string {
     return sceneNode
         ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { if constexpr (std::is_same_v<std::decay_t<decltype(held)>, bbl::AssetHandle>) throw std::logic_error("A physics node is a mesh or a transform node."); else return bbl::upstream::physics_node(held); }, ${node})`
         : `bbl::upstream::physics_node(${node})`;
@@ -3682,7 +3672,7 @@ export const PHYSICS_CHILD_PLACEMENT_REFUSAL =
     "Physics child placement requires a mesh or transform node.";
 
 /** A `PhysicsShapeType` member, by its pinned name, as the generated factories take it. */
-export function physicsShapeTypeCpp(member: string): string {
+function physicsShapeTypeCpp(member: string): string {
     return `bbl::upstream::PhysicsShapeType::${member}`;
 }
 
@@ -3714,7 +3704,7 @@ export function physicsMeshShapeCpp(
  * A value of a pinned physics body enum, as the generated setters take it:
  * the number narrowed at the generated C++ enum boundary.
  */
-export function physicsEnumValueCpp(
+function physicsEnumValueCpp(
     enumName: "PhysicsMotionType" | "PhysicsPrestepType",
     value: string,
 ): string {
@@ -3859,7 +3849,7 @@ export function spelledText(field: SpelledField, what: string): string {
 }
 
 /** A spelled operand as a bool, however the operand holds it; refuses another. */
-export function spelledBoolean(field: SpelledField, what: string): string {
+function spelledBoolean(field: SpelledField, what: string): string {
     return field.boolean?.() ?? field.fail(`${what} is a boolean here.`);
 }
 
@@ -3883,7 +3873,7 @@ export function runtimeColor3Lanes(
     return lanes.map((lane) => `static_cast<float>(${lane})`);
 }
 
-export function uniformLanesCpp(lanes: readonly string[]): string {
+function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }
 
@@ -3934,7 +3924,7 @@ export function sceneContextCreationCpp(
 }
 
 /** `registerScene(scene)`: the program's registration wrapper, which the entry defines. */
-export function sceneRegistrationCpp(scene: string): string {
+function sceneRegistrationCpp(scene: string): string {
     return `bblscene::bbl_register_scene(${scene})`;
 }
 
@@ -3973,12 +3963,12 @@ export function defaultRenderTaskHandleCpp(scene: string): string {
 }
 
 /** An engine's GPU task timing state, created on first use. */
-export function gpuTaskTimingStateCpp(engine: string): string {
+function gpuTaskTimingStateCpp(engine: string): string {
     return `bbl::pal::gpu_task_timing_state(${engine})`;
 }
 
 /** `ProceduralSkyOptions`' numbers beside its `sunDirection`, as both pipelines fill them. */
-export const PROCEDURAL_SKY_SCALARS = [
+const PROCEDURAL_SKY_SCALARS = [
     "luminance",
     "turbidity",
     "rayleigh",
@@ -4017,7 +4007,7 @@ function proceduralSkyOptionsBag(): EngineArgument {
  * `eulerXYZToQuatTuple(x, y, z)`'s four lanes, or with `inverse`
  * `quatToEulerXYZTuple(x, y, z, w)`'s three, as a fresh tuple.
  */
-export function quaternionTupleCpp(
+function quaternionTupleCpp(
     inverse: boolean,
     lanes: readonly string[],
 ): string {
@@ -4045,7 +4035,7 @@ function quaternionTupleOperation(inverse: boolean): EngineOperation {
 }
 
 /** `isRenderTaskGpuTimingSupported` on an engine's timing state. */
-export function renderTaskGpuTimingSupportedCpp(state: string): string {
+function renderTaskGpuTimingSupportedCpp(state: string): string {
     return `bbl::is_render_task_gpu_timing_supported(${state})`;
 }
 
@@ -4092,7 +4082,7 @@ const fogOptions = spelledOptions(FOG_OPTIONS);
  * engine argument only lets a stopped group still pose, so what travels
  * is whether the caller passed it.
  */
-export function gltfGoToFrameCpp(
+function gltfGoToFrameCpp(
     engine: string,
     group: string,
     frame: string,
@@ -4102,10 +4092,7 @@ export function gltfGoToFrameCpp(
 }
 
 /** `createHavokWorld`'s world over `scene`, its gravity the pin's default where omitted. */
-export function havokWorldCpp(
-    scene: string,
-    gravity: string | undefined,
-): string {
+function havokWorldCpp(scene: string, gravity: string | undefined): string {
     return `bbl::upstream::create_havok_world(${scene}, ${gravity ?? "bbl::upstream::pinned_default_gravity()"})`;
 }
 
@@ -4127,15 +4114,15 @@ export function babylonLoadOptionsCpp(
 }
 
 /** The pinned group operations and the native functions lowered from them. */
-export const ANIMATION_GROUP_NATIVES = {
+const ANIMATION_GROUP_NATIVES = {
     playAnimation: "play_animation",
     pauseAnimation: "pause_animation",
     stopAnimation: "stop_animation",
 } as const;
-export type AnimationGroupOperation = keyof typeof ANIMATION_GROUP_NATIVES;
+type AnimationGroupOperation = keyof typeof ANIMATION_GROUP_NATIVES;
 
 /** A group operation on a glTF animation group, which the engine holds. */
-export function gltfGroupOperationCpp(
+function gltfGroupOperationCpp(
     operation: AnimationGroupOperation,
     engine: string,
     group: string,
@@ -4297,7 +4284,7 @@ export function runtimeStreamsMeshCpp(engine: string, factory: string): string {
 }
 
 /** What `updateTexture2DFromPixels` reaches (`pixels-texture-writes.ts`). */
-export const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
+const PIXELS_TEXTURE_WRITES_FEATURE: Feature = "texture:pixels-writes";
 
 /**
  * A whole `GPUQueue.writeTexture` of a pixels texture's texels
@@ -4318,7 +4305,7 @@ export const PIXELS_TEXTURE_UPLOAD = {
  * the four region lanes, each a `std::optional<double>` (`std::nullopt`
  * for the pin's default).
  */
-export function updateTexture2DFromPixelsCpp(
+function updateTexture2DFromPixelsCpp(
     engine: string,
     texture: string,
     data: string,
@@ -4380,13 +4367,10 @@ function csgStep(
 }
 
 /** What a CSG solid's output mesh reaches (`CSG_OUTPUT`). */
-export const CSG_OUTPUT_FEATURES: readonly Feature[] = [
-    "mesh:csg",
-    "mesh:from-data",
-];
+const CSG_OUTPUT_FEATURES: readonly Feature[] = ["mesh:csg", "mesh:from-data"];
 
 /** What a CSG2 solid's output meshes reach (`CSG2_OUTPUT`). */
-export const CSG2_OUTPUT_FEATURES: readonly Feature[] = [
+const CSG2_OUTPUT_FEATURES: readonly Feature[] = [
     "mesh:csg2",
     "mesh:from-data",
 ];
@@ -4438,7 +4422,7 @@ function detachFunctionCpp(native: string): string {
  * list a vector of key codes, the multiplier a double, a missing one the
  * native default (`std::nullopt`).
  */
-export const CONFIGURABLE_FREE_CONTROL = {
+const CONFIGURABLE_FREE_CONTROL = {
     options: ["upKeys", "downKeys", "fastKeys", "fastMultiplier"],
     optionsRefusal: "configurable free camera controls",
     keysRefusal: "Configurable camera key lists require array literals.",
@@ -4466,11 +4450,7 @@ export const CONFIGURABLE_FREE_CONTROL = {
 } as const;
 
 /** `attachFreeControl(camera, canvas, scene)`: the native attachment, its detach callback the result. */
-export function freeControlCpp(
-    engine: string,
-    camera: string,
-    scene: string,
-): string {
+function freeControlCpp(engine: string, camera: string, scene: string): string {
     return `bbl::attach_free_control(${engine}, ${camera}, ${scene})`;
 }
 
@@ -4610,7 +4590,7 @@ function transformNodeCreationCpp(
 }
 
 /** `bbl::EffectTaskOptions`: its name, wrapper, target, clear flag and colour, spelled. */
-export function effectTaskOptionsCpp(
+function effectTaskOptionsCpp(
     name: string,
     effect: string,
     target: string,
@@ -4644,16 +4624,12 @@ export function renderTaskOptionsCpp(task: RenderTaskSpelling): string {
 }
 
 /** A task added to a scene that may be registered already: the native add checks at run time. */
-export function liveTaskAddCpp(
-    scene: string,
-    task: string,
-    atStart: boolean,
-): string {
+function liveTaskAddCpp(scene: string, task: string, atStart: boolean): string {
     return `bbl::add_live_task(${scene}, ${task}, ${atStart})`;
 }
 
 /** What a surface-sized render target texture (`createSurfaceRenderTargetTexture`) reaches beside a fixed one's. */
-export const SURFACE_RENDER_TARGET_FEATURES = [
+const SURFACE_RENDER_TARGET_FEATURES = [
     "frame-graph:surface-target",
     "engine:gpu-retirement",
 ] as const satisfies readonly Feature[];
@@ -4708,7 +4684,7 @@ export function conditionalTestCpp(test: SpelledField): string {
  * (`selectConditionalOptions`, the entry compiler's rule); `fixed`
  * options decide generated artifacts and refuse to differ.
  */
-export function resolvedBagOptions(
+function resolvedBagOptions(
     bag: SpelledField,
     resolve: (literal: SpelledField) => Record<string, string>,
     fixed: readonly string[] = [],
@@ -4725,11 +4701,7 @@ export function resolvedBagOptions(
 }
 
 /** A task added to a scene not registered yet, or to a frame-graph context: last, or first (`addTaskAtStart`). */
-export function taskAddCpp(
-    owner: string,
-    task: string,
-    atStart: boolean,
-): string {
+function taskAddCpp(owner: string, task: string, atStart: boolean): string {
     return `bbl::${atStart ? "add_task_at_start" : "add_task"}(${owner}, ${task})`;
 }
 
@@ -4737,7 +4709,7 @@ export function taskAddCpp(
  * A frame-graph context's `update`: called each frame before its graph
  * runs, with the frame's delta (`engine._currentDelta`).
  */
-export const FRAME_GRAPH_CONTEXT_UPDATE = {
+const FRAME_GRAPH_CONTEXT_UPDATE = {
     name: "update",
     natives: ["float"],
     argument: ([delta]) => `bbl::ir::Value(static_cast<double>(${delta}))`,
@@ -4762,7 +4734,7 @@ export function taskGateStoreCpp(
  * `setLightIntensity(light, value)` / `setLightDiffuseColor(light, rgb)`:
  * the light record's setter; both pipelines spell it here.
  */
-export function lightParameterSetCpp(
+function lightParameterSetCpp(
     engine: string,
     light: string,
     color: boolean,
@@ -4875,7 +4847,7 @@ export const FRAME_GRAPH_CONTEXT_TASK_OPERATIONS: Readonly<
  * with the material its options override or, without one, its own
  * (`opts?.material ?? mesh.material`).
  */
-export function renderTaskMeshAddCpp(
+function renderTaskMeshAddCpp(
     engine: string,
     task: string,
     mesh: string,
@@ -5272,7 +5244,7 @@ export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
  * options are not spelled yet.
  */
 /** `disposeSoundSource`: the source's nodes released. */
-export function soundSourceDisposalCpp(source: string): string {
+function soundSourceDisposalCpp(source: string): string {
     return `bbl::dispose_sound_source(${source})`;
 }
 
@@ -5425,7 +5397,7 @@ function editGizmoOperations(): Record<string, EngineOperation> {
 }
 
 /** The features an overlay scene reaches (the pin's overlay-scene.ts and the frame-graph targets it borrows). */
-export const OVERLAY_SCENE_FEATURES = [
+const OVERLAY_SCENE_FEATURES = [
     "scene:overlay",
     "renderer:geometry-output",
     "frame-graph:resources",
@@ -5433,7 +5405,7 @@ export const OVERLAY_SCENE_FEATURES = [
 ] as const;
 
 /** `createOverlayScene`'s targets: its color target and its optional resolve target (none an invalid handle). */
-export function overlayTargetsCpp(rt: string, rst?: string): string {
+function overlayTargetsCpp(rt: string, rst?: string): string {
     return `bbl::OverlayTargets{${rt}, ${rst ?? "bbl::RenderTargetHandle{}"}}`;
 }
 
@@ -5772,7 +5744,7 @@ function textRunCpp(run: SpelledField): string {
  * A run reference (`GlyphRun | number`) a dynamic place holds, as the
  * native `bbl::TextRunRef`: a number is a run's index.
  */
-export function textRunRefCpp(boxed: string): string {
+function textRunRefCpp(boxed: string): string {
     return `[](const bbl::ir::Value& ref) -> bbl::TextRunRef { if (const auto* index = ref.get_if<double>()) return *index; return bbl::ir::unbox_engine<bbl::TextRun>(ref, "a GlyphRun"); }(${boxed})`;
 }
 
@@ -5974,7 +5946,7 @@ function optionalPhysicsPointCpp(point: SpelledField): string {
  * The `ParallaxOcclusionProps` members after `heightTexture`, the native
  * field each lands in and its kind, as both pipelines read them.
  */
-export const PARALLAX_OCCLUSION_PROPS = [
+const PARALLAX_OCCLUSION_PROPS = [
     ["heightScale", "height_scale", "number"],
     ["heightCenter", "height_center", "number"],
     ["heightChannel", "height_channel", "string"],
@@ -6010,7 +5982,7 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
 }
 
 /** `createBankedFreeCamera`, its up vector the pin's default where omitted. Both pipelines spell it. */
-export function bankedFreeCameraCpp(
+function bankedFreeCameraCpp(
     engine: string,
     position: string,
     target: string,
@@ -6020,17 +5992,17 @@ export function bankedFreeCameraCpp(
 }
 
 /** `createQuatFromLookDirectionRH`'s four lanes. Both pipelines spell it. */
-export function lookDirectionQuatCpp(forward: string, up: string): string {
+function lookDirectionQuatCpp(forward: string, up: string): string {
     return `bbl::upstream::quat_from_look_direction_rh(${forward}, ${up})`;
 }
 
 /** `disposeSurface`. Both pipelines spell it. */
-export function surfaceDisposalCpp(surface: string): string {
+function surfaceDisposalCpp(surface: string): string {
     return `bbl::dispose_surface(${surface})`;
 }
 
 /** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. Both pipelines spell it. */
-export function shaderTextureSlotByNameCpp(
+function shaderTextureSlotByNameCpp(
     engine: string,
     material: string,
     name: string,
@@ -6040,7 +6012,7 @@ export function shaderTextureSlotByNameCpp(
 }
 
 /** A shader material's storage buffer bound at its slot, or by its name (`byName`). Both pipelines spell it. */
-export function shaderStorageBufferCpp(
+function shaderStorageBufferCpp(
     engine: string,
     material: string,
     slot: string,
@@ -6051,7 +6023,7 @@ export function shaderStorageBufferCpp(
 }
 
 /** `onCsmReceiverUpdate`: the receiver packer's subscription, its native disposer. Both pipelines spell it. */
-export function csmReceiverUpdateCpp(
+function csmReceiverUpdateCpp(
     engine: string,
     generator: string,
     callback: string,
@@ -6060,17 +6032,17 @@ export function csmReceiverUpdateCpp(
 }
 
 /** `disposeUtilityLayer`. Both pipelines spell it. */
-export function utilityLayerDisposalCpp(engine: string, layer: string): string {
+function utilityLayerDisposalCpp(engine: string, layer: string): string {
     return `bbl::dispose_utility_layer(${engine}, ${layer})`;
 }
 
 /** The meshes the pin's container walk finds under scene nodes (`getContainerMeshes({ entities })`), as both pipelines spell it. */
-export function nodeContainerMeshesCpp(engine: string, nodes: string): string {
+function nodeContainerMeshesCpp(engine: string, nodes: string): string {
     return `bbl::container_meshes(${engine}, ${nodes})`;
 }
 
 /** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
-export function physicsBodyInstanceCountCpp(body: string): string {
+function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
 }
 
@@ -6113,7 +6085,7 @@ export const PHYSICS_PRIVATE = {
  * its `[status, value]` result where it returns one. Both pipelines spell
  * them.
  */
-export const HAVOK_NATIVE_CALLS: Readonly<
+const HAVOK_NATIVE_CALLS: Readonly<
     Record<
         string,
         {
@@ -6161,9 +6133,7 @@ function havokNumbersCpp(field: SpelledField): string {
  * `HAVOK_NATIVE_CALLS`), named by the member chain the IR folds into them
  * (`foldPhysicsPrivateMembers`): no pinned export names them.
  */
-export const PHYSICS_PRIVATE_OPERATIONS: Readonly<
-    Record<string, EngineOperation>
-> = {
+const PHYSICS_PRIVATE_OPERATIONS: Readonly<Record<string, EngineOperation>> = {
     "PhysicsBody._world": {
         features: [],
         parameters: [handle("physics-body")],
@@ -6311,10 +6281,7 @@ function physicsVectorCpp(field: SpelledField, what: string): string {
 const QUATERNION_LANES = ["x", "y", "z", "w"] as const;
 
 /** A physics rotation, `bbl::Vec4d`: an object literal's lanes, else those of an object the run holds. */
-export function physicsQuaternionCpp(
-    field: SpelledField,
-    what: string,
-): string {
+function physicsQuaternionCpp(field: SpelledField, what: string): string {
     const components = QUATERNION_LANES.map((lane) => field.field?.(lane));
     const lanes = components.every((component) => component !== undefined)
         ? components.map((component, index) =>
@@ -6326,7 +6293,7 @@ export function physicsQuaternionCpp(
 }
 
 /** An optional physics rotation (`physicsQuaternionCpp`), `bbl::js::Nullable<bbl::Vec4d>`: absent where it is nullish. */
-export function nullablePhysicsQuaternionCpp(
+function nullablePhysicsQuaternionCpp(
     field: SpelledField | undefined,
     what: string,
 ): string {
@@ -6343,7 +6310,7 @@ export function nullablePhysicsQuaternionCpp(
 }
 
 /** Why a heightfield whose options name anything but its ground mesh refuses. */
-export const PHYSICS_HEIGHTFIELD_REFUSAL =
+const PHYSICS_HEIGHTFIELD_REFUSAL =
     "Heightfields currently require a groundMesh square grid.";
 
 /**
@@ -6351,7 +6318,7 @@ export const PHYSICS_HEIGHTFIELD_REFUSAL =
  * receives them: each optional (an omitted one keeps the shape-derived
  * value), in the struct's order.
  */
-export const PHYSICS_MASS_PROPERTIES = {
+const PHYSICS_MASS_PROPERTIES = {
     options: [
         ["centerOfMass", "vec3"],
         ["mass", "number"],
@@ -6368,14 +6335,14 @@ export const PHYSICS_MASS_PROPERTIES = {
  * the pin hands the back end as a uint32 (ToUint32), as both pipelines
  * spell it.
  */
-export const PHYSICS_SHAPE_FILTER_MASKS = {
+const PHYSICS_SHAPE_FILTER_MASKS = {
     setPhysicsShapeFilterMembershipMask:
         "bbl::upstream::set_physics_shape_filter_membership_mask",
     setPhysicsShapeFilterCollideMask:
         "bbl::upstream::set_physics_shape_filter_collide_mask",
 } as const;
 
-export function physicsShapeFilterMaskCpp(
+function physicsShapeFilterMaskCpp(
     name: keyof typeof PHYSICS_SHAPE_FILTER_MASKS,
     world: string,
     shape: string,
@@ -6536,7 +6503,7 @@ export const ENVIRONMENT_ROTATION = {
 
 /** The engine operations by pinned export name (`createSphere`). */
 /** The features a body's debug geometry shown as a mesh reaches (`showPhysicsBodyCpp`). */
-export const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
+const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
     "physics:viewer",
     "mesh:from-data",
     "material:shader",
@@ -6549,7 +6516,7 @@ export const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
  * fit reads where it fills a caster's bounds (the pin's bounds provider):
  * its feature and its native call, for both pipelines.
  */
-export const DEFORMABLE_SHADOW_BOUNDS = {
+const DEFORMABLE_SHADOW_BOUNDS = {
     enableMorphTargetShadows: {
         feature: "shadow:morph-bounds",
         cpp: (engine: string, generator: string): string =>
@@ -12410,7 +12377,7 @@ function operations<
  * sourceVertexOffset?)` and the other attributes' updates: the pin's range
  * write (`update_mesh_<attribute>`), as both pipelines spell it.
  */
-export const MESH_ATTRIBUTE_UPDATES = {
+const MESH_ATTRIBUTE_UPDATES = {
     operations: [
         ["updateMeshPositions", "positions"],
         ["updateMeshUvs", "uvs"],
@@ -12770,7 +12737,7 @@ export const PBR_LIGHTMAP_REFUSALS = {
 } as const;
 
 /** `setPbrLightmap`'s native call: the material, its file texture and its run-time level. */
-export function pbrLightmapCpp(
+function pbrLightmapCpp(
     engine: string,
     material: string,
     texture: string,
@@ -12796,8 +12763,7 @@ export const SPRITE_CUSTOM_SHADER_FAMILIES = {
     createBillboardCustomShader: "billboard",
 } as const;
 
-export type SpriteCustomShaderFactory =
-    keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
+type SpriteCustomShaderFactory = keyof typeof SPRITE_CUSTOM_SHADER_FAMILIES;
 
 /** The refusals of a descriptor's options a factory does not reach. */
 export const spriteCustomShaderRefusals = (

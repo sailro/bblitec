@@ -3,64 +3,6 @@ import { EmissionMap } from "./emission-transaction.js";
 import type { DataLowerer } from "./data-lowering.js";
 import { isStringValue, type Value } from "./types.js";
 import { compileDateLocaleString } from "./locale.js";
-import { isLibraryStatic } from "./symbols.js";
-import { nativeFunctionValue } from "./native-function-values.js";
-import { EPOCH_MILLISECONDS_CPP } from "./clocks.js";
-
-/**
- * `Date.now` read as a value (`deps.stamp ?? Date.now`): a function reading
- * the wall clock, which the library's reads without its receiver.
- */
-export function dateNowFunctionValue(
-    context: Parameters<typeof nativeFunctionValue>[0],
-    expression: ts.Expression,
-): Value | undefined {
-    if (
-        (ts.isPropertyAccessExpression(expression) &&
-            expression.name.text !== "now") ||
-        !isLibraryStatic(context.checker, expression, "Date", "now")
-    )
-        return undefined;
-    return nativeFunctionValue(
-        context,
-        expression,
-        {
-            kind: "function",
-            parameters: [],
-            result: { kind: "number" },
-            identity: true,
-        },
-        `return ${EPOCH_MILLISECONDS_CPP};`,
-    );
-}
-
-/** The default Intl formatter captures its host time zone at construction. */
-export function compileDateTimeFormat(
-    lowerer: DataLowerer,
-    expression: ts.CallExpression | ts.NewExpression,
-): Value | undefined {
-    if (
-        !isLibraryStatic(
-            lowerer.context.checker,
-            lowerer.context.unwrap(expression.expression),
-            "Intl",
-            "DateTimeFormat",
-        )
-    )
-        return undefined;
-    if (expression.arguments?.length)
-        lowerer.context.fail(
-            expression,
-            "Intl.DateTimeFormat currently supports the default locale and options.",
-        );
-    lowerer.context.reachJsData();
-    return {
-        kind: "data",
-        cpp: "bbl::js::make_date_time_format()",
-        dataType: { kind: "date-time-format" },
-        impure: true,
-    };
-}
 
 export function compileDateTimeFormatMethod(
     lowerer: DataLowerer,

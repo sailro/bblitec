@@ -77,7 +77,7 @@ const geometryTextureFormat: TableOption = {
     label: "geometry_format",
 };
 
-export function geometryEnumMember(type: GeometryTextureTypeName): string {
+function geometryEnumMember(type: GeometryTextureTypeName): string {
     return type.toLowerCase();
 }
 

@@ -43,26 +43,3 @@ export function nativeFunctionValue(
         type,
     );
 }
-
-export function arrayFunctionValue(
-    context: Context & Pick<LoweringServices, "libraryGlobal" | "reachJson">,
-    access: ts.PropertyAccessExpression,
-): Value | undefined {
-    if (
-        access.name.text !== "isArray" ||
-        context.libraryGlobal(access.expression) !== "Array"
-    )
-        return undefined;
-    context.reachJson();
-    return nativeFunctionValue(
-        context,
-        access,
-        {
-            kind: "function",
-            parameters: [{ kind: "json" }],
-            result: { kind: "boolean" },
-            identity: true,
-        },
-        "return argument_0.is_array();",
-    );
-}

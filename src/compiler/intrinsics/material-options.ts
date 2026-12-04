@@ -171,7 +171,7 @@ export interface CompiledSubsurfaceOptions {
 }
 
 /** A static RGB tuple in the source shape `compileColor3` accepts. */
-export function staticColor3Value(
+function staticColor3Value(
     context: PositiveIntegerContext,
     expression: ts.Expression,
 ): readonly [number, number, number] | undefined {
@@ -226,29 +226,6 @@ function staticTupleChannels(
     return r === undefined || g === undefined || b === undefined
         ? undefined
         : [r, g, b];
-}
-
-/**
- * A setter's linear-RGB argument as both halves its caller needs: the
- * channels generation folds into static material state, and the emitted
- * colour. This remains the stricter path for setters whose reached slice
- * needs the channel values themselves at generation.
- */
-export function requiredStaticColor3(
-    context: Parameters<typeof staticColor3Value>[0] & {
-        compileColor3(expression: ts.Expression): string;
-    },
-    expression: ts.Expression,
-    message: string,
-): { cpp: string; channels: readonly [number, number, number] } {
-    // Compiled first, so a `{ r, g, b }` object meets the colour compiler's
-    // own refusal rather than this setter's static-channel message.
-    const cpp = context.compileColor3(expression);
-    const channels = staticColor3Value(context, expression);
-    if (!channels || channels.some((channel) => !Number.isFinite(channel))) {
-        context.fail(expression, message);
-    }
-    return { cpp, channels };
 }
 
 function requiredStaticFiniteNumber(

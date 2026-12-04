@@ -68,9 +68,6 @@ import {
 
 import {
     dataTypesEqual,
-    unrecordedFact,
-    pinnedHandleKind,
-    platformHandleKind,
     isTypedArrayType,
     isTypedArrayUnion,
     typedArrayStoreExpression,
@@ -138,96 +135,6 @@ function calledMember(
         lowerer.context.checker,
         lowerer.context.unwrap(call.expression),
     );
-}
-
-/**
- * Array and binary-view predicates share the same finite data discrimination.
- * A document answers both at run time: an array, or a typed array it holds.
- */
-export function compileArrayPredicateOverData(
-    lowerer: DataLowerer,
-    call: ts.CallExpression,
-): Value | undefined {
-    const callee = calledMember(lowerer, call);
-    if (!callee || call.arguments.length !== 1) {
-        return undefined;
-    }
-    const global = lowerer.context.libraryGlobal(callee.expression);
-    const binaryView = global === "ArrayBuffer" && callee.name === "isView";
-    if (!binaryView && !(global === "Array" && callee.name === "isArray"))
-        return undefined;
-    const value = lowerer.context.compileValue(argumentAt(call, 0));
-    const decided = (answer: boolean): Value => {
-        lowerer.context.emitDiscardedValue(value);
-        return {
-            kind: "boolean",
-            cpp: answer ? "true" : "false",
-            staticBoolean: answer,
-            dataType: { kind: "boolean" },
-        };
-    };
-    if (value.kind === "tuple") return decided(!binaryView);
-    if (
-        [
-            "record",
-            "json-null",
-            "number",
-            "boolean",
-            "string",
-            "callback",
-            "void",
-        ].includes(value.kind)
-    )
-        return decided(false);
-    const optional = value.dataType?.kind === "optional";
-    const dataType =
-        value.dataType?.kind === "optional"
-            ? value.dataType.inner
-            : value.dataType;
-    if (
-        !dataType ||
-        dataType.kind === "numberindex" ||
-        (dataType.kind === "union" &&
-            dataType.members.some((member) => member.kind === "numberindex"))
-    )
-        return undefined;
-    const unrecorded = unrecordedFact(dataType, "arrayness");
-    if (unrecorded) return lowerer.context.fail(call, unrecorded);
-    // A document answers at run time: it may hold a typed array as itself.
-    const documentTest = binaryView ? "is_array_buffer_view" : "is_array";
-    if (dataType.kind === "json" && !optional)
-        return {
-            kind: "boolean",
-            cpp: `${value.cpp}.${documentTest}()`,
-            dataType: { kind: "boolean" },
-        };
-    const matchesType = (type: DataType): boolean =>
-        binaryView
-            ? isTypedArrayType(type) ||
-              type.kind === "dataview" ||
-              type.kind === "bufferview"
-            : ["vector", "span", "tuple", "product", "table"].includes(
-                  type.kind,
-              );
-    const member = optional ? "(*candidate)" : "candidate";
-    const predicate =
-        dataType.kind === "json"
-            ? `${member}.${documentTest}()`
-            : dataType.kind === "union"
-              ? `std::array<bool, ${dataType.members.length}>{${dataType.members.map(matchesType).join(", ")}}[${member}.index()]`
-              : matchesType(dataType)
-                ? "true"
-                : "false";
-    if (
-        knownCondition(predicate) === false ||
-        (knownCondition(predicate) === true && !optional)
-    )
-        return decided(knownCondition(predicate) === true);
-    return {
-        kind: "boolean",
-        cpp: `([](const auto& candidate) { return ${optional ? "candidate.has_value() && " : ""}${predicate}; }(${value.cpp}))`,
-        dataType: { kind: "boolean" },
-    };
 }
 
 /**
@@ -434,28 +341,6 @@ const snapshotInvalidatingMethods: ReadonlySet<string> = new EmissionSet([
     "clear",
     "delete",
 ]);
-
-/**
- * Compiles data-container method calls (`push`, `pop`, `fill`) and the
- * `new Array(n).fill(v)` chain.
- */
-export function mayCompileDataMethodCall(
-    context: Parameters<typeof receiverType>[0],
-    callee: NamedMember,
-): boolean {
-    const { checker } = context;
-    const owner = checker.getNonNullableType(
-        receiverType(context, callee.expression),
-    );
-    // Handle methods belong to their platform adapter. Plain records may
-    // contain stored callbacks and still need the data-method dispatcher.
-    return (
-        !staticMemberReceiver(checker, callee.expression) &&
-        !pinnedHandleKind(owner) &&
-        !platformHandleKind(owner) &&
-        !["number", "boolean"].includes(valueKindOf(owner))
-    );
-}
 
 /**
  * A class, namespace or built-in global receiver (`Object.keys(o)`) makes a

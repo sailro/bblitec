@@ -1,5 +1,4 @@
 import { EmissionWeakMap } from "./emission-transaction.js";
-import type { LoweringServices } from "./lowering-services.js";
 /**
  * A URL a scene function produces from a canvas it draws, executed at
  * generation by the bake that consumes it.
@@ -31,14 +30,8 @@ import {
     ownsCanvas,
     sameFileClosure,
 } from "./browser-texture-function.js";
-import type { Value } from "./types.js";
 import { tryResolveFunctionDeclaration } from "./user-functions.js";
 import { isLibraryStatic } from "./symbols.js";
-
-interface ExecutedUrlCallContext extends Pick<
-    LoweringServices,
-    "checker" | "options" | "browserTextureFunctions" | "fail"
-> {}
 
 function createsObjectUrl(node: ts.Node, checker: ts.TypeChecker): boolean {
     return containsValueNode(
@@ -119,16 +112,4 @@ export function executedUrlReference(
     if (module === undefined || module.startsWith(".."))
         return `'${name}' lives outside the repository.`;
     return { module, exportName: name };
-}
-
-export function compileExecutedUrlFunctionCall(
-    context: ExecutedUrlCallContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    const reference = executedUrlReference(context.checker, call, callee);
-    if (reference === undefined) return undefined;
-    if (typeof reference === "string") return context.fail(call, reference);
-    context.browserTextureFunctions.add(reference.exportName);
-    return { kind: "executed-url", cpp: "", executedUrl: reference };
 }

@@ -61,7 +61,7 @@ export interface PageSearchOptions {
 }
 
 /** The `location` properties generation knows: the deployment URL's. */
-export const LOCATION_PROPERTIES = [
+const LOCATION_PROPERTIES = [
     "origin",
     "href",
     "pathname",
@@ -105,7 +105,7 @@ export function deploymentLocation(
  * (`new URL(path, import.meta.url)`) is read against this root.
  */
 export const nativeModuleUrl = "https://bblite.invalid/";
-export const nativeModuleOrigin = new URL(nativeModuleUrl).origin;
+const nativeModuleOrigin = new URL(nativeModuleUrl).origin;
 
 /**
  * `new URL(path, import.meta.url)` as the package resolves it: the

@@ -1,18 +1,4 @@
-// `enableGeometryVelocity(task, options)` (`frame-graph/enable-geometry-velocity.ts`).
-//
-// The enabler installs module state the PBR geometry composer reads, so
-// composition settles it for the whole program (`pinned-geometry-velocity.ts`)
-// and the call must run unconditionally before scene registration. What it
-// installs on the task -- the previous-depth flag the params block carries
-// and the perspective-camera check -- is the native call's.
-import type ts from "typescript";
-import { argumentAt } from "../syntax.js";
-import type { GeometryOutputTaskManifest, Value } from "../types.js";
-import {
-    compileOptionalStaticBoolean,
-    validateObjectProperties,
-} from "../option-helpers.js";
-import type { EngineIntrinsicContext } from "./engine.js";
+import type { GeometryOutputTaskManifest } from "../types.js";
 
 /** The previous-depth contract stores view depth in velocity Z, which needs an RGBA float target. */
 const PREVIOUS_DEPTH_FORMATS: ReadonlySet<string> = new Set([
@@ -44,57 +30,3 @@ export const GEOMETRY_VELOCITY = {
     cpp: (engine: string, task: string, previousDepth: boolean): string =>
         `bbl::upstream::enable_geometry_velocity(${engine}, ${task}, ${previousDepth ? "true" : "false"})`,
 } as const;
-
-export function compileEnableGeometryVelocity(
-    context: EngineIntrinsicContext,
-    call: ts.CallExpression,
-): Value {
-    context.expectArgumentCount(call, 1, 2);
-    const task = context.compileValue(argumentAt(call, 0));
-    const manifest = task.kind === "task" ? task.geometryTask : undefined;
-    if (!manifest) {
-        return context.fail(
-            call,
-            "enableGeometryVelocity requires a createGeometryRendererTask task.",
-        );
-    }
-    const optionsExpression = call.arguments[1];
-    let previousDepthExpression: ts.Expression | undefined;
-    if (optionsExpression) {
-        const options = context.expectObjectLiteral(optionsExpression);
-        validateObjectProperties(
-            context,
-            options,
-            ["previousDepth"],
-            "enableGeometryVelocity options support previousDepth.",
-        );
-        previousDepthExpression = context.objectProperty(
-            options,
-            "previousDepth",
-        );
-    }
-    const previousDepth = compileOptionalStaticBoolean(
-        context,
-        previousDepthExpression,
-        false,
-        "enableGeometryVelocity previousDepth",
-    );
-    const refusal = GEOMETRY_VELOCITY.refusal(manifest, previousDepth);
-    if (refusal) return context.fail(call, refusal);
-    if (
-        context.engineLifecycle.engineHasStarted() ||
-        context.hasRegisteredScene() ||
-        context.isRuntimeResourceConstruction()
-    )
-        return context.fail(call, GEOMETRY_VELOCITY.lateRefusal);
-    context.sceneManifest.recordGeometryVelocity(manifest, previousDepth, call);
-    context.reachFeature(GEOMETRY_VELOCITY.feature, call);
-    return {
-        kind: "void",
-        cpp: GEOMETRY_VELOCITY.cpp(
-            context.requireEngine(task, call),
-            task.cpp,
-            previousDepth,
-        ),
-    };
-}

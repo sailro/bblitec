@@ -13,12 +13,7 @@
 import ts from "typescript";
 import { bindingReferences } from "./binding-references.js";
 import type { LoweringServices } from "./lowering-services.js";
-import {
-    declaredSymbol,
-    namedMember,
-    resolvedSymbol,
-    type NamedMember,
-} from "./symbols.js";
+import { declaredSymbol, namedMember, resolvedSymbol } from "./symbols.js";
 import {
     argumentAt,
     isBlockOrSourceFile,
@@ -26,7 +21,6 @@ import {
     unwrapExpression,
     variableKind,
 } from "./syntax.js";
-import type { Value } from "./types.js";
 
 /** The idiom's three statements, by the nodes lowering reads. */
 interface TaskListRemoval {
@@ -168,61 +162,4 @@ export function taskListRemoval(
     )
         return undefined;
     return { lookup: lookup.call, splice: splice.call };
-}
-
-/**
- * `tasks.indexOf(task)` and `tasks.splice(i, 1)` of a removal idiom, over
- * the native list of the graph `tasks` holds.
- */
-export function compileTaskListRemovalCall(
-    context: TaskListContext &
-        Pick<
-            LoweringServices,
-            | "compileValue"
-            | "compileNumber"
-            | "expectKind"
-            | "expectSameEngine"
-            | "reachFeature"
-            | "reachJsData"
-        >,
-    call: ts.CallExpression,
-    member: NamedMember,
-): Value | undefined {
-    if (member.name !== "indexOf" && member.name !== "splice") return undefined;
-    const receiver = unwrapExpression(member.expression);
-    const declaration = ts.isIdentifier(receiver)
-        ? resolvedSymbol(context.checker, receiver)?.valueDeclaration
-        : undefined;
-    const read =
-        declaration &&
-        ts.isVariableDeclaration(declaration) &&
-        declaration.initializer
-            ? unwrapExpression(declaration.initializer)
-            : undefined;
-    const removal =
-        read &&
-        ts.isPropertyAccessExpression(read) &&
-        read.name.text === "_tasks"
-            ? taskListRemoval(context, read)
-            : undefined;
-    if (!removal || (call !== removal.lookup && call !== removal.splice))
-        return undefined;
-    const graph = context.compileValue(receiver);
-    context.reachJsData();
-    if (call === removal.lookup) {
-        const task = context.compileValue(argumentAt(call, 0));
-        if (task.kind !== "compute-task")
-            context.expectKind(task, "task", argumentAt(call, 0));
-        context.expectSameEngine(graph, task, call);
-        return {
-            kind: "number",
-            cpp: `bbl::js::array_index_of(${graph.cpp}.tasks, ${task.cpp})`,
-            dataType: { kind: "number" },
-        };
-    }
-    context.reachFeature("frame-graph:task-removal", call);
-    return {
-        kind: "void",
-        cpp: `bbl::js::array_splice_one(${graph.cpp}.tasks, ${context.compileNumber(argumentAt(call, 0), "double")})`,
-    };
 }

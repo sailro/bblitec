@@ -106,7 +106,7 @@ interface StoredClassField extends DataStructField {
 }
 
 /** Store `source` into a class field slot the shared object layout allocated. */
-export function storeClassField(
+function storeClassField(
     context: Pick<
         LoweringServices,
         "emit" | "fail" | "compileForDataSink" | "compileValue" | "dataLowerer"

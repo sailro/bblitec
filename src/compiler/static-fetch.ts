@@ -4,25 +4,17 @@ import { localAssetPath } from "../asset-source.js";
 // Closed asset discovery serves both generation-time inputs and owned fetch
 // responses in asynchronous realms. Other asset consumers retain native paths.
 import ts from "typescript";
-import { argumentAt } from "./syntax.js";
-import { cacheOnlyRequestOptions } from "./http.js";
 import { readdirSync, statSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 
-import { floatLiteral } from "../cpp-literals.js";
-import { readAssetBytesSync, readAssetTextSync } from "./asset-bytes-sync.js";
-import {
-    assetPathCpp,
-    canonicalLocalAssetSource,
-    resolveBundledAsset,
-} from "./assets.js";
+import { readAssetBytesSync } from "./asset-bytes-sync.js";
+import { canonicalLocalAssetSource, resolveBundledAsset } from "./assets.js";
 import {
     deploymentAssetSource,
     deploymentUrl,
     packagedResponseUrl,
 } from "./deployment.js";
 import { assetUrlDomain } from "./asset-url-domain.js";
-import { jsonToValue, type JsonValuePolicy } from "./json-value.js";
 import { isStringValue, type CompileAsset, type Value } from "./types.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
 import { unlessRefused } from "./compile-error.js";
@@ -50,87 +42,6 @@ export interface StaticFetchContext extends Pick<
     | "inlinedParameterArgument"
     | "runCallOverHeldData"
 > {}
-
-export function compileStaticFetch(
-    context: StaticFetchContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    if (context.libraryGlobal(callee) !== "fetch") {
-        return undefined;
-    }
-    if (
-        call.arguments.length !== 1 &&
-        !(
-            call.arguments.length === 2 &&
-            cacheOnlyRequestOptions(context, call.arguments[1])
-        )
-    ) {
-        context.fail(
-            call,
-            "Generation-time fetch requires one static URL argument and at most a cache mode.",
-        );
-    }
-    const url = argumentAt(call, 0);
-    const response = context.options.workers !== undefined;
-    const discovery = discoverPackagedAssets(
-        context,
-        url,
-        registerAs(context, "binary"),
-        () => true,
-    );
-    if (discovery)
-        return response
-            ? ownedPackagedResponse(
-                  context,
-                  url,
-                  discovery.assets,
-                  discovery.selected,
-              )
-            : packagedAssetFetch(context, url, discovery);
-    if (ts.isIdentifier(url)) {
-        // An inlined call's parameter a call's result fills reads that
-        // call's text, which a generation run computes.
-        const bound = context.bindings.lookupOptional(url);
-        if (
-            bound &&
-            bound.staticString === undefined &&
-            !(bound.parameterBinding && context.inlinedCallArgument(url))
-        ) {
-            context.fail(
-                url,
-                `Generation-time fetch URL '${url.text}' lost its static value (${bound.kind}: ${bound.cpp}).`,
-                "static-value-required",
-            );
-        }
-    }
-    const logicalSource = context.compileStringLiteral(argumentAt(call, 0));
-    const source = resolveBundledAsset(
-        logicalSource,
-        context.options.fileName,
-        context.options,
-    );
-    // Only an owned response settles at run time; a generation-known one
-    // reads the file.
-    if (response)
-        return ownedPackagedResponse(
-            context,
-            url,
-            [packagedFetchCandidate(context, logicalSource)],
-            { kind: "string", cpp: context.cppString(logicalSource) },
-        );
-    if (
-        deploymentAssetSource(logicalSource, context.options) === source &&
-        !readablePackagedAsset(context, source)
-    )
-        throw new ApplicationRealmRequired();
-    return {
-        kind: "static-fetch-response",
-        cpp: "",
-        staticString: source,
-        packagedSources: [source],
-    };
-}
 
 /**
  * Packages the finite local files a runtime string may select and returns a
@@ -177,28 +88,6 @@ function registerAs(
     kind: CompileAsset["kind"],
 ): PackagedAssetRegistration {
     return (source) => context.assetRegistry.registerAsset(source, kind).output;
-}
-
-/**
- * Readability is shared by literal, candidate-table and directory discovery.
- * A local file answers from its directory entry, without reading it.
- */
-/**
- * The text of the packaged file a fetch of `url` serves, read at
- * generation, or undefined where the package holds none: the file a static
- * fetch URL resolves to (`compileStaticFetch`).
- */
-export function packagedFetchText(
-    context: Pick<StaticFetchContext, "options">,
-    url: string,
-): string | undefined {
-    const source = resolveBundledAsset(
-        url,
-        context.options.fileName,
-        context.options,
-    );
-    if (!readablePackagedAsset(context, source)) return undefined;
-    return readAssetTextSync(source, context.options.fileName);
 }
 
 export function readablePackagedAsset(
@@ -408,72 +297,6 @@ export function packagedUrlAssets(
     };
 }
 
-/** What registering a URL's packaged responses needs beyond the static fetch. */
-export type PackagedResponseContext = StaticFetchContext &
-    Pick<LoweringServices, "emit" | "dataTypes" | "allocateTemporaryCppName">;
-
-/**
- * A URL argument a platform object fetches at run time: each file it may
- * select (`packagedUrlAssets`, limited to what `accepts`) is packaged, and
- * one constant `PackagedFetchEntry` table, keyed by the URL a fetch of
- * `spell(url)` requests, is registered with the site's realm once, so the
- * fetch reads the package -- a single `Range` of it included. A
- * generation-known absolute HTTP(S) URL no package holds is fetched over
- * HTTP, as the browser fetches it. Returns the files and the URL, pinned in
- * source order into a `label` temporary, as a C++ `std::string` expression.
- */
-export function registeredPackagedUrl(
-    context: PackagedResponseContext,
-    site: ts.Node,
-    argument: ts.Expression,
-    {
-        accepts,
-        refusal,
-        spell = (url) => url,
-        label,
-        stem,
-    }: {
-        readonly accepts: (source: string) => boolean;
-        readonly refusal: string;
-        readonly spell?: (url: string) => string;
-        readonly label: string;
-        /** The table's and the registration's temporary name stem. */
-        readonly stem: string;
-    },
-): { url: string; assets: readonly PackagedUrlAsset[] } {
-    const packaged = packagedUrlAssets(context, argument, "binary", accepts);
-    const remote =
-        packaged?.assets.length === 0 &&
-        /^https?:\/\//i.test(packaged.selected.staticString ?? "");
-    if (!packaged || (packaged.assets.length === 0 && !remote))
-        return context.fail(argument, refusal);
-    const url = context.bindings.pinValueToTemporary(
-        {
-            kind: "string",
-            cpp: context.dataLowerer.compileKnownValueForSink(
-                packaged.selected,
-                { kind: "string" },
-                argument,
-            ),
-        },
-        label,
-        argument,
-    );
-    if (remote) return { url: `std::string(${url.cpp})`, assets: [] };
-    const table = context.dataTypes.registerSharedConstantArray(
-        `${stem}_responses`,
-        "bbl::pal::PackagedFetchEntry",
-        packagedResponseEntries(context, packaged.assets, spell),
-        false,
-        site,
-    );
-    const registered = context.allocateTemporaryCppName(`${stem}_registered`);
-    context.emit(
-        `[[maybe_unused]] static thread_local const bool ${registered} = ${packagedResponsesRegistrationCpp(context, table)};`,
-    );
-    return { url: `std::string(${url.cpp})`, assets: packaged.assets };
-}
-
 /** Each packaged asset as the response (`PackagedFetchEntry`) a fetch of its URL, as `spell` requests it, answers. */
 export function packagedResponseEntries(
     context: Pick<StaticFetchContext, "cppString" | "options">,
@@ -617,131 +440,6 @@ function isRemoteCandidate(
     } catch {
         return false;
     }
-}
-
-export function compileStaticFetchMethod(
-    context: StaticFetchContext,
-    call: ts.CallExpression,
-    owner: Value,
-    method: string,
-): Value | undefined {
-    if (owner.kind !== "static-fetch-response") return undefined;
-    if (method === "arrayBuffer") {
-        if (call.arguments.length !== 0) {
-            context.fail(call, "Response.arrayBuffer() takes no arguments.");
-        }
-        if (owner.dynamicAssetPathCpp) {
-            return {
-                kind: "data",
-                cpp:
-                    "bbl::js::ArrayBuffer(bbl::pal::read_binary_file(" +
-                    `${owner.dynamicAssetPathCpp}))`,
-                dataType: { kind: "arraybuffer" },
-                dynamicAssetPathCpp: owner.dynamicAssetPathCpp,
-                nativeCompanionCaptures: {
-                    dynamicAssetPathCpp:
-                        owner.nativeCompanionCaptures?.dynamicAssetPathCpp ??
-                        owner.nativeCaptures ??
-                        [],
-                },
-                ...(owner.packagedSources
-                    ? {
-                          fetchedBytes: {
-                              expression: call,
-                              sources: owner.packagedSources.map((source) =>
-                                  fetchedFile(context, source),
-                              ),
-                          },
-                      }
-                    : {}),
-            };
-        }
-        if (!owner.staticString) {
-            context.fail(
-                call.expression,
-                "Fetched response has no static source.",
-            );
-        }
-        const asset = context.assetRegistry.registerAsset(
-            owner.staticString,
-            "binary",
-        );
-        context.reachJsData();
-        return {
-            kind: "data",
-            cpp:
-                "bbl::js::ArrayBuffer(bbl::pal::read_binary_file(" +
-                `${assetPathCpp(asset.output)}))`,
-            dataType: { kind: "arraybuffer" },
-            fetchedBytes: {
-                expression: call,
-                sources: [fetchedFile(context, asset.source)],
-            },
-        };
-    }
-    if (method === "text" || method === "json") {
-        if (call.arguments.length !== 0) {
-            context.fail(call, `Response.${method}() takes no arguments.`);
-        }
-        // The file a runtime URL selects, decoded as a Response body is.
-        if (owner.dynamicAssetPathCpp) {
-            context.reachJsData();
-            const text = `bbl::js::decode_utf8_removing_bom(bbl::pal::read_binary_file(${owner.dynamicAssetPathCpp}))`;
-            const nativeCaptures =
-                owner.nativeCompanionCaptures?.dynamicAssetPathCpp ??
-                owner.nativeCaptures ??
-                [];
-            if (method === "text")
-                return { kind: "string", cpp: text, nativeCaptures };
-            context.reachFeature("data:json", call);
-            return {
-                kind: "data",
-                cpp: `bbl::js::json_parse(${text})`,
-                dataType: { kind: "json" },
-                nativeCaptures,
-            };
-        }
-        if (owner.staticString === undefined) {
-            context.fail(
-                call.expression,
-                "Fetched response has no static source.",
-            );
-        }
-    }
-    // The packaged file read at generation, as `read` takes its text.
-    const generationRead = <T>(read: (text: string) => T): T => {
-        try {
-            return read(
-                readAssetTextSync(
-                    owner.staticString!,
-                    context.options.fileName,
-                ),
-            );
-        } catch (error: unknown) {
-            return context.fail(
-                call,
-                `Generation-time fetch of '${owner.staticString}' failed: ${
-                    error instanceof Error ? error.message : String(error)
-                }`,
-            );
-        }
-    };
-    if (method === "text") {
-        const source = generationRead((text) => text);
-        return {
-            kind: "string",
-            cpp: context.cppString(source),
-            staticString: source,
-        };
-    }
-    if (method !== "json") {
-        context.fail(
-            call.expression,
-            `Generation-time fetch responses support json(), text(), and arrayBuffer(), not '${method}()'.`,
-        );
-    }
-    const parsed = generationRead((text): unknown => JSON.parse(text));
-    return jsonValue(context, parsed, call);
 }
 
 /**
@@ -889,34 +587,6 @@ export function packagedDirectory(
     };
 }
 
-function ownedPackagedResponse(
-    context: StaticFetchContext,
-    node: ts.Node,
-    assets: readonly { key: string; logicalSource: string; output: string }[],
-    selected: Value,
-): Value {
-    context.reachFeature("platform:packaged-fetch", node);
-    context.reachJsData();
-    const response = context.dataLowerer.leafValue(
-        packagedFetchCpp(context, selected.cpp, assets),
-        { kind: "promise", result: { kind: "http-response" } },
-    );
-    if (response.kind !== "promise" || !response.promiseResult) return response;
-    return {
-        ...response,
-        // A served file's body is known at generation.
-        ...(assets.length === 1 && assets[0]!.output
-            ? {
-                  promiseResult: {
-                      ...response.promiseResult,
-                      packagedBodySource: assets[0]!.logicalSource,
-                  },
-              }
-            : {}),
-        nativeCaptures: selected.nativeCaptures ?? [],
-    };
-}
-
 /**
  * The packaged-asset path a dynamic fetch site selects by key.
  *
@@ -995,28 +665,6 @@ export function staticFetchProperty(
         return { kind: "number", cpp: "200.0f", staticNumber: 200 };
     }
     return undefined;
-}
-
-/**
- * This lane's whole policy for the shared converter: a fetched document
- * keeps only the per-kind static fields (its numbers land in the default
- * float sinks, so they render float), and the historical finite guard
- * stays even though JSON.parse cannot trip it.
- */
-const staticFetchJsonPolicy: JsonValuePolicy = {
-    numberLiteral: floatLiteral,
-    nullCpp: "",
-    staticMetadata: false,
-    nonFiniteMessage: "JSON numeric values must be finite.",
-    unsupportedMessage: "Fetched JSON contains an unsupported value.",
-};
-
-function jsonValue(
-    context: StaticFetchContext,
-    value: unknown,
-    node: ts.Node,
-): Value {
-    return jsonToValue(context, staticFetchJsonPolicy, value, node);
 }
 
 /**

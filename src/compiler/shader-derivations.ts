@@ -56,7 +56,6 @@ import {
     isTypeReference,
     presentMembers,
 } from "./type-facts.js";
-import type { CompiledShaderMaterialOptions } from "./shader-material.js";
 import type { ShaderStage } from "../shader-ir.js";
 import type { CompiledShaderProgram, Value } from "./types.js";
 import {
@@ -86,7 +85,7 @@ export type RecordFact =
     | "runtime";
 
 /** The known-data arm of a record fact: plain data, whole or with run-time leaves. */
-export type DataFact = Exclude<RecordFact, "undefined" | "runtime">;
+type DataFact = Exclude<RecordFact, "undefined" | "runtime">;
 
 /**
  * A leaf of a declaration list's plain data only the run time holds: a
@@ -124,13 +123,6 @@ export class UnreadableLeaf {
 
 const unreadableLeafKey = "\u0000unreadable";
 
-/** Whether a fact holds a value only the run time holds, whole or in part. */
-export function runTimeFact(fact: RecordFact): boolean {
-    return (
-        fact === "runtime" || (typeof fact === "object" && "partial" in fact)
-    );
-}
-
 /** Whether plain data holds a leaf generation does not hold (`RuntimeLeaf`, `UnreadableLeaf`). */
 export function holdsRuntimeLeaf(json: unknown): boolean {
     if (json instanceof RuntimeLeaf || json instanceof UnreadableLeaf)
@@ -144,24 +136,8 @@ export function holdsRuntimeLeaf(json: unknown): boolean {
 }
 
 /** Plain data as a fact: partial where it holds a run-time leaf (`holdsRuntimeLeaf`). */
-export function dataFact(data: unknown): DataFact {
+function dataFact(data: unknown): DataFact {
     return holdsRuntimeLeaf(data) ? { partial: data } : { json: data };
-}
-
-/** The refusal of the first `UnreadableLeaf` a fact holds. */
-export function unreadableFactRefusal(fact: RecordFact): string | undefined {
-    const find = (json: unknown): string | undefined => {
-        if (json instanceof UnreadableLeaf) return json.refusal;
-        if (typeof json !== "object" || json === null) return undefined;
-        for (const part of Object.values(json)) {
-            const found = find(part);
-            if (found !== undefined) return found;
-        }
-        return undefined;
-    };
-    return typeof fact === "object" && "partial" in fact
-        ? find(fact.partial)
-        : undefined;
 }
 
 /** A copy of plain data, each leaf generation does not hold kept as one. */
@@ -227,16 +203,6 @@ export type ShaderCreationLedger = readonly {
         ShaderSideTableFact,
     ])[];
 }[];
-
-/**
- * A run-time variant split compiled before some of the program's shader
- * material creations: lowering restarts with all of them known.
- */
-export class ShaderCreationsRequired extends Error {
-    constructor(readonly ledger: ShaderCreationLedger) {
-        super("A run-time shader variant split requires every creation.");
-    }
-}
 
 export type ShaderDerivationContext = Pick<
     LoweringServices,
@@ -671,90 +637,6 @@ export function shaderMaterialField(
         : undefined;
 }
 
-/** The fields a material view may redefine, in the pin's order. */
-export function viewFields(): readonly string[] {
-    return Object.keys(SHADER_MATERIAL_FIELDS).filter(
-        (name) => !name.startsWith("_"),
-    );
-}
-
-/**
- * `fact` with the member each item of declaration list option `key` copies
- * into its field (`copies`) mapped by `map`, dropped where it answers
- * undefined; any other fact as it is.
- */
-function mapCopiedMembers(
-    key: string,
-    fact: RecordFact,
-    map: (member: unknown, item: object) => unknown,
-): RecordFact {
-    const copies = Object.values(SHADER_MATERIAL_FIELDS).find(
-        (field) => field.option === key,
-    )?.copies;
-    if (copies === undefined || typeof fact !== "object") return fact;
-    const data: unknown = "json" in fact ? fact.json : fact.partial;
-    if (!Array.isArray(data)) return fact;
-    const items = data.map((item: unknown): unknown => {
-        if (
-            typeof item !== "object" ||
-            item === null ||
-            Object.getPrototypeOf(item) !== Object.prototype ||
-            !Object.hasOwn(item, copies)
-        )
-            return item;
-        const mapped = map(Reflect.get(item, copies), item);
-        return Object.fromEntries(
-            Object.entries(item).flatMap(([name, value]) =>
-                name !== copies
-                    ? [[name, value]]
-                    : mapped === undefined
-                      ? []
-                      : [[name, mapped]],
-            ),
-        );
-    });
-    return dataFact(items);
-}
-
-/**
- * Option `key`'s fact as a material view's program reads it: the pin's
- * views take no defaults (a view draws with its source's uniform values),
- * so the member each item copies into the field (`copies`) is not read.
- */
-export function viewProgramFact(key: string, fact: RecordFact): RecordFact {
-    return mapCopiedMembers(key, fact, () => undefined);
-}
-
-/**
- * Option `key`'s fact as a view's redefinition holds it, for reads of the
- * view's field: a copied member (`copies`) holding a part the run time
- * decides is a leaf a read refuses (`refusal` of the item), since the
- * view's program takes none and generation keeps none.
- */
-export function viewDefinitionFact(
-    key: string,
-    fact: RecordFact,
-    refusal: (item: object) => string,
-): RecordFact {
-    return mapCopiedMembers(key, fact, (member, item) =>
-        member instanceof UnreadableLeaf || !holdsRuntimeLeaf(member)
-            ? member
-            : new UnreadableLeaf(refusal(item)),
-    );
-}
-
-/** The fields whose pinned value reads other options too. */
-export function fieldsReadingOthers(): ReadonlyArray<
-    readonly [
-        string,
-        ShaderMaterialField & { readonly reads: readonly string[] },
-    ]
-> {
-    return Object.entries(SHADER_MATERIAL_FIELDS).flatMap(([name, field]) =>
-        field.reads ? [[name, { ...field, reads: field.reads }] as const] : [],
-    );
-}
-
 /** The options holding declaration lists, read item by item. */
 const LISTED_OPTIONS: ReadonlySet<string> = new Set(
     Object.values(SHADER_MATERIAL_FIELDS).flatMap((field) =>
@@ -767,7 +649,7 @@ const LISTED_OPTIONS: ReadonlySet<string> = new Set(
  * it (`shader-declaration-lists.ts`): `some` over any list, `includes`
  * over a list of names.
  */
-export function nativeListSearch(list: string, method: string): boolean {
+function nativeListSearch(list: string, method: string): boolean {
     const native = shaderMaterialField(list)?.nativeList;
     return (
         native !== undefined &&
@@ -1022,7 +904,7 @@ export function shaderOptionFacts(
  * What an option's expression holds, read without leaving code behind: a
  * declaration list (`list`) item by item.
  */
-export function optionFact(
+function optionFact(
     context: Pick<
         ShaderDerivationContext,
         | "checker"
@@ -1055,17 +937,6 @@ function probedFact(
 /** A stage's text as a fact: a text that lifts run-time numbers into uniforms is the run time's. */
 export function sourceTextFact(text: ShaderSourceText): RecordFact {
     return text.dynamicUniforms.length > 0 ? "runtime" : { json: text.source };
-}
-
-/** The WGSL a source expression compiles to, read without leaving code behind. */
-export function shaderSourceFact(
-    context: Pick<LoweringServices, "compileShaderSource" | "probeEmission">,
-    expression: ts.Expression,
-    stage: ShaderStage,
-): RecordFact {
-    return probedFact(context, () =>
-        sourceTextFact(context.compileShaderSource(expression, stage)),
-    );
 }
 
 /** What a member's expression holds, read without leaving code behind. */
@@ -1614,262 +1485,4 @@ function writtenFact(
         }
     }
     return undefined;
-}
-
-/**
- * Whether evaluating an options literal writes nothing and runs no code with
- * effects; the pin's `wgsl` tag returns its text, so its spans are what run.
- * Generation evaluates it in place of the run time: one that throws there
- * refuses, so a `throw` it may reach is no effect (`completing`).
- */
-export function effectFreeOptions(
-    context: Pick<ShaderDerivationContext, "evaluationOrder" | "symbols">,
-    object: ts.ObjectLiteralExpression,
-): boolean {
-    const effectFree = (node: ts.Expression): boolean => {
-        const template = context.symbols.pinnedWgslTemplate(node);
-        if (template)
-            return ts.isNoSubstitutionTemplateLiteral(template)
-                ? true
-                : template.templateSpans.every(({ expression }) =>
-                      effectFree(expression),
-                  );
-        return (
-            !context.evaluationOrder.writesStorage(node) &&
-            !context.evaluationOrder.hasModuleEffects(node, "completing")
-        );
-    };
-    return objectLiteralMembers(object).every((member) =>
-        member.kind === "spread"
-            ? effectFree(member.node.expression)
-            : member.kind === "property"
-              ? !ts.isComputedPropertyName(member.node.name) &&
-                effectFree(member.value)
-              : member.kind === "shorthand",
-    );
-}
-
-/** A spread of one member of a recipe a recipe map's `get` yielded. */
-interface RecipeSpread {
-    readonly spread: ts.SpreadAssignment;
-    readonly root: ts.Identifier;
-    readonly member: string;
-    readonly lookup: ShaderRecipeLookup;
-}
-
-/** The options' spread of a recipe member, when they spread one. */
-export function derivedRecipeSpread(
-    context: Pick<ShaderDerivationContext, "bindings" | "unwrap">,
-    object: ts.ObjectLiteralExpression,
-): RecipeSpread | undefined {
-    for (const member of objectLiteralMembers(object)) {
-        if (member.kind !== "spread") continue;
-        const access = context.unwrap(member.node.expression);
-        if (!ts.isPropertyAccessExpression(access) || access.questionDotToken)
-            continue;
-        const root = context.unwrap(access.expression);
-        const lookup = ts.isIdentifier(root)
-            ? context.bindings.lookupOptional(root)?.shaderRecipeLookup
-            : undefined;
-        if (lookup && ts.isIdentifier(root))
-            return {
-                spread: member.node,
-                root,
-                member: access.name.text,
-                lookup,
-            };
-    }
-    return undefined;
-}
-
-/** Why a derivation refuses, at `node`. */
-interface DerivationRefusals {
-    readonly node: ts.Node;
-    /** Options that lift run-time numbers into uniforms, or, where `opaque`, a transmissive program. */
-    readonly runtime: string;
-    /** Two programs derived from one source variant. */
-    readonly twice: string;
-    readonly opaque?: true;
-}
-
-/**
- * The program `options` compile to from generation-known options, the
- * binding `binding` names holding source variant `source`'s compile-time
- * record: one per source variant, kept in `derived` by source variant id.
- */
-export function compileVariantProgram(
-    context: Pick<
-        ShaderDerivationContext,
-        "bindings" | "captureEmittedLines" | "fail" | "intrinsicOptions"
-    >,
-    derived: Map<number, CompiledShaderMaterialOptions>,
-    source: number,
-    binding: { readonly name: ts.Identifier; readonly value: Value },
-    options: ts.ObjectLiteralExpression,
-    refusals: DerivationRefusals,
-): CompiledShaderMaterialOptions {
-    let compiled!: CompiledShaderMaterialOptions;
-    context.captureEmittedLines(() => {
-        compiled = context.bindings.withBoundParameters(
-            [{ ...binding, compileTime: true }],
-            () =>
-                context.intrinsicOptions.compileShaderMaterialOptions(options),
-        );
-    });
-    if (compiled.dynamicUniforms || (refusals.opaque && compiled.transmissive))
-        context.fail(refusals.node, refusals.runtime);
-    const previous = derived.get(source);
-    if (previous && previous.id !== compiled.id)
-        context.fail(refusals.node, refusals.twice);
-    derived.set(source, compiled);
-    return compiled;
-}
-
-/**
- * Facts as the compile-time record a synthesized options literal reads:
- * each `extra` member first, plain data as itself, an absent member as
- * `undefined`, and a member the run time holds, whole or in part, as
- * `runtime` reads it.
- */
-export function factsRecord(
-    context: Pick<ShaderDerivationContext, "cppString" | "fail">,
-    facts: RecordFacts,
-    node: ts.Node,
-    runtime?: (key: string) => Value,
-    extra: Readonly<Record<string, Value>> = {},
-): Value {
-    return {
-        kind: "record",
-        cpp: "",
-        recordOwnKeys: [...Object.keys(extra), ...facts.keys()],
-        recordProperties: {
-            ...extra,
-            ...Object.fromEntries(
-                [...facts].map(([key, fact]) => {
-                    if (fact === "undefined") return [key, undefinedValue()];
-                    if (typeof fact === "object" && "json" in fact)
-                        return [
-                            key,
-                            jsonToValue(
-                                context,
-                                recipeFactPolicy,
-                                fact.json,
-                                node,
-                            ),
-                        ];
-                    if (!runtime)
-                        throw new Error(
-                            `Options generation compiles hold a run-time '${key}'.`,
-                        );
-                    return [key, runtime(key)];
-                }),
-            ),
-        },
-    };
-}
-
-/** The variants a derivation site takes, by source variant, and its creation's variant. */
-interface DerivedShaderMaterial {
-    readonly variants: ReadonlyMap<number, CompiledShaderMaterialOptions>;
-    readonly variantCpp: string;
-}
-
-/**
- * A `createShaderMaterial` whose options spread a member of a recipe read
- * from a recipe map (`derivedRecipeSpread`): compiled once per stored
- * source variant, the recipe standing for that store's facts.
- */
-export function compileDerivedShaderMaterial(
-    context: ShaderDerivationContext,
-    object: ts.ObjectLiteralExpression,
-): DerivedShaderMaterial {
-    const { spread, root, member, lookup } = derivedRecipeSpread(
-        context,
-        object,
-    )!;
-    const declaration = context.symbols.valueSymbol(root)?.valueDeclaration;
-    if (
-        !declaration ||
-        !ts.isVariableDeclaration(declaration) ||
-        !ts.isIdentifier(declaration.name) ||
-        variableKind(declaration) !== "const"
-    )
-        context.fail(
-            spread,
-            "A material derived from a recipe reads it through a `const` binding.",
-        );
-    const recipes = context.sceneManifest.shaderDerivations.recipes(lookup.map);
-    if (typeof recipes === "string")
-        context.fail(
-            spread,
-            `A material derived from a recipe map needs every recipe's creation options; one store's are unknown: ${recipes}.`,
-        );
-    if (recipes.length === 0)
-        context.fail(
-            spread,
-            "A material derived from a recipe map needs the recipe stores to compile before it.",
-        );
-    // Generation evaluates the options once per source variant; the run
-    // time, once for its source.
-    if (!effectFreeOptions(context, object))
-        context.fail(
-            object,
-            "A material derived from a recipe evaluates its options at generation, once per source variant; these write storage or run code with effects.",
-        );
-    const variants = new Map<number, CompiledShaderMaterialOptions>();
-    for (const store of recipes) {
-        if (store.member !== member)
-            context.fail(
-                spread,
-                `A material derived from a recipe spreads '${member}', which a store of the map does not hold its key's creation options in.`,
-            );
-        compileVariantProgram(
-            context,
-            variants,
-            store.variant,
-            { name: declaration.name, value: recipeView(context, root, store) },
-            object,
-            {
-                node: spread,
-                runtime:
-                    "A material derived from a recipe compiles from generation-known options per source variant; this one lifts run-time numbers into uniforms or is transmissive.",
-                twice: "A material derived from a recipe map derives two variants from one source variant: its stores hold different recipes for materials of one variant.",
-                opaque: true,
-            },
-        );
-    }
-    return {
-        variants,
-        variantCpp: context.sceneManifest.shaderDerivations.derivedVariantCpp(
-            lookup.map,
-            new Map([...variants].map(([source, { id }]) => [source, id])),
-            `bbl::shader_material(${lookup.engineCpp}, ${lookup.materialCpp}).shader_variant`,
-        ),
-    };
-}
-
-/**
- * The recipe a store holds, as a compile-time record: plain data as itself,
- * absent members as `undefined`, and what only the run time holds read
- * from the run-time recipe `root` names.
- */
-function recipeView(
-    context: ShaderDerivationContext,
-    root: ts.Identifier,
-    store: RecipeStore,
-): Value {
-    const read = (path: readonly string[]): Value => {
-        let owner: ts.Expression = root;
-        for (const key of path) {
-            const literal = context.memberLiteral(owner, [key]);
-            owner = (literal.properties[0] as ts.PropertyAssignment)
-                .initializer;
-        }
-        return context.compileValue(owner);
-    };
-    return factsRecord(context, store.members, root, (name) => read([name]), {
-        [store.member]: factsRecord(context, store.options, root, (name) =>
-            read([store.member, name]),
-        ),
-    });
 }

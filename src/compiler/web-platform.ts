@@ -10,14 +10,12 @@ import {
     abortProperty,
     compileAbortListenerCall,
     compileAbortMethod,
-    compileAbortNew,
     type WebPlatformCallContext,
 } from "./abort-signals.js";
 import {
     bodyStreamProperty,
     compileBlobStream,
     compileBodyStreamMethod,
-    compileBodyStreamNew,
 } from "./body-streams.js";
 import type { DataLowerer } from "./data-lowering.js";
 import type { DataType } from "./data-types.js";
@@ -38,17 +36,11 @@ import {
     INDEXED_DB_KINDS,
 } from "./indexed-db.js";
 import {
-    compileMediaStreamNew,
     compileUninhabitedMethod,
     uninhabitedProperty,
 } from "./media-streams.js";
 import type { Value } from "./types.js";
-import {
-    compileUrlAssignment,
-    compileUrlMethod,
-    compileUrlNew,
-    urlProperty,
-} from "./urls.js";
+import { compileUrlAssignment, compileUrlMethod, urlProperty } from "./urls.js";
 
 /**
  * One entry point per lowering hook for the runtime web platform objects:
@@ -86,18 +78,6 @@ const METHOD_OWNERS: ReadonlyMap<DataType["kind"], MethodLowerer> = new Map([
                 : compileImageBitmapMethod(lowerer, call, owner, method),
     ],
 ]);
-
-export function compileWebPlatformNew(
-    lowerer: DataLowerer,
-    node: ts.NewExpression,
-): Value | undefined {
-    return (
-        compileAbortNew(lowerer, node) ??
-        compileUrlNew(lowerer, node) ??
-        compileBodyStreamNew(lowerer, node) ??
-        compileMediaStreamNew(lowerer, node)
-    );
-}
 
 /** `object.component = value` (or `+=`) on a web platform value; undefined for other targets. */
 export function compileWebPlatformAssignment(

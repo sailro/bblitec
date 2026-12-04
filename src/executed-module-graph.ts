@@ -28,12 +28,8 @@ import vm from "node:vm";
 import ts from "typescript";
 import { resolveRepositoryModuleFile } from "./bake-cache.js";
 import type { ExecutedModuleSource } from "./executed-module-assets.js";
-import { moduleImportKind } from "./module-imports.js";
 import { transpileCommonJs } from "./typescript-transpile.js";
-import {
-    isRelativeSpecifier,
-    moduleSpecifiers,
-} from "./typescript-module-specifiers.js";
+import { isRelativeSpecifier } from "./typescript-module-specifiers.js";
 
 /** One module of an executed graph, as the CommonJS it runs as. */
 export interface ClosureModule {
@@ -397,20 +393,4 @@ export function runModuleJsonPass(
     }
     const document: unknown = JSON.parse(text);
     return { value: document };
-}
-
-/**
- * Whether a module's own imports reach a package. The executed graph refuses
- * such a module, so a caller can decline before running anything to learn
- * it; a sibling that reaches one is still the evaluation's to discover.
- */
-export function moduleReachesPackage(file: ts.SourceFile): boolean {
-    return moduleSpecifiers(file).some((specifier) => {
-        const declaration = specifier.parent;
-        const erased =
-            (ts.isImportDeclaration(declaration) ||
-                ts.isExportDeclaration(declaration)) &&
-            moduleImportKind(declaration) === "type";
-        return !erased && !isRelativeSpecifier(specifier.text);
-    });
 }

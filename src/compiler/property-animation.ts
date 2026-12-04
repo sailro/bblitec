@@ -22,7 +22,7 @@ import { renderClosure } from "./closure-captures.js";
 import { knownCondition } from "./values/model.js";
 import { tableEntryOr, type TableOption } from "./table-options.js";
 
-export const trackInterpolation: TableOption = {
+const trackInterpolation: TableOption = {
     table: {
         linear: "bbl::PropertyAnimationInterpolation::linear",
         step: "bbl::PropertyAnimationInterpolation::step",
@@ -500,7 +500,7 @@ export interface AnimationDocument {
 }
 
 /** A source expression as a property animation document. */
-export function sourceAnimationDocument(
+function sourceAnimationDocument(
     context: PropertyAnimationContext,
     node: ts.Expression,
 ): AnimationDocument {
@@ -539,7 +539,7 @@ export interface PropertyAnimationClip {
 }
 
 /** One key: its time, a float, and its value's lanes padded to the native four. */
-export function propertyAnimationKeyCpp(
+function propertyAnimationKeyCpp(
     time: string,
     values: readonly string[],
 ): string {
@@ -549,7 +549,7 @@ export function propertyAnimationKeyCpp(
 }
 
 /** One track over the path its binding resolved (`resolvePropertyAnimationPath`). */
-export function propertyAnimationTrackCpp(
+function propertyAnimationTrackCpp(
     binding: ResolvedPropertyAnimationPath,
     interpolation: string,
     keys: readonly string[],
@@ -558,7 +558,7 @@ export function propertyAnimationTrackCpp(
 }
 
 /** A clip: its name (a C++ string), its tracks, its frame rate. */
-export function propertyAnimationClipCpp(
+function propertyAnimationClipCpp(
     name: string,
     tracks: readonly string[],
     frameRate: string,
@@ -567,7 +567,7 @@ export function propertyAnimationClipCpp(
 }
 
 /** A group's range, speed and loop (`compilePropertyAnimationGroupOptions`). */
-export function propertyAnimationGroupOptionsCpp(
+function propertyAnimationGroupOptionsCpp(
     from: string,
     to: string,
     speedRatio: string,

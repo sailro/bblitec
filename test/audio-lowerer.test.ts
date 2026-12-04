@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { engineOperation } from "../src/engine-operations.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { sharedPinnedContext } from "../src/lowering/context.js";
 import {
     ENGINE_ROOTS,
@@ -56,15 +58,25 @@ test("the engine and its master volume lower from the pin, ramps and all", () =>
 });
 
 test("the Babylon sound families refuse by name rather than no-op", () => {
-    const intrinsic = source("src/compiler/intrinsics/audio.ts");
     for (const name of [
         "createMicrophoneSoundSourceAsync",
         "createUnmuteUI",
         "createAudioVisualizer",
     ]) {
-        assert.match(
-            intrinsic,
-            new RegExp(`\\b${name}:`),
+        assert.equal(engineOperation(name), undefined);
+        assert.throws(
+            () =>
+                compileIrSource(
+                    `import { createEngine, ${name} } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    void ${name}(engine as never);
+}
+main().catch(console.error);
+`,
+                    { fileName: "sound-family.ts" },
+                ),
+            new RegExp(name),
             `${name} must refuse by name`,
         );
     }

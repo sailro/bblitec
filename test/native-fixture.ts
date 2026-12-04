@@ -92,38 +92,6 @@ export function nativeFixtureLibrary(
     return fixtureLibraries.get(library);
 }
 
-/** A mono 16-bit 48 kHz WAVE file of `seconds`, holding `level` (at each time). */
-export function wave(
-    seconds: number,
-    level: number | ((time: number) => number),
-): Buffer {
-    const frames = Math.round(seconds * 48000);
-    const data = Buffer.alloc(frames * 2);
-    for (let index = 0; index < frames; index++) {
-        const value = typeof level === "number" ? level : level(index / 48000);
-        data.writeInt16LE(Math.round(value * 32767), index * 2);
-    }
-    const header = Buffer.alloc(44);
-    header.write("RIFF", 0);
-    header.writeUInt32LE(36 + data.length, 4);
-    header.write("WAVE", 8);
-    header.write("fmt ", 12);
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20);
-    header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(48000, 24);
-    header.writeUInt32LE(96000, 28);
-    header.writeUInt16LE(2, 32);
-    header.writeUInt16LE(16, 34);
-    header.write("data", 36);
-    header.writeUInt32LE(data.length, 40);
-    return Buffer.concat([header, data]);
-}
-
-/** Application source that adds a style sheet of `css` to the document head. */
-export const styleSheetSource = (css: string): string =>
-    `const sheet=document.createElement('style');sheet.textContent=${JSON.stringify(css)};document.head.appendChild(sheet);`;
-
 /** Isolate contiguous emitted helpers, refusing a missing or reversed boundary. */
 export function cppSection(
     source: string,
@@ -1098,7 +1066,7 @@ ${windowApplicationHost(options)}
  * failing the run, `timeoutMs` closes a loop that does not finish, and
  * `devicePixelRatio` is the Window's.
  */
-export function windowApplicationHost(
+function windowApplicationHost(
     options: {
         errors?: boolean;
         timeoutMs?: number;

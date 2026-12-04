@@ -7,7 +7,6 @@ import type { LoweringServices } from "./lowering-services.js";
 import { stringDomain, type StringDomainContext } from "./string-domain.js";
 import { localAssetPath, urlFilePath } from "../asset-source.js";
 import { readAssetTextSync } from "./asset-bytes-sync.js";
-import { unlessRefused } from "./compile-error.js";
 
 type Context = StringDomainContext & Pick<LoweringServices, "options">;
 
@@ -74,25 +73,6 @@ export function assetUrlDomain(
             "Packaged URL provenance requires local URLs without traversal or encoded separators.",
         );
     return domain;
-}
-
-/**
- * The primitives `expression` can read when the documents the package
- * serves are the ones generation holds (`StringDomainUse.document`),
- * spelled as strings; undefined when unknown or unbounded.
- */
-export function packagedValueDomain(
-    context: Context,
-    expression: ts.Expression,
-    scalar: "number" | "boolean",
-): readonly string[] | undefined {
-    return unlessRefused(() =>
-        stringDomain(context, expression, {
-            label: "Packaged value",
-            document: (url) => packagedText(context, url),
-            scalar,
-        }),
-    );
 }
 
 /** The text of the local file a URL packages, if the deployment holds it. */

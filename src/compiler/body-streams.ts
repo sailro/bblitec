@@ -2,7 +2,7 @@ import ts from "typescript";
 import type { DataLowerer } from "./data-lowering.js";
 import type { DataType } from "./data-types.js";
 import { ApplicationRealmRequired } from "./worker-modules.js";
-import { recordMethodValue, type Value } from "./types.js";
+import { type Value } from "./types.js";
 
 /**
  * A response's Headers and byte ReadableStreams (`bblite/pal_fetch_response.hpp`):
@@ -20,20 +20,6 @@ const BYTE_STREAM: DataType = { kind: "byte-stream" };
 const CANCEL_REASON: DataType = {
     kind: "optional",
     inner: { kind: "error" },
-};
-
-/** A program source's algorithms, as the native stream calls them. */
-const SOURCE_ALGORITHMS: Readonly<Record<"pull" | "cancel", DataType>> = {
-    pull: {
-        kind: "function",
-        parameters: [{ kind: "byte-stream-controller" }],
-        result: { kind: "promise" },
-    },
-    cancel: {
-        kind: "function",
-        parameters: [CANCEL_REASON],
-        result: { kind: "promise" },
-    },
 };
 
 /** Storage `pal_fetch_response.hpp` declares; reached even when nothing stores it. */
@@ -88,170 +74,6 @@ export function bodyStreamProperty(
         `((${held.cpp}).done ? bbl::js::Nullable<bbl::js::U8Array>() : bbl::js::Nullable<bbl::js::U8Array>((${held.cpp}).value))`,
         { kind: "optional", undefinedOnly: true, inner: { kind: "u8array" } },
     );
-}
-
-/**
- * `new CompressionStream(format)`, `new DecompressionStream(format)` (an
- * unknown format throws TypeError at run time) and `new Response(stream)`
- * over a byte stream.
- */
-export function compileBodyStreamNew(
-    lowerer: DataLowerer,
-    node: ts.NewExpression,
-): Value | undefined {
-    const context = lowerer.context;
-    const name = context.libraryGlobal(node.expression);
-    if (
-        name !== "CompressionStream" &&
-        name !== "DecompressionStream" &&
-        name !== "Response" &&
-        name !== "ReadableStream"
-    )
-        return undefined;
-    const arguments_ = node.arguments ?? [];
-    if (name === "ReadableStream") return pullStream(lowerer, node);
-    if (name === "Response") {
-        if (arguments_.length < 1 || arguments_.length > 2)
-            return context.fail(
-                node,
-                "new Response lowers one byte ReadableStream body and its init.",
-            );
-        const body = context.compileValue(arguments_[0]!);
-        // The body's declared chunk type must be bytes too, not only its value.
-        if (
-            body.dataType?.kind !== "byte-stream" ||
-            context.dataTypes.fromTsType(
-                context.checker.getTypeAtLocation(arguments_[0]!),
-                arguments_[0]!,
-            )?.kind !== "byte-stream"
-        )
-            return context.fail(
-                arguments_[0]!,
-                "new Response lowers a byte ReadableStream body; other bodies are not lowered.",
-            );
-        // Its body is read on the realm's microtask queue.
-        if (!context.options.workers) throw new ApplicationRealmRequired();
-        const init = arguments_[1] && responseInit(lowerer, arguments_[1]);
-        return {
-            ...lowerer.leafValue(
-                `bbl::pal::make_stream_response(${body.cpp}${init ? `, ${init}` : ""})`,
-                responseStorage(lowerer, { kind: "http-response" }),
-            ),
-            impure: true,
-        };
-    }
-    if (arguments_.length !== 1)
-        return context.fail(node, `new ${name} takes one format.`);
-    // Its readable side is read on the realm's microtask queue.
-    context.reachFeature("platform:compression", node);
-    const format = lowerer.compileForSink(arguments_[0]!, { kind: "string" });
-    return {
-        ...lowerer.leafValue(
-            `bbl::pal::${name === "CompressionStream" ? "compression" : "decompression"}_stream(${format})`,
-            responseStorage(lowerer, { kind: "byte-transform-stream" }),
-        ),
-        impure: true,
-    };
-}
-
-/** The `ResponseInit` members a Response lowers, in `HttpResponseInit`'s field order. */
-const RESPONSE_INIT_FIELDS: readonly (readonly [string, string, DataType])[] = [
-    ["status", "status", { kind: "number" }],
-    ["statusText", "status_text", { kind: "string" }],
-    ["headers", "headers", { kind: "http-headers" }],
-];
-
-/**
- * `new Response(body, { status, statusText, headers })`: a closed record
- * of those members (`pal::HttpResponseInit`).
- */
-function responseInit(lowerer: DataLowerer, node: ts.Expression): string {
-    const context = lowerer.context;
-    const init = context.compileValue(node);
-    if (
-        init.kind !== "record" ||
-        Object.keys(init.recordGetters ?? {}).length ||
-        Object.keys(init.recordMethods ?? {}).length
-    )
-        return context.fail(
-            node,
-            "A Response init is lowered from a record of status, statusText and headers.",
-        );
-    const properties = init.recordProperties ?? {};
-    for (const name of Object.keys(properties))
-        if (!RESPONSE_INIT_FIELDS.some(([member]) => member === name))
-            return context.fail(
-                node,
-                `Response init member '${name}' is not lowered.`,
-            );
-    const fields = RESPONSE_INIT_FIELDS.flatMap(([member, field, sink]) => {
-        const value = properties[member];
-        return value
-            ? [
-                  `.${field} = ${lowerer.compileKnownValueForSink(value, sink, node)}`,
-              ]
-            : [];
-    });
-    return `bbl::pal::HttpResponseInit{${fields.join(", ")}}`;
-}
-
-/**
- * `new ReadableStream({ pull, cancel })` over byte chunks: a program's own
- * underlying source, its algorithms the record's methods (a start
- * algorithm, a strategy or a byte source type is not lowered).
- */
-function pullStream(lowerer: DataLowerer, node: ts.NewExpression): Value {
-    const context = lowerer.context;
-    if (!context.options.workers) throw new ApplicationRealmRequired();
-    const arguments_ = node.arguments ?? [];
-    const sourceNode = arguments_[0];
-    if (arguments_.length !== 1 || !sourceNode)
-        return context.fail(
-            node,
-            "new ReadableStream lowers one underlying source without a strategy.",
-        );
-    if (
-        context.dataTypes.fromTsType(
-            context.checker.getTypeAtLocation(node),
-            node,
-        )?.kind !== "byte-stream"
-    )
-        return context.fail(
-            node,
-            "new ReadableStream lowers a stream of Uint8Array chunks.",
-        );
-    const source = context.compileValue(sourceNode);
-    const methods =
-        source.kind === "record" ? (source.recordMethods ?? {}) : {};
-    if (
-        source.kind !== "record" ||
-        Object.keys(source.recordProperties ?? {}).length ||
-        Object.keys(source.recordGetters ?? {}).length ||
-        Object.keys(methods).some(
-            (name) => name !== "pull" && name !== "cancel",
-        )
-    )
-        return context.fail(
-            sourceNode,
-            "An underlying source is lowered from a record of pull and cancel methods.",
-        );
-    const algorithm = (name: "pull" | "cancel"): string => {
-        const method = methods[name];
-        return method
-            ? lowerer.compileKnownValueForSink(
-                  recordMethodValue(source, method),
-                  SOURCE_ALGORITHMS[name],
-                  sourceNode,
-              )
-            : "{}";
-    };
-    return {
-        ...lowerer.leafValue(
-            `bbl::pal::make_pull_stream(${algorithm("pull")}, ${algorithm("cancel")})`,
-            responseStorage(lowerer, BYTE_STREAM),
-        ),
-        impure: true,
-    };
 }
 
 /** `blob.stream()`: the Blob's bytes as one chunk. */

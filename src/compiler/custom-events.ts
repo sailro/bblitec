@@ -4,8 +4,7 @@ import type { LoweringServices } from "./lowering-services.js";
 import type { Value } from "./types.js";
 import { libraryName, namedMember } from "./symbols.js";
 import { domTargetIdentity } from "./dom-targets.js";
-import { isCustomDomEventName, pinDetached } from "./dom-listeners.js";
-import { jsonAbsenceCpp } from "./values/model.js";
+import { pinDetached } from "./dom-listeners.js";
 
 type Context = Pick<
     LoweringServices,
@@ -25,45 +24,6 @@ type Context = Pick<
     | "compileStringLiteral"
     | "bindings"
 >;
-
-export function compileCustomEventConstructor(
-    context: Omit<Context, "defaultEngine">,
-    node: ts.NewExpression,
-): Value | undefined {
-    if (context.libraryGlobal(node.expression) !== "CustomEvent")
-        return undefined;
-    const args = node.arguments ?? [];
-    if (args.length < 1 || args.length > 2)
-        context.fail(
-            node,
-            "CustomEvent requires a type and optional initialization record.",
-        );
-    if (!isCustomDomEventName(context.compileStringLiteral(args[0]!)))
-        context.fail(
-            args[0]!,
-            "CustomEvent names cannot reuse a native event payload or service channel.",
-        );
-    context.reachFeature("input:dom", node);
-    context.reachFeature("data:json", node);
-    const type = context.allocateTemporaryCppName("custom_event_type");
-    context.emit({
-        kind: "declaration",
-        type: "const std::string",
-        name: type,
-        initializer: context.dataLowerer.compileForSink(args[0]!, {
-            kind: "string",
-        }),
-    });
-    const options = args[1]
-        ? context.dataLowerer.compileForSink(args[1], { kind: "json" })
-        : jsonAbsenceCpp("undefined");
-    return {
-        kind: "custom-event",
-        dataType: { kind: "handle", handle: "custom-event" },
-        cpp: `bbl::custom_event_from_options(${type}, ${options})`,
-        impure: true,
-    };
-}
 
 export function customEventDispatchTarget(
     context: Pick<

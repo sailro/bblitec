@@ -303,7 +303,7 @@ function pageEntry(
  * The page's host model and entry, from the tree Chromium parsed. Every
  * unrepresented construct is listed in one refusal.
  */
-export function hostPageFromDocument(
+function hostPageFromDocument(
     document: HostPageDocument,
     page: HostPageProgram & { html: string },
 ): HostPage {

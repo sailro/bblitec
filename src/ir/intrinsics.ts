@@ -1367,7 +1367,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
  * as the entry compiler's listener on an element node
  * (`emitDomEventListener`).
  */
-export function elementListenerFamily(
+function elementListenerFamily(
     type: string,
 ):
     | Exclude<ReturnType<typeof domListenerFamily>, "custom" | undefined>
@@ -2991,7 +2991,7 @@ function collectionRows(): [string, Speller][] {
 }
 
 /** The typed array classes, each with its element type in `bbl::js::TypedArray`. */
-export const IR_TYPED_ARRAYS: ReadonlyMap<string, string> = new Map([
+const IR_TYPED_ARRAYS: ReadonlyMap<string, string> = new Map([
     ["Int8Array", "std::int8_t"],
     ["Uint8Array", "std::uint8_t"],
     ["Uint8ClampedArray", "bbl::js::ClampedByte"],

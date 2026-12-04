@@ -6,7 +6,7 @@ import ts from "typescript";
  * module: the analyses that only name the classes read it without the
  * lowering (`synthetic-events.ts`).
  */
-export const SYNTHETIC_EVENT_OPTIONS = {
+const SYNTHETIC_EVENT_OPTIONS = {
     Event: ["bubbles", "cancelable", "composed"],
     MouseEvent: [
         "button",
@@ -51,7 +51,7 @@ export function constructsSyntheticEvent(
 }
 
 /** Whether a library global is an event class a program constructs and dispatches. */
-export function isSyntheticEventClass(
+function isSyntheticEventClass(
     name: string | undefined,
 ): name is keyof typeof SYNTHETIC_EVENT_OPTIONS {
     return name !== undefined && Object.hasOwn(SYNTHETIC_EVENT_OPTIONS, name);

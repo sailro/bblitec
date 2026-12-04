@@ -252,7 +252,7 @@ export function holdsUnreadable(value: Value): boolean {
  * unreadable part ({@link unreadableRefusal}) its elements or members hold,
  * at any depth.
  */
-export function heldUnreadableRefusal(
+function heldUnreadableRefusal(
     value: Value,
     visited: Set<Value> = new Set(),
 ): string | undefined {
@@ -541,15 +541,6 @@ export function isAbsentValue(value: Value): boolean {
 }
 
 /**
- * Whether generation has proven a value present where its storage could
- * hold an absence (a parsed document's member): a case split's arm found it,
- * or the value is never nullish (`neverNullish`, `doc.v ?? 0.2`).
- */
-export function valueProvenPresent(value: Value): boolean {
-    return value.optionalFoundCpp === "true" || neverNullish(value);
-}
-
-/**
  * A value that cannot be absent: an element the host holds, whatever storage
  * it was kept in, or a value with no presence to test that is not `null`.
  */
@@ -629,7 +620,7 @@ export function heldHandle(value: {
 }
 
 /** The engine object a value holds (`heldHandle`). */
-export function heldHandleKind(value: {
+function heldHandleKind(value: {
     readonly kind: string;
     readonly dataType?: DataType | undefined;
 }): HandleKind | undefined {

@@ -1,16 +1,7 @@
-import type ts from "typescript";
-import type { Value } from "../types.js";
-import { argumentAt } from "../syntax.js";
 import {
     computeBindingFactories,
     computeBindingOptionFields,
 } from "../../lowering/compute-binding-decl-lowerer.js";
-import {
-    retainedOptions,
-    emitPresentOption,
-    emitScalarOption,
-} from "./retained-options.js";
-import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
 
 /**
  * A compute binding declaration (`computeTextureBinding(name, options)`),
@@ -53,62 +44,3 @@ export const COMPUTE_BINDING_DECL = {
     callCpp: (factory: string, label: string, options: string) =>
         `bbl::${factory}(${label}, ${options})`,
 };
-
-export function compileComputeBindingDeclIntrinsic(
-    context: UniformBufferIntrinsicContext,
-    name: string,
-    call: ts.CallExpression,
-): Value | undefined {
-    const factory = COMPUTE_BINDING_DECL.factory(name);
-    if (!factory) return undefined;
-    context.expectArgumentCount(call, 2, 2);
-    context.reachFeature(COMPUTE_BINDING_DECL.feature, call);
-    const label = context.compileValue(argumentAt(call, 0));
-    context.expectKind(label, "string", call);
-    const labelCpp = context.allocateTemporaryCppName("binding_name");
-    context.emit({
-        kind: "declaration",
-        type: "const std::string",
-        name: labelCpp,
-        initializer: label.cpp,
-    });
-    const optionsExpression = argumentAt(call, 1),
-        value = context.compileValue(optionsExpression);
-    const fields = retainedOptions(context, value, optionsExpression);
-    for (const key of COMPUTE_BINDING_DECL.required)
-        if (
-            !fields.some(
-                (field) =>
-                    field.name === key &&
-                    field.type?.kind === "number" &&
-                    !field.present,
-            )
-        )
-            context.fail(
-                optionsExpression,
-                COMPUTE_BINDING_DECL.requiredRefusal(key),
-            );
-    const options = context.allocateTemporaryCppName("binding_options");
-    context.emit(`bbl::ComputeBindingOptions ${options};`);
-    for (const field of fields)
-        emitPresentOption(context, field, (member) => {
-            const option = COMPUTE_BINDING_DECL.option(member.name);
-            if (!option)
-                return context.fail(
-                    optionsExpression,
-                    COMPUTE_BINDING_DECL.unrepresented(member.name),
-                );
-            emitScalarOption(
-                context,
-                member,
-                option.form,
-                `${options}.${option.cpp}`,
-                optionsExpression,
-            );
-        });
-    return {
-        kind: "compute-binding-decl",
-        dataType: { kind: "handle", handle: "compute-binding-decl" },
-        cpp: COMPUTE_BINDING_DECL.callCpp(factory, labelCpp, options),
-    };
-}

@@ -1,9 +1,7 @@
 import type ts from "typescript";
 import type { LoweringServices } from "../lowering-services.js";
-import { argumentAt } from "../syntax.js";
 import type { Value } from "../types.js";
 import { absenceOf } from "../values/model.js";
-import type { IntrinsicCallContext } from "./context.js";
 import { sharedPinnedContext } from "../../lowering/context.js";
 import {
     gpuSamplerDescriptorCpp,
@@ -11,34 +9,7 @@ import {
 } from "../../lowering/gpu-schema.js";
 import { pinnedSamplerKey } from "../../lowering/sampler-pool.js";
 
-export interface SamplerIntrinsicContext
-    extends IntrinsicCallContext, Pick<LoweringServices, "fail"> {}
-
 type SamplerDescriptorContext = Pick<LoweringServices, "compileValue" | "fail">;
-
-/**
- * `getOrCreateSampler(engine, descriptor?)`: the pool's sampler for the
- * descriptor's key (`resource/sampler-pool.ts`), natively the device and
- * the state of the key itself, each member the key reads given or the
- * pool's default, so equal keys are one sampler as upstream.
- */
-export function compileSamplerIntrinsic(
-    context: SamplerIntrinsicContext,
-    importedName: string,
-    call: ts.CallExpression,
-): Value | undefined {
-    if (importedName !== "getOrCreateSampler") return undefined;
-    context.expectArgumentCount(call, 1, 2);
-    const engine = context.compileValue(argumentAt(call, 0));
-    context.expectKind(engine, "engine", argumentAt(call, 0));
-    const given = samplerDescriptor(context, call.arguments[1]);
-    return {
-        kind: "gpu-sampler",
-        cpp: pooledSamplerCpp(engine.cpp, pooledSamplerStateCpp(given)),
-        engineCpp: engine.cpp,
-        dataType: { kind: "handle", handle: "gpu-sampler" },
-    };
-}
 
 /**
  * The state of the pool's sampler for a descriptor's members

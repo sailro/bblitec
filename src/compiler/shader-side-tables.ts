@@ -25,11 +25,8 @@ import {
     variableKind,
 } from "./syntax.js";
 import type { LoweringServices } from "./lowering-services.js";
-import { programObservations } from "./program-observations.js";
-import { isShaderMaterialType } from "./shader-derivations.js";
 import { knownCondition } from "./values/model.js";
 import { unlessRefused } from "./compile-error.js";
-import { EmissionMap } from "./emission-transaction.js";
 import { forEachReturn } from "./loop-control.js";
 
 /** One immutable entry, its absence, or the proof that generation lacks. */
@@ -61,15 +58,6 @@ type ConditionContext = Pick<LoweringServices, "conditions" | "probeEmission">;
 
 /** @unjournaled A proof over the checked program, independent of lowering. */
 const tables = new WeakMap<ts.Symbol, ShaderSideTable>();
-
-/** @unjournaled A proof over the checked program, independent of lowering. */
-const creationStores = new WeakMap<
-    ts.Program,
-    ReadonlyMap<
-        ts.CallExpression,
-        readonly { readonly table: ShaderSideTable; readonly store: Store }[]
-    >
->();
 
 /** The calls of a map binding, when no reference aliases it or extracts a method. */
 export function directMapCalls(
@@ -296,80 +284,6 @@ export function shaderSideTable(
     const result = { map, stores };
     tables.set(map, result);
     return result;
-}
-
-/**
- * Start every potentially present entry as unproved, not absent. A false
- * creation-path condition proves absence; a reached set replaces the
- * pending fact with its value. A shared/native helper that loses creation
- * facts therefore cannot silently masquerade as a missing entry.
- */
-export function creationSideTables(
-    context: Context & ConditionContext,
-    creation: ts.CallExpression,
-): Map<ts.Symbol, ShaderSideTableFact> {
-    const facts = new EmissionMap<ts.Symbol, ShaderSideTableFact>();
-    for (const { table, store } of storesByCreation(context).get(creation) ??
-        []) {
-        const outcomes = store.conditions.map((condition) =>
-            storeCondition(context, condition),
-        );
-        facts.set(
-            table.map,
-            outcomes.includes(false)
-                ? { absent: true }
-                : {
-                      refusal:
-                          "the creation's side-table set has not supplied a generation-evaluable value",
-                  },
-        );
-    }
-    return facts;
-}
-
-/**
- * The stores of the program's proved side tables keyed by ShaderMaterial,
- * by the creation each registers, each table in the order of its first
- * `set`.
- */
-function storesByCreation(
-    context: Context,
-): ReadonlyMap<
-    ts.CallExpression,
-    readonly { readonly table: ShaderSideTable; readonly store: Store }[]
-> {
-    const known = creationStores.get(context.program);
-    if (known) return known;
-    const stores = new Map<
-        ts.CallExpression,
-        { readonly table: ShaderSideTable; readonly store: Store }[]
-    >();
-    const seen = new Set<ts.Symbol>();
-    for (const { node, object } of programObservations(
-        context.program,
-    ).memberCalls.get("set") ?? []) {
-        const call = node.parent;
-        if (
-            !object ||
-            !ts.isExpression(object) ||
-            !ts.isCallExpression(call) ||
-            !call.arguments[0] ||
-            !isShaderMaterialType(
-                context.checker.getTypeAtLocation(call.arguments[0]),
-            )
-        )
-            continue;
-        const table = shaderSideTable(context, object);
-        if (!table || table.refusal || seen.has(table.map)) continue;
-        seen.add(table.map);
-        for (const store of table.stores) {
-            const held = stores.get(store.creation);
-            if (held) held.push({ table, store });
-            else stores.set(store.creation, [{ table, store }]);
-        }
-    }
-    creationStores.set(context.program, stores);
-    return stores;
 }
 
 /**

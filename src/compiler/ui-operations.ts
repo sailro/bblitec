@@ -7,7 +7,7 @@
  */
 
 /** Tags the retained projection creates for itself, which a program may not. */
-export const UI_IMPLEMENTATION_TAGS: ReadonlySet<string> = new Set([
+const UI_IMPLEMENTATION_TAGS: ReadonlySet<string> = new Set([
     "bbl-grid-children",
     "bbl-grid-track",
 ]);

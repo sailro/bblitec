@@ -89,7 +89,7 @@ import { handleFoundCpp, knownCondition } from "./values/model.js";
  * reading as loop callers; restating the members would only let the two
  * drift.
  */
-export type HandleCollectionTarget = HandleCollectionInfo;
+type HandleCollectionTarget = HandleCollectionInfo;
 
 /** What emitting a loop over one of those collections needs. */
 interface HandleCollectionLoopContext extends Pick<
@@ -104,7 +104,7 @@ interface HandleCollectionLoopContext extends Pick<
 > {}
 
 /** Fields a loop's bound element carries, or a builder of them from its native item. */
-export type ElementFields =
+type ElementFields =
     Partial<ValueBase> | ((item: string) => Partial<ValueFields>);
 
 /**
@@ -113,9 +113,7 @@ export type ElementFields =
  * the `.find` search emit exactly this frame, so it is written once —
  * only the body differs.
  */
-export function emitHandleCollectionLoop<
-    Context extends HandleCollectionLoopContext,
->(
+function emitHandleCollectionLoop<Context extends HandleCollectionLoopContext>(
     context: Context,
     target: Pick<
         HandleCollectionTarget,
@@ -185,7 +183,7 @@ export function emitHandleCollectionLoop<
 }
 
 /** A search's one arrow argument: the element parameter and the test. */
-export function searchPredicate(
+function searchPredicate(
     context: Pick<LoweringServices, "expectArgumentCount" | "unwrap" | "fail">,
     call: ts.CallExpression,
     method: string,
@@ -213,7 +211,7 @@ export function searchPredicate(
  * whether one matched and the variable holding the match, declared only
  * when the caller reads it.
  */
-export function emitCollectionSearch<
+function emitCollectionSearch<
     Context extends HandleCollectionLoopContext &
         Pick<LoweringServices, "conditions" | "fail">,
 >(

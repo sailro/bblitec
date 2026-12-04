@@ -34,7 +34,7 @@ import { findRepositoryRoot } from "./upstream-source.js";
 import type { AssetFeatureJoin } from "./asset-feature-join.js";
 import { glbDocument } from "./gltf-document.js";
 import { nodeGeometryAssetRefusal } from "./node-geometry-assets.js";
-import type { CompileAsset, CompileResult } from "./compiler.js";
+import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { GeneratedTree } from "./generated-tree.js";
 import type {
     GltfContainerProfile,
@@ -102,7 +102,7 @@ interface ComposePipelineContext {
  * receiver has one binding row per current `scene.lights` slot. Reusing that
  * slot is valid only while its statically composed filter contract agrees.
  */
-export function receiverShadowLightSlots(
+function receiverShadowLightSlots(
     generators: readonly Pick<ShadowGeneratorManifest, "kind" | "lightIndex">[],
 ): ShadowLightSlot[] {
     const byIndex = new Map<number, ShadowLightSlot["shadowType"]>();
@@ -271,7 +271,7 @@ interface ComposedScenePipeline {
  * through the multi-light path so that path can bind the shadow rows. Keep
  * that exception here, where the static scene-arm optimization is decided.
  */
-export function staticSceneLightArms(
+function staticSceneLightArms(
     lightKinds: readonly LightKind[],
     hasShadowReceiver: boolean,
 ): {
@@ -289,7 +289,7 @@ export function staticSceneLightArms(
 }
 
 /** Runtime mesh fallback compares attributes, not flags read live per draw. */
-export function uniformRuntimeMeshAttributes(
+function uniformRuntimeMeshAttributes(
     features: readonly number[],
     liveBits: number,
 ): number | undefined {
@@ -303,7 +303,7 @@ export function uniformRuntimeMeshAttributes(
  * scene-code mesh retaining the asset material, and a thin-instance pool can
  * attach to either after registration.
  */
-export function dynamicCasterFeatureSets(
+function dynamicCasterFeatureSets(
     assetFeatures: readonly number[],
     sceneFeatures: readonly number[],
     runtimeBits: readonly number[],
@@ -321,7 +321,7 @@ export function dynamicCasterFeatureSets(
  * decorations. Expanding one as an alternative to the other omits the legal
  * combined key (for example NORMAL + thin instances + receive shadows).
  */
-export function runtimePbrAssetFeatureSets(
+function runtimePbrAssetFeatureSets(
     featureSets: readonly number[],
     meshBits: readonly number[],
     receiverBits: readonly number[],
@@ -340,7 +340,7 @@ export function runtimePbrAssetFeatureSets(
  * it can sit behind a runtime branch. Keep the uncoloured thin-instance arm
  * beside the coloured one so either live record key has a composed stage.
  */
-export function scenePbrMeshFeatureSets(
+function scenePbrMeshFeatureSets(
     base: number,
     thinInstances: "always" | "possible" | undefined,
     hasInstanceColors: boolean,

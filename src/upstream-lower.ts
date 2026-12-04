@@ -410,7 +410,7 @@ import type {
     CompiledShaderProgram,
     GeometryOutputTaskManifest,
     PostProcessTaskManifest,
-} from "./compiler.js";
+} from "./compiler/types.js";
 import { blitVertexWgsl } from "./shader-builtins-utility.js";
 import {
     pinnedMipBlitModule,
@@ -808,7 +808,7 @@ interface SpriteProgramPermutation {
 }
 
 /** The independently reached pure-2D/depth and base/UV-scroll rows. */
-export function spritePermutations(options: {
+function spritePermutations(options: {
     pure: boolean;
     depthHosted: boolean;
     uvScroll: boolean;
@@ -841,7 +841,7 @@ export function spritePermutations(options: {
  * 1-based index), under a permutation. `sprite_program_stem`
  * (pal_gpu_sprites.hpp) names the same file from a layer's record.
  */
-export function spriteProgramStem(
+function spriteProgramStem(
     program: number,
     permutation: SpriteProgramPermutation,
 ): string {
@@ -854,7 +854,7 @@ export function spriteProgramStem(
     return `${base}${permutation.suffix}`;
 }
 /** Extra pinned origins implemented by the consolidated sprite_2d.cpp. */
-export const spriteCoreAdditionalProvenance = [
+const spriteCoreAdditionalProvenance = [
     {
         modulePath: "src/sprite/sprite-scene.ts",
         symbolName: "addDepthHostedSpriteLayerToScene",

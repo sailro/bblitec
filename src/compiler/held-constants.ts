@@ -398,7 +398,7 @@ const holderStores = new WeakMap<
  * a value of either type can be a record of the other, an escaped value
  * when it can be a `holder` record.
  */
-export function memberStores(
+function memberStores(
     program: ts.Program,
     checker: ts.TypeChecker,
     name: string,

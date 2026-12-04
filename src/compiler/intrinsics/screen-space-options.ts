@@ -10,7 +10,6 @@
 // (`pinned-screen-space.ts`) -- so a default or a range the pin changes is
 // the pin's answer, not this file's.
 import { EmissionSet } from "../emission-transaction.js";
-import ts from "typescript";
 import { handleCppType } from "../data-types.js";
 import {
     screenSpaceFacts,
@@ -18,21 +17,12 @@ import {
 } from "../../pinned-screen-space.js";
 import { doubleLiteral } from "../../cpp-literals.js";
 import type { ScreenSpaceTaskManifest } from "../types.js";
-import type { EngineOptionContext } from "./engine-options.js";
 import {
-    compilerTaskDescriptor,
-    compilerTaskSpellings,
     descriptorOptions,
     type DecidedTask,
     type TaskDescriptor,
     type TaskSpellings,
 } from "./post-process-options.js";
-
-interface CompiledScreenSpaceTask {
-    /** The generated factory's arguments after the engine, in order. */
-    argumentsCpp: string;
-    manifest: ScreenSpaceTaskManifest;
-}
 
 /** The config members the task reads as handles rather than settings. */
 const HANDLE_OPTIONS = new EmissionSet([
@@ -91,25 +81,6 @@ export function decideScreenSpaceTask(
             `${spellings.target("depthTexture")}, ` +
             `${spellings.target("targetTexture")}, ` +
             `${spellings.camera("camera")}, ${lightDirection(spellings)}`,
-    };
-}
-
-/** A screen-space task the entry compiler lowers (`decideScreenSpaceTask`). */
-export function compileScreenSpaceTaskOptions(
-    context: EngineOptionContext,
-    intrinsic: string,
-    expression: ts.Expression,
-    taskIndex: number,
-): CompiledScreenSpaceTask {
-    const object = context.expectObjectLiteral(expression);
-    const decided = decideScreenSpaceTask(
-        compilerTaskDescriptor(context, object),
-        intrinsic,
-        taskIndex,
-    );
-    return {
-        argumentsCpp: decided.cpp(compilerTaskSpellings(context, object)),
-        manifest: decided.manifest,
     };
 }
 

@@ -365,7 +365,7 @@ const RECORD_EVENTS = {
 } as const;
 
 /** The event families whose listeners and predicates a record serves. */
-export type RecordEventFamily = keyof typeof RECORD_EVENTS;
+type RecordEventFamily = keyof typeof RECORD_EVENTS;
 
 /** Whether a listener family's event a record serves. */
 export function isRecordEventFamily(

@@ -87,20 +87,6 @@ function optionalCalls(
     return names;
 }
 
-/**
- * Proves that a concrete argument projection is neither written through nor
- * retained. A copied container can still carry reference-valued children.
- * Unknown bodies, receivers, aliases and recursive proof cycles decline.
- */
-export function callArgumentProjectionIsReadOnly(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-    path: KeyPath,
-): boolean {
-    return callProjection(checker, call, index, path, new Set());
-}
-
 /** Visit argument references whose concrete consumer projection can mutate or retain them. */
 export function visitMutableArgumentReferences(
     checker: ts.TypeChecker,

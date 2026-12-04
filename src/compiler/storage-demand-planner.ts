@@ -39,7 +39,6 @@ type StatementContext = Pick<
 >;
 
 let active: StorageDemandPlanner | undefined;
-let enabled = true;
 const statistics = {
     strict: 0,
     planning: 0,
@@ -49,34 +48,6 @@ const statistics = {
     writes: 0,
     departed: 0,
 };
-
-/** Compiler constructions, including discarded planning; useful for measured comparisons. */
-export function storagePlanningStatistics(): Readonly<typeof statistics> {
-    return { ...statistics };
-}
-
-export function recordStorageCompileAttempt(planning: boolean): void {
-    statistics[planning ? "planning" : "strict"]++;
-}
-
-export function storageDemandPlanningEnabled(): boolean {
-    return enabled;
-}
-
-/** Scoped baseline comparison; does not alter normal generation options. */
-export function withStorageDemandPlanning<T>(allow: boolean, run: () => T): T {
-    const previous = enabled;
-    enabled = allow;
-    try {
-        return run();
-    } finally {
-        enabled = previous;
-    }
-}
-
-export function activeStorageDemandPlanner(): StorageDemandPlanner | undefined {
-    return active;
-}
 
 /** Ends a plan; the message says what ended it. */
 class PlanningStop extends Error {}
@@ -296,7 +267,7 @@ function rolledBackWrites(
  * collects only demands of a key (`demandsKeyOnly`) or a statement's own
  * binding with named storage (`ownBindingDemand`).
  */
-export class StorageDemandPlanner {
+class StorageDemandPlanner {
     /** @unjournaled Demands must survive the statements they roll back. */
     readonly demands: StorageRequest[] = [];
     /** @unjournaled Discovery deduplicates requests discarded by emission. */

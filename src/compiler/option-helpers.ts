@@ -1,4 +1,4 @@
-import { EmissionSet, writable } from "./emission-transaction.js";
+import { EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 import type { BindingLookup } from "./binding-scopes.js";
 import type { ConditionLowerer } from "./conditions.js";
@@ -13,11 +13,6 @@ import type { DataLowerer } from "./data-lowering.js";
 // same rule instead of carrying its own copy.
 import ts from "typescript";
 import { absenceOf, knownCondition } from "./values/model.js";
-import { traceSourceNode } from "./source-trace.js";
-import {
-    CONDITIONAL_OPTIONS,
-    selectConditionalOptions,
-} from "../conditional-options.js";
 import {
     engineSampleCountCpp,
     knownEngineSampleCount,
@@ -28,8 +23,6 @@ import {
     notJson,
     unwrapExpression,
     literalMember,
-    lastWriter,
-    objectLiteralMembers,
     plainDataMembers,
 } from "./syntax.js";
 import { optionalPresentCpp, optionalValueCpp, type Value } from "./types.js";
@@ -46,7 +39,7 @@ import {
     foldNumericBinary,
     foldNumericUnary,
 } from "../lowering/pinned-operators.js";
-import { holdsOnly, presentMembers, undefinedOnly } from "./type-facts.js";
+import { presentMembers, undefinedOnly } from "./type-facts.js";
 import { namedMember } from "./symbols.js";
 
 export interface ObjectValidationContext extends Pick<
@@ -70,141 +63,7 @@ export function validateObjectProperties(
         if (!name || !supportedNames.has(name)) {
             context.fail(property, message);
         }
-        traceSourceNode(property);
     }
-}
-
-/**
- * Split a finite conditional spread into ordinary option dictionaries. Moving
- * its predicate ahead of earlier members is legal only when they commute and
- * the predicate has no observable effects. Each selected dictionary still
- * evaluates its members once; conflicting evaluations require retained options.
- */
-export function conditionalOptionObjects(
-    context: Pick<
-        LoweringServices,
-        | "objectProperties"
-        | "unwrap"
-        | "expectObjectLiteral"
-        | "evaluationOrder"
-        | "fail"
-    >,
-    object: ts.ObjectLiteralExpression,
-):
-    | {
-          condition: ts.Expression;
-          whenTrue: ts.ObjectLiteralExpression;
-          whenFalse: ts.ObjectLiteralExpression;
-      }
-    | undefined {
-    const properties = context.objectProperties(object);
-    for (const [index, property] of properties.entries()) {
-        if (!ts.isSpreadAssignment(property)) continue;
-        const expression = context.unwrap(property.expression);
-        if (!ts.isConditionalExpression(expression)) continue;
-        const prefix = properties.slice(0, index);
-        const { condition } = expression;
-        if (
-            context.evaluationOrder.writesStorage(condition) ||
-            context.evaluationOrder.hasModuleEffects(condition) ||
-            prefix.some(
-                (member) =>
-                    context.evaluationOrder.operandsToPin([
-                        member,
-                        condition,
-                    ])[0],
-            )
-        ) {
-            context.fail(property, CONDITIONAL_OPTIONS.predicate);
-        }
-        const branch = (arm: ts.Expression): ts.ObjectLiteralExpression => {
-            const selected = context.expectObjectLiteral(arm);
-            const result = ts.factory.updateObjectLiteralExpression(object, [
-                ...prefix,
-                ...context.objectProperties(selected),
-                ...properties.slice(index + 1),
-            ]);
-            writable(result).parent = object.parent;
-            return result;
-        };
-        return {
-            condition,
-            whenTrue: branch(expression.whenTrue),
-            whenFalse: branch(expression.whenFalse),
-        };
-    }
-    return undefined;
-}
-
-export interface ConditionalOptionsContext extends Pick<
-    LoweringServices,
-    | "objectProperties"
-    | "unwrap"
-    | "expectObjectLiteral"
-    | "evaluationOrder"
-    | "fail"
-    | "conditions"
-    | "captureEmittedLines"
-> {}
-
-/**
- * The options an options literal resolves to under its conditional spreads
- * (`conditionalOptionObjects`): `resolve` reads one plain literal into
- * every option's C++, and an option the two arms of a spread resolve apart
- * is selected by the spread's condition where the option is read. Both
- * arms' values are spelled, so they are plain expressions: one that needs
- * statements of its own refuses. `fixed` options decide generated
- * artifacts and resolve alike in both arms. `resolve` compiles a member
- * through `once`, so a member both arms keep is compiled once.
- */
-export function resolveConditionalOptions(
-    context: ConditionalOptionsContext,
-    options: ts.ObjectLiteralExpression,
-    resolve: (
-        options: ts.ObjectLiteralExpression,
-        once: (member: ts.Expression, compile: () => string) => string,
-    ) => Record<string, string>,
-    fixed: readonly string[] = [],
-    compiled = new Map<ts.Expression, string>(),
-): Record<string, string> {
-    const once = (member: ts.Expression, compile: () => string): string => {
-        let cpp = compiled.get(member);
-        if (cpp === undefined) compiled.set(member, (cpp = compile()));
-        return cpp;
-    };
-    const selection = conditionalOptionObjects(context, options);
-    if (!selection) return resolve(options, once);
-    let resolved!: Record<string, string>;
-    const lines = context.captureEmittedLines(() => {
-        const condition = context.conditions.compileCondition(
-            selection.condition,
-        );
-        const arm = (
-            literal: ts.ObjectLiteralExpression,
-        ): Record<string, string> =>
-            resolveConditionalOptions(
-                context,
-                literal,
-                resolve,
-                fixed,
-                compiled,
-            );
-        const known = knownCondition(condition);
-        if (known !== undefined) {
-            resolved = arm(known ? selection.whenTrue : selection.whenFalse);
-            return;
-        }
-        resolved = selectConditionalOptions(
-            condition,
-            arm(selection.whenTrue),
-            arm(selection.whenFalse),
-            fixed,
-            (message) => context.fail(options, message),
-        );
-    });
-    if (lines.length > 0)
-        context.fail(options, CONDITIONAL_OPTIONS.plainValues);
-    return resolved;
 }
 
 export interface BooleanOptionsContext extends Pick<
@@ -551,21 +410,6 @@ export interface StaticFoldContext extends Omit<
     ) => number | undefined;
 }
 
-/** The same fold, reading no record field: its answer must not depend on one. */
-export function foldingNoRecordFields(
-    context: PositiveIntegerContext,
-): StaticFoldContext {
-    return {
-        checker: context.checker,
-        libraryGlobal: (expression) => context.libraryGlobal(expression),
-        resolveStaticExpression: (expression, resolving) =>
-            context.resolveStaticExpression(expression, resolving),
-        bindings: context.bindings,
-        fail: (node, message, reason) => context.fail(node, message, reason),
-        staticProperty: () => undefined,
-    };
-}
-
 /** A compiled sample count: its C++, and its value when generation knows it. */
 export interface CompiledSampleCount {
     cpp: string;
@@ -897,7 +741,7 @@ export function pinnedEnumMemberNamed(
 }
 
 /** The member of the pinned `enumName` an expression reads, or undefined when it reads none. */
-export function pinnedEnumMember(
+function pinnedEnumMember(
     symbols: { importedName(node: ts.Node): string | undefined },
     expression: ts.Expression,
     enumName: string,
@@ -1048,45 +892,4 @@ export function staticTupleElements(
         value?.staticElementsOwner?.staticElements ??
         value?.staticElements
     );
-}
-
-/**
- * A static `{ x, y, z }` record, or undefined when any component is not a
- * constant.
- *
- * Two compile-time records read a vector this way -- a camera's target and a
- * node-particle emitter -- and both need the VALUE rather than the native
- * expression `compileVec3` emits.
- */
-export function staticVec3Value(
-    context: StaticFoldContext,
-    expression: ts.Expression,
-): readonly [number, number, number] | undefined {
-    const node = context.resolveStaticExpression(expression);
-    if (!ts.isObjectLiteralExpression(node)) return undefined;
-    // A missing axis is 0; one a spread or run-time key may write is unknown.
-    const members = objectLiteralMembers(node);
-    const axis = (name: "x" | "y" | "z"): number | undefined => {
-        const writer = lastWriter(members, name);
-        if (writer === undefined) return 0;
-        return writer !== "unknown" && writer.value
-            ? staticNumberValue(context, writer.value)
-            : undefined;
-    };
-    const x = axis("x");
-    const y = axis("y");
-    const z = axis("z");
-    return x === undefined || y === undefined || z === undefined
-        ? undefined
-        : [x, y, z];
-}
-
-/** A boolean expression's native condition; any other type refuses. */
-export function booleanCondition(
-    context: Pick<LoweringServices, "checker" | "fail" | "conditions">,
-    expression: ts.Expression,
-): string {
-    if (!holdsOnly(context.checker.getTypeAtLocation(expression), ["boolean"]))
-        context.fail(expression, "Expected a boolean.");
-    return context.conditions.compileCondition(expression);
 }

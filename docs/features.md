@@ -5,10 +5,8 @@ runtime check. There is no JavaScript interpreter or dynamic module loader.
 
 ## Deferred capabilities
 
-`--deferred-capabilities runtime-throw` (`CompileOptions.deferredCapabilities`) compiles registered missing APIs
-as typed throwing/rejecting boundaries, listed in `manifest.deferredCapabilities`. Registered: Babylon microphone
-sources, the unmute UI and the visualizer, `prompt`, and the [UI](ui.md) items
-marked deferred. Unregistered APIs still refuse. Registry scenes opt in with `deferredCapabilities`.
+`--deferred-capabilities runtime-throw` (`CompileOptions.deferredCapabilities`, a registry scene's `deferredCapabilities`)
+is accepted; the compiler lowers no deferred boundary, so a missing API refuses at its site.
 
 ## Language
 
@@ -29,144 +27,21 @@ Other thrown values are unsupported.
 
 Rules:
 
-- Operands that touch the same state evaluate left to right; the compiler pins them into temporaries.
-- RGB and vector tuple inputs accept conditional expressions; only the selected arm evaluates.
-- Loose equality across types refuses. Telling `null` from `undefined` needs tagged storage; otherwise strict comparison refuses.
-  An array keeps the tag per element, and a map built from `[key, record]` pairs reads the record lane checked.
-  A conditional of an `undefined` arm and a `null` arm that no typed storage holds is a dynamic value.
-- A binding TypeScript types `any` (`var observer = null`) is stored as the type assigned to it, nullable as its
-  initializer; member calls through it, and through its properties (`c.signal`), dispatch on that stored type and
-  throw when it is absent. An optional number read through one orders as ToNumber reads it.
-- A hoisted `var` a function may read before its assignment is stored undefined until assigned: absence tests,
-  `typeof` and timer cancellation read the undefined, any other read throws while unassigned. A function its own
-  initializer hands to a scheduler, an observer or a promise reaction (`var poll = setInterval(f)`) reads it assigned.
-- A short circuit TypeScript types `any` holds the storage both operands lower to.
-- A Babylon Lite call completes with `undefined` where its pinned body does, as a source function's must.
-- An unread `await` (`await x;`, `void await x`, a comma's left) of a non-thenable takes its turn and drops the value.
-- A stored class field that some constructions bind to one value and others leave absent keeps a presence slot.
-  One that constructions bind to different instances of a local class stores that class.
-- A class instance built before anything stored one replays with its class shared from that construction; a field
-  holding a stored class is a slot. A record type (an interface, `Pick<C, K>`) storing one class's instances where the
-  program can observe a copy is stored as those instances. One that other objects (a literal, another class's
-  instances) are too holds each instance's one view: its properties read and write the instance, and it compares and
-  keys as the instance.
-  A stored record method nothing can read is stored empty when its body refuses.
-- Generation-known positions fold through `const` literals, settled conditionals, spreads, parameterless literal-returning
-  functions, closed `const` function literals, direct literal-returning helpers with known readonly scalar arguments,
-  module `const`s run at generation, and an inlined call's argument for a parameter its body never rebinds.
-  Required text also reads a field of the record a module helper call returns, in place or through a local `const`
-  nothing writes through whose call arguments read the same later.
-  A fold reaching the host, clock, `Math.random`
-  or locale refuses; written constants require the
-  initialization snapshot proof below.
-- Scalar facts survive readonly return fields, and the fields of a returned array's records that no write in the program
-  replaces; string, number and boolean facts survive locals with no reachable writes.
-  Local text retains known values across direct ordered assignments outside runtime control flow; readonly closures
-  created after the last assignment can capture the final value. Loop writes and earlier captures remain runtime values.
-  Nullable scalar helpers retain known branch results and their evaluated effects.
-  A named record's number field folds while no write in the program can replace it. Forwarded option
-  records project complete current fields from their native owner. Single-expression helpers returning
-  fresh primitive records retain call-time field facts when the expression writes no storage. Primitive module constants
-  can snapshot an earlier fresh scalar record in the same module across only pure initializers and inert declarations.
-- Fresh literal option records, including nested literals, retain captured scalar facts across `await` when analysis rules
-  out writes, parent replacement and untracked aliases.
-  Shared native factories whose normal exits construct records and unreassigned constructed-object locals preserve known presence.
-- Static composition can spread unchanged literal array fields of stored records and generation-selected fresh array branches.
-  Their lengths remain known when whole-program mutation analysis rules out array writes; identity comparisons are allowed.
-- `unknown[]` fields require finite source element layouts; object/class initializers and declaration-matched aliases contribute.
-- A field typed `unknown` that an assertion reads (through an access or a `const` destructuring) or a write fills with one
-  native handle kind stores that handle, absent when a write stores none; a function typed to return `unknown` whose
-  returns are one handle kind, `undefined` or such fields returns that handle.
+- A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed; any other value is a
+  dynamic value. An object is one allocation with a runtime shape (its property names and slots); a property access
+  goes through the shape, with an inline cache at its site.
+- Operands evaluate left to right; one a later operand may change is read into a temporary first.
+- Generation-known positions fold through `const` literals, settled conditionals, inlined helpers' arguments and module
+  constants run at generation. A fold reaching the host, the clock, `Math.random` or the locale refuses.
 - A property the pin's type of a material, mesh or transform node does not declare is the program's own: each object
-  keeps it by identity in its engine, absent until written, for reads, writes, `in` and `delete`. Every material keeps
-  its own `environmentIntensity`, absent until its props or a write give it one; a PBR draw reads its `?? 1`.
-- A record type reaching `unknown` members where several writes meet (a rebound binding, a function's result or
-  parameter) stores those members as documents.
-- A generic record instantiated at a type and stored as its `unknown` instantiation where a copy is observable shares
-  one layout with it: records the one holds where the other holds a dynamic value (fields, function fields' parameters
-  and results) are documents; a method one stores as a generic function's table is that table in both, a stored
-  function filling each of its signatures. A method's table is one table, and each of its calls one signature, under
-  every instantiation that binds the type parameters they mention alike.
-- A record holding a class instance where a record type it is stored as holds a dynamic value shares that type's
-  layout where a copy is observable: the field is a document holding the instance.
-- A record stored as a record type whose field is a `readonly` field typed `object` shares that type's layout where a
-  copy is observable: the field holds what the record stores there.
-- A record stored as a record type whose field is a union with the record's own field type among its arms
-  (`boolean | { beyond }` beside `{ beyond }`) shares that type's layout where a copy is observable, the field one slot
-  of the union; a write of the field through the wider type refuses.
-- A record binding whose member is written by a run-time key or replaced takes native storage; its fields typed
-  `Record<string, unknown>` are documents.
-- A record type a parsed document is stored as is a document, with every record type the program reads out of it
-  (members, array elements, dictionary values) and every record type whose values it hands where one of these is
-  declared.
-- A record type annotated on a dictionary (`const h: Partial<Record<K, T>> = Object.fromEntries(...)`) whose optional
-  keys the program reads as own (`Object.keys`/`values`, `in`) is a document: absent keys and key order are the
-  dictionary's.
-- A record type holding an engine object (in a field, an array, a dictionary or a held record) has no document form: a
-  document holds its values by reference, and a member read or stored as it is that record.
-- A stored binding whose literal spells plain JSON that no layout holds (empty arrays, elements of mixed shapes: a
-  JSON import of saved data) is a document.
-- Reached `Iterable<T>` parameters specialize to concrete collection storage, preserving iterator cursor identity.
-- A structural record type given both a retained element and a DOM event target (`target as unknown as EventTarget`)
-  stores the event target.
-- A union narrowed to its several record members (`r === "done" ? null : r`) stores as the record type that names
-  them, each record member converted where it is selected.
-- Callable records retain optional properties when selected beside plain functions. Mixed tuple arrays read absent
-  properties on plain functions as `undefined`; reading properties after erasure into bare function storage refuses.
-- A module's function declaration stored as a callable record is one object: every alias and conversion shares its
-  identity and the properties written on it. A nested function declaration so stored refuses.
-- A new function (a function literal, or a call returning only new functions) handed to a callable-record parameter
-  is that record once, where the parameter is bound: every read of the parameter is one object.
-- A module `let` assigned only by unreachable functions keeps its initializer. Strict comparisons fold through `const`
-  aliases, absent `??` lefts and generation-known booleans.
-- Literals handed to functions keep their facts unless a callee's write reaches a member they hold. Static descriptor
-  lists re-read a local `const` initializer whose names no visible write reaches. A parameter that took its own object
-  reads the lists its literal argument gave it until its function first writes, keeps or captures the object.
-- A refusing local call whose arguments select by pure runtime tests, in the call or as boolean or optional members
-  (two levels deep) of a record an argument names, compiles once per outcome and merges the results into native
-  storage; a discarded call merges none. At most 81 arms split, of at most eight tests read; past either, the refusal
-  names them. A shader material so merged resolves uniform, texture and storage-buffer names against its own variant
-  at run time. An object argument that can only be one of a few module constants or constant rows (through `??`, `?:`,
-  members every store sets to one, a module function's returns, a constant table read by a key of a few literals, and
-  a spread of a row whose literal gives members values of a few outcomes) splits per distinct row, tested on the first
-  string or boolean members that differ; with no such rows known, a run-time object whose members are all booleans or
-  literal unions splits per combination of their values, read from the object. A split left with no run-time test
-  compiles the call once.
-- A `const` selecting between plain arms with no common native storage (`c ? { surface: engine, scale } : engine`) is
-  evaluated at each read in its function: a render target size keeps each arm's sizing, and a local call handed it,
-  directly or as a record member, compiles once per outcome of its condition. Read again or in a loop, it refuses where
-  a read writes, compares, calls into or keeps its object.
-- Recursive groups take a record holding document elements, or handles storing their engine, as a runtime parameter;
-  one holding a handle of the entry engine is specialized at its call site.
-- Recursive groups evaluate a caller-independent default once at the root; other defaults refuse. A function a call
-  passes counts as a call the callee may make: directly, as a literal in a record or array, or as a named async
-  function there.
-- Sparse array growth, named array properties and a `const` alias of an array field used after it resizes refuse; a length
-  write grows an array of non-nullable objects with default slots.
-- An intersection of the pin's types of one engine object (`ShaderMaterial & MaterialView`) stores that object's handle.
-  A list with no native element type (`any[]`) refuses a handle a callback creates and pushes.
-- Static expansion: 4,096 iterations / 1 MiB; composition tables: 65,536 records. A setup `for` loop unrolled only
-  because it reaches pinned calls, whose passes need no specialization, loop control or frame yield, runs natively past
-  that allowance.
+  keeps it by identity in its engine, absent until written, for reads, writes, `in` and `delete`.
 - `import.meta.env`: `MODE="production"`, `PROD=true`, `DEV=false`, `SSR=false`, `BASE_URL` from deployment; custom
   strings via `--env NAME=value` or `CompileOptions.environment`. No dotenv or host variables.
 - Without a realm, timers and microtasks need no engine; RAF needs a Window repaint source.
-- A lazily imported module's `let` without an initializer holds undefined. A binding of such a module that no
-  evaluated module, effectful statement or kept declaration names, and whose initializer has no effect, is never
-  evaluated (a bundler's tree shaking). A reflective read of a namespace (spread, `for...in`, `Object.*`,
-  `JSON.stringify`, a run-time string key) keeps its module's bindings; one of an `any` value keeps every module's.
-- A module namespace in a record slot calls its exports after a presence check; `(await import(x)).f()` calls the
-  settled namespace's.
-- A module namespace in a document slot (an `unknown` or `Record<string, unknown>` field) is the namespace object, one
-  per module: its export names in code-unit order, each read live, a function stored as its declared type; writing,
-  defining or deleting an export throws TypeError. A class or enum export there refuses.
-- `for...in` over a number-keyed dictionary yields names in property order; reading it by such a name finds the
-  number the name spells. A parsed document's binding takes `++`/`--` as its number.
-- A write to a represented Error's property that no reached source reads back evaluates its value and stores nothing.
-- An Error subclass instance in a dynamic value is that Error: its own keys are its fields, then `name` where its
-  class's constructor assigns it as a statement after every field below; any other write of `name` refuses.
-- A tuple parameter the function writes through (`out[0] = x`, or a callee that does) is its argument's storage.
-- A local array read where its elements may be absent (`readonly (number | undefined)[]`) stores them so: one array.
+- A construct the compiler does not lower refuses at its site;
+  [`tools/ir-inventory.mjs`](development.md#sizing-a-capability-before-implementing-it) lists an entry's refusals.
+
+
 
 ## Standard library
 

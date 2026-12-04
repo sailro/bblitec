@@ -140,101 +140,6 @@ export function materialPluginsAttachCpp(
         : `bbl::set_material_plugin_signature(${engine}, ${material}, ${signature.appendCpp});`;
 }
 
-export interface MaterialPluginResourceContext
-    extends
-        MaterialPluginContext,
-        Pick<
-            LoweringServices,
-            | "emit"
-            | "reachFeature"
-            | "requireEngine"
-            | "expectSameEngine"
-            | "boundPixelsTextures"
-            | "cppString"
-        > {}
-
-/**
- * The textures a folded plugin list binds, in bind order, each with the
- * sampler its plugin declared for it (`materialPluginOrder`).
- */
-function materialPluginTextureSamplers(
-    plugins: Pick<FoldedMaterialPlugins, "manifests" | "textures">,
-): readonly {
-    readonly texture: MaterialPluginTextureBinding;
-    readonly sampler: { readonly texture: string; readonly sampler: string };
-}[] {
-    const samplers = materialPluginOrder(plugins.manifests).flatMap(
-        (index) => plugins.manifests[index]!.samplers ?? [],
-    );
-    return plugins.textures.map((texture, index) => ({
-        texture,
-        sampler: samplers[index]!,
-    }));
-}
-
-/**
- * One plugin texture's bind on `material`, after its list's attach, as an
- * expression: the helper its storage takes, its sampler's names spelled by
- * `string`.
- */
-function materialPluginTextureCpp(
-    engine: string,
-    material: string,
-    texture: string,
-    storage: "pixels" | "file" | "stored",
-    sampler: { readonly texture: string; readonly sampler: string },
-    string: (text: string) => string,
-): string {
-    const helper =
-        storage === "pixels"
-            ? "add_material_plugin_pixels_texture"
-            : storage === "stored"
-              ? "add_material_plugin_texture"
-              : "add_material_plugin_file_texture";
-    return `bbl::${helper}(${engine}, ${material}, ${texture}, ${string(sampler.texture)}, ${string(sampler.sampler)})`;
-}
-
-/** Retain the callbacks and textures the composed source bridge consumes. */
-export function emitMaterialPluginResources(
-    context: MaterialPluginResourceContext,
-    target: Value,
-    source: ts.Node,
-    plugins: FoldedMaterialPlugins,
-    /** The list's signature, or the C++ of the one a list `plugins` grows takes. */
-    signature: number | { readonly appendCpp: string } = 0,
-): void {
-    const engine = context.requireEngine(target, source);
-    context.reachFeature("material:plugin-index", source);
-    context.emit({
-        kind: "expression",
-        code: materialPluginsAttachCpp(engine, target.cpp, signature),
-    });
-    for (const { texture, sampler } of materialPluginTextureSamplers(plugins)) {
-        context.expectSameEngine(target, texture.value, texture.node);
-        const storage = texture.value.textureStorage;
-        if (storage === "pixels")
-            context.boundPixelsTextures.add(texture.value.cpp);
-        context.reachFeature("material:plugin-textures", texture.node);
-        context.emit({
-            kind: "expression",
-            code: `${materialPluginTextureCpp(
-                engine,
-                target.cpp,
-                texture.value.cpp,
-                storage === "pixels" || storage === "stored" ? storage : "file",
-                sampler,
-                (text) => context.cppString(text),
-            )};`,
-        });
-    }
-    for (const writer of plugins.uniformWriters) {
-        context.emit({
-            kind: "expression",
-            code: `bbl::add_material_plugin_uniform_writer(${engine}, ${target.cpp}, ${writer});`,
-        });
-    }
-}
-
 /** One texture a plugin's `bindTextures` binds, and where it came from. */
 interface MaterialPluginTextureBinding {
     /** The `Texture2D` value, already lowered to its native local. */
@@ -504,26 +409,6 @@ export function foldMaterialPluginList(
     };
 }
 
-/** One plugin a list test or append names, folded as a list element is. */
-export function foldMaterialPluginElement(
-    context: MaterialPluginFoldContext,
-    expression: ts.Expression,
-    family: MaterialPluginFamily,
-): FoldedMaterialPlugins {
-    const plugin = foldMaterialPlugin(
-        context,
-        expression,
-        family,
-        new EmissionMap<string, string>(),
-    );
-    return {
-        manifests: [plugin.manifest],
-        textures: plugin.textures,
-        uniformWriters: plugin.uniformWriter ? [plugin.uniformWriter] : [],
-        writesUniforms: [plugin.uniformWriter !== undefined],
-    };
-}
-
 /**
  * The plugins `[...(material.plugins ?? []), ...plugins]` appends to the
  * list the assigned material holds, or undefined for another list: the
@@ -556,55 +441,6 @@ export function appendedMaterialPlugins(
         !rest.some(ts.isSpreadElement)
         ? rest
         : undefined;
-}
-
-/**
- * `material.plugins?.includes(plugin)` on a PBR material: whether the list
- * it holds has that plugin, read from the list's signature.
- */
-export function compileMaterialPluginsIncludes(
-    context: MaterialPluginContext &
-        Pick<
-            LoweringServices,
-            | "probeEmission"
-            | "requireEngine"
-            | "expectArgumentCount"
-            | "sceneManifest"
-        >,
-    call: ts.CallExpression,
-): Value | undefined {
-    const callee = namedMember(
-        context.checker,
-        context.unwrap(call.expression),
-    );
-    if (callee?.name !== "includes") return undefined;
-    const list = namedMember(
-        context.checker,
-        context.unwrap(callee.expression),
-    );
-    if (list?.name !== "plugins") return undefined;
-    const isMaterial = context.probeEmission(
-        () => context.compileValue(list.expression).kind === "material",
-    );
-    if (!isMaterial) return undefined;
-    const material = context.compileValue(list.expression);
-    if (!isPbrMaterialValue(material))
-        return context.fail(
-            call,
-            "A plugin list test reads a PBR material's list; a Standard material's numbering is its own.",
-        );
-    context.expectArgumentCount(call, 1, 1);
-    const plugin = foldMaterialPluginElement(
-        context,
-        argumentAt(call, 0),
-        "pbr",
-    );
-    const id = context.sceneManifest.pbrPluginId(plugin.manifests[0]!);
-    return {
-        kind: "boolean",
-        cpp: `bblscene::pbr_plugin_signature_contains(bbl::material_plugin_signature(${context.requireEngine(material, call)}, ${material.cpp}), ${id}u)`,
-        impure: true,
-    };
 }
 
 /** One folded plugin: what composes, and what its bindings are filled with. */

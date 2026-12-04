@@ -365,47 +365,6 @@ export interface AssignedStorageContext extends DemandedStorageContext {
 }
 
 /**
- * An assignment of a value with native storage to a binding that holds no
- * storage yet (its `null` initializer is generation-known): an auto-typed
- * binding is stored as the assigned type, nullable as its initializer; a
- * declared one as its declared type, the `unknown` values it reaches as
- * documents (`demandedStorageType`).
- */
-export function requireAssignedBindingStorage(
-    context: AssignedStorageContext,
-    target: ts.Identifier,
-    value: ts.Expression,
-): void {
-    const { checker } = context;
-    const declaration = initializedVariableDeclaration(checker, target);
-    if (!declaration || context.dynamicBindings.has(declaration)) return;
-    if (!isAnyTyped(checker.getTypeAtLocation(declaration.name))) {
-        if (
-            declaration.type &&
-            demandedStorageType(
-                context,
-                declaration,
-                "source",
-                declaration.initializer,
-            )
-        )
-            throw new DynamicBindingStorageRequired(declaration, "source");
-        return;
-    }
-    const nativeType = checker.getNonNullableType(
-        checker.getTypeAtLocation(value),
-    );
-    if (
-        !isAnyTyped(nativeType) &&
-        context.dataTypes.fromStoredTsType(nativeType, value)
-    )
-        throw new DynamicBindingStorageRequired(declaration, {
-            nativeType,
-            node: value,
-        });
-}
-
-/**
  * The type the value `receiver` reads holds, which member dispatch keys
  * on: the checker's, except where it is `any` -- an auto-typed binding
  * read outside the flow that assigned it holds the type its storage was

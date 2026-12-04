@@ -150,6 +150,9 @@ export async function applyPinnedLocalCubemap(
     });
 }
 
+/**
+ * @dynamicEntryPoint `packLocalCubemapSync`'s generation child imports it.
+ */
 export async function packLocalCubemap(
     plan: LocalCubemapPlan,
 ): Promise<LocalCubemapPacket> {

@@ -8,10 +8,7 @@ import type { LoweringServices } from "./lowering-services.js";
  * writes after that boundary refuse instead of silently moving an earlier read.
  */
 import ts from "typescript";
-import {
-    staticNumberValue,
-    type PositiveIntegerContext,
-} from "./option-helpers.js";
+import { type PositiveIntegerContext } from "./option-helpers.js";
 import type { Value } from "./types.js";
 import {
     nodeParticleColumnWidths,
@@ -262,22 +259,6 @@ export function readFrozenParticleProperty(
     );
 }
 
-export function readFrozenParticleElement(
-    context: Pick<ParticleBufferContext, "sceneManifest" | "fail">,
-    owner: Value,
-    indexCpp: string,
-    node: ts.Node,
-): Value {
-    const buffer = identity(owner)!;
-    const column = owner.nodeParticleColumn!;
-    observeFrozenParticleColumn(context, buffer, column, node);
-    return {
-        kind: "data",
-        cpp: FROZEN_PARTICLE_READS.columnCpp(buffer, column, indexCpp),
-        dataType: { kind: "optional", inner: { kind: "number" } },
-    };
-}
-
 /**
  * A frozen system's native reads after the bake: its live count or
  * capacity, and one column's element (absent past the column). The entry
@@ -312,90 +293,6 @@ export function observeFrozenParticleColumn(
     if (!request.columns.includes(column))
         writable(request.columns).push(column);
     writable(request).observed = true;
-}
-
-/** The system a `<local>.buffer` path names, or undefined. */
-function bufferOwner(
-    context: ParticleBufferContext,
-    expression: ts.Expression,
-): BufferIdentity | undefined {
-    const unwrapped = context.unwrap(expression);
-    if (ts.isIdentifier(unwrapped)) {
-        const value = context.bindings.lookupOptional(unwrapped);
-        return value?.kind === "node-particle-buffer"
-            ? identity(value)
-            : undefined;
-    }
-    if (
-        !ts.isPropertyAccessExpression(unwrapped) ||
-        unwrapped.name.text !== "buffer" ||
-        !ts.isIdentifier(unwrapped.expression)
-    ) {
-        return undefined;
-    }
-    const owner = context.bindings.lookupOptional(unwrapped.expression);
-    if (
-        owner?.kind !== "node-particle-system" ||
-        owner.nodeParticleSetIndex === undefined ||
-        owner.nodeParticleSystemIndex === undefined
-    ) {
-        return undefined;
-    }
-    return identity(owner);
-}
-
-/**
- * `system.buffer.<column>[<index>] = <number>`, recorded as a bake step.
- * Returns false when the assignment is not one, so the ordinary paths keep
- * their own diagnostics.
- */
-export function emitParticleBufferWrite(
-    context: ParticleBufferContext,
-    expression: ts.BinaryExpression,
-): boolean {
-    const left = context.unwrap(expression.left);
-    if (!ts.isElementAccessExpression(left)) return false;
-    const column = context.unwrap(left.expression);
-    const alias = ts.isIdentifier(column)
-        ? context.bindings.lookupOptional(column)
-        : undefined;
-    const owner =
-        alias?.kind === "node-particle-column"
-            ? identity(alias)
-            : ts.isPropertyAccessExpression(column)
-              ? bufferOwner(context, column.expression)
-              : undefined;
-    if (!owner) return false;
-    const name =
-        alias?.nodeParticleColumn ??
-        (column as ts.PropertyAccessExpression).name.text;
-    if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken) {
-        requireParticleColumn(context, owner, name, column, expression);
-        context.fail(
-            expression.operatorToken,
-            "A particle column takes a plain assignment.",
-        );
-    }
-    const index = staticNumberValue(context, left.argumentExpression);
-    const written = recordParticleBufferWrite(
-        context,
-        owner,
-        { name, node: column },
-        { index, node: left.argumentExpression },
-        staticNumberValue(context, expression.right),
-        expression,
-    );
-    if (written !== "baked")
-        context.emit({
-            kind: "expression",
-            code: nodeParticleColumnWriteCpp(
-                owner,
-                name,
-                written.runtime,
-                context.compileNumber(expression.right, "double"),
-            ),
-        });
-    return true;
 }
 
 /**
@@ -480,45 +377,6 @@ export function recordParticleBufferWrite(
     return "baked";
 }
 
-/**
- * `if (system.buffer.alive <op> <n>) { throw new Error("...") }`, the
- * fixture guard both pure-2D corpus scenes write about their own frozen
- * state. It travels as the comparison it is, and the driver raises the
- * count it actually produced, so a bake that disagrees with the scene's
- * own expectation fails generation instead of rendering something else.
- */
-export function emitParticleAliveGuard(
-    context: ParticleBufferContext,
-    statement: ts.IfStatement,
-): boolean {
-    const condition = context.unwrap(statement.expression);
-    if (!ts.isBinaryExpression(condition)) return false;
-    const left = context.unwrap(condition.left);
-    if (!ts.isPropertyAccessExpression(left) || left.name.text !== "alive") {
-        return false;
-    }
-    const owner = bufferOwner(context, left.expression);
-    if (!owner || !particleAliveGuardApplies(context, owner)) return false;
-    const operator =
-        condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken
-            ? "==="
-            : condition.operatorToken.kind ===
-                ts.SyntaxKind.ExclamationEqualsEqualsToken
-              ? "!=="
-              : undefined;
-    if (!operator)
-        context.fail(condition.operatorToken, PARTICLE_ALIVE_GUARD.operator);
-    const value = staticNumberValue(context, condition.right);
-    if (value === undefined)
-        context.fail(condition.right, PARTICLE_ALIVE_GUARD.value);
-    if (!guardThrows(context, statement))
-        context.fail(statement, PARTICLE_ALIVE_GUARD.throws);
-    if (statement.elseStatement)
-        context.fail(statement.elseStatement, PARTICLE_ALIVE_GUARD.otherwise);
-    recordParticleAliveGuard(context, owner, operator, value);
-    return true;
-}
-
 /** A live-count guard's refusals, in either pipeline. */
 export const PARTICLE_ALIVE_GUARD = {
     operator: "A particle buffer's live count is compared with === or !==.",
@@ -570,32 +428,4 @@ export function recordParticleAliveGuard(
         operator,
         value,
     });
-}
-
-/**
- * Whether a guard body is a single throw of a new Error.
- *
- * The message itself does not travel: the corpus writes it as a template
- * over the very count the guard rejects, and the driver knows that count
- * exactly, so it reports the real one rather than replaying the scene's
- * text with an interpolation this compiler would have to evaluate.
- */
-function guardThrows(
-    context: ParticleBufferContext,
-    statement: ts.IfStatement,
-): boolean {
-    const body = statement.thenStatement;
-    const only = ts.isBlock(body)
-        ? body.statements.length === 1
-            ? body.statements[0]
-            : undefined
-        : body;
-    if (!only || !ts.isThrowStatement(only) || !only.expression) {
-        return false;
-    }
-    const thrown = context.unwrap(only.expression);
-    return (
-        ts.isNewExpression(thrown) &&
-        context.libraryGlobal(thrown.expression) === "Error"
-    );
 }

@@ -23,10 +23,6 @@ import { findRepositoryRoot, readUpstreamPin } from "../upstream-source.js";
 import { enclosingRepositoryRoot } from "../repository-root.js";
 import { pinnedLabPublicUrl } from "../pinned-lab-public.js";
 import { pinnedLabPublicAsset } from "../pinned-lab-materializers.js";
-import {
-    pixelsAssetSource,
-    spriteAtlasAssetSource,
-} from "../executed-module-assets.js";
 import { dataUrlAssetName, isDataUrl } from "../data-url.js";
 import { hostPageDocumentAsset } from "../host-page.js";
 import { staticJsonValue, type StaticJsonContext } from "./option-helpers.js";
@@ -336,30 +332,6 @@ function requireUniqueOutput(
  * the source entry-relative makes manifests portable and lets both routes
  * share the same packaged payload and output name.
  */
-let knownSources: Map<string, boolean> | undefined;
-
-/**
- * Runs one compile, while the asset sources on disk do not change: each
- * path's existence is read once.
- */
-export function withStableAssetSources<T>(run: () => T): T {
-    const previous = knownSources;
-    knownSources = new Map();
-    try {
-        return run();
-    } finally {
-        knownSources = previous;
-    }
-}
-
-function sourceExists(path: string): boolean {
-    if (!knownSources) return existsSync(path);
-    let exists = knownSources.get(path);
-    if (exists === undefined)
-        knownSources.set(path, (exists = existsSync(path)));
-    return exists;
-}
-
 export function canonicalLocalAssetSource(
     source: string,
     entryFileName: string,
@@ -374,7 +346,7 @@ export function canonicalLocalAssetSource(
     const absoluteSource = isAbsolute(source)
         ? resolve(source)
         : resolve(entryDirectory, source);
-    if (!sourceExists(absoluteSource)) return source;
+    if (!existsSync(absoluteSource)) return source;
     return relative(entryDirectory, absoluteSource).split(sep).join("/");
 }
 
@@ -502,108 +474,6 @@ export interface ExecutedModuleReferenceContext extends Pick<
     "symbols" | "options" | "unwrap" | "fail"
 > {}
 
-/**
- * The asset a zero-argument scene-module call produces, registered under
- * the given kind.
- *
- * Both executed kinds resolve the same way -- the call names the module and
- * the export, and generation runs it -- so the resolution is written once
- * and each caller says which kind it is registering and what to call the
- * thing when it refuses. Returns undefined when the expression is not such
- * a call at all, which the atlas treats as a plain URL.
- */
-function registerExecutedModuleAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-    kind: "sprite-atlas" | "pixels",
-    label: string,
-): { cpp: string; source: string } | undefined {
-    const unwrapped = context.unwrap(expression);
-    if (!ts.isCallExpression(unwrapped)) {
-        return undefined;
-    }
-    const reference = executedModuleReference(context, unwrapped.expression);
-    if (!reference) {
-        return undefined;
-    }
-    if (unwrapped.arguments.length !== 0) {
-        context.fail(unwrapped, `A ${label} factory takes no arguments.`);
-    }
-    const asset = registerAsset(
-        context,
-        kind === "pixels"
-            ? pixelsAssetSource(reference.module, reference.exportName)
-            : spriteAtlasAssetSource(reference.module, reference.exportName),
-        kind,
-    );
-    return { cpp: context.cppString(asset.output), source: asset.source };
-}
-
-/**
- * A sprite atlas that is DRAWN rather than fetched.
- *
- * `getSpriteAtlasDataUrl()` builds its image with canvas2D and returns a
- * data URL, so there is no URL to materialize and no pixels to lower.
- * The call resolves to the module that draws them, and generation runs
- * that module in headless Chromium and bakes the PNG it returns -- the
- * same executable route the pinned GGX prefilter already takes.
- */
-export function registerSpriteAtlasAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-): string {
-    return (
-        registerExecutedModuleAsset(
-            context,
-            expression,
-            "sprite-atlas",
-            "drawn sprite atlas",
-        )?.cpp ??
-        // A plain URL still works: the atlas is an image either way.
-        context.cppString(
-            registerAsset(
-                context,
-                context.compileStringLiteral(expression),
-                "texture",
-            ).output,
-        )
-    );
-}
-
-/**
- * A texture built from bytes a scene module computes.
- *
- * The same shape as a drawn atlas: a zero-argument export whose result is
- * settled at compile time, so it is executed and baked rather than lowered.
- * The reason differs -- these bytes are arithmetic, not a rasterizer's --
- * but this compiler has no `Math.round` to lower them with, and the palette
- * they build sits one ulp from a rounding boundary in three places, so the
- * bytes the golden's own engine produced are the ones that ship.
- */
-/**
- * Returns a bakeable module-produced pixel buffer when the expression has
- * that shape. Runtime Uint8Array expressions deliberately return undefined
- * so the intrinsic can lower their bytes directly instead of manufacturing
- * an asset.
- */
-export function probePixelsAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-): { cpp: string; source: string } | undefined {
-    const unwrapped = context.unwrap(expression);
-    // A module call with arguments is a runtime producer, not the
-    // zero-argument generation hook. Declining it here lets the intrinsic's
-    // native Uint8Array path compile the call normally.
-    if (ts.isCallExpression(unwrapped) && unwrapped.arguments.length !== 0) {
-        return undefined;
-    }
-    return registerExecutedModuleAsset(
-        context,
-        expression,
-        "pixels",
-        "pixel buffer",
-    );
-}
 export function resolveBundledAsset(
     source: string,
     entryFileName?: string,
@@ -611,14 +481,13 @@ export function resolveBundledAsset(
 ): string {
     // A prior resolution or directory scan may already have produced a local
     // absolute path. On POSIX its leading slash also resembles a public URL.
-    if (isAbsolute(source) && sourceExists(source)) return source;
+    if (isAbsolute(source) && existsSync(source)) return source;
     const deployed = deploymentAssetSource(source, deployment);
     // The pinned lab's public directory is committed in part: a file it
     // lacks resolves as the pinned public files do without a directory.
     if (
         deployed !== undefined &&
-        (sourceExists(deployed) ||
-            deployment.publicUrl !== pinnedLabPublicUrl())
+        (existsSync(deployed) || deployment.publicUrl !== pinnedLabPublicUrl())
     )
         return deployed;
     if (source === "/brdf-lut.png") {
@@ -642,7 +511,7 @@ export function resolveBundledAsset(
     if (source.startsWith("/") && entryFileName) {
         const entryDirectory = dirname(resolve(entryFileName));
         const local = resolve(entryDirectory, `.${source}`);
-        if (sourceExists(local)) {
+        if (existsSync(local)) {
             return relative(entryDirectory, local).split(sep).join("/");
         }
     }

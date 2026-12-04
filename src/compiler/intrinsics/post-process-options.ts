@@ -40,7 +40,6 @@ import type {
     PostProcessCompositeManifest,
     PostProcessOptionValue,
     PostProcessTaskManifest,
-    Value,
 } from "../types.js";
 import {
     compileTextureReference,
@@ -372,82 +371,6 @@ export function descriptorOptions(
         );
     }
     return options;
-}
-
-interface CompiledPostProcessTask {
-    cpp: string;
-    manifest: PostProcessTaskManifest;
-}
-
-/** A post-process pass the entry compiler lowers (`decidePostProcessTask`). */
-export function compilePostProcessTaskOptions(
-    context: EngineOptionContext,
-    intrinsic: string,
-    expression: ts.Expression,
-    shaderIndex: number,
-): CompiledPostProcessTask {
-    const object = context.expectObjectLiteral(expression);
-    const descriptor = compilerTaskDescriptor(context, object);
-    const decided = decidePostProcessTask(descriptor, intrinsic, shaderIndex);
-    return {
-        manifest: decided.manifest,
-        cpp: decided.cpp(compilerTaskSpellings(context, object)),
-    };
-}
-
-interface CompiledPostProcessComposite {
-    cpp: string;
-    manifest: PostProcessCompositeManifest;
-    sourceTasks: readonly Value[];
-}
-
-/** A composite the entry compiler lowers (`decidePostProcessComposite`), with the source tasks it reads. */
-export function compilePostProcessCompositeOptions(
-    context: EngineOptionContext,
-    intrinsic: string,
-    expression: ts.Expression,
-    compositeIndex: number,
-): CompiledPostProcessComposite {
-    const object = context.expectObjectLiteral(expression);
-    const descriptor = compilerTaskDescriptor(context, object);
-    const decided = decidePostProcessComposite(
-        descriptor,
-        intrinsic,
-        compositeIndex,
-    );
-    const sourceTasks: Value[] = [];
-    const spellings = compilerTaskSpellings(context, object);
-    const cpp = decided.cpp({
-        ...spellings,
-        task: (name) => {
-            const expression = context.objectProperty(object, name)!;
-            const value = context.compileValue(expression);
-            context.expectKind(value, "task", expression);
-            if (!value.renderTask) {
-                context.fail(
-                    expression,
-                    `${intrinsic} '${name}' requires a proven scene render task.`,
-                );
-            }
-            sourceTasks.push(value);
-            return value.cpp;
-        },
-    });
-    return { cpp, manifest: decided.manifest, sourceTasks };
-}
-
-/** The descriptor options the entry compiler reads (`descriptorOptions`). */
-export function compileDescriptorOptions(
-    context: EngineOptionContext,
-    object: ts.ObjectLiteralExpression,
-    factory: PinnedFactory,
-    handled: ReadonlySet<string>,
-): Record<string, PostProcessOptionValue> {
-    return descriptorOptions(
-        compilerTaskDescriptor(context, object),
-        factory,
-        handled,
-    );
 }
 
 /** A descriptor literal as the entry compiler reads it at generation. */

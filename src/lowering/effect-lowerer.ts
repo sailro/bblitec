@@ -152,7 +152,7 @@ export interface EffectFactoryOptions {
  * so the pass clears the whole target either way. The rectangle is the
  * `setScissorRect` arguments as WebGPU integer coordinates (`gpu_size`).
  */
-export function lowerEffectTaskScissor(context: LoweringContext): string {
+function lowerEffectTaskScissor(context: LoweringContext): string {
     const { file, declaration: execute } = context.propertyFunction(
         effectModule,
         "createEffectRenderTask",

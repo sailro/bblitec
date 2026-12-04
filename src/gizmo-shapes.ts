@@ -375,7 +375,7 @@ export const DISPLAY_GIZMOS = [
     readonly features: readonly Feature[];
 }[];
 
-export type DisplayGizmoShape = (typeof DISPLAY_GIZMOS)[number];
+type DisplayGizmoShape = (typeof DISPLAY_GIZMOS)[number];
 
 /**
  * A display gizmo's options change what the generated family unit builds,
@@ -488,10 +488,6 @@ export function pointerDragHoverCpp(
     start: boolean,
 ): string {
     return `bbl::pointer_drag_hover(${engine}, ${drag}, ${start})`;
-}
-
-export function canvasPointerDispatcherCpp(engine: string): string {
-    return `${engine}.canvas_pointer_dispatcher.lock()`;
 }
 
 /** `isGizmoDragging`, `isGizmoPickPending` and `isGizmoInteracting(canvas)`, by the dispatcher state each reads. */

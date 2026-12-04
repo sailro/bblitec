@@ -2,23 +2,11 @@ import ts from "typescript";
 import { errorValue } from "./error-values.js";
 import type { LoweringServices } from "./lowering-services.js";
 import type { Value } from "./types.js";
-import type { DataLowerer } from "./data-lowering.js";
 import { RuntimeSearchParamsRequired } from "./search-params.js";
 import { deploymentUrl, type DeploymentOptions } from "./deployment.js";
 import { stringLiteral } from "../cpp-literals.js";
-import { libraryStaticMember, isLibraryStatic } from "./symbols.js";
+import { isLibraryStatic } from "./symbols.js";
 import { WINDOW_DOCUMENT_ENGINE_CPP } from "./ui-operations.js";
-
-type WindowContext = Pick<
-    LoweringServices,
-    | "options"
-    | "unwrap"
-    | "libraryGlobal"
-    | "reachFeature"
-    | "cppString"
-    | "fail"
-    | "referenceSearch"
->;
 
 /** What the run-time location reads: the deployment and the page's first search. */
 type RuntimeLocationOptions = Pick<
@@ -63,46 +51,6 @@ export function documentUrlCpp(
 }
 
 /**
- * `location.search = query` and `location.href = url`: navigation to this
- * document with another query; `href` naming another document throws at
- * run time (`window_location_assign`).
- */
-export function emitWindowLocationAssignment(
-    lowerer: DataLowerer,
-    expression: ts.BinaryExpression,
-): boolean {
-    const context = lowerer.context;
-    const left = context.unwrap(expression.left);
-    const member = ts.isPropertyAccessExpression(left)
-        ? left.name.text
-        : undefined;
-    if (
-        !ts.isPropertyAccessExpression(left) ||
-        (member !== "search" && member !== "href") ||
-        context.libraryGlobal(left.expression) !== "location"
-    )
-        return false;
-    if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
-        context.fail(
-            expression,
-            `Location ${member} supports direct assignment only.`,
-        );
-    requireWindowHost(context, expression);
-    if (!context.options.runtimeLocationSearch)
-        throw new RuntimeSearchParamsRequired(true);
-    const value = lowerer.compileForSink(expression.right, { kind: "string" });
-    context.emit({
-        kind: "expression",
-        code: `${windowLocationStoreCpp(
-            member,
-            value,
-            runtimeLocationHrefCpp(context.options),
-        )};`,
-    });
-    return true;
-}
-
-/**
  * `location.search = query` or `location.href = url` (`member`) of
  * `value`, the document's live href `href`, as both pipelines spell it;
  * `location.assign(url)` is the href's.
@@ -136,63 +84,6 @@ export function linkNavigationCpp(
     return linkNavigationInstallCpp(engine, context.options);
 }
 
-/** Retained host method aliases use the same operation as a direct call. */
-export function compileWindowServiceCall(
-    lowerer: DataLowerer,
-    call: ts.CallExpression,
-    hostFunction?: Value["hostFunction"],
-): Value | undefined {
-    const context = lowerer.context;
-    const callee = libraryStaticMember(
-        context.checker,
-        context.unwrap(call.expression),
-    );
-    if (callee?.owner === "location" && callee.name === "assign") {
-        if (!context.options.workers)
-            context.fail(
-                call,
-                "Location assign requires an asynchronous application realm.",
-            );
-        requireWindowHost(context, call);
-        context.expectArgumentCount(call, 1, 1);
-        if (!context.options.runtimeLocationSearch)
-            throw new RuntimeSearchParamsRequired(true);
-        const target = lowerer.compileForSink(call.arguments[0]!, {
-            kind: "string",
-        });
-        return {
-            kind: "void",
-            cpp: windowLocationStoreCpp(
-                "href",
-                target,
-                runtimeLocationHrefCpp(context.options),
-            ),
-        };
-    }
-    if (callee?.owner === "location" && callee.name === "reload") {
-        if (!context.options.workers)
-            context.fail(
-                call,
-                "Location reload requires an asynchronous application realm.",
-            );
-        requireWindowHost(context, call);
-        context.expectArgumentCount(call, 0, 0);
-        return { kind: "void", cpp: "bbl::pal::window_location_reload()" };
-    }
-    if (hostFunction !== "clipboard-write") return undefined;
-    if (!context.options.workers)
-        context.fail(
-            call,
-            "Clipboard promises require an asynchronous application realm.",
-        );
-    requireWindowHost(context, call);
-    context.expectArgumentCount(call, 1, 1);
-    return lowerer.leafValue(
-        `bbl::pal::window_clipboard_write(${lowerer.compileForSink(call.arguments[0]!, { kind: "string" })})`,
-        { kind: "promise" },
-    );
-}
-
 export function requireWindowHost(
     context: Pick<LoweringServices, "options" | "reachFeature" | "fail">,
     node: ts.Node,
@@ -201,30 +92,6 @@ export function requireWindowHost(
         context.fail(node, "This Window API requires an application realm.");
     context.reachFeature("platform:window", node);
     context.reachFeature("ui:rml", node);
-}
-
-/**
- * The engine a nullable resource binding records: DOM handles belong to the
- * Window document in an application realm (a worker has none), pointer drags,
- * render tasks and synchronous scenes' handles to the default engine (one per
- * entry point). Reaches nothing.
- */
-export function nullableResourceEngine(
-    kind: string,
-    workers: { readonly namespace: string | undefined } | undefined,
-    defaultEngineCpp: string | undefined,
-): { engineCpp: string } | Record<string, never> {
-    const engineCpp =
-        kind === "ui-element" && workers
-            ? workers.namespace
-                ? undefined
-                : WINDOW_DOCUMENT_ENGINE_CPP
-            : kind === "ui-element" ||
-                kind === "pointer-drag" ||
-                kind === "task"
-              ? defaultEngineCpp
-              : undefined;
-    return engineCpp ? { engineCpp } : {};
 }
 
 /** DOM handles belong to the Window document in application realms, even when
@@ -248,23 +115,6 @@ export function documentEngine(
     return WINDOW_DOCUMENT_ENGINE_CPP;
 }
 
-/**
- * The engine the Window's input state (its gamepads) is read through: the
- * entry's, or, before any exists (an input source built ahead of
- * `createEngine`), an application realm's Window engine, as its listeners
- * use.
- */
-export function windowInputEngine(
-    context: Parameters<typeof documentEngine>[0],
-    node: ts.Node,
-): string {
-    return (
-        (context.defaultEngine() === undefined
-            ? documentEngine(context, node)
-            : undefined) ?? context.requireDefaultEngine(node)
-    );
-}
-
 function windowIdentity(): Value {
     const cpp = `std::addressof(${WINDOW_DOCUMENT_ENGINE_CPP})`;
     return {
@@ -275,72 +125,6 @@ function windowIdentity(): Value {
         recordProperties: {},
         domEventTargetCpp: "bbl::DomEventTarget::window()",
     };
-}
-
-export function compileWindowIdentity(
-    context: WindowContext,
-    expression: ts.Expression,
-): Value | undefined {
-    if (
-        context.options.runtimeLocationSearch &&
-        ts.isPropertyAccessExpression(expression) &&
-        (expression.name.text === "search" ||
-            expression.name.text === "href") &&
-        context.libraryGlobal(expression.expression) === "location"
-    ) {
-        requireWindowHost(context, expression);
-        return {
-            kind: "string",
-            cpp:
-                expression.name.text === "search"
-                    ? runtimeLocationSearchCpp(context.options)
-                    : runtimeLocationHrefCpp(context.options),
-            dataType: { kind: "string" },
-        };
-    }
-    if (!context.options.workers || context.options.workers.namespace)
-        return undefined;
-    const global = context.libraryGlobal(expression);
-    if (global === "document") {
-        requireWindowHost(context, expression);
-        const cpp = "bbl::pal::window_document_identity()";
-        return {
-            kind: "record",
-            cpp,
-            objectIdentityCpp: cpp,
-            truthinessCpp: "true",
-            recordProperties: {},
-            domEventTargetCpp: "bbl::DomEventTarget::document()",
-        };
-    }
-    if (global === "screen") {
-        requireWindowHost(context, expression);
-        const recordProperties: Record<string, Value> = {};
-        for (const [name, field] of Object.entries({
-            width: "width",
-            height: "height",
-            availWidth: "available_width",
-            availHeight: "available_height",
-            colorDepth: "color_depth",
-            pixelDepth: "color_depth",
-        })) {
-            recordProperties[name] = {
-                kind: "number",
-                cpp: `bbl::pal::window_screen_metrics().${field}`,
-                readOnly: true,
-            };
-        }
-        return {
-            kind: "record",
-            cpp: "",
-            objectIdentityCpp: "bbl::pal::window_screen_identity()",
-            truthinessCpp: "true",
-            recordProperties,
-        };
-    }
-    if (!["window", "globalThis"].includes(global ?? "")) return undefined;
-    requireWindowHost(context, expression);
-    return windowIdentity();
 }
 
 /**

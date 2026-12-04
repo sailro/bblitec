@@ -18,7 +18,7 @@ export interface NativeExpression {
     readonly nativeCaptures: readonly NativeCaptureBinding[];
 }
 
-export const nativeCompanionKeys = [
+const nativeCompanionKeys = [
     "engineCpp",
     "ownedEngineCpp",
     "storedEngineCpp",

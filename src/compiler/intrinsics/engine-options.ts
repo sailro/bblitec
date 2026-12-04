@@ -21,11 +21,9 @@ import type { LoweringServices } from "../lowering-services.js";
 import ts from "typescript";
 import { selectionArms } from "../syntax.js";
 import { renderTargetStandIn } from "./render-target-stand-in.js";
-import { ApplicationRealmRequired } from "../worker-modules.js";
 import { handleCppType } from "../data-types.js";
 import type { Feature, Value } from "../types.js";
 import {
-    compileOptionalStaticBoolean,
     compilePositiveInteger,
     compileRenderTargetSampleCount,
     compileStaticNumber,
@@ -34,7 +32,6 @@ import {
     validateObjectProperties,
     type ObjectValidationContext,
     type PositiveIntegerContext,
-    type StaticBooleanContext,
 } from "../option-helpers.js";
 import { absenceOf, knownCondition } from "../values/model.js";
 import {
@@ -904,64 +901,4 @@ export function enginePrecisionFeatures(
             ? (["renderer:floating-origin"] as const)
             : []),
     ];
-}
-
-/**
- * `createEngine`'s `maxDevicePixelRatio`, stored as the pin stores it
- * (`?? Infinity`, unvalidated). An application realm's DOM canvas applies it
- * through the lowered `resizeSurface`. Without a realm the window is the only
- * surface: Android and iOS size it by a static cap of 1 or more (`pal_window`)
- * and desktop keeps devicePixelRatio 1; any other cap selects the realm.
- */
-export function compileEnginePixelRatioCap(
-    context: PositiveIntegerContext &
-        Pick<
-            LoweringServices,
-            "objectProperty" | "options" | "compileNumber" | "bindings"
-        >,
-    options: ts.ObjectLiteralExpression,
-): string | undefined {
-    const expression = context.objectProperty(options, "maxDevicePixelRatio");
-    if (!expression) return;
-    if (!context.options.workers) {
-        const cap = windowPixelRatioCapCpp(
-            staticNumberValue(context, expression),
-        );
-        if (cap === undefined) throw new ApplicationRealmRequired();
-        return cap;
-    }
-    return context.bindings.pinValueToTemporary(
-        { kind: "number", cpp: context.compileNumber(expression, "double") },
-        "max_device_pixel_ratio",
-    ).cpp;
-}
-
-/** `useHighPrecisionMatrix` and `useFloatingOrigin` (`enginePrecisionPolicy`). */
-export function compileEnginePrecisionPolicy(
-    context: StaticBooleanContext & {
-        objectProperty(
-            options: ts.ObjectLiteralExpression,
-            name: string,
-        ): ts.Expression | undefined;
-        fail(node: ts.Node, message: string): never;
-    },
-    options: ts.ObjectLiteralExpression,
-): EnginePrecisionPolicy {
-    const highPrecisionMatrix = compileOptionalStaticBoolean(
-        context,
-        context.objectProperty(options, "useHighPrecisionMatrix"),
-        false,
-        "useHighPrecisionMatrix",
-    );
-    const floatingOrigin = compileOptionalStaticBoolean(
-        context,
-        context.objectProperty(options, "useFloatingOrigin"),
-        false,
-        "useFloatingOrigin",
-    );
-    return enginePrecisionPolicy(
-        highPrecisionMatrix,
-        floatingOrigin,
-        (message) => context.fail(options, message),
-    );
 }

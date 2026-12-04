@@ -14,7 +14,6 @@ import {
     type GenericFunctionDemand,
 } from "./generic-function-storage.js";
 import {
-    describeRecordDemand,
     mergeNativeRecordStorage,
     recordDemandAsks,
     type NativeRecordStorageDemand,
@@ -80,51 +79,6 @@ export type StorageRequest =
       }
     | { kind: "thrown-value"; valueKind: "string" }
     | { kind: "shared-class"; declaration: ts.ClassLikeDeclaration };
-
-/**
- * Where a storage request was demanded, for reports: the declaration it
- * retypes, the node a record demand rose at, or a signature site; nothing
- * for the program-wide kinds.
- */
-export function storageRequestSite(
-    request: StorageRequest,
-): ts.Node | string | undefined {
-    switch (request.kind) {
-        case "record":
-        case "refused-record":
-            return request.demand.node;
-        case "completion":
-        case "unproven-completion":
-            return request.signatureSite;
-        case "struct-record":
-            return request.struct.node;
-        case "generic":
-        case "enum-array":
-        case "enum-record":
-        case "key-order":
-        case "thrown-value":
-            return undefined;
-        default:
-            return request.declaration;
-    }
-}
-
-/** What storage requests ask for, for reports: each kind once, a record's with what it demands. */
-export function describeStorageRequests(
-    requests: readonly StorageRequest[],
-): string {
-    const counts = new Map<string, number>();
-    for (const request of requests) {
-        const asked =
-            request.kind === "record"
-                ? `record (${describeRecordDemand(request.demand)})`
-                : request.kind;
-        counts.set(asked, (counts.get(asked) ?? 0) + 1);
-    }
-    return [...counts]
-        .map(([asked, count]) => (count > 1 ? `${asked} x${count}` : asked))
-        .join("; ");
-}
 
 /**
  * The storage demands a compile replays with, keyed by the source each

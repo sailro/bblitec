@@ -211,37 +211,6 @@ export function windowViewportSizeCpp(
         : canvasSizeCpp(engine, { axis, client: false });
 }
 
-/**
- * A read of the window's size: the Window host's viewport where the program
- * runs in realms, else the default engine's surface size.
- */
-export function windowViewportValue(
-    context: Pick<
-        LoweringServices,
-        "libraryGlobal" | "options" | "reachFeature" | "fail"
-    > &
-        Pick<CanvasContext, "requireDefaultEngine">,
-    node: ts.Expression,
-): Value | undefined {
-    const dimension = windowViewportDimension(context, node);
-    if (!dimension) return undefined;
-    if (!context.options.workers)
-        return {
-            kind: "number",
-            cpp: windowViewportSizeCpp(
-                dimension,
-                context.requireDefaultEngine(node),
-            ),
-            dataType: { kind: "number" },
-        };
-    requireWindowHost(context, node);
-    return {
-        kind: "number",
-        cpp: windowViewportSizeCpp(dimension, undefined),
-        dataType: { kind: "number" },
-    };
-}
-
 export function compileCanvasValue(
     context: CanvasContext,
     expression: ts.Expression,
@@ -779,37 +748,6 @@ function offscreenCanvasBlob(
         ),
         impure: true,
     };
-}
-
-export function emitCanvasAssignment(
-    context: CanvasContext,
-    expression: ts.BinaryExpression,
-): boolean {
-    if (!context.options.workers) return false;
-    const target = context.unwrap(expression.left);
-    if (
-        !ts.isPropertyAccessExpression(target) ||
-        !["width", "height"].includes(target.name.text)
-    )
-        return false;
-    const owner = canvasOwner(context, target.expression);
-    if (!owner) return false;
-    if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
-        return context.fail(
-            expression,
-            "Canvas dimensions currently support direct assignment.",
-        );
-    const receiver = context.bindings.pinValueToTemporary(
-        owner,
-        "canvas_receiver",
-        target.expression,
-    );
-    const value = context.compileNumber(expression.right, "double");
-    context.emit({
-        kind: "expression",
-        code: `${offscreenCanvasSizeStoreCpp(receiver.cpp, target.name.text, value)};`,
-    });
-    return true;
 }
 
 /** An OffscreenCanvas's `width` or `height` store, in both pipelines. */

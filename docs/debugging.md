@@ -108,7 +108,7 @@ judged. Each native memory run has a ten-minute wall-clock limit. `all` selects 
 | `artifacts/check/<id>/` | Check phases, observations, report |
 | `artifacts/memory/` | Verdicts, samples, logs |
 | `artifacts/status/` | `status --run` frames |
-| `artifacts/survey/<directory>-<stem>/` | Survey census and API readiness |
+| `artifacts/survey/<directory>-<stem>/` | API readiness of an external entry |
 
 Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 
@@ -127,7 +127,6 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_UI_STYLE_TRACE`, `BBLITE_PHYSICS_TRACE`, `BBLITE_TRACE_PHYSICS_RAYS` | UI boxes, body poses per step, ray queries |
 | `BBLITE_CPU_PROFILE`, `BBLITE_MEM_PROFILE` | CPU stages and memory every 30 frames; memory also each page UI target allocation and run mix |
 | `BBLITE_PHYSICS_PAIR_PROFILE=1` | With CPU profile: narrow-phase time per shape pair |
-| `BBLITE_SOURCE_PROFILE` | Timing scopes in named source functions (below) |
 | `BBLITE_PHYSICS_THREADS` | Bullet workers incl. controller (default ≤ 8; `1` = serial) |
 | `BBLITE_FPS_PROFILE` | FPS per second with p99/max frame intervals |
 | `BBLITE_TIMER_PROFILE=1` | `[cpu][timer-set]`, `[cpu][timer]`, `[cpu][timer-clear]` timestamps |
@@ -142,11 +141,5 @@ Artifact suffix `gpu` means SDL_GPU; CLI values are `sdl_gpu`/`dawn`.
 | `BBLITE_GROUND`, `BBLITE_BACKGROUND` | Set by `parity --without` |
 | `BBLITE_ID_BUFFER`, `BBLITE_CLUSTER_BUFFER`, `BBLITE_COPY_TASK` | Set by `parity` for attribution |
 | `BBLITE_BENCHMARK_FRAMES`, `BBLITE_BUILD_STAMP_OUT` | Measured run length and stamp; `0` disables VSync for direct renderers |
-
-`BBLITE_SOURCE_PROFILE=<name>,...` is read by `process`/`compile`, which regenerate with `--source-profile`: a timing scope
-in each named function (`name`, `Class.method`, or the binding of an unnamed function). Generation fails for names that
-time nothing (misspelled, async, generator or inlined; select the caller). Output: `[cpu][source-startup]`,
-`[cpu][alloc-startup]`, and with `BBLITE_CPU_PROFILE=1` per frame `[cpu][source]` (`self_ms` excludes selected callees)
-and `[cpu][alloc]`. Unset it and `process` again to restore the normal build.
 
 CPU physics output sums island times, so parallel phases overlap; contacts count in setup, split impulses in iterations.

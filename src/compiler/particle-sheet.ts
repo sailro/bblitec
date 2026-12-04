@@ -2,13 +2,8 @@ import { EmissionMap, writable } from "./emission-transaction.js";
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
 import type { AssignmentContext } from "./assignments.js";
-import type { Value } from "./types.js";
-import { compileStaticNumber } from "./option-helpers.js";
 import { isGlobalUndefined } from "./symbols.js";
-import {
-    frozenParticleBuffer,
-    requireParticleBakeWritable,
-} from "./particle-buffer.js";
+import { frozenParticleBuffer } from "./particle-buffer.js";
 import { functionKind, propertyKey } from "./syntax.js";
 
 /** What the sheet rule reads of a pipeline: unwrapping, the checker, refusal. */
@@ -163,36 +158,4 @@ export function frozenParticleSheetCpp(
     indices: string,
 ): string {
     return `bbl::upstream::set_frozen_node_particle_sheet(${owner.set}, ${owner.system}, ${doubleLiteral(width)}, ${doubleLiteral(height)}, ${indices});`;
-}
-
-/** The manually supplied sheet is native shared storage, independent of the baked graph. */
-export function emitFrozenParticleSheetAssignment(
-    context: AssignmentContext,
-    expression: ts.BinaryExpression,
-    target: Value,
-): void {
-    const owner = {
-        set: target.nodeParticleSetIndex!,
-        system: target.nodeParticleSystemIndex!,
-    };
-    requireParticleBakeWritable(context, owner, expression);
-    const fields = frozenParticleSheetFields(context, expression);
-    const width = compileStaticNumber(
-        context,
-        fields.cellWidth,
-        PARTICLE_SHEET_SIZES.cellWidth,
-    );
-    const height = compileStaticNumber(
-        context,
-        fields.cellHeight,
-        PARTICLE_SHEET_SIZES.cellHeight,
-    );
-    const indices = context.compileValue(fields.cellIndex);
-    if (indices.dataType?.kind !== "u16array")
-        context.fail(fields.cellIndex, PARTICLE_SHEET_INDICES);
-    recordFrozenParticleSheet(context, owner, expression);
-    context.emit({
-        kind: "expression",
-        code: frozenParticleSheetCpp(owner, width, height, indices.cpp),
-    });
 }

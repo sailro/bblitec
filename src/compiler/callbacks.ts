@@ -35,7 +35,6 @@ import {
     variableKind,
 } from "./syntax.js";
 import { callSignatures } from "./type-facts.js";
-import { activeSurvey } from "./survey.js";
 
 /** What callback lowering reads of the compiler. */
 interface CallbackContext extends Pick<
@@ -735,8 +734,6 @@ export class CallbackLowerer {
                 return true;
             }),
         );
-        // What a probe refused for want of the binding may lower with it.
-        activeSurvey()?.storageChanged();
         return true;
     }
 

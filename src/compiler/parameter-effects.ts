@@ -1621,84 +1621,6 @@ function useLeavesIntact(checker: ts.TypeChecker, use: ParameterUse): boolean {
     }
 }
 
-/**
- * Whether the objects a parameter binding holds are still as the call's
- * argument gave them where `read` runs: `read` sits in the function's own
- * body outside any loop, and every use that changes or keeps one of them
- * (`parameterLeftIntact`'s) runs after it. A use before it in the source
- * runs first, as may one in a hoisted function or in a closure created
- * before it.
- */
-function parameterIntactBefore(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    read: ts.Node,
-): boolean {
-    const effects = parameterEffects(checker, fn, binding);
-    if (
-        !effects.analyzable ||
-        effects.deferred ||
-        ts.findAncestor(
-            read,
-            (node) =>
-                ts.isFunctionLike(node) || ts.isIterationStatement(node, false),
-        ) !== fn
-    )
-        return false;
-    return effects.uses.every(
-        (use) => useLeavesIntact(checker, use) || useRunsAfter(use, fn, read),
-    );
-}
-
-/** A use, or the creation of its non-hoisted closure, follows this read. */
-function useRunsAfter(
-    use: ParameterUse,
-    fn: EffectFunction,
-    read: ts.Node,
-): boolean {
-    if (!use.nested)
-        return (
-            use.node.pos >= read.end ||
-            (use.node.pos <= read.pos && use.node.end >= read.end)
-        );
-    let closure: ts.Node | undefined;
-    for (
-        let node: ts.Node | undefined = use.node;
-        node && node !== fn;
-        node = node.parent
-    )
-        if (ts.isFunctionLike(node)) closure = node;
-    return (
-        closure !== undefined &&
-        !ts.isFunctionDeclaration(closure) &&
-        closure.pos >= read.end
-    );
-}
-
-/**
- * Whether `name` reads a parameter that took its own object (`objects`)
- * where that object is still as the call's argument gave it
- * (`parameterIntactBefore`): the argument's facts describe it there.
- */
-export function readsIntactParameterObject(
-    checker: ts.TypeChecker,
-    objects: ReadonlySet<ts.ParameterDeclaration>,
-    name: ts.Node,
-): boolean {
-    const parameter = ts.isIdentifier(name)
-        ? declaredSymbol(checker, name)?.valueDeclaration
-        : undefined;
-    return (
-        parameter !== undefined &&
-        ts.isParameter(parameter) &&
-        ts.isIdentifier(parameter.name) &&
-        objects.has(parameter) &&
-        isEffectFunction(parameter.parent) &&
-        parameterIntactBefore(checker, parameter.parent, parameter.name, name)
-    );
-}
-
 const visiblyWrittenMemo = new PredicateMemo(false);
 
 /** The uses of a parameter binding that write where the program can see it. */
@@ -1790,46 +1712,6 @@ export function parameterHeldObjectWritten(
     at: KeyPath,
 ): boolean {
     return heldObjectWritten(checker, fn, binding, at, true);
-}
-
-/**
- * The first keys of the parameter slots a write can reach (`""` for the
- * object itself): a write through `param.a`, or through a value computed
- * from it, cannot replace `param.b`'s slot, whatever the values alias.
- * At a read in the function's own straight-line body, later uses do not
- * invalidate its slots yet.
- */
-export function parameterWrittenSlots(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    before?: ts.Node,
-): ReadonlySet<string> {
-    const effects = parameterEffects(checker, fn, binding);
-    const atRead =
-        before !== undefined &&
-        effects.analyzable &&
-        !effects.deferred &&
-        ts.findAncestor(
-            before,
-            (node) =>
-                ts.isFunctionLike(node) || ts.isIterationStatement(node, false),
-        ) === fn;
-    return new Set(
-        effects.uses
-            .filter((use) => !atRead || !useRunsAfter(use, fn, before))
-            .filter(
-                (use) =>
-                    use.kind === "write" ||
-                    use.kind === "rebind" ||
-                    use.kind === "stored" ||
-                    (use.kind === "method" &&
-                        !readOnlyDataMethods.has(use.method)) ||
-                    (use.kind === "argument" &&
-                        argumentVisiblyWritten(checker, use)),
-            )
-            .map((use) => (use.kind === "rebind" ? "" : (use.path[0] ?? ""))),
-    );
 }
 
 /**
@@ -2724,28 +2606,4 @@ export function callArgumentEffect(
         },
     );
     return !agree ? "changed" : returned ? "returned" : "intact";
-}
-
-/**
- * Whether no write the program can make reaches the member at key path `at`
- * of the object a function's local `const` holds, nor what that member
- * holds: the function and every callee it hands the object to leave it
- * intact at any time (`parameterArgumentEffect`), and the function does not
- * return it to a caller that could write it.
- */
-export function bindingSubtreeIntact(
-    checker: ts.TypeChecker,
-    declaration: ts.VariableDeclaration,
-    at: KeyPath,
-): boolean {
-    const fn = ts.findAncestor(declaration.parent, isEffectFunction);
-    if (
-        !fn ||
-        !ts.isIdentifier(declaration.name) ||
-        variableKind(declaration) !== "const"
-    )
-        return false;
-    return (
-        parameterArgumentEffect(checker, fn, declaration.name, at) === "intact"
-    );
 }

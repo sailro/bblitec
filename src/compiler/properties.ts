@@ -787,7 +787,7 @@ export interface EnginePathRead {
     readonly feature: Feature;
 }
 
-export const ENGINE_PATH_READS: readonly EnginePathRead[] = [
+const ENGINE_PATH_READS: readonly EnginePathRead[] = [
     {
         owner: "engine",
         link: "_pbrFallbackTex",
@@ -2539,6 +2539,15 @@ export const propertyRules: readonly PropertyRule[] = [
         feature: "mesh:thin-instances-dynamic",
     },
     {
+        // `layer.count`: the live sprites, which every add, removal, clear
+        // and the particle bridge's `_setSprite2DCount` moves.
+        owner: "sprite-layer",
+        property: "count",
+        value: "number",
+        record: ["sprite_layers", "count"],
+        feature: "sprite:2d",
+    },
+    {
         owner: "scene",
         property: "clearColor",
         value: "color4",
@@ -2741,23 +2750,6 @@ export interface PropertyContext extends Pick<
     | "noteImpureRead"
     | "checker"
 > {}
-
-/**
- * Resolves a declared property read, or returns undefined when no rule
- * claims the pair, so the caller can try the readings that are not field
- * lookups.
- */
-export function readCallableProperty(
-    context: PropertyContext,
-    owner: Value,
-    property: string,
-    expression: ts.Node,
-): Value | undefined {
-    const rule = ruleFor(propertyRulesByKey, owner, property);
-    if (!rule || !("dataType" in rule) || rule.dataType?.kind !== "function")
-        return undefined;
-    return readProperty(context, owner, property, expression);
-}
 
 /**
  * Whether an array read's value reaches no writable alias: it is indexed
@@ -3135,7 +3127,7 @@ const KEY_EVENT_FIELDS = new EmissionMap<string, string>([
     ["isComposing", "is_composing"],
 ]);
 /** TouchEvent's lists and their `bbl::DomTouchListKind`. */
-export const TOUCH_EVENT_LISTS: ReadonlyMap<string, string> = new Map([
+const TOUCH_EVENT_LISTS: ReadonlyMap<string, string> = new Map([
     ["touches", "Touches"],
     ["targetTouches", "TargetTouches"],
     ["changedTouches", "ChangedTouches"],
@@ -3273,7 +3265,7 @@ export const TOUCH_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
         ),
     ]);
 /** A platform event member's read off `event` (`PlatformEventMember`). */
-export function platformEventMemberRead(
+function platformEventMemberRead(
     event: string,
     member: PlatformEventMember,
 ): string {

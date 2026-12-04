@@ -18,7 +18,7 @@ test("bblitec usage names exactly the options the parser accepts", () => {
     assert.equal(result.status, 2, result.stderr);
     assert.match(
         result.stderr,
-        /^Usage: bblitec <entry\.ts \| page\.html> \(--out <directory> \| --survey <census\.json>\) /,
+        /^Usage: bblitec <entry\.ts \| page\.html> --out <directory> /,
     );
     const documented = new Set(
         [...result.stderr.matchAll(/(--[a-z-]+)/g)].map((match) => match[1]),
@@ -31,34 +31,13 @@ test("bblitec usage names exactly the options the parser accepts", () => {
         ].map((match) => match[1]),
     );
     assert.ok(parsed.has("--initial-search"));
-    assert.ok(parsed.has("--pipeline"));
     assert.deepEqual([...documented].sort(), [...parsed].sort());
 });
 
-test("--pipeline selects the IR pipeline for a generated tree only", () => {
-    assert.equal(
-        parseArguments(["scene.ts", "--out", "out"]).pipeline,
-        "current",
-    );
-    assert.equal(
-        parseArguments(["scene.ts", "--out", "out", "--pipeline", "ir"])
-            .pipeline,
-        "ir",
-    );
+test("bblitec compiles a generated tree, its directory --out", () => {
+    assert.equal(parseArguments(["scene.ts", "--out", "out"]).output, "out");
     assert.throws(
-        () =>
-            parseArguments(["scene.ts", "--out", "out", "--pipeline", "next"]),
-        /--pipeline expects current or ir/,
-    );
-    assert.throws(
-        () =>
-            parseArguments([
-                "scene.ts",
-                "--survey",
-                "census.json",
-                "--pipeline",
-                "ir",
-            ]),
-        /--pipeline ir compiles a generated tree/,
+        () => parseArguments(["scene.ts", "--pipeline", "ir"]),
+        /Unknown argument '--pipeline'/,
     );
 });

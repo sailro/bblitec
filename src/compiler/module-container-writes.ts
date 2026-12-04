@@ -199,7 +199,7 @@ const moduleContainerFiles = new WeakMap<
  * occurrence of the original symbol cannot grow that analysis's alias set.
  * Keep its full traversal policy, including function bodies and type nodes.
  */
-export function moduleContainerReferenceFiles(
+function moduleContainerReferenceFiles(
     program: ts.Program,
     checker: ts.TypeChecker,
     symbols: CompilerSymbols,

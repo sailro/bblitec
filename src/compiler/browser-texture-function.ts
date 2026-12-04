@@ -1,8 +1,6 @@
 import { assetPathCpp } from "./assets.js";
 // Closed browser texture producers execute in Chromium; the bake records texture bytes and options.
 import { EmissionMap, EmissionWeakMap } from "./emission-transaction.js";
-import type { LoweringServices } from "./lowering-services.js";
-import { dirname, resolve } from "node:path";
 import { imageCodecs } from "../image-codec-manifest.js";
 
 import ts from "typescript";
@@ -29,10 +27,7 @@ import {
     pixelsTexture2DOptionFields,
     pixelsTextureOptionsCpp,
 } from "../pinned-address-modes.js";
-import {
-    findRepositoryRoot,
-    repositoryRelativePath,
-} from "../upstream-source.js";
+import { repositoryRelativePath } from "../upstream-source.js";
 import { pngDimensions } from "./asset-bytes-sync.js";
 import { runGenerationChild } from "./generation-child.js";
 import {
@@ -43,12 +38,8 @@ import {
     resolvedSymbol,
     isLibraryStatic,
 } from "./symbols.js";
-import type { Value } from "./types.js";
-import {
-    tryResolveFunctionDeclaration,
-    writesThroughTrackedRoot,
-} from "./user-functions.js";
-import { rootIdentifier, argumentAt, isValueReference } from "./syntax.js";
+import { writesThroughTrackedRoot } from "./user-functions.js";
+import { rootIdentifier, isValueReference } from "./syntax.js";
 import { moduleImportKind } from "../module-imports.js";
 
 /** The two pinned factories a bounded browser texture function may reach. */
@@ -187,7 +178,7 @@ function namesModuleScopeBinding(
  * does not have this shape is an ordinary local call, and ordinary
  * inlining owns it (and produces the refusal that names what it hit).
  */
-export function browserTextureFunctionShape(
+function browserTextureFunctionShape(
     checker: ts.TypeChecker,
     declaration: ts.Node,
 ): BrowserTextureFunctionShape | undefined {
@@ -567,7 +558,7 @@ export function bakeBrowserTextureFunction(
 }
 
 /** The driver's JSON, validated into the typed bake the compiler consumes. */
-export function decodeBrowserTextureBake(
+function decodeBrowserTextureBake(
     shape: BrowserTextureFunctionShape,
     text: string,
 ): BrowserTextureBake {
@@ -913,25 +904,6 @@ function runBrowserTextureFunctionInChromium(
     });
 }
 
-export { pngDimensions } from "./asset-bytes-sync.js";
-
-// ── Lowering ─────────────────────────────────────────────────────────────────
-
-/** What the lowering reads off the compiler; the walk is a superset. */
-interface BrowserTextureCallContext extends Pick<
-    LoweringServices,
-    | "checker"
-    | "options"
-    | "browserTextureFunctions"
-    | "compileValue"
-    | "assetRegistry"
-    | "allocateTemporaryCppName"
-    | "cppString"
-    | "reachFeature"
-    | "emit"
-    | "fail"
-> {}
-
 const producerShapes = new EmissionWeakMap<
     ts.Node,
     BrowserTextureFunctionShape | null
@@ -947,125 +919,6 @@ export function cachedBrowserTextureFunctionShape(
     const shape = browserTextureFunctionShape(checker, declaration);
     producerShapes.set(declaration, shape ?? null);
     return shape;
-}
-
-/**
- * Lower `f(engine)` when `f` is a bounded browser texture producer.
- *
- * Returns undefined when the call is not that shape, so ordinary inlining
- * owns it. Once the shape matches, every later refusal FAILS: the source
- * said it produces browser textures, so a driver that could not produce
- * them is a generation error, not a fallback.
- */
-export function compileBrowserTextureFunctionCall(
-    context: BrowserTextureCallContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    const declaration = tryResolveFunctionDeclaration(context.checker, callee);
-    const shape = declaration
-        ? cachedBrowserTextureFunctionShape(context.checker, declaration)
-        : undefined;
-    if (!shape) return undefined;
-    if (call.arguments.length !== 1) return undefined;
-    // Past this point the call IS this shape, so a refusal fails rather
-    // than returning undefined: falling back to the inliner here would
-    // compile the argument a second time, on top of the lines the first
-    // compile already emitted.
-    const engine = context.compileValue(argumentAt(call, 0));
-    if (engine.kind !== "engine") {
-        context.fail(
-            argumentAt(call, 0),
-            `'${shape.name}' produces its textures in a browser canvas at ` +
-                `generation, so its one argument is the engine; received ${engine.kind}.`,
-        );
-    }
-    const engineCpp = engine.engineCpp ?? engine.cpp;
-
-    let bake: BrowserTextureBake;
-    try {
-        bake = bakeBrowserTextureFunction(
-            shape,
-            findRepositoryRoot(dirname(resolve(context.options.fileName))),
-        );
-    } catch (error) {
-        context.fail(call, (error as Error).message);
-    }
-    context.browserTextureFunctions.add(shape.name);
-
-    const values = bake.textures.map((texture, index) =>
-        bindBakedTexture(context, call, shape, index, texture, engineCpp),
-    );
-    if (bake.result.kind === "texture") {
-        return values[bake.result.index]!;
-    }
-    const recordProperties: Record<string, Value> = {};
-    for (const [name, index] of Object.entries(bake.result.properties)) {
-        recordProperties[name] = values[index]!;
-    }
-    return { kind: "record", cpp: "", recordProperties };
-}
-
-/**
- * Package one baked texture and bind the factory call to a native local.
- *
- * The binding is not optional: the value is used wherever the scene used
- * the function's result, and a `cpp` that was still the factory expression
- * would create the texture once per use.
- */
-function bindBakedTexture(
-    context: BrowserTextureCallContext,
-    call: ts.CallExpression,
-    shape: BrowserTextureFunctionShape,
-    index: number,
-    texture: BakedBrowserTexture,
-    engineCpp: string,
-): Value {
-    const label = `${shape.name}_texture_${index}`;
-    const cppName = context.allocateTemporaryCppName(label);
-    const creation = bakedTextureCreation(
-        texture,
-        context.assetRegistry,
-        (message) => context.fail(call, message),
-    );
-    context.reachFeature(creation.feature, call);
-    context.emit({
-        kind: "declaration",
-        type: creation.pixels ? "const bbl::PixelsTexture" : "const auto",
-        name: cppName,
-        initializer: creation.cpp(engineCpp),
-    });
-    if (creation.pixels)
-        return {
-            kind: "texture",
-            textureStorage: "pixels",
-            cpp: cppName,
-            engineCpp,
-            nativeBinding: true,
-            textureWidth: creation.pixels.width,
-            textureHeight: creation.pixels.height,
-            pixelsTexture: {
-                ...creation.pixels,
-                asset: context.cppString(creation.pixels.asset),
-            },
-        };
-    return {
-        kind: "texture",
-        textureStorage: "file",
-        // `loadTexture2D` never sets the texture-OBJECT `invertY`; its own
-        // option drives the flipped upload copy instead (texture-2d.ts).
-        textureObjectInvertY: false,
-        cpp: cppName,
-        engineCpp,
-        nativeBinding: true,
-        ...(creation.dimensions
-            ? {
-                  textureWidth: creation.dimensions.width,
-                  textureHeight: creation.dimensions.height,
-              }
-            : {}),
-        textureFile: {},
-    };
 }
 
 /**

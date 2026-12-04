@@ -13,8 +13,6 @@ import { armSpecializesCall, fixedByCaseSplit } from "./runtime-case-split.js";
 import { materialKeyedMapRead } from "./shader-derivations.js";
 import { metadataFieldsForKind } from "./values/metadata.js";
 import { isJsonValue } from "./json-bridge.js";
-import { activeSurvey } from "./survey.js";
-import { emptyStorage } from "./empty-storage.js";
 import { onlyDirectCalls } from "./written-holders.js";
 import { shaderViewCall } from "./shader-material-views.js";
 import {
@@ -1841,69 +1839,6 @@ type KnownPrimitives = Readonly<
     >
 >;
 
-/**
- * The shape a survey tells calls of one body apart by (`loweredBefore`): how
- * many arguments a call supplies and each one's kind of value and data.
- */
-function argumentShape(argumentValues: readonly Value[]): string {
-    return argumentValues
-        .map((value) =>
-            value.kind === "data"
-                ? `data:${value.dataType?.kind ?? ""}`
-                : value.kind,
-        )
-        .join(",");
-}
-
-/**
- * What a strict compile keys a shared body's specialization by, that a
- * survey's probe compares to reuse an earlier probe's lowering of it
- * (`probedSharedBodies`): its parameter types, and by identity its
- * compile-time arguments, the bindings it reads and its receiver. Identical
- * inputs are equal ones, so a reuse is one a strict compile makes.
- */
-interface ProbedSpecialization {
-    readonly parameterTypes: readonly (DataType | undefined)[];
-    readonly captured: readonly (Value | undefined)[];
-    readonly dependencies: readonly unknown[];
-    readonly receiver: unknown;
-}
-
-/** A shared body a survey's probe lowered: its specialization, and the statements its lowering began. */
-interface ProbedSharedBody {
-    readonly inputs: ProbedSpecialization;
-    readonly value: Value;
-    readonly returnMetadata: Value | undefined;
-    readonly statements: readonly ts.Statement[];
-}
-
-function sameProbedSpecialization(
-    left: ProbedSpecialization,
-    right: ProbedSpecialization,
-): boolean {
-    const same = (a: unknown, b: unknown): boolean =>
-        Array.isArray(a) && Array.isArray(b)
-            ? a.length === b.length &&
-              a.every((part, index) => part === b[index])
-            : a === b;
-    return (
-        left.receiver === right.receiver &&
-        left.captured.length === right.captured.length &&
-        left.captured.every(
-            (value, index) => value === right.captured[index],
-        ) &&
-        left.parameterTypes.length === right.parameterTypes.length &&
-        left.parameterTypes.every((type, index) => {
-            const other = right.parameterTypes[index];
-            return type && other ? dataTypesEqual(type, other) : type === other;
-        }) &&
-        left.dependencies.length === right.dependencies.length &&
-        left.dependencies.every((dependency, index) =>
-            same(dependency, right.dependencies[index]),
-        )
-    );
-}
-
 export class UserFunctionLowerer {
     /**
      * Whether a recursive node parameter takes the runtime SceneNode slot.
@@ -2001,18 +1936,6 @@ export class UserFunctionLowerer {
      * @unjournaled The decline outlives the rolled-back probe that discovered it.
      */
     private readonly declinedSharedBodies = new Map<ts.Node, Set<string>>();
-    /**
-     * The shared bodies a survey's probes lowered, by the survey's epoch
-     * (`speculativeEpoch`) and body, each with its specialization's inputs
-     * and the statements its lowering began.
-     * @unjournaled A probe that rolls back leaves what it lowered for a
-     * later probe on the same storage, as a strict lowering's specialization
-     * leaves it for a later call.
-     */
-    private readonly probedSharedBodies = new WeakMap<
-        object,
-        Map<ts.Node, ProbedSharedBody[]>
-    >();
     private readonly readsReceiverCache = new EmissionMap<
         SupportedFunction,
         boolean
@@ -2405,33 +2328,6 @@ export class UserFunctionLowerer {
     }
 
     /**
-     * A survey lowers each function's body in full once per attempt and
-     * argument shape: a later plain call of a shape already lowered, its
-     * arguments already lowered, returns empty storage of the declared result
-     * (nothing when discarded), so every statement lowers about once per
-     * shape. Undefined when the call lowers its body: the first one, a
-     * callback invocation, or a result whose type has no storage.
-     */
-    private repeatedSurveyCall(
-        context: UserFunctionContext,
-        ir: UserFunctionIr,
-        argumentValues: readonly Value[],
-        discardReturn = false,
-        body?: CallbackInvocationOptions,
-    ): Value | undefined {
-        if (
-            !activeSurvey()?.loweredBefore(
-                ir.declaration,
-                context.speculating,
-                argumentShape(argumentValues),
-            ) ||
-            body
-        )
-            return undefined;
-        return this.emptyCallResult(context, ir, argumentValues, discardReturn);
-    }
-
-    /**
      * Lowers `declaration`'s body once with `arguments_` for its parameters,
      * its result discarded: a function the program never reached, which a
      * survey lowers as a root.
@@ -2677,12 +2573,6 @@ export class UserFunctionLowerer {
             }
             return inBodyScope(
                 () =>
-                    this.deferredSurveyCall(
-                        context,
-                        ir,
-                        argumentValues,
-                        ts.isExpressionStatement(call.parent),
-                    ) ??
                     this.trySharedCall(context, ir, call, argumentValues) ??
                     this.lower(
                         context,
@@ -2715,10 +2605,6 @@ export class UserFunctionLowerer {
             !context.reachesOnlyClosedEffects(ir.declaration.body)
         )
             return undefined;
-        // A survey tries a body's shared form once: a body it could not
-        // keep lowers inline.
-        const survey = activeSurvey();
-        if (survey?.sharedBodyRefused(ir.declaration)) return undefined;
         const shared = (): Value | undefined =>
             this.compileSharedCall(
                 context,
@@ -2727,116 +2613,16 @@ export class UserFunctionLowerer {
                 argumentValues,
                 pinArguments,
             );
-        // Outside a probe a survey lowers the shared body where its
-        // statements recover: a storage demand one meets is that
-        // statement's, not the whole call's. A refusal refuses the shared
-        // body, as in a strict compile: its lowering is dropped and the call
-        // lowers inline, where the statements that still refuse count.
-        const recovering = survey !== undefined && !context.speculating;
-        let ended = false;
         try {
-            if (recovering) {
-                let refused = false;
-                const result = context.keptEmission(
-                    () => {
-                        const kept = survey.withholdingRefusals(shared);
-                        refused = kept.refused;
-                        return kept.result;
-                    },
-                    (value) => value !== undefined && !refused,
-                );
-                if (refused) {
-                    survey.sharedBodyRefused(ir.declaration, true);
-                    return undefined;
-                }
-                ended = true;
-                return result;
-            }
-            const result = context.probeEmission(shared);
-            ended = true;
-            return result;
+            return context.probeEmission(shared);
         } catch (error) {
             if (
                 !(error instanceof SharedCallRequiresInline) &&
                 !(error instanceof CompileError)
             )
                 throw error;
-            survey?.sharedBodyRefused(ir.declaration, true);
             return undefined;
-        } finally {
-            // A body whose shared lowering did not end lowers again.
-            if (recovering && !ended) survey.leftUnfinished(ir.declaration);
         }
-    }
-
-    /**
-     * A plain call a survey's probe reaches before the function's body
-     * lowered: the probe does not lower the body, which lowers where its
-     * statements recover (a call outside a probe, or a root); the call
-     * returns empty storage of the declared result as a later call does.
-     * Undefined outside a survey's probe, for a body already lowered (the
-     * call's own lowering answers), for a result with no storage, and in a
-     * survey that lowers no roots: no later root would lower the body, and
-     * the storage demands it meets would wait for the compile.
-     */
-    private deferredSurveyCall(
-        context: UserFunctionContext,
-        ir: UserFunctionIr,
-        argumentValues: readonly Value[],
-        discardReturn: boolean,
-    ): Value | undefined {
-        const survey = context.speculating ? activeSurvey() : undefined;
-        if (!survey?.lowersRoots || survey.lowers(ir.declaration))
-            return undefined;
-        return this.emptyCallResult(context, ir, argumentValues, discardReturn);
-    }
-
-    /**
-     * Empty storage of `ir`'s declared result, an event the body constructs
-     * being the event it owns (`ownedEventResult`); nothing for a discarded or
-     * void one. A scalar result of arguments generation knows lowers its
-     * call instead, unless its body already refused this attempt (that
-     * refusal counted once): such a call can give text or a number that a
-     * reader generation must know reads (a URL, a stylesheet, a key), and
-     * empty storage carries none of it.
-     */
-    private emptyCallResult(
-        context: UserFunctionContext,
-        ir: UserFunctionIr,
-        argumentValues: readonly Value[],
-        discardReturn: boolean,
-    ): Value | undefined {
-        const signature = this.checker.getSignatureFromDeclaration(
-            ir.declaration,
-        );
-        const returned =
-            signature && this.checker.getReturnTypeOfSignature(signature);
-        if (discardReturn || !returned || isVoid(returned))
-            return { kind: "void", cpp: "" };
-        // A returned array keeps its storage, a readonly one too.
-        const result = this.ownedEventResult(
-            context.dataTypes.fromTsType(returned, ir.declaration),
-            ir.declaration,
-        );
-        if (
-            (result?.kind === "string" ||
-                result?.kind === "number" ||
-                result?.kind === "boolean" ||
-                result?.kind === "enum") &&
-            argumentValues.every(
-                (value) =>
-                    value.staticString !== undefined ||
-                    value.staticNumber !== undefined ||
-                    value.staticBoolean !== undefined,
-            ) &&
-            !activeSurvey()?.sharedBodyRefused(ir.declaration)
-        )
-            return undefined;
-        return emptyStorage(
-            context,
-            result && context.dataTypes.ownReturnedArray(result),
-            "result",
-        );
     }
 
     /**
@@ -2987,12 +2773,6 @@ export class UserFunctionLowerer {
             !returned ||
             (returnType && !context.dataTypes.carriesFunction(returnType))
         ) {
-            const repeated = this.repeatedSurveyCall(
-                context,
-                ir,
-                argumentValues,
-            );
-            if (repeated) return repeated;
             const group = this.reachedRecursiveGroup(context, ir.declaration);
             let result = this.lowerRecursiveGroup(
                 context,
@@ -3378,12 +3158,6 @@ export class UserFunctionLowerer {
                         ir.declaration,
                         argumentValues,
                         call,
-                    ) ??
-                    this.deferredSurveyCall(
-                        context,
-                        ir,
-                        argumentValues,
-                        ts.isExpressionStatement(call.parent),
                     ) ??
                     this.trySharedCall(context, ir, call, argumentValues) ??
                     this.lower(
@@ -5071,11 +4845,8 @@ export class UserFunctionLowerer {
                   continuation: -1,
               }
             : context.functionEmissionScope();
-        // A survey lowers a shared body once per attempt (`repeatedSurveyCall`):
-        // it keys no specialization to find again.
         const specialization =
-            (callSiteEffects && !reuseCallSite) ||
-            (sharedBody && activeSurvey() !== undefined)
+            callSiteEffects && !reuseCallSite
                 ? undefined
                 : this.emittedRecursiveGroups.key(
                       scope,
@@ -5097,39 +4868,9 @@ export class UserFunctionLowerer {
                       ],
                       context,
                   );
-        // A survey's probe calls the body an earlier probe lowered on the
-        // same storage, with the same inputs, as the specialization it
-        // emitted, beginning its statements again.
-        const survey =
-            sharedBody &&
-            context.speculating &&
-            !context.dataTypes.captureTypeArguments()
-                ? activeSurvey()
-                : undefined;
-        const epoch = survey?.speculativeEpoch();
-        const inputs: ProbedSpecialization | undefined = epoch && {
-            parameterTypes: [...rootEntry.parameterTypes],
-            captured: [...rootEntry.captured],
-            dependencies: functionDependencies(context, declarations),
-            receiver: declarations.some((declaration) =>
-                this.readsReceiver(declaration),
-            )
-                ? context.activeThis()
-                : undefined,
-        };
-        const probed =
-            epoch && inputs
-                ? this.probedSharedBodies
-                      .get(epoch)
-                      ?.get(root.declaration)
-                      ?.find((entry) =>
-                          sameProbedSpecialization(entry.inputs, inputs),
-                      )
-                : undefined;
-        if (probed) survey?.touchProbed(probed.statements);
         const previous =
             specialization === undefined
-                ? probed
+                ? undefined
                 : this.emittedRecursiveGroups.get(
                       root.declaration,
                       specialization,
@@ -5276,9 +5017,7 @@ export class UserFunctionLowerer {
                     context.bindings.popScope();
                 }
             };
-            let begun: readonly ts.Statement[] | undefined;
-            if (survey) begun = survey.beganInProbe(emitted).statements;
-            else emitted();
+            emitted();
             if (localGroup) {
                 const bodies = entries
                     .map((entry) => localGroup.bodies.get(entry.declaration)!)
@@ -5305,27 +5044,6 @@ export class UserFunctionLowerer {
                         writable(entry.value).nativeCaptures = [binding];
                     }
                 }
-            }
-            if (
-                epoch &&
-                inputs &&
-                begun &&
-                survey?.speculativeEpoch() === epoch
-            ) {
-                let bodies = this.probedSharedBodies.get(epoch);
-                if (!bodies)
-                    this.probedSharedBodies.set(
-                        epoch,
-                        (bodies = new Map<ts.Node, ProbedSharedBody[]>()),
-                    );
-                let lowered = bodies.get(root.declaration);
-                if (!lowered) bodies.set(root.declaration, (lowered = []));
-                lowered.push({
-                    inputs,
-                    value: rootEntry.value,
-                    returnMetadata: rootEntry.returnMetadata,
-                    statements: begun,
-                });
             }
             if (specialization !== undefined) {
                 this.emittedRecursiveGroups.set(
@@ -7451,24 +7169,15 @@ export class UserFunctionLowerer {
         body?: CallbackInvocationOptions,
         captureReturn?: (value: Value) => void,
     ): Value {
-        const survey = context.speculating ? activeSurvey() : undefined;
-        const refused = survey?.inlineBodyRefusal(callNode, ir.declaration);
-        if (refused) throw refused;
-        try {
-            return this.lowerInline(
-                context,
-                ir,
-                arguments_,
-                callNode,
-                discardReturn,
-                body,
-                captureReturn,
-            );
-        } catch (error) {
-            if (error instanceof CompileError)
-                survey?.inlineBodyRefusal(callNode, ir.declaration, error);
-            throw error;
-        }
+        return this.lowerInline(
+            context,
+            ir,
+            arguments_,
+            callNode,
+            discardReturn,
+            body,
+            captureReturn,
+        );
     }
 
     private lowerInline(
@@ -7482,14 +7191,6 @@ export class UserFunctionLowerer {
     ): Value {
         if (!body?.generator && isGeneratorFunction(ir.declaration))
             return this.lowerGenerator(context, ir, arguments_, callNode);
-        const repeated = this.repeatedSurveyCall(
-            context,
-            ir,
-            arguments_,
-            discardReturn,
-            body,
-        );
-        if (repeated) return repeated;
         // A function re-entered through a callback its caller passed lowers
         // again at another call site; re-entering a call site that is still
         // being lowered is recursion inlining cannot bound.

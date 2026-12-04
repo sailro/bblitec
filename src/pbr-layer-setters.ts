@@ -29,7 +29,7 @@ export type Color3Lanes = readonly [number, number, number];
 export type Vec2Lanes = readonly [number, number];
 
 /** What generation knows of an option: a float's number, a vector's lanes. */
-export type PbrLayerKnownValue = number | Color3Lanes | Vec2Lanes;
+type PbrLayerKnownValue = number | Color3Lanes | Vec2Lanes;
 
 /** What a call settled at generation, as its setter records it. */
 export interface KnownPbrLayer {

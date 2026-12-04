@@ -145,7 +145,7 @@ export function firstReturn(
  * narrowed to never (`appendChild<T>(node: T)` over a narrowed `T`) still
  * returns: that narrowing assumes property reads that run time can change.
  */
-export function callsNever(
+function callsNever(
     checker: ts.TypeChecker,
     expression: ts.Expression,
 ): boolean {

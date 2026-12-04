@@ -19,17 +19,15 @@ import type {
  * attribute shape and emit native construction; dimensions and transforms
  * remain ordinary runtime numeric expressions.
  */
-export const runtimeProfileMeshFactories: ReadonlyMap<
-    string,
-    readonly string[]
-> = new EmissionMap([
-    ["createBox", []],
-    ["createPlane", []],
-    ["createGround", ["subdivisions"]],
-    ["createSphere", ["segments"]],
-    ["createTorus", ["tessellation"]],
-    ["createTorusKnot", []],
-]);
+const runtimeProfileMeshFactories: ReadonlyMap<string, readonly string[]> =
+    new EmissionMap([
+        ["createBox", []],
+        ["createPlane", []],
+        ["createGround", ["subdivisions"]],
+        ["createSphere", ["segments"]],
+        ["createTorus", ["tessellation"]],
+        ["createTorusKnot", []],
+    ]);
 /** The native factories with a closed call-site profile, not a baked body. */
 export const runtimeProfileConstructionIntrinsics: ReadonlySet<string> =
     new EmissionSet([

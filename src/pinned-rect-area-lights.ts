@@ -218,7 +218,7 @@ export async function pinnedAreaStandardContext(
 }
 
 /** The pin's LTC payload URL, read off `area-light-ltc.ts`'s own constant. */
-export function pinnedAreaLightLtcUrl(): string {
+function pinnedAreaLightLtcUrl(): string {
     return sharedPinnedContext().pinnedString(
         "src/light/area-light-ltc.ts",
         "LTC_URL",
@@ -231,7 +231,7 @@ export function pinnedAreaLightLtcUrl(): string {
  * Read off the pinned declaration so the slot rows name exactly what the
  * composed fragments declare.
  */
-export function pinnedAreaLightBindingPairs(): readonly {
+function pinnedAreaLightBindingPairs(): readonly {
     texture: string;
     sampler: string;
 }[] {
@@ -257,7 +257,7 @@ export function pinnedAreaLightBindingPairs(): readonly {
  * `areaLightEmissionBindings()`'s three, in its own order: the emission
  * array, its filtering sampler and the packed-slot layer block.
  */
-export function pinnedAreaLightEmissionBindings(): {
+function pinnedAreaLightEmissionBindings(): {
     texture: string;
     sampler: string;
     slots: string;
@@ -420,7 +420,7 @@ export function decodedAreaLightLtc(): Promise<
 }
 
 /** The pin's `decodeAreaLightLtc` over one payload, as upload bytes. */
-export async function decodeAreaLightLtcTables(
+async function decodeAreaLightLtcTables(
     payload: Uint8Array,
 ): Promise<readonly [Uint8Array, Uint8Array]> {
     const module = await importPinnedModule<{

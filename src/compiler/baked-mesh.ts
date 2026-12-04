@@ -18,28 +18,3 @@ export function bakedMeshAsset(
 export function bakedGeometryCpp(output: string): string {
     return `bbl::read_baked_mesh(bbl::pal::read_binary_file(${assetPathCpp(output)}))`;
 }
-
-/** Package the pin's typed streams and load them once for this mesh construction. */
-export function compileBakedMesh(
-    context: Pick<
-        LoweringServices,
-        "assetRegistry" | "allocateTemporaryCppName" | "emit"
-    >,
-    mesh: BakedCsgMesh,
-): { positions: string; normals: string; uvs: string; indices: string } {
-    const cpp = context.allocateTemporaryCppName("baked_geometry");
-    context.emit({
-        kind: "declaration",
-        type: "const auto",
-        name: cpp,
-        initializer: bakedGeometryCpp(
-            bakedMeshAsset(context.assetRegistry, mesh),
-        ),
-    });
-    return {
-        positions: `${cpp}.positions`,
-        normals: `${cpp}.normals`,
-        uvs: `${cpp}.uvs`,
-        indices: `${cpp}.indices`,
-    };
-}

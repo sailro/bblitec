@@ -2,8 +2,7 @@ import ts from "typescript";
 import { snakeCase } from "../cpp-literals.js";
 import type { DataLowerer } from "./data-lowering.js";
 import type { DataType } from "./data-types.js";
-import type { LoweringServices } from "./lowering-services.js";
-import { libraryName, namedMember } from "./symbols.js";
+import { libraryName } from "./symbols.js";
 import { argumentAt } from "./syntax.js";
 import type { Value } from "./types.js";
 import { valueDataType } from "./values/model.js";
@@ -124,47 +123,6 @@ export function indexedDbRequestKind(
     return libraryName(present) === "IDBCursorWithValue"
         ? "idb-cursor-request"
         : "idb-request";
-}
-
-/** `indexedDB`, read from the Window rather than from a binding of the program's. */
-export function compileIndexedDbValue(
-    context: Pick<
-        LoweringServices,
-        "libraryGlobal" | "reachFeature" | "reachJsData" | "dataLowerer"
-    >,
-    expression: ts.Expression,
-): Value | undefined {
-    if (context.libraryGlobal(expression) !== "indexedDB") return undefined;
-    context.reachJsData();
-    context.reachFeature("storage:indexeddb", expression);
-    return context.dataLowerer.leafValue("bbl::js::IdbFactory{}", {
-        kind: "idb-factory",
-    });
-}
-
-/** `indexedDB.open(...)`: a call on the global itself, which no binding holds. */
-export function compileIndexedDbCall(
-    context: Pick<
-        LoweringServices,
-        | "libraryGlobal"
-        | "reachFeature"
-        | "reachJsData"
-        | "dataLowerer"
-        | "checker"
-        | "unwrap"
-    >,
-    call: ts.CallExpression,
-): Value | undefined {
-    const callee = namedMember(
-        context.checker,
-        context.unwrap(call.expression),
-    );
-    const owner =
-        callee &&
-        compileIndexedDbValue(context, context.unwrap(callee.expression));
-    return owner
-        ? compileIndexedDbMethod(context.dataLowerer, call, owner, callee.name)
-        : undefined;
 }
 
 /** A property read on an IndexedDB value. */

@@ -471,7 +471,7 @@ export function suiteBrowserModuleDigest(
  * The shared module AST rewriter preserves quote styles and leaves ordinary
  * strings and comments untouched.
  */
-export function pinnedPackageSpecifiers(
+function pinnedPackageSpecifiers(
     source: string,
     entryUrl = pinnedBrowserEntryUrl,
 ): string {

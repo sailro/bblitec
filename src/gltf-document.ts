@@ -146,7 +146,7 @@ export function externalGltfResourceUri(bytes: Uint8Array): string | undefined {
 }
 
 /** Every buffer and image URI a glTF document fetches beside itself. */
-export function externalGltfResourceUris(bytes: Uint8Array): string[] {
+function externalGltfResourceUris(bytes: Uint8Array): string[] {
     const document = gltfDocumentFromBytes(bytes);
     if (!document) return [];
     return [...asRecords(document.buffers), ...asRecords(document.images)]

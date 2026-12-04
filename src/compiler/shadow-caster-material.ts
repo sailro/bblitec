@@ -1,30 +1,5 @@
-import type ts from "typescript";
-import type { LoweringServices } from "./lowering-services.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import type { Value } from "./types.js";
-
-type ShadowCasterMaterialContext = Pick<
-    LoweringServices,
-    "expectKind" | "expectSameEngine" | "requireEngine" | "sceneManifest"
->;
-
-/** Share the material link and its shader composition reach across API and field writes. */
-export function shadowCasterMaterialWrite(
-    context: ShadowCasterMaterialContext,
-    material: Value,
-    caster: Value,
-    at: ts.Node,
-): string {
-    context.expectKind(material, "material", at);
-    context.expectKind(caster, "material", at);
-    context.expectSameEngine(material, caster, at);
-    recordShadowCasterMaterial(context.sceneManifest, material, caster);
-    return shadowCasterMaterialCpp(
-        context.requireEngine(material, at),
-        material.cpp,
-        caster.cpp,
-    );
-}
 
 /**
  * The shader composition a material's shadow caster reaches: the pair of

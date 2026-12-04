@@ -242,24 +242,6 @@ export function primitiveTraits(
     return type && kinds[type.kind].primitive;
 }
 
-/**
- * `typeof` of a present value stored as `type`, where its kind answers:
- * "object" for every other kind (a callable record is its caller's).
- */
-export function typeofTag(type: DataType): string {
-    switch (type.kind) {
-        case "number":
-        case "boolean":
-        case "function":
-            return type.kind;
-        case "string":
-        case "enum":
-            return "string";
-        default:
-            return kinds[type.kind].primitive?.typeofTag ?? "object";
-    }
-}
-
 /** Whether assigning to storage of this type reseats the name (`reseats`). */
 export function reseatsOnAssignment(
     type: DataType,

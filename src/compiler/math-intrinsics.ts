@@ -17,16 +17,11 @@
  */
 import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";
-import type { LoweringServices } from "./lowering-services.js";
 import {
-    namedMember,
     type LibraryGlobal,
     type MemberReader,
     type NamedMember,
 } from "./symbols.js";
-import type { Value } from "./types.js";
-import type { DataType } from "./data-types.js";
-import { nativeFunctionValue } from "./native-function-values.js";
 import { exponentiationCall } from "../lowering/pinned-operators.js";
 
 interface MathMember {
@@ -334,45 +329,4 @@ export function spelledMathCall(
 ): ReturnType<typeof mathMemberCall> {
     const math = mathMemberCall(expression, libraryGlobal, member);
     return math && MATH_MEMBERS.has(math.name) ? math : undefined;
-}
-
-/** Math callbacks use the native numeric helpers and owned rest-array convention. */
-export function mathFunctionValue(
-    context: Pick<
-        LoweringServices,
-        | "checker"
-        | "libraryGlobal"
-        | "dataLowerer"
-        | "dataTypes"
-        | "callbackIdentity"
-        | "reachJsData"
-        | "reachJsRandom"
-        | "fail"
-    >,
-    expression: ts.Expression,
-): Value | undefined {
-    const access = mathMemberAccess(
-        expression,
-        (candidate) => context.libraryGlobal(candidate),
-        (node) => namedMember(context.checker, node),
-    );
-    if (!access) return undefined;
-    const member = MATH_MEMBERS.get(access.name);
-    if (!member) return undefined;
-    const type: DataType<"function"> = {
-        kind: "function",
-        parameters: member.variadic
-            ? [{ kind: "vector", element: { kind: "number" } }]
-            : Array.from({ length: member.arity }, () => ({ kind: "number" })),
-        ...(member.variadic ? { restParameter: 0 } : {}),
-        result: { kind: "number" },
-        identity: true,
-    };
-    const parameters = type.parameters.map((_, index) => `argument_${index}`);
-    if (member.reach === "js-random") context.reachJsRandom();
-    const body =
-        member.variadic && member.rangeCpp
-            ? member.rangeCpp("argument_0")
-            : member.cpp(parameters);
-    return nativeFunctionValue(context, access.access, type, `return ${body};`);
 }

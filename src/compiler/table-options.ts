@@ -7,23 +7,9 @@
 import type ts from "typescript";
 import { unlessRuntimeValue } from "./compile-error.js";
 import type { LoweringServices } from "./lowering-services.js";
-import { conditionalExpression } from "./syntax.js";
-import type { Value } from "./types.js";
 
 /** Each accepted string's native spelling. */
 export type OptionTable = Readonly<Record<string, string>>;
-
-/** What selecting among a compiled value's entries reads. */
-export type TableValueContext = Pick<
-    LoweringServices,
-    "bindings" | "dataTypes" | "fail"
->;
-
-export type TableOptionContext = TableValueContext &
-    Pick<
-        LoweringServices,
-        "compileStringLiteral" | "compileValue" | "dataLowerer"
-    >;
 
 /** What a reader names its option and the strings it accepts. */
 export interface TableOption {
@@ -92,81 +78,4 @@ export function staticTableEntry(
         staticTableOption(context, option, expression),
         expression,
     );
-}
-
-/** {@link staticTableOption} of an option value already compiled. */
-export function staticTableValue(
-    context: Pick<LoweringServices, "fail">,
-    option: TableOption,
-    value: Value,
-    node: ts.Node,
-): string {
-    const key =
-        value.staticString ??
-        context.fail(
-            node,
-            `A ${option.name} must be a generation-known string.`,
-        );
-    tableEntry(context, option, key, node);
-    return key;
-}
-
-/** The native spelling an option expression selects. */
-export function compileTableOption(
-    context: TableOptionContext,
-    option: TableOption,
-    expression: ts.Expression,
-): string {
-    const conditional = conditionalExpression(expression);
-    if (conditional)
-        return context.dataLowerer.selectArms(conditional, (arm) =>
-            compileTableOption(context, option, arm),
-        );
-    const key = unlessRuntimeValue(() =>
-        context.compileStringLiteral(expression),
-    );
-    if (key !== undefined) return tableEntry(context, option, key, expression);
-    return tableOptionValue(
-        context,
-        option,
-        context.compileValue(expression),
-        expression,
-    );
-}
-
-/**
- * The native spelling a compiled option value selects: its generation-known
- * string's entry, or a run-time member of a literal union compared against
- * each member's entry.
- */
-export function tableOptionValue(
-    context: TableValueContext,
-    option: TableOption,
-    value: Value,
-    node: ts.Expression,
-): string {
-    if (value.staticString !== undefined)
-        return tableEntry(context, option, value.staticString, node);
-    const type = value.dataType;
-    if (type?.kind !== "enum")
-        return context.fail(
-            node,
-            `A run-time ${option.name} requires a string literal union.`,
-        );
-    const selected = context.bindings.pinValueToTemporary(
-        value,
-        option.label,
-        node,
-    );
-    const arms = context.dataTypes.enumMembers(type.name).map((member) => ({
-        member: context.dataTypes.enumMemberCpp(type, member, node),
-        spelling: tableEntry(context, option, member, node),
-    }));
-    return arms
-        .slice(0, -1)
-        .reduceRight(
-            (rest, arm) =>
-                `(${selected.cpp} == ${arm.member} ? ${arm.spelling} : ${rest})`,
-            arms.at(-1)!.spelling,
-        );
 }

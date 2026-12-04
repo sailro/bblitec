@@ -398,7 +398,7 @@ const resourceValues = {
 /** A resource value's kind (`resourceValues`). */
 export type ResourceKind = keyof typeof resourceValues;
 
-export function isResourceKind(kind: string): kind is ResourceKind {
+function isResourceKind(kind: string): kind is ResourceKind {
     return Object.hasOwn(resourceValues, kind);
 }
 

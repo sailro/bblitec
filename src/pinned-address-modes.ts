@@ -40,7 +40,7 @@ function tableKey<Table extends object>(
 }
 
 /** An address mode the pin spells and the runtime has a row for. */
-export type PinnedAddressMode = keyof typeof addressModes;
+type PinnedAddressMode = keyof typeof addressModes;
 /** A filter the pin spells and the runtime has a row for. */
 type PinnedTextureFilter = keyof typeof textureFilters;
 
@@ -103,10 +103,10 @@ const pixelsTextureSamplerOptions = {
 >;
 
 /** A factory `pixelsTextureOptionsCpp` maps the options of. */
-export type PixelsTextureFactory = keyof typeof pixelsTextureSamplerOptions;
+type PixelsTextureFactory = keyof typeof pixelsTextureSamplerOptions;
 
 /** The options a pixels factory's call may name: its sampler options and `srgb`. */
-export function pixelsTextureOptionFields(
+function pixelsTextureOptionFields(
     factory: PixelsTextureFactory,
 ): readonly string[] {
     return [

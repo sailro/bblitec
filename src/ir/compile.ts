@@ -91,7 +91,6 @@ import type {
 import {
     collectRefusals,
     refuse,
-    refusalUnit,
     refusalOrigin,
     type CollectedRefusals,
     type IrRefusal,
@@ -155,31 +154,6 @@ export interface IrCompilation {
 }
 
 /**
- * The compile options the IR pipeline takes, those `entryOptions`
- * resolves: the entry's name, its window, its asset reads and deployment
- * (asset URLs and files), its page's search, which only a construct the
- * pipeline does not lower yet reads (`location.search`, `import.meta`),
- * refusing at its site; and its host page. The deferred-capability policy
- * (`deferredCapabilities`) is taken: none of its capabilities is lowered,
- * so each refuses at its site. Any other option refuses.
- */
-export const TAKEN_OPTIONS: ReadonlySet<string> = new Set([
-    "fileName",
-    "title",
-    "width",
-    "height",
-    "readAssetBytes",
-    "publicUrl",
-    "publicDir",
-    "siteUrl",
-    "environment",
-    "search",
-    "initialSearch",
-    "hostPage",
-    "deferredCapabilities",
-]);
-
-/**
  * Lowers an entry through the IR pipeline up to spelling: the checked
  * program to IR, what generation knows of the browser host and the
  * engine folded in, the engine reach recorded through the entry
@@ -198,7 +172,6 @@ function lowerIrProgram(
     options: CompileOptions,
     workers?: WorkerCompilation,
 ): IrCompilation {
-    refuseUntakenOptions(compiler.sourceFile, options);
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
             compiler,
@@ -241,24 +214,6 @@ function pageLoaderOf(
     return compiler.loaderFile && specifier !== undefined
         ? { sourceFile: compiler.loaderFile, specifier }
         : undefined;
-}
-
-/** Refuses, at the entry, the options the IR pipeline does not take (`TAKEN_OPTIONS`). */
-function refuseUntakenOptions(
-    entry: ts.SourceFile,
-    options: CompileOptions,
-): void {
-    const refused = Object.entries(options)
-        .filter(
-            ([option, value]) =>
-                value !== undefined && !TAKEN_OPTIONS.has(option),
-        )
-        .map(([option]) => option);
-    if (refused.length > 0)
-        refuse(
-            entry,
-            `The IR pipeline does not compile with the '${refused.join("', '")}' option yet.`,
-        );
 }
 
 /** The checked program of an entry. */
@@ -468,13 +423,6 @@ function compileIrProgram(
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
-            // The entry's first refusal, its whole file the unit: the stages go
-            // on, the modules they reach counted.
-            refusalUnit(
-                compiler.sourceFile,
-                () => refuseUntakenOptions(compiler.sourceFile, options),
-                () => undefined,
-            );
             reached.ir = lowerProgram(
                 compiler.program,
                 compiler.checker,

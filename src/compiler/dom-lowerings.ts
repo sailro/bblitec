@@ -18,13 +18,10 @@ const windowFunction = (names: readonly string[]): string[] =>
     names.flatMap((name) => [name, `Window.${name}`]);
 
 /** `message-boxes.ts`. */
-export const MESSAGE_BOX_FUNCTIONS = ["alert", "confirm"] as const;
+const MESSAGE_BOX_FUNCTIONS = ["alert", "confirm"] as const;
 
 /** `idle-callbacks.ts`: calls, and reads of the function values. */
-export const IDLE_FUNCTIONS = [
-    "requestIdleCallback",
-    "cancelIdleCallback",
-] as const;
+const IDLE_FUNCTIONS = ["requestIdleCallback", "cancelIdleCallback"] as const;
 
 /** `fullscreen.ts`: each API and the method it lowers. */
 export const FULLSCREEN_METHODS: ReadonlyMap<
@@ -43,7 +40,7 @@ export const POINTER_CAPTURE_OPERATIONS: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** `media-streams.ts`. */
-export const MEDIA_RECORDER_TYPE_SUPPORTED = "MediaRecorder.isTypeSupported";
+const MEDIA_RECORDER_TYPE_SUPPORTED = "MediaRecorder.isTypeSupported";
 export const CANVAS_CAPTURE_STREAM = "HTMLCanvasElement.captureStream";
 
 /** A table caption lays out beside its table's grid, which the native table layout does not represent. */
@@ -51,10 +48,10 @@ export const CAPTION_ELEMENT_REFUSAL =
     "A <caption> element is a table caption box, which the native table layout does not represent.";
 
 /** The engine's gamepad snapshot (`expressions.ts`). */
-export const NAVIGATOR_GET_GAMEPADS = "Navigator.getGamepads";
+const NAVIGATOR_GET_GAMEPADS = "Navigator.getGamepads";
 
 /** Random bits from the host's entropy source (`expressions.ts`). */
-export const CRYPTO_GET_RANDOM_VALUES = "Crypto.getRandomValues";
+const CRYPTO_GET_RANDOM_VALUES = "Crypto.getRandomValues";
 
 /** The display's hit test of the page it lays out (`platform-calls.ts`). */
 export const DOCUMENT_ELEMENT_FROM_POINT =
@@ -75,24 +72,6 @@ const LOWERED_CALLS: ReadonlySet<string> = new Set([
 const LOWERED_READS: ReadonlySet<string> = new Set(
     windowFunction(IDLE_FUNCTIONS),
 );
-
-/**
- * Whether a member read names a DOM method native lowers as a call
- * (`navigator.getGamepads`): the function a `typeof` test reads.
- */
-export function readsLoweredDomMethod(
-    checker: ts.TypeChecker,
-    node: ts.Expression,
-): boolean {
-    if (!ts.isPropertyAccessExpression(node)) return false;
-    const symbol = resolvedSymbol(checker, node);
-    if (!symbol || !declaredInDomLibrary(symbol)) return false;
-    return (symbol.declarations ?? []).some((declaration) => {
-        if (!ts.isMethodSignature(declaration)) return false;
-        const api = declarationApi(declaration);
-        return api !== undefined && LOWERED_CALLS.has(api);
-    });
-}
 
 /**
  * Whether native lowers this DOM call, or this read of a DOM member (a

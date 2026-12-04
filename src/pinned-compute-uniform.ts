@@ -21,7 +21,10 @@ interface ComputeUniformLayoutData {
 }
 type LayoutResult = { layout: ComputeUniformLayoutData } | { error: string };
 
-/** Execute source WGSL layout rules; generation supplies only closed field declarations. */
+/**
+ * Execute source WGSL layout rules; generation supplies only closed field declarations.
+ * @dynamicEntryPoint The generation child script below imports it.
+ */
 export async function executeComputeUniformLayout(
     fields: readonly ComputeUniformField[],
 ): Promise<LayoutResult> {

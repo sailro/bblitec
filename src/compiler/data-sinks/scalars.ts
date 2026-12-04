@@ -161,7 +161,7 @@ function tupleDocumentSnapshot(
  * conditional spread wrote set only while own: what a WebIDL dictionary
  * conversion (an event's init) reads once, keeping no alias.
  */
-export function recordDocumentSnapshot(
+function recordDocumentSnapshot(
     lowerer: DataSinkHost,
     record: Value,
     node: ts.Node,

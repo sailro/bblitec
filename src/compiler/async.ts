@@ -149,7 +149,7 @@ interface AsyncContext
  * replays with `pendingActivations`.
  */
 
-export class PendingActivationsRequired extends Error {
+class PendingActivationsRequired extends Error {
     constructor() {
         super("A constructed promise requires pending-activation unwinding.");
     }

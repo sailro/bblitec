@@ -213,14 +213,6 @@ function recordTypeName(type: ts.Type): string {
     return `{ ${names.slice(0, NAMED_SHAPE_PROPERTIES).join(", ")}${names.length > NAMED_SHAPE_PROPERTIES ? ", ..." : ""} }`;
 }
 
-/** What a record demand asks for, for reports: its record, flags, joins and accessors. */
-export function describeRecordDemand(
-    demand: NativeRecordStorageDemand,
-): string {
-    const asked = recordDemandAsks(demand);
-    return `${recordTypeName(demand.type)}: ${asked.join(", ") || "shared"}`;
-}
-
 /**
  * What a record demand asks beyond sharing its records as one native
  * object each: none when the demand asks only that.

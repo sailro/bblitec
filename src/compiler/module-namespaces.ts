@@ -51,7 +51,7 @@ export function declarationEvaluatesNothing(
 }
 
 /** A reached lazy module needs its lexical homes before entry emission. */
-export class ModuleActivationRequired extends Error {
+class ModuleActivationRequired extends Error {
     public constructor(readonly file: ts.SourceFile) {
         super("A lazy module requires retained activation storage.");
     }
@@ -80,7 +80,7 @@ function isTotalDefinition(expression: ts.Expression): boolean {
  * and purely: reading one folds its value, so running the statement does
  * nothing a read does not.
  */
-export function isTotalConstStatement(
+function isTotalConstStatement(
     statement: ts.Statement,
     evaluationOrder: { isPureExpression(expression: ts.Expression): boolean },
 ): boolean {

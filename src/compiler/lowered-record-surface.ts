@@ -11,13 +11,9 @@ import { sharedPinnedContext } from "../lowering/context.js";
 import type { LoweredLibrary } from "../lowering/library-runtime.js";
 import type { EngineObjectKind } from "./data-types/handles.js";
 import { MESH_LOD_LIBRARY } from "../lowering/mesh-lod-library.js";
-import type { PinnedRecordModel } from "../lowering/pinned-record-lowerer.js";
-import {
-    isPrimitiveShape,
-    type RecordShape,
-} from "../lowering/record-shapes.js";
+import { type RecordShape } from "../lowering/record-shapes.js";
 import { SPLAT_STREAM_LIBRARY } from "../lowering/splat-stream-library.js";
-import { isPinnedType, pinnedRecordHandleKind } from "./data-types.js";
+import { pinnedRecordHandleKind } from "./data-types.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { resolvedSymbol } from "./symbols.js";
 import { inheritsFrom } from "./type-facts.js";
@@ -49,7 +45,7 @@ function declaringInterfaces(
 }
 
 /** A pinned member the library keeps to itself (`@internal`), which no program reads or sets. */
-export function internalMember(declaration: ts.Declaration): boolean {
+function internalMember(declaration: ts.Declaration): boolean {
     return ts
         .getJSDocTags(declaration)
         .some((tag) => tag.tagName.text === "internal");
@@ -127,15 +123,6 @@ export const LOWERED_LIBRARIES: readonly {
         sceneFeatures: ["renderer:scene"],
     },
 ];
-
-/** The record model of the lowered library a public record of this name belongs to. */
-export function loweredRecordModel(
-    record: string,
-): PinnedRecordModel | undefined {
-    return LOWERED_LIBRARIES.find(({ library }) =>
-        library.records.includes(record),
-    )?.library.model(sharedPinnedContext());
-}
 
 type LoweredRecordContext = Pick<LoweringServices, "checker" | "fail"> & {
     readonly dataLowerer: Pick<LoweringServices["dataLowerer"], "leafValue">;
@@ -252,21 +239,11 @@ export function readLoweredRecordProperty(
     );
 }
 
-type LoweredRecordStoreContext = Pick<
-    LoweringServices,
-    "checker" | "fail" | "emit"
-> & {
-    readonly dataLowerer: Pick<
-        LoweringServices["dataLowerer"],
-        "compileKnownValueForSink"
-    >;
-};
-
 /**
  * The lowered library record a value holds, with its library: the record its
  * handle kind names, typed or not.
  */
-export function heldRecord(
+function heldRecord(
     owner: Value,
 ): { library: LoweredLibrary; record: string } | undefined {
     return loweredRecordOfHandle(
@@ -286,92 +263,6 @@ export function loweredRecordOfHandle(
     }
     return undefined;
 }
-
-/**
- * A value the program writes as the record model stores a member of
- * `shape`: a primitive, or the arm of a primitive union it is
- * (`renderScale: number | "auto"`).
- */
-function loweredMemberStore(
-    context: LoweredRecordStoreContext,
-    model: PinnedRecordModel,
-    shape: RecordShape,
-    value: Value,
-    site: ts.Node,
-): string | undefined {
-    if (isPrimitiveShape(shape))
-        return context.dataLowerer.compileKnownValueForSink(
-            value,
-            { kind: shape.kind },
-            site,
-        );
-    if (shape.kind !== "variant") return undefined;
-    // A union the program holds (`std::variant` of its members): the arm it
-    // holds, in the record's union.
-    if (value.dataType?.kind === "union")
-        return `bbl::pinned::variant_cast<${model.cppType(shape)}>(${value.cpp})`;
-    const held = value.dataType?.kind ?? value.kind;
-    const arm = shape.members.find(
-        (member) => isPrimitiveShape(member) && member.kind === held,
-    );
-    return arm && isPrimitiveShape(arm)
-        ? `${model.cppType(shape)}(${context.dataLowerer.compileKnownValueForSink(value, { kind: arm.kind }, site)})`
-        : undefined;
-}
-
-/**
- * `record.<name> = value` of a lowered library's public record the program
- * holds (`owner`, of `ownerType`): the record model's own store of the
- * member, the value as its shape takes it.
- */
-export function storeLoweredRecordProperty(
-    context: LoweredRecordStoreContext,
-    owner: Value,
-    ownerType: ts.Type,
-    name: string,
-    value: Value,
-    site: ts.Node,
-): void {
-    const held = heldRecord(owner);
-    if (!held)
-        return context.fail(
-            site,
-            `.${name} is written on a value no native library record holds.`,
-        );
-    const { library, record } = held;
-    const member = publicMemberNamed(
-        context.checker,
-        ownerType.getProperty(name),
-        ownerType,
-        name,
-        record,
-    );
-    if (!member || member.readonly)
-        return context.fail(
-            site,
-            `${record}.${name} is not a public member the program writes.`,
-        );
-    const model = library.model(sharedPinnedContext());
-    const stored =
-        loweredMemberStore(
-            context,
-            model,
-            model.memberShape(record, name),
-            value,
-            site,
-        ) ??
-        context.fail(
-            site,
-            `${record}.${name} takes no ${value.dataType?.kind ?? value.kind} natively.`,
-        );
-    context.emit({
-        kind: "expression",
-        code: `${model.memberWrite(`(${owner.cpp})`, record, name, stored)};`,
-    });
-}
-
-/** The lowered libraries' scene nodes a program holds (`library::SceneNode`). */
-const LIBRARY_NODES = LOWERED_LIBRARIES.map(({ library }) => library.node);
 
 /**
  * `node.parent = mesh` or `= null` on a lowered library's scene node: the
@@ -394,62 +285,4 @@ export const LIBRARY_NODE_PARENT = {
 export function isLibraryNodeHandle(handle: EngineObjectKind): boolean {
     const held = loweredRecordOfHandle(handle);
     return held !== undefined && held.record === held.library.node;
-}
-
-/** `node.parent = ...` on a lowered library's scene node (`LIBRARY_NODE_PARENT`). */
-export function emitLibraryNodeParent(
-    context: Pick<
-        LoweringServices,
-        | "bindings"
-        | "checker"
-        | "compileValue"
-        | "emit"
-        | "fail"
-        | "reachFeature"
-        | "requireEngine"
-    >,
-    expression: ts.BinaryExpression,
-): boolean {
-    const left = expression.left;
-    if (
-        !ts.isPropertyAccessExpression(left) ||
-        left.name.text !== "parent" ||
-        !isPinnedType(
-            context.checker.getTypeAtLocation(left.expression),
-            LIBRARY_NODES,
-        )
-    )
-        return false;
-    if (expression.operatorToken.kind !== ts.SyntaxKind.EqualsToken)
-        return context.fail(
-            expression.operatorToken,
-            "A library node's parent takes a simple assignment natively.",
-        );
-    const node = context.bindings.pinValueToTemporary(
-        context.compileValue(left.expression),
-        "library_node",
-        left.expression,
-    );
-    if (expression.right.kind === ts.SyntaxKind.NullKeyword) {
-        context.emit({
-            kind: "expression",
-            code: LIBRARY_NODE_PARENT.cpp(node.cpp, null),
-        });
-        return true;
-    }
-    const parent = context.compileValue(expression.right);
-    if (parent.kind !== "mesh")
-        return context.fail(
-            expression.right,
-            "A library node's parent is a mesh natively.",
-        );
-    context.reachFeature(LIBRARY_NODE_PARENT.feature, expression);
-    context.emit({
-        kind: "expression",
-        code: LIBRARY_NODE_PARENT.cpp(node.cpp, {
-            engine: context.requireEngine(parent, expression.right),
-            mesh: parent.cpp,
-        }),
-    });
-    return true;
 }

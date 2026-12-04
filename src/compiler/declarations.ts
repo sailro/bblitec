@@ -302,7 +302,7 @@ function outsideDeclaration(
  * through a function it calls: a method of `const batch: Batch = {...}` that
  * reads `batch` when it runs.
  */
-export function initializerNamesBinding(
+function initializerNamesBinding(
     checker: ts.TypeChecker,
     symbols: Pick<CompilerSymbols, "valueSymbol">,
     binding: ts.Symbol,

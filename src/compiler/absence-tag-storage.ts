@@ -68,7 +68,7 @@ function returningFunctionOf(
  * one-state storage cannot answer: the compile replays with that storage
  * tagged.
  */
-export class AbsenceTagStorageRequired extends StorageDemand {
+class AbsenceTagStorageRequired extends StorageDemand {
     constructor(readonly declaration: AbsenceTagDeclaration) {
         super("A storage must tell null from undefined.");
     }

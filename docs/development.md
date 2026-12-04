@@ -121,7 +121,7 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 | `parity <scene\|all> [--backend sdl_gpu\|dawn]` | Measure against the reference ([ladder](debugging.md#the-ladder)) |
 | `check <id> [--observe]` | Interaction check / its browser observation |
 | `validate <scene\|all> [--cold]` | Process, parity, status checks; `npm run sweep` = `validate all` |
-| `survey <entry.ts\|page.html>` | Refusal census and API readiness of an external entry |
+| `survey <entry.ts\|page.html>` | API readiness of an external entry |
 | `clean --report\|--orphans\|--all\|--pch\|--dlls\|--artifacts` | Clean outputs; orphan/all/artifact prune cache inputs unused for `--cache-days` (30); `process <id> --cold` recreates pruned inputs |
 
 - Build dist once with `npm run build`, then `node dist/src/scene-command.js` is faster. Rebuilds refuse while a
@@ -136,36 +136,17 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 
 ### Sizing a capability before implementing it
 
-`npm run scene -- survey <entry.ts>` writes `artifacts/survey/<directory>-<stem>/`: `census.json` (every refusal with site,
-message class, function and cascades, the storage demands the last pass met, each pass's taken demands with the
-statement that met each and whether the pass before had not reached, lowered or rolled back that statement, the
-program's statements attempted, and the statements slowest to lower; no tree) and `api/report.html` (referenced pinned
-declarations). A survey lowers every
-function of the program's own sources ([survey invariants](architecture.md#lowering-invariants));
-`bblitec <entry> --survey <census.json>` rewrites the census as it goes (`complete: false`), and `--survey-passes <n>` caps
-the passes: one attempts every statement. `--survey-entry-only` lowers no roots: the census lists the refusals the
-entry's own lowering reaches, the ones a compile of that entry meets. Each pass reports on stderr the seconds and statement lowerings of its entry,
-module roots, function roots and statement roots, and the seconds its probes kept and rolled back. An ordinary
-compile reports on stderr each lowering attempt a replay ends (`Compile attempt <n>`: what restarted it, where, and
-the seconds so far). `--converge-storage <passes>` first runs up to that many survey passes of the entry's own lowering
-(no roots), taking each storage demand where a statement meets it, then lowers strictly with that storage: a large
-entry restarts once per pass instead of once per demand. Group by shared
-capability and probe source shapes before implementing. The
-compiler's `--coverage <coverage.json>` (with `--out` or `--survey`) records statement-level retained, refused and
-rolled-back lowering, and for a survey what rolled each rolled-back statement back (`rolledBackBy`: the refusal's site
-and class, or the storage demand); it does not prove native support. A survey, and an ordinary compile between its attempts, rewrite it every ten minutes
-(`complete: false` until it ends).
-
-The IR pipeline's equivalent is `node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...` (after
-`npm run build`; default `artifacts/inventory/`): each entry runs through every IR stage, emission included, with
-refusals collected (`compileIrSource(..., "collect")`, which never yields output from a program it refused). Each
-refusal skips the smallest unit holding it (statement, function body or declaration) and the stages go on. It
-writes `inventory.json` (every refusal, its unit and cascade cause; per-module lines; each compiled entry's
-`measured.runs[].output`, a digest of its C++ files and manifest) and `inventory.md`: classes
-ranked by weight (the lines of their skipped units, each line counted once, a cascade's for its cause), grouped as
-engine/platform when the engine stage, reach or spelling refused, browser/DOM when the document's spelling did
-(`IrRefusal.origin`), else as language,
-engine/platform or browser/DOM by the declaration of the site's outermost library name.
+`node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] <entry.ts>...` (after `npm run build`; default
+`artifacts/inventory/`) runs each entry through every compiler stage, emission included, with refusals collected
+(`compileIrSource(..., "collect")`, which never yields output from a program it refused). Each refusal skips the
+smallest unit holding it (statement, function body or declaration) and the stages go on. It writes `inventory.json`
+(every refusal, its unit and cascade cause; per-module lines; each compiled entry's `measured.runs[].output`, a digest
+of its C++ files and manifest) and `inventory.md`: classes ranked by weight (the lines of their skipped units, each
+line counted once, a cascade's for its cause), grouped as engine/platform when the engine stage, reach or spelling
+refused, browser/DOM when the document's spelling did (`IrRefusal.origin`), else as language, engine/platform or
+browser/DOM by the declaration of the site's outermost library name. Group by shared capability and probe source shapes
+before implementing. `npm run scene -- survey <entry.ts>` writes the entry's API readiness to
+`artifacts/survey/<directory>-<stem>/api/report.html` (the pinned declarations it references).
 
 ### Required files
 

@@ -70,7 +70,6 @@ export {
 } from "./data-types/handles.js";
 export {
     pinnedHandleKind,
-    isPinnedHandleType,
     isPinnedEngineObjectKind,
     pinnedSourceHandleKind,
     pinnedHandleTypeNames,
@@ -105,7 +104,6 @@ export {
     primitiveTraits,
     reseatsOnAssignment,
     sharesStorageKind,
-    typeofTag,
 } from "./data-types/operations.js";
 import {
     emissionArray,
@@ -259,12 +257,7 @@ import {
     classBaseExpression,
 } from "./syntax.js";
 import type { DataPreamble, NativeDefinition } from "./source-units.js";
-import {
-    lightKindFacts,
-    lightKinds,
-    optionalPresentCpp,
-    type Value,
-} from "./types.js";
+import { optionalPresentCpp, type Value } from "./types.js";
 import { callTypeArguments } from "./type-arguments.js";
 import {
     GenericFunctionStorageRequired,
@@ -350,93 +343,6 @@ function disjointTag(
         otherValues !== undefined &&
         !otherValues.some((value) => values.includes(value))
     );
-}
-
-/**
- * A pinned engine value that owns a native record but is NOT part of the
- * plain-data model above.
- *
- * `HandleKind` is what a struct, a vector or a map may hold, and these are
- * deliberately outside it: `fromTsType` declines them, so a gizmo still
- * cannot travel inside data. What one of them does need is somewhere for a
- * single name to hold it -- the storage between `let g: T | null = null`
- * and the guarded assignment that fills it -- which is a narrower question
- * than whether data can carry the value.
- */
-type OpaqueEngineKind =
-    | "axis-drag-gizmo"
-    | "axis-scale-gizmo"
-    | "plane-drag-gizmo"
-    | "plane-rotation-gizmo"
-    | "position-gizmo"
-    | "rotation-gizmo"
-    | "scale-gizmo"
-    | "bounding-box-gizmo"
-    | "camera-gizmo"
-    | "light-gizmo"
-    | "render-target-texture";
-
-/**
- * The pinned type name and the native record behind each of them.
- *
- * Every row is a trivially copyable record declared unconditionally in
- * `runtime.hpp`, which is what lets one live in a `std::optional` without
- * the declaring scene having reached the family that builds it yet: the
- * declaration comes before the factory call it is waiting for.
- */
-const opaqueEngineTypes: Record<
-    string,
-    { kind: OpaqueEngineKind; cppType: string }
-> = {
-    AxisDragGizmo: { kind: "axis-drag-gizmo", cppType: "bbl::EditGizmoHandle" },
-    AxisScaleGizmo: {
-        kind: "axis-scale-gizmo",
-        cppType: "bbl::EditGizmoHandle",
-    },
-    PlaneDragGizmo: {
-        kind: "plane-drag-gizmo",
-        cppType: "bbl::EditGizmoHandle",
-    },
-    PlaneRotationGizmo: {
-        kind: "plane-rotation-gizmo",
-        cppType: "bbl::EditGizmoHandle",
-    },
-    PositionGizmo: {
-        kind: "position-gizmo",
-        cppType: "bbl::CompositeGizmoHandle",
-    },
-    RotationGizmo: {
-        kind: "rotation-gizmo",
-        cppType: "bbl::CompositeGizmoHandle",
-    },
-    ScaleGizmo: { kind: "scale-gizmo", cppType: "bbl::CompositeGizmoHandle" },
-    BoundingBoxGizmo: {
-        kind: "bounding-box-gizmo",
-        cppType: "bbl::BoundingBoxGizmoHandle",
-    },
-    CameraGizmo: { kind: "camera-gizmo", cppType: "bbl::CameraGizmoHandle" },
-    LightGizmo: { kind: "light-gizmo", cppType: "bbl::LightGizmoHandle" },
-    // `createRenderTargetTexture`'s result: its target and sampled facades.
-    RenderTargetTextureResult: {
-        kind: "render-target-texture",
-        cppType: "bbl::RenderTargetTexture",
-    },
-};
-
-/**
- * Classify an opaque pinned engine value, gated on the pinned typings the
- * same way `pinnedHandleKind` is, so a scene's own `interface CameraGizmo`
- * is never mistaken for the engine one.
- */
-export function opaqueEngineValue(
-    type: ts.Type,
-): { kind: OpaqueEngineKind; cppType: string } | undefined {
-    const symbol =
-        type.aliasSymbol && opaqueEngineTypes[type.aliasSymbol.name]
-            ? type.aliasSymbol
-            : type.symbol;
-    const entry = symbol ? opaqueEngineTypes[symbol.name] : undefined;
-    return entry && declaredIn(symbol, "babylon") ? entry : undefined;
 }
 
 /**
@@ -677,30 +583,6 @@ export function isPinnedType(type: ts.Type, names: readonly string[]): boolean {
             names.includes(symbol.name) &&
             declaredIn(symbol, "babylon"),
     );
-}
-
-/**
- * The facts a pinned type proves of every value it types: only
- * `createRenderTask` returns the pin's `RenderTask`, so the type proves its
- * factory's `renderTask` fact, even for a name never assigned; a light
- * interface proves its kind. An intersection proves what a member proves
- * (`DirectionalLight & { _bumpLightVersion?: () => void }`).
- */
-export function typeImpliedFacts(
-    type: ts.Type,
-): Pick<Value, "renderTask" | "lightKind"> | undefined {
-    if (type.isIntersection()) {
-        for (const member of type.types) {
-            const facts = typeImpliedFacts(member);
-            if (facts) return facts;
-        }
-        return undefined;
-    }
-    if (isPinnedType(type, ["RenderTask"])) return { renderTask: true };
-    const lightKind = lightKinds.find((kind) =>
-        isPinnedType(type, [lightKindFacts[kind].interfaceName]),
-    );
-    return lightKind ? { lightKind } : undefined;
 }
 
 /**

@@ -72,9 +72,7 @@ ${characterControllerAdapter(defaultRotation, defaultScale, asleep.kind === ts.S
 `;
 }
 
-export function characterCollisionObservableSource(
-    context: LoweringContext,
-): string {
+function characterCollisionObservableSource(context: LoweringContext): string {
     const observable = context.classDeclaration(
         characterControllerModule,
         "CharacterCollisionObservable",

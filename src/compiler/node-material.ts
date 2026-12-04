@@ -137,7 +137,7 @@ export const PINNED_GEOMETRY_BLOCK_LOADER = "loadNodeBlockEmitterWithGeometry";
  * arbitrary callback choose graph semantics at generation and therefore
  * remains refused.
  */
-export function compileBlockLoader(
+function compileBlockLoader(
     context: NodeMaterialContext,
     expression: ts.Expression | undefined,
     active: ReadonlySet<ts.Node> = new Set(),

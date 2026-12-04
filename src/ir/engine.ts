@@ -1314,7 +1314,7 @@ export function literalOf(
  * declaring its element, and at most its index, neither reassigned: the
  * list and the local taking each element. Undefined for another expression.
  */
-export function iterationElementTaker(
+function iterationElementTaker(
     expression: IrExpression,
     method: "forEach" | "map",
 ): { readonly receiver: IrExpression; readonly element: IrLocal } | undefined {
@@ -1352,7 +1352,7 @@ export function iterationElementTaker(
 }
 
 /** The elements of the read-only array literal an expression is (`literalOf`), where it spreads none. */
-export function literalElements(
+function literalElements(
     expression: IrExpression,
 ): readonly IrExpression[] | undefined {
     const array = literalOf(expression);
@@ -6277,7 +6277,7 @@ export function passedArguments(
  * be the same part of a decoded document (`documentObjects`): the first
  * of them; undefined otherwise.
  */
-export function knownArgument(parameter: IrLocal): IrExpression | undefined {
+function knownArgument(parameter: IrLocal): IrExpression | undefined {
     const passed = passedArguments(parameter);
     if (!passed || passed.length === 0 || readingLocals.has(parameter))
         return undefined;
@@ -7372,7 +7372,7 @@ export function programRoots(program: IrProgram): IrFunction[] {
  * and an object literal's accessor halves (`get k() {}`, which a read of
  * the object runs).
  */
-export function referencedFunctions(expression: IrExpression): IrFunction[] {
+function referencedFunctions(expression: IrExpression): IrFunction[] {
     if (expression.kind === "closure") return [expression.function];
     if (expression.kind === "call" && expression.callee.kind === "function")
         return [expression.callee.function];
@@ -8752,9 +8752,7 @@ function canvasLocals(program: IrProgram): Set<IrLocal> {
 }
 
 /** What `reactionOrderIsUnobservable` reads of a program. */
-export type ReactionOrderContext = Parameters<
-    typeof reactionOrderIsUnobservable
->[0];
+type ReactionOrderContext = Parameters<typeof reactionOrderIsUnobservable>[0];
 
 /**
  * What the entry compiler's reaction order reads of an IR program
@@ -10194,7 +10192,7 @@ function fieldOwner(type: ts.Type): ts.Symbol | undefined {
  * program, is a plain store of a closure of that one function
  * (`this.onKey = (e) => {...}`); undefined otherwise, or with no owner.
  */
-export function fieldClosure(
+function fieldClosure(
     program: IrProgram,
     name: string,
     owner: ts.Symbol | undefined,

@@ -8,11 +8,6 @@ import type { LoweringServices } from "./lowering-services.js";
 import { resolvedSymbol } from "./symbols.js";
 import { unwrapExpression } from "./syntax.js";
 
-type NamespaceContext = Pick<
-    LoweringServices,
-    "bindings" | "allocateBlockPrefix" | "emitStatement"
->;
-
 /**
  * `N.member = value` from outside the body: the member's binding is written
  * through its own name only, where the body declares it.
@@ -59,7 +54,7 @@ export function isInstantiatedNamespace(
 }
 
 /** The namespace a name refers to, when it names one. */
-export function namespaceSymbol(
+function namespaceSymbol(
     checker: ts.TypeChecker,
     expression: ts.Expression,
 ): ts.Symbol | undefined {
@@ -85,33 +80,4 @@ export function namespaceMemberName(
         namespaceSymbol(checker, expression.expression)
         ? expression.name
         : undefined;
-}
-
-/**
- * Runs a namespace body in place. Its bindings keep their own C++ names
- * (the body's scope prefix) but stay visible after it, as module bindings
- * do: functions of the namespace lower where they are called and read them
- * there.
- */
-export function emitNamespaceDeclaration(
-    context: NamespaceContext,
-    declaration: ts.ModuleDeclaration,
-): void {
-    const body = declaration.body;
-    if (!isInstantiatedNamespace(declaration) || !body) return;
-    if (ts.isModuleDeclaration(body)) {
-        emitNamespaceDeclaration(context, body);
-        return;
-    }
-    if (!ts.isModuleBlock(body)) return;
-    context.bindings.pushScope(context.allocateBlockPrefix());
-    const scope = context.bindings.variableScopes.at(-1)!;
-    try {
-        for (const statement of body.statements)
-            context.emitStatement(statement);
-    } finally {
-        context.bindings.popScope();
-        const outer = context.bindings.variableScopes.at(-1)!;
-        for (const [symbol, binding] of scope) outer.set(symbol, binding);
-    }
 }

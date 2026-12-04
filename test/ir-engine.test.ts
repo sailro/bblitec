@@ -13,7 +13,6 @@ import test, { type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 import { nativeModuleUrl } from "../src/compiler/deployment.js";
 import type ts from "typescript";
-import { compileSource } from "../src/compiler.js";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { SHOWN_BODY_DISCARDED_REFUSAL } from "../src/compiler/physics-viewer-material.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
@@ -408,12 +407,20 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
     ]);
 });
 
-test("records scene 2's features, scene records and adaptations as the entry compiler does", () => {
-    const fileName = "corpus/babylon-lite/lab/lite/src/lite/scene2.ts";
-    const source = readFileSync(fileName, "utf8");
-    const current = compileSource(source, { fileName });
+/**
+ * The manifest and CMake fragment the IR lowering of `source` projects (the
+ * C++ aside, which the emitter spells), the entry's input digests aside, as
+ * `test/fixtures/ir-manifests/<name>.json` records them: the entry
+ * compiler's, which the IR pipeline replaced. `BBLITE_RECORD_IR_MANIFESTS=1`
+ * records them again.
+ */
+function assertIrManifest(
+    t: TestContext,
+    name: string,
+    source: string,
+    fileName: string,
+): void {
     const lowered = lowerIrSource(source, { fileName });
-    // The manifest without the C++, which the emitter spells.
     const result = projectCompileResult({
         ...lowered.parts,
         render: () => ({
@@ -422,13 +429,23 @@ test("records scene 2's features, scene records and adaptations as the entry com
             sourceUnits: [{ source: fileName, path: "main.cpp" }],
         }),
     });
-    result.manifest.inputs = lowered.inputs;
-    assert.deepEqual(result.manifest, current.manifest);
-    assert.deepEqual(
-        Object.keys(result.manifest),
-        Object.keys(current.manifest),
-    );
-    assert.equal(result.cmake, current.cmake);
+    const { inputs: _inputs, ...manifest } = result.manifest;
+    const projected = JSON.parse(
+        JSON.stringify({ manifest, cmake: result.cmake }),
+    ) as unknown;
+    const path = resolve("test/fixtures/ir-manifests", `${name}.json`);
+    if (process.env.BBLITE_RECORD_IR_MANIFESTS === "1") {
+        mkdirSync(resolve("test/fixtures/ir-manifests"), { recursive: true });
+        writeFileSync(path, `${JSON.stringify(projected, null, 2)}\n`);
+        t.diagnostic(`recorded ${path}`);
+        return;
+    }
+    assert.deepEqual(projected, JSON.parse(readFileSync(path, "utf8")));
+}
+
+test("records scene 2's features, scene records and adaptations", (t) => {
+    const fileName = "corpus/babylon-lite/lab/lite/src/lite/scene2.ts";
+    assertIrManifest(t, "scene2", readFileSync(fileName, "utf8"), fileName);
 });
 
 test("compiles scene 2 into the entry compiler's frame through the emitter's engine hook", () => {
@@ -6377,7 +6394,7 @@ test("bakes one CSG solid per row of a loop, the entry compiler's createMeshFrom
     );
 });
 
-test("records a PBR baseColorFactor store as the composition state the entry compiler records", () => {
+test("records a PBR baseColorFactor store as a composition state", () => {
     const source = (
         store: string,
     ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -6399,16 +6416,8 @@ main().catch(console.error);
         source("material.baseColorFactor = [0.6, 0.2, 0.05, 1];"),
         { fileName: "pbr-base-color.ts" },
     ).manifest;
-    assert.equal(written.pbrMaterialStates?.[0]?.baseColorFactor, true);
-    // The same store through the entry compiler records the same state.
-    assert.deepEqual(
-        written.pbrMaterialStates,
-        compileSource(
-            source(
-                "material.baseColorFactor = [0.6, 0.2, 0.05, 1];",
-            ).replaceAll('"babylon-lite"', '"@babylonjs/lite"'),
-        ).manifest.pbrMaterialStates,
-    );
+    assert.equal(written.pbrMaterialStates?.length, 1);
+    assert.equal(written.pbrMaterialStates[0]?.baseColorFactor, true);
     // Without the store, no state composes a written factor.
     assert.equal(
         compileIrSource(source(""), {
@@ -13686,7 +13695,7 @@ main().catch(console.error);
     );
 });
 
-test("records PBR layer, anisotropy, subsurface, metallic-reflectance, unlit and alpha-cutoff setters as the entry compiler does", () => {
+test("records PBR layer, anisotropy, subsurface, metallic-reflectance, unlit and alpha-cutoff setters", (t) => {
     const fileName = "pbr-layers.ts";
     const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, loadTexture2D, registerScene, setPbrAlphaCutoff, setPbrAnisotropy, setPbrClearCoat, setPbrIridescence, setPbrMetallicReflectance, setPbrSheen, setPbrSubsurface, setPbrUnlit, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -13745,23 +13754,7 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    const current = compileSource(source, { fileName });
-    const lowered = lowerIrSource(source, { fileName });
-    const result = projectCompileResult({
-        ...lowered.parts,
-        render: () => ({
-            cpp: "",
-            files: new Map(),
-            sourceUnits: [{ source: fileName, path: "main.cpp" }],
-        }),
-    });
-    result.manifest.inputs = lowered.inputs;
-    // The composition records; the adaptations report also names the entry
-    // compiler's plain-data model of the options literal, which the IR's
-    // spelling does not use.
-    const { adaptations: _ir, ...ir } = result.manifest;
-    const { adaptations: _entry, ...entry } = current.manifest;
-    assert.deepEqual(ir, entry);
+    assertIrManifest(t, "pbr-setters", source, fileName);
     const { cpp } = compileIrSource(source, { fileName });
     assert.ok(
         cpp.includes("bbl::set_pbr_clearcoat(") &&
@@ -13847,7 +13840,7 @@ main().catch(console.error);
     assert.match(cpp, /model\.glb[\s\S]*bbl::load_environment\(/);
 });
 
-test("records PBR emissive and gamma albedo stamps as the entry compiler does", () => {
+test("records PBR emissive and gamma albedo stamps", (t) => {
     const fileName = "pbr-stamps.ts";
     const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrEmissive, setPbrGammaAlbedo, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -13866,25 +13859,10 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    const current = compileSource(source, { fileName });
-    const lowered = lowerIrSource(source, { fileName });
-    const result = projectCompileResult({
-        ...lowered.parts,
-        render: () => ({
-            cpp: "",
-            files: new Map(),
-            sourceUnits: [{ source: fileName, path: "main.cpp" }],
-        }),
-    });
-    result.manifest.inputs = lowered.inputs;
-    // The composition records; the adaptations report also names the entry
-    // compiler's plain-data model of the colour literal.
-    const { adaptations: _ir, ...ir } = result.manifest;
-    const { adaptations: _entry, ...entry } = current.manifest;
-    assert.deepEqual(ir, entry);
+    assertIrManifest(t, "pbr-stamps", source, fileName);
 });
 
-test("records a linear-depth material as the entry compiler does", () => {
+test("records a linear-depth material", (t) => {
     const fileName = "linear-depth.ts";
     const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGround, createLinearDepthMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -13904,18 +13882,7 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    const current = compileSource(source, { fileName });
-    const lowered = lowerIrSource(source, { fileName });
-    const result = projectCompileResult({
-        ...lowered.parts,
-        render: () => ({
-            cpp: "",
-            files: new Map(),
-            sourceUnits: [{ source: fileName, path: "main.cpp" }],
-        }),
-    });
-    result.manifest.inputs = lowered.inputs;
-    assert.deepEqual(result.manifest, current.manifest);
+    assertIrManifest(t, "linear-depth", source, fileName);
     const { cpp } = compileIrSource(source, { fileName });
     assert.equal(cpp.match(/bbl::create_shader_material\(/g)?.length, 2, cpp);
 });

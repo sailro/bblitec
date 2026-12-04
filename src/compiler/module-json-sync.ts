@@ -51,22 +51,3 @@ export function runModuleJsonSync(
     }
     return outcome.value;
 }
-
-/**
- * A pass folded to its JSON document, or `undefined` when the pass
- * declined, so the caller lowers the call as ordinary code.
- */
-export function tryModuleJsonDocument(
-    modulePath: string,
-    exportName: string,
-    argumentsJson: readonly unknown[],
-): { value: unknown } | undefined {
-    try {
-        return {
-            value: runModuleJsonSync(modulePath, exportName, argumentsJson),
-        };
-    } catch (error) {
-        if (error instanceof ModuleJsonDeclined) return undefined;
-        throw error;
-    }
-}

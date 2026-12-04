@@ -57,9 +57,7 @@ export function isPlatformEventReferenceCpp(cpp: string): boolean {
  * The C++ type a platform event reference reads (`.get()`): the base event
  * reads as its reference, the others as their payload.
  */
-export function platformEventPayloadCpp(
-    type: DataType<"platform-event">,
-): string {
+function platformEventPayloadCpp(type: DataType<"platform-event">): string {
     return type.event === "event"
         ? BASE_EVENT_REF
         : type.event === "error" || type.event === "rejection"

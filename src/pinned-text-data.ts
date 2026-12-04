@@ -190,7 +190,10 @@ console.log(JSON.stringify(await executePinnedText(Buffer.from(request.font, 'ba
     };
 }
 
-/** Exported only for the generation child; no shaper or allocator logic is reproduced. */
+/**
+ * Exported only for the generation child; no shaper or allocator logic is reproduced.
+ * @dynamicEntryPoint The generation child script below imports it.
+ */
 export async function executePinnedText(
     fontBytes: Uint8Array,
     layout?: StaticTextLayout,

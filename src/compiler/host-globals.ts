@@ -2,7 +2,6 @@ import ts from "typescript";
 import type { LoweringServices } from "./lowering-services.js";
 import type { Value } from "./types.js";
 import { unwrapExpression } from "./syntax.js";
-import { GLOBAL_OBJECT_NAMES } from "./symbols.js";
 
 /**
  * The global object's host properties programs redefine, and how each is
@@ -56,11 +55,6 @@ export function realmHostAccessorCpp(name: string): string {
     return `bbl::pal::realm_host_accessor(${realmHostAccessorSlot(name)})`;
 }
 
-/** Whether `name` is a global host accessor (a member of the realm global). */
-export function isHostAccessor(name: string): boolean {
-    return accessorRow(name) !== undefined;
-}
-
 /**
  * A read of a host accessor (`devicePixelRatio`, `window.devicePixelRatio`):
  * the single surface's constant, or the Window realm's current value, which
@@ -104,21 +98,6 @@ export function hostAccessorCpp(
         : `${row.surface}.0`;
 }
 
-/** A Window realm's global object, whose host properties are this table's. */
-export function isRealmGlobalObject(
-    context: Context,
-    expression: ts.Expression,
-): boolean {
-    const workers = context.options.workers;
-    return (
-        workers !== undefined &&
-        !workers.namespace &&
-        GLOBAL_OBJECT_NAMES.has(
-            context.libraryGlobal(unwrapExpression(expression)) ?? "",
-        )
-    );
-}
-
 /** Why a Window realm refuses defining the global's `key`; undefined for a host accessor. */
 export function globalDefinitionRefusal(key: string): string | undefined {
     return accessorRow(key)
@@ -138,41 +117,4 @@ export function defineHostAccessor(
 /** Whether a global host property is browser loading instrumentation (`fetch`), erased. */
 export function isInstrumentationHostGlobal(name: string): boolean {
     return HOST_GLOBALS.get(name)?.kind === "instrumentation";
-}
-
-/** Whether an assignment to `target` replaces erased browser instrumentation. */
-export function isInstrumentationHostWrite(
-    context: Context,
-    target: ts.Expression,
-): boolean {
-    const name = context.libraryGlobal(target);
-    return name !== undefined && isInstrumentationHostGlobal(name);
-}
-
-/** A write of a Window realm global host property no table row represents. */
-export function isRefusedRealmHostWrite(
-    context: Context,
-    target: ts.Expression,
-): boolean {
-    const node = unwrapExpression(target);
-    return (
-        ts.isPropertyAccessExpression(node) &&
-        isRealmGlobalObject(context, node.expression) &&
-        context.libraryGlobal(node) !== undefined &&
-        !isInstrumentationHostWrite(context, node)
-    );
-}
-
-/** Refuses a write {@link isRefusedRealmHostWrite} names. */
-export function refuseRealmHostWrite(
-    context: Context & Pick<LoweringServices, "fail">,
-    target: ts.PropertyAccessExpression,
-): void {
-    if (isRefusedRealmHostWrite(context, target))
-        context.fail(
-            target,
-            `A Window realm does not represent writing its global's host property '${target.name.text}': ` +
-                `it redefines the accessors ${ACCESSOR_NAMES} with Object.defineProperty getters, ` +
-                "and erases a fetch replacement as loading instrumentation.",
-        );
 }

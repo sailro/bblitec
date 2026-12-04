@@ -4,7 +4,6 @@
 // lowerer's `truthinessCondition`.
 import ts from "typescript";
 import { requireObservedPromise } from "./promise-observations.js";
-import { traceSourceNode } from "./source-trace.js";
 import { someAnalysisNode } from "./analysis-walk.js";
 import {
     isNullable,
@@ -445,7 +444,6 @@ export class ConditionLowerer {
             () => this.compileCondition(expression),
         );
         if (assigned !== undefined) return assigned;
-        traceSourceNode(expression);
         requireObservedPromise(this.context, expression);
         const unwrapped = this.context.unwrapValue(expression);
         if (this.context.symbols.isNullishLiteral(unwrapped)) return "false";

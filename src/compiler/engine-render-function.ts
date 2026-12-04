@@ -46,25 +46,3 @@ export function readEngineRenderFunction(
         impure: true,
     };
 }
-
-/** `engine._renderFn = value`: the frame in flight re-arms with it once it rendered. */
-export function emitEngineRenderFunctionWrite(
-    context: RenderFunctionContext,
-    engine: Value,
-    assignment: ts.BinaryExpression,
-): void {
-    const type = renderFunctionType(context, assignment.left);
-    // The owner is evaluated before the assigned value.
-    const owner = context.allocateTemporaryCppName("render_function_engine");
-    context.emit({
-        kind: "declaration",
-        type: "auto&",
-        name: owner,
-        initializer: engine.cpp,
-        attributes: "[[maybe_unused]] ",
-    });
-    context.emit({
-        kind: "expression",
-        code: `bbl::set_engine_render_function(${owner}, ${context.dataLowerer.compileForSink(assignment.right, type)});`,
-    });
-}

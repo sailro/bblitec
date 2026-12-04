@@ -134,32 +134,6 @@ function isRecordWithMethods(initializer: ts.Expression): boolean {
     );
 }
 
-/**
- * An object literal holding a member a program calls (a method, an
- * accessor, a function value): the static path does not lower calls on an
- * imported record's members, so such a record keeps runtime storage.
- */
-export function recordHoldsCallables(
-    checker: ts.TypeChecker,
-    initializer: ts.Expression,
-): boolean {
-    const current = unwrapExpression(initializer);
-    return (
-        ts.isObjectLiteralExpression(current) &&
-        (isRecordWithMethods(current) ||
-            current.properties.some(
-                (property) =>
-                    (ts.isPropertyAssignment(property) ||
-                        ts.isShorthandPropertyAssignment(property)) &&
-                    callSignatures(
-                        checker,
-                        checker.getTypeAtLocation(property.name),
-                        "present",
-                    ).length > 0,
-            ))
-    );
-}
-
 /** Whether a function body reads `this` as its own receiver (arrow functions share it). */
 function readsOwnReceiver(body: ts.Node): boolean {
     const visit = (node: ts.Node): boolean =>
@@ -208,34 +182,6 @@ function isMutatedContainer(
 }
 
 /**
- * Selects project modules whose top-level work must run natively.
- *
- * Immutable imported builders stay on the static evaluator path. Native
- * initialization is reserved for storage whose post-initializer identity is
- * observed by the entry or an exported callable, plus the transitive module
- * state needed to construct it.
- */
-export function planImportedModuleState(
-    program: ts.Program,
-    sourceFile: ts.SourceFile,
-    checker: ts.TypeChecker,
-    symbols: CompilerSymbols,
-    evaluationOrder = new EvaluationOrder(
-        checker,
-        new ClassHierarchy(checker, program),
-    ),
-    retainedDeclarations: Iterable<ts.VariableDeclaration> = [],
-): ts.SourceFile[] {
-    return new ModuleInitializerPlanner(
-        program,
-        sourceFile,
-        checker,
-        symbols,
-        evaluationOrder,
-    ).plan(retainedDeclarations);
-}
-
-/**
  * The entry module's shared state, including containers whose reached uses
  * request retained identity through storage replay.
  *
@@ -268,7 +214,7 @@ export function planEntryModuleState(
  * a member read as a callback, through an element access or a holder
  * would run on state no other use sees.
  */
-export function createsReceiverState(
+function createsReceiverState(
     checker: ts.TypeChecker,
     symbols: CompilerSymbols,
     declaration: ts.VariableDeclaration,

@@ -240,7 +240,7 @@ export function parseAuthoredMarkup(
 }
 
 /** The SVG elements retained SVG holds: its root, shapes, texts and images. */
-export const RETAINED_SVG_TAGS: ReadonlySet<string> = new Set([
+const RETAINED_SVG_TAGS: ReadonlySet<string> = new Set([
     "svg",
     "path",
     "rect",
@@ -254,7 +254,7 @@ export const RETAINED_SVG_TAGS: ReadonlySet<string> = new Set([
     "image",
 ]);
 
-export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
+const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 
 /**
  * Why `createElementNS(namespace, tag)` refuses; undefined where it

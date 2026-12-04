@@ -1,5 +1,4 @@
 import { someAnalysisNode } from "./analysis-walk.js";
-import { traceSourceNode } from "./source-trace.js";
 import { refuseEitherAbsence } from "./absence-tag-storage.js";
 
 /**
@@ -728,7 +727,6 @@ export class StaticEvaluator {
     }
 
     public compileBoolean(expression: ts.Expression): string {
-        traceSourceNode(expression);
         const unwrapped = this.resolveStaticExpression(expression);
         if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) {
             return "true";
@@ -801,7 +799,6 @@ export class StaticEvaluator {
         expression: ts.Expression,
         precision: "float" | "double",
     ): string {
-        traceSourceNode(expression);
         let nonNullAssertion: boolean | undefined;
         const isAssertedNonNull = (): boolean =>
             (nonNullAssertion ??= hasNonNullAssertion(expression));

@@ -171,7 +171,7 @@ function classEnd(pattern: string, index: number): number {
  * The UTF-16 pattern of a valid `u`-flag `pattern` (flags `g`, `i`, `u`), or
  * the refusal of a construct the runtime engine cannot express.
  */
-export function unicodeUnitPattern(
+function unicodeUnitPattern(
     pattern: string,
     ignoreCase: boolean,
 ): { pattern: string } | { refusal: string } {

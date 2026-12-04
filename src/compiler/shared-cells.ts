@@ -62,8 +62,3 @@ export function emitSharedCell(
 export function sharedCellCpp(cell: string): string {
     return `(*${cell})`;
 }
-
-/** Rebind a per-iteration cell to a copy for the next iteration (CreatePerIterationEnvironment). */
-export function nextIterationCellCpp(cell: string): string {
-    return `${cell} = bbl::js::make_gc_cell(*${cell})`;
-}

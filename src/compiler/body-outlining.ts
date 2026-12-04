@@ -10,7 +10,7 @@ import {
     type NativeLocal,
 } from "./native-statements.js";
 
-export const outlinedBodyMinimumBytes = 24 * 1024;
+const outlinedBodyMinimumBytes = 24 * 1024;
 const segmentMaximumBytes = 16 * 1024;
 const segmentMinimumBytes = 256;
 const initializerMinimumBytes = 1024;

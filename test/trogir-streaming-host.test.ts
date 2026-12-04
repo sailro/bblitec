@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { compileSource } from "../src/compiler.js";
+import { compileIrSource } from "../src/ir/compile.js";
 import { hostPageCompileOptions, readHostPage } from "../src/host-page.js";
 import { getScene } from "../src/scene-registry.js";
 
@@ -15,9 +15,14 @@ test("Trogir's page compiles beside the ids its application reads", () => {
             .map((match) => match[1]!)
             .filter((id) => id !== "id"),
     );
-    const cpp = compileSource(
-        `import { createEngine } from "@babylonjs/lite";
-        await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);`,
+    const cpp = compileIrSource(
+        `import { createEngine, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const engine = await createEngine(document.getElementById("renderCanvas") as HTMLCanvasElement);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`,
         hostPageCompileOptions(page),
     ).cpp;
     for (const id of ids)
