@@ -2862,19 +2862,24 @@ class ProgramEmitter {
         )
             return `bbl::ir::engine_canvas(${this.hostEngineReference(facts.engineLocal, scope, node)})`;
         const name = this.localName(local);
+        // A read of a binding nothing reassigns keeps its value: an operand
+        // bound once holds it by reference (`evaluatedOnce`).
+        const read = (cpp: string): string => {
+            if (!local.reassigned) this.unchanging.add(cpp);
+            return cpp;
+        };
         if (this.globals.has(local))
             return this.statics.has(local)
                 ? name
-                : `${name}.ref(${stringLiteral(local.name)})`;
+                : read(`${name}.ref(${stringLiteral(local.name)})`);
         if (!scope.visible.has(local))
             refuse(
                 node,
                 `'${local.name}' is read outside the functions that declare or capture it.`,
             );
         if (this.celled(local))
-            return `${name}->ref(${stringLiteral(local.name)})`;
-        if (!local.reassigned) this.unchanging.add(name);
-        return name;
+            return read(`${name}->ref(${stringLiteral(local.name)})`);
+        return read(name);
     }
 
     private temporary(): string {
