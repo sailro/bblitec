@@ -3559,7 +3559,7 @@ main().catch(console.error);
     const lines = cpp.split("\n").map((line) => line.trim());
     for (const expected of [
         'bbl::handle_at(l1_engine.meshes, l3_sphere).name = std::string("ball");',
-        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = bbl::js::concat(std::string("ball"), bbl::js::NumberPart(l4_i));',
+        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = bbl::js::concat(std::string_view("ball"), bbl::js::NumberPart(l4_i));',
     ])
         assert.ok(
             lines.includes(expected),

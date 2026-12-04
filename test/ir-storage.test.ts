@@ -346,3 +346,43 @@ console.log(grid.at(1), points.length, shown);
     // A literal a library operation reads is a dynamic object.
     assert.notEqual(held("shown").kind, "struct");
 });
+
+test("holds a closure only called and handed on as its cells; others are boxed", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `function visit(n: number, at: (i: number) => number): number {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += at(i);
+    return total;
+}
+function either(f: (i: number) => number): number {
+    return f(1);
+}
+function factorial(n: number): number {
+    const step = (k: number): number => (k <= 1 ? 1 : k * step(k - 1));
+    return step(n);
+}
+const scale = 3;
+const at = (i: number) => i * scale;
+const shown = (i: number) => i + 1;
+console.log(visit(4, at), either(shown), either((i) => i), shown, factorial(3));
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const parameter = (name: string) =>
+        storage.representation(
+            ir.functions.find((fn) => fn.name === name)!.parameters.at(-1)!
+                .local,
+        ).kind;
+    // One closure, only called and handed on: its cells, called directly.
+    assert.equal(parameter("visit"), "closure");
+    const step = ir.functions
+        .find((fn) => fn.name === "factorial")!
+        .locals.find((local) => local.name === "step")!;
+    // A closure its own cell holds has no type of its own.
+    assert.notEqual(storage.representation(step).kind, "closure");
+    // Two closures reach one parameter, and one is read as a value.
+    assert.notEqual(parameter("either"), "closure");
+});

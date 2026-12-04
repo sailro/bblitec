@@ -15,6 +15,8 @@ import {
     admitsUndefined,
     presentMembers,
     undefinedOnly,
+    unionMembers,
+    valueKindOf,
 } from "../compiler/type-facts.js";
 import {
     engineOperation,
@@ -162,6 +164,7 @@ import {
     hasEffects,
     readsNoState,
     readsRunAccessor,
+    statelessFunction,
 } from "./effects.js";
 import {
     uiSetInnerRmlCpp,
@@ -284,6 +287,8 @@ function held(representation: Representation): Held {
             return `map:${held(representation.key)}|${held(representation.value)}`;
         case "typed-numbers":
             return `typed:${representation.type}`;
+        case "closure":
+            return `closure:${representation.function}`;
         default:
             return "value";
     }
@@ -335,13 +340,19 @@ function typedOf(kind: Held): string | undefined {
     return kind.startsWith("typed:") ? kind.slice(6) : undefined;
 }
 
-/** Whether a value is held natively: a struct reference, a typed array or map. */
+/** The function a native closure calls, by its index in the program: its cells are what it holds. */
+function closureOf(kind: Held): number | undefined {
+    return kind.startsWith("closure:") ? Number(kind.slice(8)) : undefined;
+}
+
+/** Whether a value is held natively: a struct reference, a typed array or map, a closure. */
 function nativeHeld(kind: Held): boolean {
     return (
         structOf(kind) !== undefined ||
         elementsOf(kind) !== undefined ||
         entriesOf(kind) !== undefined ||
-        typedOf(kind) !== undefined
+        typedOf(kind) !== undefined ||
+        closureOf(kind) !== undefined
     );
 }
 
@@ -688,9 +699,47 @@ function constantOf(
         : undefined;
 }
 
-/** Whether the expression reads nothing a write could change. */
 /**
- * The top-level constants (a constant initializer, nothing reassigns them)
+ * Whether a top-level initializer computes its value from constants and
+ * the plain globals `plain` alone, throwing nothing: arithmetic of numbers.
+ */
+function plainInitializer(
+    expression: IrExpression,
+    plain: ReadonlySet<IrLocal>,
+): boolean {
+    if (constantOf(expression) !== undefined) return true;
+    const number = (value: IrExpression) =>
+        unionMembers(value.type).every(
+            (member) => valueKindOf(member) === "number",
+        );
+    switch (expression.kind) {
+        case "view":
+            return plainInitializer(expression.value, plain);
+        case "local":
+            return plain.has(expression.local);
+        case "unary":
+            return (
+                ["-", "+", "~", "!"].includes(expression.operator) &&
+                number(expression.operand) &&
+                plainInitializer(expression.operand, plain)
+            );
+        case "binary":
+            return (
+                expression.operator !== "in" &&
+                expression.operator !== "instanceof" &&
+                number(expression.left) &&
+                number(expression.right) &&
+                plainInitializer(expression.left, plain) &&
+                plainInitializer(expression.right, plain)
+            );
+        default:
+            return false;
+    }
+}
+
+/**
+ * The top-level constants (an initializer of constants and earlier such
+ * constants, `plainInitializer`; nothing reassigns them)
  * no code reads before their declaration runs: the statements before it
  * read none of them, and run (call, construct, pass as a callback) only
  * functions that read none of them, each found statically; a call the
@@ -747,7 +796,7 @@ function initializedConstants(program: IrProgram): IrLocal[] {
                 return;
         }
     };
-    const result: IrLocal[] = [];
+    const result = new Set<IrLocal>();
     const walk = walker(
         (expression) => {
             if (expression.kind === "local") read.add(expression.local);
@@ -759,16 +808,16 @@ function initializedConstants(program: IrProgram): IrLocal[] {
         if (
             statement.kind === "declare" &&
             statement.initializer &&
-            constantOf(statement.initializer) !== undefined &&
+            plainInitializer(statement.initializer, result) &&
             !statement.local.reassigned &&
             !unknown &&
             !read.has(statement.local) &&
             ![...(readers.get(statement.local) ?? [])].some((fn) => ran.has(fn))
         )
-            result.push(statement.local);
+            result.add(statement.local);
         walk.block({ statements: [statement] });
     }
-    return result;
+    return [...result];
 }
 
 function isConstant(expression: IrExpression): boolean {
@@ -2888,6 +2937,13 @@ class ProgramEmitter {
             return `bbl::js::Map<${this.heldType(entries.key)}, ${this.heldType(entries.value)}>`;
         const typed = typedOf(kind);
         if (typed) return `bbl::js::TypedArray<${typed}>`;
+        const closure = closureOf(kind);
+        if (closure !== undefined)
+            return `std::tuple<${this.cellCaptures(
+                this.closureFunction(closure),
+            )
+                .map((local) => this.cellType(local))
+                .join(", ")}>`;
         return kind === "void"
             ? "void"
             : (unboxedTypes.get(kind) ?? "bbl::ir::Value");
@@ -3330,6 +3386,11 @@ class ProgramEmitter {
         return fn.captures.filter((local) => this.celled(local));
     }
 
+    /** The function a native closure calls, by its index in the program. */
+    private closureFunction(index: number): IrFunction {
+        return this.program.functions[index]!;
+    }
+
     private resultRepresentation(fn: IrFunction): Representation {
         const representation = this.storage.representation(fn);
         if (representation.kind !== "function")
@@ -3341,7 +3402,8 @@ class ProgramEmitter {
     }
 
     private parameterType(parameter: IrParameter): string {
-        if (this.referenceParameter(parameter)) return "const bbl::ir::Value&";
+        if (this.referenceParameter(parameter))
+            return `const ${this.heldType(this.localHeld(parameter.local))}&`;
         const type = parameter.rest
             ? "bbl::ir::Value"
             : this.heldType(this.localHeld(parameter.local));
@@ -3349,7 +3411,7 @@ class ProgramEmitter {
     }
 
     /**
-     * Whether a parameter takes its dynamic argument by reference: nothing
+     * Whether a parameter takes its dynamic or closure argument by reference: nothing
      * reassigns or captures it, and its function returns before its caller
      * goes on (no coroutine keeps it). A caller passes such a parameter a
      * copy of storage the call could change (`referenceArgument`).
@@ -3363,7 +3425,8 @@ class ProgramEmitter {
             !this.celled(local) &&
             !local.function.async &&
             !local.function.generator &&
-            this.localHeld(local) === "value"
+            (this.localHeld(local) === "value" ||
+                closureOf(this.localHeld(local)) !== undefined)
         );
     }
 
@@ -3371,10 +3434,14 @@ class ProgramEmitter {
      * An argument for a reference parameter: a read of a global or a cell,
      * which the call could store over, copied.
      */
-    private referenceArgument(operand: Operand, cpp: string): string {
+    private referenceArgument(
+        operand: Operand,
+        cpp: string,
+        kind: Held,
+    ): string {
         const local = operand.local;
         return local && (this.globals.has(local) || this.celled(local))
-            ? `bbl::ir::Value(${cpp})`
+            ? `${this.heldType(kind)}(${cpp})`
             : cpp;
     }
 
@@ -3396,9 +3463,11 @@ class ProgramEmitter {
      */
     private parameterList(fn: IrFunction): string {
         return [
-            ...this.cellCaptures(fn).map(
-                (local) =>
-                    `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
+            // A call's cells outlive it; a coroutine's are its own.
+            ...this.cellCaptures(fn).map((local) =>
+                fn.async
+                    ? `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`
+                    : `[[maybe_unused]] const ${this.cellType(local)}& ${this.localName(local)}`,
             ),
             ...(this.withSelf.has(fn)
                 ? [
@@ -3517,6 +3586,36 @@ class ProgramEmitter {
         return [...body, ...end];
     }
 
+    /**
+     * A stateless function of numbers that builds a string (a Map key
+     * spelled from coordinates) answers repeated arguments from its recent
+     * results (`bbl::js::RecentStrings`): a string is a value, so reuse is
+     * unobservable. Another function's body is `body`.
+     */
+    private recentStrings(fn: IrFunction, body: string[]): string[] {
+        const remembered =
+            held(this.resultRepresentation(fn)) === "string" &&
+            fn.parameters.length > 0 &&
+            fn.parameters.every(
+                (parameter) =>
+                    !parameter.rest &&
+                    !parameter.initializer &&
+                    !this.celled(parameter.local) &&
+                    this.localHeld(parameter.local) === "number",
+            ) &&
+            this.cellCaptures(fn).length === 0 &&
+            !this.withSelf.has(fn) &&
+            statelessFunction(fn);
+        if (!remembered) return body;
+        const memo = this.temporary();
+        return [
+            `static thread_local bbl::js::RecentStrings<${fn.parameters.length}> ${memo};`,
+            `return ${memo}.remember({${fn.parameters.map((parameter) => this.parameterName(parameter)).join(", ")}}, [&]() -> std::string {`,
+            ...indent(body),
+            "});",
+        ];
+    }
+
     private functionDefinition(fn: IrFunction): string[] {
         const result = held(this.resultRepresentation(fn));
         const scope = this.scopeOf(fn, result);
@@ -3524,7 +3623,7 @@ class ProgramEmitter {
         if (!fn.async)
             return [
                 `${this.functionHead(fn)} {`,
-                ...indent(this.functionBody(fn, scope)),
+                ...indent(this.recentStrings(fn, this.functionBody(fn, scope))),
                 "}",
                 "",
             ];
@@ -4972,8 +5071,18 @@ class ProgramEmitter {
                 return this.objectLiteral(expression, scope);
             case "array":
                 return this.arrayLiteral(expression, scope);
-            case "closure":
-                return this.closure(expression.function, scope, node);
+            case "closure": {
+                // A native closure is its cells.
+                const kind = held(this.storage.representation(expression));
+                if (closureOf(kind) === undefined)
+                    return this.closure(expression.function, scope, node);
+                if (this.withSelf.has(expression.function))
+                    return refuse(node, "A native closure reads no `this`.");
+                return {
+                    cpp: `${this.heldType(kind)}{${this.environment(expression.function, scope, node).join(", ")}}`,
+                    held: kind,
+                };
+            }
             case "unary": {
                 // `typeof context.createStereoPanner`: a method the
                 // platform declares on an engine object, a function.
@@ -5876,17 +5985,25 @@ class ProgramEmitter {
                             : this.stringOf({ cpp: value, held: kind }, node);
                     // A concatenation's operands join the one it is in, read
                     // where they are (not taken first by a temporary).
+                    // A string constant joins as a view, copying nothing first.
                     const partsOf = (
                         operand: Operand,
                         cpp: string,
-                    ): string[] =>
-                        operand.parts && cpp === operand.cpp
-                            ? [...operand.parts]
-                            : [part(cpp, operand.held)];
+                        side: IrExpression | undefined,
+                    ): string[] => {
+                        if (operand.parts && cpp === operand.cpp)
+                            return [...operand.parts];
+                        const constant = side && constantOf(side);
+                        return [
+                            typeof constant?.value === "string"
+                                ? `std::string_view(${stringLiteral(constant.value)})`
+                                : part(cpp, operand.held),
+                        ];
+                    };
                     return this.sequenced([left, right], ([l, r]) => {
                         const parts = [
-                            ...partsOf(left, l!),
-                            ...partsOf(right, r!),
+                            ...partsOf(left, l!, source?.left),
+                            ...partsOf(right, r!, source?.right),
                         ];
                         return {
                             cpp: `bbl::js::concat(${parts.join(", ")})`,
@@ -6509,12 +6626,18 @@ class ProgramEmitter {
         if (!this.recordReaders.has(struct))
             this.recordReaders.set(
                 struct,
+                // A switch over the index's integer: one jump.
                 [
                     `inline ${this.heldType(kind)} ${name}(const bbl::js::Ref<native_${struct}>& record, double index) {`,
+                    `    if (index >= 0.0 && index <= 999999999.0 && index == std::trunc(index)) {`,
+                    "        switch (static_cast<std::int32_t>(index)) {",
                     ...fields.map(
                         (field, slot) =>
-                            `    if (index == ${field.name}.0) return record->${nativeFieldName(field.name, slot)};`,
+                            `        case ${field.name}: return record->${nativeFieldName(field.name, slot)};`,
                     ),
+                    "        default: break;",
+                    "        }",
+                    "    }",
                     `    return ${this.heldType(kind)}{};`,
                     "}",
                 ].join("\n"),
@@ -6821,7 +6944,9 @@ class ProgramEmitter {
             const cpp = this.converted(spelled, kind, argument.value.node);
             operands.push({
                 ...spelled,
-                cpp: reference ? this.referenceArgument(spelled, cpp) : cpp,
+                cpp: reference
+                    ? this.referenceArgument(spelled, cpp, kind)
+                    : cpp,
                 held: kind,
             });
             return operands.length - 1;
@@ -7171,11 +7296,37 @@ class ProgramEmitter {
                         },
                         scope,
                     );
-                return this.valueCall(
-                    this.operand(callee.value, scope),
+                const target = this.operand(callee.value, scope);
+                const native = closureOf(target.held);
+                if (native === undefined)
+                    return this.valueCall(
+                        target,
+                        expression.arguments,
+                        scope,
+                        node,
+                    );
+                // A native closure: its function, called with its cells.
+                const fn = this.closureFunction(native);
+                const cells = this.cellCaptures(fn).length;
+                const { operands, spell } = this.callArguments(
+                    fn.parameters,
                     expression.arguments,
                     scope,
                     node,
+                );
+                return this.sequenced(
+                    [target, ...operands],
+                    ([environment, ...values]) => ({
+                        cpp: `${this.functionNames.get(fn)!}(${[
+                            ...Array.from(
+                                { length: cells },
+                                (_, index) =>
+                                    `std::get<${index}>(${environment!})`,
+                            ),
+                            ...spell(values),
+                        ].join(", ")})`,
+                        held: held(this.resultRepresentation(fn)),
+                    }),
                 );
             }
             case "intrinsic": {
@@ -8501,17 +8652,24 @@ class ProgramEmitter {
                 };
             }
         }
-        // A native typed array's fill: its elements, each stored.
+        // A native typed array's fill (its elements, each stored) and set
+        // (another's elements copied in, at an offset).
         if (receiver && typedOf(receiver.held)) {
-            if (!name.endsWith(".prototype.fill"))
+            if (name.endsWith(".prototype.fill"))
+                speller = (call, spelling) => ({
+                    cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
+                    held: call.receiver!.held,
+                });
+            else if (name.endsWith(".prototype.set"))
+                speller = (call, spelling) => ({
+                    cpp: `bbl::js::typed_array_set(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, call.receiver!.held)}, ${call.arguments[1] ? spelling.convert(call.arguments[1], "number") : "0.0"})`,
+                    held: "void",
+                });
+            else
                 return refuse(
                     node,
                     `${name} of a native typed array is not spelled yet.`,
                 );
-            speller = (call, spelling) => ({
-                cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
-                held: call.receiver!.held,
-            });
         }
         if (receiver && entriesOf(receiver.held)) {
             speller = NATIVE_MAP_INTRINSICS.get(name);

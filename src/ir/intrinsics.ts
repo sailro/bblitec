@@ -160,6 +160,8 @@ export type Held =
     | `array:${string}`
     /** A native map of the keys and values its suffix holds (`key|value`). */
     | `map:${string}`
+    /** A native closure: the cells of the function its suffix numbers. */
+    | `closure:${number}`
     /** A native typed array of the C++ elements its suffix names. */
     | `typed:${string}`;
 

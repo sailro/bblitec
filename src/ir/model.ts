@@ -760,6 +760,11 @@ export type IrRepresentation =
           readonly id: number;
           readonly element: IrRepresentation;
       }
+    /** A closure storage holds natively: the cells of the program's function at index `function`, called directly. */
+    | {
+          readonly kind: "closure";
+          readonly function: number;
+      }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";

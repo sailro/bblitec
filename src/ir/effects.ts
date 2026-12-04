@@ -188,7 +188,7 @@ function stateless(value: IrExpression, own?: IrFunction): boolean {
  * nothing. A function in the middle of its own question is not.
  */
 const statelessFunctions = new WeakMap<IrFunction, boolean>();
-function statelessFunction(fn: IrFunction): boolean {
+export function statelessFunction(fn: IrFunction): boolean {
     const answer = statelessFunctions.get(fn);
     if (answer !== undefined) return answer;
     statelessFunctions.set(fn, false);

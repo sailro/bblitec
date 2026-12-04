@@ -25,8 +25,10 @@ Rules:
 - A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed. An object literal,
   array, `Map`, typed array or class instance whose every use native code spells (its fields and elements, its
   class's methods, the array, map and typed-array operations it lowers, direct calls) is held natively: a struct, a
-  typed array or a typed map. Any other value is a dynamic value: an object is one allocation with a runtime shape
-  (its property names and slots); a property access goes through the shape, with an inline cache at its site.
+  typed array or a typed map. A closure only called and passed on, reading no `this`, is held as its captured cells
+  and called directly. Any other value is a dynamic value: an object is one allocation with a runtime shape (its
+  property names and slots); a property access goes through the shape, with an inline cache at its site.
+- A function of numbers that builds a string from them alone remembers its recent results.
 - Operands evaluate left to right; one a later operand may change is read into a temporary first.
 - Generation-known positions fold through `const` literals, settled conditionals, inlined helpers' arguments and module
   constants run at generation. A fold reaching the host, the clock, `Math.random` or the locale refuses.
