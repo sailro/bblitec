@@ -2726,20 +2726,40 @@ export function analyzeStorage(
         // point.
         // The arrays library operations create: native only where native
         // code spells the operation, over a native receiver.
-        // A typed array native code makes: of a length, or of a native
-        // number array's elements; another (a buffer's view) is dynamic.
+        // A typed array native code makes: of a length, of a native number
+        // array's elements, or a view of an ArrayBuffer at number offsets.
+        const arrayBuffer = (value: IrExpression): boolean =>
+            unionMembers(value.type).every(
+                (member) => member.getSymbol()?.getName() === "ArrayBuffer",
+            );
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 if (value.kind !== "new-intrinsic") return;
                 const site = typedSites.get(value.node);
                 if (!site) return;
                 const [source, ...rest] = value.arguments;
+                const view =
+                    source !== undefined &&
+                    !source.spread &&
+                    arrayBuffer(source.value) &&
+                    rest.length <= 2 &&
+                    rest.every(
+                        (argument) =>
+                            !argument.spread &&
+                            representationOf(
+                                checker,
+                                argument.value.type,
+                                bakedVideos,
+                            ).kind === "number",
+                    );
                 const supported =
-                    rest.length === 0 &&
-                    (!source ||
-                        (!source.spread &&
-                            (representation(source.value).kind === "number" ||
-                                holds(source.value).some(isArraySite))));
+                    view ||
+                    (rest.length === 0 &&
+                        (!source ||
+                            (!source.spread &&
+                                (representation(source.value).kind ===
+                                    "number" ||
+                                    holds(source.value).some(isArraySite)))));
                 if (!supported) escape(site);
             });
         const created: [ArraySite, IrExpression & { kind: "call" }][] = [];

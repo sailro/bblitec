@@ -6311,6 +6311,16 @@ class ProgramEmitter {
                 (a, b) =>
                     `(static_cast<void>(${a}), static_cast<void>(${b}), false)`,
             );
+        // A dynamic value against a boolean, a number or a string: its
+        // alternative compared, boxing neither.
+        const primitive = (held: Held) =>
+            held === "boolean" || held === "number" || held === "string";
+        if (primitive(left.held) || primitive(right.held))
+            return compare((a, b) =>
+                left.held === "value"
+                    ? `bbl::ir::strict_equals(${a}, ${b})`
+                    : `bbl::ir::strict_equals(${b}, ${a})`,
+            );
         return compare(
             (a, b) =>
                 `(${this.boxed({ cpp: a, held: left.held }, node)} == ${this.boxed({ cpp: b, held: right.held }, node)})`,

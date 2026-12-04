@@ -294,16 +294,15 @@ inline const Class abort_controller_class{"AbortController",
  * the view's end.
  */
 template <DataViewLane Lane>
-[[nodiscard]] double data_view_get(const Value& view, const Value& offset, const Value& little) {
+[[nodiscard]] double data_view_get(const Value& view, double offset, bool endian) {
     const auto& data = detail::host_of<DataViewState>(view, "DataView.prototype.get").view;
     constexpr std::size_t width = Lane == DataViewLane::uint8 || Lane == DataViewLane::int8     ? 1
                                   : Lane == DataViewLane::uint16 || Lane == DataViewLane::int16 ? 2
                                   : Lane == DataViewLane::float64                               ? 8
                                                                                                 : 4;
-    const auto index = js::to_index(to_number(offset));
+    const auto index = js::to_index(offset);
     if (!index || *index > data.byte_length() || width > data.byte_length() - *index)
         throw js::NamedError("RangeError", "Offset is outside the bounds of the DataView");
-    const bool endian = truthy(little);
     if constexpr (Lane == DataViewLane::uint8)
         return data.get_uint8(*index);
     else if constexpr (Lane == DataViewLane::int8)
@@ -320,6 +319,12 @@ template <DataViewLane Lane>
         return data.get_float32(*index, endian);
     else
         return data.get_float64(*index, endian);
+}
+
+/** The same with dynamic arguments: the offset ToNumber, the endianness its truthiness. */
+template <DataViewLane Lane>
+[[nodiscard]] double data_view_get(const Value& view, const Value& offset, const Value& little) {
+    return data_view_get<Lane>(view, to_number(offset), truthy(little));
 }
 
 /**

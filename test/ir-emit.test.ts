@@ -1425,7 +1425,7 @@ try {
     );
 });
 
-test("indexes a string through its code units, appends to a string in place, calls native closures directly and remembers key strings, as Node does", (t) => {
+test("indexes a string through its code units, appends to a string in place, views buffers natively, calls native closures directly and remembers key strings, as Node does", (t) => {
     const source = `
 function count(text: string, mark: string): number {
     let found = 0;
@@ -1439,6 +1439,12 @@ function letters(n: number): string {
         s += i;
     }
     return s;
+}
+function sum(buffer: ArrayBuffer, offset: number, length: number): number {
+    const bytes = new Uint8Array(buffer, offset, length);
+    let total = new DataView(buffer).getUint16(0, true);
+    for (let i = 0; i < bytes.length; i++) total += bytes[i]!;
+    return total;
 }
 function key(x: number, z: number): string {
     return \`\${x},\${z}\`;
@@ -1461,14 +1467,21 @@ function grow(): number {
     return bigger[1]! * 10 + bigger[2]!;
 }
 console.log(count("{a}{b}{é}", "{"), count("x".repeat(100) + "é{", "{"));
-console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3));
+console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3), sum(new Uint8Array([1, 2, 3, 4, 5, 6]).buffer, 2, 3));
 `;
-    const { cpp } = compileIrSource(source, { fileName: "string-index.ts" });
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "string-index.ts",
+    });
     assert.match(cpp, /bbl::js::StringIndex \w+_units\(/);
     assert.match(cpp, /bbl::js::RecentStrings<2>/);
     assert.match(cpp, /std::tuple</);
     assert.match(cpp, /bbl::js::typed_array_set\(/);
     assert.match(cpp, /bbl::js::concat_append\(/);
+    assert.match(cpp, /bbl::ir::native_typed_view<std::uint8_t>\(/);
+    assert.match(
+        cpp,
+        /bbl::ir::data_view_get<bbl::ir::DataViewLane::uint16>\([^;]*, 0\.0, true\)/,
+    );
     const expected = nodeRun(source);
     assert.equal(expected.uncaught, undefined);
     return t.test(
@@ -1477,7 +1490,11 @@ console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3));
         () => {
             runGeneratedProgram(native!, "ir-emit/string-index", cpp, {
                 expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
+                // The HostObject slot its DataView reaches (platform:web-objects).
+                flags: [
+                    ...OBSERVE_CONSOLE_FLAGS,
+                    ...irRuntimeMacroFlags(manifest.features),
+                ],
             });
         },
     );

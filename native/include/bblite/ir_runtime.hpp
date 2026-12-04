@@ -1108,6 +1108,20 @@ template <typename T, typename Convert>
     return value.is<Undefined>() || value.is<Null>() || value.is<Hole>();
 }
 
+/** `value === other` for a primitive `other`: the value's alternative compared, unboxed. */
+[[nodiscard]] inline bool strict_equals(const Value& value, bool other) {
+    const auto* held = value.get_if<bool>();
+    return held && *held == other;
+}
+[[nodiscard]] inline bool strict_equals(const Value& value, double other) {
+    const auto* held = value.get_if<double>();
+    return held && *held == other;
+}
+[[nodiscard]] inline bool strict_equals(const Value& value, std::string_view other) {
+    const auto* held = value.get_if<std::string>();
+    return held && *held == other;
+}
+
 /** `typeof`. */
 [[nodiscard]] inline std::string type_of(const Value& value) {
     if (value.is<Null>() || value.is<ObjectRef>() || value.is<Array<Value>>())
@@ -3702,6 +3716,13 @@ template <typename T>
     for (std::size_t index = 0; index < values.size(); ++index)
         js::typed_array_write(numbers, static_cast<double>(index), values[index]);
     return numbers;
+}
+
+/** `new Uint8Array(buffer, offset, length)` held natively: a view sharing the buffer's bytes. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_view(const Value& buffer, double offset,
+                                                  std::optional<double> length = std::nullopt) {
+    return js::TypedArray<T>(array_buffer_of(buffer, "A typed array view"), offset, length);
 }
 
 /** `values.fill(value)` of a native typed array: the array. */

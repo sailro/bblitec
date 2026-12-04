@@ -585,15 +585,23 @@ export function nativeArrayConstruction(
         };
     const typed = typedArrayElement(name);
     if (typed && result.startsWith("typed:"))
-        // A typed array of a length, or of a native number array's elements.
+        // A typed array of a length, of a native number array's elements,
+        // or a view of an ArrayBuffer (a dynamic value) at an offset.
         return (call, spelling) => {
-            const [source] = plainArguments(call, spelling, 0, 1);
+            const [source, offset, length] = plainArguments(
+                call,
+                spelling,
+                0,
+                3,
+            );
             return {
                 cpp: !source
                     ? `${type}()`
                     : source.held === "array:number"
                       ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
-                      : `bbl::ir::native_typed_of_length<${typed}>(${spelling.convert(source, "number")})`,
+                      : source.held === "value"
+                        ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
+                        : `bbl::ir::native_typed_of_length<${typed}>(${spelling.convert(source, "number")})`,
                 held: result,
             };
         };
@@ -3475,8 +3483,15 @@ function webDataRows(): [string, Speller][] {
             `DataView.prototype.get${method}`,
             (call, spelling) => {
                 const [offset, little] = plainArguments(call, spelling, 1, 2);
+                // A number offset and a boolean or absent endianness pass
+                // unboxed.
+                const unboxed =
+                    offset!.held === "number" &&
+                    (!little || little.held === "boolean");
                 return {
-                    cpp: `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
+                    cpp: unboxed
+                        ? `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${offset!.cpp}, ${little?.cpp ?? "false"})`
+                        : `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
                     held: "number",
                 };
             },
