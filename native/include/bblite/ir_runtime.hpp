@@ -3724,6 +3724,21 @@ template <typename T>
     return numbers;
 }
 
+/** `new Float32Array(values)` of a native typed array, held natively: its elements converted. */
+template <typename T, typename S>
+[[nodiscard]] js::TypedArray<T> native_typed_from(const js::TypedArray<S>& values) {
+    js::TypedArray<T> numbers(values.size());
+    for (std::size_t index = 0; index < values.size(); ++index)
+        js::typed_array_write(numbers, static_cast<double>(index),
+                              static_cast<double>(values.load(index)));
+    return numbers;
+}
+
+/** The same held dynamically: a typed array object of the native elements. */
+template <typename T, typename Values> [[nodiscard]] Value typed_value_from(const Values& values) {
+    return detail::make_typed_object(detail::TypedClass<T>::table, native_typed_from<T>(values));
+}
+
 /** `new Uint8Array(buffer, offset, length)` held natively: a view sharing the buffer's bytes. */
 template <typename T>
 [[nodiscard]] js::TypedArray<T> native_typed_view(const Value& buffer, double offset,

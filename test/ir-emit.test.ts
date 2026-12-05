@@ -1446,6 +1446,10 @@ function sum(buffer: ArrayBuffer, offset: number, length: number): number {
     for (let i = 0; i < bytes.length; i++) total += bytes[i]!;
     return total;
 }
+function floats(values: number[]): number {
+    const typed = new Float32Array(values);
+    return typed[1]!;
+}
 function key(x: number, z: number): string {
     return \`\${x},\${z}\`;
 }
@@ -1468,6 +1472,8 @@ function grow(): number {
 }
 console.log(count("{a}{b}{é}", "{"), count("x".repeat(100) + "é{", "{"));
 console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3), sum(new Uint8Array([1, 2, 3, 4, 5, 6]).buffer, 2, 3));
+const shared: number[] = [1, 2.5, 3];
+console.log(JSON.stringify(shared), floats(shared));
 `;
     const { cpp, manifest } = compileIrSource(source, {
         fileName: "string-index.ts",

@@ -569,6 +569,23 @@ function identifierOf(method: string): string {
  * A construction storage holds as the native array `result`, of C++
  * `type` (`new Array(n)`: its holes none); undefined for another.
  */
+/**
+ * `new Float32Array(source)` held dynamically of a native number array or
+ * typed array: a dynamic typed array of its elements; undefined for
+ * another construction.
+ */
+export function dynamicTypedConstruction(name: string): Speller | undefined {
+    const typed = typedArrayElement(name);
+    if (!typed) return undefined;
+    return (call, spelling) => {
+        const [source] = plainArguments(call, spelling, 1, 1);
+        return {
+            cpp: `bbl::ir::typed_value_from<${typed}>(${source!.cpp})`,
+            held: "value",
+        };
+    };
+}
+
 export function nativeArrayConstruction(
     name: string,
     result: Held,
@@ -597,7 +614,8 @@ export function nativeArrayConstruction(
             return {
                 cpp: !source
                     ? `${type}()`
-                    : source.held === "array:number"
+                    : source.held === "array:number" ||
+                        source.held.startsWith("typed:")
                       ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
                       : source.held === "value"
                         ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`

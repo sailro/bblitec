@@ -61,6 +61,7 @@ import {
     IR_INTRINSICS,
     NATIVE_ARRAY_INTRINSICS,
     NATIVE_MAP_INTRINSICS,
+    dynamicTypedConstruction,
     nativeArrayConstruction,
     IR_WEB_COMPRESSION_CLASSES,
     IR_WEB_DATA_CLASSES,
@@ -8812,6 +8813,18 @@ class ProgramEmitter {
                     `${name} as a native array is not spelled yet.`,
                 );
         }
+        // A dynamic typed array of a native array's or typed array's elements.
+        const [source] = args;
+        if (
+            !receiver &&
+            result === "value" &&
+            args.length === 1 &&
+            source &&
+            !source.spread &&
+            (elementsOf(held(this.storage.representation(source.value))) ||
+                typedOf(held(this.storage.representation(source.value))))
+        )
+            speller = dynamicTypedConstruction(name) ?? speller;
         if (receiver && elementsOf(receiver.held)) {
             speller = NATIVE_ARRAY_INTRINSICS.get(name);
             if (!speller)
@@ -8866,6 +8879,16 @@ class ProgramEmitter {
             if (name.endsWith(".prototype.fill"))
                 speller = (call, spelling) => ({
                     cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
+                    held: call.receiver!.held,
+                });
+            else if (
+                name.endsWith(".prototype.slice") ||
+                name.endsWith(".prototype.subarray")
+            )
+                // A range: a copy (slice) or a view (subarray), its bounds
+                // relative, absent ones the whole array.
+                speller = (call, spelling) => ({
+                    cpp: `bbl::js::typed_array_${name.endsWith(".prototype.slice") ? "slice" : "subarray"}(${call.receiver!.cpp}, ${call.arguments[0] ? spelling.convert(call.arguments[0], "number") : "0.0"}, ${call.arguments[1] ? spelling.convert(call.arguments[1], "number") : "std::numeric_limits<double>::infinity()"})`,
                     held: call.receiver!.held,
                 });
             else if (name.endsWith(".prototype.set"))

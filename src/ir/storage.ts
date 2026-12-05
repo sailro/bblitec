@@ -941,6 +941,14 @@ export function analyzeStorage(
             flow(self, result);
             return;
         }
+        // A typed array's slice (a copy) and subarray (a view) are typed
+        // arrays of its elements.
+        const typedRange = /^(\w+)\.prototype\.(?:slice|subarray)$/.exec(name);
+        const rangeElement = typedRange && typedArrayElement(typedRange[1]!);
+        if (self && rangeElement) {
+            add(result, typedSite(at.node, rangeElement));
+            return;
+        }
         switch (name) {
             case "Array.prototype.push":
             case "Array.prototype.unshift":
@@ -2068,6 +2076,31 @@ export function analyzeStorage(
             const operation =
                 name === undefined ? undefined : engineOperation(name);
             if (!operation) return;
+            // An absorbed parameter (the engine reach spells it) takes the
+            // typed array its pinned signature names (an optional one too),
+            // given one that is present.
+            const signature = ts.isCallExpression(call.node)
+                ? checker.getResolvedSignature(call.node)
+                : undefined;
+            const absent = (type: ts.Type) =>
+                (type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !==
+                0;
+            const signed = (
+                index: number,
+                argument: IrExpression,
+            ): string | undefined => {
+                const symbol = signature?.parameters[index];
+                const type =
+                    symbol &&
+                    checker.getTypeOfSymbolAtLocation(symbol, call.node);
+                const named = type
+                    ? unionMembers(type).filter((member) => !absent(member))
+                    : [];
+                return named.length === 1 &&
+                    !unionMembers(argument.type).some(absent)
+                    ? typedArrayElement(named[0]!.getSymbol()?.getName() ?? "")
+                    : undefined;
+            };
             call.arguments.forEach((argument, index) => {
                 const parameter = operation.parameters[index];
                 const element =
@@ -2075,7 +2108,9 @@ export function analyzeStorage(
                         ? TYPED_ARRAY_ELEMENTS[parameter.element].cpp
                         : parameter?.kind === "pixels"
                           ? "std::uint8_t"
-                          : undefined;
+                          : parameter?.kind === "absorbed"
+                            ? signed(index, argument.value)
+                            : undefined;
                 if (element && !argument.spread)
                     use(
                         argument.value,
@@ -2300,6 +2335,30 @@ export function analyzeStorage(
                                 ]);
                             } else if (
                                 value.callee.kind === "intrinsic" &&
+                                (typedMethod(value.callee, "slice") ||
+                                    typedMethod(value.callee, "subarray"))
+                            ) {
+                                // A typed array's range, of number bounds:
+                                // native with its typed array, or dynamic.
+                                if (
+                                    value.arguments.length <= 2 &&
+                                    value.arguments.every(
+                                        (argument) =>
+                                            !argument.spread &&
+                                            representationOf(
+                                                checker,
+                                                argument.value.type,
+                                                bakedVideos,
+                                            ).kind === "number",
+                                    )
+                                )
+                                    use(value.callee.receiver, isTypedSite);
+                                typedCopies.push([
+                                    value.callee.receiver!,
+                                    value,
+                                ]);
+                            } else if (
+                                value.callee.kind === "intrinsic" &&
                                 mapMethodCall(value) &&
                                 NATIVE_MAP_METHODS.has(
                                     mapMethodCall(value)!.name,
@@ -2355,14 +2414,20 @@ export function analyzeStorage(
                             }
                             engineTypedArguments(value);
                             return;
-                        // A typed array copies a native number array's elements.
+                        // A typed array copies a native number array's or
+                        // typed array's elements.
                         case "new-intrinsic":
                             if (
                                 typedArrayElement(value.name) &&
                                 value.arguments.length === 1 &&
                                 !value.arguments[0]!.spread
                             )
-                                use(value.arguments[0]!.value, array);
+                                use(
+                                    value.arguments[0]!.value,
+                                    (native) =>
+                                        isArraySite(native) ||
+                                        isTypedSite(native),
+                                );
                             return;
                         case "new":
                             if (
@@ -2728,6 +2793,9 @@ export function analyzeStorage(
         // code spells the operation, over a native receiver.
         // A typed array native code makes: of a length, of a native number
         // array's elements, or a view of an ArrayBuffer at number offsets.
+        // A typed array copying an array's or typed array's elements: native
+        // only while its source is.
+        const copiedFrom: [TypedSite, IrExpression][] = [];
         const arrayBuffer = (value: IrExpression): boolean =>
             unionMembers(value.type).every(
                 (member) => member.getSymbol()?.getName() === "ArrayBuffer",
@@ -2759,8 +2827,14 @@ export function analyzeStorage(
                             (!source.spread &&
                                 (representation(source.value).kind ===
                                     "number" ||
-                                    holds(source.value).some(isArraySite)))));
+                                    holds(source.value).some(
+                                        (held) =>
+                                            isArraySite(held) ||
+                                            isTypedSite(held),
+                                    )))));
                 if (!supported) escape(site);
+                else if (!view && source && holds(source.value).length > 0)
+                    copiedFrom.push([site, source.value]);
             });
         const created: [ArraySite, IrExpression & { kind: "call" }][] = [];
         const callbackCalls: [IrExpression & { kind: "call" }, IrFunction][] =
@@ -2853,6 +2927,13 @@ export function analyzeStorage(
             for (const cls of nativeClasses)
                 if (escaped.has(find(cls.layout)))
                     classMembers(cls).forEach(calledDynamically);
+            for (const [site, source] of copiedFrom)
+                if (
+                    holds(source).some(
+                        (each) => !isCandidate(each) || escaped.has(find(each)),
+                    )
+                )
+                    escape(site);
             for (const [target, source] of typedCopies) {
                 const copied = [...holds(target), ...holds(source)];
                 if (
