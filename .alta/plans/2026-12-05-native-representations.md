@@ -19,11 +19,15 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 ## Steps
 
 - [x] 0. Escape report: a storage diagnostic naming, for each allocation held dynamically, the rule and the source site that decided it; documented in `docs/debugging.md`.
-- [ ] 1. Optional values: `T | undefined` and `T | null` for every native kind (numbers, strings, booleans, arrays, maps, typed arrays, closures; structs have it), optional chaining reads and calls on them.
+- [x] 1. Optional values: `T | undefined` and `T | null` for every native kind (numbers, strings, booleans, arrays, maps, typed arrays, closures; structs have it), optional chaining reads and calls on them.
     - [x] Numbers, strings, booleans and BigInts absent as one of `undefined` or `null` (`std::optional`); both stay dynamic.
     - [x] Arrays, maps, typed arrays, closures, optional chaining on them; a field's first undefined value the constructor stores over is no store.
     - [x] Struct fields of every native kind (engine handles, optional primitives); literals of different keys as one struct.
+    - [x] Struct places admitting both null and undefined as optional references; default parameter literals; struct fields at typed keys.
+    - [ ] Arrays of engine objects (the engine takes such lists whole).
 - [ ] 2. Tuples: fixed-length arrays (`[x, y, z]`) as native tuples, their spreads into array literals and calls.
+    - [x] Tuple literals read and written at constant indices as native structs; native array spreads into literals and `push`.
+    - [ ] Tuple spreads (`[...color]`, `f(...v)`), tuples holding objects.
 - [ ] 3. String-keyed records: `Record<string, T>` and index signatures read and written by key as a native dictionary.
 - [ ] 4. Sets: `Set<T>` of primitives and native values.
 - [ ] 5. Tagged unions: unions of primitives and of native kinds held as a native variant.
@@ -35,22 +39,22 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 
 Baseline at `8a9972a7f` (IR functions holding a dynamic operation / all IR functions; `bbl::ir::Value` uses; legacy: none):
 
-| Demo              | Functions | Values |
-| ----------------- | --------- | ------ |
-| minecraft         | 183/234   | 1016   |
-| break-meshes      | 15/25     | 134    |
-| quake             | 225/237   | 1958   |
-| doom              | 192/209   | 1475   |
-| sandblox          | 350/357   | 2727   |
-| platformer        | 169/193   | 2839   |
-| tetris            | 91/96     | 777    |
-| freeciv           | 171/191   | 1866   |
-| navcat            | 169/189   | 1623   |
-| playroom          | 200/212   | 1871   |
-| antigravity-racer | 242/248   | 2909   |
-| racer             | 125/144   | 928    |
-| torus-states      | 3/5       | 33     |
-| calculator        | 19/20     | 160    |
-| mesh-lod          | 72/80     | 807    |
+| Demo              | Functions | Values | Functions at `e0a69bdb9` | Values at `e0a69bdb9` |
+| ----------------- | --------- | ------ | ------------------------ | --------------------- |
+| minecraft         | 183/234   | 1016   | 169/234                  | 844                   |
+| break-meshes      | 15/25     | 134    | 15/25                    | 125                   |
+| quake             | 225/237   | 1958   | 224/237                  | 1855                  |
+| doom              | 192/209   | 1475   | 158/209                  | 793                   |
+| sandblox          | 350/357   | 2727   | 347/357                  | 2624                  |
+| platformer        | 169/193   | 2839   | 163/193                  | 2328                  |
+| tetris            | 91/96     | 777    | 90/96                    | 735                   |
+| freeciv           | 171/191   | 1866   | 167/191                  | 1664                  |
+| navcat            | 169/189   | 1623   | 168/189                  | 1474                  |
+| playroom          | 200/212   | 1871   | 194/212                  | 1719                  |
+| antigravity-racer | 242/248   | 2909   | 240/248                  | 2862                  |
+| racer             | 125/144   | 928    | 125/144                  | 902                   |
+| torus-states      | 3/5       | 33     | 2/5                      | 13                    |
+| calculator        | 19/20     | 160    | 19/20                    | 153                   |
+| mesh-lod          | 72/80     | 807    | 72/80                    | 773                   |
 
-Startup (ms, 2 frames, best of 3, same run): minecraft 2101 / legacy 2074, break-meshes 2026 / 1879, quake 1493 / 1329, doom 911 / 780.
+Startup (ms, 2 frames, same run): baseline best of 3, minecraft 2101 / legacy 2074, break-meshes 2026 / 1879, quake 1493 / 1329, doom 911 / 780; at `fa2fdb6d9` best of 5, minecraft 2047 / 2156, break-meshes 2142 / 1934, quake 1561 / 1407, doom 931 / 824 (CPU time near legacy; the gaps are waits).
