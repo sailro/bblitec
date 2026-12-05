@@ -1680,12 +1680,41 @@ const shapes: Shape[] = [{ kind: "circle", radius: 2 }, { kind: "square", side: 
 let sum = 0;
 for (const shape of shapes) sum += area(shape);
 console.log(sum);
+interface Side {
+    upper: string;
+    lower: string;
+    middle: string;
+}
+const sides: Side[] = [{ upper: "A", lower: "B", middle: "C" }];
+for (const side of sides) {
+    for (const slot of ["upper", "middle", "lower"] as const) if (side[slot] === "B") side[slot] = "Z";
+    console.log(side.upper, side.middle, side.lower);
+}
+const DELTAS: Record<"left" | "right", number[]> = { left: [-1, 0], right: [1, 2] };
+function step(dir: "left" | "right"): number {
+    const delta = DELTAS[dir];
+    return delta[0]! * 10 + delta[1]!;
+}
+console.log(step("left"), step("right"));
+const numbers = [5, 1, 4, 1, 3];
+const sorted = numbers.slice().sort((a, b) => a - b);
+console.log(sorted.join(","), numbers.join(","), sorted.length);
+const byName = [
+    { name: "b", n: 1 },
+    { name: "a", n: 2 },
+    { name: "b", n: 0 },
+].sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
+console.log(byName.map((each) => each.name + each.n).join(","));
 `;
     const { cpp } = compileIrSource(source, {
         fileName: "literal-union.ts",
     });
     assert.match(cpp, /std::optional<std::string> f\d+_key\{\};/);
     assert.match(cpp, /std::optional<double> f\d+_radius\{\};/);
+    // A native array sorted in place by a comparator, stably.
+    assert.match(cpp, /bbl::ir::native_sort\(/);
+    // A struct read and written at a key its type names fields of.
+    assert.match(cpp, /if \(\w+ == "upper"\) return \w+->f\d+_upper;/);
     assert.doesNotMatch(cpp, /make_object/);
     const expected = nodeRun(source);
     assert.equal(expected.uncaught, undefined);

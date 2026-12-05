@@ -6987,15 +6987,16 @@ void main();
 `,
         { fileName: "property-group-record.ts" },
     );
-    // Each read unboxes the group record its field holds.
+    // The record is a native struct of groups: a read by name is its
+    // field; one at a key its type names, the field the key names.
     assert.doesNotMatch(cpp, /AnimationGroupHandle/);
     assert.match(
         cpp,
-        /bbl::PropertyAnimationGroup \w+ = bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::element\(/,
+        /bbl::PropertyAnimationGroup \w+ = \[&\]\(\) -> bbl::PropertyAnimationGroup \{ const std::string key = self->f\d+_current; if \(key == "rest"\) return bbl::ir::present_optional\(self->f\d+_groups->f\d+_rest, /,
     );
     assert.match(
         cpp,
-        /bbl::stop_animation\(bbl::ir::unbox_engine<bbl::PropertyAnimationGroup>\(bbl::ir::(?:get|field)\(/,
+        /bbl::stop_animation\(bbl::ir::present_optional\(self->f\d+_groups->f\d+_walk, /,
     );
     assert.match(cpp, /\w+->loop\b/);
     assert.match(cpp, /\w+->current_time = 0(?:\.0)?;/);

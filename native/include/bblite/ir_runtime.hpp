@@ -2661,6 +2661,37 @@ template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values
     }
     return kept;
 }
+/**
+ * `values.sort(compare)` of a native array: a stable merge sort of its
+ * elements, written back in place, `compare(a, b) < 0` ordering `a` first
+ * (NaN as 0); an inconsistent comparator orders them somehow, as in
+ * JavaScript, never out of range.
+ */
+template <typename T, typename F> js::Array<T> native_sort(js::Array<T> values, F&& compare) {
+    std::vector<T> items(values.begin(), values.end());
+    std::vector<T> merged(items.size());
+    for (std::size_t width = 1; width < items.size(); width *= 2) {
+        for (std::size_t low = 0; low < items.size(); low += 2 * width) {
+            const std::size_t middle = std::min(low + width, items.size());
+            const std::size_t high = std::min(low + 2 * width, items.size());
+            std::size_t left = low;
+            std::size_t right = middle;
+            std::size_t out = low;
+            while (left < middle && right < high)
+                merged[out++] =
+                    compare(items[right], items[left]) < 0 ? items[right++] : items[left++];
+            while (left < middle)
+                merged[out++] = items[left++];
+            while (right < high)
+                merged[out++] = items[right++];
+        }
+        items.swap(merged);
+    }
+    for (std::size_t index = 0; index < items.size() && index < values.size(); ++index)
+        values[index] = std::move(items[index]);
+    return values;
+}
+
 template <typename T, typename F> auto native_map(js::Array<T> values, F&& callback) {
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>> mapped;
     const auto size = values.size();

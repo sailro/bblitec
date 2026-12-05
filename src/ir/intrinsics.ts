@@ -479,6 +479,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             ["find", undefined],
             ["filter", undefined],
             ["map", undefined],
+            ["sort", undefined],
         ] as const
     ).map(([method, result]): [string, Speller] => [
         `Array.prototype.${method}`,
@@ -491,8 +492,12 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                 spelling.refuse(
                     "find over native primitives is not spelled yet.",
                 );
+            const cpp = `bbl::ir::native_${identifierOf(method)}(${call.receiver!.cpp}, ${callback!.cpp})`;
+            // A map held dynamically: an array of the values it returns.
+            if (method === "map" && call.result === "value")
+                return { cpp: `bbl::ir::Value(${cpp})`, held: "value" };
             return {
-                cpp: `bbl::ir::native_${identifierOf(method)}(${call.receiver!.cpp}, ${callback!.cpp})`,
+                cpp,
                 held:
                     result ??
                     (method === "map"

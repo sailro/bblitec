@@ -5,6 +5,7 @@ import {
     inheritsFrom,
     callSignatures,
     presentMembers,
+    stringLiteralValues,
     unionMembers,
     valueKindOf,
 } from "../compiler/type-facts.js";
@@ -163,6 +164,7 @@ const NATIVE_ARRAY_METHODS: ReadonlyMap<string, number | undefined> = new Map([
     ["Array.prototype.findIndex", 0],
     ["Array.prototype.filter", 0],
     ["Array.prototype.map", 0],
+    ["Array.prototype.sort", 0],
 ]);
 
 /** The `Map.prototype` methods native code spells over a native map. */
@@ -463,10 +465,14 @@ export function analyzeStorage(
      * library call that defines properties. Their reads go through the
      * object's shape (`IrStorage.field`).
      */
-    const reshaped = new Set<IrLayout>();
-    const reshapes = (on: FlowNode): void =>
+    // Each reshaped layout, and what first reshaped it (`IrStorage.report`).
+    const reshaped = new Map<IrLayout, string>();
+    const reshape = (layout: IrLayout, why: string): void => {
+        if (!reshaped.has(layout)) reshaped.set(layout, why);
+    };
+    const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
-            if (isLayout(allocation)) reshaped.add(allocation);
+            if (isLayout(allocation)) reshape(allocation, why);
         });
     const add = (into: FlowNode, value: Allocation): void => {
         if (into.values.has(value)) return;
@@ -590,7 +596,10 @@ export function analyzeStorage(
                             ) &&
                             !classAccessor(allocation, target.name)
                         )
-                            reshaped.add(allocation);
+                            reshape(
+                                allocation,
+                                `a store of its absent property ${target.name} at ${site(target.object.node)}`,
+                            );
                     }
                 });
                 return into;
@@ -616,7 +625,20 @@ export function analyzeStorage(
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
-                    if (isLayout(allocation)) reshaped.add(allocation);
+                    if (!isLayout(allocation)) return;
+                    // A key its type names fields of stores into them.
+                    const names = keyedFields(target.index, allocation);
+                    if (names)
+                        for (const name of names) {
+                            const slot = field(allocation, name);
+                            flow(into, slot);
+                            flow(slot, into);
+                        }
+                    else
+                        reshape(
+                            allocation,
+                            `a store at a run-time key at ${site(target.object.node)}`,
+                        );
                 });
                 return into;
             }
@@ -731,7 +753,10 @@ export function analyzeStorage(
             case "object-members":
                 add(result, value.layout);
                 if (value.members.some((member) => member.kind !== "field"))
-                    reshaped.add(value.layout);
+                    reshape(
+                        value.layout,
+                        "a spread, computed or accessor member",
+                    );
                 for (const member of value.members) {
                     if (member.kind === "spread") {
                         copyFields(
@@ -771,7 +796,10 @@ export function analyzeStorage(
                 break;
             case "delete":
                 place(value.target, fn, undefined);
-                reshapes(node(value.target.object));
+                reshapes(
+                    node(value.target.object),
+                    `a delete at ${site(value.node)}`,
+                );
                 break;
             case "optional-chain":
                 flow(expression(value.value, fn), result);
@@ -821,7 +849,7 @@ export function analyzeStorage(
                 break;
             case "object-rest":
                 add(result, value.layout);
-                reshaped.add(value.layout);
+                reshape(value.layout, "an object rest");
                 copyFields(
                     expression(value.value, fn),
                     value.layout,
@@ -966,7 +994,7 @@ export function analyzeStorage(
             case "intrinsic":
                 intrinsic(target.name, target.receiver, args, result, at, fn);
                 if (PROPERTY_DEFINING_INTRINSICS.has(target.name) && args[0])
-                    reshapes(args[0]);
+                    reshapes(args[0], `${target.name} at ${site(at.node)}`);
                 return;
         }
     }
@@ -1109,19 +1137,22 @@ export function analyzeStorage(
             case "Array.prototype.findIndex":
                 elements((element) => callback(0, [element], new FlowNode()));
                 return;
+            // `array.sort(compare)` sorts in place and returns the array.
+            case "Array.prototype.sort":
+                elements((element) =>
+                    callback(0, [element, element], new FlowNode()),
+                );
+                if (self) flow(self, result);
+                return;
             case "Array.prototype.filter":
             case "Array.prototype.slice":
             case "Array.prototype.concat":
-            case "Array.prototype.reverse":
-            case "Array.prototype.sort": {
+            case "Array.prototype.reverse": {
                 const site = arraySite(at.node);
                 add(result, site);
                 elements((element) => {
                     flow(element, site.element);
-                    if (
-                        name === "Array.prototype.filter" ||
-                        name === "Array.prototype.sort"
-                    )
+                    if (name === "Array.prototype.filter")
                         callback(0, [element, element], new FlowNode());
                 });
                 if (name === "Array.prototype.concat")
@@ -1626,7 +1657,12 @@ export function analyzeStorage(
             // holds no number, whatever the type it is given.
             case "constant":
                 return value.value === null || value.value === undefined;
+            // A native struct's field a key its type names is present.
             case "element":
+                return !(
+                    representation(value.object).kind === "struct" &&
+                    stringLiteralValues(value.index.type) !== undefined
+                );
             case "optional-chain":
                 return true;
             // An object may lack a property its type names (`{} as T`, a
@@ -1995,7 +2031,7 @@ export function analyzeStorage(
         const layoutIneligibility = (layout: IrLayout): string =>
             layout.class
                 ? classIneligibility(layout.class)
-                : "a literal reshaped after it is made";
+                : `a literal reshaped after it is made: ${reshaped.get(layout)}`;
         // Why each allocation storage holds dynamically is (`IrStorage.report`).
         const dynamic = new Map<Allocation, string>();
         /**
@@ -2193,7 +2229,9 @@ export function analyzeStorage(
                 }
         }
         for (const [root, kinds] of absentKinds)
-            if (kinds.has("both") || kinds.size > 1)
+            // A struct reference to none is the absent value its place's type
+            // admits; a place admitting both holds them dynamically.
+            if (kinds.has("both") || (kinds.size > 1 && !isLayout(root)))
                 escape(root, "absent as null and as undefined");
         // Places a dynamic caller writes: the parameters and results of
         // functions called through a value (closures, methods), a Map's values.
@@ -2408,6 +2446,9 @@ export function analyzeStorage(
         // A literal whose keys are all array indices (`{ [Block.STONE]: ... }`),
         // read at a computed number: a record of native values by index.
         const indexedRecords = new Set<IrLayout>();
+        // A struct at a key its type names its fields of.
+        const keyed = (key: IrExpression) => (native: Native) =>
+            isLayout(native) && keyedFields(key, native) !== undefined;
         const record = (native: Native): native is IrLayout =>
             isLayout(native) &&
             native.kind === "literal" &&
@@ -2467,7 +2508,8 @@ export function analyzeStorage(
                                 value.object,
                                 (native) =>
                                     indexed(native) ||
-                                    (numbered && record(native)),
+                                    (numbered && record(native)) ||
+                                    keyed(value.index)(native),
                             );
                             if (numbered)
                                 for (const held of holds(value.object))
@@ -2485,7 +2527,12 @@ export function analyzeStorage(
                                         hasField(target.name)(native),
                                 );
                             else if (target.kind === "element")
-                                use(target.object, indexed);
+                                use(
+                                    target.object,
+                                    (native) =>
+                                        indexed(native) ||
+                                        keyed(target.index)(native),
+                                );
                             // A store into an object the analysis does not
                             // follow (an engine object's property) is dynamic.
                             const into =
@@ -2505,7 +2552,12 @@ export function analyzeStorage(
                                         into.every(
                                             (each) =>
                                                 isArraySite(each) ||
-                                                isTypedSite(each),
+                                                isTypedSite(each) ||
+                                                (isLayout(each) &&
+                                                    keyedFields(
+                                                        target.index,
+                                                        each,
+                                                    ) !== undefined),
                                         )))
                             )
                                 use(value.value);
@@ -2911,6 +2963,17 @@ export function analyzeStorage(
                                 for (const held of holds(target.object))
                                     if (isArraySite(held))
                                         stored(held.element, value.value);
+                                    else if (isLayout(held))
+                                        for (const name of keyedFields(
+                                            target.index,
+                                            held,
+                                        ) ?? [])
+                                            stored(
+                                                fields.get(
+                                                    `${held.id}.${name}`,
+                                                ),
+                                                value.value,
+                                            );
                             return;
                         }
                         case "new":
@@ -3223,10 +3286,16 @@ export function analyzeStorage(
                         created_,
                         `made by an operation spelled generically at ${site(call.node)}`,
                     );
+                // A native array's map calling its callback directly makes
+                // a dynamic array of what it returns, its receiver native.
                 if (
                     escaped.has(find(created_)) &&
                     call.callee.kind === "intrinsic" &&
-                    call.callee.receiver
+                    call.callee.receiver &&
+                    !(
+                        call.callee.name === "Array.prototype.map" &&
+                        directCallback(call)
+                    )
                 )
                     escapeAll(
                         holds(call.callee.receiver),
@@ -3760,6 +3829,26 @@ export function analyzeStorage(
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
+
+/**
+ * The fields of `layout` a key reads or writes where its type names them
+ * all (`"upper" | "lower"`); undefined for another key.
+ */
+function keyedFields(
+    key: IrExpression,
+    layout: IrLayout,
+): readonly string[] | undefined {
+    const names = stringLiteralValues(key.type);
+    return names &&
+        names.size > 0 &&
+        [...names].every(
+            (name) =>
+                layout.fields.some((each) => each.name === name) &&
+                !classAccessor(layout, name),
+        )
+        ? [...names]
+        : undefined;
+}
 
 /** Whether an assignment stores its value as it is: plain, or logical (`??=`, `||=`, `&&=`). */
 function storesValue(assign: {

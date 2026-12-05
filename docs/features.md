@@ -26,8 +26,9 @@ Rules:
   array, `Map`, typed array or class instance whose every use native code spells (its fields and elements, its
   class's methods, the array, map and typed-array operations it lowers, direct calls) is held natively: a struct, a
   typed array or a typed map. Literals held together are one struct of all their fields, a field absent where a
-  literal lacks it, unless their keys are read; a struct's field holds a native value, a primitive, an engine object or
-  a dynamic value, as its stores give. A field's undefined first value the constructor stores over before code can
+  literal lacks it, unless their keys are read; a key whose type names fields reads and writes those fields. A struct's
+  field holds a native value, a primitive, an engine object or a dynamic value, as its stores give; a struct reference
+  to none is the absent value its place's type admits. A field's undefined first value the constructor stores over before code can
   read it is never stored. A closure only called and passed on, reading no `this`, is held as its captured cells
   and called directly. A place whose type also admits `undefined`, or `null`, but not both, holds such a value or
   none (`std::optional`; a struct reference is none itself). Any other value is a dynamic value: an object is one

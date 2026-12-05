@@ -13,7 +13,9 @@
 import ts from "typescript";
 import {
     admitsUndefined,
+    nullability,
     presentMembers,
+    stringLiteralValues,
     undefinedOnly,
     unionMembers,
     valueKindOf,
@@ -360,6 +362,19 @@ function optionalOf(
               value: match[2] as Held,
           }
         : undefined;
+}
+
+/** The one absent value a type admits (`T | null`, `T | undefined`), if one. */
+function structAbsent(
+    type: ts.Type | undefined,
+): "null" | "undefined" | undefined {
+    if (!type) return undefined;
+    const absent = nullability(type);
+    return absent.null === absent.undefined
+        ? undefined
+        : absent.null
+          ? "null"
+          : "undefined";
 }
 
 /** The function a native closure calls, by its index in the program: its cells are what it holds. */
@@ -3224,16 +3239,24 @@ class ProgramEmitter {
         return `[&](const bbl::ir::Value& ${value}) { return bbl::ir::is_nullish(${value}) ? ${absent} : ${present(lanes)}; }(${boxed})`;
     }
 
-    /** Whether the value is null, undefined or either; an unboxed value is neither, still evaluated. */
+    /**
+     * Whether the value is null, undefined or either; an unboxed value is
+     * neither, still evaluated. `type`: the operand's checked type.
+     */
     private nullish(
         operand: Spelled,
         which: "null" | "undefined" | "nullish",
+        type?: ts.Type,
     ): string {
-        // A struct reference to none is its struct's one absent value.
+        // A struct reference to none is the one absent value its checked
+        // type admits, else its struct's.
         const struct = structOf(operand.held);
         if (
             struct !== undefined &&
-            (which === "nullish" || which === this.nativeStruct(struct).absent)
+            (which === "nullish" ||
+                which === structAbsent(type) ||
+                (structAbsent(type) === undefined &&
+                    which === this.nativeStruct(struct).absent))
         )
             return `!${operand.cpp}`;
         // A primitive that may be absent is absent as the one it stands for.
@@ -5270,6 +5293,33 @@ class ProgramEmitter {
                 if (record !== undefined) {
                     const object = this.operand(expression.object, scope);
                     const index = this.operand(expression.index, scope);
+                    // At a key its type names a field of: that field.
+                    const names = stringLiteralValues(expression.index.type);
+                    if (names) {
+                        const kind = held(
+                            this.storage.representation(expression),
+                        );
+                        return this.sequenced(
+                            [object, index],
+                            ([values, key]) => ({
+                                cpp: `[&]() -> ${this.heldType(kind)} { const std::string key = ${this.convert(key!, index.held, "string", node)}; ${[
+                                    ...names,
+                                ]
+                                    .map((name) => {
+                                        const field = this.nativeField(
+                                            record,
+                                            name,
+                                            node,
+                                        );
+                                        return `if (key == ${stringLiteral(name)}) return ${this.convert(`${values!}->${field.cpp}`, field.held, kind, node)};`;
+                                    })
+                                    .join(
+                                        " ",
+                                    )} throw bbl::ir::Unsupported("A key names no field of its native struct."); }()`,
+                                held: kind,
+                            }),
+                        );
+                    }
                     return this.sequenced([object, index], ([values, key]) =>
                         this.recordRead(record, values!, key!, node),
                     );
@@ -5970,6 +6020,43 @@ class ProgramEmitter {
                 const container = held(
                     this.storage.representation(target.object),
                 );
+                // A native struct at a key its type names a field of, the
+                // fields it names held alike: that field, in place.
+                const struct = structOf(container);
+                const names = stringLiteralValues(target.index.type);
+                if (struct !== undefined && names) {
+                    const holder = this.nativeHolder(target.object, scope);
+                    const key = this.temporary();
+                    const fields = [...names].map((name) =>
+                        this.nativeField(struct, name, node),
+                    );
+                    const fieldHeld = fields[0]!.held;
+                    if (fields.some((field) => field.held !== fieldHeld))
+                        return refuse(
+                            node,
+                            "A native struct's fields a key names are held differently.",
+                        );
+                    const reference = `[&]() -> ${this.heldType(fieldHeld)}& { ${[
+                        ...names,
+                    ]
+                        .map(
+                            (name, index) =>
+                                `if (${key} == ${stringLiteral(name)}) return ${holder.cpp}->${fields[index]!.cpp};`,
+                        )
+                        .join(
+                            " ",
+                        )} throw bbl::ir::Unsupported("A key names no field of its native struct."); }()`;
+                    return {
+                        prelude: [
+                            ...holder.prelude,
+                            `const std::string ${key} = ${this.expression(target.index, "string", scope)};`,
+                        ],
+                        read: reference,
+                        write: (value) => `${reference} = ${value};`,
+                        held: fieldHeld,
+                        lvalue: false,
+                    };
+                }
                 const elements = indexedElements(container);
                 if (elements) {
                     const holder = this.nativeHolder(target.object, scope);
@@ -6454,6 +6541,7 @@ class ProgramEmitter {
                 const absentTest = (
                     constant: IrExpression | undefined,
                     other: Operand,
+                    otherType: ts.Type | undefined,
                 ): Spelled | undefined => {
                     const value = constant && constantOf(constant);
                     if (
@@ -6469,13 +6557,14 @@ class ProgramEmitter {
                                     ? "null"
                                     : "undefined"
                                 : "nullish",
+                            otherType,
                         ),
                         held: "boolean",
                     };
                 };
                 const test =
-                    absentTest(source?.right, left) ??
-                    absentTest(source?.left, right) ??
+                    absentTest(source?.right, left, source?.left.type) ??
+                    absentTest(source?.left, right, source?.right.type) ??
                     (strict || (both(left.held) && left.held !== "value")
                         ? this.strictEquality(left, right, node)
                         : boxedBoth(
@@ -7197,15 +7286,18 @@ class ProgramEmitter {
         result: Held | "truthy",
         scope: Scope,
         node: ts.Node,
+        // A comparator's second parameter is another element, not an index.
+        pairs = false,
     ): string {
         const receiver =
             this.withSelf.has(fn) && !this.lexicalThis(fn)
                 ? [UNDEFINED_VALUE_CPP]
                 : [];
+        const second = pairs && element ? element : "number";
         const parameters = fn.parameters.map((parameter, index) => {
             const kind = this.localHeld(parameter.local);
             return index === 1
-                ? this.convert("index", "number", kind, node)
+                ? this.convert("index", second, kind, node)
                 : element
                   ? this.convert("element", element, kind, node)
                   : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node);
@@ -7216,7 +7308,7 @@ class ProgramEmitter {
             result === "void"
                 ? `${call};`
                 : `return ${result === "truthy" ? this.truthy({ cpp: call, held: returned }) : this.convert(call, returned, result, node)};`;
-        return `[&]([[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] double index) { ${body} }`;
+        return `[&]([[maybe_unused]] ${element ? `const ${this.heldType(element)}&` : "const bbl::ir::Value&"} element, [[maybe_unused]] ${second === "number" ? "double" : `const ${this.heldType(second)}&`} index) { ${body} }`;
     }
 
     /** The cells (and the receiver of an arrow function) a function takes from its creator's or caller's scope. */
@@ -9125,12 +9217,15 @@ class ProgramEmitter {
                         callback,
                         receiver && elementsOf(receiver.held),
                         name === "Array.prototype.map" || !receiver
-                            ? elementsOf(result)!
+                            ? (elementsOf(result) ?? "value")
                             : name === "Array.prototype.forEach"
                               ? "void"
-                              : "truthy",
+                              : name === "Array.prototype.sort"
+                                ? "number"
+                                : "truthy",
                         scope,
                         argument.value.node,
+                        name === "Array.prototype.sort",
                     ),
                     held: "value",
                     node: argument.value.node,
