@@ -158,6 +158,7 @@ const NATIVE_ARRAY_METHODS: ReadonlyMap<string, number | undefined> = new Map([
     ["Array.prototype.slice", undefined],
     ["Array.prototype.indexOf", undefined],
     ["Array.prototype.includes", undefined],
+    ["Array.prototype.join", undefined],
     ["Array.prototype.forEach", 0],
     ["Array.prototype.some", 0],
     ["Array.prototype.every", 0],
@@ -1955,13 +1956,24 @@ export function analyzeStorage(
                     !unfit.has(cls),
             ),
         );
-        // A callback native code calls directly is called as its array is.
+        // A callback native code calls directly is called as its array is,
+        // where the call creates it: a function read through its binding
+        // is a value besides, called dynamically.
         const callbacks = new Set<IrFunction>();
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 const callback =
                     value.kind === "call" ? directCallback(value) : undefined;
-                if (callback) callbacks.add(callback);
+                if (
+                    callback &&
+                    value.kind === "call" &&
+                    value.arguments.some(
+                        (argument) =>
+                            unview(argument.value).kind === "closure" &&
+                            calledFunction(argument.value) === callback,
+                    )
+                )
+                    callbacks.add(callback);
             });
         // A closure a local holds that every read of it calls directly
         // (`localClosure`) is called as its calls are.
@@ -2163,6 +2175,48 @@ export function analyzeStorage(
         }
         for (const place of mixed)
             escapeAll(place.values, "held with values of another kind");
+        // An array spread into another (a literal's elements, `push(...xs)`)
+        // holds the same kind of elements: one group; spread from an array
+        // the analysis does not follow, the other is dynamic.
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                const into =
+                    value.kind === "array"
+                        ? [sites.get(value.node)]
+                        : value.kind === "call" &&
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Array.prototype.push" &&
+                            value.callee.receiver
+                          ? holds(value.callee.receiver)
+                          : [];
+                const spreads = (
+                    value.kind === "array"
+                        ? value.elements
+                        : value.kind === "call"
+                          ? value.arguments
+                          : []
+                ).filter((each) => each.spread);
+                for (const spread of spreads) {
+                    const sources = holds(spread.value);
+                    for (const target of into) {
+                        if (!target || !isArraySite(target)) continue;
+                        if (
+                            sources.length === 0 ||
+                            !sources.every(
+                                (source) =>
+                                    isArraySite(source) && isCandidate(source),
+                            )
+                        )
+                            escape(
+                                target,
+                                `given a spread of an array held dynamically at ${site(spread.value.node)}`,
+                            );
+                        else
+                            for (const source of sources)
+                                if (isArraySite(source)) union(source, target);
+                    }
+                }
+            });
         // A struct's field is one place across the layouts it unites: what
         // their slots hold is one group too, to a fixed point.
         for (let united = true; united;) {
@@ -2219,10 +2273,21 @@ export function analyzeStorage(
                 for (const held of holds(map.receiver))
                     if (isMapSite(held)) {
                         const kinds = keyKinds.get(find(held)) ?? new Set();
+                        // A key held dynamically is the kind its type
+                        // names, checked where the map takes it.
+                        const keyHeld = key.spread
+                            ? undefined
+                            : representation(key.value);
                         kinds.add(
-                            key.spread
+                            !keyHeld
                                 ? "dynamic"
-                                : representation(key.value).kind,
+                                : keyHeld.kind === "dynamic"
+                                  ? representationOf(
+                                        checker,
+                                        key.value.type,
+                                        bakedVideos,
+                                    ).kind
+                                  : keyHeld.kind,
                         );
                         keyKinds.set(find(held), kinds);
                     }
@@ -2678,6 +2743,15 @@ export function analyzeStorage(
                                     value.arguments.forEach((argument) => {
                                         if (!argument.spread)
                                             use(argument.value);
+                                        // `push(...values)` of a native array.
+                                        else if (
+                                            value.callee.kind === "intrinsic" &&
+                                            value.callee.name ===
+                                                "Array.prototype.push"
+                                        ) {
+                                            use(argument.value, array);
+                                            breakTuple(argument.value);
+                                        }
                                     });
                             } else if (
                                 value.callee.kind === "intrinsic" &&
@@ -2853,9 +2927,14 @@ export function analyzeStorage(
                                     if (!argument.spread) use(argument.value);
                                 });
                             return;
+                        // A native array spreads its elements into one.
                         case "array":
                             value.elements.forEach((element) => {
                                 if (!element.spread) use(element.value);
+                                else {
+                                    use(element.value, array);
+                                    breakTuple(element.value);
+                                }
                             });
                             return;
                         case "object":
@@ -3130,12 +3209,13 @@ export function analyzeStorage(
                                             : [];
                                 for (const held of holds(value.callee.receiver))
                                     if (isArraySite(held))
-                                        given.forEach((argument) =>
-                                            stored(
-                                                held.element,
-                                                argument.value,
-                                            ),
-                                        );
+                                        given.forEach((argument) => {
+                                            if (!argument.spread)
+                                                stored(
+                                                    held.element,
+                                                    argument.value,
+                                                );
+                                        });
                             }
                             return;
                         }
@@ -3151,9 +3231,11 @@ export function analyzeStorage(
                             return;
                         case "array": {
                             const site = sites.get(value.node);
-                            value.elements.forEach((element) =>
-                                stored(site?.element, element.value),
-                            );
+                            // A spread's elements are its array's group's.
+                            value.elements.forEach((element) => {
+                                if (!element.spread)
+                                    stored(site?.element, element.value);
+                            });
                             // A tuple's elements, by index.
                             if (site)
                                 if (value.elements.some((each) => each.spread))
@@ -3552,11 +3634,18 @@ export function analyzeStorage(
                               (each) =>
                                   !isCandidate(each) || escaped.has(find(each)),
                           ) || !nodes.get(call)?.values.size;
-                if (generic)
-                    calledDynamically(
-                        callback,
-                        `a callback of an operation spelled generically at ${site(call.node)}`,
-                    );
+                if (generic) {
+                    const why = `a callback of an operation spelled generically at ${site(call.node)}`;
+                    calledDynamically(callback, why);
+                    // A function passed through its binding is the
+                    // operation's dynamic value.
+                    for (const argument of call.arguments)
+                        if (
+                            unview(argument.value).kind !== "closure" &&
+                            calledFunction(argument.value) === callback
+                        )
+                            escapeAll(holds(argument.value), why);
+                }
             }
             // A layout native code never holds (a class's, a reshaped
             // literal's) holds its fields dynamically.

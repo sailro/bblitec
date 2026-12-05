@@ -7337,11 +7337,23 @@ class ProgramEmitter {
             );
         const native = elementsOf(kind);
         if (native) {
-            if (expression.elements.some((element) => element.spread))
-                return refuse(
-                    expression.node,
-                    "A spread into a native array is not spelled yet.",
-                );
+            // Spread native arrays: their elements appended in order.
+            if (expression.elements.some((element) => element.spread)) {
+                const values = this.temporary();
+                return {
+                    cpp: this.immediate(
+                        this.heldType(kind),
+                        `${this.heldType(kind)} ${values}; ${expression.elements
+                            .map((element) =>
+                                element.spread
+                                    ? `bbl::ir::native_append(${values}, ${this.expression(element.value, kind, scope)});`
+                                    : `${values}.push_back(${this.expression(element.value, native, scope)});`,
+                            )
+                            .join(" ")} return ${values};`,
+                    ),
+                    held: kind,
+                };
+            }
             return {
                 cpp: `${this.heldType(kind)}{${expression.elements.map((element) => this.expression(element.value, native, scope)).join(", ")}}`,
                 held: kind,
@@ -9331,6 +9343,14 @@ class ProgramEmitter {
             if (callback && !receiver && index === 0 && read.kind === "object")
                 return this.operand(read.fields[0]!, scope);
             const spelled = this.operand(argument.value, scope);
+            // A native array spread into a native array's push, as it is.
+            if (
+                argument.spread &&
+                elementsOf(spelled.held) &&
+                receiver &&
+                elementsOf(receiver.held)
+            )
+                return spelled;
             return argument.spread
                 ? {
                       ...spelled,

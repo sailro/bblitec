@@ -2541,6 +2541,31 @@ template <typename T> void native_set_length(js::Array<T>& values, double length
     values.resize(count);
 }
 
+/** `values.join(separator)` of a native array of primitives. */
+template <typename T>
+[[nodiscard]] std::string native_join(const js::Array<T>& values, const std::string& separator) {
+    return js::array_join(values, separator, [](const T& element) -> std::string {
+        if constexpr (std::is_same_v<T, double>)
+            return js::number_to_string(element);
+        else if constexpr (std::is_same_v<T, bool>)
+            return element ? "true" : "false";
+        else
+            return element;
+    });
+}
+
+/** A native array's elements spread into another: appended, a spread of itself its elements before. */
+template <typename T> void native_append(js::Array<T>& values, const js::Array<T>& spread) {
+    if (values.identity() == spread.identity()) {
+        const std::vector<T> copied(spread.begin(), spread.end());
+        for (const auto& element : copied)
+            values.push_back(element);
+        return;
+    }
+    for (const auto& element : spread)
+        values.push_back(element);
+}
+
 /** `values.pop()` of a native array held as a primitive that may be absent: none when empty. */
 template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
     if (values.empty())

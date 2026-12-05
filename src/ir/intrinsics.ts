@@ -386,10 +386,43 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Array.prototype.push",
         (call, spelling) => {
             const element = nativeElements(call, spelling);
+            // A spread native array's elements, appended in order.
+            if (call.arguments.some((item) => item.spread))
+                return {
+                    cpp: `[&]() { auto&& values = ${call.receiver!.cpp}; ${call.arguments
+                        .map((item) =>
+                            item.spread
+                                ? `bbl::ir::native_append(values, ${spelling.convert(item, call.receiver!.held)});`
+                                : `values.push_back(${spelling.convert(item, element)});`,
+                        )
+                        .join(
+                            " ",
+                        )} return static_cast<double>(values.size()); }()`,
+                    held: "number",
+                };
             const items = plainArguments(call, spelling, 0, Infinity);
             return {
                 cpp: `bbl::ir::native_push(${[call.receiver!.cpp, ...items.map((item) => spelling.convert(item, element))].join(", ")})`,
                 held: "number",
+            };
+        },
+    ],
+    [
+        "Array.prototype.join",
+        (call, spelling) => {
+            const element = nativeElements(call, spelling);
+            if (
+                element !== "number" &&
+                element !== "string" &&
+                element !== "boolean"
+            )
+                spelling.refuse(
+                    "join over a native array of objects is not spelled yet.",
+                );
+            const [separator] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: `bbl::ir::native_join(${call.receiver!.cpp}, ${separator ? spelling.convert(separator, "string") : 'std::string(",")'})`,
+                held: "string",
             };
         },
     ],

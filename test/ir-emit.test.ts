@@ -1766,6 +1766,46 @@ for (const pair of pairs) {
     );
 });
 
+test("spreads native arrays into array literals and pushes, as Node does", (t) => {
+    const source = `
+const base = [1, 2, 3];
+const extra = [4, 5];
+const joined = [0, ...base, ...extra, 6];
+const copy = [...joined];
+copy.push(...extra, 7);
+copy.push(...copy);
+console.log(joined.join(","), copy.join(","), copy.length, base.length);
+type Vec3Tuple = readonly [number, number, number];
+function scaledPoint(point: Vec3Tuple): [number, number, number] {
+    return [-point[0] * 2, point[1] * 2, point[2] * 2];
+}
+const entries: { points: Vec3Tuple[] }[] = [{ points: [[1, 2, 3], [4, 5, 6]] }];
+for (const entry of entries) {
+    const scaled = entry.points.map(scaledPoint);
+    console.log(scaled.length, scaled[1]![0], scaledPoint(entry.points[0]!)[2]);
+}
+function double(value: number): number {
+    return value * 2;
+}
+console.log((JSON.parse("[1,2,3]") as number[]).map(double).join(","), [4, 5].map(double).join(","));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "native-spread.ts" });
+    assert.match(cpp, /bbl::ir::native_append\(/);
+    assert.doesNotMatch(cpp, /make_array/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/native-spread", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
