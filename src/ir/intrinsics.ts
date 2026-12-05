@@ -160,6 +160,8 @@ export type Held =
     | `array:${string}`
     /** A native map of the keys and values its suffix holds (`key|value`). */
     | `map:${string}`
+    /** A native DataView (`bbl::js::DataView`). */
+    | "dataview"
     /** A native closure: the cells of the function its suffix numbers. */
     | `closure:${number}`
     /** A native typed array of the C++ elements its suffix names. */
@@ -3501,15 +3503,20 @@ function webDataRows(): [string, Speller][] {
             `DataView.prototype.get${method}`,
             (call, spelling) => {
                 const [offset, little] = plainArguments(call, spelling, 1, 2);
-                // A number offset and a boolean or absent endianness pass
-                // unboxed.
+                // A native DataView, or a number offset and a boolean or
+                // absent endianness, pass unboxed.
+                const native = call.receiver?.held === "dataview";
+                const view = native
+                    ? call.receiver.cpp
+                    : receiver(call, spelling, "value");
                 const unboxed =
                     offset!.held === "number" &&
                     (!little || little.held === "boolean");
                 return {
-                    cpp: unboxed
-                        ? `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${offset!.cpp}, ${little?.cpp ?? "false"})`
-                        : `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${receiver(call, spelling, "value")}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
+                    cpp:
+                        unboxed || native
+                            ? `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${view}, ${spelling.convert(offset!, "number")}, ${little ? (little.held === "boolean" ? little.cpp : `bbl::ir::truthy(${spelling.convert(little, "value")})`) : "false"})`
+                            : `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${view}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
                     held: "number",
                 };
             },

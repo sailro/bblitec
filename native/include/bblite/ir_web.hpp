@@ -294,8 +294,7 @@ inline const Class abort_controller_class{"AbortController",
  * the view's end.
  */
 template <DataViewLane Lane>
-[[nodiscard]] double data_view_get(const Value& view, double offset, bool endian) {
-    const auto& data = detail::host_of<DataViewState>(view, "DataView.prototype.get").view;
+[[nodiscard]] double data_view_get(const js::DataView& data, double offset, bool endian) {
     constexpr std::size_t width = Lane == DataViewLane::uint8 || Lane == DataViewLane::int8     ? 1
                                   : Lane == DataViewLane::uint16 || Lane == DataViewLane::int16 ? 2
                                   : Lane == DataViewLane::float64                               ? 8
@@ -321,10 +320,37 @@ template <DataViewLane Lane>
         return data.get_float64(*index, endian);
 }
 
+/** The same of a DataView object. */
+template <DataViewLane Lane>
+[[nodiscard]] double data_view_get(const Value& view, double offset, bool endian) {
+    return data_view_get<Lane>(detail::host_of<DataViewState>(view, "DataView.prototype.get").view,
+                               offset, endian);
+}
+
 /** The same with dynamic arguments: the offset ToNumber, the endianness its truthiness. */
 template <DataViewLane Lane>
 [[nodiscard]] double data_view_get(const Value& view, const Value& offset, const Value& little) {
     return data_view_get<Lane>(view, to_number(offset), truthy(little));
+}
+
+/**
+ * `new DataView(buffer, byteOffset, byteLength)` held natively: a view of the
+ * bytes, its offset and length each ToIndex; a RangeError past the buffer's end.
+ */
+[[nodiscard]] inline js::DataView native_data_view(const js::ArrayBuffer& bytes,
+                                                   double offset = 0.0,
+                                                   std::optional<double> length = std::nullopt) {
+    const auto start = js::to_index(offset);
+    if (!start || *start > bytes.byte_length())
+        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
+    std::size_t size = bytes.byte_length() - *start;
+    if (length) {
+        const auto view = js::to_index(*length);
+        if (!view || *view > size)
+            throw js::NamedError("RangeError", "Invalid DataView length");
+        size = *view;
+    }
+    return js::DataView(bytes, *start, size);
 }
 
 /**

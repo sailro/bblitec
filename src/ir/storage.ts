@@ -288,6 +288,13 @@ interface NativeGroups {
  * A typed array the program creates (`new Uint8Array(n)`), of C++
  * elements `type`; `element` holds nothing (its elements are numbers).
  */
+/** The `type` of a binary view site that is a DataView, not a typed array. */
+const DATA_VIEW = "DataView";
+
+/**
+ * A binary view the program creates: a typed array of C++ elements
+ * `type`, or a DataView (`type` `DATA_VIEW`).
+ */
 interface TypedSite {
     readonly kind: "typed-site";
     readonly node: ts.Node;
@@ -641,6 +648,8 @@ export function analyzeStorage(
                         result,
                         typedSite(value.node, typedArrayElement(value.name)!),
                     );
+                else if (value.name === DATA_VIEW)
+                    add(result, typedSite(value.node, DATA_VIEW));
                 break;
             }
             case "object":
@@ -2119,6 +2128,53 @@ export function analyzeStorage(
                     );
             });
         };
+        // The DataViews the program makes (`new DataView(buffer, offset,
+        // length)`) of an ArrayBuffer or of a typed array's buffer, at number
+        // offsets: native ones read their bytes through getters alone, so
+        // no ArrayBuffer object is asked of a native typed array.
+        // An ArrayBuffer, not a SharedArrayBuffer.
+        const arrayBuffer = (value: IrExpression): boolean =>
+            unionMembers(value.type).every(
+                (member) => member.getSymbol()?.getName() === "ArrayBuffer",
+            );
+        const viewedBuffers = new Set<IrExpression>();
+        const dataViews: [TypedSite, IrExpression | undefined][] = [];
+        for (const fn of program.functions)
+            walkFunction(fn, (value) => {
+                if (value.kind !== "new-intrinsic" || value.name !== DATA_VIEW)
+                    return;
+                const site = typedSites.get(value.node);
+                if (!site) return;
+                const [buffer, ...rest] = value.arguments;
+                const read =
+                    buffer && !buffer.spread ? unview(buffer.value) : undefined;
+                const owner =
+                    read?.kind === "property" &&
+                    read.name === "buffer" &&
+                    !read.optional &&
+                    typedArrayElement(
+                        read.object.type.getSymbol()?.getName() ?? "",
+                    )
+                        ? read
+                        : undefined;
+                if (owner) viewedBuffers.add(owner);
+                const supported =
+                    buffer !== undefined &&
+                    (owner !== undefined ||
+                        (!buffer.spread && arrayBuffer(buffer.value))) &&
+                    rest.length <= 2 &&
+                    rest.every(
+                        (argument) =>
+                            !argument.spread &&
+                            representationOf(
+                                checker,
+                                argument.value.type,
+                                bakedVideos,
+                            ).kind === "number",
+                    );
+                if (supported) dataViews.push([site, owner?.object]);
+                else escape(site);
+            });
         // The typed arrays copied one into the other (`target.set(source)`):
         // native together, or dynamic together.
         const typedCopies: [IrExpression, IrExpression][] = [];
@@ -2136,7 +2192,11 @@ export function analyzeStorage(
                   native.class?.accessors.has(name) === true
                 : isMapSite(native)
                   ? name === "size"
-                  : name === "length";
+                  : isTypedSite(native)
+                    ? (native.type !== DATA_VIEW && name === "length") ||
+                      name === "byteLength" ||
+                      name === "byteOffset"
+                    : name === "length";
         // The C++ elements of a typed array whose `method` an intrinsic
         // callee calls on it.
         const typedMethod = (
@@ -2195,7 +2255,18 @@ export function analyzeStorage(
                 (value) => {
                     switch (value.kind) {
                         case "property":
-                            use(value.object, hasField(value.name));
+                            // A typed array's buffer a native DataView views.
+                            if (
+                                value.name === "buffer" &&
+                                viewedBuffers.has(value)
+                            )
+                                use(
+                                    value.object,
+                                    (native) =>
+                                        isTypedSite(native) &&
+                                        native.type !== DATA_VIEW,
+                                );
+                            else use(value.object, hasField(value.name));
                             return;
                         case "element":
                             if (!value.optional) {
@@ -2299,6 +2370,20 @@ export function analyzeStorage(
                                         if (!argument.spread)
                                             use(argument.value);
                                     });
+                            } else if (
+                                value.callee.kind === "intrinsic" &&
+                                value.callee.receiver &&
+                                value.callee.name.startsWith(
+                                    `${DATA_VIEW}.prototype.get`,
+                                )
+                            ) {
+                                // A native DataView's getters.
+                                use(
+                                    value.callee.receiver,
+                                    (native) =>
+                                        isTypedSite(native) &&
+                                        native.type === DATA_VIEW,
+                                );
                             } else if (
                                 value.callee.kind === "intrinsic" &&
                                 typedMethod(value.callee, "fill") &&
@@ -2796,13 +2881,10 @@ export function analyzeStorage(
         // A typed array copying an array's or typed array's elements: native
         // only while its source is.
         const copiedFrom: [TypedSite, IrExpression][] = [];
-        const arrayBuffer = (value: IrExpression): boolean =>
-            unionMembers(value.type).every(
-                (member) => member.getSymbol()?.getName() === "ArrayBuffer",
-            );
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
-                if (value.kind !== "new-intrinsic") return;
+                if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
+                    return;
                 const site = typedSites.get(value.node);
                 if (!site) return;
                 const [source, ...rest] = value.arguments;
@@ -2927,6 +3009,11 @@ export function analyzeStorage(
             for (const cls of nativeClasses)
                 if (escaped.has(find(cls.layout)))
                     classMembers(cls).forEach(calledDynamically);
+            // A DataView held dynamically reads its typed array's buffer
+            // object, which only a dynamic typed array has.
+            for (const [site, owner] of dataViews)
+                if (owner && escaped.has(find(site)))
+                    holds(owner).forEach(escape);
             for (const [site, source] of copiedFrom)
                 if (
                     holds(source).some(
@@ -3131,28 +3218,30 @@ export function analyzeStorage(
                     id: root.id,
                     absent: natives.absents.get(root) ?? "none",
                 }
-              : isTypedSite(root)
-                ? {
-                      kind: "typed-numbers",
-                      id: arrayIds.get(root)!,
-                      type: root.type,
-                  }
-                : isMapSite(root)
+              : isTypedSite(root) && root.type === DATA_VIEW
+                ? { kind: "data-view" }
+                : isTypedSite(root)
                   ? {
-                        kind: "typed-map",
+                        kind: "typed-numbers",
                         id: arrayIds.get(root)!,
-                        key: { kind: natives.keys.get(root)! },
-                        value: elementRepresentation(
-                            natives.elements.get(root)!,
-                        ),
+                        type: root.type,
                     }
-                  : {
-                        kind: "typed-array",
-                        id: arrayIds.get(root)!,
-                        element: elementRepresentation(
-                            natives.elements.get(root)!,
-                        ),
-                    };
+                  : isMapSite(root)
+                    ? {
+                          kind: "typed-map",
+                          id: arrayIds.get(root)!,
+                          key: { kind: natives.keys.get(root)! },
+                          value: elementRepresentation(
+                              natives.elements.get(root)!,
+                          ),
+                      }
+                    : {
+                          kind: "typed-array",
+                          id: arrayIds.get(root)!,
+                          element: elementRepresentation(
+                              natives.elements.get(root)!,
+                          ),
+                      };
     const elementRepresentation = (element: NativeElement): IrRepresentation =>
         element.kind === "group"
             ? groupRepresentation(element.group)

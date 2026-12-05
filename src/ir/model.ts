@@ -765,6 +765,8 @@ export type IrRepresentation =
           readonly kind: "closure";
           readonly function: number;
       }
+    /** A DataView storage holds natively (`bbl::js::DataView`). */
+    | { readonly kind: "data-view" }
     /** A typed array storage holds natively, of C++ elements `type`. */
     | {
           readonly kind: "typed-numbers";

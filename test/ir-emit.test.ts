@@ -1444,7 +1444,8 @@ function sum(buffer: ArrayBuffer, offset: number, length: number): number {
     const bytes = new Uint8Array(buffer, offset, length);
     let total = new DataView(buffer).getUint16(0, true);
     for (let i = 0; i < bytes.length; i++) total += bytes[i]!;
-    return total;
+    const view = new DataView(bytes.buffer, bytes.byteOffset + 1, 2);
+    return total * 1000 + view.getUint8(0) * 10 + view.byteLength;
 }
 function floats(values: number[]): number {
     const typed = new Float32Array(values);
@@ -1484,6 +1485,7 @@ console.log(JSON.stringify(shared), floats(shared));
     assert.match(cpp, /bbl::js::typed_array_set\(/);
     assert.match(cpp, /bbl::js::concat_append\(/);
     assert.match(cpp, /bbl::ir::native_typed_view<std::uint8_t>\(/);
+    assert.match(cpp, /bbl::ir::native_data_view\([^;]*\.buffer\(\)/);
     assert.match(
         cpp,
         /bbl::ir::data_view_get<bbl::ir::DataViewLane::uint16>\([^;]*, 0\.0, true\)/,
