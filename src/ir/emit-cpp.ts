@@ -294,12 +294,7 @@ function held(representation: Representation): Held {
             return "dataview";
         case "optional": {
             const value = held(representation.value);
-            if (
-                value !== "number" &&
-                value !== "string" &&
-                value !== "boolean" &&
-                value !== "bigint"
-            )
+            if (value === "value" || value === "void")
                 throw new Error(`Storage holds no ${value} as optional.`);
             return `optional:${representation.absent}:${value}`;
         }
@@ -354,11 +349,11 @@ function typedOf(kind: Held): string | undefined {
     return kind.startsWith("typed:") ? kind.slice(6) : undefined;
 }
 
-/** A primitive that may be absent: the absent value it stands for, and its value's kind. */
+/** A primitive or native value that may be absent: the absent value it stands for, and its value's kind. */
 function optionalOf(
     kind: Held,
 ): { readonly absent: "null" | "undefined"; readonly value: Held } | undefined {
-    const match = /^optional:(null|undefined):(\w+)$/.exec(kind);
+    const match = /^optional:(null|undefined):(.+)$/.exec(kind);
     return match
         ? {
               absent: match[1] as "null" | "undefined",
@@ -3012,12 +3007,15 @@ class ProgramEmitter {
             if (to === "value") return `(${cpp}, bbl::ir::Value())`;
             return refuse(node, `A value of no type is used as a ${to}.`);
         }
-        // A primitive that may be absent: boxed as its value or its absent
-        // one; unboxed from undefined or null (the one it stands for); its
-        // value where narrowing proved it present; made of its value.
+        // A primitive or native value that may be absent: a primitive boxed
+        // as its value or its absent one, unboxed from undefined or null (the
+        // one it stands for); its value where narrowing proved it present;
+        // made of its value. A native one is never boxed, as `nativeHeld`.
         const fromOptional = optionalOf(from);
         const toOptional = optionalOf(to);
         if (fromOptional || toOptional) {
+            const boxes = (optional: { readonly value: Held }) =>
+                unboxedTypes.has(optional.value);
             // None is the absent constant it stands for.
             if (
                 fromOptional &&
@@ -3027,7 +3025,7 @@ class ProgramEmitter {
                 return fromOptional.absent === "null"
                     ? NULL_VALUE_CPP
                     : UNDEFINED_VALUE_CPP;
-            if (fromOptional && to === "value")
+            if (fromOptional && to === "value" && boxes(fromOptional))
                 return `bbl::ir::box_optional(${cpp}, ${fromOptional.absent === "null"})`;
             // The absent constant it stands for is none.
             if (
@@ -3038,7 +3036,7 @@ class ProgramEmitter {
                         : UNDEFINED_VALUE_CPP)
             )
                 return `${this.heldType(to)}()`;
-            if (toOptional && from === "value")
+            if (toOptional && from === "value" && boxes(toOptional))
                 return `bbl::ir::unbox_optional<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"})`;
             if (fromOptional && to === fromOptional.value)
                 return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
@@ -3048,7 +3046,8 @@ class ProgramEmitter {
             if (
                 fromOptional &&
                 toOptional &&
-                fromOptional.value === toOptional.value
+                fromOptional.value === toOptional.value &&
+                boxes(fromOptional)
             )
                 return this.convert(
                     this.convert(cpp, from, "value", node),
@@ -3184,8 +3183,11 @@ class ProgramEmitter {
 
     private truthy(operand: Spelled): string {
         if (operand.held === "boolean") return operand.cpp;
-        if (optionalOf(operand.held))
-            return `bbl::ir::truthy_optional(${operand.cpp})`;
+        const optional = optionalOf(operand.held);
+        if (optional)
+            return unboxedTypes.has(optional.value)
+                ? `bbl::ir::truthy_optional(${operand.cpp})`
+                : `${operand.cpp}.has_value()`;
         // A struct reference is truthy unless absent; an array always is.
         if (structOf(operand.held) !== undefined)
             return `static_cast<bool>(${operand.cpp})`;
@@ -6070,6 +6072,13 @@ class ProgramEmitter {
         const handleStore = this.engineHandleStore(expression, kind, scope);
         if (handleStore) return handleStore;
         const place = this.place(expression.target, scope, node);
+        // A field's first value no read sees (`overwritten`), where it is
+        // held natively: nothing to store.
+        if (expression.overwritten && place.held !== "value")
+            return {
+                cpp: this.convert(UNDEFINED_VALUE_CPP, "value", kind, node),
+                held: kind,
+            };
         const store = (value: Spelled): string =>
             `${place.write(this.convert(value.cpp, value.held, place.held, node))} return ${this.convert(value.cpp, value.held, kind, node)};`;
         if (operator === undefined) {
@@ -7673,37 +7682,11 @@ class ProgramEmitter {
                         },
                         scope,
                     );
-                const target = this.operand(callee.value, scope);
-                const native = closureOf(target.held);
-                if (native === undefined)
-                    return this.valueCall(
-                        target,
-                        expression.arguments,
-                        scope,
-                        node,
-                    );
-                // A native closure: its function, called with its cells.
-                const fn = this.closureFunction(native);
-                const cells = this.cellCaptures(fn).length;
-                const { operands, spell } = this.callArguments(
-                    fn.parameters,
+                return this.valueCall(
+                    this.operand(callee.value, scope),
                     expression.arguments,
                     scope,
                     node,
-                );
-                return this.sequenced(
-                    [target, ...operands],
-                    ([environment, ...values]) => ({
-                        cpp: `${this.functionNames.get(fn)!}(${[
-                            ...Array.from(
-                                { length: cells },
-                                (_, index) =>
-                                    `std::get<${index}>(${environment!})`,
-                            ),
-                            ...spell(values),
-                        ].join(", ")})`,
-                        held: held(this.resultRepresentation(fn)),
-                    }),
                 );
             }
             case "intrinsic": {
@@ -8200,6 +8183,31 @@ class ProgramEmitter {
         scope: Scope,
         node: ts.Node,
     ): Spelled {
+        // A native closure: its function, called with its cells.
+        const native = closureOf(callee.held);
+        if (native !== undefined) {
+            const fn = this.closureFunction(native);
+            const cells = this.cellCaptures(fn).length;
+            const { operands, spell } = this.callArguments(
+                fn.parameters,
+                args,
+                scope,
+                node,
+            );
+            return this.sequenced(
+                [callee, ...operands],
+                ([environment, ...values]) => ({
+                    cpp: `${this.functionNames.get(fn)!}(${[
+                        ...Array.from(
+                            { length: cells },
+                            (_, index) => `std::get<${index}>(${environment!})`,
+                        ),
+                        ...spell(values),
+                    ].join(", ")})`,
+                    held: held(this.resultRepresentation(fn)),
+                }),
+            );
+        }
         const { operands, array } = this.dynamicCallArguments(
             args,
             scope,
@@ -8383,10 +8391,17 @@ class ProgramEmitter {
                 `if (${this.nullish(value, "nullish")}) ${this.returnUndefined(kind, node)}`,
             );
         };
+        // A value `?.` stops at where absent: the present one past the test.
+        const presentPast = (held: Operand): Operand => {
+            stopsAt(held);
+            const present = optionalOf(held.held);
+            return present
+                ? { ...held, cpp: `(*${held.cpp})`, held: present.value }
+                : held;
+        };
         const object = (part: IrExpression, optional: boolean): Operand => {
             const held = hold(this.chainLink(part, kind, scope, statements));
-            if (optional) stopsAt(held);
-            return held;
+            return optional ? presentPast(held) : held;
         };
         const stored = held(this.storage.representation(link));
         const as = (natural: Spelled): Spelled => ({
@@ -8617,11 +8632,23 @@ class ProgramEmitter {
                                     node,
                                 ),
                             );
-                        // `o.m?.()`: the method value is tested, then called on `o`.
-                        const method = hold(
-                            this.propertyRead(receiver, callee.name, node),
+                        // `o.m?.()`: the method value is tested, then called on `o`;
+                        // a native closure a native struct's field holds,
+                        // reading no `this`, directly.
+                        const method = presentPast(
+                            hold(
+                                this.propertyRead(receiver, callee.name, node),
+                            ),
                         );
-                        stopsAt(method);
+                        if (closureOf(method.held) !== undefined)
+                            return as(
+                                this.valueCall(
+                                    method,
+                                    link.arguments,
+                                    scope,
+                                    node,
+                                ),
+                            );
                         const { operands, array } = this.dynamicCallArguments(
                             link.arguments,
                             scope,

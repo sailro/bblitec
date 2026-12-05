@@ -1568,6 +1568,81 @@ console.log(lookups());
     );
 });
 
+test("holds an array, a map, a typed array and a closure that may be absent natively, as Node does", (t) => {
+    const source = `
+function evens(limit: number): number[] | undefined {
+    if (limit <= 0) return undefined;
+    const values: number[] = [];
+    for (let i = 0; i < limit; i += 2) values.push(i);
+    return values;
+}
+function total(values?: number[]): number {
+    if (!values) return -1;
+    let sum = 0;
+    for (const value of values) sum += value;
+    return sum;
+}
+let cache: Map<string, number> | null = null;
+function lookup(key: string): number {
+    if (cache === null) {
+        cache = new Map<string, number>();
+        cache.set("a", 1);
+    }
+    return cache.get(key) ?? 0;
+}
+let bytes: Uint8Array | undefined;
+function byteAt(index: number): number {
+    bytes ??= new Uint8Array([5, 6, 7]);
+    return bytes[index]!;
+}
+let onDone: ((value: number) => number) | undefined;
+function finish(value: number): number {
+    return onDone ? onDone(value) : -1;
+}
+const some = evens(7);
+const none = evens(0);
+console.log(total(some), total(none), some?.length, none?.length, none === undefined);
+console.log(lookup("a"), lookup("b"), byteAt(1), finish(2));
+const offset = 3;
+onDone = (value) => value + offset;
+console.log(finish(2), some?.[1], none?.[1]);
+class Pipeline {
+    stages: number[];
+    onDone: ((value: number) => number) | undefined;
+    total: number;
+    constructor(count: number) {
+        this.stages = evens(count) ?? [];
+        this.total = total(this.stages);
+    }
+    finish(): number {
+        return this.onDone?.(this.total) ?? -1;
+    }
+}
+const pipeline = new Pipeline(9);
+console.log(pipeline.finish(), pipeline.stages.length);
+pipeline.onDone = (value) => value * offset;
+console.log(pipeline.finish());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "optional-natives.ts",
+    });
+    assert.match(cpp, /std::optional<bbl::js::Array<double>>/);
+    assert.match(cpp, /std::optional<bbl::js::TypedArray</);
+    assert.match(cpp, /std::optional<std::tuple<[^>]*>> f\d+_onDone/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/optional-natives", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

@@ -162,8 +162,8 @@ export type Held =
     | `map:${string}`
     /** A native DataView (`bbl::js::DataView`). */
     | "dataview"
-    /** A primitive that may be absent (`std::optional`): `optional:<null|undefined>:<primitive>`. */
-    | `optional:${"null" | "undefined"}:${"number" | "string" | "boolean" | "bigint"}`
+    /** A primitive or native value that may be absent (`std::optional`): `optional:<null|undefined>:<held>`. */
+    | `optional:${"null" | "undefined"}:${string}`
     /** A native closure: the cells of the function its suffix numbers. */
     | `closure:${number}`
     /** A native typed array of the C++ elements its suffix names. */

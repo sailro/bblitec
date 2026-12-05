@@ -8406,29 +8406,6 @@ export function engineCanvasRead(value: IrExpression): boolean {
  * which stores one of them (`this.canvas = canvas`): each holds what one
  * of `locals` holds.
  */
-/**
- * Whether a class's constructor stores its field `name` at its top level
- * before it runs any code a read of the field could be in: each statement
- * before the store a store of a value running no code to a field of
- * `this`.
- */
-function storedFirst(owner: IrClass, name: string): boolean {
-    for (const statement of owner.construct?.body.statements ?? []) {
-        const store =
-            statement.kind === "expression" &&
-            statement.value.kind === "assign" &&
-            statement.value.operator === undefined &&
-            statement.value.target.kind === "property" &&
-            unview(statement.value.target.object).kind === "this"
-                ? statement.value
-                : undefined;
-        if (!store || hasEffects(store.value, true)) return false;
-        if (store.target.kind === "property" && store.target.name === name)
-            return true;
-    }
-    return false;
-}
-
 function withPassedParameters(
     program: IrProgram,
     locals: ReadonlySet<IrLocal>,
@@ -8468,18 +8445,9 @@ function withPassedParameters(
                     expression.target.kind === "property"
                 ) {
                     const owner = instanceClass(expression.target.object);
-                    // A field's declaration without an initializer defines
-                    // it undefined before the constructor's body runs:
-                    // no read sees it where that body stores the field
-                    // first (`storedFirst`).
-                    if (
-                        owner &&
-                        !(
-                            ts.isPropertyDeclaration(expression.node) &&
-                            !expression.node.initializer &&
-                            storedFirst(owner, expression.target.name)
-                        )
-                    ) {
+                    // A field's first, undefined value no read sees
+                    // (`overwritten`) is no store.
+                    if (owner && !expression.overwritten) {
                         const key = `${owner.id}:${expression.target.name}`;
                         fieldStores.set(key, [
                             ...(fieldStores.get(key) ?? []),

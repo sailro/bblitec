@@ -150,6 +150,7 @@ import {
 import { isRuntimeImport } from "../module-imports.js";
 import { BrowserHelperErasure } from "./browser-helpers.js";
 import { walkFunction } from "./walk.js";
+import { overwrittenDefinitions } from "./effects.js";
 import type {
     IrAccessor,
     IrArgument,
@@ -2529,6 +2530,11 @@ class Frontend {
                     }
                 });
             });
+            // The fields' first values the constructor stores over.
+            for (const store of overwrittenDefinitions(
+                ir.body.statements.slice(state.thisAt),
+            ))
+                (store as Mutable<typeof store>).overwritten = true;
             this.finish(state);
         });
         return ir;

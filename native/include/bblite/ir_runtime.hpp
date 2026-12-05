@@ -1122,9 +1122,12 @@ template <typename T> [[nodiscard]] std::optional<T> unbox_optional(const Value&
     return unbox<T>(value);
 }
 
-/** A primitive narrowing proved present: its value; a TypeError where it is absent. */
-template <typename T>
-[[nodiscard]] const T& present_optional(const std::optional<T>& value, const char* site) {
+/**
+ * A value narrowing proved present: its value, which a native container's
+ * operation may change in place; a TypeError where it is absent.
+ */
+template <typename Optional>
+[[nodiscard]] decltype(auto) present_optional(Optional&& value, const char* site) {
     if (!value) [[unlikely]]
         throw js::NamedError("TypeError",
                              std::string(site) + ": an absent value is used as present");

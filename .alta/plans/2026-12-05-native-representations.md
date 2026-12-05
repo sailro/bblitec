@@ -21,7 +21,8 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 - [x] 0. Escape report: a storage diagnostic naming, for each allocation held dynamically, the rule and the source site that decided it; documented in `docs/debugging.md`.
 - [ ] 1. Optional values: `T | undefined` and `T | null` for every native kind (numbers, strings, booleans, arrays, maps, typed arrays, closures; structs have it), optional chaining reads and calls on them.
     - [x] Numbers, strings, booleans and BigInts absent as one of `undefined` or `null` (`std::optional`); both stay dynamic.
-    - [ ] Arrays, maps, typed arrays, closures; optional chaining.
+    - [x] Arrays, maps, typed arrays, closures, optional chaining on them; a field's first undefined value the constructor stores over is no store.
+    - [ ] Struct fields of every native kind (engine handles, optional primitives).
 - [ ] 2. Tuples: fixed-length arrays (`[x, y, z]`) as native tuples, their spreads into array literals and calls.
 - [ ] 3. String-keyed records: `Record<string, T>` and index signatures read and written by key as a native dictionary.
 - [ ] 4. Sets: `Set<T>` of primitives and native values.

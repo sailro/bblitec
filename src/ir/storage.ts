@@ -11,6 +11,7 @@ import {
 import {
     classMethod,
     type IrArgument,
+    type IrBinaryOperator,
     type IrBlock,
     type IrCallee,
     type IrClass,
@@ -18,6 +19,7 @@ import {
     type IrFunction,
     type IrLayout,
     type IrLocal,
+    type IrLogicalOperator,
     type IrPlace,
     type IrProgram,
     type IrRepresentation,
@@ -1365,6 +1367,7 @@ export function analyzeStorage(
     let nativeState: NativeGroups | undefined;
     const nativeRepresentation = (
         place: FlowNode | undefined,
+        type: ts.Type,
     ): IrRepresentation | undefined => {
         if (!nativeState || !place || place.values.size === 0) return undefined;
         const roots = new Set(
@@ -1379,7 +1382,25 @@ export function analyzeStorage(
             ),
         );
         const [root] = roots;
-        return roots.size === 1 && root ? groupRepresentation(root) : undefined;
+        return roots.size === 1 && root
+            ? placeRepresentation(groupRepresentation(root), absentOf(type))
+            : undefined;
+    };
+    /**
+     * A native group's value held where a place admits `absent`: a struct
+     * reference is absent itself; another native value is optional
+     * (`nativeAllocations` keeps one absent value per group).
+     */
+    const placeRepresentation = (
+        native: IrRepresentation,
+        absent: Absent,
+    ): IrRepresentation => {
+        if (native.kind === "struct" || absent === "none") return native;
+        if (absent === "both")
+            throw new Error(
+                "A native value absent as both null and undefined escapes.",
+            );
+        return { kind: "optional", value: native, absent };
     };
     /** The field `name` of the native struct `object` holds, where it holds one. */
     const nativeField = (
@@ -1418,7 +1439,10 @@ export function analyzeStorage(
                 result:
                     (!value.async &&
                         !value.generator &&
-                        nativeRepresentation(storedNode(value))) ||
+                        nativeRepresentation(
+                            storedNode(value),
+                            value.returnType,
+                        )) ||
                     (unboxed(result) && returnsUnchecked(value)
                         ? { kind: "dynamic" }
                         : result),
@@ -1428,7 +1452,7 @@ export function analyzeStorage(
         if ("layout" in value && "field" in value)
             return representationOf(checker, value.field.type, bakedVideos);
         // An allocation storage holds natively.
-        const native = nativeRepresentation(storedNode(value));
+        const native = nativeRepresentation(storedNode(value), value.type);
         if (native) return native;
         if (!("kind" in value))
             return unchecked.has(value)
@@ -2078,13 +2102,8 @@ export function analyzeStorage(
                 }
         }
         for (const [root, kinds] of absentKinds)
-            if (kinds.has("both") || kinds.size > 1 || !isLayout(root))
-                escape(
-                    root,
-                    isLayout(root)
-                        ? "absent as null and as undefined"
-                        : "may be absent, which only a struct is natively",
-                );
+            if (kinds.has("both") || kinds.size > 1)
+                escape(root, "absent as null and as undefined");
         // Places a dynamic caller writes: the parameters and results of
         // functions called through a value (closures, methods), a Map's values.
         const dynamicFunctions = new Map<IrFunction, string>();
@@ -2341,23 +2360,21 @@ export function analyzeStorage(
                                 );
                             else use(value.object, hasField(value.name));
                             return;
-                        case "element":
-                            if (!value.optional) {
-                                const numbered =
-                                    representation(value.index).kind ===
-                                    "number";
-                                use(
-                                    value.object,
-                                    (native) =>
-                                        indexed(native) ||
-                                        (numbered && record(native)),
-                                );
-                                if (numbered)
-                                    for (const held of holds(value.object))
-                                        if (isCandidate(held) && record(held))
-                                            indexedRecords.add(held);
-                            }
+                        case "element": {
+                            const numbered =
+                                representation(value.index).kind === "number";
+                            use(
+                                value.object,
+                                (native) =>
+                                    indexed(native) ||
+                                    (numbered && record(native)),
+                            );
+                            if (numbered)
+                                for (const held of holds(value.object))
+                                    if (isCandidate(held) && record(held))
+                                        indexedRecords.add(held);
                             return;
+                        }
                         case "assign": {
                             const target = value.target;
                             if (target.kind === "property")
@@ -2377,7 +2394,7 @@ export function analyzeStorage(
                                     ? holds(target.object)
                                     : [];
                             if (
-                                value.operator === undefined &&
+                                storesValue(value) &&
                                 (target.kind === "local" ||
                                     target.kind === "static" ||
                                     (target.kind === "property" &&
@@ -2753,7 +2770,8 @@ export function analyzeStorage(
                 (value) => {
                     switch (value.kind) {
                         case "assign": {
-                            if (value.operator !== undefined) return;
+                            if (!storesValue(value) || value.overwritten)
+                                return;
                             const target = value.target;
                             if (
                                 target.kind === "local" ||
@@ -3200,15 +3218,15 @@ export function analyzeStorage(
             }
             // A layout native code never holds (a class's, a reshaped
             // literal's) holds its fields dynamically.
+            // Its fields are every key stored into it, declared or added.
             for (const layout of program.layouts)
-                if (!candidate(layout)) {
-                    for (const each of layout.fields)
-                        escapeAll(
-                            fields.get(`${layout.id}.${each.name}`)?.values ??
-                                [],
-                            `held by ${describe(layout)}: ${layoutIneligibility(layout)}`,
-                        );
-                }
+                if (!candidate(layout))
+                    for (const [key, place] of fields)
+                        if (key.startsWith(`${layout.id}.`))
+                            escapeAll(
+                                place.values,
+                                `held by ${describe(layout)}: ${layoutIneligibility(layout)}`,
+                            );
             for (const native of all) {
                 if (!escaped.has(find(native))) continue;
                 const holder = `held by ${describe(find(native))}, held dynamically`;
@@ -3372,6 +3390,21 @@ export function analyzeStorage(
     for (const root of new Set(natives.groups.values()))
         if (!isLayout(root) && !isFunction(root))
             arrayIds.set(root, arrayIds.size);
+    /** The absent value a struct group's field admits, across its layouts. */
+    const slotAbsent = (root: IrLayout, name: string): Absent => {
+        const kinds = new Set(
+            program.layouts
+                .filter((layout) => natives.groups.get(layout) === root)
+                .flatMap((layout) =>
+                    layout.fields
+                        .filter((field) => field.name === name)
+                        .map((field) => absentOf(field.type)),
+                )
+                .filter((absent) => absent !== "none"),
+        );
+        const [kind] = kinds;
+        return kinds.size > 1 ? "both" : (kind ?? "none");
+    };
     const groupRepresentation = (root: NativeAllocation): IrRepresentation =>
         isFunction(root)
             ? { kind: "closure", function: program.functions.indexOf(root) }
@@ -3425,7 +3458,10 @@ export function analyzeStorage(
                     name: slot.name,
                     representation:
                         slot.kind === "group"
-                            ? groupRepresentation(slot.group)
+                            ? placeRepresentation(
+                                  groupRepresentation(slot.group),
+                                  slotAbsent(root, slot.name),
+                              )
                             : slot.kind === "value"
                               ? ({ kind: "dynamic" } as const)
                               : ({ kind: slot.kind } as const),
@@ -3551,6 +3587,18 @@ export function analyzeStorage(
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
+
+/** Whether an assignment stores its value as it is: plain, or logical (`??=`, `||=`, `&&=`). */
+function storesValue(assign: {
+    readonly operator?: IrBinaryOperator | IrLogicalOperator;
+}): boolean {
+    return (
+        assign.operator === undefined ||
+        assign.operator === "&&" ||
+        assign.operator === "||" ||
+        assign.operator === "??"
+    );
+}
 
 /** The syntax a use is in (`IrStorage.report`): its parent's kind, a call's callee. */
 function useContext(node: ts.Node): string {

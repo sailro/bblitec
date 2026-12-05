@@ -676,6 +676,13 @@ export type IrExpression = IrNode &
               /** A compound assignment's operator (`+=` is `+`). */
               readonly operator?: IrBinaryOperator | IrLogicalOperator;
               readonly value: IrExpression;
+              /**
+               * A field declaration's first, undefined value, which the
+               * constructor stores over before it runs code a read of the
+               * field could be in (`storedFirst`): it defines the
+               * property, and no read sees its value.
+               */
+              readonly overwritten?: true;
           }
         | {
               readonly kind: "update";

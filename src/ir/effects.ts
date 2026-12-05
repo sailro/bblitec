@@ -3,8 +3,15 @@
  * emission (operand order) and the engine stage (generation-time folds)
  * decide with.
  */
+import ts from "typescript";
 import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
-import type { IrExpression, IrFunction, IrProgram } from "./model.js";
+import type {
+    IrBlock,
+    IrExpression,
+    IrFunction,
+    IrProgram,
+    IrStatement,
+} from "./model.js";
 import { PURE_STRING_METHODS } from "./string-methods.js";
 import { walker, walkFunction } from "./walk.js";
 
@@ -239,4 +246,71 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
             effects = true;
     }).expression(expression);
     return effects;
+}
+
+/**
+ * Whether evaluating `block` may reach the instance a constructor makes:
+ * it reads `this` or `super`, or makes an arrow function that does.
+ */
+function reachesThis(block: IrBlock): boolean {
+    let found = false;
+    const visit = (value: IrExpression): void => {
+        if (
+            value.kind === "this" ||
+            value.kind === "super-property" ||
+            (value.kind === "call" &&
+                (value.callee.kind === "super" ||
+                    value.callee.kind === "super-method" ||
+                    value.callee.kind === "super-library")) ||
+            (value.kind === "closure" &&
+                ts.isArrowFunction(value.function.declaration) &&
+                reachesThis(value.function.body))
+        )
+            found = true;
+    };
+    walker(visit).block(block);
+    return found;
+}
+
+/**
+ * The field declarations' first, undefined values a constructor's
+ * `statements` store over before code that could read the field runs
+ * (`overwritten`): until then no statement reaches the instance
+ * (`reachesThis`) but to store a value into a field of `this`.
+ */
+export function overwrittenDefinitions(
+    statements: readonly IrStatement[],
+): ReadonlySet<IrExpression & { kind: "assign" }> {
+    const pending: (IrExpression & { kind: "assign" })[] = [];
+    const overwritten = new Set<IrExpression & { kind: "assign" }>();
+    for (const statement of statements) {
+        const store =
+            statement.kind === "expression" &&
+            statement.value.kind === "assign" &&
+            statement.value.operator === undefined &&
+            statement.value.target.kind === "property" &&
+            statement.value.target.object.kind === "this" &&
+            !reachesThis({
+                statements: [
+                    { kind: "expression", value: statement.value.value },
+                ],
+            })
+                ? statement.value
+                : undefined;
+        if (!store) {
+            if (reachesThis({ statements: [statement] })) break;
+            continue;
+        }
+        const name = store.target.kind === "property" ? store.target.name : "";
+        if (ts.isPropertyDeclaration(store.node) && !store.node.initializer)
+            pending.push(store);
+        else
+            for (const definition of pending)
+                if (
+                    definition.target.kind === "property" &&
+                    definition.target.name === name
+                )
+                    overwritten.add(definition);
+    }
+    return overwritten;
 }
