@@ -18,7 +18,7 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 
 ## Steps
 
-- [ ] 0. Escape report: a storage diagnostic naming, for each allocation held dynamically, the rule and the source site that decided it; documented in `docs/debugging.md`.
+- [x] 0. Escape report: a storage diagnostic naming, for each allocation held dynamically, the rule and the source site that decided it; documented in `docs/debugging.md`.
 - [ ] 1. Optional values: `T | undefined` and `T | null` for every native kind (numbers, strings, booleans, arrays, maps, typed arrays, closures; structs have it), optional chaining reads and calls on them.
     - [x] Numbers, strings, booleans and BigInts absent as one of `undefined` or `null` (`std::optional`); both stay dynamic.
     - [ ] Arrays, maps, typed arrays, closures; optional chaining.

@@ -386,3 +386,36 @@ console.log(visit(4, at), either(shown), either((i) => i), shown, factorial(3));
     // Two closures reach one parameter, and one is read as a value.
     assert.notEqual(parameter("either"), "closure");
 });
+
+test("reports why storage holds each value dynamically", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `type Spec = [number, string];
+const specs: Spec[] = [[1, "a"], [2, "b"]];
+const label: string | number = Math.random() > 0.5 ? "x" : 1;
+const point = { x: 1 };
+console.log(specs.length, label, point.x, point);
+`,
+        fileName,
+    );
+    const report = analyzeStorage(
+        lowerProgram(program, checker, sourceFile),
+        checker,
+    ).report();
+    const shown = report.join("\n");
+    // A tuple's elements, of no one native kind, decide its array.
+    assert.match(
+        shown,
+        /^allocation\tarray at ir-storage\.ts:2:24\tits elements are of no one native kind$/m,
+    );
+    // A local's type mixing kinds.
+    assert.match(
+        shown,
+        /^local\tlabel at ir-storage\.ts:3:7\tits type, string \| number$/m,
+    );
+    // An object given to a use native code does not spell.
+    assert.match(
+        shown,
+        /^allocation\tobject literal at ir-storage\.ts:4:15\ta use native code does not spell: local in CallExpression console\.log at ir-storage\.ts:5:\d+$/m,
+    );
+});

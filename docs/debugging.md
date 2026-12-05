@@ -73,6 +73,12 @@ Commands follow `npm run scene --`. `diagnose <id>` runs parity, `diff` and `dif
 The scene149-transport and node-local-transport checks join node receipts to `checks/plugins/webgpu-recorder.init.js`
 buffers. `BBLITE_CHECKED_HANDLES=1` before building (CMake `BBLITE_CHECKED_HANDLES=ON`) names the call site of a handle refusal.
 
+## Storage
+
+`BBLITE_STORAGE_REPORT=<file>` while compiling appends, for each program, why storage holds values dynamically: one
+tab-separated line per allocation (the rule and source site that decided it), local and native struct field (its type,
+or what it holds).
+
 ## Checks
 
 ```powershell

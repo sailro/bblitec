@@ -850,6 +850,12 @@ export interface IrStorage {
      * value a variable read holds, absence aside.
      */
     libraryClass(value: IrExpression): string | undefined;
+    /**
+     * Why storage holds values dynamically, one tab-separated line each:
+     * an allocation (the rule and site that decided it), a local or a
+     * native struct's field (its type, or what it holds).
+     */
+    report(): readonly string[];
 }
 
 /** One member of an `object-members` literal, in source order. */

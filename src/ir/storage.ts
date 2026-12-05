@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { site } from "./print.js";
 import {
     arrayElementType,
     inheritsFrom,
@@ -282,6 +283,8 @@ interface NativeGroups {
     readonly keys: ReadonlyMap<MapSite, "string" | "number">;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<IrLocal>;
+    /** Why each allocation held dynamically is: the rule and the site that decided it. */
+    readonly dynamic: ReadonlyMap<Allocation, string>;
 }
 
 /**
@@ -431,6 +434,13 @@ export function analyzeStorage(
         "kind" in value && value.kind === "map-site";
     const isTypedSite = (value: Allocation): value is TypedSite =>
         "kind" in value && value.kind === "typed-site";
+    /** An allocation and where the program makes it (`IrStorage.report`). */
+    const describe = (value: Allocation): string =>
+        isLayout(value)
+            ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
+            : isFunction(value)
+              ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
+              : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
     const typedSites = new Map<ts.Node, TypedSite>();
     const typedSite = (at: ts.Node, type: string): TypedSite => {
         let found = typedSites.get(at);
@@ -1869,6 +1879,36 @@ export function analyzeStorage(
             (isFunction(value) && closureCandidates.has(value));
         /** `isCandidate` as a plain test, narrowing nothing. */
         const candidate = (value: Allocation): boolean => isCandidate(value);
+        // Why a closure the program makes, a class or a layout is no
+        // candidate (`IrStorage.report`).
+        const closureIneligibility = (fn: IrFunction): string | undefined =>
+            callbacks.has(fn) || closureCandidates.has(fn)
+                ? undefined
+                : fn.async
+                  ? "an async closure"
+                  : fn.generator
+                    ? "a generator closure"
+                    : fn.parameters.some((parameter) => parameter.rest)
+                      ? "a closure with a rest parameter"
+                      : "a closure reading this";
+        const classIneligibility = (cls: IrClass): string =>
+            cls.base
+                ? "a subclass"
+                : cls.libraryBase !== undefined
+                  ? `extending ${cls.libraryBase}`
+                  : subclassed.has(cls)
+                    ? "subclassed"
+                    : cls.privates.length > 0
+                      ? "with private members"
+                      : cls.keyedMethods.length > 0
+                        ? "with computed members"
+                        : "read as a value or as an arrow function's this";
+        const layoutIneligibility = (layout: IrLayout): string =>
+            layout.class
+                ? classIneligibility(layout.class)
+                : "a literal reshaped after it is made";
+        // Why each allocation storage holds dynamically is (`IrStorage.report`).
+        const dynamic = new Map<Allocation, string>();
         /** What a place may hold together: one class's instances, literals of one key list, or arrays. */
         const nativeKind = (native: Native): string =>
             isLayout(native)
@@ -1887,6 +1927,8 @@ export function analyzeStorage(
         // Union-find over the candidates: the allocations a place holds
         // together are one struct, one array, one map or one typed array.
         const escaped = new Set<Native>();
+        // Why each escaped group escaped, by its root (`IrStorage.report`).
+        const reasons = new Map<Native, string>();
         const parent = new Map<Native, Native>();
         const find = (value: Native): Native => {
             let root = value;
@@ -1901,12 +1943,20 @@ export function analyzeStorage(
             if (a === b) return;
             parent.set(a, b);
             // A group uniting an escaped one escapes.
-            if (escaped.has(a)) escaped.add(b);
+            if (escaped.has(a) && !escaped.has(b)) {
+                escaped.add(b);
+                reasons.set(b, reasons.get(a)!);
+            }
         };
-        const escape = (value: Allocation): void => {
+        const escape = (value: Allocation, reason: string): void => {
             if (!isCandidate(value)) return;
             const root = find(value);
+            if (escaped.has(root)) return;
             escaped.add(root);
+            reasons.set(root, reason);
+        };
+        const escapeAll = (values: Iterable<Allocation>, reason: string) => {
+            for (const value of values) escape(value, reason);
         };
         const holds = (value: object): readonly Allocation[] => [
             ...(nodes.get(value)?.values ?? []),
@@ -1930,7 +1980,8 @@ export function analyzeStorage(
                 mixed.push(place);
             else natives.forEach((each) => union(each, natives[0]!));
         }
-        for (const place of mixed) place.values.forEach(escape);
+        for (const place of mixed)
+            escapeAll(place.values, "held with values of another kind");
         // A struct's field is one place across the layouts it unites: what
         // their slots hold is one group too, to a fixed point.
         for (let united = true; united;) {
@@ -1954,7 +2005,10 @@ export function analyzeStorage(
                     if (natives.length === 0) continue;
                     const kinds = new Set(natives.map(nativeKind));
                     if (natives.length !== values.length || kinds.size > 1) {
-                        values.forEach(escape);
+                        escapeAll(
+                            values,
+                            `field ${each.name} holds values of several kinds`,
+                        );
                         continue;
                     }
                     for (const native of natives)
@@ -1993,7 +2047,7 @@ export function analyzeStorage(
                 kinds.size !== 1 ||
                 (kind !== "string" && kind !== "number")
             )
-                escape(map);
+                escape(map, "its keys are not all strings or all numbers");
         }
         // The absent value of each group's places: a struct reference is null
         // for one (null or undefined); an array is never absent natively.
@@ -2025,18 +2079,26 @@ export function analyzeStorage(
         }
         for (const [root, kinds] of absentKinds)
             if (kinds.has("both") || kinds.size > 1 || !isLayout(root))
-                escape(root);
+                escape(
+                    root,
+                    isLayout(root)
+                        ? "absent as null and as undefined"
+                        : "may be absent, which only a struct is natively",
+                );
         // Places a dynamic caller writes: the parameters and results of
         // functions called through a value (closures, methods), a Map's values.
-        const dynamicFunctions = new Set<IrFunction>();
+        const dynamicFunctions = new Map<IrFunction, string>();
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 if (
                     value.kind === "closure" &&
                     !callbacks.has(value.function) &&
                     !closureCandidates.has(value.function)
-                )
-                    dynamicFunctions.add(value.function);
+                ) {
+                    const why = closureIneligibility(value.function)!;
+                    dynamicFunctions.set(value.function, why);
+                    dynamic.set(value.function, why);
+                }
             });
         // A native class's methods and constructor are called directly, while
         // its instances stay native (`classMembers`).
@@ -2051,31 +2113,38 @@ export function analyzeStorage(
         ];
         for (const cls of program.classes) {
             if (nativeClasses.has(cls)) continue;
-            for (const method of cls.methods.values())
-                dynamicFunctions.add(method);
-            for (const accessor of [
-                ...cls.accessors.values(),
-                ...cls.privates.flatMap((name) =>
-                    name.member.kind === "accessor" ? [name.member] : [],
+            const why = `a member of class ${cls.name}, ${classIneligibility(cls)}`;
+            const members = [
+                ...cls.methods.values(),
+                ...[
+                    ...cls.accessors.values(),
+                    ...cls.privates.flatMap((name) =>
+                        name.member.kind === "accessor" ? [name.member] : [],
+                    ),
+                ].flatMap((accessor) =>
+                    [accessor.get, accessor.set].filter(
+                        (each): each is IrFunction => each !== undefined,
+                    ),
                 ),
-            ]) {
-                if (accessor.get) dynamicFunctions.add(accessor.get);
-                if (accessor.set) dynamicFunctions.add(accessor.set);
-            }
-            for (const name of cls.privates)
-                if (name.member.kind === "method")
-                    dynamicFunctions.add(name.member.function);
-            for (const keyed of cls.keyedMethods)
-                dynamicFunctions.add(keyed.function);
-            if (cls.construct) dynamicFunctions.add(cls.construct);
+                ...cls.privates.flatMap((name) =>
+                    name.member.kind === "method" ? [name.member.function] : [],
+                ),
+                ...cls.keyedMethods.map((keyed) => keyed.function),
+                ...(cls.construct ? [cls.construct] : []),
+            ];
+            for (const member of members) dynamicFunctions.set(member, why);
         }
-        /** What a function called dynamically takes and returns is dynamic. */
-        const calledDynamically = (fn: IrFunction): void => {
+        /**
+         * What a function called dynamically takes and returns is dynamic;
+         * `why` it is called so.
+         */
+        const calledDynamically = (fn: IrFunction, why: string): void => {
+            const reason = `taken or returned by ${fn.name || "a function"} (${site(fn.declaration)}), called dynamically: ${why}`;
             for (const parameter of fn.parameters)
-                holds(parameter.local).forEach(escape);
-            for (const value of returns.get(fn)?.values ?? []) escape(value);
+                escapeAll(holds(parameter.local), reason);
+            escapeAll(returns.get(fn)?.values ?? [], reason);
         };
-        dynamicFunctions.forEach(calledDynamically);
+        for (const [fn, why] of dynamicFunctions) calledDynamically(fn, why);
         // An engine operation takes a typed array of its parameter's
         // elements (`EngineArgument` "typed-array", "pixels") as it is.
         const engineTypedArguments = (
@@ -2173,7 +2242,11 @@ export function analyzeStorage(
                             ).kind === "number",
                     );
                 if (supported) dataViews.push([site, owner?.object]);
-                else escape(site);
+                else
+                    escape(
+                        site,
+                        "a DataView of a source native code does not view",
+                    );
             });
         // The typed arrays copied one into the other (`target.set(source)`):
         // native together, or dynamic together.
@@ -2584,7 +2657,11 @@ export function analyzeStorage(
                 const held = holds(value).filter(isCandidate);
                 if (held.length === 0) return;
                 for (const each of held)
-                    if (!(allowed?.(each) ?? false)) escape(each);
+                    if (!(allowed?.(each) ?? false))
+                        escape(
+                            each,
+                            `a use native code does not spell: ${value.kind} in ${useContext(value.node)} at ${site(value.node)}`,
+                        );
             });
         // A place given a value the analysis does not follow (a library
         // result, an untracked parameter) holds a dynamic object then.
@@ -2663,7 +2740,10 @@ export function analyzeStorage(
             if (known) known.push(value);
             else placeStores.set(place, [value]);
             if (untracked(value) && !unboxedTyped(place, value)) {
-                place.values.forEach(escape);
+                escapeAll(
+                    place.values,
+                    `stored with a value the analysis does not follow at ${site(value.node)}`,
+                );
                 untrackedPlaces.add(place);
             }
         };
@@ -2951,7 +3031,11 @@ export function analyzeStorage(
                                             isArraySite(held) ||
                                             isTypedSite(held),
                                     )))));
-                if (!supported) escape(site);
+                if (!supported)
+                    escape(
+                        site,
+                        "a typed array of a source native code does not copy",
+                    );
                 else if (!view && source && holds(source.value).length > 0)
                     copiedFrom.push([site, source.value]);
             });
@@ -2995,14 +3079,21 @@ export function analyzeStorage(
             size = escaped.size;
             // An operation spelled generically creates a dynamic array, and
             // one creating a dynamic array is spelled generically.
-            for (const [site, call] of created) {
-                if (!nativeCall(call)) escape(site);
+            for (const [created_, call] of created) {
+                if (!nativeCall(call))
+                    escape(
+                        created_,
+                        `made by an operation spelled generically at ${site(call.node)}`,
+                    );
                 if (
-                    escaped.has(find(site)) &&
+                    escaped.has(find(created_)) &&
                     call.callee.kind === "intrinsic" &&
                     call.callee.receiver
                 )
-                    holds(call.callee.receiver).forEach(escape);
+                    escapeAll(
+                        holds(call.callee.receiver),
+                        `the receiver of an operation making a dynamic array at ${site(call.node)}`,
+                    );
             }
             // A record read by index holds one native group in all its
             // fields, which a read gives (none where it lacks the index).
@@ -3019,9 +3110,11 @@ export function analyzeStorage(
                             for (const layout of members(find(native)).filter(
                                 isLayout,
                             ))
-                                fields
-                                    .get(`${layout.id}.${each.name}`)
-                                    ?.values.forEach(escape);
+                                escapeAll(
+                                    fields.get(`${layout.id}.${each.name}`)
+                                        ?.values ?? [],
+                                    `field ${each.name} is given a value the analysis does not follow`,
+                                );
             for (const layout of indexedRecords) {
                 if (escaped.has(find(layout))) continue;
                 const values = members(find(layout))
@@ -3039,25 +3132,36 @@ export function analyzeStorage(
                             : undefined,
                     ),
                 );
-                if (roots.size !== 1 || roots.has(undefined)) escape(layout);
+                if (roots.size !== 1 || roots.has(undefined))
+                    escape(
+                        layout,
+                        "a record read by index whose fields hold no one native group",
+                    );
             }
             // An escaped class's methods and an escaped closure are called
             // dynamically.
             for (const cls of nativeClasses)
                 if (escaped.has(find(cls.layout)))
-                    classMembers(cls).forEach(calledDynamically);
+                    for (const member of classMembers(cls))
+                        calledDynamically(
+                            member,
+                            `a member of class ${cls.name}, held dynamically`,
+                        );
             // A DataView held dynamically reads its typed array's buffer
             // object, which only a dynamic typed array has.
             for (const [site, owner] of dataViews)
                 if (owner && escaped.has(find(site)))
-                    holds(owner).forEach(escape);
-            for (const [site, source] of copiedFrom)
+                    escapeAll(
+                        holds(owner),
+                        "a typed array whose buffer a dynamic DataView reads",
+                    );
+            for (const [copy, source] of copiedFrom)
                 if (
                     holds(source).some(
                         (each) => !isCandidate(each) || escaped.has(find(each)),
                     )
                 )
-                    escape(site);
+                    escape(copy, "a typed array copying a dynamic source");
             for (const [target, source] of typedCopies) {
                 const copied = [...holds(target), ...holds(source)];
                 if (
@@ -3067,11 +3171,16 @@ export function analyzeStorage(
                         (each) => !isCandidate(each) || escaped.has(find(each)),
                     )
                 )
-                    copied.forEach(escape);
+                    escapeAll(
+                        copied,
+                        "a typed array copied to or from a dynamic one",
+                    );
             }
             for (const fn of closureCandidates)
-                if (escaped.has(find(fn))) calledDynamically(fn);
-                else if (reachesItself(fn)) escape(fn);
+                if (escaped.has(find(fn)))
+                    calledDynamically(fn, "a closure held dynamically");
+                else if (reachesItself(fn))
+                    escape(fn, "a closure its own cells hold");
             // A callback an operation spelled generically calls is called
             // dynamically: what it takes and returns is dynamic.
             for (const [call, callback] of callbackCalls) {
@@ -3083,30 +3192,39 @@ export function analyzeStorage(
                               (each) =>
                                   !isCandidate(each) || escaped.has(find(each)),
                           ) || !nodes.get(call)?.values.size;
-                if (generic) calledDynamically(callback);
+                if (generic)
+                    calledDynamically(
+                        callback,
+                        `a callback of an operation spelled generically at ${site(call.node)}`,
+                    );
             }
             // A layout native code never holds (a class's, a reshaped
             // literal's) holds its fields dynamically.
             for (const layout of program.layouts)
                 if (!candidate(layout)) {
                     for (const each of layout.fields)
-                        fields
-                            .get(`${layout.id}.${each.name}`)
-                            ?.values.forEach(escape);
+                        escapeAll(
+                            fields.get(`${layout.id}.${each.name}`)?.values ??
+                                [],
+                            `held by ${describe(layout)}: ${layoutIneligibility(layout)}`,
+                        );
                 }
             for (const native of all) {
                 if (!escaped.has(find(native))) continue;
+                const holder = `held by ${describe(find(native))}, held dynamically`;
                 if (
                     isArraySite(native) ||
                     isMapSite(native) ||
                     isTypedSite(native)
                 )
-                    native.element.values.forEach(escape);
+                    escapeAll(native.element.values, holder);
                 else if (isLayout(native))
                     for (const each of native.fields)
-                        fields
-                            .get(`${native.id}.${each.name}`)
-                            ?.values.forEach(escape);
+                        escapeAll(
+                            fields.get(`${native.id}.${each.name}`)?.values ??
+                                [],
+                            holder,
+                        );
             }
             for (const root of new Set(all.map(find)))
                 if (
@@ -3114,12 +3232,13 @@ export function analyzeStorage(
                     !escaped.has(root)
                 ) {
                     const element = elementKind(root);
-                    if (
-                        !element ||
-                        (element.kind === "group" && escaped.has(element.group))
-                    ) {
-                        escape(root);
-                    }
+                    if (!element)
+                        escape(root, "its elements are of no one native kind");
+                    else if (
+                        element.kind === "group" &&
+                        escaped.has(element.group)
+                    )
+                        escape(root, "its elements are held dynamically");
                 }
         }
         const groups = new Map<NativeAllocation, NativeAllocation>();
@@ -3231,6 +3350,12 @@ export function analyzeStorage(
                     root,
                     [...keyKinds.get(root)!][0] as "string" | "number",
                 );
+        for (const layout of program.layouts)
+            if (!isCandidate(layout))
+                dynamic.set(layout, layoutIneligibility(layout));
+        for (const native of all)
+            if (escaped.has(find(native)))
+                dynamic.set(native, reasons.get(find(native))!);
         return {
             groups,
             elements,
@@ -3238,6 +3363,7 @@ export function analyzeStorage(
             absents,
             keys: mapKeys,
             calledLocals,
+            dynamic,
         };
     }
     const natives = nativeAllocations();
@@ -3346,10 +3472,102 @@ export function analyzeStorage(
             [...(storedNode(value)?.values ?? [])]
                 .filter(isLayout)
                 .sort((left, right) => left.id - right.id),
+        report: () => {
+            const typeText = (type: ts.Type) =>
+                checker.typeToString(type).slice(0, 100);
+            // Why a place of `type`, held as `held` and holding `values`,
+            // is dynamic, if it is.
+            const placeReason = (
+                held: IrRepresentation,
+                type: ts.Type,
+                values: ReadonlySet<Allocation>,
+            ): string | undefined => {
+                switch (held.kind) {
+                    case "dynamic":
+                        return `its type, ${typeText(type)}`;
+                    case "handle":
+                    case "resource":
+                        return held.absent === "none"
+                            ? undefined
+                            : `an engine object that may be absent, ${typeText(type)}`;
+                    case "object":
+                    case "array":
+                    case "function": {
+                        if (values.size === 0)
+                            return `a value the analysis does not follow, ${typeText(type)}`;
+                        const dynamicOnes = [...values].filter((value) =>
+                            natives.dynamic.has(value),
+                        );
+                        return dynamicOnes.length === 0
+                            ? "several native groups"
+                            : `holds ${describe(dynamicOnes[0]!)}${dynamicOnes.length > 1 ? ` and ${dynamicOnes.length - 1} more` : ""}`;
+                    }
+                    default:
+                        return undefined;
+                }
+            };
+            const lines = [...natives.dynamic].map(
+                ([value, reason]) =>
+                    `allocation\t${describe(value)}\t${reason}`,
+            );
+            for (const fn of program.functions)
+                for (const local of new Set([
+                    ...fn.parameters.map((parameter) => parameter.local),
+                    ...fn.locals,
+                ])) {
+                    const reason = placeReason(
+                        representation(local),
+                        local.type,
+                        nodes.get(local)?.values ?? new Set(),
+                    );
+                    if (reason)
+                        lines.push(
+                            `local\t${local.name} at ${site(local.declaration)}\t${reason}`,
+                        );
+                }
+            for (const [root, slots] of natives.structFields)
+                for (const slot of slots) {
+                    if (slot.kind !== "value") continue;
+                    const field = root.fields.find(
+                        (each) => each.name === slot.name,
+                    )!;
+                    const values = new Set(
+                        program.layouts
+                            .filter(
+                                (layout) => natives.groups.get(layout) === root,
+                            )
+                            .flatMap((layout) => [
+                                ...(fields.get(`${layout.id}.${slot.name}`)
+                                    ?.values ?? []),
+                            ]),
+                    );
+                    lines.push(
+                        `field\t${slot.name} of ${describe(root)}\t${placeReason(representationOf(checker, field.type, bakedVideos), field.type, values) ?? "its stores, of several kinds"}`,
+                    );
+                }
+            return lines;
+        },
     };
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
+
+/** The syntax a use is in (`IrStorage.report`): its parent's kind, a call's callee. */
+function useContext(node: ts.Node): string {
+    let parent = node.parent;
+    while (
+        parent &&
+        (ts.isParenthesizedExpression(parent) ||
+            ts.isAsExpression(parent) ||
+            ts.isNonNullExpression(parent))
+    )
+        parent = parent.parent;
+    if (!parent) return "no syntax";
+    const kind = ts.SyntaxKind[parent.kind];
+    return ts.isCallExpression(parent) || ts.isNewExpression(parent)
+        ? `${kind} ${parent.expression.getText().slice(0, 60)}`
+        : kind;
+}
 
 /**
  * How a value of `type` is held: a primitive kind, an object, an array of

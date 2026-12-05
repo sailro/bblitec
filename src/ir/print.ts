@@ -381,7 +381,8 @@ function layoutName(layout: IrLayout): string {
     return `L${layout.id}`;
 }
 
-function site(node: ts.Node): string {
+/** A node's source position: file, line, column. */
+export function site(node: ts.Node): string {
     const file = node.getSourceFile();
     const { line, character } = file.getLineAndCharacterOfPosition(
         node.getStart(file),

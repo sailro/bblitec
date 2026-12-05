@@ -1,5 +1,6 @@
 import { programBakesVideos } from "../compiler/executed-video-function.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import { appendFileSync } from "node:fs";
 import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
 import { projectCompileResult } from "../compiler/compile-result.js";
@@ -449,6 +450,16 @@ function compileIrProgram(
 
 /** The compile result of a lowered entry, its C++ spelled. */
 function compileLowered(lowered: IrCompilation): CompileResult {
+    // Why storage holds values dynamically, appended to the file named
+    // (`docs/debugging.md`).
+    const report = process.env.BBLITE_STORAGE_REPORT;
+    if (report)
+        appendFileSync(
+            report,
+            [`# ${lowered.parts.source}`, ...lowered.storage.report(), ""].join(
+                "\n",
+            ),
+        );
     const result = projectCompileResult({
         ...lowered.parts,
         render: (features) => {
