@@ -7,6 +7,7 @@ import ts from "typescript";
 import { unionMembers, valueKindOf } from "../compiler/type-facts.js";
 import type {
     IrBlock,
+    IrClass,
     IrExpression,
     IrFunction,
     IrProgram,
@@ -249,68 +250,126 @@ export function hasEffects(expression: IrExpression, reads: boolean): boolean {
 }
 
 /**
- * Whether evaluating `block` may reach the instance a constructor makes:
- * it reads `this` or `super`, or makes an arrow function that does.
+ * Whether evaluating `block` reaches the instance a constructor of `owner`
+ * makes only to read its fields `settled` names, to store into its fields,
+ * and to call its methods that do no more (`visiting` the ones being
+ * checked): no `super`, no accessor, no arrow function reading `this`,
+ * and `this` never given as a value.
  */
-function reachesThis(block: IrBlock): boolean {
-    let found = false;
-    const visit = (value: IrExpression): void => {
+function settledReads(
+    block: IrBlock,
+    owner: IrClass,
+    settled: ReadonlySet<string>,
+    visiting: Set<IrFunction>,
+): boolean {
+    const allowed = new Set<IrExpression>();
+    let safe = true;
+    const method = (name: string): IrFunction | undefined =>
+        owner.accessors.has(name) ? undefined : owner.methods.get(name);
+    walker((value) => {
+        if (!safe) return;
+        if (value.kind === "this") {
+            if (!allowed.has(value)) safe = false;
+            return;
+        }
         if (
-            value.kind === "this" ||
             value.kind === "super-property" ||
-            (value.kind === "call" &&
-                (value.callee.kind === "super" ||
-                    value.callee.kind === "super-method" ||
-                    value.callee.kind === "super-library")) ||
             (value.kind === "closure" &&
                 ts.isArrowFunction(value.function.declaration) &&
-                reachesThis(value.function.body))
+                !settledReads(value.function.body, owner, new Set(), visiting))
+        ) {
+            safe = false;
+            return;
+        }
+        if (value.kind === "property" && value.object.kind === "this") {
+            if (owner.accessors.has(value.name) || !settled.has(value.name))
+                safe = false;
+            else allowed.add(value.object);
+        } else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            value.target.object.kind === "this" &&
+            !owner.accessors.has(value.target.name)
         )
-            found = true;
-    };
-    walker(visit).block(block);
-    return found;
+            allowed.add(value.target.object);
+        else if (value.kind === "call") {
+            const callee = value.callee;
+            if (
+                callee.kind === "super" ||
+                callee.kind === "super-method" ||
+                callee.kind === "super-library"
+            )
+                safe = false;
+            else if (
+                callee.kind === "method" &&
+                callee.receiver.kind === "this"
+            ) {
+                const called = method(callee.name);
+                if (
+                    !called ||
+                    (!visiting.has(called) &&
+                        !settledReads(
+                            called.body,
+                            owner,
+                            settled,
+                            visiting.add(called),
+                        ))
+                )
+                    safe = false;
+                else allowed.add(callee.receiver);
+            }
+        }
+    }).block(block);
+    return safe;
 }
 
 /**
- * The field declarations' first, undefined values a constructor's
- * `statements` store over before code that could read the field runs
- * (`overwritten`): until then no statement reaches the instance
- * (`reachesThis`) but to store a value into a field of `this`.
+ * The field declarations' first, undefined values a constructor of `owner`
+ * stores over in its top-level `statements` before code that could read
+ * the field runs (`overwritten`): until then each statement declares a
+ * local or evaluates an expression reaching the instance only to read the
+ * fields stored so far, store fields and call its methods that do no more
+ * (`settledReads`).
  */
 export function overwrittenDefinitions(
     statements: readonly IrStatement[],
+    owner: IrClass,
 ): ReadonlySet<IrExpression & { kind: "assign" }> {
     const pending: (IrExpression & { kind: "assign" })[] = [];
+    const settled = new Set<string>();
     const overwritten = new Set<IrExpression & { kind: "assign" }>();
     for (const statement of statements) {
+        if (
+            (statement.kind !== "expression" && statement.kind !== "declare") ||
+            !settledReads(
+                { statements: [statement] },
+                owner,
+                settled,
+                new Set(),
+            )
+        )
+            break;
         const store =
             statement.kind === "expression" &&
             statement.value.kind === "assign" &&
             statement.value.operator === undefined &&
             statement.value.target.kind === "property" &&
-            statement.value.target.object.kind === "this" &&
-            !reachesThis({
-                statements: [
-                    { kind: "expression", value: statement.value.value },
-                ],
-            })
+            statement.value.target.object.kind === "this"
                 ? statement.value
                 : undefined;
-        if (!store) {
-            if (reachesThis({ statements: [statement] })) break;
+        if (!store || store.target.kind !== "property") continue;
+        const name = store.target.name;
+        if (ts.isPropertyDeclaration(store.node) && !store.node.initializer) {
+            pending.push(store);
             continue;
         }
-        const name = store.target.kind === "property" ? store.target.name : "";
-        if (ts.isPropertyDeclaration(store.node) && !store.node.initializer)
-            pending.push(store);
-        else
-            for (const definition of pending)
-                if (
-                    definition.target.kind === "property" &&
-                    definition.target.name === name
-                )
-                    overwritten.add(definition);
+        settled.add(name);
+        for (const definition of pending)
+            if (
+                definition.target.kind === "property" &&
+                definition.target.name === name
+            )
+                overwritten.add(definition);
     }
     return overwritten;
 }

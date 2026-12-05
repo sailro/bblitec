@@ -258,17 +258,73 @@ type NativeElement =
     | { readonly kind: "number" | "boolean" | "string" }
     | { readonly kind: "group"; readonly group: NativeAllocation };
 
-/** A native struct's field: a native group's value, a primitive, or a dynamic value. */
+/**
+ * A native struct's field: a native group's value, a value held as its
+ * stores hold it (`fieldHeldKey`), or a dynamic value.
+ */
 type NativeField =
     | {
           readonly name: string;
-          readonly kind: "number" | "string" | "boolean" | "value";
+          readonly kind: "value";
+          /** What its stores give, by `fieldHeldKey` (`IrStorage.report`). */
+          readonly stores: readonly string[];
+      }
+    | {
+          readonly name: string;
+          readonly kind: "held";
+          readonly representation: IrRepresentation;
       }
     | {
           readonly name: string;
           readonly kind: "group";
           readonly group: NativeAllocation;
       };
+
+/**
+ * The key of a value a native struct's field may hold as its stores hold
+ * it: a primitive, a primitive that may be absent, or an engine object
+ * where the program holds them (`engineObjects`).
+ */
+function fieldHeldKey(
+    held: IrRepresentation,
+    engineObjects: boolean,
+): string | undefined {
+    switch (held.kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+            return held.kind;
+        case "optional":
+            return held.value.kind === "number" ||
+                held.value.kind === "string" ||
+                held.value.kind === "boolean" ||
+                held.value.kind === "bigint"
+                ? `optional:${held.absent}:${held.value.kind}`
+                : undefined;
+        case "handle":
+            return engineObjects && held.absent === "none"
+                ? `handle:${held.handle}`
+                : undefined;
+        case "resource":
+            return engineObjects && held.absent === "none"
+                ? `resource:${held.resource}`
+                : undefined;
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * How a native struct holds a field's value (`fieldHeldKey`): an engine
+ * object as one that may be absent, the struct being made before its
+ * fields are stored; its reads are of the present one.
+ */
+function fieldRepresentation(held: IrRepresentation): IrRepresentation {
+    return held.kind === "handle" || held.kind === "resource"
+        ? { kind: "optional", value: held, absent: "undefined" }
+        : held;
+}
 
 /**
  * The allocations native code holds (`nativeAllocations`): each one's
@@ -1494,8 +1550,7 @@ export function analyzeStorage(
         // A field held dynamically is read as its type and stores say.
         if (value.kind === "property") {
             const field = nativeField(value.object, value.name);
-            if (field && field.kind !== "group" && field.kind !== "value")
-                return { kind: field.kind };
+            if (field?.kind === "held") return field.representation;
         }
         const checked = produced(
             value.type,
@@ -1600,11 +1655,21 @@ export function analyzeStorage(
                 );
             case "local":
                 return unchecked.has(value.local);
-            // The checker types `a ?? b` as `a`'s type where it deems `a`
-            // never nullish, which an unchecked read of `a` may be: `b`,
-            // which that type omits, is the result then.
+            // `a && b` gives an absent `a`. `a ?? b` and `a || b` give `b`
+            // in its place: the checker types the result as `a`'s type
+            // where it deems `a` never absent, which an unchecked read of
+            // `a` may be, and `b` may be of a kind that type omits.
             case "logical":
-                return forced(value.right) || forced(value.left);
+                return value.operator === "&&"
+                    ? forced(value.left) || forced(value.right)
+                    : forced(value.right) ||
+                          representationOf(
+                              checker,
+                              value.right.type,
+                              bakedVideos,
+                          ).kind !==
+                              representationOf(checker, value.type, bakedVideos)
+                                  .kind;
             case "conditional":
                 return forced(value.then) || forced(value.otherwise);
             case "assign":
@@ -1933,12 +1998,16 @@ export function analyzeStorage(
                 : "a literal reshaped after it is made";
         // Why each allocation storage holds dynamically is (`IrStorage.report`).
         const dynamic = new Map<Allocation, string>();
-        /** What a place may hold together: one class's instances, literals of one key list, or arrays. */
+        /**
+         * What a place may hold together: one class's instances, literals
+         * (one struct of all their fields, each absent where a literal
+         * lacks it), or arrays.
+         */
         const nativeKind = (native: Native): string =>
             isLayout(native)
                 ? native.kind === "class"
                     ? `class:${native.id}`
-                    : `layout:${keys(native)}`
+                    : "literal"
                 : isMapSite(native)
                   ? "map"
                   : isTypedSite(native)
@@ -1948,6 +2017,21 @@ export function analyzeStorage(
                       : "array";
         const keys = (layout: IrLayout) =>
             layout.fields.map((field) => field.name).join("\0");
+        /** The fields of layouts held together, in their first layout's order. */
+        const fieldNames = (layouts: readonly IrLayout[]): string[] => [
+            ...new Set(
+                [...layouts]
+                    .sort((left, right) => left.id - right.id)
+                    .flatMap((layout) =>
+                        layout.fields.map((each) => each.name),
+                    ),
+            ),
+        ];
+        /** Whether some of the layouts held together lack field `name`. */
+        const lacked = (layouts: readonly IrLayout[], name: string): boolean =>
+            layouts.some(
+                (layout) => !layout.fields.some((each) => each.name === name),
+            );
         // Union-find over the candidates: the allocations a place holds
         // together are one struct, one array, one map or one typed array.
         const escaped = new Set<Native>();
@@ -2020,10 +2104,9 @@ export function analyzeStorage(
                     ]);
                 }
             for (const layouts of layoutsOf.values())
-                for (const each of layouts[0]!.fields) {
+                for (const name of fieldNames(layouts)) {
                     const values = layouts.flatMap((layout) => [
-                        ...(fields.get(`${layout.id}.${each.name}`)?.values ??
-                            []),
+                        ...(fields.get(`${layout.id}.${name}`)?.values ?? []),
                     ]);
                     const natives = values.filter(isCandidate);
                     if (natives.length === 0) continue;
@@ -2031,7 +2114,15 @@ export function analyzeStorage(
                     if (natives.length !== values.length || kinds.size > 1) {
                         escapeAll(
                             values,
-                            `field ${each.name} holds values of several kinds`,
+                            `field ${name} holds values of several kinds`,
+                        );
+                        continue;
+                    }
+                    // A native value a literal's absent field would hold.
+                    if (lacked(layouts, name)) {
+                        escapeAll(
+                            values,
+                            `field ${name}, which some literals of its struct lack`,
                         );
                         continue;
                     }
@@ -2280,8 +2371,17 @@ export function analyzeStorage(
         };
         const hasField = (name: string) => (native: Native) =>
             isLayout(native)
-                ? native.fields.some((each) => each.name === name) ||
-                  native.class?.accessors.has(name) === true
+                ? native.class
+                    ? native.fields.some((each) => each.name === name) ||
+                      native.class.accessors.has(name)
+                    : // A literal's struct has every field of the literals
+                      // held with it.
+                      program.layouts.some(
+                          (layout) =>
+                              isCandidate(layout) &&
+                              find(layout) === find(native) &&
+                              layout.fields.some((each) => each.name === name),
+                      )
                 : isMapSite(native)
                   ? name === "size"
                   : isTypedSite(native)
@@ -2552,8 +2652,28 @@ export function analyzeStorage(
                                 value.arguments.length === 1 &&
                                 !value.arguments[0]!.spread
                             ) {
-                                // A struct's keys are its fields' names.
-                                use(value.arguments[0]!.value, isLayout);
+                                // A struct's keys are its fields' names,
+                                // where its literals share them.
+                                const keyed = value.arguments[0]!.value;
+                                use(keyed, isLayout);
+                                for (const held of holds(keyed))
+                                    if (isCandidate(held) && isLayout(held)) {
+                                        const root = find(held);
+                                        const lists = new Set(
+                                            program.layouts
+                                                .filter(
+                                                    (layout) =>
+                                                        isCandidate(layout) &&
+                                                        find(layout) === root,
+                                                )
+                                                .map(keys),
+                                        );
+                                        if (lists.size > 1)
+                                            escape(
+                                                held,
+                                                "its keys are read, which its literals do not share",
+                                            );
+                                    }
                             } else if (value.callee.kind === "method") {
                                 const name = value.callee.name;
                                 use(
@@ -2875,12 +2995,12 @@ export function analyzeStorage(
                             }
                             return;
                         }
+                        // A literal's field is a place even where no flow
+                        // reads it.
                         case "object":
                             value.layout.fields.forEach((each, index) =>
                                 stored(
-                                    fields.get(
-                                        `${value.layout.id}.${each.name}`,
-                                    ),
+                                    field(value.layout, each.name),
                                     value.fields[index],
                                 ),
                             );
@@ -3293,16 +3413,40 @@ export function analyzeStorage(
                     const slot = fields.get(`${layout.id}.${name}`);
                     return slot ? [slot] : [];
                 });
-        const primitive = (
-            kind: string,
-        ): kind is "number" | "string" | "boolean" =>
-            kind === "number" || kind === "string" || kind === "boolean";
-        const fieldKinds = new Map<string, NativeField["kind"]>();
+        // A field holds a native group's values, a value as its stores
+        // hold it (by its key, `heldKey`), or a dynamic value.
+        const heldFields = new Map<string, IrRepresentation>();
+        const heldKey = (held: IrRepresentation): string => {
+            const key = fieldHeldKey(held, engineObjects);
+            if (key !== undefined) heldFields.set(key, held);
+            return key ?? "dynamic";
+        };
+        // A field's key where a literal lacking it reads it undefined.
+        const absentHeldKey = (key: string): string => {
+            const held = heldFields.get(key);
+            return held &&
+                (held.kind === "number" ||
+                    held.kind === "string" ||
+                    held.kind === "boolean" ||
+                    held.kind === "bigint")
+                ? heldKey({
+                      kind: "optional",
+                      value: held,
+                      absent: "undefined",
+                  })
+                : held?.kind === "optional" && held.absent === "undefined"
+                  ? key
+                  : "dynamic";
+        };
+        const fieldKinds = new Map<string, string>();
+        // What a dynamic field's stores give (`IrStorage.report`).
+        const storeKinds = new Map<string, readonly string[]>();
         const roots = [...new Set(groups.values())].filter(isLayout);
         for (let changed = true; changed;) {
             changed = false;
             for (const root of roots)
-                for (const each of root.fields) {
+                for (const name of fieldNames(members(root).filter(isLayout))) {
+                    const each = { name };
                     const key = `${root.id}.${each.name}`;
                     if (fieldKinds.get(key) === "value") continue;
                     const slots = slotsOf(root, each.name);
@@ -3319,22 +3463,36 @@ export function analyzeStorage(
                                 const source = nativeRead(store);
                                 return source !== undefined
                                     ? (fieldKinds.get(source) ??
-                                          representationOf(
-                                              checker,
-                                              store.type,
-                                              bakedVideos,
-                                          ).kind)
-                                    : representation(store).kind;
+                                          heldKey(
+                                              representationOf(
+                                                  checker,
+                                                  store.type,
+                                                  bakedVideos,
+                                              ),
+                                          ))
+                                    : heldKey(representation(store));
                             }),
                     );
-                    const [kind] = kinds;
+                    // A literal lacking the field reads it undefined: a
+                    // primitive is optional there.
+                    const decidedKinds = new Set(
+                        lacked(members(root).filter(isLayout), name)
+                            ? [...kinds].map(absentHeldKey)
+                            : kinds,
+                    );
+                    const [kind] = decidedKinds;
                     const decided =
                         held.length === 0 &&
-                        kinds.size === 1 &&
+                        decidedKinds.size === 1 &&
                         kind &&
-                        primitive(kind)
+                        heldFields.has(kind)
                             ? kind
                             : "value";
+                    if (decided === "value")
+                        storeKinds.set(key, [
+                            ...kinds,
+                            ...(held.length > 0 ? ["an allocation"] : []),
+                        ]);
                     if (fieldKinds.get(key) !== decided) {
                         fieldKinds.set(key, decided);
                         changed = true;
@@ -3344,18 +3502,34 @@ export function analyzeStorage(
         for (const root of roots)
             structFields.set(
                 root,
-                root.fields.map((each): NativeField => {
-                    const kind = fieldKinds.get(`${root.id}.${each.name}`)!;
-                    if (kind !== "group") return { name: each.name, kind };
-                    const held = slotsOf(root, each.name).flatMap((slot) => [
-                        ...slot.values,
-                    ]);
-                    return {
-                        name: each.name,
-                        kind,
-                        group: find(held.find(isCandidate)!),
-                    };
-                }),
+                fieldNames(members(root).filter(isLayout)).map(
+                    (name): NativeField => {
+                        const each = { name };
+                        const kind = fieldKinds.get(`${root.id}.${each.name}`)!;
+                        if (kind === "value")
+                            return {
+                                name: each.name,
+                                kind,
+                                stores:
+                                    storeKinds.get(`${root.id}.${each.name}`) ??
+                                    [],
+                            };
+                        if (kind !== "group")
+                            return {
+                                name: each.name,
+                                kind: "held",
+                                representation: heldFields.get(kind)!,
+                            };
+                        const held = slotsOf(root, each.name).flatMap(
+                            (slot) => [...slot.values],
+                        );
+                        return {
+                            name: each.name,
+                            kind,
+                            group: find(held.find(isCandidate)!),
+                        };
+                    },
+                ),
             );
         const absents = new Map<IrLayout, "null" | "undefined">();
         for (const [root, kinds] of absentKinds)
@@ -3464,7 +3638,7 @@ export function analyzeStorage(
                               )
                             : slot.kind === "value"
                               ? ({ kind: "dynamic" } as const)
-                              : ({ kind: slot.kind } as const),
+                              : fieldRepresentation(slot.representation),
                 })),
             })),
         field: (value) => {
@@ -3564,21 +3738,20 @@ export function analyzeStorage(
             for (const [root, slots] of natives.structFields)
                 for (const slot of slots) {
                     if (slot.kind !== "value") continue;
-                    const field = root.fields.find(
-                        (each) => each.name === slot.name,
-                    )!;
+                    const layouts = program.layouts.filter(
+                        (layout) => natives.groups.get(layout) === root,
+                    );
+                    const field = layouts
+                        .flatMap((layout) => layout.fields)
+                        .find((each) => each.name === slot.name)!;
                     const values = new Set(
-                        program.layouts
-                            .filter(
-                                (layout) => natives.groups.get(layout) === root,
-                            )
-                            .flatMap((layout) => [
-                                ...(fields.get(`${layout.id}.${slot.name}`)
-                                    ?.values ?? []),
-                            ]),
+                        layouts.flatMap((layout) => [
+                            ...(fields.get(`${layout.id}.${slot.name}`)
+                                ?.values ?? []),
+                        ]),
                     );
                     lines.push(
-                        `field\t${slot.name} of ${describe(root)}\t${placeReason(representationOf(checker, field.type, bakedVideos), field.type, values) ?? "its stores, of several kinds"}`,
+                        `field\t${slot.name} of ${describe(root)}\t${placeReason(representationOf(checker, field.type, bakedVideos), field.type, values) ?? `its stores give ${slot.stores.join(", ") || "nothing"}`}`,
                     );
                 }
             return lines;

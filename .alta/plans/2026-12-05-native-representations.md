@@ -22,7 +22,7 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 - [ ] 1. Optional values: `T | undefined` and `T | null` for every native kind (numbers, strings, booleans, arrays, maps, typed arrays, closures; structs have it), optional chaining reads and calls on them.
     - [x] Numbers, strings, booleans and BigInts absent as one of `undefined` or `null` (`std::optional`); both stay dynamic.
     - [x] Arrays, maps, typed arrays, closures, optional chaining on them; a field's first undefined value the constructor stores over is no store.
-    - [ ] Struct fields of every native kind (engine handles, optional primitives).
+    - [x] Struct fields of every native kind (engine handles, optional primitives); literals of different keys as one struct.
 - [ ] 2. Tuples: fixed-length arrays (`[x, y, z]`) as native tuples, their spreads into array literals and calls.
 - [ ] 3. String-keyed records: `Record<string, T>` and index signatures read and written by key as a native dictionary.
 - [ ] 4. Sets: `Set<T>` of primitives and native values.

@@ -240,8 +240,10 @@ test("layouts flow through parameters, fields, array elements and callbacks", ()
             .map((each) => each.id),
         [1],
     );
+    // Literals of different keys held together are one native struct.
     assert.deepEqual(storage.representation(at), {
-        kind: "object",
+        kind: "struct",
+        id: 1,
         absent: "none",
     });
     assert.deepEqual(representationOf(checker, number), { kind: "number" });

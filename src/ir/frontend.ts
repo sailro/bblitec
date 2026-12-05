@@ -2533,6 +2533,7 @@ class Frontend {
             // The fields' first values the constructor stores over.
             for (const store of overwrittenDefinitions(
                 ir.body.statements.slice(state.thisAt),
+                irClass,
             ))
                 (store as Mutable<typeof store>).overwritten = true;
             this.finish(state);

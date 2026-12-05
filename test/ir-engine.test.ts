@@ -11201,14 +11201,14 @@ main().catch(console.error);
     const getter = /(?:double|bbl::ir::Value) (f\d+_value)\(/.exec(cpp)?.[1];
     assert.ok(getter, "the getter's function");
     assert.match(cpp, new RegExp(`${getter}\\([^;]*\\) \\{`));
-    // The scene the field holds, unboxed, as the lvalue addToScene takes.
+    // The scene the native struct's field holds, passed as it is; the
+    // field's definition, which the constructor stores over, stores nothing.
+    assert.match(cpp, /std::optional<bbl::Scene> f\d+_scene\{\};/);
     assert.match(
         cpp,
-        /bbl::add_to_scene\(bbl::ir::as_lvalue\(bbl::ir::unbox_engine<bbl::Scene>\(/,
+        /bbl::add_to_scene\(bbl::ir::present_optional\(self->f\d+_scene, /,
     );
-    // The field's definition stores undefined, its value: never unboxed as
-    // the scene the field declares, which would throw.
-    assert.match(cpp, /self->f\d+_scene = bbl::ir::Value\(\)/);
+    assert.doesNotMatch(cpp, /f\d+_scene = bbl::ir::Value\(\)/);
     const tools = optionalNativeFixtureTools(false);
     if (tools) {
         const output = resolve("artifacts/ir-engine-native/getter-scene-field");

@@ -1590,6 +1590,9 @@ function lookup(key: string): number {
     }
     return cache.get(key) ?? 0;
 }
+function currentCache(): Map<string, number> | null {
+    return cache;
+}
 let bytes: Uint8Array | undefined;
 function byteAt(index: number): number {
     bytes ??= new Uint8Array([5, 6, 7]);
@@ -1610,16 +1613,21 @@ class Pipeline {
     stages: number[];
     onDone: ((value: number) => number) | undefined;
     total: number;
+    scale: number;
     constructor(count: number) {
         this.stages = evens(count) ?? [];
         this.total = total(this.stages);
+        this.scale = this.measure();
+    }
+    measure(): number {
+        return this.stages.length * 2;
     }
     finish(): number {
         return this.onDone?.(this.total) ?? -1;
     }
 }
 const pipeline = new Pipeline(9);
-console.log(pipeline.finish(), pipeline.stages.length);
+console.log(pipeline.finish(), pipeline.stages.length, pipeline.scale, currentCache()?.get("z") ?? 5);
 pipeline.onDone = (value) => value * offset;
 console.log(pipeline.finish());
 `;
@@ -1629,6 +1637,10 @@ console.log(pipeline.finish());
     assert.match(cpp, /std::optional<bbl::js::Array<double>>/);
     assert.match(cpp, /std::optional<bbl::js::TypedArray</);
     assert.match(cpp, /std::optional<std::tuple<[^>]*>> f\d+_onDone/);
+    // Fields the constructor stores before code could read them, calling
+    // a method that reads only the ones stored, are native.
+    assert.match(cpp, /double f\d+_total\{\};/);
+    assert.match(cpp, /double f\d+_scale\{\};/);
     const expected = nodeRun(source);
     assert.equal(expected.uncaught, undefined);
     return t.test(
@@ -1636,6 +1648,52 @@ console.log(pipeline.finish());
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/optional-natives", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds literals of different keys in one native struct, a field absent where a literal lacks it, as Node does", (t) => {
+    const source = `
+interface Special {
+    trigger: string;
+    speed: number;
+    key?: string;
+    wait?: number;
+}
+const SPECIALS: Special[] = [
+    { trigger: "push", speed: 2 },
+    { trigger: "walk", speed: 4, key: "blue" },
+    { trigger: "switch", speed: 8, wait: 3 },
+];
+function describe(special: Special): string {
+    return \`\${special.trigger}:\${special.speed}:\${special.key ?? "none"}:\${special.wait ?? -1}\`;
+}
+for (const special of SPECIALS) console.log(describe(special), special.key === undefined);
+type Shape = { kind: "circle"; radius: number } | { kind: "square"; side: number };
+function area(shape: Shape): number {
+    return shape.kind === "circle" ? shape.radius * shape.radius * 3 : shape.side * shape.side;
+}
+const shapes: Shape[] = [{ kind: "circle", radius: 2 }, { kind: "square", side: 3 }];
+let sum = 0;
+for (const shape of shapes) sum += area(shape);
+console.log(sum);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "literal-union.ts",
+    });
+    assert.match(cpp, /std::optional<std::string> f\d+_key\{\};/);
+    assert.match(cpp, /std::optional<double> f\d+_radius\{\};/);
+    assert.doesNotMatch(cpp, /make_object/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/literal-union", cpp, {
                 expectedOutput: expected.stdout,
                 flags: OBSERVE_CONSOLE_FLAGS,
             });
