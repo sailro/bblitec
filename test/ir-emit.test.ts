@@ -1516,6 +1516,58 @@ console.log(raw.buffer.byteLength, firstByte(raw.buffer));
     );
 });
 
+test("holds a primitive that may be absent unboxed, as Node does", (t) => {
+    const source = `
+function find(values: number[], wanted: number): number | undefined {
+    for (const value of values) if (value === wanted) return value;
+    return undefined;
+}
+function label(name?: string): string {
+    return name ?? "none";
+}
+function scale(factor: number | null): number {
+    if (factor === null) return -1;
+    return factor * 2;
+}
+let found: number | undefined = find([1, 2, 3], 2);
+const missing = find([1, 2, 3], 9);
+console.log(found, missing, found === 2, missing === undefined, missing ?? 7, typeof missing);
+found = undefined;
+console.log(found, found === undefined, !found, label(), label("x"), scale(null), scale(4));
+let flag: boolean | undefined;
+console.log(flag, flag ? "yes" : "no");
+flag = false;
+console.log(flag, flag === false, String(flag));
+function lookups(): string {
+    const ages = new Map<string, number>([["a", 1]]);
+    const stack: number[] = [4];
+    const a = ages.get("a");
+    const b = ages.get("b");
+    const top = stack.pop();
+    const none = stack.pop();
+    return \`\${a} \${b} \${top} \${none} \${b ?? 0}\`;
+}
+console.log(lookups());
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "optional-primitives.ts",
+    });
+    assert.match(cpp, /std::optional<double>/);
+    assert.match(cpp, /std::optional<std::string>/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/optional-primitives", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

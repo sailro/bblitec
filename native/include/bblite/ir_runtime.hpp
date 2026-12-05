@@ -1108,6 +1108,43 @@ template <typename T, typename Convert>
     return value.is<Undefined>() || value.is<Null>() || value.is<Hole>();
 }
 
+/** A primitive that may be absent, boxed: its value, or the absent value it stands for. */
+template <typename T> [[nodiscard]] Value box_optional(const std::optional<T>& value, bool null) {
+    if (value)
+        return box(*value);
+    return null ? Value(js::Null{}) : Value();
+}
+
+/** A value as a primitive that may be absent: none for the absent value it stands for. */
+template <typename T> [[nodiscard]] std::optional<T> unbox_optional(const Value& value, bool null) {
+    if (null ? value.is<js::Null>() : value.is<Undefined>())
+        return std::nullopt;
+    return unbox<T>(value);
+}
+
+/** A primitive narrowing proved present: its value; a TypeError where it is absent. */
+template <typename T>
+[[nodiscard]] const T& present_optional(const std::optional<T>& value, const char* site) {
+    if (!value) [[unlikely]]
+        throw js::NamedError("TypeError",
+                             std::string(site) + ": an absent value is used as present");
+    return *value;
+}
+
+/** Whether a primitive that may be absent is truthy: present, and its value truthy. */
+template <typename T> [[nodiscard]] bool truthy_optional(const std::optional<T>& value) {
+    if (!value)
+        return false;
+    if constexpr (std::is_same_v<T, bool>)
+        return *value;
+    else if constexpr (std::is_same_v<T, double>)
+        return *value != 0.0 && *value == *value;
+    else if constexpr (std::is_same_v<T, std::string>)
+        return !value->empty();
+    else
+        return truthy(box(*value));
+}
+
 /** `value === other` for a primitive `other`: the value's alternative compared, unboxed. */
 [[nodiscard]] inline bool strict_equals(const Value& value, bool other) {
     const auto* held = value.get_if<bool>();
@@ -2490,6 +2527,15 @@ double native_push(Values&& values, Items&&... items) {
     return static_cast<double>(values.size());
 }
 
+/** `values.pop()` of a native array held as a primitive that may be absent: none when empty. */
+template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
+    if (values.empty())
+        return std::nullopt;
+    T last = std::move(values.back());
+    values.pop_back();
+    return last;
+}
+
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
 template <typename T> T native_pop(js::Array<T>& values) {
     if (values.empty()) {
@@ -2637,6 +2683,14 @@ template <typename T> [[nodiscard]] Value native_element(const js::Array<T>& val
     return js::array_has_index(values, index) ? box(T(values[js::array_index(index)])) : Value();
 }
 
+/** A native array's `values[index]` held as a primitive that may be absent: none out of range. */
+template <typename T>
+[[nodiscard]] std::optional<T> native_element_optional(const js::Array<T>& values, double index) {
+    if (!js::array_has_index(values, index))
+        return std::nullopt;
+    return T(values[js::array_index(index)]);
+}
+
 /** A native map's `map.get(key)`: none (NaN as a number) where absent. */
 template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, const K& key) {
     const auto found = map.get(key);
@@ -2657,6 +2711,15 @@ template <typename K, typename V> V native_map_get(const js::Map<K, V>& map, con
 template <typename K, typename V> Value native_map_value(const js::Map<K, V>& map, const K& key) {
     const auto found = map.get(key);
     return found.has_value() ? box(V(*found)) : Value();
+}
+
+/** A native map's `map.get(key)` held as a primitive that may be absent: none where absent. */
+template <typename K, typename V>
+[[nodiscard]] std::optional<V> native_map_find(const js::Map<K, V>& map, const K& key) {
+    const auto found = map.get(key);
+    if (!found.has_value())
+        return std::nullopt;
+    return V(*found);
 }
 
 /** A native map's `map.set(key, value)`: the map. */
@@ -3762,6 +3825,15 @@ template <typename T>
     return js::array_has_index(values, index)
                ? Value(static_cast<double>(values.load(js::array_index(index))))
                : Value();
+}
+
+/** A native typed array's `values[index]` held as a number that may be absent: none out of range. */
+template <typename T>
+[[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
+                                                            double index) {
+    if (!js::array_has_index(values, index))
+        return std::nullopt;
+    return static_cast<double>(values.load(js::array_index(index)));
 }
 
 /** A native typed array's `values[index]` as `number_or_nan` reads it. */

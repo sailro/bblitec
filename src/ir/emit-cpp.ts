@@ -292,6 +292,17 @@ function held(representation: Representation): Held {
             return `closure:${representation.function}`;
         case "data-view":
             return "dataview";
+        case "optional": {
+            const value = held(representation.value);
+            if (
+                value !== "number" &&
+                value !== "string" &&
+                value !== "boolean" &&
+                value !== "bigint"
+            )
+                throw new Error(`Storage holds no ${value} as optional.`);
+            return `optional:${representation.absent}:${value}`;
+        }
         default:
             return "value";
     }
@@ -341,6 +352,19 @@ function indexedElements(kind: Held): Held | undefined {
 /** The C++ elements of a native typed array (`bbl::js::TypedArray`). */
 function typedOf(kind: Held): string | undefined {
     return kind.startsWith("typed:") ? kind.slice(6) : undefined;
+}
+
+/** A primitive that may be absent: the absent value it stands for, and its value's kind. */
+function optionalOf(
+    kind: Held,
+): { readonly absent: "null" | "undefined"; readonly value: Held } | undefined {
+    const match = /^optional:(null|undefined):(\w+)$/.exec(kind);
+    return match
+        ? {
+              absent: match[1] as "null" | "undefined",
+              value: match[2] as Held,
+          }
+        : undefined;
 }
 
 /** The function a native closure calls, by its index in the program: its cells are what it holds. */
@@ -2461,6 +2485,10 @@ class ProgramEmitter {
                 cpp: this.convert(spelled.cpp, spelled.primitive, held, node),
                 held,
             };
+        // No engine spelling yields a primitive that may be absent: a value
+        // it yields there is a dynamic one.
+        if (!spelled.handle && optionalOf(held))
+            return { cpp: spelled.cpp, held: "value" };
         return {
             cpp: spelled.cpp,
             held: spelled.handle
@@ -2956,6 +2984,8 @@ class ProgramEmitter {
         const typed = typedOf(kind);
         if (typed) return `bbl::js::TypedArray<${typed}>`;
         if (kind === "dataview") return "bbl::js::DataView";
+        const optional = optionalOf(kind);
+        if (optional) return `std::optional<${this.heldType(optional.value)}>`;
         const closure = closureOf(kind);
         if (closure !== undefined)
             return `std::tuple<${this.cellCaptures(
@@ -2981,6 +3011,55 @@ class ProgramEmitter {
         if (from === "void") {
             if (to === "value") return `(${cpp}, bbl::ir::Value())`;
             return refuse(node, `A value of no type is used as a ${to}.`);
+        }
+        // A primitive that may be absent: boxed as its value or its absent
+        // one; unboxed from undefined or null (the one it stands for); its
+        // value where narrowing proved it present; made of its value.
+        const fromOptional = optionalOf(from);
+        const toOptional = optionalOf(to);
+        if (fromOptional || toOptional) {
+            // None is the absent constant it stands for.
+            if (
+                fromOptional &&
+                to === "value" &&
+                cpp === `${this.heldType(from)}()`
+            )
+                return fromOptional.absent === "null"
+                    ? NULL_VALUE_CPP
+                    : UNDEFINED_VALUE_CPP;
+            if (fromOptional && to === "value")
+                return `bbl::ir::box_optional(${cpp}, ${fromOptional.absent === "null"})`;
+            // The absent constant it stands for is none.
+            if (
+                toOptional &&
+                cpp ===
+                    (toOptional.absent === "null"
+                        ? NULL_VALUE_CPP
+                        : UNDEFINED_VALUE_CPP)
+            )
+                return `${this.heldType(to)}()`;
+            if (toOptional && from === "value")
+                return `bbl::ir::unbox_optional<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"})`;
+            if (fromOptional && to === fromOptional.value)
+                return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
+            if (toOptional && from === toOptional.value)
+                return `${this.heldType(to)}(${cpp})`;
+            // One standing for the other absent value: through its box.
+            if (
+                fromOptional &&
+                toOptional &&
+                fromOptional.value === toOptional.value
+            )
+                return this.convert(
+                    this.convert(cpp, from, "value", node),
+                    "value",
+                    to,
+                    node,
+                );
+            return refuse(
+                node,
+                `A ${from} is used as a ${to}; the IR states no conversion.`,
+            );
         }
         // A native value is never boxed: storage proved no dynamic place
         // holds it. An absent constant is a struct reference to none.
@@ -3105,6 +3184,8 @@ class ProgramEmitter {
 
     private truthy(operand: Spelled): string {
         if (operand.held === "boolean") return operand.cpp;
+        if (optionalOf(operand.held))
+            return `bbl::ir::truthy_optional(${operand.cpp})`;
         // A struct reference is truthy unless absent; an array always is.
         if (structOf(operand.held) !== undefined)
             return `static_cast<bool>(${operand.cpp})`;
@@ -3153,6 +3234,10 @@ class ProgramEmitter {
             (which === "nullish" || which === this.nativeStruct(struct).absent)
         )
             return `!${operand.cpp}`;
+        // A primitive that may be absent is absent as the one it stands for.
+        const optional = optionalOf(operand.held);
+        if (optional && (which === "nullish" || which === optional.absent))
+            return `!${operand.cpp}.has_value()`;
         if (operand.held !== "value")
             return `(static_cast<void>(${operand.cpp}), false)`;
         return which === "nullish"
@@ -3735,9 +3820,11 @@ class ProgramEmitter {
                 ? []
                 : scope.result === "value"
                   ? ["return bbl::ir::Value();"]
-                  : [
-                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
-                    ];
+                  : optionalOf(scope.result)?.absent === "undefined"
+                    ? ["return std::nullopt;"]
+                    : [
+                          'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                      ];
         return [...body, ...end];
     }
 
@@ -5339,7 +5426,10 @@ class ProgramEmitter {
                 // (clang-analyzer-cplusplus.NewDeleteLeaks). A branch that
                 // awaits stays in the coroutine, as a `?:`.
                 const classType =
-                    kind === "value" || kind === "string" || kind === "bigint";
+                    kind === "value" ||
+                    kind === "string" ||
+                    kind === "bigint" ||
+                    optionalOf(kind) !== undefined;
                 if (
                     classType &&
                     ![test, then, otherwise].some((cpp) =>
@@ -5700,6 +5790,12 @@ class ProgramEmitter {
                       numeric: `bbl::ir::native_number_or_nan(${values}, ${key})`,
                   }
                 : {};
+        // A read that may be absent held as its primitive or none.
+        if (optionalOf(kind)?.value === elements)
+            return {
+                cpp: `bbl::ir::native_element_optional(${values}, ${key})`,
+                held: kind,
+            };
         if (kind === "value" && !nativeHeld(elements))
             return {
                 cpp: `bbl::ir::native_element(${values}, ${key})`,
@@ -5993,13 +6089,18 @@ class ProgramEmitter {
                           held: place.held,
                       }
                     : spelled;
-            if (
-                place.lvalue &&
-                place.prelude.length === 0 &&
-                value.held === place.held &&
-                value.held === kind
-            )
-                return { cpp: `(${place.read} = ${value.cpp})`, held: kind };
+            // A place written in place: the value converted as it stores,
+            // the assignment's value as the expression needs it.
+            if (place.lvalue && place.prelude.length === 0)
+                return {
+                    cpp: this.convert(
+                        `(${place.read} = ${this.convert(value.cpp, value.held, place.held, node)})`,
+                        place.held,
+                        kind,
+                        node,
+                    ),
+                    held: kind,
+                };
             const stored = this.temporary();
             return {
                 cpp: this.placeLambda(
@@ -6443,6 +6544,24 @@ class ProgramEmitter {
             );
         if (left.held === right.held)
             return compare((a, b) => `(${a} == ${b})`);
+        // A primitive that may be absent against its value's kind: present
+        // and equal; against one standing for the other absent value: boxed.
+        const leftOptional = optionalOf(left.held);
+        const rightOptional = optionalOf(right.held);
+        if (
+            leftOptional?.value === right.held ||
+            rightOptional?.value === left.held
+        )
+            return compare((a, b) => `(${a} == ${b})`);
+        if (
+            leftOptional &&
+            rightOptional &&
+            leftOptional.value === rightOptional.value
+        )
+            return compare(
+                (a, b) =>
+                    `(${this.boxed({ cpp: a, held: left.held }, node)} == ${this.boxed({ cpp: b, held: right.held }, node)})`,
+            );
         if (left.held !== "value" && right.held !== "value")
             return compare(
                 (a, b) =>

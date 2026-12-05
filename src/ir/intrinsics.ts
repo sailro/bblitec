@@ -162,6 +162,8 @@ export type Held =
     | `map:${string}`
     /** A native DataView (`bbl::js::DataView`). */
     | "dataview"
+    /** A primitive that may be absent (`std::optional`): `optional:<null|undefined>:<primitive>`. */
+    | `optional:${"null" | "undefined"}:${"number" | "string" | "boolean" | "bigint"}`
     /** A native closure: the cells of the function its suffix numbers. */
     | `closure:${number}`
     /** A native typed array of the C++ elements its suffix names. */
@@ -395,9 +397,20 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Array.prototype.pop",
         (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
+            const element = nativeElements(call, spelling);
+            // Held as a primitive that may be absent: none when empty.
+            const result = call.result;
+            if (
+                result?.startsWith("optional:") &&
+                result.endsWith(`:${element}`)
+            )
+                return {
+                    cpp: `bbl::ir::native_pop_optional(${call.receiver!.cpp})`,
+                    held: result,
+                };
             return {
                 cpp: `bbl::ir::native_pop(${call.receiver!.cpp})`,
-                held: nativeElements(call, spelling),
+                held: element,
             };
         },
     ],
@@ -525,6 +538,11 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const { key, value } = nativeEntries(call, spelling);
             const [given] = plainArguments(call, spelling, 1, 1);
             const read = `(${call.receiver!.cpp}, ${spelling.convert(given!, key)})`;
+            // Held dynamically: undefined where absent; held as a primitive
+            // that may be absent: none there.
+            const result = call.result;
+            if (result?.startsWith("optional:") && result.endsWith(`:${value}`))
+                return { cpp: `bbl::ir::native_map_find${read}`, held: result };
             return call.result === "value" && !value.startsWith("struct:")
                 ? { cpp: `bbl::ir::native_map_value${read}`, held: "value" }
                 : { cpp: `bbl::ir::native_map_get${read}`, held: value };

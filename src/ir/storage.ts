@@ -3415,7 +3415,12 @@ export function representationOf(
         case "string":
         case "boolean":
         case "bigint":
-            return absent === "none" ? { kind } : { kind: "dynamic" };
+            // An absent one of one kind (null, or undefined) is optional.
+            return absent === "none"
+                ? { kind }
+                : absent === "both"
+                  ? { kind: "dynamic" }
+                  : { kind: "optional", value: { kind }, absent };
         case "array": {
             const elements = present.map(
                 (member) =>

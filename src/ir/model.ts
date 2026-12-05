@@ -765,6 +765,15 @@ export type IrRepresentation =
           readonly kind: "closure";
           readonly function: number;
       }
+    /**
+     * A number, string, boolean or BigInt that may be absent (`T | undefined`
+     * or `T | null`): `value` held unboxed, or none (`std::optional`).
+     */
+    | {
+          readonly kind: "optional";
+          readonly value: IrRepresentation;
+          readonly absent: "null" | "undefined";
+      }
     /** A DataView storage holds natively (`bbl::js::DataView`). */
     | { readonly kind: "data-view" }
     /** A typed array storage holds natively, of C++ elements `type`. */

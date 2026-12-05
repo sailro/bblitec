@@ -16423,7 +16423,7 @@ console.log(found?.hit ? "hit" : "miss");
     // The present pick's field, read through the engine.
     assert.match(
         cpp,
-        /if \(bbl::ir::is_nullish\((\w+)\)\) return bbl::ir::Value\(\); return bbl::ir::box\(bbl::ir::unbox_engine<bbl::PickingInfo>\(\1, "a picking-info"\)\.hit\);/,
+        /if \(bbl::ir::is_nullish\((\w+)\)\) return std::optional<bool>\(\); return std::optional<bool>\(bbl::ir::unbox_engine<bbl::PickingInfo>\(\1, "a picking-info"\)\.hit\);/,
     );
     assert.doesNotMatch(cpp, /bbl::ir::get\([^;]*"hit"/);
     // A dynamic access of one refuses where it is compiled.

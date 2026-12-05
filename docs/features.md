@@ -22,7 +22,8 @@ Other thrown values are unsupported.
 
 Rules:
 
-- A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed. An object literal,
+- A value whose checked type is exact (a number, a string, a boolean, a bigint) is held unboxed; one that may also be
+  `undefined`, or `null`, but not both, is held unboxed or none (`std::optional`). An object literal,
   array, `Map`, typed array or class instance whose every use native code spells (its fields and elements, its
   class's methods, the array, map and typed-array operations it lowers, direct calls) is held natively: a struct, a
   typed array or a typed map. A closure only called and passed on, reading no `this`, is held as its captured cells
