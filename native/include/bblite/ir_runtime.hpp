@@ -2783,13 +2783,19 @@ template <typename K, typename V> Value native_map_value(const js::Map<K, V>& ma
     return found.has_value() ? box(V(*found)) : Value();
 }
 
-/** A native map's `map.get(key)` held as a primitive that may be absent: none where absent. */
+/**
+ * A native map's `map.get(key)` held as a value that may be absent: none
+ * where the key is absent (a struct reference stored null stays null).
+ */
 template <typename K, typename V>
 [[nodiscard]] std::optional<V> native_map_find(const js::Map<K, V>& map, const K& key) {
-    const auto found = map.get(key);
-    if (!found.has_value())
+    if (!map.has(key))
         return std::nullopt;
-    return V(*found);
+    const auto found = map.get(key);
+    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(found)>, V>)
+        return found;
+    else
+        return V(*found);
 }
 
 /** A native map's `map.set(key, value)`: the map. */

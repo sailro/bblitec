@@ -1501,7 +1501,13 @@ export function analyzeStorage(
         native: IrRepresentation,
         absent: Absent,
     ): IrRepresentation => {
-        if (native.kind === "struct" || absent === "none") return native;
+        if (absent === "none") return native;
+        // A struct reference to none is null, undefined where the place
+        // also admits both: an optional reference.
+        if (native.kind === "struct")
+            return absent === "both"
+                ? { kind: "optional", value: native, absent: "undefined" }
+                : native;
         if (absent === "both")
             throw new Error(
                 "A native value absent as both null and undefined escapes.",
@@ -2332,8 +2338,9 @@ export function analyzeStorage(
         }
         for (const [root, kinds] of absentKinds)
             // A struct reference to none is the absent value its place's type
-            // admits; a place admitting both holds them dynamically.
-            if (kinds.has("both") || (kinds.size > 1 && !isLayout(root)))
+            // admits, an optional one where it admits both; another native
+            // value has one absent value.
+            if (!isLayout(root) && (kinds.has("both") || kinds.size > 1))
                 escape(root, "absent as null and as undefined");
         // Places a dynamic caller writes: the parameters and results of
         // functions called through a value (closures, methods), a Map's values.
@@ -2951,7 +2958,11 @@ export function analyzeStorage(
                             }
                             return;
                         case "unary":
-                            if (value.operator === "!") use(value.operand);
+                            if (
+                                value.operator === "!" ||
+                                value.operator === "typeof"
+                            )
+                                use(value.operand);
                             return;
                         case "conditional":
                             use(value.test);
@@ -2987,6 +2998,9 @@ export function analyzeStorage(
                     }
                 },
             );
+        // A parameter's default is its value where none is given.
+        for (const fn of program.functions)
+            for (const parameter of fn.parameters) use(parameter.initializer);
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 const allowed = uses.get(value);
@@ -3929,9 +3943,15 @@ export function analyzeStorage(
             );
         }
         const absents = new Map<IrLayout, "null" | "undefined">();
+        // A struct reference to none is null where its places admit both.
         for (const [root, kinds] of absentKinds)
             if (isLayout(root) && groups.get(root) === root)
-                absents.set(root, [...kinds][0] as "null" | "undefined");
+                absents.set(
+                    root,
+                    kinds.size === 1 && kinds.has("undefined")
+                        ? "undefined"
+                        : "null",
+                );
         const mapKeys = new Map<MapSite, "string" | "number">();
         for (const root of new Set(groups.values()))
             if (isMapSite(root))

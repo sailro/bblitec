@@ -1690,6 +1690,14 @@ for (const side of sides) {
     for (const slot of ["upper", "middle", "lower"] as const) if (side[slot] === "B") side[slot] = "Z";
     console.log(side.upper, side.middle, side.lower);
 }
+interface Opts {
+    solid?: boolean;
+    light?: number;
+}
+function def(name: string, opts: Opts = {}): string {
+    return name + ":" + (opts.solid ?? true) + ":" + (opts.light ?? 0);
+}
+console.log(def("a"), def("b", { solid: false }), def("c", { light: 3 }));
 const DELTAS: Record<"left" | "right", number[]> = { left: [-1, 0], right: [1, 2] };
 function step(dir: "left" | "right"): number {
     const delta = DELTAS[dir];
@@ -1711,6 +1719,8 @@ console.log(byName.map((each) => each.name + each.n).join(","));
     });
     assert.match(cpp, /std::optional<std::string> f\d+_key\{\};/);
     assert.match(cpp, /std::optional<double> f\d+_radius\{\};/);
+    // A defaulted parameter's literal is the struct of the literals given.
+    assert.match(cpp, /std::optional<bbl::js::Ref<native_\d+>> l\d+_opts_in/);
     // A native array sorted in place by a comparator, stably.
     assert.match(cpp, /bbl::ir::native_sort\(/);
     // A struct read and written at a key its type names fields of.
@@ -1799,6 +1809,43 @@ console.log((JSON.parse("[1,2,3]") as number[]).map(double).join(","), [4, 5].ma
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/native-spread", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds a struct that may be null or undefined as an optional reference, as Node does", (t) => {
+    const source = `
+interface Cached {
+    width: number;
+}
+const walls = new Map<string, Cached | null>();
+function getWall(name: string): Cached | null {
+    const cached = walls.get(name);
+    if (cached !== undefined) return cached;
+    const result: Cached | null = name === "-" ? null : { width: name.length };
+    walls.set(name, result);
+    return result;
+}
+const first = getWall("ab");
+const none = getWall("-");
+const missing = walls.get("zz");
+console.log(first?.width, none === null, getWall("ab")?.width, walls.size, missing === undefined, walls.get("-") === null, typeof missing);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "struct-null-undefined.ts",
+    });
+    assert.match(cpp, /std::optional<bbl::js::Ref<native_\d+>>/);
+    assert.doesNotMatch(cpp, /make_object/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/struct-null-undefined", cpp, {
                 expectedOutput: expected.stdout,
                 flags: OBSERVE_CONSOLE_FLAGS,
             });

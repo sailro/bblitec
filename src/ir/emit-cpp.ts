@@ -3044,7 +3044,8 @@ class ProgramEmitter {
                     : UNDEFINED_VALUE_CPP;
             if (fromOptional && to === "value" && boxes(fromOptional))
                 return `bbl::ir::box_optional(${cpp}, ${fromOptional.absent === "null"})`;
-            // The absent constant it stands for is none.
+            // The absent constant it stands for is none; null, where a
+            // struct reference stands for undefined, a reference to none.
             if (
                 toOptional &&
                 cpp ===
@@ -3053,6 +3054,12 @@ class ProgramEmitter {
                         : UNDEFINED_VALUE_CPP)
             )
                 return `${this.heldType(to)}()`;
+            if (
+                toOptional &&
+                structOf(toOptional.value) !== undefined &&
+                cpp === NULL_VALUE_CPP
+            )
+                return `${this.heldType(to)}(${this.heldType(toOptional.value)}{})`;
             if (toOptional && from === "value" && boxes(toOptional))
                 return `bbl::ir::unbox_optional<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"})`;
             if (fromOptional && to === fromOptional.value)
@@ -3204,7 +3211,9 @@ class ProgramEmitter {
         if (optional)
             return unboxedTypes.has(optional.value)
                 ? `bbl::ir::truthy_optional(${operand.cpp})`
-                : `${operand.cpp}.has_value()`;
+                : structOf(optional.value) !== undefined
+                  ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && static_cast<bool>(*t); }()`
+                  : `${operand.cpp}.has_value()`;
         // A struct reference is truthy unless absent; an array always is.
         if (structOf(operand.held) !== undefined)
             return `static_cast<bool>(${operand.cpp})`;
@@ -3261,8 +3270,19 @@ class ProgramEmitter {
                     which === this.nativeStruct(struct).absent))
         )
             return `!${operand.cpp}`;
-        // A primitive that may be absent is absent as the one it stands for.
+        // A value that may be absent is absent as the one it stands for; a
+        // struct reference that may be undefined is null where it is none.
         const optional = optionalOf(operand.held);
+        if (optional && structOf(optional.value) !== undefined) {
+            const value = this.temporary();
+            const test =
+                which === "nullish"
+                    ? `!${value}.has_value() || !*${value}`
+                    : which === "null"
+                      ? `${value}.has_value() && !*${value}`
+                      : `!${value}.has_value()`;
+            return `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`;
+        }
         if (optional && (which === "nullish" || which === optional.absent))
             return `!${operand.cpp}.has_value()`;
         if (operand.held !== "value")
