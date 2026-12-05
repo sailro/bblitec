@@ -2478,14 +2478,20 @@ template <typename Use> decltype(auto) with_index_key(double index, Use&& use) {
     return unbox<double>(value);
 }
 
-/** `values.push(items...)` of a native array: its new length. */
-template <typename T, typename... Items> double native_push(js::Array<T> values, Items&&... items) {
+/**
+ * `values.push(items...)` of a native array: its new length. The array is
+ * taken as its handle is held (the items are evaluated before the call),
+ * so a push moves no reference count.
+ */
+template <typename Values, typename... Items>
+double native_push(Values&& values, Items&&... items) {
+    using T = typename std::remove_cvref_t<Values>::value_type;
     (values.push_back(T(std::forward<Items>(items))), ...);
     return static_cast<double>(values.size());
 }
 
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
-template <typename T> T native_pop(js::Array<T> values) {
+template <typename T> T native_pop(js::Array<T>& values) {
     if (values.empty()) {
         if constexpr (std::is_same_v<T, double>)
             return std::numeric_limits<double>::quiet_NaN();
