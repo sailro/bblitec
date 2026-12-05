@@ -1451,6 +1451,10 @@ function floats(values: number[]): number {
     const typed = new Float32Array(values);
     return typed[1]!;
 }
+function firstByte(input: ArrayBuffer | Uint8Array): number {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    return bytes[0]! + bytes.length;
+}
 function key(x: number, z: number): string {
     return \`\${x},\${z}\`;
 }
@@ -1475,6 +1479,8 @@ console.log(count("{a}{b}{é}", "{"), count("x".repeat(100) + "é{", "{"));
 console.log(key(1, -2), key(1, -2), key(3, 4), run(2), grow(), letters(3), sum(new Uint8Array([1, 2, 3, 4, 5, 6]).buffer, 2, 3));
 const shared: number[] = [1, 2.5, 3];
 console.log(JSON.stringify(shared), floats(shared));
+const raw = new Uint8Array([9, 8, 7]);
+console.log(raw.buffer.byteLength, firstByte(raw.buffer));
 `;
     const { cpp, manifest } = compileIrSource(source, {
         fileName: "string-index.ts",
@@ -1486,6 +1492,8 @@ console.log(JSON.stringify(shared), floats(shared));
     assert.match(cpp, /bbl::js::concat_append\(/);
     assert.match(cpp, /bbl::ir::native_typed_view<std::uint8_t>\(/);
     assert.match(cpp, /bbl::ir::native_data_view\([^;]*\.buffer\(\)/);
+    // A dynamic typed array where native ones are: its native handle.
+    assert.match(cpp, /bbl::ir::typed_array<std::uint8_t>\(/);
     assert.match(
         cpp,
         /bbl::ir::data_view_get<bbl::ir::DataViewLane::uint16>\([^;]*, 0\.0, true\)/,

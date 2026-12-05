@@ -2990,6 +2990,11 @@ class ProgramEmitter {
                 (cpp === NULL_VALUE_CPP || cpp === UNDEFINED_VALUE_CPP)
             )
                 return `${this.heldType(to)}{}`;
+            // A dynamic typed array where native ones are (storage's
+            // `unboxedTyped`): its native handle, sharing its elements.
+            const typed = typedOf(to);
+            if (from === "value" && typed)
+                return `bbl::ir::typed_array<${typed}>(${cpp}, "A typed array")`;
             return refuse(
                 node,
                 `A native ${from} is used as a ${to}; storage holds no conversion.`,

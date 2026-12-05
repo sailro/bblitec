@@ -2613,6 +2613,43 @@ export function analyzeStorage(
                     );
             }
         };
+        // A typed array the analysis does not follow, stored where native
+        // typed arrays of its elements are, is unboxed into a native handle
+        // sharing its elements: each value a conditional or logical
+        // expression may give, as `untracked` reads them.
+        const parts = (value: IrExpression): IrExpression[] => {
+            const read = unview(value);
+            return read.kind === "conditional"
+                ? [...parts(read.then), ...parts(read.otherwise)]
+                : read.kind === "logical"
+                  ? [...parts(read.left), ...parts(read.right)]
+                  : [read];
+        };
+        const unboxedTyped = (
+            place: FlowNode,
+            value: IrExpression,
+        ): boolean => {
+            const types = new Set(
+                [...place.values].map((held) =>
+                    isTypedSite(held) && held.type !== DATA_VIEW
+                        ? held.type
+                        : undefined,
+                ),
+            );
+            const [type] = types;
+            return (
+                types.size === 1 &&
+                type !== undefined &&
+                parts(value).every(
+                    (part) =>
+                        !untracked(part) ||
+                        (!part.type.isUnion() &&
+                            typedArrayElement(
+                                part.type.getSymbol()?.getName() ?? "",
+                            ) === type),
+                )
+            );
+        };
         // The places given a value the analysis does not follow.
         const untrackedPlaces = new Set<FlowNode>();
         // Every value stored into each place, for its native kind.
@@ -2625,7 +2662,7 @@ export function analyzeStorage(
             const known = placeStores.get(place);
             if (known) known.push(value);
             else placeStores.set(place, [value]);
-            if (untracked(value)) {
+            if (untracked(value) && !unboxedTyped(place, value)) {
                 place.values.forEach(escape);
                 untrackedPlaces.add(place);
             }
