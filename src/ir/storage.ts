@@ -2,6 +2,7 @@ import ts from "typescript";
 import { site } from "./print.js";
 import {
     arrayElementType,
+    boundedTupleElements,
     inheritsFrom,
     callSignatures,
     presentMembers,
@@ -123,7 +124,7 @@ export function localClosure(
 }
 
 /** The program function a value is: a closure, or a binding nothing reassigns holding one. */
-function calledFunction(value: IrExpression): IrFunction | undefined {
+export function calledFunction(value: IrExpression): IrFunction | undefined {
     const read = unview(value);
     if (read.kind === "closure") return read.function;
     if (read.kind === "local" && !read.local.reassigned) {
@@ -227,8 +228,23 @@ export function directCallback(
     const argument = index === undefined ? undefined : call.arguments[index];
     const read =
         argument && !argument.spread ? unview(argument.value) : undefined;
-    if (read?.kind !== "closure") return undefined;
-    const fn = read.function;
+    // A closure the call creates; or a module's function, read through its
+    // binding nothing reassigns, capturing module bindings alone.
+    const fn =
+        read?.kind === "closure"
+            ? read.function
+            : read?.kind === "local" &&
+                ts.isSourceFile(read.local.function.declaration)
+              ? calledFunction(read)
+              : undefined;
+    if (
+        !fn ||
+        (read?.kind === "local" &&
+            !fn.captures.every(
+                (local) => local.function === read.local.function,
+            ))
+    )
+        return undefined;
     return !fn.async &&
         !fn.generator &&
         fn.parameters.length <= 2 &&
@@ -257,7 +273,7 @@ type NativeAllocation = IrLayout | ArraySite | MapSite | TypedSite | IrFunction;
 
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 type NativeElement =
-    | { readonly kind: "number" | "boolean" | "string" }
+    | { readonly kind: "held"; readonly representation: IrRepresentation }
     | { readonly kind: "group"; readonly group: NativeAllocation };
 
 /**
@@ -345,6 +361,8 @@ interface NativeGroups {
     readonly calledLocals: ReadonlySet<IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
     readonly dynamic: ReadonlyMap<Allocation, string>;
+    /** Each tuple group's struct, one field per index (`tupleOf`). */
+    readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
 }
 
 /**
@@ -1578,9 +1596,17 @@ export function analyzeStorage(
                     representation(value.object).kind === "typed-map"))
         )
             return { kind: "number" };
-        // A field held dynamically is read as its type and stores say.
-        if (value.kind === "property") {
-            const field = nativeField(value.object, value.name);
+        // A field held dynamically is read as its type and stores say; a
+        // tuple's element at a constant index is its field.
+        if (value.kind === "property" || value.kind === "element") {
+            const name =
+                value.kind === "property"
+                    ? value.name
+                    : constantIndex(value.index)?.toString();
+            const field =
+                name === undefined
+                    ? undefined
+                    : nativeField(value.object, name);
             if (field?.kind === "held") return field.representation;
         }
         const checked = produced(
@@ -1657,12 +1683,17 @@ export function analyzeStorage(
             // holds no number, whatever the type it is given.
             case "constant":
                 return value.value === null || value.value === undefined;
-            // A native struct's field a key its type names is present.
-            case "element":
+            // A native struct's field a key its type names is present, as is
+            // a tuple's at a constant index.
+            case "element": {
+                if (representation(value.object).kind !== "struct") return true;
+                const index = constantIndex(value.index);
                 return !(
-                    representation(value.object).kind === "struct" &&
-                    stringLiteralValues(value.index.type) !== undefined
+                    stringLiteralValues(value.index.type) !== undefined ||
+                    (index !== undefined &&
+                        nativeField(value.object, String(index)) !== undefined)
                 );
+            }
             case "optional-chain":
                 return true;
             // An object may lack a property its type names (`{} as T`, a
@@ -1807,7 +1838,13 @@ export function analyzeStorage(
                         ["object", "object-members", "array"].includes(
                             unview(value).kind,
                         )
-                      : mayBeUnchecked(value)
+                      : // A primitive that may be undefined holds an
+                        // unchecked undefined as none.
+                        !(
+                            held.kind === "optional" &&
+                            held.absent === "undefined" &&
+                            unboxed(held.value)
+                        ) && mayBeUnchecked(value)
             ) {
                 unchecked.add(local);
                 changed = true;
@@ -2446,6 +2483,15 @@ export function analyzeStorage(
         // A literal whose keys are all array indices (`{ [Block.STONE]: ... }`),
         // read at a computed number: a record of native values by index.
         const indexedRecords = new Set<IrLayout>();
+        // The arrays a use reads or writes other than at a constant index
+        // (an array method, a loop over it, a computed index, a length
+        // set), which are no tuples; the ones whose length a use reads.
+        const notTuples = new Set<ArraySite>();
+        const lengthReads = new Set<ArraySite>();
+        const breakTuple = (value: IrExpression | undefined): void => {
+            for (const held of value ? holds(value) : [])
+                if (isArraySite(held)) notTuples.add(held);
+        };
         // A struct at a key its type names its fields of.
         const keyed = (key: IrExpression) => (native: Native) =>
             isLayout(native) && keyedFields(key, native) !== undefined;
@@ -2500,8 +2546,14 @@ export function analyzeStorage(
                                         native.type !== DATA_VIEW,
                                 );
                             else use(value.object, hasField(value.name));
+                            if (value.name === "length")
+                                for (const held of holds(value.object))
+                                    if (isArraySite(held))
+                                        lengthReads.add(held);
                             return;
                         case "element": {
+                            if (constantIndex(value.index) === undefined)
+                                breakTuple(value.object);
                             const numbered =
                                 representation(value.index).kind === "number";
                             use(
@@ -2519,12 +2571,15 @@ export function analyzeStorage(
                         }
                         case "assign": {
                             const target = value.target;
+                            // A field stored; a native array's length set.
                             if (target.kind === "property")
                                 use(
                                     target.object,
                                     (native) =>
-                                        isLayout(native) &&
-                                        hasField(target.name)(native),
+                                        (isLayout(native) &&
+                                            hasField(target.name)(native)) ||
+                                        (target.name === "length" &&
+                                            isArraySite(native)),
                                 );
                             else if (target.kind === "element")
                                 use(
@@ -2533,6 +2588,14 @@ export function analyzeStorage(
                                         indexed(native) ||
                                         keyed(target.index)(native),
                                 );
+                            if (
+                                (target.kind === "element" &&
+                                    constantIndex(target.index) ===
+                                        undefined) ||
+                                (target.kind === "property" &&
+                                    target.name === "length")
+                            )
+                                breakTuple(target.object);
                             // A store into an object the analysis does not
                             // follow (an engine object's property) is dynamic.
                             const into =
@@ -2572,8 +2635,11 @@ export function analyzeStorage(
                                         isLayout(native) &&
                                         hasField(target.name)(native),
                                 );
-                            else if (target.kind === "element")
+                            else if (target.kind === "element") {
                                 use(target.object, indexed);
+                                if (constantIndex(target.index) === undefined)
+                                    breakTuple(target.object);
+                            }
                             return;
                         }
                         case "call":
@@ -2603,6 +2669,7 @@ export function analyzeStorage(
                                     directCallback(value))
                             ) {
                                 use(value.callee.receiver, array);
+                                breakTuple(value.callee.receiver);
                                 // What a dynamic array takes is dynamic.
                                 if (
                                     value.callee.receiver &&
@@ -2836,6 +2903,7 @@ export function analyzeStorage(
                             return;
                         case "for-of":
                             use(statement.iterable, array);
+                            breakTuple(statement.iterable);
                             return;
                     }
                 },
@@ -2918,6 +2986,10 @@ export function analyzeStorage(
         };
         // The places given a value the analysis does not follow.
         const untrackedPlaces = new Set<FlowNode>();
+        // Each array literal's elements by index, and the stores at a
+        // constant index into arrays (`tupleOf`).
+        const tupleStores = new Map<ArraySite, IrExpression[][]>();
+        const tupleWrites: [ArraySite, number, IrExpression][] = [];
         // Every value stored into each place, for its native kind.
         const placeStores = new Map<FlowNode, IrExpression[]>();
         const stored = (
@@ -2961,9 +3033,18 @@ export function analyzeStorage(
                                         );
                             } else if (target.kind === "element")
                                 for (const held of holds(target.object))
-                                    if (isArraySite(held))
+                                    if (isArraySite(held)) {
                                         stored(held.element, value.value);
-                                    else if (isLayout(held))
+                                        const index = constantIndex(
+                                            target.index,
+                                        );
+                                        if (index !== undefined)
+                                            tupleWrites.push([
+                                                held,
+                                                index,
+                                                value.value,
+                                            ]);
+                                    } else if (isLayout(held))
                                         for (const name of keyedFields(
                                             target.index,
                                             held,
@@ -3073,6 +3154,17 @@ export function analyzeStorage(
                             value.elements.forEach((element) =>
                                 stored(site?.element, element.value),
                             );
+                            // A tuple's elements, by index.
+                            if (site)
+                                if (value.elements.some((each) => each.spread))
+                                    notTuples.add(site);
+                                else
+                                    tupleStores.set(
+                                        site,
+                                        value.elements.map((each) => [
+                                            each.value,
+                                        ]),
+                                    );
                             return;
                         }
                     }
@@ -3155,19 +3247,34 @@ export function analyzeStorage(
             }
             // The one primitive kind every store gives, or, never stored,
             // the one its type names.
+            // An element is a number, a string or a boolean; an engine
+            // object's list is the engine's (its operations take it whole).
+            const helds = new Map<string, IrRepresentation>();
+            const key = (held: IrRepresentation): string => {
+                const found =
+                    held.kind === "number" ||
+                    held.kind === "string" ||
+                    held.kind === "boolean"
+                        ? held.kind
+                        : undefined;
+                if (found !== undefined) helds.set(found, held);
+                return found ?? "dynamic";
+            };
             const kinds = new Set(
                 stores.length > 0
-                    ? // A read held dynamically stores the primitive its type
+                    ? // A read held dynamically stores the value its type
                       // names, checked when stored.
                       stores.map((each) => {
-                          const kind = representation(each).kind;
-                          return kind === "dynamic"
-                              ? representationOf(
-                                    checker,
-                                    each.type,
-                                    bakedVideos,
-                                ).kind
-                              : kind;
+                          const held = representation(each);
+                          return key(
+                              held.kind === "dynamic"
+                                  ? representationOf(
+                                        checker,
+                                        each.type,
+                                        bakedVideos,
+                                    )
+                                  : held,
+                          );
                       })
                     : sitesOf.map((site) => {
                           const element = arrayElementType(
@@ -3177,15 +3284,61 @@ export function analyzeStorage(
                                   : checker.getAnyType(),
                           );
                           return element
-                              ? representationOf(checker, element, bakedVideos)
-                                    .kind
+                              ? key(
+                                    representationOf(
+                                        checker,
+                                        element,
+                                        bakedVideos,
+                                    ),
+                                )
                               : "dynamic";
                       }),
             );
             const [kind] = kinds;
-            return kinds.size === 1 &&
-                (kind === "number" || kind === "boolean" || kind === "string")
-                ? { kind }
+            const decided = kind === undefined ? undefined : helds.get(kind);
+            return kinds.size === 1 && decided
+                ? { kind: "held", representation: decided }
+                : undefined;
+        };
+        // A group of array literals of one tuple type, read and written only
+        // at constant indices, holding no allocation: a native struct of
+        // one field per index (`tuples`); its length.
+        const tupleType = (site: ArraySite): ts.Type | undefined =>
+            ts.isExpression(site.node)
+                ? (checker.getContextualType(site.node) ??
+                  checker.getTypeAtLocation(site.node))
+                : undefined;
+        const tupleOf = (root: Native): number | undefined => {
+            if (!isArraySite(root)) return undefined;
+            const arrays = members(root);
+            if (
+                !arrays.every(
+                    (site): site is ArraySite =>
+                        isArraySite(site) &&
+                        !notTuples.has(site) &&
+                        site.element.values.size === 0 &&
+                        tupleStores.has(site),
+                )
+            )
+                return undefined;
+            const lengths = new Set(
+                arrays.map((site) => {
+                    const type = tupleType(site);
+                    return type && boundedTupleElements(checker, type)?.length;
+                }),
+            );
+            const [length] = lengths;
+            // A length read where literals differ in theirs is no constant.
+            const literalLengths = new Set(
+                arrays.map((site) => tupleStores.get(site)!.length),
+            );
+            return lengths.size === 1 &&
+                length &&
+                !(
+                    arrays.some((site) => lengthReads.has(site)) &&
+                    literalLengths.size > 1
+                )
+                ? length
                 : undefined;
         };
         // An escaped allocation's fields and elements are written by dynamic
@@ -3439,9 +3592,13 @@ export function analyzeStorage(
                     !escaped.has(root)
                 ) {
                     const element = elementKind(root);
-                    if (!element)
-                        escape(root, "its elements are of no one native kind");
-                    else if (
+                    if (!element) {
+                        if (tupleOf(root) === undefined)
+                            escape(
+                                root,
+                                "its elements are of no one native kind",
+                            );
+                    } else if (
                         element.kind === "group" &&
                         escaped.has(element.group)
                     )
@@ -3452,9 +3609,28 @@ export function analyzeStorage(
         for (const native of all)
             if (!escaped.has(find(native))) groups.set(native, find(native));
         const elements = new Map<ArraySite | MapSite, NativeElement>();
+        // Each tuple group's struct, of the fields its tuple type names.
+        const tuples = new Map<ArraySite, IrLayout>();
         for (const root of new Set(groups.values()))
-            if (isArraySite(root) || isMapSite(root))
-                elements.set(root, elementKind(root)!);
+            if (isArraySite(root) || isMapSite(root)) {
+                const element = elementKind(root);
+                if (element) elements.set(root, element);
+                else if (isArraySite(root)) {
+                    const types = boundedTupleElements(
+                        checker,
+                        tupleType(root)!,
+                    )!;
+                    tuples.set(root, {
+                        id: program.layouts.length + tuples.size,
+                        site: root.node,
+                        kind: "literal",
+                        fields: types.map((each, index) => ({
+                            name: String(index),
+                            type: each.type,
+                        })),
+                    });
+                }
+            }
         // A struct's fields: a native group a field holds, or the one
         // primitive every store gives it, else a dynamic value.
         // Each struct group's fields: a native group's, or the one primitive
@@ -3490,22 +3666,47 @@ export function analyzeStorage(
             if (key !== undefined) heldFields.set(key, held);
             return key ?? "dynamic";
         };
-        // A field's key where a literal lacking it reads it undefined.
-        const absentHeldKey = (key: string): string => {
-            const held = heldFields.get(key);
-            return held &&
-                (held.kind === "number" ||
-                    held.kind === "string" ||
-                    held.kind === "boolean" ||
-                    held.kind === "bigint")
-                ? heldKey({
-                      kind: "optional",
-                      value: held,
-                      absent: "undefined",
-                  })
-                : held?.kind === "optional" && held.absent === "undefined"
-                  ? key
-                  : "dynamic";
+        // A store's key, a null or undefined constant's its absent value.
+        const storeKey = (store: IrExpression): string => {
+            const read = unview(store);
+            return read.kind === "constant" &&
+                (read.value === null || read.value === undefined)
+                ? `absent:${read.value === null ? "null" : "undefined"}`
+                : heldKey(representation(store));
+        };
+        // The keys of a field's stores, one absent value among them (a store
+        // of one, a literal lacking the field) making a primitive optional.
+        const withAbsent = (
+            kinds: ReadonlySet<string>,
+            lacking: boolean,
+        ): ReadonlySet<string> => {
+            const absents = new Set(
+                [...kinds, ...(lacking ? ["absent:undefined"] : [])].filter(
+                    (each) => each.startsWith("absent:"),
+                ),
+            );
+            if (absents.size === 0) return kinds;
+            const [absent] = absents;
+            const value = absent!.slice("absent:".length) as
+                "null" | "undefined";
+            return new Set(
+                [...kinds]
+                    .filter((each) => !each.startsWith("absent:"))
+                    .map((each) => {
+                        const held = heldFields.get(each);
+                        return absents.size === 1 && held && unboxed(held)
+                            ? heldKey({
+                                  kind: "optional",
+                                  value: held,
+                                  absent: value,
+                              })
+                            : absents.size === 1 &&
+                                held?.kind === "optional" &&
+                                held.absent === value
+                              ? each
+                              : "dynamic";
+                    }),
+            );
         };
         const fieldKinds = new Map<string, string>();
         // What a dynamic field's stores give (`IrStorage.report`).
@@ -3539,15 +3740,13 @@ export function analyzeStorage(
                                                   bakedVideos,
                                               ),
                                           ))
-                                    : heldKey(representation(store));
+                                    : storeKey(store);
                             }),
                     );
-                    // A literal lacking the field reads it undefined: a
-                    // primitive is optional there.
-                    const decidedKinds = new Set(
-                        lacked(members(root).filter(isLayout), name)
-                            ? [...kinds].map(absentHeldKey)
-                            : kinds,
+                    // A literal lacking the field reads it undefined.
+                    const decidedKinds = withAbsent(
+                        kinds,
+                        lacked(members(root).filter(isLayout), name),
                     );
                     const [kind] = decidedKinds;
                     const decided =
@@ -3600,6 +3799,46 @@ export function analyzeStorage(
                     },
                 ),
             );
+        // A tuple's fields: the one value every store at its index gives,
+        // optional where a literal lacks the index, else a dynamic value.
+        for (const [root, layout] of tuples) {
+            const arrays = members(root).filter(isArraySite);
+            structFields.set(
+                layout,
+                layout.fields.map((each, index): NativeField => {
+                    const stores = [
+                        ...arrays.flatMap(
+                            (site) => tupleStores.get(site)![index] ?? [],
+                        ),
+                        ...tupleWrites
+                            .filter(
+                                ([site, at]) =>
+                                    at === index && find(site) === root,
+                            )
+                            .map(([, , value]) => value),
+                    ];
+                    const kinds = new Set(stores.map(storeKey));
+                    const decided = withAbsent(
+                        kinds,
+                        arrays.some(
+                            (site) => tupleStores.get(site)!.length <= index,
+                        ),
+                    );
+                    const [kind] = decided;
+                    return decided.size === 1 && kind && heldFields.has(kind)
+                        ? {
+                              name: each.name,
+                              kind: "held",
+                              representation: heldFields.get(kind)!,
+                          }
+                        : {
+                              name: each.name,
+                              kind: "value",
+                              stores: [...kinds],
+                          };
+                }),
+            );
+        }
         const absents = new Map<IrLayout, "null" | "undefined">();
         for (const [root, kinds] of absentKinds)
             if (isLayout(root) && groups.get(root) === root)
@@ -3625,10 +3864,31 @@ export function analyzeStorage(
             keys: mapKeys,
             calledLocals,
             dynamic,
+            tuples,
         };
     }
     const natives = nativeAllocations();
     nativeState = natives;
+    // A tuple struct's length, its literals' own where they share one.
+    const tupleLengths = new Map<number, number>();
+    for (const [root, layout] of natives.tuples) {
+        const sizes = new Set(
+            [...natives.groups]
+                .filter(
+                    ([member, group]) => group === root && isArraySite(member),
+                )
+                .map(([member]) => {
+                    const node = (member as ArraySite).node;
+                    return ts.isArrayLiteralExpression(node)
+                        ? node.elements.length
+                        : layout.fields.length;
+                }),
+        );
+        tupleLengths.set(
+            layout.id,
+            sizes.size === 1 ? [...sizes][0]! : layout.fields.length,
+        );
+    }
     const arrayIds = new Map<ArraySite | MapSite | TypedSite, number>();
     for (const root of new Set(natives.groups.values()))
         if (!isLayout(root) && !isFunction(root))
@@ -3649,42 +3909,48 @@ export function analyzeStorage(
         return kinds.size > 1 ? "both" : (kind ?? "none");
     };
     const groupRepresentation = (root: NativeAllocation): IrRepresentation =>
-        isFunction(root)
-            ? { kind: "closure", function: program.functions.indexOf(root) }
-            : isLayout(root)
-              ? {
-                    kind: "struct",
-                    id: root.id,
-                    absent: natives.absents.get(root) ?? "none",
-                }
-              : isTypedSite(root) && root.type === DATA_VIEW
-                ? { kind: "data-view" }
-                : isTypedSite(root)
-                  ? {
-                        kind: "typed-numbers",
-                        id: arrayIds.get(root)!,
-                        type: root.type,
-                    }
-                  : isMapSite(root)
+        isArraySite(root) && natives.tuples.has(root)
+            ? {
+                  kind: "struct",
+                  id: natives.tuples.get(root)!.id,
+                  absent: "none",
+              }
+            : isFunction(root)
+              ? { kind: "closure", function: program.functions.indexOf(root) }
+              : isLayout(root)
+                ? {
+                      kind: "struct",
+                      id: root.id,
+                      absent: natives.absents.get(root) ?? "none",
+                  }
+                : isTypedSite(root) && root.type === DATA_VIEW
+                  ? { kind: "data-view" }
+                  : isTypedSite(root)
                     ? {
-                          kind: "typed-map",
+                          kind: "typed-numbers",
                           id: arrayIds.get(root)!,
-                          key: { kind: natives.keys.get(root)! },
-                          value: elementRepresentation(
-                              natives.elements.get(root)!,
-                          ),
+                          type: root.type,
                       }
-                    : {
-                          kind: "typed-array",
-                          id: arrayIds.get(root)!,
-                          element: elementRepresentation(
-                              natives.elements.get(root)!,
-                          ),
-                      };
+                    : isMapSite(root)
+                      ? {
+                            kind: "typed-map",
+                            id: arrayIds.get(root)!,
+                            key: { kind: natives.keys.get(root)! },
+                            value: elementRepresentation(
+                                natives.elements.get(root)!,
+                            ),
+                        }
+                      : {
+                            kind: "typed-array",
+                            id: arrayIds.get(root)!,
+                            element: elementRepresentation(
+                                natives.elements.get(root)!,
+                            ),
+                        };
     const elementRepresentation = (element: NativeElement): IrRepresentation =>
         element.kind === "group"
             ? groupRepresentation(element.group)
-            : { kind: element.kind };
+            : element.representation;
     return {
         libraryClass,
         lenient,
@@ -3697,6 +3963,9 @@ export function analyzeStorage(
             [...natives.structFields].map(([root, slots]) => ({
                 id: root.id,
                 absent: natives.absents.get(root) ?? "none",
+                ...(tupleLengths.has(root.id)
+                    ? { length: tupleLengths.get(root.id)! }
+                    : {}),
                 fields: slots.map((slot) => ({
                     name: slot.name,
                     representation:
@@ -3810,7 +4079,8 @@ export function analyzeStorage(
                     const layouts = program.layouts.filter(
                         (layout) => natives.groups.get(layout) === root,
                     );
-                    const field = layouts
+                    // A tuple's struct is no program layout: its own.
+                    const field = (layouts.length > 0 ? layouts : [root])
                         .flatMap((layout) => layout.fields)
                         .find((each) => each.name === slot.name)!;
                     const values = new Set(
@@ -3850,6 +4120,20 @@ function keyedFields(
         : undefined;
 }
 
+/** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
+export function constantIndex(key: IrExpression): number | undefined {
+    const read = unview(key);
+    const value =
+        read.kind === "constant" && typeof read.value === "number"
+            ? read.value
+            : key.type.isNumberLiteral()
+              ? key.type.value
+              : undefined;
+    return value !== undefined && Number.isInteger(value) && value >= 0
+        ? value
+        : undefined;
+}
+
 /** Whether an assignment stores its value as it is: plain, or logical (`??=`, `||=`, `&&=`). */
 function storesValue(assign: {
     readonly operator?: IrBinaryOperator | IrLogicalOperator;
@@ -3876,7 +4160,9 @@ function useContext(node: ts.Node): string {
     const kind = ts.SyntaxKind[parent.kind];
     return ts.isCallExpression(parent) || ts.isNewExpression(parent)
         ? `${kind} ${parent.expression.getText().slice(0, 60)}`
-        : kind;
+        : ts.isPropertyAccessExpression(parent)
+          ? `${kind} .${parent.name.text}`
+          : kind;
 }
 
 /**

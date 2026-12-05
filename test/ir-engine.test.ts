@@ -16029,9 +16029,10 @@ await startEngine(engine);
 `,
         { fileName: "boxed-texture.ts" },
     );
+    // The awaited tuple is a native struct: its element, the stored texture.
     assert.match(
         cpp,
-        /bbl::ir::box_engine<bbl::StoredTexture>\(bbl::load_file_texture\(/,
+        /std::optional<bbl::StoredTexture>\(bbl::load_file_texture\(/,
     );
 });
 

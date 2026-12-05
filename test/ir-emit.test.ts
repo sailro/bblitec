@@ -1730,6 +1730,42 @@ console.log(byName.map((each) => each.name + each.n).join(","));
     );
 });
 
+test("holds tuples read at constant indices as native structs, as Node does", (t) => {
+    const source = `
+type Spec = [number, number, string | null, boolean?];
+const specs: Spec[] = [
+    [0, 10, "Look"],
+    [1, 10, null, true],
+    [2, 4, "Chase"],
+];
+const states: { frame: number; tics: number; action: string | null; bright: boolean }[] = [];
+for (const [frame, tics, action, bright] of specs) states.push({ frame, tics, action, bright: bright ?? false });
+console.log(states.map((each) => \`\${each.frame}:\${each.tics}:\${each.action}:\${each.bright}\`).join(" "));
+type Pair = [string, number];
+const pairs: Pair[] = [["a", 1], ["b", 2]];
+for (const pair of pairs) {
+    pair[1] = pair[1] * 10 + 1;
+    console.log(pair[0], pair[1], pair.length);
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "tuples.ts" });
+    assert.match(cpp, /std::optional<std::string> f2_2\{\};/);
+    assert.match(cpp, /std::optional<bool> f3_3\{\};/);
+    assert.doesNotMatch(cpp, /make_array/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/tuples", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

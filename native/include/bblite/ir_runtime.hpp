@@ -2530,6 +2530,17 @@ double native_push(Values&& values, Items&&... items) {
     return static_cast<double>(values.size());
 }
 
+/**
+ * `values.length = length` of a native array: its elements past `length`
+ * dropped. A native array holds no holes: growing it refuses at run time.
+ */
+template <typename T> void native_set_length(js::Array<T>& values, double length) {
+    const auto count = js::array_index(length);
+    if (count > values.size())
+        throw Unsupported("A native array's length grows past its elements.");
+    values.resize(count);
+}
+
 /** `values.pop()` of a native array held as a primitive that may be absent: none when empty. */
 template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
     if (values.empty())

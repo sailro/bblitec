@@ -807,6 +807,8 @@ export interface IrNativeStruct {
         readonly name: string;
         readonly representation: IrRepresentation;
     }[];
+    /** A tuple's (its fields its indices): the length its literals share. */
+    readonly length?: number;
 }
 
 /**

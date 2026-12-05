@@ -28,7 +28,8 @@ Rules:
   typed array or a typed map. Literals held together are one struct of all their fields, a field absent where a
   literal lacks it, unless their keys are read; a key whose type names fields reads and writes those fields. A struct's
   field holds a native value, a primitive, an engine object or a dynamic value, as its stores give; a struct reference
-  to none is the absent value its place's type admits. A field's undefined first value the constructor stores over before code can
+  to none is the absent value its place's type admits. Array literals of a tuple type read and written only at constant
+  indices are a struct of their elements. A field's undefined first value the constructor stores over before code can
   read it is never stored. A closure only called and passed on, reading no `this`, is held as its captured cells
   and called directly. A place whose type also admits `undefined`, or `null`, but not both, holds such a value or
   none (`std::optional`; a struct reference is none itself). Any other value is a dynamic value: an object is one

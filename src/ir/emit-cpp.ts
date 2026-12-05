@@ -176,6 +176,8 @@ import {
 } from "../compiler/ui-operations.js";
 import { walker, walkFunction } from "./walk.js";
 import {
+    calledFunction,
+    constantIndex,
     directCallback,
     localClosure,
     engineHandleKind,
@@ -5292,6 +5294,22 @@ class ProgramEmitter {
                 const record = structOf(container);
                 if (record !== undefined) {
                     const object = this.operand(expression.object, scope);
+                    // A tuple's element at a constant index: its field.
+                    const at = constantIndex(expression.index);
+                    if (
+                        at !== undefined &&
+                        this.nativeStruct(record).length !== undefined
+                    ) {
+                        const field = this.nativeField(
+                            record,
+                            String(at),
+                            node,
+                        );
+                        return this.sequenced([object], ([values]) => ({
+                            cpp: `${values!}->${field.cpp}`,
+                            held: field.held,
+                        }));
+                    }
                     const index = this.operand(expression.index, scope);
                     // At a key its type names a field of: that field.
                     const names = stringLiteralValues(expression.index.type);
@@ -5620,6 +5638,14 @@ class ProgramEmitter {
             };
         // A native struct's field; a native array's length.
         const struct = structOf(object.held);
+        // A tuple's length: the one its literals share.
+        const tupleLength =
+            struct === undefined ? undefined : this.nativeStruct(struct).length;
+        if (name === "length" && tupleLength !== undefined)
+            return {
+                cpp: `(static_cast<void>(${object.cpp}), ${tupleLength.toFixed(1)})`,
+                held: "number",
+            };
         if (struct !== undefined) {
             const getter = this.nativeAccessor(struct, name)?.get;
             if (getter)
@@ -5922,9 +5948,22 @@ class ProgramEmitter {
                         lvalue: true,
                     };
                 }
-                const struct = structOf(
-                    held(this.storage.representation(target.object)),
+                const container = held(
+                    this.storage.representation(target.object),
                 );
+                // A native array's length, set: truncated (`values.length = 0`).
+                if (target.name === "length" && elementsOf(container)) {
+                    const holder = this.nativeHolder(target.object, scope);
+                    return {
+                        prelude: holder.prelude,
+                        read: `static_cast<double>(${holder.cpp}.size())`,
+                        write: (value) =>
+                            `bbl::ir::native_set_length(${holder.cpp}, ${value});`,
+                        held: "number",
+                        lvalue: false,
+                    };
+                }
+                const struct = structOf(container);
                 if (struct !== undefined) {
                     const holder = this.nativeHolder(target.object, scope);
                     // A native class's accessor, called directly.
@@ -6023,6 +6062,24 @@ class ProgramEmitter {
                 // A native struct at a key its type names a field of, the
                 // fields it names held alike: that field, in place.
                 const struct = structOf(container);
+                // A tuple's element at a constant index: its field.
+                const at = constantIndex(target.index);
+                if (
+                    struct !== undefined &&
+                    at !== undefined &&
+                    this.nativeStruct(struct).length !== undefined
+                ) {
+                    const holder = this.nativeHolder(target.object, scope);
+                    const field = this.nativeField(struct, String(at), node);
+                    return {
+                        prelude: holder.prelude,
+                        read: `${holder.cpp}->${field.cpp}`,
+                        write: (value) =>
+                            `${holder.cpp}->${field.cpp} = ${value};`,
+                        held: field.held,
+                        lvalue: true,
+                    };
+                }
                 const names = stringLiteralValues(target.index.type);
                 if (struct !== undefined && names) {
                     const holder = this.nativeHolder(target.object, scope);
@@ -6368,14 +6425,37 @@ class ProgramEmitter {
                     cpp: `static_cast<double>(${jsBitwiseNotCall(this.numeric(operand, node))})`,
                     held: "number",
                 };
-            case "typeof":
+            case "typeof": {
+                if (operand.held === "value")
+                    return {
+                        cpp: `bbl::ir::type_of(${operand.cpp})`,
+                        held: "string",
+                    };
+                // A native value's type is its kind's; a reference to none's,
+                // an optional none's, its absent value's.
+                const present = (kind: Held): string =>
+                    kind === "void"
+                        ? "undefined"
+                        : unboxedTypes.has(kind)
+                          ? kind
+                          : closureOf(kind) !== undefined
+                            ? "function"
+                            : "object";
+                const absentType = (absent: "null" | "undefined"): string =>
+                    absent === "null" ? "object" : "undefined";
+                const optional = optionalOf(operand.held);
+                const struct = structOf(operand.held);
+                const value = this.temporary();
                 return {
-                    cpp:
-                        operand.held === "value"
-                            ? `bbl::ir::type_of(${operand.cpp})`
-                            : `(static_cast<void>(${operand.cpp}), std::string("${operand.held === "void" ? "undefined" : operand.held}"))`,
+                    cpp: optional
+                        ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value}.has_value() ? "${present(optional.value)}" : "${absentType(optional.absent)}"); }()`
+                        : struct !== undefined &&
+                            this.nativeStruct(struct).absent === "undefined"
+                          ? `[&]() { const auto& ${value} = ${operand.cpp}; return std::string(${value} ? "object" : "undefined"); }()`
+                          : `(static_cast<void>(${operand.cpp}), std::string("${present(operand.held)}"))`,
                     held: "string",
                 };
+            }
             case "void":
                 return {
                     cpp: `(static_cast<void>(${operand.cpp}), bbl::ir::Value())`,
@@ -7166,7 +7246,15 @@ class ProgramEmitter {
     ): Spelled {
         const native = structOf(held(this.storage.representation(expression)));
         if (native !== undefined)
-            return this.nativeObjectLiteral(expression, native, scope);
+            return this.nativeStructLiteral(
+                expression.layout.fields.map((field, index) => ({
+                    name: field.name,
+                    value: expression.fields[index]!,
+                })),
+                native,
+                expression.node,
+                scope,
+            );
         const layout = expression.layout;
         const shape = this.shapeNames.get(layout);
         if (!shape || expression.fields.length !== layout.fields.length)
@@ -7187,28 +7275,24 @@ class ProgramEmitter {
      * A literal storage holds natively: its struct, the values evaluated in
      * the literal's order, into temporaries where the struct's differs.
      */
-    private nativeObjectLiteral(
-        expression: IrExpression & { kind: "object" },
+    private nativeStructLiteral(
+        entries: readonly {
+            readonly name: string;
+            readonly value: IrExpression;
+        }[],
         struct: number,
+        node: ts.Node,
         scope: Scope,
     ): Spelled {
         const kind: Held = `struct:${struct}`;
         const type = `native_${struct}`;
         const fields = this.nativeStruct(struct).fields;
-        const values = expression.layout.fields.map((field, index) => {
-            const member = this.nativeField(
-                struct,
-                field.name,
-                expression.node,
-            );
+        const values = entries.map((entry) => {
+            const member = this.nativeField(struct, entry.name, node);
             return {
                 member,
-                order: fields.findIndex((each) => each.name === field.name),
-                cpp: this.expression(
-                    expression.fields[index]!,
-                    member.held,
-                    scope,
-                ),
+                order: fields.findIndex((each) => each.name === entry.name),
+                cpp: this.expression(entry.value, member.held, scope),
             };
         });
         const ordered = [...values].sort((a, b) => a.order - b.order);
@@ -7239,6 +7323,18 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const kind = held(this.storage.representation(expression));
+        // A tuple's struct: its elements, by index.
+        const tuple = structOf(kind);
+        if (tuple !== undefined)
+            return this.nativeStructLiteral(
+                expression.elements.map((element, index) => ({
+                    name: String(index),
+                    value: element.value,
+                })),
+                tuple,
+                expression.node,
+                scope,
+            );
         const native = elementsOf(kind);
         if (native) {
             if (expression.elements.some((element) => element.spread))
@@ -9209,8 +9305,8 @@ class ProgramEmitter {
             const read = unview(argument.value);
             if (
                 callback &&
-                read.kind === "closure" &&
-                read.function === callback
+                (read.kind === "closure" || read.kind === "local") &&
+                calledFunction(read) === callback
             )
                 return {
                     cpp: this.directLambda(
