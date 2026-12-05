@@ -5144,10 +5144,7 @@ main().catch(console.error);
     // another type, is still the engine's mesh.
     assert.match(cpp, /bbl::set_mesh_material\(/);
     assert.doesNotMatch(cpp, /bbl::ir::set\([^;]*"(?:morphTargets|material)"/);
-    assert.match(
-        cpp,
-        /bbl::set_morph_target_weights\(.*l\d+_weights->ref\("weights"\)\)/,
-    );
+    assert.match(cpp, /bbl::set_morph_target_weights\(.*l\d+_weights\)\)/);
     assert.ok(manifest.features.includes("mesh:morph-targets"));
     assert.ok(manifest.sceneMeshes?.some((mesh) => mesh.morphTargets));
     assert.throws(
@@ -13092,10 +13089,7 @@ console.log(new Grid().sum());
         { fileName: "direct-calls.ts" },
     );
     // The method's typed body, called on the struct the instance is.
-    assert.match(
-        cpp,
-        /return f\d+_Grid_at\(l\d+_this->ref\("this"\), l\d+_x, l\d+_y\);/,
-    );
+    assert.match(cpp, /return f\d+_Grid_at\(l\d+_this, l\d+_x, l\d+_y\);/);
     assert.doesNotMatch(cpp, /bbl::ir::call_method\(/);
     // The closure's definition, its captured receiver passed.
     assert.match(cpp, /= f\d+_read\(l\d+_this, l\d+_x, l\d+_y\);/);

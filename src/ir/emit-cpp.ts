@@ -929,6 +929,7 @@ class ProgramEmitter {
     private readonly statics = new Set<IrLocal>();
     /** The functions taking a receiver: methods, functions reading `this`, and those passing it on. */
     private readonly withSelf = new Set<IrFunction>();
+    private readonly capturedValues = new Map<IrLocal, boolean>();
     /** The string locals read through their code units (`findStringIndexes`). */
     private readonly stringIndexes = new Set<IrLocal>();
     /** The inline caches of the property and method access sites. */
@@ -3180,8 +3181,56 @@ class ProgramEmitter {
         return (
             local.captured &&
             !this.globals.has(local) &&
-            local !== this.engineProgram?.facts.engineLocal
+            local !== this.engineProgram?.facts.engineLocal &&
+            !this.capturedValue(local)
         );
+    }
+
+    /**
+     * Whether its closures take a captured local's value, as a cell holds
+     * it: nothing reassigns it and every closure reaching it is made once
+     * it holds its value: after a `let` or `const` declaration's
+     * initializer (in the same evaluation, no switch case jumping over it),
+     * or anywhere for a parameter or a function's `this`.
+     */
+    private capturedValue(local: IrLocal): boolean {
+        const known = this.capturedValues.get(local);
+        if (known !== undefined) return known;
+        const declaration = local.declaration;
+        const variable = ts.isBindingElement(declaration)
+            ? ts.walkUpBindingElementsAndPatterns(declaration)
+            : declaration;
+        const initialized =
+            ts.isParameter(variable) || ts.isFunctionLike(variable)
+                ? "always"
+                : ts.isVariableDeclaration(variable) &&
+                    variable.initializer !== undefined &&
+                    (ts.getCombinedNodeFlags(variable) &
+                        (ts.NodeFlags.Let | ts.NodeFlags.Const)) !==
+                        0 &&
+                    !ts.isCaseClause(variable.parent.parent.parent) &&
+                    !ts.isDefaultClause(variable.parent.parent.parent)
+                  ? "declared"
+                  : undefined;
+        // A copy shares what the value reaches: a primitive, a dynamic
+        // value, a native handle; an engine object may be a whole state.
+        const kind = this.localHeld(local);
+        const answer =
+            local.captured &&
+            !local.reassigned &&
+            !this.globals.has(local) &&
+            local !== this.engineProgram?.facts.engineLocal &&
+            handleOf(kind) === undefined &&
+            initialized !== undefined &&
+            this.program.functions.every(
+                (fn) =>
+                    !fn.captures.includes(local) ||
+                    initialized === "always" ||
+                    (!ts.isFunctionDeclaration(fn.declaration) &&
+                        fn.declaration.getStart() >= variable.getEnd()),
+            );
+        this.capturedValues.set(local, answer);
+        return answer;
     }
 
     private localHeld(local: IrLocal): Held {
@@ -3395,8 +3444,11 @@ class ProgramEmitter {
     }
 
     /** The captured locals a function receives as cells (the top level's are globals). */
+    /** The captured locals a function receives: cells, and values (`capturedValue`); the top level's are globals. */
     private cellCaptures(fn: IrFunction): IrLocal[] {
-        return fn.captures.filter((local) => this.celled(local));
+        return fn.captures.filter(
+            (local) => this.celled(local) || this.capturedValue(local),
+        );
     }
 
     /** The function a native closure calls, by its index in the program. */
@@ -3473,8 +3525,40 @@ class ProgramEmitter {
             : name;
     }
 
+    /** Whether a captured value is a native container (`capturedValue`), written through its handle. */
+    private capturedContainer(local: IrLocal): boolean {
+        const kind = this.localHeld(local);
+        return (
+            !this.celled(local) &&
+            (elementsOf(kind) !== undefined ||
+                entriesOf(kind) !== undefined ||
+                typedOf(kind) !== undefined)
+        );
+    }
+
+    /** Whether `fn` only reads `local`'s elements and length: no store, call or other use. */
+    private readsOnly(local: IrLocal, fn: IrFunction): boolean {
+        let reads = 0;
+        const elementReads = new Set<IrExpression>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && expression.local === local)
+                reads++;
+            const object =
+                (expression.kind === "element" && !expression.optional) ||
+                (expression.kind === "property" && expression.name === "length")
+                    ? unview(expression.object)
+                    : undefined;
+            if (object?.kind === "local" && object.local === local)
+                elementReads.add(object);
+        });
+        return reads === elementReads.size;
+    }
+
     private cellType(local: IrLocal): string {
-        return `bbl::js::Ref<bbl::ir::Binding<${this.heldType(this.localHeld(local))}>>`;
+        const type = this.heldType(this.localHeld(local));
+        return this.celled(local)
+            ? `bbl::js::Ref<bbl::ir::Binding<${type}>>`
+            : type;
     }
 
     /**
@@ -3484,9 +3568,12 @@ class ProgramEmitter {
      */
     private parameterList(fn: IrFunction): string {
         return [
-            // A call's cells outlive it; a coroutine's are its own.
+            // A call's cells outlive it; a coroutine's are its own. A captured
+            // container's value is a handle its elements are written through,
+            // unless the function only reads them.
             ...this.cellCaptures(fn).map((local) =>
-                fn.async
+                fn.async ||
+                (this.capturedContainer(local) && !this.readsOnly(local, fn))
                     ? `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`
                     : `[[maybe_unused]] const ${this.cellType(local)}& ${this.localName(local)}`,
             ),
@@ -6957,7 +7044,7 @@ class ProgramEmitter {
     /** The cells (and the receiver of an arrow function) a function takes from its creator's or caller's scope. */
     private environment(fn: IrFunction, scope: Scope, node: ts.Node): string[] {
         const cells = this.cellCaptures(fn).map((local) => {
-            if (!scope.visible.has(local) || !this.celled(local))
+            if (!scope.visible.has(local))
                 refuse(
                     node,
                     `'${local.name}', which '${fn.name || "a function"}' captures, is not in scope here.`,

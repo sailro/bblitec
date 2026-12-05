@@ -152,6 +152,14 @@ template <typename Values> void typed_array_write(Values& values, double index, 
                  numeric_store_value<typename Values::value_type>(value));
 }
 
+[[nodiscard]] inline std::size_t accepted_index(double index);
+
+/** The same for a numeric typed array: its integer index test, no trunc call. */
+template <typename T> void typed_array_write(TypedArray<T>& values, double index, double value) {
+    if (array_has_index(values, index))
+        values.store(accepted_index(index), numeric_store_value<T>(value));
+}
+
 /** Runs a JavaScript finally block on every exit from its native scope. */
 template <typename F> class Finally {
 public:
@@ -344,13 +352,14 @@ public:
         view_ = std::make_shared<BufferView>(buffer, offset, count.value_or(available / sizeof(T)));
     }
 
+    // Owned elements are reached inline; a buffer view's out-of-line paths
+    // keep every element access small enough to inline.
+
     /** A view of a detached buffer is out of bounds and reads empty. */
     [[nodiscard]] std::size_t size() const {
-        if (!view_)
+        if (!view_) [[likely]]
             return values_->size();
-        return view_->offset + view_->length * sizeof(T) > view_->buffer.byte_length()
-                   ? 0
-                   : view_->length;
+        return view_size();
     }
     [[nodiscard]] bool empty() const { return size() == 0; }
     [[nodiscard]] ArrayBuffer buffer() const {
@@ -372,22 +381,16 @@ public:
     }
 
     [[nodiscard]] T load(std::size_t index) const {
-        if (!view_)
+        if (!view_) [[likely]]
             return (*values_)[index];
-        if (index >= size())
-            throw std::runtime_error("TypedArray view read exceeds its length.");
-        T result;
-        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
-        return result;
+        return view_load(index);
     }
     void store(std::size_t index, T value) {
-        if (!view_) {
+        if (!view_) [[likely]] {
             (*values_)[index] = value;
             return;
         }
-        if (index >= size())
-            throw std::runtime_error("TypedArray view write exceeds its length.");
-        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
+        view_store(index, value);
     }
     [[nodiscard]] TypedArraySlot<TypedArray> slot(std::size_t index);
 
@@ -443,6 +446,23 @@ private:
                 "Numeric TypedArray buffer views do not support this contiguous native access or method.");
         }
         return *values_;
+    }
+    [[gnu::noinline]] [[nodiscard]] std::size_t view_size() const {
+        return view_->offset + view_->length * sizeof(T) > view_->buffer.byte_length()
+                   ? 0
+                   : view_->length;
+    }
+    [[gnu::noinline]] [[nodiscard]] T view_load(std::size_t index) const {
+        if (index >= size())
+            throw std::runtime_error("TypedArray view read exceeds its length.");
+        T result;
+        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
+        return result;
+    }
+    [[gnu::noinline]] void view_store(std::size_t index, T value) {
+        if (index >= size())
+            throw std::runtime_error("TypedArray view write exceeds its length.");
+        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
     }
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
@@ -5825,8 +5845,9 @@ template <typename T, std::size_t N>
                                           : missing_array_value_readonly<T>();
 }
 
-[[noreturn]] inline void throw_index_error(const char* site, const char* operation, double index,
-                                           std::size_t size) {
+// Cold: kept out of the reads and stores that call it, so they inline.
+[[noreturn, gnu::noinline]] inline void throw_index_error(const char* site, const char* operation,
+                                                          double index, std::size_t size) {
     throw std::runtime_error(std::string(site) + ": array " + operation + " index " +
                              number_to_string(index) + " is out of bounds for length " +
                              number_to_string(static_cast<double>(size)) + ".");
