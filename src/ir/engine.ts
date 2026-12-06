@@ -43,14 +43,21 @@ import {
     pinnedConstantProperty,
     pinnedInterfaceType,
 } from "../compiler/symbols.js";
-import { reactionOrderIsUnobservable } from "../compiler/continuation-order.js";
+import {
+    activationOrderIsUnobservable,
+    reactionOrderIsUnobservable,
+} from "../compiler/continuation-order.js";
 import { EvaluationOrder } from "../compiler/evaluation-order.js";
 import { ClassHierarchy } from "../compiler/class-members.js";
 import { engineBodies } from "../compiler/engine-bodies.js";
 import type { EntryOptions } from "../compiler/entry-options.js";
 import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
 import { hostUiTags } from "../compiler/host-ui.js";
-import { staticIterationCall, unwrapExpression } from "../compiler/syntax.js";
+import {
+    isSupportedFunction,
+    staticIterationCall,
+    unwrapExpression,
+} from "../compiler/syntax.js";
 import { isFrameYield } from "../compiler/promise-executor.js";
 import {
     CANVAS_FUNCTION_MEMBERS,
@@ -354,7 +361,9 @@ export function engineStage(
     lookUpFormItemsOnTheForm(program);
     dispatchCustomEventsWhole(program);
     pruneSettledBranches(program);
-    const helpers = pageRealm ? [] : settleAwaitedHelpers(program, checker);
+    const helpers = pageRealm
+        ? []
+        : settleAwaitedHelpers(program, checker, order);
     // A top-level await settles in the entry itself.
     const topLevel =
         program.entry.async && !pageRealm
@@ -7128,16 +7137,24 @@ const settledHelpers = new WeakSet<IrFunction>();
 /**
  * Makes synchronous each async program function (not the entry) whose every
  * await settles (`settleAwaits`), every call of which the program awaits
- * and none takes as a value, and none of whose returns hands back a promise:
- * innermost first, so the awaits of its calls settle in turn
- * (`settledAwait`). As the entry compiler's synchronous await, nothing
- * else runs while one is pending. The awaits settled in them.
+ * and none takes as a value, or whose every call starts an activation that
+ * may run to its end where it starts (`startedAtOnce`, where the program's
+ * surface canvases allow it outside a realm: `surfaceCanvasesOutsideRealm`),
+ * and none of whose
+ * returns hands back a promise: innermost first, so the awaits of its calls
+ * settle in turn (`settledAwait`). As the entry compiler's synchronous
+ * await, nothing else runs while one is pending. The awaits settled in them.
  */
 function settleAwaitedHelpers(
     program: IrProgram,
     checker: ts.TypeChecker,
+    order: ReactionOrderContext | undefined,
 ): readonly ts.Node[] {
     const settled: ts.Node[] = [];
+    // An activation run where it starts may leave the program outside a
+    // realm: only where its surface canvases are read as one spells them.
+    const started =
+        order && surfaceCanvasesOutsideRealm(program) ? order : undefined;
     for (let changed = true; changed;) {
         changed = false;
         for (const fn of program.functions) {
@@ -7145,7 +7162,10 @@ function settleAwaitedHelpers(
                 !fn.async ||
                 fn.generator ||
                 fn === program.entry ||
-                !onlyAwaited(program, fn) ||
+                !(
+                    onlyAwaited(program, fn) ||
+                    (started && startedAtOnce(program, fn, started))
+                ) ||
                 returnsPromise(fn, checker)
             )
                 continue;
@@ -7245,6 +7265,89 @@ function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
                     if (!element.spread && callsFn(element.value)) awaited++;
         });
     return calls > 0 && calls === awaited;
+}
+
+/**
+ * Whether every call of `fn` is a statement (`void f()` included), called
+ * by name or through a local its closure initializes and every read of
+ * which calls it, whose activation may run to its end where it starts
+ * (`activationOrderIsUnobservable`, the entry compiler's): what it runs
+ * after its first await and what JavaScript runs before that touch
+ * disjoint state.
+ */
+function startedAtOnce(
+    program: IrProgram,
+    fn: IrFunction,
+    order: ReactionOrderContext,
+): boolean {
+    const declaration = fn.declaration;
+    if (!isSupportedFunction(declaration)) return false;
+    // The locals its closure initializes.
+    const holders = new Set<IrLocal>();
+    for (const each of program.functions)
+        rewriteBlocks(each.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const value = unview(statement.initializer);
+            if (
+                value.kind === "closure" &&
+                value.function === fn &&
+                !statement.local.reassigned
+            )
+                holders.add(statement.local);
+            return undefined;
+        });
+    const held = (value: IrExpression): boolean =>
+        value.kind === "local" && holders.has(value.local);
+    const calls = (value: IrExpression): boolean =>
+        value.kind === "call" &&
+        ((value.callee.kind === "function" && value.callee.function === fn) ||
+            (value.callee.kind === "value" &&
+                held(unview(value.callee.value))));
+    // Each statement's call, and the closure and reads the calls and the
+    // holders account for.
+    const started: IrExpression[] = [];
+    const accounted = new Set<IrExpression>();
+    for (const each of program.functions)
+        rewriteBlocks(each.body, (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                holders.has(statement.local)
+            )
+                accounted.add(unview(statement.initializer));
+            if (statement.kind !== "expression") return undefined;
+            const value = unview(statement.value);
+            const call =
+                value.kind === "unary" && value.operator === "void"
+                    ? unview(value.operand)
+                    : value;
+            if (call.kind !== "call" || !calls(call)) return undefined;
+            started.push(call);
+            if (call.callee.kind === "value")
+                accounted.add(unview(call.callee.value));
+            return undefined;
+        });
+    let other = false;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (accounted.has(expression)) return;
+            if (
+                (expression.kind === "closure" && expression.function === fn) ||
+                held(expression) ||
+                (calls(expression) && !started.includes(expression))
+            )
+                other = true;
+        });
+    return (
+        !other &&
+        started.length > 0 &&
+        started.every(
+            (call) =>
+                ts.isCallExpression(call.node) &&
+                activationOrderIsUnobservable(order, call.node, declaration),
+        )
+    );
 }
 
 /** Whether a return of `fn`'s own body hands back a value its awaiter would unwrap. */
@@ -8609,11 +8712,71 @@ function dropSurfaceParameters(
 }
 
 /**
+ * The canvas a size read (`canvasSizeAxis`) or a method emission spells
+ * over the engine (`SURFACE_CANVAS_METHODS`) reads, outside a realm
+ * (`eraseSurfaceCanvases`); undefined for another expression.
+ */
+function surfaceCanvasUse(expression: IrExpression): IrExpression | undefined {
+    return expression.kind === "property" && canvasSizeAxis(expression.name)
+        ? unview(expression.object)
+        : expression.kind === "call" &&
+            expression.callee.kind === "intrinsic" &&
+            SURFACE_CANVAS_METHODS.has(expression.callee.name) &&
+            expression.callee.receiver
+          ? unview(expression.callee.receiver)
+          : undefined;
+}
+
+/**
+ * Whether outside a realm the engine's surface canvases would be read only
+ * as `eraseSurfaceCanvases` spells them, or as an engine operation's
+ * argument or through their `dataset` (which the host's erasure takes):
+ * where the program reads one otherwise, only a realm's document holds it.
+ */
+function surfaceCanvasesOutsideRealm(program: IrProgram): boolean {
+    const surfaces = surfaceCanvasLocals(program, canvasLocals(program));
+    const allowed = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner = surfaceCanvasUse(expression);
+            if (owner) allowed.add(owner);
+            if (expression.kind === "property" && expression.name === "dataset")
+                allowed.add(unview(expression.object));
+            if (
+                engineCallName(expression) !== undefined &&
+                expression.kind === "call"
+            )
+                for (const argument of expression.arguments)
+                    allowed.add(unview(argument.value));
+        });
+    let outside = true;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                surfaces.has(expression.local) &&
+                !allowed.has(expression)
+            )
+                outside = false;
+        });
+    return outside;
+}
+
+/** What emission spells over the engine on its surface canvas outside a realm (`eraseSurfaceCanvases`). */
+const SURFACE_CANVAS_METHODS: ReadonlySet<string> = new Set([
+    "Element.prototype.getBoundingClientRect",
+    "EventTarget.prototype.addEventListener",
+    "EventTarget.prototype.removeEventListener",
+]);
+
+/**
  * The surface canvases' lookups (`surfaceCanvasLocals`), erased once the
  * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
- * read (`canvasSizeAxis`) or a measure of its box (`getBoundingClientRect`),
- * which emission spells over the engine; any other use refuses. Returns
- * the erased lookups.
+ * read (`canvasSizeAxis`), a measure of its box (`getBoundingClientRect`)
+ * or a listener's target (`addEventListener`, `removeEventListener`),
+ * which emission spells over the engine (its canvas the entry compiler's
+ * `DomEventTarget::canvas()`); any other use refuses. Returns the erased
+ * lookups.
  */
 function eraseSurfaceCanvases(
     program: IrProgram,
@@ -8623,17 +8786,7 @@ function eraseSurfaceCanvases(
     const sized = new Set<IrExpression>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            const owner =
-                expression.kind === "property" &&
-                canvasSizeAxis(expression.name)
-                    ? unview(expression.object)
-                    : expression.kind === "call" &&
-                        expression.callee.kind === "intrinsic" &&
-                        expression.callee.name ===
-                            "Element.prototype.getBoundingClientRect" &&
-                        expression.callee.receiver
-                      ? unview(expression.callee.receiver)
-                      : undefined;
+            const owner = surfaceCanvasUse(expression);
             if (owner?.kind === "local" && surfaces.has(owner.local))
                 sized.add(owner);
         });
@@ -8646,7 +8799,7 @@ function eraseSurfaceCanvases(
             )
                 refuse(
                     expression.node,
-                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write, its size or its measured box.",
+                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write, its size, its measured box or a listener's target.",
                 );
         });
     const erased: ts.Node[] = [];

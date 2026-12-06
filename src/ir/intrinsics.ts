@@ -259,6 +259,12 @@ export interface IntrinsicSpelling {
     /** Whether the program is a worker module, whose global is its worker's (`self`). */
     workerModule(): boolean;
     /**
+     * The engine whose surface canvas the call's receiver is, outside an
+     * application realm (`EngineFacts.surfaceCanvases`); undefined for
+     * another receiver.
+     */
+    surfaceCanvasEngine(): string | undefined;
+    /**
      * The client box of the call's receiver where it is the canvas that is
      * the engine's surface outside an application realm (`EngineFacts.surfaceCanvases`),
      * each dimension's C++ (`canvasSizeCpp`); undefined for another receiver.
@@ -1999,19 +2005,24 @@ function domListenerRows(): [string, Speller][] {
                 removing,
                 spelling,
             );
-            const element =
-                call.receiver?.held === "handle:ui-element" ||
-                call.receiver?.held === "value"
-                    ? spelling.convert(call.receiver, "handle:ui-element")
-                    : spelling.refuse(
-                          "A DOM listener's target is not a DOM element the IR holds.",
-                      );
+            // The engine's surface canvas outside a realm: the engine's own
+            // canvas target, as the entry compiler's.
+            const surface = spelling.surfaceCanvasEngine();
+            const element = surface
+                ? undefined
+                : call.receiver?.held === "handle:ui-element" ||
+                    call.receiver?.held === "value"
+                  ? spelling.convert(call.receiver, "handle:ui-element")
+                  : spelling.refuse(
+                        "A DOM listener's target is not a DOM element the IR holds.",
+                    );
             const engine =
+                surface ??
                 spelling.engine() ??
                 spelling.refuse(
                     "A DOM operation in a program without its engine is not spelled yet.",
                 );
-            const prefix = `${engine}, bbl::DomEventTarget::node(element.value), ${cppStringLiteral(name)}`;
+            const prefix = `${engine}, ${surface ? "bbl::DomEventTarget::canvas()" : "bbl::DomEventTarget::node(element.value)"}, ${cppStringLiteral(name)}`;
             const identity = "bbl::ir::listener_identity(listener)";
             const flags = knownListenerOptions(
                 options,
@@ -2023,7 +2034,9 @@ function domListenerRows(): [string, Speller][] {
                 : domListenerOnCpp(family, prefix, identity, callback, flags);
             // The element and the listener evaluate once, in order.
             return {
-                cpp: `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${change}); }(${element}, ${spelling.convert(listener!, "value")})`,
+                cpp: element
+                    ? `[&](const bbl::UiElementHandle element, const bbl::ir::Value listener) { static_cast<void>(${change}); }(${element}, ${spelling.convert(listener!, "value")})`
+                    : `[&](const bbl::ir::Value listener) { static_cast<void>(${change}); }(${spelling.convert(listener!, "value")})`,
                 held: "void",
             };
         };

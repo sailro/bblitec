@@ -17754,8 +17754,23 @@ function reachOnce(
             refusalUnit(
                 expression.node,
                 () => {
+                    // A method of the engine's surface canvas outside a
+                    // realm runs on the engine, no document's
+                    // (`eraseSurfaceCanvases`).
+                    const receiver =
+                        expression.kind === "call" &&
+                        expression.callee.kind === "intrinsic" &&
+                        expression.callee.receiver
+                            ? unview(expression.callee.receiver)
+                            : undefined;
+                    const surface =
+                        !facts.realm &&
+                        !hostPageMarkup.surface &&
+                        receiver?.kind === "local" &&
+                        facts.surfaceCanvases.has(receiver.local);
                     for (const feature of INTRINSIC_FEATURES.get(name) ?? [])
-                        reachFeature(feature, expression.node);
+                        if (!surface || feature !== "ui:rml")
+                            reachFeature(feature, expression.node);
                     if (expression.kind === "call")
                         for (const feature of intrinsicCallFeatures(
                             name,

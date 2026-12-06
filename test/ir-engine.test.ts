@@ -592,6 +592,59 @@ main().catch(console.error);
     );
 });
 
+test("listens on the engine's surface canvas outside a realm, a pick an unobservable activation awaits settled where it starts", () => {
+    const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine } from "babylon-lite";
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const box = createBox(engine, 1);
+    addToScene(scene, box);
+    const picker = createGpuPicker(scene);
+    const punchAt = async (x: number, y: number): Promise<void> => {
+        const rect = canvas.getBoundingClientRect();
+        const info = await pickAsync(picker, x - rect.left, y - rect.top);
+        if (info.hit) box.position.y += 1;
+    };
+    canvas.addEventListener("pointerup", (e) => {
+        void punchAt(e.clientX, e.clientY);
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+}
+main().catch(console.error);
+`;
+    const { cpp, manifest } = compileIrSource(source, {
+        fileName: "surface-listener.ts",
+    });
+    // The engine's own canvas target, as the entry compiler's; no document.
+    assert.match(
+        cpp,
+        /bbl::on_dom_pointer\([^,]+, bbl::DomEventTarget::canvas\(\), "pointerup"/,
+    );
+    assert.match(cpp, /bbl::ir::make_dom_rect\(0\.0, 0\.0, /);
+    assert.doesNotMatch(cpp, /window_document_engine|co_await/);
+    assert.ok(manifest.features.includes("input:dom"));
+    assert.ok(!manifest.features.includes("ui:rml"));
+    // A use of the canvas only a document holds keeps the realm, and the
+    // activation its pick suspends.
+    const realm = compileIrSource(
+        source
+            .replace(
+                "void punchAt(",
+                'canvas.classList.add("hit");\n        void punchAt(',
+            )
+            .replace(
+                "await startEngine(engine);",
+                'await startEngine(engine);\n    canvas.dataset.ready = "true";',
+            ),
+        { fileName: "surface-listener-realm.ts" },
+    );
+    assert.match(realm.cpp, /window_document_engine/);
+    assert.match(realm.cpp, /co_await/);
+});
+
 test("reads the window's size as the engine's surface size outside a realm", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";

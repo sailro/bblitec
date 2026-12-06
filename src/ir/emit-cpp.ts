@@ -8463,16 +8463,36 @@ class ProgramEmitter {
                 if (assigned) return assigned;
                 const upload = this.pixelsTextureUpload(expression, scope);
                 if (upload) return upload;
+                // The engine's erased surface canvas is no operand: its
+                // methods' rows spell it over the engine.
                 return this.intrinsicCall(
                     callee.name,
                     callee.receiver &&
-                        this.receiverOperand(callee.receiver, scope),
+                        !this.erasedSurfaceCanvas(callee.receiver)
+                        ? this.receiverOperand(callee.receiver, scope)
+                        : undefined,
                     expression.arguments,
                     scope,
                     expression,
                 );
             }
         }
+    }
+
+    /**
+     * Whether a value is a read of the canvas that is the engine's surface
+     * outside a realm, whose lookup went (`eraseSurfaceCanvases`).
+     */
+    private erasedSurfaceCanvas(value: IrExpression): boolean {
+        const facts = this.engineProgram?.facts;
+        const read = unview(value);
+        return (
+            !!facts?.engineLocal &&
+            !facts.realm &&
+            !this.engineProgram?.pageSurface &&
+            read.kind === "local" &&
+            facts.surfaceCanvases.has(read.local)
+        );
     }
 
     /**
@@ -9491,6 +9511,17 @@ class ProgramEmitter {
         call?: IrExpression,
     ): IntrinsicSpelling {
         const engine = this.engineProgram?.facts.engineLocal;
+        // The engine whose surface canvas the call's receiver is, outside
+        // a realm (`EngineFacts.surfaceCanvases`).
+        const surfaceCanvasEngine = (): string | undefined => {
+            const receiver =
+                call?.kind === "call" && call.callee.kind === "intrinsic"
+                    ? call.callee.receiver
+                    : undefined;
+            return engine && receiver && this.erasedSurfaceCanvas(receiver)
+                ? this.hostEngineReference(engine, scope, node)
+                : undefined;
+        };
         return {
             // A realm application's document is the window's, whose engine
             // exists before the program creates its own.
@@ -9554,25 +9585,10 @@ class ProgramEmitter {
                     ? libraryName(present.getSymbol())
                     : undefined;
             },
+            surfaceCanvasEngine,
             surfaceClientBox: () => {
-                const facts = this.engineProgram?.facts;
-                const receiver =
-                    call?.kind === "call" && call.callee.kind === "intrinsic"
-                        ? call.callee.receiver && unview(call.callee.receiver)
-                        : undefined;
-                if (
-                    !facts?.engineLocal ||
-                    facts.realm ||
-                    this.engineProgram?.pageSurface ||
-                    receiver?.kind !== "local" ||
-                    !facts.surfaceCanvases.has(receiver.local)
-                )
-                    return undefined;
-                const host = this.hostEngineReference(
-                    facts.engineLocal,
-                    scope,
-                    node,
-                );
+                const host = surfaceCanvasEngine();
+                if (!host) return undefined;
                 return {
                     width: canvasSizeCpp(host, { axis: "width", client: true }),
                     height: canvasSizeCpp(host, {
