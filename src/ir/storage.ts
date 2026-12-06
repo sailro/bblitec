@@ -178,6 +178,13 @@ const NATIVE_MAP_METHODS: ReadonlySet<string> = new Set([
     "clear",
 ]);
 
+/** The `Set.prototype` methods native code spells over a native set. */
+const NATIVE_SET_METHODS: ReadonlySet<string> = new Set(
+    ["add", "has", "delete", "clear"].map(
+        (method) => `Set.prototype.${method}`,
+    ),
+);
+
 /** A call's `Map.prototype` method name and receiver, where it may be one. */
 function mapMethodCall(
     call: IrExpression & { kind: "call" },
@@ -261,6 +268,35 @@ export function directCallback(
         : undefined;
 }
 
+/**
+ * The value type of the string index signature (`Record<string, V>`) an
+ * object literal's contextual type gives it, if one.
+ */
+function dictionaryValueType(
+    checker: ts.TypeChecker,
+    node: ts.Node,
+): ts.Type | undefined {
+    if (!ts.isObjectLiteralExpression(node)) return undefined;
+    const type = checker.getContextualType(node);
+    return type
+        ? checker.getIndexInfoOfType(
+              checker.getNonNullableType(type),
+              ts.IndexKind.String,
+          )?.type
+        : undefined;
+}
+
+/** The members' type of a `Set` type, or undefined for another type. */
+function setMemberType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+): ts.Type | undefined {
+    const set = checker.getNonNullableType(type);
+    return set.getSymbol()?.getName() === "Set"
+        ? checker.getTypeArguments(set as ts.TypeReference)[0]
+        : undefined;
+}
+
 /** Whether a representation holds its value unboxed. */
 function unboxed(representation: IrRepresentation): boolean {
     return ["number", "string", "boolean", "bigint"].includes(
@@ -326,10 +362,24 @@ function awaitedOnlyFunctions(
  * What a value can be, as the analysis tracks it: an object of a layout, a
  * function the program defines, or an array created at a site.
  */
-type Allocation = IrLayout | IrFunction | ArraySite | MapSite | TypedSite;
+type Allocation =
+    | IrLayout
+    | IrFunction
+    | ArraySite
+    | MapSite
+    | SetSite
+    | DictionarySite
+    | TypedSite;
 
 /** An allocation native code may hold: a struct, an array, a map. */
-type NativeAllocation = IrLayout | ArraySite | MapSite | TypedSite | IrFunction;
+type NativeAllocation =
+    | IrLayout
+    | ArraySite
+    | MapSite
+    | SetSite
+    | DictionarySite
+    | TypedSite
+    | IrFunction;
 
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 type NativeElement =
@@ -411,12 +461,12 @@ function fieldRepresentation(held: IrRepresentation): IrRepresentation {
  */
 interface NativeGroups {
     readonly groups: ReadonlyMap<NativeAllocation, NativeAllocation>;
-    readonly elements: ReadonlyMap<ArraySite | MapSite, NativeElement>;
+    readonly elements: ReadonlyMap<ElementSite, NativeElement>;
     readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
     readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
-    /** A map group's keys: all strings, or all numbers. */
-    readonly keys: ReadonlyMap<MapSite, "string" | "number">;
+    /** A map group's keys, or a set group's members: all strings, or all numbers. */
+    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number">;
     /** The locals holding a closure every read calls directly. */
     readonly calledLocals: ReadonlySet<IrLocal>;
     /** Why each allocation held dynamically is: the rule and the site that decided it. */
@@ -450,7 +500,30 @@ interface MapSite {
     readonly element: FlowNode;
 }
 
-/** An array the program creates: a literal, or an intrinsic's result (a `Set` created empty is one). */
+/**
+ * A `Set` the program creates, empty or of an array (`new Set(values)`):
+ * its members are primitives of the one kind its type names (`Set<string>`).
+ */
+interface SetSite {
+    readonly kind: "set-site";
+    readonly node: ts.Node;
+}
+
+/**
+ * An empty object literal its type keys by strings (`Record<string, V>`,
+ * an index signature): a dictionary of its own properties, `element` their
+ * values.
+ */
+interface DictionarySite {
+    readonly kind: "dictionary-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/** A container whose elements the analysis follows: an array, a map's values, a dictionary's. */
+type ElementSite = ArraySite | MapSite | DictionarySite;
+
+/** An array the program creates: a literal, or an intrinsic's result. */
 interface ArraySite {
     readonly kind: "array-site";
     readonly node: ts.Node;
@@ -549,6 +622,69 @@ export function analyzeStorage(
     const reshape = (layout: IrLayout, why: string): void => {
         if (!reshaped.has(layout)) reshaped.set(layout, why);
     };
+    /**
+     * The properties a literal's type declares that the literal lacks
+     * (`preparedKey?: string`, `{} as Record<"a" | "b", V>`): fields its
+     * struct holds, absent until stored, as where a literal held with others
+     * lacks one.
+     */
+    const declaredFields = new Map<IrLayout, readonly string[]>();
+    const lacking = (layout: IrLayout): readonly string[] => {
+        let found = declaredFields.get(layout);
+        if (found) return found;
+        const type =
+            layout.kind === "literal" && ts.isExpression(layout.site)
+                ? checker.getContextualType(layout.site)
+                : undefined;
+        found = type
+            ? checker
+                  .getPropertiesOfType(checker.getNonNullableType(type))
+                  .map((property) => property.getName())
+                  .filter(
+                      (name) =>
+                          !layout.fields.some((each) => each.name === name),
+                  )
+            : [];
+        declaredFields.set(layout, found);
+        return found;
+    };
+    /** A layout's fields: those it is made with, then those its type declares (`lacking`). */
+    const fieldsOf = (layout: IrLayout): readonly string[] => [
+        ...layout.fields.map((each) => each.name),
+        ...lacking(layout),
+    ];
+    /** The type of field `name` of a layout: its own, or the property its type declares. */
+    const fieldType = (layout: IrLayout, name: string): ts.Type | undefined => {
+        const own = layout.fields.find((each) => each.name === name);
+        if (own) return own.type;
+        const type =
+            layout.kind === "literal" && ts.isExpression(layout.site)
+                ? checker.getContextualType(layout.site)
+                : undefined;
+        const property =
+            type &&
+            checker.getPropertyOfType(checker.getNonNullableType(type), name);
+        return property && checker.getTypeOfSymbol(property);
+    };
+    const hasSlot = (layout: IrLayout, name: string): boolean =>
+        fieldsOf(layout).includes(name);
+    /**
+     * The fields of `layout` a key reads or writes where its type names them
+     * all (`"upper" | "lower"`); undefined for another key.
+     */
+    const keyedFields = (
+        key: IrExpression,
+        layout: IrLayout,
+    ): readonly string[] | undefined => {
+        const names = stringLiteralValues(key.type);
+        return names &&
+            names.size > 0 &&
+            [...names].every(
+                (name) => hasSlot(layout, name) && !classAccessor(layout, name),
+            )
+            ? [...names]
+            : undefined;
+    };
     const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
@@ -577,13 +713,19 @@ export function analyzeStorage(
         "kind" in value && value.kind === "map-site";
     const isTypedSite = (value: Allocation): value is TypedSite =>
         "kind" in value && value.kind === "typed-site";
+    const isSetSite = (value: Allocation): value is SetSite =>
+        "kind" in value && value.kind === "set-site";
+    const isDictionarySite = (value: Allocation): value is DictionarySite =>
+        "kind" in value && value.kind === "dictionary-site";
+    const isElementSite = (value: Allocation): value is ElementSite =>
+        isArraySite(value) || isMapSite(value) || isDictionarySite(value);
     /** An allocation and where the program makes it (`IrStorage.report`). */
     const describe = (value: Allocation): string =>
         isLayout(value)
             ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
             : isFunction(value)
               ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
-              : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+              : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
     const typedSites = new Map<ts.Node, TypedSite>();
     const typedSite = (at: ts.Node, type: string): TypedSite => {
         let found = typedSites.get(at);
@@ -597,6 +739,26 @@ export function analyzeStorage(
                     element: new FlowNode(),
                 }),
             );
+        return found;
+    };
+    const dictionarySites = new Map<ts.Node, DictionarySite>();
+    const dictionarySite = (at: ts.Node): DictionarySite => {
+        let found = dictionarySites.get(at);
+        if (!found)
+            dictionarySites.set(
+                at,
+                (found = {
+                    kind: "dictionary-site",
+                    node: at,
+                    element: new FlowNode(),
+                }),
+            );
+        return found;
+    };
+    const setSites = new Map<ts.Node, SetSite>();
+    const setSite = (at: ts.Node): SetSite => {
+        let found = setSites.get(at);
+        if (!found) setSites.set(at, (found = { kind: "set-site", node: at }));
         return found;
     };
     const mapSites = new Map<ts.Node, MapSite>();
@@ -666,6 +828,10 @@ export function analyzeStorage(
                 const into = new FlowNode();
                 const object = expression(target.object, fn);
                 rule(object, (allocation) => {
+                    if (isDictionarySite(allocation)) {
+                        flow(into, allocation.element);
+                        flow(allocation.element, into);
+                    }
                     if (isLayout(allocation)) {
                         const slot = field(allocation, target.name);
                         flow(into, slot);
@@ -674,9 +840,7 @@ export function analyzeStorage(
                         // A store of another name adds a property, but where a
                         // class accessor of that name takes it.
                         if (
-                            !allocation.fields.some(
-                                (each) => each.name === target.name,
-                            ) &&
+                            !hasSlot(allocation, target.name) &&
                             !classAccessor(allocation, target.name)
                         )
                             reshape(
@@ -708,6 +872,10 @@ export function analyzeStorage(
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
+                    if (isDictionarySite(allocation)) {
+                        flow(into, allocation.element);
+                        flow(allocation.element, into);
+                    }
                     if (!isLayout(allocation)) return;
                     // A key its type names fields of stores into them.
                     const names = keyedFields(target.index, allocation);
@@ -736,10 +904,10 @@ export function analyzeStorage(
     ): void =>
         rule(source, (allocation) => {
             if (isLayout(allocation))
-                for (const copied of allocation.fields)
-                    if (!excluded.includes(copied.name)) {
-                        const slot = field(layout, copied.name);
-                        flow(field(allocation, copied.name), slot);
+                for (const copied of fieldsOf(allocation))
+                    if (!excluded.includes(copied)) {
+                        const slot = field(layout, copied);
+                        flow(field(allocation, copied), slot);
                         storeInto(slot, undefined);
                     }
         });
@@ -765,6 +933,8 @@ export function analyzeStorage(
                 rule(object, (allocation) => {
                     if (isLayout(allocation))
                         flow(field(allocation, value.name), result);
+                    else if (isDictionarySite(allocation))
+                        flow(allocation.element, result);
                 });
                 break;
             }
@@ -772,12 +942,12 @@ export function analyzeStorage(
                 expression(value.index, fn);
                 const object = expression(value.object, fn);
                 rule(object, (allocation) => {
-                    if (isArraySite(allocation))
+                    if (isArraySite(allocation) || isDictionarySite(allocation))
                         flow(allocation.element, result);
                     // A computed key reads any of an object's fields.
                     else if (isLayout(allocation))
-                        for (const each of allocation.fields)
-                            flow(field(allocation, each.name), result);
+                        for (const name of fieldsOf(allocation))
+                            flow(field(allocation, name), result);
                 });
                 break;
             }
@@ -804,16 +974,16 @@ export function analyzeStorage(
             }
             case "new-intrinsic": {
                 const args = argumentNodes(value.arguments);
-                // An array (`new Array(n)` or of its arguments), and a Map
-                // or a Set created empty, whose stores the analysis sees;
-                // another library object holds no program allocation it
-                // follows.
+                // An array (`new Array(n)` or of its arguments), a Map
+                // created empty, whose stores the analysis sees, and a Set
+                // (of primitives, `SetSite`); another library object holds
+                // no program allocation it follows.
                 if (value.name === "Array") {
                     const site = arraySite(value.node);
                     add(result, site);
                     for (const arg of args) flow(arg, site.element);
-                } else if (value.name === "Set" && args.length === 0)
-                    add(result, arraySite(value.node));
+                } else if (value.name === "Set" && args.length <= 1)
+                    add(result, setSite(value.node));
                 else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
                 else if (typedArrayElement(value.name))
@@ -826,6 +996,13 @@ export function analyzeStorage(
                 break;
             }
             case "object":
+                if (
+                    value.layout.fields.length === 0 &&
+                    dictionaryValueType(checker, value.node)
+                ) {
+                    add(result, dictionarySite(value.node));
+                    break;
+                }
                 add(result, value.layout);
                 value.layout.fields.forEach((slot, index) => {
                     const into = field(value.layout, slot.name);
@@ -1150,12 +1327,13 @@ export function analyzeStorage(
         switch (name) {
             case "Array.prototype.push":
             case "Array.prototype.unshift":
-            case "Set.prototype.add":
                 elements((element) => {
                     for (const arg of args) flow(arg, element);
                 });
-                // `set.add(v)` returns the set.
-                if (self && name === "Set.prototype.add") flow(self, result);
+                return;
+            // `set.add(v)` returns the set.
+            case "Set.prototype.add":
+                if (self) flow(self, result);
                 return;
             case "Array.prototype.fill":
                 elements((element) => {
@@ -1207,11 +1385,6 @@ export function analyzeStorage(
                 return;
             case "Map.prototype.forEach":
                 values((element) => callback(0, [element], new FlowNode()));
-                return;
-            case "Set.prototype.forEach":
-                elements((element) =>
-                    callback(0, [element, element], new FlowNode()),
-                );
                 return;
             case "Array.prototype.pop":
             case "Array.prototype.shift":
@@ -1421,10 +1594,10 @@ export function analyzeStorage(
             objects.flatMap((layout) =>
                 read.kind === "property"
                     ? [producedSlot(layout, read.name)]
-                    : layout.fields.length === 0
+                    : fieldsOf(layout).length === 0
                       ? [undefined]
-                      : layout.fields.map((each) =>
-                            producedSlot(layout, each.name),
+                      : fieldsOf(layout).map((name) =>
+                            producedSlot(layout, name),
                         ),
             ),
         );
@@ -1555,6 +1728,8 @@ export function analyzeStorage(
                 isLayout(value) ||
                 isArraySite(value) ||
                 isMapSite(value) ||
+                isSetSite(value) ||
+                isDictionarySite(value) ||
                 isTypedSite(value) ||
                 isFunction(value)
                     ? nativeState!.groups.get(value)
@@ -1678,7 +1853,9 @@ export function analyzeStorage(
                 (representation(value.object).kind === "typed-array" ||
                     representation(value.object).kind === "typed-numbers")) ||
                 (value.name === "size" &&
-                    representation(value.object).kind === "typed-map"))
+                    ["typed-map", "typed-set"].includes(
+                        representation(value.object).kind,
+                    )))
         )
             return { kind: "number" };
         // A field held dynamically is read as its type and stores say; a
@@ -1813,7 +1990,8 @@ export function analyzeStorage(
                             object === "array" ||
                             object === "typed-array" ||
                             object === "typed-numbers")) ||
-                    (value.name === "size" && object === "typed-map")
+                    (value.name === "size" &&
+                        (object === "typed-map" || object === "typed-set"))
                 );
             }
             case "call":
@@ -2150,6 +2328,8 @@ export function analyzeStorage(
                         nativeClasses.has(value.class)))) ||
             isArraySite(value) ||
             isMapSite(value) ||
+            isSetSite(value) ||
+            isDictionarySite(value) ||
             isTypedSite(value) ||
             (isFunction(value) && closureCandidates.has(value));
         /** `isCandidate` as a plain test, narrowing nothing. */
@@ -2196,11 +2376,15 @@ export function analyzeStorage(
                     : "literal"
                 : isMapSite(native)
                   ? "map"
-                  : isTypedSite(native)
-                    ? `typed:${native.type}`
-                    : isFunction(native)
-                      ? `closure:${program.functions.indexOf(native)}`
-                      : "array";
+                  : isSetSite(native)
+                    ? "set"
+                    : isDictionarySite(native)
+                      ? "dictionary"
+                      : isTypedSite(native)
+                        ? `typed:${native.type}`
+                        : isFunction(native)
+                          ? `closure:${program.functions.indexOf(native)}`
+                          : "array";
         const keys = (layout: IrLayout) =>
             layout.fields.map((field) => field.name).join("\0");
         /** The fields of layouts held together, in their first layout's order. */
@@ -2208,12 +2392,10 @@ export function analyzeStorage(
             ...new Set(
                 [...layouts]
                     .sort((left, right) => left.id - right.id)
-                    .flatMap((layout) =>
-                        layout.fields.map((each) => each.name),
-                    ),
+                    .flatMap(fieldsOf),
             ),
         ];
-        /** Whether some of the layouts held together lack field `name`. */
+        /** Whether some of the layouts held together lack field `name` when made. */
         const lacked = (layouts: readonly IrLayout[], name: string): boolean =>
             layouts.some(
                 (layout) => !layout.fields.some((each) => each.name === name),
@@ -2263,6 +2445,7 @@ export function analyzeStorage(
             ...receivers.values(),
             ...[...sites.values()].map((site) => site.element),
             ...[...mapSites.values()].map((site) => site.element),
+            ...[...dictionarySites.values()].map((site) => site.element),
         ];
         const mixed: FlowNode[] = [];
         for (const place of places) {
@@ -2278,7 +2461,9 @@ export function analyzeStorage(
             escapeAll(place.values, "held with values of another kind");
         // An array spread into another (a literal's elements, `push(...xs)`)
         // holds the same kind of elements: one group; spread from an array
-        // the analysis does not follow, the other is dynamic.
+        // the analysis does not follow, the other is dynamic. A native set
+        // spread into an array is native while it is (`spreadSets`).
+        const spreadSets: [ArraySite, SetSite][] = [];
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 const into =
@@ -2299,9 +2484,17 @@ export function analyzeStorage(
                 ).filter((each) => each.spread);
                 for (const spread of spreads) {
                     const sources = holds(spread.value);
+                    const sets = sources.filter(isSetSite);
                     for (const target of into) {
                         if (!target || !isArraySite(target)) continue;
                         if (
+                            sets.length > 0 &&
+                            sets.length === sources.length &&
+                            sets.every(isCandidate)
+                        )
+                            for (const set of sets)
+                                spreadSets.push([target, set]);
+                        else if (
                             sources.length === 0 ||
                             !sources.every(
                                 (source) =>
@@ -2402,6 +2595,27 @@ export function analyzeStorage(
                 (kind !== "string" && kind !== "number")
             )
                 escape(map, "its keys are not all strings or all numbers");
+        }
+        // A set's members are all strings or all numbers, the kind its
+        // type names, each taken as that kind.
+        for (const set of setSites.values()) {
+            const kinds = keyKinds.get(find(set)) ?? new Set();
+            const member = setMemberType(
+                checker,
+                checker.getTypeAtLocation(set.node),
+            );
+            kinds.add(
+                member
+                    ? representationOf(checker, member, bakedVideos).kind
+                    : "dynamic",
+            );
+            keyKinds.set(find(set), kinds);
+        }
+        for (const set of setSites.values()) {
+            const kinds = keyKinds.get(find(set))!;
+            const [kind] = kinds;
+            if (kinds.size !== 1 || (kind !== "string" && kind !== "number"))
+                escape(set, "its members are not all strings or all numbers");
         }
         // The absent values a group's places admit; each place holds none as
         // its type admits it (`placeRepresentation`), a struct's reference to
@@ -2615,7 +2829,8 @@ export function analyzeStorage(
             if (value) uses.set(value, allowed);
         };
         const hasField = (name: string) => (native: Native) =>
-            isLayout(native)
+            isDictionarySite(native) ||
+            (isLayout(native)
                 ? native.class
                     ? native.fields.some((each) => each.name === name) ||
                       native.class.accessors.has(name)
@@ -2625,15 +2840,19 @@ export function analyzeStorage(
                           (layout) =>
                               isCandidate(layout) &&
                               find(layout) === find(native) &&
-                              layout.fields.some((each) => each.name === name),
+                              fieldsOf(layout).includes(name),
                       )
-                : isMapSite(native)
+                : isMapSite(native) || isSetSite(native)
                   ? name === "size"
                   : isTypedSite(native)
                     ? (native.type !== DATA_VIEW && name === "length") ||
                       name === "byteLength" ||
                       name === "byteOffset"
-                    : name === "length";
+                    : name === "length");
+        // A dictionary at a key its type says is a string.
+        const dictionary = (key: IrExpression) => (native: Native) =>
+            isDictionarySite(native) &&
+            representationOf(checker, key.type, bakedVideos).kind === "string";
         // The C++ elements of a typed array whose `method` an intrinsic
         // callee calls on it.
         const typedMethod = (
@@ -2731,7 +2950,8 @@ export function analyzeStorage(
                                 (native) =>
                                     indexed(native) ||
                                     (numbered && record(native)) ||
-                                    keyed(value.index)(native),
+                                    keyed(value.index)(native) ||
+                                    dictionary(value.index)(native),
                             );
                             if (numbered)
                                 for (const held of holds(value.object))
@@ -2746,7 +2966,8 @@ export function analyzeStorage(
                                 use(
                                     target.object,
                                     (native) =>
-                                        (isLayout(native) &&
+                                        ((isLayout(native) ||
+                                            isDictionarySite(native)) &&
                                             hasField(target.name)(native)) ||
                                         (target.name === "length" &&
                                             isArraySite(native)),
@@ -2756,7 +2977,8 @@ export function analyzeStorage(
                                     target.object,
                                     (native) =>
                                         indexed(native) ||
-                                        keyed(target.index)(native),
+                                        keyed(target.index)(native) ||
+                                        dictionary(target.index)(native),
                                 );
                             if (
                                 (target.kind === "element" &&
@@ -2779,13 +3001,18 @@ export function analyzeStorage(
                                     target.kind === "static" ||
                                     (target.kind === "property" &&
                                         into.length > 0 &&
-                                        into.every(isLayout)) ||
+                                        into.every(
+                                            (each) =>
+                                                isLayout(each) ||
+                                                isDictionarySite(each),
+                                        )) ||
                                     (target.kind === "element" &&
                                         into.length > 0 &&
                                         into.every(
                                             (each) =>
                                                 isArraySite(each) ||
                                                 isTypedSite(each) ||
+                                                isDictionarySite(each) ||
                                                 (isLayout(each) &&
                                                     keyedFields(
                                                         target.index,
@@ -2957,22 +3184,34 @@ export function analyzeStorage(
                                 for (const held of holds(keyed))
                                     if (isCandidate(held) && isLayout(held)) {
                                         const root = find(held);
-                                        const lists = new Set(
-                                            program.layouts
-                                                .filter(
-                                                    (layout) =>
-                                                        isCandidate(layout) &&
-                                                        find(layout) === root,
-                                                )
-                                                .map(keys),
+                                        const layouts = program.layouts.filter(
+                                            (layout) =>
+                                                isCandidate(layout) &&
+                                                find(layout) === root,
                                         );
-                                        if (lists.size > 1)
+                                        const lists = new Set(
+                                            layouts.map(keys),
+                                        );
+                                        if (
+                                            lists.size > 1 ||
+                                            layouts.some(
+                                                (layout) =>
+                                                    lacking(layout).length > 0,
+                                            )
+                                        )
                                             escape(
                                                 held,
-                                                "its keys are read, which its literals do not share",
+                                                "its keys are read, which its literals do not share or stores may add to",
                                             );
                                     }
-                            } else if (value.callee.kind === "method") {
+                            } else if (
+                                value.callee.kind === "intrinsic" &&
+                                NATIVE_SET_METHODS.has(value.callee.name)
+                            )
+                                // A native set's members are primitives,
+                                // taken as its kind.
+                                use(value.callee.receiver, isSetSite);
+                            else if (value.callee.kind === "method") {
                                 const name = value.callee.name;
                                 use(
                                     value.callee.receiver,
@@ -3008,9 +3247,15 @@ export function analyzeStorage(
                             engineTypedArguments(value);
                             return;
                         // A typed array copies a native number array's or
-                        // typed array's elements.
+                        // typed array's elements; a set, a native array's.
                         case "new-intrinsic":
                             if (
+                                value.name === "Set" &&
+                                value.arguments.length === 1 &&
+                                !value.arguments[0]!.spread
+                            )
+                                use(value.arguments[0]!.value, isArraySite);
+                            else if (
                                 typedArrayElement(value.name) &&
                                 value.arguments.length === 1 &&
                                 !value.arguments[0]!.spread
@@ -3032,12 +3277,16 @@ export function analyzeStorage(
                                     if (!argument.spread) use(argument.value);
                                 });
                             return;
-                        // A native array spreads its elements into one.
+                        // A native array or set spreads its elements into one.
                         case "array":
                             value.elements.forEach((element) => {
                                 if (!element.spread) use(element.value);
                                 else {
-                                    use(element.value, array);
+                                    use(
+                                        element.value,
+                                        (native) =>
+                                            array(native) || isSetSite(native),
+                                    );
                                     breakTuple(element.value);
                                 }
                             });
@@ -3054,6 +3303,18 @@ export function analyzeStorage(
                                 use(value.left);
                                 use(value.right);
                             }
+                            // A dictionary's own keys and inherited members.
+                            else if (value.operator === "in")
+                                use(value.right, dictionary(value.left));
+                            return;
+                        case "delete":
+                            if (value.target.kind === "property")
+                                use(value.target.object, isDictionarySite);
+                            else if (value.target.kind === "element")
+                                use(
+                                    value.target.object,
+                                    dictionary(value.target.index),
+                                );
                             return;
                         case "unary":
                             if (
@@ -3089,8 +3350,14 @@ export function analyzeStorage(
                         case "loop":
                             use(statement.test);
                             return;
+                        case "for-in":
+                            use(statement.object, isDictionarySite);
+                            return;
                         case "for-of":
-                            use(statement.iterable, array);
+                            use(
+                                statement.iterable,
+                                (native) => array(native) || isSetSite(native),
+                            );
                             breakTuple(statement.iterable);
                             return;
                     }
@@ -3222,9 +3489,13 @@ export function analyzeStorage(
                                             ),
                                             value.value,
                                         );
+                                    else if (isDictionarySite(held))
+                                        stored(held.element, value.value);
                             } else if (target.kind === "element")
                                 for (const held of holds(target.object))
-                                    if (isArraySite(held)) {
+                                    if (isDictionarySite(held))
+                                        stored(held.element, value.value);
+                                    else if (isArraySite(held)) {
                                         stored(held.element, value.value);
                                         const index = constantIndex(
                                             target.index,
@@ -3379,6 +3650,8 @@ export function analyzeStorage(
             ...program.layouts,
             ...sites.values(),
             ...mapSites.values(),
+            ...setSites.values(),
+            ...dictionarySites.values(),
             ...typedSites.values(),
             ...closureCandidates,
         ].filter(isCandidate);
@@ -3397,7 +3670,9 @@ export function analyzeStorage(
                 ? native.captures
                       .filter((local) => !globals.has(local))
                       .flatMap((local) => holds(local))
-                : isArraySite(native) || isMapSite(native)
+                : isArraySite(native) ||
+                    isMapSite(native) ||
+                    isDictionarySite(native)
                   ? [...native.element.values]
                   : [];
         const reachesItself = (start: Native): boolean => {
@@ -3415,13 +3690,8 @@ export function analyzeStorage(
         };
         // An array's elements are all numbers, or all one native group,
         // which its element type names too.
-        const elementKind = (
-            root: ArraySite | MapSite,
-        ): NativeElement | undefined => {
-            const sitesOf = members(root).filter(
-                (each): each is ArraySite | MapSite =>
-                    isArraySite(each) || isMapSite(each),
-            );
+        const elementKind = (root: ElementSite): NativeElement | undefined => {
+            const sitesOf = members(root).filter(isElementSite);
             const held = sitesOf.flatMap((site) => [...site.element.values]);
             const stores = sitesOf.flatMap(
                 (site) => placeStores.get(site.element) ?? [],
@@ -3471,12 +3741,14 @@ export function analyzeStorage(
                           );
                       })
                     : sitesOf.map((site) => {
-                          const element = arrayElementType(
-                              checker,
-                              ts.isExpression(site.node)
-                                  ? checker.getTypeAtLocation(site.node)
-                                  : checker.getAnyType(),
-                          );
+                          const element = isDictionarySite(site)
+                              ? dictionaryValueType(checker, site.node)
+                              : arrayElementType(
+                                    checker,
+                                    ts.isExpression(site.node)
+                                        ? checker.getTypeAtLocation(site.node)
+                                        : checker.getAnyType(),
+                                );
                           return element
                               ? key(
                                     representationOf(
@@ -3488,6 +3760,15 @@ export function analyzeStorage(
                               : "dynamic";
                       }),
             );
+            // A set spread into the array gives its members.
+            for (const [target, set] of spreadSets)
+                if (sitesOf.includes(target))
+                    for (const member of keyKinds.get(find(set)) ?? [])
+                        kinds.add(
+                            member === "string" || member === "number"
+                                ? key({ kind: member })
+                                : "dynamic",
+                        );
             const [kind] = kinds;
             const decided = kind === undefined ? undefined : helds.get(kind);
             return kinds.size === 1 && decided
@@ -3543,13 +3824,27 @@ export function analyzeStorage(
         // code spells the operation, over a native receiver.
         // A typed array native code makes: of a length, of a native number
         // array's elements, or a view of an ArrayBuffer at number offsets.
-        // A typed array copying an array's or typed array's elements: native
-        // only while its source is.
-        const copiedFrom: [TypedSite, IrExpression][] = [];
+        // A typed array or a set copying an array's or typed array's
+        // elements: native only while its source is.
+        const copiedFrom: [TypedSite | SetSite, IrExpression][] = [];
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
                 if (value.kind !== "new-intrinsic" || value.name === DATA_VIEW)
                     return;
+                const set = setSites.get(value.node);
+                const [members] = value.arguments;
+                if (set && members) {
+                    if (
+                        members.spread ||
+                        !holds(members.value).some(isArraySite)
+                    )
+                        escape(
+                            set,
+                            "a set of an iterable native code does not copy",
+                        );
+                    else copiedFrom.push([set, members.value]);
+                    return;
+                }
                 const site = typedSites.get(value.node);
                 if (!site) return;
                 const [source, ...rest] = value.arguments;
@@ -3655,19 +3950,19 @@ export function analyzeStorage(
             // value the analysis does not follow in one slot is in all.
             for (const native of all)
                 if (isLayout(native) && !escaped.has(find(native)))
-                    for (const each of native.fields)
+                    for (const name of fieldsOf(native))
                         if (
                             untrackedPlaces.has(
-                                fields.get(`${native.id}.${each.name}`)!,
+                                fields.get(`${native.id}.${name}`)!,
                             )
                         )
                             for (const layout of members(find(native)).filter(
                                 isLayout,
                             ))
                                 escapeAll(
-                                    fields.get(`${layout.id}.${each.name}`)
+                                    fields.get(`${layout.id}.${name}`)
                                         ?.values ?? [],
-                                    `field ${each.name} is given a value the analysis does not follow`,
+                                    `field ${name} is given a value the analysis does not follow`,
                                 );
             for (const layout of indexedRecords) {
                 if (escaped.has(find(layout))) continue;
@@ -3715,7 +4010,26 @@ export function analyzeStorage(
                         (each) => !isCandidate(each) || escaped.has(find(each)),
                     )
                 )
-                    escape(copy, "a typed array copying a dynamic source");
+                    escape(
+                        copy,
+                        `a ${isSetSite(copy) ? "set" : "typed array"} copying a dynamic source`,
+                    );
+                // A dynamic set copies a dynamic array.
+                else if (isSetSite(copy) && escaped.has(find(copy)))
+                    escapeAll(holds(source), "copied by a dynamic set");
+            // A set spread into an array: dynamic together.
+            for (const [target, set] of spreadSets) {
+                if (escaped.has(find(set)))
+                    escape(
+                        target,
+                        `given a spread of a set held dynamically at ${site(set.node)}`,
+                    );
+                if (escaped.has(find(target)))
+                    escape(
+                        set,
+                        `spread into an array held dynamically at ${site(target.node)}`,
+                    );
+            }
             for (const [target, source] of typedCopies) {
                 const copied = [...holds(target), ...holds(source)];
                 if (
@@ -3776,22 +4090,19 @@ export function analyzeStorage(
                 if (
                     isArraySite(native) ||
                     isMapSite(native) ||
+                    isDictionarySite(native) ||
                     isTypedSite(native)
                 )
                     escapeAll(native.element.values, holder);
                 else if (isLayout(native))
-                    for (const each of native.fields)
+                    for (const name of fieldsOf(native))
                         escapeAll(
-                            fields.get(`${native.id}.${each.name}`)?.values ??
-                                [],
+                            fields.get(`${native.id}.${name}`)?.values ?? [],
                             holder,
                         );
             }
             for (const root of new Set(all.map(find)))
-                if (
-                    (isArraySite(root) || isMapSite(root)) &&
-                    !escaped.has(root)
-                ) {
+                if (isElementSite(root) && !escaped.has(root)) {
                     const element = elementKind(root);
                     if (!element) {
                         if (tupleOf(root) === undefined)
@@ -3809,11 +4120,11 @@ export function analyzeStorage(
         const groups = new Map<NativeAllocation, NativeAllocation>();
         for (const native of all)
             if (!escaped.has(find(native))) groups.set(native, find(native));
-        const elements = new Map<ArraySite | MapSite, NativeElement>();
+        const elements = new Map<ElementSite, NativeElement>();
         // Each tuple group's struct, of the fields its tuple type names.
         const tuples = new Map<ArraySite, IrLayout>();
         for (const root of new Set(groups.values()))
-            if (isArraySite(root) || isMapSite(root)) {
+            if (isElementSite(root)) {
                 const element = elementKind(root);
                 if (element) elements.set(root, element);
                 else if (isArraySite(root)) {
@@ -4050,9 +4361,9 @@ export function analyzeStorage(
                         ? "undefined"
                         : "null",
                 );
-        const mapKeys = new Map<MapSite, "string" | "number">();
+        const mapKeys = new Map<MapSite | SetSite, "string" | "number">();
         for (const root of new Set(groups.values()))
-            if (isMapSite(root))
+            if (isMapSite(root) || isSetSite(root))
                 mapKeys.set(
                     root,
                     [...keyKinds.get(root)!][0] as "string" | "number",
@@ -4096,7 +4407,10 @@ export function analyzeStorage(
             sizes.size === 1 ? [...sizes][0]! : layout.fields.length,
         );
     }
-    const arrayIds = new Map<ArraySite | MapSite | TypedSite, number>();
+    const arrayIds = new Map<
+        ArraySite | MapSite | SetSite | DictionarySite | TypedSite,
+        number
+    >();
     for (const root of new Set(natives.groups.values()))
         if (!isLayout(root) && !isFunction(root))
             arrayIds.set(root, arrayIds.size);
@@ -4138,22 +4452,36 @@ export function analyzeStorage(
                           id: arrayIds.get(root)!,
                           type: root.type,
                       }
-                    : isMapSite(root)
+                    : isDictionarySite(root)
                       ? {
-                            kind: "typed-map",
+                            kind: "typed-dictionary",
                             id: arrayIds.get(root)!,
-                            key: { kind: natives.keys.get(root)! },
                             value: elementRepresentation(
                                 natives.elements.get(root)!,
                             ),
                         }
-                      : {
-                            kind: "typed-array",
-                            id: arrayIds.get(root)!,
-                            element: elementRepresentation(
-                                natives.elements.get(root)!,
-                            ),
-                        };
+                      : isSetSite(root)
+                        ? {
+                              kind: "typed-set",
+                              id: arrayIds.get(root)!,
+                              key: { kind: natives.keys.get(root)! },
+                          }
+                        : isMapSite(root)
+                          ? {
+                                kind: "typed-map",
+                                id: arrayIds.get(root)!,
+                                key: { kind: natives.keys.get(root)! },
+                                value: elementRepresentation(
+                                    natives.elements.get(root)!,
+                                ),
+                            }
+                          : {
+                                kind: "typed-array",
+                                id: arrayIds.get(root)!,
+                                element: elementRepresentation(
+                                    natives.elements.get(root)!,
+                                ),
+                            };
     const elementRepresentation = (element: NativeElement): IrRepresentation =>
         element.kind === "group"
             ? groupRepresentation(element.group)
@@ -4287,10 +4615,15 @@ export function analyzeStorage(
                     const layouts = program.layouts.filter(
                         (layout) => natives.groups.get(layout) === root,
                     );
-                    // A tuple's struct is no program layout: its own.
-                    const field = (layouts.length > 0 ? layouts : [root])
-                        .flatMap((layout) => layout.fields)
-                        .find((each) => each.name === slot.name)!;
+                    // A tuple's struct is no program layout: its own. A
+                    // field stores add is its declared property.
+                    const type =
+                        (layouts.length > 0 ? layouts : [root])
+                            .flatMap((layout) => layout.fields)
+                            .find((each) => each.name === slot.name)?.type ??
+                        layouts
+                            .map((layout) => fieldType(layout, slot.name))
+                            .find((each) => each !== undefined)!;
                     const values = new Set(
                         layouts.flatMap((layout) => [
                             ...(fields.get(`${layout.id}.${slot.name}`)
@@ -4298,7 +4631,7 @@ export function analyzeStorage(
                         ]),
                     );
                     lines.push(
-                        `field\t${slot.name} of ${describe(root)}\t${placeReason(representationOf(checker, field.type, bakedVideos), field.type, values) ?? `its stores give ${slot.stores.join(", ") || "nothing"}`}`,
+                        `field\t${slot.name} of ${describe(root)}\t${placeReason(representationOf(checker, type, bakedVideos), type, values) ?? `its stores give ${slot.stores.join(", ") || "nothing"}`}`,
                     );
                 }
             return lines;
@@ -4307,26 +4640,6 @@ export function analyzeStorage(
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
-
-/**
- * The fields of `layout` a key reads or writes where its type names them
- * all (`"upper" | "lower"`); undefined for another key.
- */
-function keyedFields(
-    key: IrExpression,
-    layout: IrLayout,
-): readonly string[] | undefined {
-    const names = stringLiteralValues(key.type);
-    return names &&
-        names.size > 0 &&
-        [...names].every(
-            (name) =>
-                layout.fields.some((each) => each.name === name) &&
-                !classAccessor(layout, name),
-        )
-        ? [...names]
-        : undefined;
-}
 
 /** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
 export function constantIndex(key: IrExpression): number | undefined {

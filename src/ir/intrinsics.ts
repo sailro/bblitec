@@ -160,6 +160,10 @@ export type Held =
     | `array:${string}`
     /** A native map of the keys and values its suffix holds (`key|value`). */
     | `map:${string}`
+    /** A native set of the members its suffix holds. */
+    | `set:${string}`
+    /** A native dictionary (`Record<string, V>`) of the values its suffix holds. */
+    | `dictionary:${string}`
     /** A native DataView (`bbl::js::DataView`). */
     | "dataview"
     /** A primitive or native value that may be absent (`std::optional`): `optional:<null|undefined>:<held>`. */
@@ -618,6 +622,50 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ],
 ]);
 
+/** A native set receiver's members' kind. */
+function nativeMembers(call: IntrinsicCall, spelling: IntrinsicSpelling): Held {
+    const held = call.receiver?.held ?? "value";
+    if (!held.startsWith("set:"))
+        return spelling.refuse(`${call.name} is called without a native set.`);
+    return held.slice(4) as Held;
+}
+
+/**
+ * The `Set.prototype` methods of a native set (storage's typed set): its
+ * members held as they are, each taken as their kind.
+ */
+export const NATIVE_SET_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
+    string,
+    Speller
+>([
+    ...(["add", "has", "delete"] as const).map((method): [string, Speller] => [
+        `Set.prototype.${method}`,
+        (call, spelling) => {
+            const member = nativeMembers(call, spelling);
+            const [given] = plainArguments(call, spelling, 1, 1);
+            const value = spelling.convert(given!, member);
+            // `add` returns the set.
+            return method === "add"
+                ? {
+                      cpp: `${call.receiver!.cpp}.add(${value})`,
+                      held: call.receiver!.held,
+                  }
+                : {
+                      cpp: `${call.receiver!.cpp}.${method === "has" ? "has" : "erase"}(${value})`,
+                      held: "boolean",
+                  };
+        },
+    ]),
+    [
+        "Set.prototype.clear",
+        (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            nativeMembers(call, spelling);
+            return { cpp: `${call.receiver!.cpp}.clear()`, held: "void" };
+        },
+    ],
+]);
+
 /** A method's runtime name: `findIndex` as `find_index`. */
 function identifierOf(method: string): string {
     return method.replace(/[A-Z]/g, (upper) => `_${upper.toLowerCase()}`);
@@ -685,6 +733,17 @@ export function nativeArrayConstruction(
         return (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return { cpp: `${type}()`, held: result };
+        };
+    // A set, empty or of a native array's elements.
+    if (name === "Set" && result.startsWith("set:"))
+        return (call, spelling) => {
+            const [members] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: members
+                    ? `${type}(${spelling.convert(members, `array:${result.slice(4)}` as Held)})`
+                    : `${type}()`,
+                held: result,
+            };
         };
     if (name !== "Array" || !result.startsWith("array:")) return undefined;
     return (call, spelling) => {

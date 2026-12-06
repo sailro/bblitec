@@ -2566,6 +2566,12 @@ template <typename T> void native_append(js::Array<T>& values, const js::Array<T
         values.push_back(element);
 }
 
+/** `[...set]`: a native set's members appended in insertion order. */
+template <typename T> void native_append(js::Array<T>& values, const js::Set<T>& spread) {
+    for (const auto& member : spread)
+        values.push_back(member);
+}
+
 /** `values.pop()` of a native array held as a primitive that may be absent: none when empty. */
 template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
     if (values.empty())
@@ -2803,6 +2809,99 @@ template <typename K, typename V>
 js::Map<K, V> native_map_set(js::Map<K, V> map, const K& key, V value) {
     map.set(key, std::move(value));
     return map;
+}
+
+namespace detail {
+/**
+ * Whether a key names a member every object inherits from Object.prototype:
+ * a native dictionary (`js::Dictionary`) holds its own properties only.
+ */
+[[nodiscard]] inline bool object_prototype_key(std::string_view key) {
+    static constexpr std::array<std::string_view, 12> names{
+        "constructor",      "hasOwnProperty",   "isPrototypeOf",    "propertyIsEnumerable",
+        "toLocaleString",   "toString",         "valueOf",          "__proto__",
+        "__defineGetter__", "__defineSetter__", "__lookupGetter__", "__lookupSetter__"};
+    return std::find(names.begin(), names.end(), key) != names.end();
+}
+
+/** A missing key a native dictionary cannot answer as JavaScript does: an inherited member's. */
+inline void require_own_key(std::string_view key) {
+    if (object_prototype_key(key))
+        throw Unsupported("A native dictionary's missing key '" + std::string(key) +
+                          "' names an Object.prototype member.");
+}
+} // namespace detail
+
+/** A native dictionary's `object[key]` as a value: undefined where absent. */
+template <typename V>
+[[nodiscard]] Value record_value(const js::Dictionary<std::string, V>& record,
+                                 const std::string& key) {
+    if (!record.has(key))
+        detail::require_own_key(key);
+    return native_map_value(record, key);
+}
+
+/** A native dictionary's `object[key]` held as a value that may be absent: none where absent. */
+template <typename V>
+[[nodiscard]] std::optional<V> record_find(const js::Dictionary<std::string, V>& record,
+                                           const std::string& key) {
+    if (!record.has(key))
+        detail::require_own_key(key);
+    return native_map_find(record, key);
+}
+
+/** A native dictionary's `object[key]` its type says is present: refused where absent. */
+template <typename V>
+[[nodiscard]] V record_get(const js::Dictionary<std::string, V>& record, const std::string& key) {
+    if (!record.has(key))
+        throw Unsupported("A native dictionary's key '" + key + "' is absent.");
+    return native_map_get(record, key);
+}
+
+/** A native dictionary's `object[key] = value`: an own property, never the prototype's setter. */
+template <typename V>
+void record_set(js::Dictionary<std::string, V> record, const std::string& key, V value) {
+    if (key == "__proto__")
+        throw Unsupported("A native dictionary's '__proto__' store sets its prototype.");
+    record.set(key, std::move(value));
+}
+
+/** `delete object[key]` of a native dictionary: its own property removed; true. */
+template <typename V>
+bool record_delete(js::Dictionary<std::string, V> record, const std::string& key) {
+    static_cast<void>(record.erase(key));
+    return true;
+}
+
+/** `key in object` of a native dictionary: its own keys, and the members it inherits. */
+template <typename V>
+[[nodiscard]] bool record_has(const js::Dictionary<std::string, V>& record,
+                              const std::string& key) {
+    return record.has(key) || detail::object_prototype_key(key);
+}
+
+/** A native dictionary's own keys as JavaScript orders them: array indices ascending, then insertion order. */
+template <typename V>
+[[nodiscard]] js::Array<std::string> record_keys(const js::Dictionary<std::string, V>& record) {
+    std::vector<std::string> keys;
+    for (const auto& entry : record)
+        keys.push_back(entry.first);
+    std::stable_sort(keys.begin(), keys.end(), [](const auto& left, const auto& right) {
+        return js::json_property_key_less(left, right);
+    });
+    js::Array<std::string> ordered;
+    for (auto& key : keys)
+        ordered.push_back(std::move(key));
+    return ordered;
+}
+
+/** A native dictionary's own values, in its keys' order (`record_keys`). */
+template <typename V>
+[[nodiscard]] js::Array<V> record_values(const js::Dictionary<std::string, V>& record) {
+    js::Array<V> values;
+    for (const auto& key : record_keys(record))
+        values.push_back(native_map_get(record, key));
+    return values;
 }
 
 /** A native number array's `values[index]` as `number_or_nan` reads it. */

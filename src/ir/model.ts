@@ -796,6 +796,21 @@ export type IrRepresentation =
           readonly key: IrRepresentation;
           readonly value: IrRepresentation;
       }
+    /**
+     * An object storage holds natively as a dictionary of its own
+     * properties (`Record<string, V>`): its values' kind.
+     */
+    | {
+          readonly kind: "typed-dictionary";
+          readonly id: number;
+          readonly value: IrRepresentation;
+      }
+    /** A `Set` storage holds natively: its members' kind. */
+    | {
+          readonly kind: "typed-set";
+          readonly id: number;
+          readonly key: IrRepresentation;
+      }
     | { readonly kind: "dynamic" };
 
 /** A native struct: its fields, each held as its representation says. */

@@ -29,11 +29,19 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
     - [x] Tuple literals read and written at constant indices as native structs; native array spreads into literals and `push`.
     - [ ] Tuple spreads (`[...color]`, `f(...v)`), tuples holding objects.
 - [ ] 3. String-keyed records: `Record<string, T>` and index signatures read and written by key as a native dictionary.
+    - [x] Dictionary: an empty object literal whose type has a string index signature, read and written at names and string keys, `in`, `delete`, `for...in`, held as `bbl::js::Dictionary<std::string, V>`: enumeration orders array-index keys first; a missing key naming an `Object.prototype` member refuses at run time.
+    - [ ] Dictionary `Object.keys/values/entries` (they keep it dynamic).
+    - [x] Declared properties and literal-union keys (`preparedKey?: string`, `{} as Record<"a" | "b", V>`): a literal's struct holds every property its contextual type declares, absent until stored; `Object.keys` keeps a group with such fields dynamic.
 - [ ] 4. Sets: `Set<T>` of primitives and native values.
+    - [x] Sets of strings and numbers (`bbl::js::Set<T>`): `add`, `has`, `delete`, `clear`, `size`, live `for...of`, spreads into arrays.
+    - [ ] Sets of native values; `forEach`, `values()`, sets of iterables other than arrays.
 - [ ] 5. Tagged unions: unions of primitives and of native kinds held as a native variant.
 - [ ] 6. Boundaries: promises and async results of native values; object literals given to engine operations; closures given to DOM and engine callbacks.
     - [x] Async results: an async function declaration each `await` of whose call reads it settles a native promise (`IrStorage.settled`); a promise held as a value keeps its results dynamic.
 - [ ] 7. JSON: parsed JSON data as a native JSON value.
+- [ ] 9. Object spreads and `Object.values` (doom 77 rows: `mob({...})` defaults overridden by `...p`; antigravity's `{ ...frame.dir }` copies; `Object.values` of a struct).
+    - [ ] A literal made of a struct's spread and fields: each field the last member's that has it; a spread source of literals of different keys needs each field's absence to mean "not set" (no store of a value that may be undefined), else it stays dynamic.
+    - [ ] `Object.values` of a struct whose literals share keys: a native array of its fields' values in key order, one native kind.
 - [x] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
 - [x] Fix: antigravity-racer's runs crashed intermittently (access violation): a hoisted function declaration referring to itself or to one hoisted after it was copied into a closure before it existed; such a declaration lives in a cell (`capturedValue` in `src/ir/emit-cpp.ts`).
 - [ ] 8. Re-measure: dynamic-delta for all demos near the legacy output; startup against legacy; full sweep.

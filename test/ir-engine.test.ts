@@ -10910,7 +10910,7 @@ main().catch(console.error);
         cpp,
         /bbl::set_scene_clip_plane\(\w+, bbl::Vec4\{static_cast<float>\(/,
     );
-    assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*"colors"/);
+    assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*colors/);
     assert.match(cpp, /\.runtime_attribute_features = true;/);
     assert.ok(manifest.features.includes("renderer:clip-plane"));
     const tools = optionalNativeFixtureTools(false);

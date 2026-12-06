@@ -2012,6 +2012,157 @@ console.log("started");
     );
 });
 
+test("holds sets of strings and numbers natively, iterated live, as Node does", (t) => {
+    const source = `
+const CODES = new Set(["KeyA", "ArrowLeft"]);
+const keysDown = new Set<string>();
+function anyDown(codes: Set<string>): boolean {
+    for (const code of codes) if (keysDown.has(code)) return true;
+    return false;
+}
+class Tracker {
+    readonly seen = new Set<number>([2, 3]);
+    mark(n: number): boolean {
+        const had = this.seen.has(n);
+        this.seen.add(n);
+        return had;
+    }
+}
+const tracker = new Tracker();
+console.log(anyDown(CODES), tracker.mark(3), tracker.mark(5), tracker.seen.size);
+keysDown.add("ArrowLeft").add("Space");
+console.log(anyDown(CODES), keysDown.size, keysDown.delete("Space"), keysDown.delete("Space"));
+const live = new Set<number>([1, 2, 3]);
+const visited: number[] = [];
+for (const n of live) {
+    visited.push(n);
+    if (n === 1) { live.delete(2); live.add(4); }
+}
+console.log(visited.join(","), live.size);
+keysDown.clear();
+console.log(anyDown(CODES), keysDown.size);
+const listed: string[] = [...CODES, "Space"];
+const mixed = [...live, "end"];
+console.log(listed.join("|"), mixed.length, typeof mixed[0]);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "native-sets.ts" });
+    assert.match(cpp, /bbl::js::Set<std::string>/);
+    assert.match(cpp, /bbl::js::Set<double>/);
+    assert.doesNotMatch(cpp, /"has"|"add"|"delete"/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/native-sets", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds an empty literal its type keys by strings as a native dictionary, as Node does", (t) => {
+    const source = `
+type Entity = Record<string, string>;
+function parse(text: string): Entity[] {
+    const entities: Entity[] = [];
+    for (const line of text.split(";")) {
+        const entity: Entity = {};
+        for (const pair of line.split(",")) {
+            const [key, value] = pair.split("=");
+            if (key) entity[key] = value ?? "";
+        }
+        entities.push(entity);
+    }
+    return entities;
+}
+const entities = parse("classname=light,2=two,origin=0 0 1,1=one;classname=door");
+const first = entities[0]!;
+const keys: string[] = [];
+for (const key in first) keys.push(key);
+console.log(keys.join("|"), first.classname, first["origin"], first.missing === undefined);
+console.log("origin" in first, "toString" in first, "speed" in first, delete first.origin, "origin" in first);
+first.speed = "10";
+const counts: { [name: string]: number } = {};
+for (const entity of entities) {
+    const name = entity.classname!;
+    counts[name] = (name in counts ? counts[name]! : 0) + 1;
+}
+console.log(counts.light, counts.door, first.speed);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "native-dictionaries.ts",
+    });
+    assert.match(cpp, /bbl::js::Dictionary<std::string, std::string>/);
+    assert.match(cpp, /bbl::js::Dictionary<std::string, double>/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/native-dictionaries", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds a property its type declares, which a store adds after the literal is made, in the literal's struct, as Node does", (t) => {
+    const source = `
+interface Match {
+    name: string;
+    count: number;
+    preparedKey?: string | null;
+    weight?: number;
+}
+const matches: Match[] = [];
+for (const name of ["a", "b"]) matches.push({ name, count: name.length });
+function describe(match: Match): string {
+    return \`\${match.name}:\${match.preparedKey === undefined ? "none" : String(match.preparedKey)}:\${match.weight ?? -1}\`;
+}
+console.log(matches.map(describe).join(" "));
+matches[0]!.preparedKey = "key-a";
+matches[1]!.preparedKey = null;
+matches[1]!.weight = 2;
+console.log(matches.map(describe).join(" "));
+matches[0]!.preparedKey = undefined;
+console.log(matches.map(describe).join(" "), matches[1]!.weight! + matches[0]!.count);
+const SOURCES = [{ key: "road", size: 2 }, { key: "curve", size: 3 }] as const;
+const sizes = {} as Record<(typeof SOURCES)[number]["key"], number>;
+for (const source of SOURCES) sizes[source.key] = source.size;
+console.log(sizes.road * 10 + sizes.curve);
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "added-properties.ts",
+    });
+    assert.doesNotMatch(cpp, /bbl::ir::make_object/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    // Its keys read: the literal stays dynamic, its keys those Node lists.
+    const keyed = `${source}console.log(Object.keys(matches[0]!).join(","), Object.keys(matches[1]!).join(","));\n`;
+    const dynamic = compileIrSource(keyed, { fileName: "added-keys.ts" }).cpp;
+    assert.match(dynamic, /bbl::ir::make_object/);
+    const keys = nodeRun(keyed);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/added-properties", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+            runGeneratedProgram(native!, "ir-emit/added-keys", dynamic, {
+                expectedOutput: keys.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
