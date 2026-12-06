@@ -3931,13 +3931,14 @@ function sceneRegistrationCpp(scene: string): string {
 }
 
 /**
- * `registerScene` of a scene presenting into a canvas element of its page
- * (its engine's surface bound to it, `surfaceCanvasBindingCpp`): its
- * default render task built first (`defaultRenderTaskFunction`), which
- * presents into the canvas's box, then the scene registered, as the entry
- * compiler registers it.
+ * `registerScene` through the scene's default render task, built first
+ * (`defaultRenderTaskFunction`), then the scene registered: a scene
+ * presenting into a canvas element of its page (its engine's surface bound
+ * to it, `surfaceCanvasBindingCpp`), whose task presents into the canvas's
+ * box, or a scene of a program timing its render tasks, whose frame graph
+ * tasks the GPU task timer brackets (`gpuTaskTimerExecute`).
  */
-export const SURFACE_SCENE_REGISTRATION = {
+export const DEFAULT_TASK_SCENE_REGISTRATION = {
     features: DEFAULT_RENDER_TASK_FEATURES,
     native: {
         name: DEFAULT_RENDER_TASK_FUNCTION,
@@ -3953,7 +3954,7 @@ export const SURFACE_SCENE_REGISTRATION = {
  */
 export const DEFAULT_RENDER_TASK_READ = {
     features: DEFAULT_RENDER_TASK_FEATURES,
-    native: SURFACE_SCENE_REGISTRATION.native,
+    native: DEFAULT_TASK_SCENE_REGISTRATION.native,
     cpp: (scene: string): string =>
         `[&](auto default_scene) { ${DEFAULT_RENDER_TASK_FUNCTION}(default_scene); return ${defaultRenderTaskHandleCpp("default_scene")}; }(${scene})`,
 };

@@ -5458,7 +5458,7 @@ main().catch(console.error);
     );
 });
 
-test("reads GPU task timing snapshots as the pin's plain objects in an application realm", () => {
+test("reads GPU task timing snapshots as the pin's plain objects in an application realm, its scene registered through the default render task the timer brackets", () => {
     const source = (
         timing: string,
     ) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
@@ -5482,6 +5482,11 @@ main().catch(console.error);
     assert.match(
         cpp,
         /bbl::ir::render_task_gpu_timings\(bbl::pal::gpu_task_timing_state\(/,
+    );
+    // Timing reached after the registration still times its scene's tasks.
+    assert.match(
+        cpp,
+        /bbl_ensure_default_render_task\(default_scene\); bbl::register_scene\(default_scene\);/,
     );
     assert.throws(
         () => compileIrSource(source(""), { fileName: "gpu-timings-page.ts" }),

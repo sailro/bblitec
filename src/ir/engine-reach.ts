@@ -304,7 +304,7 @@ import {
     type SpelledField,
     RENDER_TASK_TRANSMISSION,
     RENDER_TASK_MESH_REFRESH,
-    SURFACE_SCENE_REGISTRATION,
+    DEFAULT_TASK_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
     TYPED_ARRAY_ELEMENTS,
     typedArrayElementNamed,
@@ -1682,8 +1682,8 @@ export type StoreSpelling =
               element: string,
           ) => readonly string[];
       }
-    /** `registerScene` of a scene presenting into an additional surface (`SURFACE_SCENE_REGISTRATION`). */
-    | { readonly kind: "surface-scene-registration" }
+    /** `registerScene` through the scene's default render task (`DEFAULT_TASK_SCENE_REGISTRATION`). */
+    | { readonly kind: "default-task-scene-registration" }
     /**
      * A store of strings generation knows, lowered at generation (an
      * `innerHTML`'s markup, `lowerUiStaticMarkup`; a style's `cssText`,
@@ -2945,8 +2945,11 @@ function reachOnce(
     /** Whether an identifier holds a scene, by its type (a lightmap walk's `scene.meshes`). */
     const holdsScene = (identifier: ts.Identifier): boolean =>
         engineHandleKind(checker.getTypeAtLocation(identifier)) === "scene";
-    /** The `registerScene` calls, which a page canvas surface registers through the default render task. */
-    const sceneRegistrations: ts.Node[] = [];
+    /**
+     * The `registerScene` calls a page canvas surface or GPU task timing
+     * registers through the default render task.
+     */
+    const sceneRegistrations: IrExpression[] = [];
     let started = false;
     /** What the node-particle bake's records read: the IR decides run order itself. */
     const particleBake = {
@@ -10919,12 +10922,12 @@ function reachOnce(
                 // A scene presenting into an additional surface registers
                 // through its default render task.
                 if (args[0]?.kind === "scene" && args[0].surface) {
-                    for (const feature of SURFACE_SCENE_REGISTRATION.features)
+                    for (const feature of DEFAULT_TASK_SCENE_REGISTRATION.features)
                         reachFeature(feature, call.node);
                     storeSpellings.set(call, {
-                        kind: "surface-scene-registration",
+                        kind: "default-task-scene-registration",
                     });
-                } else sceneRegistrations.push(call.node);
+                } else sceneRegistrations.push(call);
                 if (!atRunTime) registered = true;
                 registerSceneTopology(
                     registeredTopologies,
@@ -17662,8 +17665,8 @@ function reachOnce(
             );
         reachFeature("renderer:surface", sourceFile);
         for (const site of sceneRegistrations)
-            for (const feature of SURFACE_SCENE_REGISTRATION.features)
-                reachFeature(feature, site);
+            for (const feature of DEFAULT_TASK_SCENE_REGISTRATION.features)
+                reachFeature(feature, site.node);
         const canvas = "host_ui_surface";
         return {
             lines: [
@@ -17757,6 +17760,17 @@ function reachOnce(
             facts.ungatedAwait,
             "An engine program kept asynchronous past an await the IR does not settle, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
         );
+    // The GPU task timer brackets the scene's frame graph tasks
+    // (`gpuTaskTimerExecute`): a program timing them, wherever it reaches
+    // the timing, registers each scene through its default render task.
+    if (features.has("engine:gpu-task-timing"))
+        for (const registration of sceneRegistrations) {
+            for (const feature of DEFAULT_TASK_SCENE_REGISTRATION.features)
+                reachFeature(feature, registration.node);
+            storeSpellings.set(registration, {
+                kind: "default-task-scene-registration",
+            });
+        }
     // A trial `engineReach` runs again leaves the program as it found it.
     if (mixed.length === 0) eraseGenerated();
     sceneManifest.settle();

@@ -209,7 +209,7 @@ import {
     type PreparedSpelling,
     type SpelledField,
     type BagCallback,
-    SURFACE_SCENE_REGISTRATION,
+    DEFAULT_TASK_SCENE_REGISTRATION,
     AUDIO_ENGINE_DISPOSAL,
     FRAME_GRAPH_CONTEXT,
     taskGateStoreCpp,
@@ -779,19 +779,22 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             }
             // A scene presenting into its page's canvas or an additional
-            // surface registers through its default render task.
+            // surface, or a timed one, registers through its default render
+            // task.
             if (
                 (options.pageSurface ||
                     options.storeSpellings.get(expression)?.kind ===
-                        "surface-scene-registration") &&
+                        "default-task-scene-registration") &&
                 name === "registerScene" &&
                 args[0]
             ) {
                 options.native.define(
-                    SURFACE_SCENE_REGISTRATION.native.name,
-                    SURFACE_SCENE_REGISTRATION.native.lower,
+                    DEFAULT_TASK_SCENE_REGISTRATION.native.name,
+                    DEFAULT_TASK_SCENE_REGISTRATION.native.lower,
                 );
-                return { cpp: SURFACE_SCENE_REGISTRATION.cpp(args[0].cpp) };
+                return {
+                    cpp: DEFAULT_TASK_SCENE_REGISTRATION.cpp(args[0].cpp),
+                };
             }
             // An audio engine's disposal, its native disposal defined once.
             if (name === "disposeAudioEngine")
