@@ -195,6 +195,11 @@ function mapMethodCall(
         : undefined;
 }
 
+/** Whether native code spells a `Map.prototype` method of this name over a native map. */
+export function nativeMapMethod(name: string): boolean {
+    return NATIVE_MAP_METHODS.has(name);
+}
+
 /** Whether native code spells an intrinsic over a native array receiver. */
 export function nativeArrayMethod(name: string): boolean {
     return NATIVE_ARRAY_METHODS.has(name);
@@ -1503,16 +1508,20 @@ export function analyzeStorage(
     ): IrRepresentation => {
         if (absent === "none") return native;
         // A struct reference to none is null, undefined where the place
-        // also admits both: an optional reference.
+        // also admits both: an optional reference. Another native value
+        // admitting both is an optional of an optional: none undefined, an
+        // inner none null.
         if (native.kind === "struct")
             return absent === "both"
                 ? { kind: "optional", value: native, absent: "undefined" }
                 : native;
-        if (absent === "both")
-            throw new Error(
-                "A native value absent as both null and undefined escapes.",
-            );
-        return { kind: "optional", value: native, absent };
+        return absent === "both"
+            ? {
+                  kind: "optional",
+                  value: { kind: "optional", value: native, absent: "null" },
+                  absent: "undefined",
+              }
+            : { kind: "optional", value: native, absent };
     };
     /** The field `name` of the native struct `object` holds, where it holds one. */
     const nativeField = (
@@ -2308,8 +2317,9 @@ export function analyzeStorage(
             )
                 escape(map, "its keys are not all strings or all numbers");
         }
-        // The absent value of each group's places: a struct reference is null
-        // for one (null or undefined); an array is never absent natively.
+        // The absent values a group's places admit; each place holds none as
+        // its type admits it (`placeRepresentation`), a struct's reference to
+        // none being the group's one absent value (`absents`).
         const absentKinds = new Map<Allocation, Set<string>>();
         const typedPlaces: [ts.Type, FlowNode][] = [
             ...[...nodes]
@@ -2336,12 +2346,6 @@ export function analyzeStorage(
                     absentKinds.set(root, kinds);
                 }
         }
-        for (const [root, kinds] of absentKinds)
-            // A struct reference to none is the absent value its place's type
-            // admits, an optional one where it admits both; another native
-            // value has one absent value.
-            if (!isLayout(root) && (kinds.has("both") || kinds.size > 1))
-                escape(root, "absent as null and as undefined");
         // Places a dynamic caller writes: the parameters and results of
         // functions called through a value (closures, methods), a Map's values.
         const dynamicFunctions = new Map<IrFunction, string>();

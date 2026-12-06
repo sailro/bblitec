@@ -33,8 +33,8 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 - [ ] 5. Tagged unions: unions of primitives and of native kinds held as a native variant.
 - [ ] 6. Boundaries: promises and async results of native values; object literals given to engine operations; closures given to DOM and engine callbacks.
 - [ ] 7. JSON: parsed JSON data as a native JSON value.
-- [ ] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
-- [ ] Fix: antigravity-racer's 2-frame run exited non-zero with no output in full rounds 18 and 20; reproduce under the full-round sequence (`bench.ps1` keeps failing runs' output) and fix the cause.
+- [x] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
+- [x] Fix: antigravity-racer's runs crashed intermittently (access violation): a hoisted function declaration referring to itself or to one hoisted after it was copied into a closure before it existed; such a declaration lives in a cell (`capturedValue` in `src/ir/emit-cpp.ts`).
 - [ ] 8. Re-measure: dynamic-delta for all demos near the legacy output; startup against legacy; full sweep.
 
 ## Measurements

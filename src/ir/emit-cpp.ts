@@ -179,6 +179,7 @@ import {
     calledFunction,
     constantIndex,
     directCallback,
+    nativeMapMethod,
     localClosure,
     engineHandleKind,
     presentEngineHandleKind,
@@ -3054,18 +3055,35 @@ class ProgramEmitter {
                         : UNDEFINED_VALUE_CPP)
             )
                 return `${this.heldType(to)}()`;
+            // The other absent constant: present, as its value holds it (a
+            // struct reference to none, an inner optional's none).
             if (
                 toOptional &&
-                structOf(toOptional.value) !== undefined &&
-                cpp === NULL_VALUE_CPP
+                (cpp === NULL_VALUE_CPP || cpp === UNDEFINED_VALUE_CPP) &&
+                (structOf(toOptional.value) !== undefined ||
+                    optionalOf(toOptional.value) !== undefined)
             )
-                return `${this.heldType(to)}(${this.heldType(toOptional.value)}{})`;
+                return `${this.heldType(to)}(${this.convert(cpp, "value", toOptional.value, node)})`;
             if (toOptional && from === "value" && boxes(toOptional))
                 return `bbl::ir::unbox_optional<${this.heldType(toOptional.value)}>(${cpp}, ${toOptional.absent === "null"})`;
             if (fromOptional && to === fromOptional.value)
                 return `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`;
             if (toOptional && from === toOptional.value)
                 return `${this.heldType(to)}(${cpp})`;
+            // An optional of an optional: its value, present, as the other.
+            if (
+                fromOptional &&
+                optionalOf(fromOptional.value) &&
+                to !== "value"
+            )
+                return this.convert(
+                    `bbl::ir::present_optional(${cpp}, ${siteLiteral(node)})`,
+                    fromOptional.value,
+                    to,
+                    node,
+                );
+            if (toOptional && optionalOf(toOptional.value) && from !== "value")
+                return `${this.heldType(to)}(${this.convert(cpp, from, toOptional.value, node)})`;
             // One standing for the other absent value: through its box.
             if (
                 fromOptional &&
@@ -3213,7 +3231,9 @@ class ProgramEmitter {
                 ? `bbl::ir::truthy_optional(${operand.cpp})`
                 : structOf(optional.value) !== undefined
                   ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && static_cast<bool>(*t); }()`
-                  : `${operand.cpp}.has_value()`;
+                  : optionalOf(optional.value)
+                    ? `[&]() { const auto& t = ${operand.cpp}; return t.has_value() && t->has_value(); }()`
+                    : `${operand.cpp}.has_value()`;
         // A struct reference is truthy unless absent; an array always is.
         if (structOf(operand.held) !== undefined)
             return `static_cast<bool>(${operand.cpp})`;
@@ -3273,13 +3293,24 @@ class ProgramEmitter {
         // A value that may be absent is absent as the one it stands for; a
         // struct reference that may be undefined is null where it is none.
         const optional = optionalOf(operand.held);
-        if (optional && structOf(optional.value) !== undefined) {
+        // An optional of a struct reference or of an optional: undefined
+        // where none, null where its value is none.
+        const inner =
+            optional &&
+            (structOf(optional.value) !== undefined
+                ? "struct"
+                : optionalOf(optional.value)
+                  ? "optional"
+                  : undefined);
+        if (optional && inner) {
             const value = this.temporary();
+            const innerNone =
+                inner === "struct" ? `!*${value}` : `!${value}->has_value()`;
             const test =
                 which === "nullish"
-                    ? `!${value}.has_value() || !*${value}`
+                    ? `!${value}.has_value() || ${innerNone}`
                     : which === "null"
-                      ? `${value}.has_value() && !*${value}`
+                      ? `${value}.has_value() && ${innerNone}`
                       : `!${value}.has_value()`;
             return `[&]() { const auto& ${value} = ${operand.cpp}; return ${test}; }()`;
         }
@@ -3333,7 +3364,9 @@ class ProgramEmitter {
      * it: nothing reassigns it and every closure reaching it is made once
      * it holds its value: after a `let` or `const` declaration's
      * initializer (in the same evaluation, no switch case jumping over it),
-     * or anywhere for a parameter or a function's `this`.
+     * after a function declaration's hoisted closure (not its own, nor one
+     * hoisted before it in the same statements), or anywhere for a parameter
+     * or a function's `this`.
      */
     private capturedValue(local: IrLocal): boolean {
         const known = this.capturedValues.get(local);
@@ -3342,18 +3375,19 @@ class ProgramEmitter {
         const variable = ts.isBindingElement(declaration)
             ? ts.walkUpBindingElementsAndPatterns(declaration)
             : declaration;
-        const initialized =
-            ts.isParameter(variable) || ts.isFunctionLike(variable)
-                ? "always"
-                : ts.isVariableDeclaration(variable) &&
-                    variable.initializer !== undefined &&
-                    (ts.getCombinedNodeFlags(variable) &
-                        (ts.NodeFlags.Let | ts.NodeFlags.Const)) !==
-                        0 &&
-                    !ts.isCaseClause(variable.parent.parent.parent) &&
-                    !ts.isDefaultClause(variable.parent.parent.parent)
-                  ? "declared"
-                  : undefined;
+        const initialized = ts.isFunctionDeclaration(variable)
+            ? "hoisted"
+            : ts.isParameter(variable) || ts.isFunctionLike(variable)
+              ? "always"
+              : ts.isVariableDeclaration(variable) &&
+                  variable.initializer !== undefined &&
+                  (ts.getCombinedNodeFlags(variable) &
+                      (ts.NodeFlags.Let | ts.NodeFlags.Const)) !==
+                      0 &&
+                  !ts.isCaseClause(variable.parent.parent.parent) &&
+                  !ts.isDefaultClause(variable.parent.parent.parent)
+                ? "declared"
+                : undefined;
         // A copy shares what the value reaches: a primitive, a dynamic
         // value, a native handle; an engine object may be a whole state.
         const kind = this.localHeld(local);
@@ -3368,8 +3402,12 @@ class ProgramEmitter {
                 (fn) =>
                     !fn.captures.includes(local) ||
                     initialized === "always" ||
-                    (!ts.isFunctionDeclaration(fn.declaration) &&
-                        fn.declaration.getStart() >= variable.getEnd()),
+                    (initialized === "hoisted"
+                        ? !ts.isFunctionDeclaration(fn.declaration) ||
+                          fn.declaration.parent !== variable.parent ||
+                          fn.declaration.getStart() > variable.getStart()
+                        : !ts.isFunctionDeclaration(fn.declaration) &&
+                          fn.declaration.getStart() >= variable.getEnd()),
             );
         this.capturedValues.set(local, answer);
         return answer;
@@ -7887,7 +7925,7 @@ class ProgramEmitter {
                     callee.name,
                     expression.arguments,
                     scope,
-                    node,
+                    expression,
                 );
             }
             case "value": {
@@ -8130,8 +8168,20 @@ class ProgramEmitter {
         name: string,
         args: readonly IrArgument[],
         scope: Scope,
-        node: ts.Node,
+        site: IrExpression,
     ): Spelled {
+        const node = site.node;
+        // A native map's method, named where the checker gives its receiver
+        // no Map type (`let m: Map<K, V> | null = null` filled elsewhere):
+        // the map's operation, as storage holds it.
+        if (entriesOf(receiver.held) && nativeMapMethod(name))
+            return this.intrinsicCall(
+                `Map.prototype.${name}`,
+                receiver,
+                args,
+                scope,
+                site,
+            );
         // A native class's method, called directly on its struct.
         const struct = structOf(receiver.held);
         if (struct !== undefined) {
@@ -8614,10 +8664,18 @@ class ProgramEmitter {
         // A value `?.` stops at where absent: the present one past the test.
         const presentPast = (held: Operand): Operand => {
             stopsAt(held);
-            const present = optionalOf(held.held);
-            return present
-                ? { ...held, cpp: `(*${held.cpp})`, held: present.value }
-                : held;
+            let present: Operand = held;
+            for (
+                let optional = optionalOf(present.held);
+                optional;
+                optional = optionalOf(present.held)
+            )
+                present = {
+                    ...present,
+                    cpp: `(*${present.cpp})`,
+                    held: optional.value,
+                };
+            return present;
         };
         const object = (part: IrExpression, optional: boolean): Operand => {
             const held = hold(this.chainLink(part, kind, scope, statements));
@@ -8849,7 +8907,7 @@ class ProgramEmitter {
                                     callee.name,
                                     link.arguments,
                                     scope,
-                                    node,
+                                    link,
                                 ),
                             );
                         // `o.m?.()`: the method value is tested, then called on `o`;

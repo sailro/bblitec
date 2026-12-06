@@ -1627,7 +1627,7 @@ class Pipeline {
     }
 }
 const pipeline = new Pipeline(9);
-console.log(pipeline.finish(), pipeline.stages.length, pipeline.scale, currentCache()?.get("z") ?? 5);
+console.log(pipeline.finish(), pipeline.stages.length, pipeline.scale, currentCache()?.get("z") ?? 5, cache?.get("a"));
 pipeline.onDone = (value) => value * offset;
 console.log(pipeline.finish());
 `;
@@ -1846,6 +1846,81 @@ console.log(first?.width, none === null, getWall("ab")?.width, walls.size, missi
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/struct-null-undefined", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds an array that may be null or undefined as an optional of an optional, as Node does", (t) => {
+    const source = `
+type V3 = [number, number, number];
+interface Trace {
+    normal: V3 | null;
+    end?: V3;
+}
+function trace(hit: boolean): Trace {
+    return hit ? { normal: [0, 1, 0], end: [1, 2, 3] } : { normal: null };
+}
+function pick(traces: Trace[], index: number): V3 | null | undefined {
+    const found = traces[index];
+    if (!found) return undefined;
+    return found.normal;
+}
+const traces = [trace(true), trace(false)];
+for (const index of [0, 1, 2]) {
+    const normal = pick(traces, index);
+    console.log(index, normal === null, normal === undefined, normal ? normal[1] : -1, traces[index]?.end?.[2] ?? -1, typeof normal);
+}
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "array-null-undefined.ts",
+    });
+    assert.match(cpp, /std::optional<std::optional<bbl::js::Array<double>>>/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/array-null-undefined", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("holds nested function declarations that call themselves or one hoisted after them in cells, as Node does", (t) => {
+    const source = `
+function run(limit: number): string {
+    const seen: string[] = [];
+    const visit = (f: (n: number) => void, n: number): void => f(n);
+    function even(n: number): void { seen.push("e" + n); if (n > 0) visit(odd, n - 1); }
+    function odd(n: number): void { seen.push("o" + n); if (n > 0) visit(even, n - 1); }
+    function countDown(n: number): void { seen.push("c" + n); if (n > 0) visit(countDown, n - 1); }
+    even(limit);
+    countDown(limit);
+    return seen.join(",");
+}
+console.log(run(3), run(4));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "hoisted-self-capture.ts",
+    });
+    for (const name of ["odd", "countDown"])
+        assert.match(
+            cpp,
+            new RegExp(`auto l\\d+_${name} = bbl::js::make_ref<`),
+        );
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/hoisted-self-capture", cpp, {
                 expectedOutput: expected.stdout,
                 flags: OBSERVE_CONSOLE_FLAGS,
             });
