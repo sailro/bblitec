@@ -5,24 +5,9 @@ import test from "node:test";
 import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { IrRefusal } from "../src/ir/refusal.js";
-import { printProgram } from "../src/ir/print.js";
 import { walkFunction } from "../src/ir/walk.js";
 import { irCorpusPrograms } from "./language-construct-programs.js";
-
-function lowered(source: string, fileName = "ir-frontend.ts"): string {
-    const { program, checker, sourceFile } = createCompilerProgram(
-        source,
-        fileName,
-    );
-    return printProgram(lowerProgram(program, checker, sourceFile), checker);
-}
-
-/** Every expected line is a whole line of the dump. */
-function assertLines(dump: string, expected: readonly string[]): void {
-    const lines = new Set(dump.split("\n"));
-    for (const line of expected)
-        assert.ok(lines.has(line), `missing line:\n${line}\nin:\n${dump}`);
-}
+import { assertLines, lowered } from "./ir-fixture.js";
 
 test("lowers literals, locals and operators", () => {
     assertLines(

@@ -1,26 +1,11 @@
 #pragma once
 
+#include <bblite/pal.hpp>
+
 #include <cstdio>
-#include <cstdlib>
 #include <string>
 
 namespace bbl::pal {
-
-/** A process environment variable's value, empty when it is not set (`environment_variable`). */
-[[nodiscard]] inline std::string read_environment_variable(const char* name) {
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || !value)
-        return {};
-    std::string result(value);
-    std::free(value);
-    return result;
-#else
-    const char* value = std::getenv(name);
-    return value ? value : "";
-#endif
-}
 
 /** The variables naming a capture's outputs, which `read_frame_options` reads as its paths. */
 struct CaptureOutputVariables {
@@ -37,7 +22,7 @@ inline constexpr CaptureOutputVariables capture_output_variables{};
         const auto& names = capture_output_variables;
         for (const char* name :
              {names.screenshot, names.id_buffer, names.cluster_buffer, names.render_capture})
-            if (!read_environment_variable(name).empty())
+            if (!environment_variable(name).empty())
                 return true;
         return false;
     }();

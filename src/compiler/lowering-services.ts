@@ -17,17 +17,6 @@ import type {
     ExecutedTarget,
 } from "./executed-application-function.js";
 
-/** A shader stage's text and the uniforms it reads its lifted numbers from. */
-export interface ShaderSourceText {
-    source: string;
-}
-
-/** Where a native declaration was emitted (`emissionMark`). */
-export interface EmissionMark {
-    readonly emission: number;
-    readonly block: number;
-}
-
 /** Shared compiler operations; each lowering module selects its required services. */
 export interface LoweringServices {
     isInFrameCallback(): boolean;
@@ -64,7 +53,6 @@ export interface LoweringServices {
      * (`...decls()`, `...(flag ? [a] : [])`) contributing its own.
      */
     expectStaticArrayElements(expression: ts.Expression): ts.Expression[];
-    referenceSearch(): string;
     /** The default-library global an expression names (symbols.ts `libraryGlobal`). */
     libraryGlobal(expression: ts.Expression): string | undefined;
     objectProperty(
@@ -96,7 +84,6 @@ export interface LoweringServices {
     isInRuntimeControlFlow(): boolean;
     withRecordScopes<T>(owner: Value, work: () => T, method?: ts.Node): T;
     dataValue(cpp: string, dataType: DataType): Value;
-    isCanvasElement(expression: ts.Expression): boolean;
     /** Bound, so a walk can take it as its unwrap. */
     readonly unwrap: (expression: ts.Expression) => ts.Expression;
     compileStoredDataFunction(

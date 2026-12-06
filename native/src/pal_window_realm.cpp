@@ -943,22 +943,24 @@ std::string dataset_attribute(std::string_view key) {
  */
 void answer_replay_entry(const std::string& code) {
     auto& doc = current_document();
-    if (code.starts_with("GlobalCall@")) {
-        const auto hook = doc.hooks.find(code.substr(11));
+    if (code.starts_with(PlatformInputReplay::global_call_prefix)) {
+        const auto name = code.substr(PlatformInputReplay::global_call_prefix.size());
+        const auto hook = doc.hooks.find(name);
         if (hook == doc.hooks.end())
-            throw std::runtime_error("The Window has no hook " + code.substr(11) + ".");
+            throw std::runtime_error("The Window has no hook " + name + ".");
         hook->second();
         return;
     }
     if (!doc.primary_canvas)
         throw std::runtime_error("The input replay entry " + code +
                                  " needs the document's primary canvas.");
-    if (code.starts_with("Dataset@")) {
-        const auto equal = code.find('=', 8);
-        if (equal == std::string::npos || equal == 8)
+    if (code.starts_with(PlatformInputReplay::dataset_prefix)) {
+        const auto key = PlatformInputReplay::dataset_prefix.size();
+        const auto equal = code.find('=', key);
+        if (equal == std::string::npos || equal == key)
             throw std::runtime_error("Dataset replay requires a key and value.");
         ui_set_attribute(doc.engine, UiElementHandle{*doc.primary_canvas},
-                         dataset_attribute(std::string_view(code).substr(8, equal - 8)),
+                         dataset_attribute(std::string_view(code).substr(key, equal - key)),
                          code.substr(equal + 1));
         return;
     }

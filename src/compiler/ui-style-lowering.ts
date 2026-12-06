@@ -9,6 +9,7 @@ import {
     cssPropertyName,
     isCustomStyleProperty,
     rewrittenUiStyleValue,
+    splitUiImportant,
 } from "./ui-style-properties.js";
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
@@ -77,6 +78,7 @@ import {
     isUiLayoutProperty,
     supportedUiLayoutValue,
     uiCssLength,
+    uiCssMagnitude,
 } from "../ui-layout.js";
 import {
     uiStyleSelectorCppKind,
@@ -298,7 +300,7 @@ export class UiStyleLowering {
      * number or percentage, literal or through a custom property.
      */
     private static readonly UI_ZOOM = (() => {
-        const amount = String.raw`(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?%?`;
+        const amount = `${uiCssMagnitude}%?`;
         return new RegExp(
             String.raw`^(?:(${amount})|var\(--[a-z0-9_-]+(?:\s*,\s*(${amount}))?\))$`,
         );
@@ -1096,19 +1098,7 @@ export class UiStyleLowering {
     private lowerUiTextShadow(value: string): string | undefined {
         // `none` removes an inherited shadow, as RmlUi's empty effect list does.
         if (value.trim().toLowerCase() === "none") return "none";
-        const shadows: string[] = [];
-        let start = 0;
-        let depth = 0;
-        for (let index = 0; index <= value.length; index++) {
-            const character = value[index];
-            if (character === "(") depth++;
-            if (character === ")") depth--;
-            if (index !== value.length && (character !== "," || depth > 0)) {
-                continue;
-            }
-            shadows.push(value.slice(start, index).trim());
-            start = index + 1;
-        }
+        const shadows = splitUiSelectorList(value);
 
         const length = String.raw`[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px|rem)?`;
         const color = String.raw`(?:#[0-9a-f]{3,8}|rgba?\([^)]*\)|[a-z][a-z0-9-]*)`;
@@ -1253,8 +1243,8 @@ export class UiStyleLowering {
         const normal: string[] = [];
         const important: string[] = [];
         UiStyleLowering.forEachUiStyleDeclaration(value, (declaration) => {
-            const unmarked = declaration.replace(/\s*!\s*important\s*$/i, "");
-            (unmarked === declaration ? normal : important).push(unmarked);
+            const marked = splitUiImportant(declaration);
+            (marked.important ? important : normal).push(marked.value);
         });
         if (important.length > 0) {
             const marked: string[] = [];

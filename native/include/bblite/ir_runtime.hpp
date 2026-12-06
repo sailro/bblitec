@@ -509,10 +509,11 @@ public:
     /** The shape this one transitions to when a property is added. */
     [[nodiscard]] const Shape& with(std::string_view key, bool enumerable = true,
                                     bool accessor = false) const {
-        const Property added{std::string(key), enumerable, accessor};
         for (const auto& [property, shape] : transitions_)
-            if (property == added)
+            if (property.key == key && property.enumerable == enumerable &&
+                property.accessor == accessor)
                 return *shape;
+        const Property added{std::string(key), enumerable, accessor};
         auto properties = properties_;
         properties.push_back(added);
         transitions_.emplace_back(added,
@@ -1708,7 +1709,10 @@ struct ProgramNumber {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
 
-/** A getter the host calls for a number with no argument (`Object.defineProperty`'s `get`). */
+/**
+ * A program function the host calls for a number with no argument: a getter
+ * (`Object.defineProperty`'s `get`), a `Math.random` replacement a native set draws from.
+ */
 [[nodiscard]] inline js::Callback<double()> number_callback(Value function) {
     return js::Callback<double()>(ProgramNumber{std::move(function)});
 }
@@ -2530,17 +2534,6 @@ double native_push(Values&& values, Items&&... items) {
     return static_cast<double>(values.size());
 }
 
-/**
- * `values.length = length` of a native array: its elements past `length`
- * dropped. A native array holds no holes: growing it refuses at run time.
- */
-template <typename T> void native_set_length(js::Array<T>& values, double length) {
-    const auto count = js::array_index(length);
-    if (count > values.size())
-        throw Unsupported("A native array's length grows past its elements.");
-    values.resize(count);
-}
-
 /** `values.join(separator)` of a native array of primitives. */
 template <typename T>
 [[nodiscard]] std::string native_join(const js::Array<T>& values, const std::string& separator) {
@@ -2554,31 +2547,10 @@ template <typename T>
     });
 }
 
-/** A native array's elements spread into another: appended, a spread of itself its elements before. */
-template <typename T> void native_append(js::Array<T>& values, const js::Array<T>& spread) {
-    if (values.identity() == spread.identity()) {
-        const std::vector<T> copied(spread.begin(), spread.end());
-        for (const auto& element : copied)
-            values.push_back(element);
-        return;
-    }
-    for (const auto& element : spread)
-        values.push_back(element);
-}
-
-/** `[...set]`: a native set's members appended in insertion order. */
-template <typename T> void native_append(js::Array<T>& values, const js::Set<T>& spread) {
-    for (const auto& member : spread)
-        values.push_back(member);
-}
-
-/** `values.pop()` of a native array held as a primitive that may be absent: none when empty. */
+/** `values.pop()` of a native array held as a primitive that may be absent: none when empty (`js::array_pop_or_absent`). */
 template <typename T> std::optional<T> native_pop_optional(js::Array<T>& values) {
-    if (values.empty())
-        return std::nullopt;
-    T last = std::move(values.back());
-    values.pop_back();
-    return last;
+    const auto last = js::array_pop_or_absent(values);
+    return last.has_value() ? std::optional<T>(*last) : std::nullopt;
 }
 
 /** `values.pop()` of a native array: none (undefined, NaN as a number) when empty. */
@@ -2595,49 +2567,29 @@ template <typename T> T native_pop(js::Array<T>& values) {
 }
 
 /**
- * `values.splice(start, count?, ...items)` of a native array, its items
+ * `values.splice(start, count?, items...)` of a native array, its items
  * taken before any element moves: the elements it removed.
  */
-template <typename T>
-js::Array<T> native_splice_items(js::Array<T> values, double start, std::optional<double> count,
-                                 std::vector<T> items) {
-    const auto size = static_cast<double>(values.size());
-    const double relative = std::isnan(start) ? 0.0 : std::trunc(start);
-    const auto from = static_cast<std::size_t>(relative < 0 ? std::max(size + relative, 0.0)
-                                                            : std::min(relative, size));
-    const double wanted =
-        count ? (std::isnan(*count) ? 0.0 : std::trunc(*count)) : size - static_cast<double>(from);
-    const auto removed =
-        static_cast<std::size_t>(std::clamp(wanted, 0.0, size - static_cast<double>(from)));
-    auto& storage = *values.retained_storage();
-    js::Array<T> taken(storage.begin() + static_cast<std::ptrdiff_t>(from),
-                       storage.begin() + static_cast<std::ptrdiff_t>(from + removed));
-    storage.erase(storage.begin() + static_cast<std::ptrdiff_t>(from),
-                  storage.begin() + static_cast<std::ptrdiff_t>(from + removed));
-    storage.insert(storage.begin() + static_cast<std::ptrdiff_t>(from),
-                   std::make_move_iterator(items.begin()), std::make_move_iterator(items.end()));
-    return taken;
-}
-
-/** `values.splice(start, count?, items...)` of a native array: the elements it removed. */
 template <typename T, typename... Items>
 js::Array<T> native_splice(js::Array<T> values, double start, std::optional<double> count,
                            Items&&... items) {
-    return native_splice_items(std::move(values), start, count,
-                               std::vector<T>{T(std::forward<Items>(items))...});
+    return js::array_splice_insertions(values, start,
+                                       count.value_or(std::numeric_limits<double>::infinity()),
+                                       std::vector<T>{T(std::forward<Items>(items))...});
 }
 
-/** `values.splice(start, count?, ...spread)` of a native array: the elements it removed. */
+/** `values.splice(start, count?, ...spread)` of a native array, a spread of itself copied first. */
 template <typename T>
 js::Array<T> native_splice_spread(js::Array<T> values, double start, std::optional<double> count,
                                   const js::Array<T>& spread) {
-    return native_splice_items(std::move(values), start, count,
-                               std::vector<T>(spread.begin(), spread.end()));
+    return js::array_splice_insertions(values, start,
+                                       count.value_or(std::numeric_limits<double>::infinity()),
+                                       std::vector<T>(spread.begin(), spread.end()));
 }
 
 /** `values.fill(value)` of a native array: the array. */
 template <typename T> js::Array<T> native_fill(js::Array<T> values, const T& value) {
-    std::fill(values.begin(), values.end(), value);
+    js::array_fill(values, value);
     return values;
 }
 
@@ -2645,25 +2597,8 @@ template <typename T> js::Array<T> native_fill(js::Array<T> values, const T& val
 template <typename T>
 js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> start = std::nullopt,
                           std::optional<double> end = std::nullopt) {
-    const auto size = static_cast<double>(values.size());
-    const auto bound = [&](std::optional<double> given, double otherwise) {
-        if (!given)
-            return otherwise;
-        const double relative = std::isnan(*given) ? 0.0 : std::trunc(*given);
-        return relative < 0 ? std::max(size + relative, 0.0) : std::min(relative, size);
-    };
-    const double from = bound(start, 0.0);
-    const double to = std::max(bound(end, size), from);
-    return js::Array<T>(values.begin() + static_cast<std::ptrdiff_t>(from),
-                        values.begin() + static_cast<std::ptrdiff_t>(to));
-}
-
-/** `values.indexOf(value)` of a native array (strict equality: NaN is never found). */
-template <typename T> double native_index_of(const js::Array<T>& values, const T& value) {
-    for (std::size_t index = 0; index < values.size(); ++index)
-        if (values[index] == value)
-            return static_cast<double>(index);
-    return -1.0;
+    return js::array_slice(values, start.value_or(0.0),
+                           end.value_or(std::numeric_limits<double>::infinity()));
 }
 
 // The callback methods of a native array: `callback(element, index)` over
@@ -2722,6 +2657,31 @@ template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values
     }
     return kept;
 }
+namespace detail {
+/**
+ * A stable merge sort asking only whether `b` goes before `a`: a
+ * comparator need not be consistent (std::stable_sort's would be undefined).
+ */
+template <typename T, typename Before> void merge_sort(std::vector<T>& values, Before before) {
+    std::vector<T> merged(values.size());
+    for (std::size_t width = 1; width < values.size(); width *= 2) {
+        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
+            const std::size_t middle = std::min(low + width, values.size());
+            const std::size_t high = std::min(low + 2 * width, values.size());
+            std::size_t left = low, right = middle, out = low;
+            while (left < middle && right < high)
+                merged[out++] =
+                    before(values[right], values[left]) ? values[right++] : values[left++];
+            while (left < middle)
+                merged[out++] = values[left++];
+            while (right < high)
+                merged[out++] = values[right++];
+        }
+        std::swap(values, merged);
+    }
+}
+} // namespace detail
+
 /**
  * `values.sort(compare)` of a native array: a stable merge sort of its
  * elements, written back in place, `compare(a, b) < 0` ordering `a` first
@@ -2730,24 +2690,7 @@ template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values
  */
 template <typename T, typename F> js::Array<T> native_sort(js::Array<T> values, F&& compare) {
     std::vector<T> items(values.begin(), values.end());
-    std::vector<T> merged(items.size());
-    for (std::size_t width = 1; width < items.size(); width *= 2) {
-        for (std::size_t low = 0; low < items.size(); low += 2 * width) {
-            const std::size_t middle = std::min(low + width, items.size());
-            const std::size_t high = std::min(low + 2 * width, items.size());
-            std::size_t left = low;
-            std::size_t right = middle;
-            std::size_t out = low;
-            while (left < middle && right < high)
-                merged[out++] =
-                    compare(items[right], items[left]) < 0 ? items[right++] : items[left++];
-            while (left < middle)
-                merged[out++] = items[left++];
-            while (right < high)
-                merged[out++] = items[right++];
-        }
-        items.swap(merged);
-    }
+    detail::merge_sort(items, [&](const T& b, const T& a) { return compare(b, a) < 0; });
     for (std::size_t index = 0; index < items.size() && index < values.size(); ++index)
         values[index] = std::move(items[index]);
     return values;
@@ -3942,13 +3885,8 @@ template <typename T>
     const Class& cls = detail::TypedClass<T>::table;
     if (source.is<Undefined>())
         return detail::make_typed_object(cls, js::TypedArray<T>());
-    if (const auto* count = source.get_if<double>()) {
-        const auto size = js::to_index(*count);
-        if (!size)
-            throw js::NamedError("RangeError",
-                                 "Invalid typed array length: " + js::number_to_string(*count));
-        return detail::make_typed_object(cls, js::TypedArray<T>(*size));
-    }
+    if (const auto* count = source.get_if<double>())
+        return detail::make_typed_object(cls, js::TypedArray<T>(js::typed_array_length(*count)));
     if (const auto* buffer = detail::internal_of<js::ArrayBuffer>(source))
         return detail::make_typed_object(
             cls,
@@ -3965,11 +3903,7 @@ template <typename T>
 
 /** `new Uint8Array(length)` held natively. */
 template <typename T> [[nodiscard]] js::TypedArray<T> native_typed_of_length(double count) {
-    const auto size = js::to_index(count);
-    if (!size)
-        throw js::NamedError("RangeError",
-                             "Invalid typed array length: " + js::number_to_string(count));
-    return js::TypedArray<T>(*size);
+    return js::TypedArray<T>(js::typed_array_length(count));
 }
 
 /** `new Float32Array(numbers)` of a native number array, held natively. */
@@ -4015,14 +3949,6 @@ template <typename T> js::TypedArray<T> native_typed_fill(js::TypedArray<T> valu
 
 /** A native typed array's `values[index]` as a value: undefined out of range. */
 template <typename T>
-[[nodiscard]] Value native_element(const js::TypedArray<T>& values, double index) {
-    return js::array_has_index(values, index)
-               ? Value(static_cast<double>(values.load(js::array_index(index))))
-               : Value();
-}
-
-/** A native typed array's `values[index]` held as a number that may be absent: none out of range. */
-template <typename T>
 [[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
                                                             double index) {
     if (!js::array_has_index(values, index))
@@ -4030,20 +3956,18 @@ template <typename T>
     return static_cast<double>(values.load(js::array_index(index)));
 }
 
+/** A native typed array's `values[index]` as a value: undefined out of range. */
+template <typename T>
+[[nodiscard]] Value native_element(const js::TypedArray<T>& values, double index) {
+    const auto element = native_element_optional(values, index);
+    return element ? Value(*element) : Value();
+}
+
 /** A native typed array's `values[index]` as `number_or_nan` reads it. */
 template <typename T>
 [[nodiscard]] double native_number_or_nan(const js::TypedArray<T>& values, double index) {
-    return js::array_has_index(values, index)
-               ? static_cast<double>(values.load(js::array_index(index)))
-               : std::numeric_limits<double>::quiet_NaN();
-}
-
-/** `new Float32Array(numbers)` of a native number array: its elements, each stored. */
-template <typename T> [[nodiscard]] Value make_typed_from(const js::Array<double>& values) {
-    js::TypedArray<T> numbers(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index)
-        js::typed_array_write(numbers, static_cast<double>(index), values[index]);
-    return detail::make_typed_object(detail::TypedClass<T>::table, std::move(numbers));
+    return native_element_optional(values, index)
+        .value_or(std::numeric_limits<double>::quiet_NaN());
 }
 
 /** `Float32Array.of(...values)`. */
@@ -4113,20 +4037,29 @@ template <typename Vector> [[nodiscard]] Value vec3_value(const Vector& vector) 
                         Value(static_cast<double>(vector.z))});
 }
 
-/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors, each lane ToNumber. */
+/** A number a native option may leave absent: none where it is nullish, else its ToNumber. */
+[[nodiscard]] inline std::optional<double> nullish_number(const Value& value) {
+    return is_nullish(value) ? std::nullopt : std::optional<double>(to_number(value));
+}
+
+/** A `{ x, y, z }` record as a native vector, each lane ToNumber, as the vector's lane type. */
+template <typename Vector> [[nodiscard]] Vector vec3_point(const Value& point) {
+    using Lane = std::remove_cvref_t<decltype(Vector{}.x)>;
+    static PropertyCache x_cache, y_cache, z_cache;
+    return Vector{static_cast<Lane>(to_number(get(point, "x", x_cache))),
+                  static_cast<Lane>(to_number(get(point, "y", y_cache))),
+                  static_cast<Lane>(to_number(get(point, "z", z_cache)))};
+}
+
+/** A run-time array of `{ x, y, z }` records (a builder's path) as native vectors (`vec3_point`). */
 template <typename Vector> [[nodiscard]] std::vector<Vector> vec3_list(const Value& list) {
     const auto* values = list.get_if<Array<Value>>();
     if (!values)
         throw js::NamedError("TypeError", type_of(list) + " is not an array of points");
-    static PropertyCache x_cache, y_cache, z_cache;
     std::vector<Vector> vectors;
     vectors.reserve(values->size());
-    for (std::size_t index = 0; index < values->size(); ++index) {
-        const Value point = element(list, static_cast<double>(index));
-        vectors.push_back(Vector{to_number(get(point, "x", x_cache)),
-                                 to_number(get(point, "y", y_cache)),
-                                 to_number(get(point, "z", z_cache))});
-    }
+    for (std::size_t index = 0; index < values->size(); ++index)
+        vectors.push_back(vec3_point<Vector>(element(list, static_cast<double>(index))));
     return vectors;
 }
 
@@ -4155,16 +4088,9 @@ template <typename Connection>
     if (!values)
         throw js::NamedError("TypeError", type_of(list) + " is not an array of connections");
     static PropertyCache start_cache, end_cache, radius_cache, direction_cache, area_cache,
-        flags_cache, id_cache, x_cache, y_cache, z_cache;
+        flags_cache, id_cache;
     const auto point = [](const Value& record) {
-        return decltype(Connection{}.start){
-            static_cast<float>(to_number(get(record, "x", x_cache))),
-            static_cast<float>(to_number(get(record, "y", y_cache))),
-            static_cast<float>(to_number(get(record, "z", z_cache)))};
-    };
-    const auto optional = [](const Value& value) {
-        return is_nullish(value) ? std::optional<double>()
-                                 : std::optional<double>(to_number(value));
+        return vec3_point<std::remove_cvref_t<decltype(Connection{}.start)>>(record);
     };
     std::vector<Connection> connections;
     connections.reserve(values->size());
@@ -4175,9 +4101,9 @@ template <typename Connection>
         connection.end = point(get(record, "endPosition", end_cache));
         connection.radius = static_cast<float>(to_number(get(record, "radius", radius_cache)));
         connection.bidirectional = truthy(get(record, "bidirectional", direction_cache));
-        connection.area = optional(get(record, "area", area_cache));
-        connection.flags = optional(get(record, "flags", flags_cache));
-        connection.user_id = optional(get(record, "userId", id_cache));
+        connection.area = nullish_number(get(record, "area", area_cache));
+        connection.flags = nullish_number(get(record, "flags", flags_cache));
+        connection.user_id = nullish_number(get(record, "userId", id_cache));
         connections.push_back(std::move(connection));
     }
     return connections;
@@ -4259,14 +4185,8 @@ template <typename Result> [[nodiscard]] Value nav_raycast_value(const Result& r
                                             const std::string& separator = ",") {
     return std::visit(
         [&](const auto& values) {
-            std::string text;
-            for (std::size_t index = 0; index < values.size(); ++index) {
-                if (index > 0)
-                    js::concat_append(text, separator);
-                js::concat_append(text,
-                                  js::number_to_string(static_cast<double>(values.load(index))));
-            }
-            return text;
+            return js::array_join(js::typed_array_numbers(values), separator,
+                                  [](double number) { return js::number_to_string(number); });
         },
         typed_numbers(typed, "join"));
 }
@@ -4309,6 +4229,13 @@ inline void typed_set(const Value& typed, const Value& source, double offset = 0
                                              js::typed_array_slice(values, begin, end));
         },
         typed_numbers(typed, "slice"));
+}
+
+/** `typed.copyWithin(target, start, end)`: the typed array. */
+inline Value typed_copy_within(const Value& typed, double target, double start, double end) {
+    std::visit([&](auto& values) { js::array_copy_within(values, target, start, end); },
+               typed_numbers(typed, "copyWithin"));
+    return typed;
 }
 
 /** `typed.fill(value, begin, end)`: the typed array. */
@@ -4732,7 +4659,7 @@ template <typename T> Value typed_of_static(const Value&, Array<Value> arguments
 }
 } // namespace detail
 
-// URLSearchParams: the runtime's js::SearchParams, the entry compiler's.
+// URLSearchParams: the runtime's js::SearchParams.
 
 namespace detail {
 [[nodiscard]] inline Value construct_search_params(Array<Value> arguments);
@@ -5395,23 +5322,15 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(array_of(array), begin, end));
 }
 
-/** `Math.max(...values)` (`Math.min` without `max`): each `number` of a value, NaN for any NaN, +0 above -0. */
+/** `Math.max(...values)` (`Math.min` without `max`) of each `number` of a value (`js::math_extreme_step`). */
 template <typename Values, typename Number>
 [[nodiscard]] double extremum_of(const Values& values, bool max, Number number_of) {
     double result =
         max ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
-    bool nan = false;
-    for (const auto& value : values) {
-        const double number = number_of(value);
-        if (std::isnan(number))
-            nan = true;
-        else if (max ? (number > result ||
-                        (number == 0.0 && result == 0.0 && !std::signbit(number)))
-                     : (number < result ||
-                        (number == 0.0 && result == 0.0 && std::signbit(number))))
-            result = number;
-    }
-    return nan ? std::numeric_limits<double>::quiet_NaN() : result;
+    for (const auto& value : values)
+        result = max ? js::math_extreme_step<true>(result, number_of(value))
+                     : js::math_extreme_step<false>(result, number_of(value));
+    return result;
 }
 
 /** `Math.max(...values)` (`Math.min` without `max`) of dynamic values: each ToNumber. */
@@ -5475,12 +5394,8 @@ inline Value function_apply(const Value& function, const Value& self, const Valu
 
 /** `String.prototype.at(index)`: the UTF-16 unit from the end for a negative index; undefined outside. */
 [[nodiscard]] inline Value string_at(const std::string& text, double index) {
-    const double length = js::string_length(text);
-    const double integer = js::to_integer_or_infinity(index);
-    const double at = integer < 0 ? length + integer : integer;
-    if (at < 0 || at >= length)
-        return Value();
-    return Value(js::string_char_at(text, at));
+    const auto unit = js::string_relative_at(text, index);
+    return unit ? Value(*unit) : Value();
 }
 
 /** `parseFloat(text)`: ToString, then the decimal prefix after white space (`js::parse_float`). */
@@ -5499,29 +5414,6 @@ inline Value function_apply(const Value& function, const Value& self, const Valu
 }
 
 namespace detail {
-/**
- * A stable merge sort asking only whether `b` goes before `a`: a
- * comparator need not be consistent (std::stable_sort's would be undefined).
- */
-template <typename Before> void merge_sort(std::vector<Value>& values, Before before) {
-    std::vector<Value> merged(values.size());
-    for (std::size_t width = 1; width < values.size(); width *= 2) {
-        for (std::size_t low = 0; low < values.size(); low += 2 * width) {
-            const std::size_t middle = std::min(low + width, values.size());
-            const std::size_t high = std::min(low + 2 * width, values.size());
-            std::size_t left = low, right = middle, out = low;
-            while (left < middle && right < high)
-                merged[out++] =
-                    before(values[right], values[left]) ? values[right++] : values[left++];
-            while (left < middle)
-                merged[out++] = values[left++];
-            while (right < high)
-                merged[out++] = values[right++];
-        }
-        std::swap(values, merged);
-    }
-}
-
 /** An element as a search reads it: past the end or at a hole, undefined. */
 [[nodiscard]] inline Value read_at(const Array<Value>& values, std::size_t index) {
     return index < values.size() ? read_slot(values[index]) : Value();
@@ -5696,12 +5588,7 @@ inline Value array_fill(const Value array, const Value& value, double start = 0.
 
 /** `at(index)`: from the end for a negative index; undefined outside. */
 [[nodiscard]] inline Value array_at(const Value& array, double index) {
-    const auto values = array_of(array);
-    const double integer = js::to_integer_or_infinity(index);
-    const double at = integer < 0 ? static_cast<double>(values.size()) + integer : integer;
-    return at < 0 || at >= static_cast<double>(values.size())
-               ? Value()
-               : detail::read_slot(values[static_cast<std::size_t>(at)]);
+    return detail::read_slot(js::array_relative_at<Value>(array_of(array), index));
 }
 
 namespace detail {
@@ -7052,12 +6939,6 @@ template <typename Entry> [[nodiscard]] int run(Entry entry) {
 }
 
 /**
- * `event.preventDefault()` (or a propagation method) on the event record a
- * listener reading it received (`event_method`), during its dispatch.
- * Emission admits only the calls such a record serves
- * (`servedEventMethodCalls`): the check below is an unreachable assertion.
- */
-/**
  * The key under which the record of an event its listener passes on holds
  * the native event (`native_event_of`).
  */
@@ -7075,6 +6956,15 @@ inline constexpr std::string_view native_event_key = "[[event]]";
     return *event;
 }
 
+/** A native function of the call's arguments as a function value (`drag._colliders.includes`). */
+[[nodiscard]] inline Value native_function(js::Callback<Value(Array<Value>)> function) {
+    return Value(Function(js::make_closure(
+        std::tuple<js::Callback<Value(Array<Value>)>>{std::move(function)},
+        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
+            return std::get<0>(environment)(std::move(arguments));
+        })));
+}
+
 /** A native listener of platform events as a function value, called with a passed-on event record. */
 [[nodiscard]] inline Value event_listener_value(js::Callback<void(js::BaseEventRef)> listener) {
     return Value(Function(js::make_closure(
@@ -7085,15 +6975,12 @@ inline constexpr std::string_view native_event_key = "[[event]]";
         })));
 }
 
-/** A native function of the call's arguments as a function value (`drag._colliders.includes`). */
-[[nodiscard]] inline Value native_function(js::Callback<Value(Array<Value>)> function) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<Value(Array<Value>)>>{std::move(function)},
-        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
-            return std::get<0>(environment)(std::move(arguments));
-        })));
-}
-
+/**
+ * `event.preventDefault()` (or a propagation method) on the event record a
+ * listener reading it received (`event_method`), during its dispatch.
+ * Emission admits only the calls such a record serves
+ * (`servedEventMethodCalls`): the check below is an unreachable assertion.
+ */
 inline void call_event_method(const Value& event, std::string_view name) {
     PropertyCache cache;
     const Value method = get(event, name, cache);

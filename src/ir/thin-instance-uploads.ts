@@ -8,7 +8,7 @@
 import ts from "typescript";
 import { thinInstanceUploadParameters } from "../compiler/thin-instance-upload.js";
 import { unview } from "./engine.js";
-import { PINNED_PACKAGE } from "./frontend.js";
+import { pinnedOperationCallee } from "./frontend.js";
 import type { IrExpression, IrProgram } from "./model.js";
 import { rewriteFunction } from "./walk.js";
 
@@ -48,11 +48,7 @@ export function foldThinInstanceUploads(
                 return undefined;
             const upload: IrExpression = {
                 ...call,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#uploadThinInstanceMatrices`,
-                    optional: false,
-                },
+                callee: pinnedOperationCallee("uploadThinInstanceMatrices"),
             };
             uploads.set(upload, { declaration, parameters });
             return upload;

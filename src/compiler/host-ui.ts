@@ -15,8 +15,10 @@ import {
     uiCreateElementCpp,
     uiDocumentRootCpp,
     uiElementTagRefusal,
+    uiDatasetAttribute,
     uiPrimaryCanvasCpp,
     uiSetAttributeCpp,
+    uiSetTextCpp,
 } from "./ui-operations.js";
 import type { UiStyleLowering } from "./ui-style-lowering.js";
 
@@ -47,7 +49,7 @@ export function hostDatasetSource(
     id: string,
     key: string,
 ): string | undefined {
-    const attribute = `data-${key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`)}`;
+    const attribute = uiDatasetAttribute(key);
     const host = [
         ...nativeHostUiElements(
             context.options.hostPage?.hostUi?.elements ?? [],
@@ -238,8 +240,7 @@ export function hostUiCpp(context: HostUiContext): string[] {
         );
         if (element.text !== undefined) {
             emitted.push(
-                `${indent}bbl::ui_set_text(${engine}, ${handle}, ` +
-                    `${context.cppString(element.text)});`,
+                `${indent}${uiSetTextCpp(engine, handle, context.cppString(element.text))};`,
             );
         }
         for (const [name, sourceValue] of Object.entries(

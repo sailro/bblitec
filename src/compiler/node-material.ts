@@ -51,8 +51,7 @@ function pinnedNodeBlockModuleInventory(): ReadonlySet<string> {
 
 /**
  * A `createNodeMaterialBlockLoader` selection, by the block descriptors it
- * names: each one's pinned emitter, a class selected once. The entry
- * compiler's and the IR's engine reach alike.
+ * names: each one's pinned emitter, a class selected once.
  */
 export function selectedBlockEmitters(
     names: readonly string[],
@@ -71,8 +70,7 @@ export const PINNED_GEOMETRY_BLOCK_LOADER = "loadNodeBlockEmitterWithGeometry";
 /**
  * A closed switch block loader's emitters: one class-name parameter and
  * one switch on it, each case returning one pinned `material/node/blocks`
- * module's awaited `emitter` export, its default throwing. The entry
- * compiler's and the IR's engine reach alike.
+ * module's awaited `emitter` export, its default throwing.
  */
 export function closedSwitchBlockEmitters(
     checker: ts.TypeChecker,

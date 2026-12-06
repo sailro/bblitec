@@ -25,7 +25,6 @@ import type {
     StoreSpelling,
     TaskTarget,
 } from "./engine-reach.js";
-import { isPlainRecord } from "./engine-reach.js";
 import { pluginListAttachCpp } from "./material-plugins.js";
 import {
     isLibraryNodeHandle,
@@ -264,7 +263,10 @@ import {
     detachCall,
     engineCallName,
     heldValue,
+    isGenerationRecord,
+    numberLanes,
     objectFields,
+    recordLanes,
     possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
@@ -288,8 +290,8 @@ import { holdsOnly, isNullable, nullability } from "../compiler/type-facts.js";
 /**
  * Engine emission: how the IR's engine operations, engine object
  * properties and handles spell over the native runtime, through the
- * shared engine operations (`src/engine-operations.ts`) and the entry
- * compiler's own tables (`propertyRules`, the light assignments). The C++
+ * shared engine operations (`src/engine-operations.ts`) and the property
+ * tables (`propertyRules`, the light assignments). The C++
  * emitter calls it through `EngineEmission` for an intrinsic of the
  * pinned package and for a property of a handle-held object.
  */
@@ -1286,8 +1288,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     handle: "ssao-temporal",
                 };
             // A node material's public inputs, the pin's plain object of
-            // their handles by name, made at each read as the entry
-            // compiler's map is.
+            // their handles by name, made at each read.
             if (object.handle === "material" && name === "inputs")
                 return {
                     cpp: `[&](const auto& inputs) { bbl::ir::Value object = bbl::ir::make_literal(); bbl::ir::PropertyCache cache; for (const auto& [key, input] : inputs) bbl::ir::set(object, key, bbl::ir::box_engine(input), cache); return object; }(${nodeMaterialInputsCpp(options.engine, object.cpp)})`,
@@ -1524,8 +1525,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `bbl::ir::optional_number(${FROZEN_PARTICLE_READS.columnCpp(
                         spelling,
                         spelling.column,
-                        spellArgument(
-                            { kind: "number", precision: "double" },
+                        spellDouble(
                             index?.() ??
                                 refuse(
                                     site.node,
@@ -1563,17 +1563,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spelling.request,
                     spelling.bridge,
                     spelling.axis,
-                    spellArgument(
-                        { kind: "number", precision: "double" },
-                        value(),
-                        "originPx",
-                    ),
+                    spellDouble(value(), "originPx"),
                 )};`;
             if (spelling?.kind === "random-override") {
                 const operand = spelling.restore ? undefined : value();
                 return `${NATIVE_NODE_PARTICLES.randomOverrideCpp(
                     operand &&
-                        `bbl::ir::random_callback(${operand.boxed?.() ?? operand.cpp})`,
+                        `bbl::ir::number_callback(${operand.boxed?.() ?? operand.cpp})`,
                 )};`;
             }
             return spelling?.kind === "native-particle-scalar"
@@ -1581,11 +1577,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       spelling.set,
                       spelling.system,
                       spelling.name,
-                      spellArgument(
-                          { kind: "number", precision: "double" },
-                          value(),
-                          spelling.name,
-                      ),
+                      spellDouble(value(), spelling.name),
                   )};`
                 : undefined;
         },
@@ -1597,11 +1589,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (audio) {
                 const assign = webAudioMemberAssign(audio.record, name);
                 const number = (): string => {
-                    const spelled = spellArgument(
-                        { kind: "number", precision: "double" },
-                        value,
-                        name,
-                    );
+                    const spelled = spellDouble(value, name);
                     return operator === undefined
                         ? spelled
                         : `${webAudioMemberRead(audio.record, name)(object.cpp)} ${arithmetic(operator, node)} (${spelled})`;
@@ -1717,11 +1705,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     `${options.engine}.cameras`,
                     object.cpp,
                 );
-                const spelled = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    name,
-                );
+                const spelled = spellDouble(value, name);
                 return `${cameraScalarWrite(
                     record,
                     cameraField,
@@ -1746,11 +1730,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                               node,
                               `A text layer's ${name} is stored whole.`,
                           );
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    name,
-                );
+                const number = spellDouble(value, name);
                 return operator === undefined
                     ? `${member} = ${number};`
                     : `{ const double text_previous = ${member}; ${member} = text_previous ${arithmetic(operator, node)} (${number}); }`;
@@ -1769,7 +1749,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return location &&
                     object.handle &&
                     fieldValueKind(object.handle, name) === "number"
-                    ? `${location} = ${location} ${arithmetic(operator, node)} (${spellArgument({ kind: "number", precision: "double" }, value, name)});`
+                    ? `${location} = ${location} ${arithmetic(operator, node)} (${spellDouble(value, name)});`
                     : refuse(
                           node,
                           "A compound store to an engine property is not spelled yet.",
@@ -1780,11 +1760,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle === "texture" && uv?.kind === "texture-uv")
                 return `bbl::ir::texture_uv_record(${object.cpp}).${uv.record} = ${
                     uv.known === undefined
-                        ? spellArgument(
-                              { kind: "number", precision: "double" },
-                              value,
-                              name,
-                          )
+                        ? spellDouble(value, name)
                         : String(uv.known)
                 };`;
             // A material's plugin list, which the reach folded, the members
@@ -1852,11 +1828,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         ? (value.asBoolean?.() ??
                           refuse(node, `SSAO ${name} is a boolean here.`))
                         : field.kind === "number"
-                          ? spellArgument(
-                                { kind: "number", precision: "double" },
-                                value,
-                                name,
-                            )
+                          ? spellDouble(value, name)
                           : (value.text?.() ??
                             refuse(node, `SSAO ${name} is a string here.`));
                 return `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${field.native} = ${spelled};`;
@@ -1887,9 +1859,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 object.handle === "task" &&
                 param?.kind === "post-process-param"
             )
-                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellArgument({ kind: "number", precision: "double" }, value, name)};`;
+                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellDouble(value, name)};`;
             if (object.handle === "task" && param?.kind === "composite-scalar")
-                return `${compositeScalarCpp(param.compositeIndex, name, options.engine, object.cpp, spellArgument({ kind: "number", precision: "double" }, value, name))};`;
+                return `${compositeScalarCpp(param.compositeIndex, name, options.engine, object.cpp, spellDouble(value, name))};`;
             if (
                 object.handle === "task" &&
                 param?.kind === "screen-space-setting"
@@ -1900,11 +1872,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     param.field,
                     param.value === "boolean"
                         ? recordBoolean(value, name, node)
-                        : spellArgument(
-                              { kind: "number", precision: "double" },
-                              value,
-                              name,
-                          ),
+                        : spellDouble(value, name),
                 );
             // A Standard material's diffuse texture, through the setter of
             // its storage the engine reach prepared: the IR holds a texture
@@ -1980,11 +1948,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                     object.cpp,
                     groupField.value === "number"
-                        ? spellArgument(
-                              { kind: "number", precision: "double" },
-                              value,
-                              name,
-                          )
+                        ? spellDouble(value, name)
                         : (value.asBoolean?.() ??
                               refuse(
                                   node,
@@ -2028,11 +1992,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             )
                 return propertyGroupCurrentTimeCpp(
                     object.cpp,
-                    spellArgument(
-                        { kind: "number", precision: "double" },
-                        value,
-                        name,
-                    ),
+                    spellDouble(value, name),
                 );
             // A rect area light's emission: the image the reach processed
             // (`storeSpellings`), null, or another texture, unprocessed.
@@ -2252,11 +2212,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         setter,
                         options.engine,
                         object.cpp,
-                        spellArgument(
-                            { kind: "number", precision: "double" },
-                            value,
-                            name,
-                        ),
+                        spellDouble(value, name),
                     );
                 const assignment = kind && lightProperties[kind][name];
                 if (assignment) {
@@ -2312,11 +2268,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         .join(" ");
                 }
                 if (recordField.value === "number") {
-                    const number = spellArgument(
-                        { kind: "number", precision: "double" },
-                        value,
-                        name,
-                    );
+                    const number = spellDouble(value, name);
                     if (recordField.source)
                         return materialSourceStoreCpp(
                             record,
@@ -2332,8 +2284,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         : recordBoolean(value, name, node);
                 return `${record}.${recordField.field} = ${recordField.invert ? `!(${spelled})` : spelled};`;
             }
-            // A mesh's boolean record field (`meshRecordField`, the entry
-            // compiler's table; its feature the engine reach's).
+            // A mesh's boolean record field (`meshRecordField`; its
+            // feature the engine reach's).
             // An application realm's surface cap: stored, its surface
             // resized by the realm's installed resize.
             if (object.handle === "engine" && name === "maxDevicePixelRatio") {
@@ -2349,11 +2301,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     );
                 return `${surfaceMaxPixelRatioStoreCpp(
                     object.cpp,
-                    spellArgument(
-                        { kind: "number", precision: "double" },
-                        value,
-                        name,
-                    ),
+                    spellDouble(value, name),
                     options.native.define(
                         "native_resize_surface",
                         lowerResizeSurface,
@@ -2415,24 +2363,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${primitiveField} = ${
                     name === "_primitive"
                         ? meshPrimitiveStateFromValueCpp(boxed)
-                        : `[](const bbl::ir::Value& lane) { return bbl::ir::is_nullish(lane) ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(lane)}; }(${boxed})`
+                        : `bbl::ir::nullish_number(${boxed})`
                 };`;
             }
             const meshField =
                 object.handle === "mesh" ? meshRecordField(name) : undefined;
             if (meshField) {
                 // `undefined` stored where the field takes it: none.
-                const known = generationValue(value.expression);
-                const stored =
-                    meshField.optional && known === undefined
-                        ? "std::nullopt"
-                        : meshField.optional &&
-                            isNullable(value.expression.type)
-                          ? refuse(
-                                node,
-                                `A mesh's ${name} the run may leave undefined is not spelled yet.`,
-                            )
-                          : recordBoolean(value, name, node);
+                const stored = meshField.optional
+                    ? (optionalStored(value, "mesh", name, node, () =>
+                          recordBoolean(value, name, node),
+                      ) ?? "std::nullopt")
+                    : recordBoolean(value, name, node);
                 return `${recordAt(`${options.engine}.meshes`, object.cpp)}.${meshField.field} = ${stored};`;
             }
             // A mesh's bound override: the pin keeps the array it is given.
@@ -2476,22 +2418,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A mesh's render order (`meshRenderOrderStoreCpp`):
             // `undefined` stored is none.
             if (object.handle === "mesh" && name === "renderOrder") {
-                const none = generationValue(value.expression) === undefined;
-                if (!none && isNullable(value.expression.type))
-                    return refuse(
-                        node,
-                        "A mesh's renderOrder the run may leave undefined is not spelled yet.",
-                    );
+                const order = optionalStored(value, "mesh", name, node, () =>
+                    spellDouble(value, name),
+                );
                 return meshRenderOrderStoreCpp(
                     recordAt(`${options.engine}.meshes`, object.cpp),
-                    none
-                        ? "0.0"
-                        : spellArgument(
-                              { kind: "number", precision: "double" },
-                              value,
-                              name,
-                          ),
-                    String(!none),
+                    order ?? "0.0",
+                    String(order !== undefined),
                 ).join(" ");
             }
             // A field its helper answers itself (`helperStoreCpp`).
@@ -2527,14 +2460,14 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     options.engine,
                     object.cpp,
                     "execution",
-                    generationValue(value.expression) === undefined
-                        ? "std::nullopt"
-                        : isNullable(value.expression.type)
-                          ? refuse(
-                                node,
-                                "A task's executionEnabled the run may leave undefined is not spelled yet.",
-                            )
-                          : `std::optional<bool>(${recordBoolean(value, name, node)})`,
+                    optionalStored(
+                        value,
+                        "task",
+                        name,
+                        node,
+                        () =>
+                            `std::optional<bool>(${recordBoolean(value, name, node)})`,
+                    ) ?? "std::nullopt",
                 );
             // A lowered library node's parent (`LIBRARY_NODE_PARENT`): a
             // mesh, or null.
@@ -2566,7 +2499,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 object.handle === "offscreen-canvas" &&
                 (name === "width" || name === "height")
             )
-                return `${offscreenCanvasSizeStoreCpp(object.cpp, name, spellArgument({ kind: "number", precision: "double" }, value, name))};`;
+                return `${offscreenCanvasSizeStoreCpp(object.cpp, name, spellDouble(value, name))};`;
             // A pointer drag's writable flag, and an edit gizmo part's
             // pointer disposal, which the program replaces with a function.
             if (
@@ -2688,7 +2621,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         "A compound store to a PBR layer field is not spelled yet.",
                     );
                 return [
-                    `${recordAt(`${options.engine}.materials`, object.cpp)}.${layer.field} = static_cast<float>(${spellArgument({ kind: "number", precision: "double" }, value, component)});`,
+                    `${recordAt(`${options.engine}.materials`, object.cpp)}.${layer.field} = static_cast<float>(${spellDouble(value, component)});`,
                 ];
             }
             // A sprite layer's view field (`SPRITE_LAYER_VIEW`): its zoom or
@@ -2713,11 +2646,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         options.engine,
                         object.cpp,
                         viewField,
-                        spellArgument(
-                            { kind: "number", precision: "double" },
-                            value,
-                            component,
-                        ),
+                        spellDouble(value, component),
                     ),
                 ];
             }
@@ -2728,11 +2657,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 vector === "positionPx" &&
                 (component === "x" || component === "y")
             ) {
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    component,
-                );
+                const number = spellDouble(value, component);
                 return [
                     operator === undefined
                         ? `${textLayerPositionWriteCpp(object.cpp, component, number)};`
@@ -2750,11 +2675,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     `${options.engine}.cameras`,
                     object.cpp,
                 );
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    component,
-                );
+                const number = spellDouble(value, component);
                 return [
                     `${cameraVectorComponentWrite(
                         record,
@@ -2817,11 +2738,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       ? `bbl::SceneNodeHandle(${object.cpp})`
                       : undefined;
             if (node_ !== undefined && transform && axis_ >= 0) {
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    vector,
-                );
+                const number = spellDouble(value, vector);
                 const result =
                     operator === undefined
                         ? number
@@ -2840,11 +2757,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             if (object.handle === "mesh" && transform) {
                 // JavaScript computes in double and rounds once at a float store.
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    vector,
-                );
+                const number = spellDouble(value, vector);
                 const replacement = (current: string): string => {
                     const result =
                         operator === undefined
@@ -2877,11 +2790,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 transform.components.some((each) => each === component)
             ) {
                 const place = `${sceneNodeVectorCpp("splat-mesh", object.cpp, options.engine, transform)}.${component}`;
-                const number = spellArgument(
-                    { kind: "number", precision: "double" },
-                    value,
-                    vector,
-                );
+                const number = spellDouble(value, vector);
                 return [
                     `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,
                 ];
@@ -2946,12 +2855,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           object.cpp,
                           vector,
                           component,
-                          () =>
-                              spellArgument(
-                                  { kind: "number", precision: "double" },
-                                  value,
-                                  vector,
-                              ),
+                          () => spellDouble(value, vector),
                       )
                     : undefined;
             if (rotation) return [rotation];
@@ -3126,11 +3030,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       spelling,
                       spelling.column,
                       spelling.index,
-                      spellArgument(
-                          { kind: "number", precision: "double" },
-                          value(),
-                          spelling.column,
-                      ),
+                      spellDouble(value(), spelling.column),
                   )
                 : undefined;
         },
@@ -3196,7 +3096,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 const descriptor = args[0];
                 const known =
                     descriptor && generationValue(descriptor.expression);
-                if (descriptor && !isPlainRecord(known))
+                if (descriptor && !isGenerationRecord(known))
                     return refuse(node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
                 const given = new Map<string, string | number>();
                 for (const [name, value] of Object.entries(known ?? {}))
@@ -3336,7 +3236,7 @@ function vatHandleMethodCpp(
     node: ts.Node,
 ): string {
     const number = (operand: EngineOperand): string =>
-        spellArgument({ kind: "number", precision: "double" }, operand, method);
+        spellDouble(operand, method);
     // The receiver and the operands each bound once, in order, around
     // the call `write` spells over their names.
     const call = (
@@ -3470,6 +3370,36 @@ function lightKind(expression: IrExpression): LightKind | undefined {
     const name = expression.type.getSymbol()?.getName();
     return lightKinds.find(
         (kind) => lightKindFacts[kind].interfaceName === name,
+    );
+}
+
+/**
+ * A store to an optional native field: none (undefined) where generation
+ * knows the value is undefined; a refusal where the run may leave it so;
+ * else the value `spell` spells.
+ */
+function optionalStored(
+    value: EngineOperand,
+    owner: string,
+    name: string,
+    node: ts.Node,
+    spell: () => string,
+): string | undefined {
+    if (generationValue(value.expression) === undefined) return undefined;
+    if (isNullable(value.expression.type))
+        return refuse(
+            node,
+            `A ${owner}'s ${name} the run may leave undefined is not spelled yet.`,
+        );
+    return spell();
+}
+
+/** A number argument as a double (`spellArgument`'s `number` parameter). */
+function spellDouble(operand: EngineOperand, operation: string): string {
+    return spellArgument(
+        { kind: "number", precision: "double" },
+        operand,
+        operation,
     );
 }
 
@@ -3868,7 +3798,7 @@ function optionSpellings(
         ? known
         : typeof value === "number" && options.scalar !== undefined
           ? { [options.scalar]: value }
-          : value !== null && typeof value === "object" && !isLaneList(value)
+          : isGenerationRecord(value)
             ? value
             : refuse(
                   node,
@@ -3938,13 +3868,7 @@ function optionSpellings(
 function colorLanes(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): readonly number[] | undefined {
-    if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;
-    if (typeof value !== "object") return undefined;
-    const lanes: readonly GenerationValue[] = isLaneList(value)
-        ? value
-        : [value.r, value.g, value.b, value.a];
-    const numbers = lanes.filter((lane) => typeof lane === "number");
-    return lanes.length === 4 && numbers.length === 4 ? numbers : undefined;
+    return numberLanes(value, 4) ?? recordLanes(value, ["r", "g", "b", "a"]);
 }
 
 /**
@@ -3960,7 +3884,7 @@ function runtimeLanes(
     operation: string,
 ): readonly string[] | undefined {
     const number = (lane: EngineOperand): string =>
-        spellArgument({ kind: "number", precision: "double" }, lane, operation);
+        spellDouble(lane, operation);
     const elements = operand.elements?.();
     if (elements)
         return elements.length === count ? elements.map(number) : undefined;
@@ -4039,51 +3963,24 @@ function knownOrRuntimeLanes(
     count: number,
     property: string,
 ): readonly string[] | undefined {
-    const known = generationValue(operand.expression);
-    if (
-        known !== UNKNOWN_AT_GENERATION &&
-        known !== null &&
-        typeof known === "object" &&
-        isLaneList(known) &&
-        known.length === count
-    ) {
-        const numbers = known.filter(
-            (lane): lane is number => typeof lane === "number",
-        );
-        if (numbers.length === count) return numbers.map(doubleLiteral);
-    }
-    return runtimeLanes(operand, count, undefined, property);
+    return (
+        numberLanes(generationValue(operand.expression), count)?.map(
+            doubleLiteral,
+        ) ?? runtimeLanes(operand, count, undefined, property)
+    );
 }
 
 /** A two-lane value's lanes. */
 function vectorLanes2(
     value: GenerationValue,
 ): readonly [number, number] | undefined {
-    if (value === null || typeof value !== "object" || !isLaneList(value))
-        return undefined;
-    const [u, v] = value;
-    return value.length === 2 && typeof u === "number" && typeof v === "number"
-        ? [u, v]
-        : undefined;
+    const lanes = numberLanes(value, 2);
+    return lanes && [lanes[0]!, lanes[1]!];
 }
 
 /** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
 export function vectorLanes(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
 ): readonly number[] | undefined {
-    if (value === UNKNOWN_AT_GENERATION || value === null) return undefined;
-    if (typeof value !== "object") return undefined;
-    const lanes: readonly GenerationValue[] = isLaneList(value)
-        ? value
-        : [value.x, value.y, value.z];
-    const numbers = lanes.filter((lane) => typeof lane === "number");
-    return lanes.length === 3 && numbers.length === 3 ? numbers : undefined;
-}
-
-function isLaneList(
-    value:
-        | readonly GenerationValue[]
-        | { readonly [key: string]: GenerationValue },
-): value is readonly GenerationValue[] {
-    return Array.isArray(value);
+    return numberLanes(value, 3) ?? recordLanes(value, ["x", "y", "z"]);
 }

@@ -24,7 +24,7 @@ import {
     UNKNOWN_AT_GENERATION,
 } from "./engine.js";
 import { hasEffects } from "./effects.js";
-import { PINNED_PACKAGE } from "./frontend.js";
+import { pinnedOperationCall } from "./frontend.js";
 import type { IrExpression, IrFunction, IrLocal, IrProgram } from "./model.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
@@ -129,18 +129,12 @@ export function bakeCanvasReadbackCalls(
             if (!producer || !owner || context2d.kind !== "local")
                 return undefined;
             owners.set(owner, context2d.local);
-            const made: IrExpression = {
-                kind: "call",
-                node: expression.node,
-                type: expression.type,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#bakedCanvasPixels`,
-                    optional: false,
-                },
-                arguments: [],
-                optional: false,
-            };
+            const made = pinnedOperationCall(
+                expression.node,
+                expression.type,
+                "bakedCanvasPixels",
+                [],
+            );
             calls.set(made, bakeCanvasReadback(context, node, producer));
             return made;
         });

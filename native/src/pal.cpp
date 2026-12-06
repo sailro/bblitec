@@ -274,8 +274,6 @@ void run_interval_callbacks(Engine& engine) {
 
 namespace bbl::pal {
 
-std::string environment_variable(const char* name);
-
 // Every scene reaches the engine through here, so this is where the
 // executable reports which sources it was built from. bblitec sets
 // BBLITE_BUILD_STAMP_OUT before a measured run and refuses the result
@@ -366,8 +364,6 @@ std::string executable_directory() {
     return std::filesystem::path(base_path).lexically_normal().string();
 #endif
 }
-
-std::string environment_variable(const char* name) { return read_environment_variable(name); }
 
 double monotonic_milliseconds() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();

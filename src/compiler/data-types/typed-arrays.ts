@@ -131,6 +131,12 @@ export const BUFFER_VIEW_KINDS: ReadonlyMap<
     ["DataView", "dataview"],
 ]);
 
+/** The C++ element type of the typed array class `name` (`Float32Array`'s `float`); undefined for another. */
+export function typedArrayClassElementCpp(name: string): string | undefined {
+    const kind = TYPED_ARRAY_KINDS.get(name);
+    return kind && TYPED_ARRAYS[kind].elementCppType;
+}
+
 /** What a constant table of the kind stores for each element. */
 export function typedArrayElement(
     kind: TypedArrayKind,

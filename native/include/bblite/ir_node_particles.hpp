@@ -20,18 +20,6 @@ struct ProgramF32ArrayProvider {
     void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
 };
 
-/** A program's `Math.random` replacement, called with no argument: its result, ToNumber. */
-struct ProgramRandom {
-    Value function;
-    double operator()() const { return to_number(call(function, Value(), js::Array<Value>{})); }
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(function); }
-};
-
-/** `Math.random = fn` where a native set draws from it (`bbl::js::set_random_override`). */
-[[nodiscard]] inline js::Callback<double()> random_callback(Value function) {
-    return js::Callback<double()>(ProgramRandom{std::move(function)});
-}
-
 /** `withNodeParticleEmitterProvider`'s provider as the native set's callback. */
 [[nodiscard]] inline js::Callback<js::F32Array()> f32_array_callback(Value function) {
     return js::Callback<js::F32Array()>(ProgramF32ArrayProvider{std::move(function)});

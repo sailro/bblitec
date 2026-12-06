@@ -2,7 +2,6 @@ import { type ValueMetadataKey } from "./values/metadata.js";
 import type { Value } from "./values/model.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
-import type { EmissionMark } from "./lowering-services.js";
 import type { NativeExpression } from "./closure-captures.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
@@ -1848,8 +1847,7 @@ export type ValueKind =
     | "vat-clip-map"
     /**
      * An SSAO task's settings record as the IR holds it (`task.temporal`,
-     * the enablers'): a reference naming its task. The entry
-     * compiler holds these as `task-record` values.
+     * the enablers'): a reference naming its task.
      */
     | "ssao-temporal"
     | "ssao-half-resolution"
@@ -2726,11 +2724,6 @@ export interface ValueFields {
     recordSetters?: Readonly<Record<string, ts.SetAccessorDeclaration>>;
     /** Native map materialized for a runtime-valued record in one emitted scope. */
     runtimeRecordCpp?: string;
-    /**
-     * Where `runtimeRecordCpp` was declared (`emissionMark`): generated
-     * locals neither cross its emission scope nor outlive its block.
-     */
-    runtimeRecordMark?: EmissionMark;
     /** Heap container retained by an escaping compile-time record. */
     sharedRecordContainer?: true;
     /** Shared across compiler aliases of one native scene. */

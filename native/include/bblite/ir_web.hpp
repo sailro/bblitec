@@ -264,6 +264,26 @@ inline const Class abort_controller_class{"AbortController",
 }
 
 /**
+ * `new DataView(buffer, byteOffset, byteLength)` held natively: a view of the
+ * bytes, its offset and length each ToIndex; a RangeError past the buffer's end.
+ */
+[[nodiscard]] inline js::DataView native_data_view(const js::ArrayBuffer& bytes,
+                                                   double offset = 0.0,
+                                                   std::optional<double> length = std::nullopt) {
+    const auto start = js::to_index(offset);
+    if (!start || *start > bytes.byte_length())
+        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
+    std::size_t size = bytes.byte_length() - *start;
+    if (length) {
+        const auto view = js::to_index(*length);
+        if (!view || *view > size)
+            throw js::NamedError("RangeError", "Invalid DataView length");
+        size = *view;
+    }
+    return js::DataView(bytes, *start, size);
+}
+
+/**
  * `new DataView(buffer, byteOffset, byteLength)`: a view of an ArrayBuffer
  * object, its offset and length each ToIndex; a TypeError for another
  * value, a RangeError past the buffer's end.
@@ -274,18 +294,13 @@ inline const Class abort_controller_class{"AbortController",
     if (!bytes)
         throw js::NamedError("TypeError",
                              "First argument to DataView constructor must be an ArrayBuffer");
-    const auto start = js::to_index(to_number(offset));
-    if (!start || *start > bytes->byte_length())
-        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
-    std::size_t size = bytes->byte_length() - *start;
-    if (!length.is<Undefined>()) {
-        const auto view = js::to_index(to_number(length));
-        if (!view || *view > size)
-            throw js::NamedError("RangeError", "Invalid DataView length");
-        size = *view;
-    }
     return detail::make_builtin(
-        data_view_class, HostObject(DataViewState{js::DataView(*bytes, *start, size), buffer}));
+        data_view_class,
+        HostObject(DataViewState{native_data_view(*bytes, to_number(offset),
+                                                  length.is<Undefined>()
+                                                      ? std::nullopt
+                                                      : std::optional<double>(to_number(length))),
+                                 buffer}));
 }
 
 /**
@@ -334,42 +349,13 @@ template <DataViewLane Lane>
 }
 
 /**
- * `new DataView(buffer, byteOffset, byteLength)` held natively: a view of the
- * bytes, its offset and length each ToIndex; a RangeError past the buffer's end.
- */
-[[nodiscard]] inline js::DataView native_data_view(const js::ArrayBuffer& bytes,
-                                                   double offset = 0.0,
-                                                   std::optional<double> length = std::nullopt) {
-    const auto start = js::to_index(offset);
-    if (!start || *start > bytes.byte_length())
-        throw js::NamedError("RangeError", "Start offset is outside the bounds of the buffer");
-    std::size_t size = bytes.byte_length() - *start;
-    if (length) {
-        const auto view = js::to_index(*length);
-        if (!view || *view > size)
-            throw js::NamedError("RangeError", "Invalid DataView length");
-        size = *view;
-    }
-    return js::DataView(bytes, *start, size);
-}
-
-/**
  * `new TextDecoder(label, { fatal, ignoreBOM })`: a UTF-8 decoder, the only
  * encoding the native one decodes; a RangeError for another label.
  */
 [[nodiscard]] inline Value make_text_decoder(const Value& label, const Value& options) {
-    if (!label.is<Undefined>()) {
-        std::string name = to_string(label);
-        const auto first = name.find_first_not_of(" \t\n\f\r");
-        const auto last = name.find_last_not_of(" \t\n\f\r");
-        name = first == std::string::npos ? std::string() : name.substr(first, last - first + 1);
-        for (auto& character : name)
-            if (character >= 'A' && character <= 'Z')
-                character = static_cast<char>(character - 'A' + 'a');
-        if (name != "utf-8" && name != "utf8" && name != "unicode-1-1-utf-8")
-            throw js::NamedError("RangeError", "The encoding label provided ('" + to_string(label) +
-                                                   "') is invalid.");
-    }
+    if (!label.is<Undefined>() && !js::is_utf8_label(to_string(label)))
+        throw js::NamedError("RangeError", "The encoding label provided ('" + to_string(label) +
+                                               "') is invalid.");
     bool fatal = false;
     bool ignore_bom = false;
     if (!is_nullish(options)) {

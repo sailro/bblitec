@@ -181,8 +181,7 @@ export function requireParticleBakeWritable(
 
 /**
  * A frozen system's native reads after the bake: its live count or
- * capacity, and one column's element (absent past the column). The entry
- * compiler and the IR's engine reach spell them here.
+ * capacity, and one column's element (absent past the column).
  */
 export const FROZEN_PARTICLE_READS = {
     countCpp: (field: "alive" | "capacity", owner: BufferIdentity): string =>

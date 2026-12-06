@@ -22,6 +22,7 @@ import {
 } from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
 import { sameSource } from "../compiler/syntax.js";
+import { CUBE_FACE_SUFFIXES } from "../cube-face-suffixes.js";
 
 /** The DDS background composite, reached without the `.env` loader. */
 const DDS_BACKGROUND_MODULE = "src/material/pbr/background-dds-environment.ts";
@@ -80,17 +81,16 @@ export class EnvironmentLowerer {
         const cubeModulePath = "src/texture/cube-texture.ts";
         const { declaration: loadCubeTexture } =
             this.context.functionDeclaration(cubeModulePath, "loadCubeTexture");
-        const faceSuffixes = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"];
         if (
             !this.context.hasNode(
                 loadCubeTexture,
                 (node) =>
                     ts.isArrayLiteralExpression(node) &&
-                    node.elements.length === faceSuffixes.length &&
+                    node.elements.length === CUBE_FACE_SUFFIXES.length &&
                     node.elements.every(
                         (element, index) =>
                             ts.isStringLiteral(element) &&
-                            element.text === faceSuffixes[index],
+                            element.text === CUBE_FACE_SUFFIXES[index],
                     ),
             )
         ) {

@@ -1,4 +1,7 @@
-/** The Encoding Standard's labels of UTF-8, the one encoding lowered. */
+/**
+ * The Encoding Standard's labels of UTF-8, the one encoding lowered, as the
+ * native decoder admits them (`bbl::js::is_utf8_label`).
+ */
 const UTF8_LABELS: ReadonlySet<string> = new Set([
     "unicode-1-1-utf-8",
     "unicode11utf8",

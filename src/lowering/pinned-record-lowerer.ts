@@ -8439,8 +8439,8 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
 
     /**
      * The operands a form must evaluate ahead of itself, by index, or none.
-     * Which operands another one's evaluation could overtake is the entry
-     * compiler's own analysis (`EvaluationOrder.operandsToPin`, over the
+     * Which operands another one's evaluation could overtake is
+     * `EvaluationOrder.operandsToPin`'s analysis (over the
      * pinned bodies the operands call); only where the temporaries go is
      * this lowering's. In an unordered form, every operand a later one
      * conflicts with; in any form, an awaited operand (a lambda cannot hold

@@ -6,15 +6,12 @@ import { compileIrSource, IrRefusals } from "../src/ir/compile.js";
 import { RefusalInventory } from "../src/ir/inventory.js";
 import { IrRefusal } from "../src/ir/refusal.js";
 import {
+    buildIrNative,
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
-    runNativeFixtureCompiler,
 } from "./native-fixture.js";
-import {
-    DEFAULT_UPSTREAM_EMIT_OPTIONS,
-    emitUpstreamGenerated,
-} from "../src/upstream-lower.js";
+import { engineProgram } from "./ir-fixture.js";
 
 const native = optionalNativeFixtureTools(false);
 
@@ -55,40 +52,11 @@ console.log(start >= 0, end >= start, sum);
 
 test("performance.now reads the platform clock in an engine program", () => {
     const { cpp } = compileIrSource(
-        `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    console.log(performance.now() >= 0);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+        engineProgram("    console.log(performance.now() >= 0);"),
         { fileName: "performance-now-engine.ts" },
     );
     assert.match(cpp, /bbl::pal::performance_milliseconds\(\) >= 0/);
 });
-
-/** An engine program whose `main` runs `body` once its scene exists. */
-function engineProgram(body: string): string {
-    return `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-${body}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
-}
 
 test("creates, appends, writes attributes and class lists through the UI operations", () => {
     const { cpp, manifest } = compileIrSource(
@@ -433,23 +401,12 @@ test("calls a keyboard or touch listener reading its event with its record, and 
         touch.cpp,
         /bbl::ir::event_reading_listener<bbl::PlatformTouchEvent>\(listener, \[\]\(const bbl::PlatformTouchEvent& event\) \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"touches", "shiftKey"\}\); return bbl::ir::make_object\(shape, \{\[&\]\(\) \{ static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal\(\{"identifier", "clientX", "clientY", "pageX", "pageY", "screenX", "screenY", "force"\}\); bbl::js::Array<bbl::ir::Value> touches; for \(const auto& touch : bbl::dom_touch_list\(event, bbl::DomTouchListKind::Touches\)\) /,
     );
-    if (native) {
-        const output = resolve("artifacts/ir-browser-native/touch-reading");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            touch.manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, touch.cpp);
-        runNativeFixtureCompiler(native, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-browser-native/touch-reading",
+        touch.cpp,
+        touch.manifest.features,
+    );
     // A listener a field holds, each class's own: every store of the field
     // on its class one closure, removed as itself.
     const held = compileIrSource(

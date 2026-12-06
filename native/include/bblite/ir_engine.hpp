@@ -26,9 +26,8 @@
 
 namespace bbl {
 /**
- * `addToScene(scene, camera)`: nothing, as the entry compiler spells it
- * (`compileSceneIntrinsic`); a camera's handle reaches the scene's own
- * `camera` store, not its node list.
+ * `addToScene(scene, camera)`: nothing; a camera's handle reaches the
+ * scene's own `camera` store, not its node list.
  */
 inline void add_to_scene(Scene&, CameraHandle) {}
 } // namespace bbl
@@ -76,8 +75,7 @@ data_sprite_atlases() {
  * A SpriteAtlas value as the engine's atlas: the one it boxes, or, for one
  * the program built as data (the pin's plain `{ texture, textureSizePx,
  * frames, premultipliedAlpha }`), an atlas made once per object of its
- * texture's texels and its frames, as the entry compiler's
- * `compileSpriteAtlasRecord` makes it at the record.
+ * texture's texels and its frames.
  */
 [[nodiscard]] inline SpriteAtlasHandle sprite_atlas_of(Engine& engine, const Value& value) {
     const auto* object = value.get_if<ObjectRef>();
@@ -208,23 +206,22 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
 /** The sprite render target a texture holds (`sprite_render_texture`); a TypeError for another. */
 [[nodiscard]] inline SpriteRenderTextureHandle
 sprite_render_texture_of(const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    if (!file || !file->data.sprite_render_source)
+    const auto* target = stored_sprite_render_texture(texture);
+    if (!target)
         throw js::NamedError(
             "TypeError",
             "setSpriteRendererTarget requires a createRenderTexture2D texture or null.");
-    return *file->data.sprite_render_source;
+    return *target;
 }
 
 /**
  * `texture.texture.destroy()`: a sprite render target's texture disposed;
  * a file or pixels texture is an immutable engine asset, which nothing
- * disposes, as the entry compiler takes it.
+ * disposes.
  */
 inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    if (file && file->data.sprite_render_source)
-        dispose_sprite_render_texture(engine, *file->data.sprite_render_source);
+    if (const auto* target = stored_sprite_render_texture(texture))
+        dispose_sprite_render_texture(engine, *target);
 }
 
 /**
@@ -240,12 +237,8 @@ inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
     };
     const auto points = [&](const Value& value) {
         std::vector<Vec3> out;
-        for (const Value& point : list(value)) {
-            PropertyCache x, y, z;
-            out.push_back(Vec3{static_cast<float>(to_number(get(point, "x", x))),
-                               static_cast<float>(to_number(get(point, "y", y))),
-                               static_cast<float>(to_number(get(point, "z", z)))});
-        }
+        for (const Value& point : list(value))
+            out.push_back(vec3_point<Vec3>(point));
         return out;
     };
     std::vector<std::vector<Vec3>> rows;
@@ -645,18 +638,32 @@ inline void add_material_plugin_bound_textures(Engine& engine, MaterialHandle ma
     }
 }
 
-/** A material plugin's `writeUbo`, called at each upload of its material's block. */
+/**
+ * A material plugin's `writeUbo`, called at each upload of its material's
+ * block with the map of its layout's offsets: one map while the layout keeps
+ * its native offsets.
+ */
 struct PluginUniformWriter {
+    explicit PluginUniformWriter(Value writer) : plugin(std::move(writer)) {}
     Value plugin;
+    mutable Value offsets_map;
+    /** The native offsets `offsets_map` was made from, held so its identity stays its own. */
+    mutable std::optional<js::Map<std::string, double>> offsets_made_from;
+    mutable MethodCache method;
     void operator()(js::F32Array data, js::Map<std::string, double> offsets) const {
-        const Value map = make_map();
-        for (const auto& [name, offset] : offsets)
-            static_cast<void>(map_set(map, Value(name), Value(offset)));
-        MethodCache method;
+        if (!offsets_made_from || offsets_made_from->identity() != offsets.identity()) {
+            offsets_made_from = offsets;
+            offsets_map = make_map();
+            for (const auto& [name, offset] : offsets)
+                static_cast<void>(map_set(offsets_map, Value(name), Value(offset)));
+        }
         static_cast<void>(call_method(plugin, "writeUbo", method,
-                                      Array<Value>{typed_value(std::move(data)), map}));
+                                      Array<Value>{typed_value(std::move(data)), offsets_map}));
     }
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(plugin); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        visitor(plugin);
+        visitor(offsets_map);
+    }
 };
 
 /** A material plugin's uniform writer added to `material` (`add_material_plugin_uniform_writer`). */

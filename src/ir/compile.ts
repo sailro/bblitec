@@ -157,8 +157,8 @@ export interface IrCompilation {
 /**
  * Lowers an entry through the IR pipeline up to spelling: the checked
  * program to IR, what generation knows of the browser host and the
- * engine folded in, the engine reach recorded through the entry
- * compiler's owners, storage decided for the whole program.
+ * engine folded in, the engine reach recorded, storage decided for the
+ * whole program.
  */
 export function lowerIrSource(
     source: string,
@@ -168,6 +168,21 @@ export function lowerIrSource(
 }
 
 /** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
+/** The entry's program lowered to IR by the frontend. */
+function frontendProgram(
+    compiler: CompilerProgram,
+    options: CompileOptions,
+): IrProgram {
+    return lowerProgram(
+        compiler.program,
+        compiler.checker,
+        compiler.sourceFile,
+        options.hostPage?.hostUi,
+        compiler.startupFiles,
+        pageLoaderOf(compiler, options),
+    );
+}
+
 function lowerIrProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
@@ -176,14 +191,7 @@ function lowerIrProgram(
     return withRuntimeLocation((runtimeLocation) =>
         lowerIr(
             compiler,
-            lowerProgram(
-                compiler.program,
-                compiler.checker,
-                compiler.sourceFile,
-                options.hostPage?.hostUi,
-                compiler.startupFiles,
-                pageLoaderOf(compiler, options),
-            ),
+            frontendProgram(compiler, options),
             options,
             runtimeLocation,
             workers,
@@ -364,10 +372,10 @@ export class IrRefusals extends Error {
 }
 
 /**
- * Compiles an entry through the IR pipeline: the compile result the entry
- * compiler's writers write (`main.cpp`, `manifest.json`, the generated
- * tree), its C++ spelled from the IR. An engine program runs in the entry
- * compiler's frame: the includes its reached features select, the scene
+ * Compiles an entry through the IR pipeline: the compile result its
+ * writers write (`main.cpp`, `manifest.json`, the generated tree), its C++
+ * spelled from the IR. An engine program runs in the native frame: the
+ * includes its reached features select, the scene
  * registration wrapper and its `main()`, in the window its options open.
  *
  * The first refusal throws. In `collect` mode (`collectRefusals`), every
@@ -424,14 +432,7 @@ function compileIrProgram(
     const reached: { ir?: IrProgram } = {};
     const collected = withRuntimeLocation((runtimeLocation) =>
         collectRefusals(() => {
-            reached.ir = lowerProgram(
-                compiler.program,
-                compiler.checker,
-                compiler.sourceFile,
-                options.hostPage?.hostUi,
-                compiler.startupFiles,
-                pageLoaderOf(compiler, options),
-            );
+            reached.ir = frontendProgram(compiler, options);
             return compileLowered(
                 lowerIr(
                     compiler,
@@ -622,14 +623,15 @@ function loweredOf(
         : undefined;
 }
 
-/** Whether a program calls the engine operation `name` anywhere. */
-function callsEngineOperation(program: IrProgram, name: string): boolean {
-    let calls = false;
+/** The engine operations a program calls anywhere. */
+function calledEngineOperations(program: IrProgram): Set<string> {
+    const called = new Set<string>();
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (engineCallName(expression) === name) calls = true;
+            const name = engineCallName(expression);
+            if (name !== undefined) called.add(name);
         });
-    return calls;
+    return called;
 }
 
 /** What emission takes of an engine program: its facts, its window, the frame its features select. */
@@ -704,6 +706,7 @@ function engineProgram(
             // Read once emission spelled the program: a worker
             // application's declarations name the workers it constructs.
             get head() {
+                const called = calledEngineOperations(lowered.ir);
                 return [
                     renderMainIncludes({
                         ...includes,
@@ -747,37 +750,25 @@ function engineProgram(
                         : []),
                     // The timing snapshot as the program's object
                     // (`bbl::ir::render_task_gpu_timings`).
-                    ...(callsEngineOperation(
-                        lowered.ir,
-                        "getRenderTaskGpuTimings",
-                    )
+                    ...(called.has("getRenderTaskGpuTimings")
                         ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
                         : []),
                     // Prepared VAT payloads the program builds (`bbl::ir::vat_bakes`).
-                    ...(callsEngineOperation(lowered.ir, "createVatBakeResults")
+                    ...(called.has("createVatBakeResults")
                         ? ["#include <bblite/ir_vat.hpp>"]
                         : []),
                     // A native node-particle set's provider callback
                     // (`bbl::ir::f32_array_callback`).
-                    ...(callsEngineOperation(
-                        lowered.ir,
-                        "withNodeParticleEmitterProvider",
-                    )
+                    ...(called.has("withNodeParticleEmitterProvider")
                         ? ["#include <bblite/ir_node_particles.hpp>"]
                         : []),
                     // A compute storage texture's native creation.
-                    ...(callsEngineOperation(
-                        lowered.ir,
-                        "createComputeStorageTexture",
-                    )
+                    ...(called.has("createComputeStorageTexture")
                         ? ["#include <bblite/ir_compute.hpp>"]
                         : []),
                     // The frame-graph contexts the engine holds
                     // (`bbl::ir::held_frame_graph_context`).
-                    ...(callsEngineOperation(
-                        lowered.ir,
-                        "createFrameGraphContext",
-                    )
+                    ...(called.has("createFrameGraphContext")
                         ? ["#include <bblite/ir_frame_graph_context.hpp>"]
                         : []),
                 ].join("\n");

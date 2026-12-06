@@ -103,7 +103,10 @@ import {
     resolvedSymbol,
     valueSymbolOf,
     isBabylonModule,
+    aliasTarget,
 } from "../compiler/symbols.js";
+import { syntaxKindName } from "../source-location.js";
+import type { Mutable } from "../compiler/writable.js";
 import {
     bindingNameIdentifiers,
     classBaseExpression,
@@ -200,8 +203,6 @@ export function lowerProgram(
     return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
 }
 
-type Mutable<T> = { -readonly [K in keyof T]: T[K] };
-
 type FunctionLike =
     | ts.FunctionDeclaration
     | ts.FunctionExpression
@@ -282,6 +283,32 @@ const RECEIVERLESS_LIBRARY_FUNCTIONS: ReadonlySet<string> = new Set(["fetch"]);
 /** The pinned package, as engine intrinsics name it (`babylon-lite#createEngine`). */
 export const PINNED_PACKAGE = "babylon-lite";
 
+/** The callee of the pinned engine operation `name` (`engineCallName` reads it back). */
+export function pinnedOperationCallee(name: string): IrCallee {
+    return {
+        kind: "intrinsic",
+        name: `${PINNED_PACKAGE}#${name}`,
+        optional: false,
+    };
+}
+
+/** A call of the pinned engine operation `name` at `node`, of `args` none spread. */
+export function pinnedOperationCall(
+    node: ts.Node,
+    type: ts.Type,
+    name: string,
+    args: readonly IrExpression[],
+): IrExpression & { kind: "call" } {
+    return {
+        kind: "call",
+        node,
+        type,
+        callee: pinnedOperationCallee(name),
+        arguments: args.map((value) => ({ value, spread: false })),
+        optional: false,
+    };
+}
+
 /** The library's global numbers (`NaN`, `Infinity`), read as constants. */
 const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
     ["NaN", NaN],
@@ -312,19 +339,6 @@ const EVENT_TARGET_METHODS: ReadonlySet<string> = new Set([
     "removeEventListener",
     "dispatchEvent",
 ]);
-
-/** Each syntax kind's own name, for the refusal of a construct the frontend has no rule for. */
-const SYNTAX_KIND_NAMES: ReadonlyMap<number, string> = (() => {
-    const names = new Map<number, string>();
-    for (const [name, value] of Object.entries(ts.SyntaxKind))
-        if (
-            typeof value === "number" &&
-            !/^(First|Last)/.test(name) &&
-            !names.has(value)
-        )
-            names.set(value, name);
-    return names;
-})();
 
 class Frontend {
     private readonly functions: IrFunction[] = [];
@@ -561,11 +575,10 @@ class Frontend {
                 for (const exported of this.checker.getExportsOfModule(
                     declaredSymbol(this.checker, specifier)!,
                 )) {
-                    const target =
-                        exported.flags & ts.SymbolFlags.Alias
-                            ? this.checker.getAliasedSymbol(exported)
-                            : exported;
-                    const declaration = target.valueDeclaration;
+                    const declaration = aliasTarget(
+                        this.checker,
+                        exported,
+                    ).valueDeclaration;
                     if (declaration && ts.isFunctionDeclaration(declaration))
                         this.functionValues.add(declaration);
                 }
@@ -658,10 +671,7 @@ class Frontend {
             if (!names.has((element.propertyName ?? element.name).text))
                 return [];
             const symbol = this.checker.getSymbolAtLocation(element.name);
-            const target =
-                symbol && symbol.flags & ts.SymbolFlags.Alias
-                    ? this.checker.getAliasedSymbol(symbol)
-                    : symbol;
+            const target = symbol && aliasTarget(this.checker, symbol);
             const file = target?.declarations?.[0]?.getSourceFile();
             return file && loweredSourceFile(file) ? [file] : [];
         });
@@ -706,10 +716,7 @@ class Frontend {
         const fields: IrField[] = [];
         const values: IrExpression[] = [];
         for (const exported of this.checker.getExportsOfModule(symbol)) {
-            const target =
-                exported.flags & ts.SymbolFlags.Alias
-                    ? this.checker.getAliasedSymbol(exported)
-                    : exported;
+            const target = aliasTarget(this.checker, exported);
             if (!(target.flags & ts.SymbolFlags.Value)) continue;
             const name =
                 target.valueDeclaration &&
@@ -3464,11 +3471,7 @@ class Frontend {
             this.fail(node, "a push to a scene's lights whose length is read");
         return this.at(node, {
             kind: "call",
-            callee: {
-                kind: "intrinsic",
-                name: `${PINNED_PACKAGE}#addToScene`,
-                optional: false,
-            },
+            callee: pinnedOperationCallee("addToScene"),
             arguments: this.arguments([lights.expression, ...node.arguments]),
             optional: false,
         });
@@ -3956,5 +3959,5 @@ function pinnedApiName(symbol: ts.Symbol): string | undefined {
 }
 
 function syntaxName(node: ts.Node): string {
-    return `syntax ${SYNTAX_KIND_NAMES.get(node.kind) ?? node.kind}`;
+    return `syntax ${syntaxKindName(node.kind)}`;
 }

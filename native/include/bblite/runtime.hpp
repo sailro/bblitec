@@ -2732,6 +2732,13 @@ using StoredTexture = std::variant<FileTexture, PixelsTexture>;
     return file && file->data.solid_source ? &*file->data.solid_source : nullptr;
 }
 
+/** A sprite renderer's target in plain data (`bbl::ir::sprite_render_texture`): its handle, or nullptr. */
+[[nodiscard]] inline const SpriteRenderTextureHandle*
+stored_sprite_render_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file && file->data.sprite_render_source ? &*file->data.sprite_render_source : nullptr;
+}
+
 /** The texture record a texture of either storage binds as. */
 inline TextureData stored_texture_data(const StoredTexture& texture) {
     return std::visit(

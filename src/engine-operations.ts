@@ -4,9 +4,7 @@
  * (`src/ir/emit-engine.ts`). An operation states the native call over its
  * arguments' spellings, each argument's native form, and what generation
  * knows of it (whether the runtime completes it before returning, which
- * arguments are the canvas the PAL surface replaces). Families move here
- * as the IR pipeline reaches them; an API without an entry is the entry
- * compiler's alone.
+ * arguments are the canvas the PAL surface replaces).
  */
 import {
     engineObjectCppType,
@@ -521,8 +519,6 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
         options.names ?? options.fail(PHYSICS_CONSTRAINT_REFUSALS.options);
     if (names.some((name) => !PHYSICS_CONSTRAINT_OPTIONS.includes(name)))
         options.fail(PHYSICS_CONSTRAINT_REFUSALS.options);
-    const number = (field: SpelledField, name: string): string =>
-        field.number?.() ?? field.fail(`${name} is a number here.`);
     const fields: string[] = [];
     for (const [name, native] of PHYSICS_CONSTRAINT_VECTORS) {
         const vector = options.field?.(name);
@@ -534,13 +530,11 @@ function physicsConstraintOptionsFromBag(options: SpelledField): string {
     const maximum = options.field?.("maxDistance");
     if (maximum)
         fields.push(
-            `.max_distance = ${nullablePhysicsLaneCpp("number", maximum.isNull ? undefined : number(maximum, "maxDistance"))}`,
+            `.max_distance = ${nullablePhysicsLaneCpp("number", maximum.isNull ? undefined : spelledNumber(maximum, "maxDistance"))}`,
         );
     const collision = options.field?.("collision");
     if (collision)
-        fields.push(
-            `.collision = ${collision.boolean?.() ?? collision.fail("collision is a boolean here.")}`,
-        );
+        fields.push(`.collision = ${spelledBoolean(collision, "collision")}`);
     return fields.join(", ");
 }
 
@@ -1692,8 +1686,8 @@ export type EngineOptionForm =
     "number" | "float" | "double" | "count" | "float2" | "color3";
 
 /**
- * A builder's options: the names a call may pass, in the order the entry
- * compiler compiles them, each one's native form, and the native struct's
+ * A builder's options: the names a call may pass, in the order they are
+ * spelled, each one's native form, and the native struct's
  * fields from the supplied options' spellings and the pinned defaults.
  * Every reader of a builder's options (validation, the CSG source, the
  * IR) reads this one list, so an option none ignores reaches the geometry.
@@ -2784,9 +2778,23 @@ export const SPRITE_RENDERER_DEPTH_REFUSAL =
 const SPRITE_ANIMATION_MANAGER_OPTIONS_REFUSAL =
     "createSpriteAnimationManager's options are unreached: fixedDeltaMs overrides the caller's own step, and onUpdate is a per-tick callback of the autonomous loop this port does not run.";
 
+/** A record of `keys` holding `values` (C++), its shape made once at its site. */
+function siteRecordCpp(
+    keys: readonly string[],
+    values: readonly string[],
+): string {
+    return `bbl::ir::make_object([]() -> const bbl::ir::Shape& { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}); return shape; }(), {${values.join(", ")}})`;
+}
+
 /** The pin's `Sprite2DHandle` (`sprite-2d-handle.ts`): a plain record of the sprite's layer and its stable id, which survives the layer's swap-remove. */
 function sprite2DHandleRecordCpp(layer: string, id: string): string {
-    return `bbl::ir::make_object(bbl::ir::Shape::literal({"layer", "id"}), {bbl::ir::box_engine<bbl::Sprite2DLayerHandle>(${layer}), bbl::ir::Value(${id})})`;
+    return siteRecordCpp(
+        ["layer", "id"],
+        [
+            `bbl::ir::box_engine<bbl::Sprite2DLayerHandle>(${layer})`,
+            `bbl::ir::Value(${id})`,
+        ],
+    );
 }
 
 /** An operation on a `Sprite2DHandle` record (`handle`, a `bbl::ir::Value`): `body` over its layer and its id, read once. */
@@ -2794,7 +2802,7 @@ function sprite2DHandleCpp(
     handle: string,
     body: (layer: string, id: string) => string,
 ): string {
-    return `[&](const bbl::ir::Value& handle) { bbl::ir::PropertyCache layer_cache, id_cache; const auto layer = bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>(bbl::ir::get(handle, "layer", layer_cache), "a sprite layer"); const auto id = static_cast<std::uint32_t>(bbl::ir::to_number(bbl::ir::get(handle, "id", id_cache))); return ${body("layer", "id")}; }(${handle})`;
+    return `[&](const bbl::ir::Value& handle) { static bbl::ir::PropertyCache layer_cache, id_cache; const auto layer = bbl::ir::unbox_engine<bbl::Sprite2DLayerHandle>(bbl::ir::get(handle, "layer", layer_cache), "a sprite layer"); const auto id = static_cast<std::uint32_t>(bbl::ir::to_number(bbl::ir::get(handle, "id", id_cache))); return ${body("layer", "id")}; }(${handle})`;
 }
 
 /** A compute resource's options, `{ label }`: its label as the native optional string. */
@@ -3857,8 +3865,7 @@ function spelledBoolean(field: SpelledField, what: string): string {
 
 /** A literal list of numeric lanes, as the native uniform writers read one. */
 /**
- * A colour's three lanes the run gives, each a float, as the entry
- * compiler's `compileColor3` spells them: an array literal's elements,
+ * A colour's three lanes the run gives, each a float: an array literal's elements,
  * each converted from the form it is held in, or a value's own three
  * number lanes; `fail` for another.
  */
@@ -5940,7 +5947,7 @@ function optionalPhysicsPointCpp(point: SpelledField): string {
             .join(", ")}}}`;
     const boxed =
         point.boxed?.() ?? point.fail("A point is held as a value here.");
-    return `[](const bbl::ir::Value& point) -> std::optional<bbl::Vec3d> { if (bbl::ir::is_nullish(point)) return std::nullopt; bbl::ir::PropertyCache x, y, z; return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(point, "x", x)), bbl::ir::to_number(bbl::ir::get(point, "y", y)), bbl::ir::to_number(bbl::ir::get(point, "z", z))}; }(${boxed})`;
+    return `[](const bbl::ir::Value& point) -> std::optional<bbl::Vec3d> { if (bbl::ir::is_nullish(point)) return std::nullopt; static bbl::ir::PropertyCache x, y, z; return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(point, "x", x)), bbl::ir::to_number(bbl::ir::get(point, "y", y)), bbl::ir::to_number(bbl::ir::get(point, "z", z))}; }(${boxed})`;
 }
 
 /**
@@ -5976,7 +5983,7 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
         `[](const bbl::ir::Value& props) -> std::optional<bbl::ParallaxOcclusionProps> { ` +
         "if (bbl::ir::is_nullish(props)) return std::nullopt; " +
         "const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(props, key, cache); }; " +
-        "const auto number = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<double>{} : std::optional<double>{bbl::ir::to_number(value)}; }; " +
+        "const auto number = [&](const char* key) { return bbl::ir::nullish_number(member(key)); }; " +
         "const auto text = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<std::string>{} : std::optional<std::string>{bbl::ir::to_string(value)}; }; " +
         `return std::optional<bbl::ParallaxOcclusionProps>{bbl::ParallaxOcclusionProps{.height_texture = bbl::stored_texture_data(bbl::ir::unbox_engine<bbl::StoredTexture>(member("heightTexture"), "a texture")), ${members.join(", ")}}}; }(${boxed})`
     );
@@ -6267,14 +6274,27 @@ export function nullablePhysicsFieldCpp(
 
 /** A physics vector, `bbl::Vec3d`: an object literal's lanes, else those of an object the run holds. */
 function physicsVectorCpp(field: SpelledField, what: string): string {
-    const components = ["x", "y", "z"].map((lane) => field.field?.(lane));
+    return namedLanesCpp(field, ["x", "y", "z"], "bbl::Vec3d", what);
+}
+
+/**
+ * An object's number lanes `names` as `type` (`bbl::Vec3d{x, y, z}`): an
+ * object literal's fields, else those of an object the run holds.
+ */
+function namedLanesCpp(
+    field: SpelledField,
+    names: readonly string[],
+    type: string,
+    what: string,
+): string {
+    const components = names.map((lane) => field.field?.(lane));
     const lanes = components.every((component) => component !== undefined)
         ? components.map((component, index) =>
-              spelledNumber(component, `${what}.${"xyz"[index]!}`),
+              spelledNumber(component, `${what}.${names[index]!}`),
           )
-        : (field.numberFields?.(["x", "y", "z"]) ??
-          field.fail(`${what} is an { x, y, z } object here.`));
-    return `bbl::Vec3d{${lanes.join(", ")}}`;
+        : (field.numberFields?.(names) ??
+          field.fail(`${what} is an { ${names.join(", ")} } object here.`));
+    return `${type}{${lanes.join(", ")}}`;
 }
 
 /** A physics rotation's quaternion lanes (`{ x, y, z, w }`), as `bbl::Vec4d`. */
@@ -6282,14 +6302,7 @@ const QUATERNION_LANES = ["x", "y", "z", "w"] as const;
 
 /** A physics rotation, `bbl::Vec4d`: an object literal's lanes, else those of an object the run holds. */
 function physicsQuaternionCpp(field: SpelledField, what: string): string {
-    const components = QUATERNION_LANES.map((lane) => field.field?.(lane));
-    const lanes = components.every((component) => component !== undefined)
-        ? components.map((component, index) =>
-              spelledNumber(component, `${what}.${QUATERNION_LANES[index]!}`),
-          )
-        : (field.numberFields?.(QUATERNION_LANES) ??
-          field.fail(`${what} is an { x, y, z, w } object here.`));
-    return `bbl::Vec4d{${lanes.join(", ")}}`;
+    return namedLanesCpp(field, QUATERNION_LANES, "bbl::Vec4d", what);
 }
 
 /** An optional physics rotation (`physicsQuaternionCpp`), `bbl::js::Nullable<bbl::Vec4d>`: absent where it is nullish. */
@@ -6466,14 +6479,12 @@ function physicsInfoValueCpp(
     fields: readonly PhysicsInfoField[],
     info: string,
 ): string {
-    const object = (keys: readonly string[], values: readonly string[]) =>
-        `bbl::ir::make_object(bbl::ir::Shape::literal({${keys.map((key) => `"${key}"`).join(", ")}}), {${values.join(", ")}})`;
-    return object(
+    return siteRecordCpp(
         fields.map(([name]) => name),
         fields.map(([, kind, member]) => {
             const field = member(info);
             return kind === "vec3"
-                ? object(
+                ? siteRecordCpp(
                       ["x", "y", "z"],
                       ["x", "y", "z"].map(
                           (lane) => `bbl::ir::box(${field}.${lane})`,

@@ -66,6 +66,12 @@ import {
 } from "../compiler/canvas.js";
 import { foldMathCall } from "../compiler/math-intrinsics.js";
 import {
+    foldNumberFormat,
+    numberFormatOf,
+} from "../compiler/number-intrinsics.js";
+import { isSampleCount } from "../compiler/option-helpers.js";
+import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
+import {
     admitsUndefined,
     holdsOnly,
     presentMembers,
@@ -79,7 +85,11 @@ import {
     type PrimaryCanvasContext,
 } from "../compiler/browser-erasure.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
-import { PINNED_PACKAGE } from "./frontend.js";
+import {
+    PINNED_PACKAGE,
+    pinnedOperationCall,
+    pinnedOperationCallee,
+} from "./frontend.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
 import type {
     IrArgument,
@@ -93,7 +103,13 @@ import type {
     IrProgram,
     IrStatement,
 } from "./model.js";
-import { rewriteFunction, rewriter, walkFunction, walker } from "./walk.js";
+import {
+    rewriteFunction,
+    rewriter,
+    someExpression,
+    walkFunction,
+    walker,
+} from "./walk.js";
 import { engineHandleKind } from "./storage.js";
 import { pinnedResourceValueKind } from "../compiler/data-types/pinned-handles.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
@@ -259,22 +275,16 @@ export function isWindowNavigation(
 
 /** Whether the program navigates the window (`isWindowNavigation`). */
 function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
-    let navigates = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (isWindowNavigation(expression, checker)) navigates = true;
-        });
-    return navigates;
+    return someExpression(program, (expression) =>
+        isWindowNavigation(expression, checker),
+    );
 }
 
 function holdsDocumentElement(program: IrProgram): boolean {
-    let holds = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            const symbol = expression.type.getSymbol();
-            if (symbol && isUiElementHandleType(symbol)) holds = true;
-        });
-    return holds;
+    return someExpression(program, (expression) => {
+        const symbol = expression.type.getSymbol();
+        return symbol !== undefined && isUiElementHandleType(symbol);
+    });
 }
 
 export function engineStage(
@@ -302,13 +312,12 @@ export function engineStage(
     // A page running startup scripts is a window application: its scripts
     // and its entry share the window realm's loop, where its awaits wait.
     const pageRealm = program.startup.length > 0;
-    let engine = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (engineCallName(expression) !== undefined) engine = true;
-        });
-    // A page without an engine runs on the window's document: as the entry
-    // compiler's, a program holding one of its elements is a realm program.
+    const engine = someExpression(
+        program,
+        (expression) => engineCallName(expression) !== undefined,
+    );
+    // A page without an engine runs on the window's document: a program
+    // holding one of its elements is a realm program.
     // What generation reads of its locals (a created element's tag, a
     // style sheet's text) is their initializers, and of its parameters
     // what each call site passes.
@@ -370,40 +379,33 @@ export function engineStage(
     // Once the folds and the settled awaits took theirs.
     if (spillLeadingAwaits(program)) recordLocalInitializers(program);
     // A settled frame yield's promise is gone: its executor's functions too.
-    for (const node of [...helpers, ...topLevel, ...(wrapper?.settled ?? [])]) {
+    const settledAwaits = [
+        ...helpers,
+        ...topLevel,
+        ...(wrapper?.settled ?? []),
+    ];
+    for (const node of settledAwaits) {
         const promise = frameYields.get(node);
         if (promise) dropUnreachedFunctions(program, promise);
     }
     unpackDestructuredArrays(program);
     inlineEngineAliases(program);
-    recordLocalInitializers(program);
-    recordParameterArguments(program, checker);
-    if (unrollDocumentLoops(program, checker)) {
+    // What a pass that changed the program leaves the next ones to read.
+    const recordValues = () => {
         recordLocalInitializers(program);
         recordParameterArguments(program, checker);
-    }
-    if (unrollLiteralForEach(program)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    }
-    if (unrollLiteralMap(program)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    }
-    if (inlineHelpers(program, checker)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    }
-    if (inlinePassedCallbacks(program, checker)) {
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
-    }
+    };
+    recordValues();
+    if (unrollDocumentLoops(program, checker)) recordValues();
+    if (unrollLiteralForEach(program)) recordValues();
+    if (unrollLiteralMap(program)) recordValues();
+    if (inlineHelpers(program, checker)) recordValues();
+    if (inlinePassedCallbacks(program, checker)) recordValues();
     // A canvas helper's data URL is generation's, each unrolled or inlined
     // call's its own; the helper then goes.
     if (foldBrowserGeneratedStrings(program, checker)) {
         dropUncalledDeclarations(program);
-        recordLocalInitializers(program);
-        recordParameterArguments(program, checker);
+        recordValues();
     }
     declareAssignedEngine(program);
     recordLocalInitializers(program);
@@ -413,8 +415,7 @@ export function engineStage(
     foldModuleRelativeAssets(program, checker);
     // The folds replaced initializers and arguments: what follows reads
     // the folded ones.
-    recordLocalInitializers(program);
-    recordParameterArguments(program, checker);
+    recordValues();
     foldQueries(program);
     eraseUnreadHandleExpandos(program, checker);
     pruneSettledBranches(program);
@@ -479,7 +480,7 @@ export function engineStage(
         engine,
         entryWrapper: wrapper?.function,
         realm,
-        settledAwaits: [...helpers, ...topLevel, ...(wrapper?.settled ?? [])],
+        settledAwaits,
         erasedBrowser: [
             ...program.erasedBrowser,
             ...erasedHost,
@@ -951,18 +952,7 @@ function hostPresentation(
         name: string,
         args: readonly IrExpression[],
         result: ts.Type,
-    ): IrExpression => ({
-        kind: "call",
-        node,
-        type: result,
-        callee: {
-            kind: "intrinsic",
-            name: `${PINNED_PACKAGE}#${name}`,
-            optional: false,
-        },
-        arguments: args.map((value) => ({ value, spread: false })),
-        optional: false,
-    });
+    ): IrExpression => pinnedOperationCall(node, result, name, args);
     entry.body.statements.unshift({
         kind: "declare",
         local,
@@ -1270,21 +1260,9 @@ let wholeLiterals = new WeakSet<IrLocal>();
 /**
  * The locals whose literal the program changes in place: a store, update
  * or delete through it, or a call of an array method that changes its
- * receiver (`ARRAY_MUTATORS`).
+ * receiver (`mutatingArrayMethods`).
  */
 let changedLiterals = new WeakSet<IrLocal>();
-/** The array methods that change the array they are called on. */
-const ARRAY_MUTATORS: ReadonlySet<string> = new Set([
-    "push",
-    "pop",
-    "shift",
-    "unshift",
-    "splice",
-    "sort",
-    "reverse",
-    "fill",
-    "copyWithin",
-]);
 
 /** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
 export function isReadOnlyLiteral(local: IrLocal): boolean {
@@ -2132,10 +2110,9 @@ function recordLocalInitializers(program: IrProgram): void {
                     : undefined;
             if (target?.kind === "property") {
                 const owner = fieldOwner(target.object.type);
-                storedMembers.set(
-                    owner,
-                    new Set([...(storedMembers.get(owner) ?? []), target.name]),
-                );
+                let members = storedMembers.get(owner);
+                if (!members) storedMembers.set(owner, (members = new Set()));
+                members.add(target.name);
             }
             const owner =
                 expression.kind === "assign" &&
@@ -2143,13 +2120,15 @@ function recordLocalInitializers(program: IrProgram): void {
                 expression.target.name === "type"
                     ? unview(expression.target.object)
                     : undefined;
-            if (owner?.kind === "local" && expression.kind === "assign")
-                storedTypes.set(owner.local, [
-                    ...(storedTypes.get(owner.local) ?? []),
+            if (owner?.kind === "local" && expression.kind === "assign") {
+                let types = storedTypes.get(owner.local);
+                if (!types) storedTypes.set(owner.local, (types = []));
+                types.push(
                     expression.operator === undefined
                         ? generationValue(expression.value)
                         : UNKNOWN_AT_GENERATION,
-                ]);
+                );
+            }
         });
 
     const unchangingReads = new Map<IrLocal, number>();
@@ -2329,7 +2308,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     (callee?.kind === "method" ||
                         callee?.kind === "intrinsic") &&
                     callee.receiver &&
-                    ARRAY_MUTATORS.has(
+                    mutatingArrayMethods.has(
                         callee.name.slice(callee.name.lastIndexOf(".") + 1),
                     )
                         ? unview(callee.receiver)
@@ -2804,6 +2783,37 @@ function pathMember(
     return value === UNKNOWN_AT_GENERATION ? undefined : { value };
 }
 
+/** Whether a value generation knows is a record of them: an object, no array, no null. */
+export function isGenerationRecord(
+    value: unknown,
+): value is { readonly [key: string]: GenerationValue } {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** A list of `count` numbers generation knows, or undefined. */
+export function numberLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    count: number,
+): number[] | undefined {
+    if (!Array.isArray(value) || value.length !== count) return undefined;
+    const lanes = value.filter(
+        (lane): lane is number => typeof lane === "number",
+    );
+    return lanes.length === count ? lanes : undefined;
+}
+
+/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
+export function recordLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    lanes: readonly string[],
+): number[] | undefined {
+    if (!isGenerationRecord(value)) return undefined;
+    const numbers = lanes
+        .map((lane) => value[lane])
+        .filter((lane): lane is number => typeof lane === "number");
+    return numbers.length === lanes.length ? numbers : undefined;
+}
+
 /** Whether a value generation knows is an array of them. */
 export function isGenerationList(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
@@ -3113,19 +3123,12 @@ function withFormattedMath<T>(run: () => T): T {
     }
 }
 
-/** The number methods whose text JavaScript formats from their receiver. */
-const NUMBER_FORMATS: ReadonlySet<string> = new Set([
-    "toFixed",
-    "toExponential",
-    "toPrecision",
-]);
-
 /** A receiver's value, formatted where a number method formats it (`withFormattedMath`). */
 function receiverValue(
     receiver: IrExpression,
     name: string,
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
-    return NUMBER_FORMATS.has(name)
+    return numberFormatOf(name)
         ? withFormattedMath(() => generationValue(receiver))
         : generationValue(receiver);
 }
@@ -3250,9 +3253,11 @@ function knownMethodCall(
             values.length <= 1 &&
             (first === undefined || typeof first === "number")
         ) {
-            if (name === "toFixed") return receiver.toFixed(first);
-            if (name === "toExponential") return receiver.toExponential(first);
-            if (name === "toPrecision") return receiver.toPrecision(first);
+            const format = numberFormatOf(name);
+            if (format) {
+                const formatted = foldNumberFormat(format, receiver, first);
+                return formatted ?? UNKNOWN_AT_GENERATION;
+            }
         }
         const pure = PURE_STRING_METHODS.get(name);
         if (typeof receiver === "string" && pure) {
@@ -3458,6 +3463,16 @@ export function moduleRelativeAssetUrls(program: IrProgram): readonly string[] {
  */
 const frameYields = new WeakMap<ts.Node, IrExpression>();
 
+/** Whether a statement starts the engine: `startEngine(...)`, awaited or not. */
+export function isEngineStartStatement(statement: IrStatement): boolean {
+    if (statement.kind !== "expression") return false;
+    const value = unview(statement.value);
+    return (
+        engineCallName(value.kind === "await" ? unview(value.value) : value) ===
+        "startEngine"
+    );
+}
+
 /**
  * Whether a statement is a frame yield the stage settled: nothing before
  * the frame loop exists, a cut of the `startEngine` continuation to the
@@ -3544,11 +3559,7 @@ function foldGltfProducers(program: IrProgram, checker: ts.TypeChecker): void {
             folded.push(expression);
             return {
                 ...expression,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#loadGltf`,
-                    optional: false,
-                },
+                callee: pinnedOperationCallee("loadGltf"),
                 arguments: [engine, { value: data, spread: false }],
             };
         });
@@ -3607,18 +3618,8 @@ function foldVideoProducers(program: IrProgram, checker: ts.TypeChecker): void {
             name: string,
             args: readonly IrExpression[],
             type: ts.Type,
-        ): IrExpression & { kind: "call" } => ({
-            kind: "call",
-            node: returned.value!.node,
-            type,
-            callee: {
-                kind: "intrinsic",
-                name: `${PINNED_PACKAGE}#${name}`,
-                optional: false,
-            },
-            arguments: args.map((value) => ({ value, spread: false })),
-            optional: false,
-        });
+        ): IrExpression & { kind: "call" } =>
+            pinnedOperationCall(returned.value!.node, type, name, args);
         const constant = (value: string | number): IrExpression => ({
             kind: "constant",
             node: returned.value!.node,
@@ -4256,8 +4257,8 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  * callback's, where an async function's awaited `Promise.all` takes the
  * list: each element the call of an async function of its own whose body
  * returns the element's value, started in order as the callback's calls
- * are, so that each element's awaits wait together, as the entry
- * compiler's async body per element does. A call it cannot unroll stays.
+ * are, so that each element's awaits wait together. A call it cannot
+ * unroll stays.
  * Whether one unrolled.
  */
 function unrollLiteralMap(program: IrProgram): boolean {
@@ -5868,11 +5869,7 @@ function spriteRendererHookPushes(
                     kind: "call",
                     node: push.node,
                     type: checker.getVoidType(),
-                    callee: {
-                        kind: "intrinsic",
-                        name: `${PINNED_PACKAGE}#spriteRendererBeforeUpdate`,
-                        optional: false,
-                    },
+                    callee: pinnedOperationCallee("spriteRendererBeforeUpdate"),
                     arguments: [{ value: hooks.object, spread: false }, hook],
                     optional: false,
                 },
@@ -5923,11 +5920,9 @@ function characterTriggerSubscriptions(
                     kind: "call",
                     node: add.node,
                     type: checker.getVoidType(),
-                    callee: {
-                        kind: "intrinsic",
-                        name: `${PINNED_PACKAGE}#characterControllerTriggerCollision`,
-                        optional: false,
-                    },
+                    callee: pinnedOperationCallee(
+                        "characterControllerTriggerCollision",
+                    ),
                     arguments: [
                         { value: observable.object, spread: false },
                         handler,
@@ -6723,11 +6718,15 @@ function engineSampleCount(value: IrExpression): 1 | 4 | undefined {
         const options = made.arguments[1];
         const named = options && objectField(options.value, "msaaSamples");
         const count = named === undefined ? undefined : generationValue(named);
+        const samples =
+            typeof count === "number" && isSampleCount(count)
+                ? count
+                : undefined;
         return options?.spread ||
             (options && unview(options.value).kind !== "object") ||
-            (named !== undefined && count !== 1 && count !== 4)
+            (named !== undefined && samples === undefined)
             ? undefined
-            : engineSamples(count === 1 || count === 4 ? count : undefined);
+            : engineSamples(samples);
     } finally {
         readingLocals.delete(read.local);
     }
@@ -7366,15 +7365,7 @@ function settleAwaits(
     });
     // A frame yield emission places: at the top level of a body that runs
     // startEngine (`isFrameYieldStatement`).
-    const startsEngine = fn.body.statements.some((statement) => {
-        if (statement.kind !== "expression") return false;
-        const value = unview(statement.value);
-        return (
-            engineCallName(
-                value.kind === "await" ? unview(value.value) : value,
-            ) === "startEngine"
-        );
-    });
+    const startsEngine = fn.body.statements.some(isEngineStartStatement);
     const yields = new Set(startsEngine ? fn.body.statements : []);
     const settleable: IrExpression[] = [];
     countBlocks(fn.body, (statement) =>
@@ -7432,8 +7423,8 @@ function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
 
 /**
  * `main().catch(handler)`, `main();` or `void main();` at the top level,
- * made synchronous when `settle` and its awaits all settle; as the entry
- * compiler's `entryReporterPromise`, the entry may be a helper called with
+ * made synchronous when `settle` and its awaits all settle; the entry
+ * may be a helper called with
  * arguments (`runScene(options).catch(handler)`), none spread.
  */
 function settleEntryWrapper(
@@ -7503,14 +7494,17 @@ function settleEntryWrapper(
  * and keeps what it reaches.
  */
 export function dropUncalledDeclarations(program: IrProgram): void {
-    const declarations = program.functions.filter(
-        (fn) =>
-            fn !== program.entry && ts.isFunctionDeclaration(fn.declaration),
+    const declarations = new Set(
+        program.functions.filter(
+            (fn) =>
+                fn !== program.entry &&
+                ts.isFunctionDeclaration(fn.declaration),
+        ),
     );
     // Every other function stands: a method, an accessor or a class member
     // runs through its object or class, not a call by name.
     const live = reachedFunctions(
-        program.functions.filter((fn) => !declarations.includes(fn)),
+        program.functions.filter((fn) => !declarations.has(fn)),
     );
     if (live.size !== program.functions.length)
         program.functions = program.functions.filter((fn) => live.has(fn));
@@ -9022,13 +9016,11 @@ function writesCanvasReady(
     for (const fn of program.functions)
         for (const { local } of fn.parameters)
             if (holdsCanvas(local.type)) holders.add(local);
-    let ready = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            for (const property of canvasDatasetWrites(expression, holders))
-                if (opensCanvasReadyGate("canvas", property)) ready = true;
-        });
-    return ready;
+    return someExpression(program, (expression) =>
+        canvasDatasetWrites(expression, holders).some((property) =>
+            opensCanvasReadyGate("canvas", property),
+        ),
+    );
 }
 
 /**
@@ -9070,24 +9062,20 @@ function readsCanvasDataset(
     program: IrProgram,
     canvases: ReadonlySet<IrLocal>,
 ): boolean {
-    let read = false;
-    for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            if (
-                expression.kind === "property" &&
-                isCanvasDataset(expression.object, canvases)
-            )
-                read = true;
-        });
-    return read;
+    return someExpression(
+        program,
+        (expression) =>
+            expression.kind === "property" &&
+            isCanvasDataset(expression.object, canvases),
+    );
 }
 
 /**
  * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`:
  * erased where its values are instrumentation, and, as write-only dataset
  * instrumentation, wherever the program reads no member of a canvas's dataset back (`datasetRead`).
- * A realm's document keeps its canvas's dataset whole, as the entry
- * compiler's window application does: the ready gate its capture waits for
+ * A realm's document keeps its canvas's dataset whole: the ready gate its
+ * capture waits for
  * (`writesCanvasReady`) and the state a capture settles on.
  */
 function isInstrumentationWrite(
@@ -9309,18 +9297,8 @@ function foldSpriteRenderTargets(program: IrProgram): void {
         expression: IrExpression,
         name: string,
         args: readonly IrExpression[],
-    ): IrExpression => ({
-        node: expression.node,
-        type: expression.type,
-        kind: "call",
-        callee: {
-            kind: "intrinsic",
-            name: `${PINNED_PACKAGE}#${name}`,
-            optional: false,
-        },
-        arguments: args.map((value) => ({ value, spread: false })),
-        optional: false,
-    });
+    ): IrExpression =>
+        pinnedOperationCall(expression.node, expression.type, name, args);
     for (const fn of program.functions)
         rewriteFunction(fn, (expression) => {
             if (expression.kind !== "call") return undefined;
@@ -9527,18 +9505,7 @@ function foldPhysicsPrivateMembers(program: IrProgram): void {
         args: readonly IrExpression[],
     ): IrExpression => {
         folded = true;
-        return {
-            node: site.node,
-            type: site.type,
-            kind: "call",
-            callee: {
-                kind: "intrinsic",
-                name: `${PINNED_PACKAGE}#${name}`,
-                optional: false,
-            },
-            arguments: args.map((value) => ({ value, spread: false })),
-            optional: false,
-        };
+        return pinnedOperationCall(site.node, site.type, name, args);
     };
     const states: Readonly<Record<string, number>> =
         PHYSICS_PRIVATE.activationStates;
@@ -9685,11 +9652,9 @@ function foldNodeContainerMeshes(program: IrProgram): void {
                 return undefined;
             return {
                 ...expression,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#getContainerMeshes({ entities })`,
-                    optional: false,
-                },
+                callee: pinnedOperationCallee(
+                    "getContainerMeshes({ entities })",
+                ),
                 arguments: [{ value: entities!, spread: false }],
             };
         });
@@ -9723,11 +9688,9 @@ function foldCsmReceiverTextures(program: IrProgram): void {
             if (!generator || generator.spread) return undefined;
             return {
                 ...expression,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#setShaderTexture(getCsmReceiverTexture)`,
-                    optional: false,
-                },
+                callee: pinnedOperationCallee(
+                    "setShaderTexture(getCsmReceiverTexture)",
+                ),
                 arguments: [material!, name!, generator],
             };
         });
@@ -9770,8 +9733,7 @@ function foldGlobalDefinitions(program: IrProgram): void {
 /**
  * An identity comparison of two names of the Window (`window.parent !==
  * window`), which the native window, a top-level browsing context, always
- * answers alike (`isTopLevelWindow`): the comparison's answer, as the entry
- * compiler folds it.
+ * answers alike (`isTopLevelWindow`): the comparison's answer, folded.
  */
 function foldTopLevelWindowIdentity(program: IrProgram): void {
     const windowName = (expression: IrExpression): boolean => {

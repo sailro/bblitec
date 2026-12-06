@@ -16,6 +16,7 @@ import {
 import { stringLiteral } from "../../cpp-literals.js";
 import { type HdrEnvironmentLoadOptions } from "./asset-options.js";
 import { assetPathCpp } from "../assets.js";
+import { CUBE_FACE_SUFFIXES } from "../../cube-face-suffixes.js";
 import { compressedTextureUrls } from "../compressed-texture.js";
 import {
     addressModeByPin,
@@ -598,7 +599,7 @@ export function imageSkyboxFacesCpp(
     baseUrl: string,
     extension: string,
 ): string {
-    const faces = ["_px", "_nx", "_py", "_ny", "_pz", "_nz"].map((suffix) =>
+    const faces = CUBE_FACE_SUFFIXES.map((suffix) =>
         assetPathCpp(
             assetRegistry.registerAsset(
                 `${baseUrl}${suffix}${extension}`,

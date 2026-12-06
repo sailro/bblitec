@@ -125,8 +125,8 @@ export interface CompositeGizmoShape {
      * own optional so the default stays in the generated body.
      */
     readonly options: readonly GizmoOption[];
-    /** Every feature the pinned body's own factory calls reach. */
-    readonly reached: readonly Feature[];
+    /** The editing widgets (`EDIT_GIZMOS` factories) the pinned body builds. */
+    readonly widgets: readonly string[];
 }
 
 export const COMPOSITE_GIZMOS: readonly CompositeGizmoShape[] = [
@@ -146,12 +146,7 @@ export const COMPOSITE_GIZMOS: readonly CompositeGizmoShape[] = [
         // unconditionally -- `planarEnabled` is a run-time ternary inside
         // it, not an import guard -- so both are reached where the pin
         // reaches them.
-        reached: [
-            "gizmo:axis-drag",
-            "gizmo:plane-drag",
-            "mesh:cylinder",
-            "mesh:plane",
-        ],
+        widgets: ["createAxisDragGizmo", "createPlaneDragGizmo"],
     },
     {
         factory: "createRotationGizmo",
@@ -165,7 +160,7 @@ export const COMPOSITE_GIZMOS: readonly CompositeGizmoShape[] = [
             { name: "tessellation", kind: "number" },
             { name: "thickness", kind: "number" },
         ],
-        reached: ["gizmo:plane-rotation", "mesh:torus"],
+        widgets: ["createPlaneRotationGizmo"],
     },
     {
         factory: "createScaleGizmo",
@@ -176,34 +171,23 @@ export const COMPOSITE_GIZMOS: readonly CompositeGizmoShape[] = [
         cppFactory: "bbl::create_scale_gizmo",
         feature: "gizmo:scale",
         options: [{ name: "thickness", kind: "number" }],
-        // The central uniform handle is `buildScaleArrow`'s `centered`
-        // arm, whose octahedron is a `createPolyhedron` -- so a scale
-        // composite reaches one mesh family the single widget does not.
-        reached: [
-            "gizmo:axis-scale",
-            "mesh:box",
-            "mesh:cylinder",
-            "mesh:polyhedron",
-        ],
+        widgets: ["createAxisScaleGizmo"],
     },
 ];
 
-/**
- * Every feature a composite's factory reaches: its own, what its widgets'
- * factories reach, the rotation composite's pointer drag and picking, and
- * the transform nodes every sub-widget hangs off.
- */
+/** Every feature a composite's factory reaches: its own and what each widget it builds reaches (`editGizmoFeatures`). */
 export function compositeGizmoFeatures(
     shape: CompositeGizmoShape,
 ): readonly Feature[] {
     return [
-        shape.feature,
-        ...shape.reached,
-        ...(shape.feature === "gizmo:rotation"
-            ? (["gizmo:pointer-drag", "picking:gpu"] as const)
-            : []),
-        "mesh:transform-node",
-        "mesh:parenting",
+        ...new Set([
+            shape.feature,
+            ...shape.widgets.flatMap((factory) =>
+                editGizmoFeatures(
+                    EDIT_GIZMOS.find((each) => each.factory === factory)!,
+                ),
+            ),
+        ]),
     ];
 }
 

@@ -49,11 +49,9 @@ template <> struct CloneCodec<ir::Value> {
             if (!fresh)
                 return id;
             pal::CloneObject clone;
-            for (const auto& [key, slot] : ir::own_keys(object)) {
-                static_cast<void>(slot);
-                ir::PropertyCache cache;
-                clone.properties.emplace_back(key, write(writer, ir::get(value, key, cache)));
-            }
+            for (const auto& [key, slot] : ir::own_keys(object))
+                clone.properties.emplace_back(key,
+                                              write(writer, ir::own_value(value, object, slot)));
             writer.replace(id, std::move(clone));
             return id;
         }
@@ -173,10 +171,9 @@ inline void post_message(const Value& target, const Value& message, const Value&
  * (`message_event_value`).
  */
 inline void add_message_listener(const Value& target, Value listener) {
-    pal::Worker::MessageCallback callback(
-        [listener = std::move(listener)](const pal::WorkerMessage& message) {
-            static_cast<void>(call(listener, Value(), Array<Value>{message_event_value(message)}));
-        });
+    auto callback = event_reading_listener<pal::WorkerMessage>(
+        std::move(listener),
+        [](const pal::WorkerMessage& message) { return message_event_value(message); });
     if (is_worker_global(target))
         pal::WorkerRealm::current().add_message_listener(std::move(callback));
     else
@@ -185,11 +182,13 @@ inline void add_message_listener(const Value& target, Value listener) {
 
 /** A Worker's `error` listener: `listener` called with the error event (`worker_error_value`). */
 inline void add_worker_error_listener(const Value& worker, Value listener) {
+    const auto convert = [](const pal::WorkerErrorEvent& event) {
+        return worker_error_value(event);
+    };
     unbox_engine<WorkerRef>(worker, "a Worker")
         ->add_error_listener(pal::Worker::ErrorCallback(
-            [listener = std::move(listener)](pal::WorkerErrorEvent& event) {
-                static_cast<void>(call(listener, Value(), Array<Value>{worker_error_value(event)}));
-            }));
+            EventReadingListener<pal::WorkerErrorEvent, decltype(convert)>{std::move(listener),
+                                                                           convert}));
 }
 
 /** `canvas.transferControlToOffscreen()` of a retained window canvas. */

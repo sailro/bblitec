@@ -65,8 +65,7 @@ namespace detail {
 /**
  * `FileReader`, reading a Blob (a selected File's too) as text: its
  * `result`, `onload` and `onerror` own properties, null until set. The
- * read completes inside `readAsText`, as the entry compiler's
- * `js::FileReader` does: the bytes decoded as UTF-8 without a label,
+ * read completes inside `readAsText`, as `js::FileReader`'s does: the bytes decoded as UTF-8 without a label,
  * then `onload` called on the reader.
  */
 inline const Class file_reader_class{"FileReader",

@@ -130,10 +130,8 @@ export function gltfGroupFieldStore(
 ):
     | (typeof GLTF_GROUP_FIELD_STORES)[keyof typeof GLTF_GROUP_FIELD_STORES]
     | undefined {
-    return name === "speedRatio" ||
-        name === "loopAnimation" ||
-        name === "currentTime"
-        ? GLTF_GROUP_FIELD_STORES[name]
+    return Object.hasOwn(GLTF_GROUP_FIELD_STORES, name)
+        ? GLTF_GROUP_FIELD_STORES[name as keyof typeof GLTF_GROUP_FIELD_STORES]
         : undefined;
 }
 

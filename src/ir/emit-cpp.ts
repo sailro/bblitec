@@ -32,7 +32,19 @@ import {
     isTopLevelWindow,
     libraryName,
 } from "../compiler/symbols.js";
-import { equalityOperator, outermostWrapper } from "../compiler/syntax.js";
+import {
+    equalityOperator,
+    keyIndex,
+    outermostWrapper,
+} from "../compiler/syntax.js";
+import {
+    cppIdentifierPattern,
+    doubleCpp,
+    sanitizeCppIdentifier,
+    stringLiteral,
+} from "../cpp-literals.js";
+import { cppCondition } from "../cpp-expressions.js";
+import { sourceLocation } from "../source-location.js";
 import type { WorkerCompilation } from "../compiler/types.js";
 import {
     domInstanceOfCpp,
@@ -72,6 +84,13 @@ import {
     IR_WEB_STREAM_CLASSES,
     servedEventMethodCalls,
     regexpLiteralCpp,
+    dictionaryOf,
+    elementsOf,
+    entriesOf,
+    entryOf,
+    membersOf,
+    structOf,
+    typedOf,
     type Held,
     type IntrinsicConstant,
     type IntrinsicOperand,
@@ -99,6 +118,7 @@ import type {
     IrRepresentation,
     IrStatement,
     IrStorage,
+    IrStored,
     IrUnaryOperator,
 } from "./model.js";
 import { classMethod } from "./model.js";
@@ -126,6 +146,7 @@ import {
     possibleValues,
     UNKNOWN_AT_GENERATION,
     isDecodedDocument,
+    isEngineStartStatement,
     isFrameYieldStatement,
     conditionalOptionLiteral,
     copiedObjectFields,
@@ -260,8 +281,6 @@ export function emitProgram(
     return new ProgramEmitter(program, storage, engine).emit();
 }
 
-type Representation = IrRepresentation;
-
 const unboxedTypes: ReadonlyMap<Held, string> = new Map([
     ["number", "double"],
     ["string", "std::string"],
@@ -269,7 +288,7 @@ const unboxedTypes: ReadonlyMap<Held, string> = new Map([
     ["bigint", "bbl::js::BigInt"],
 ]);
 
-function held(representation: Representation): Held {
+function held(representation: IrRepresentation): Held {
     switch (representation.kind) {
         case "number":
         case "string":
@@ -318,8 +337,7 @@ function held(representation: Representation): Held {
 
 /** A read's source location, for a refusal at run time. */
 function siteLiteral(node: ts.Node): string {
-    const file = node.getSourceFile();
-    const line = file.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+    const { file, line } = sourceLocation(node);
     return stringLiteral(`${file.fileName.split("/").at(-1)!}:${line}`);
 }
 
@@ -328,65 +346,14 @@ function nativeFieldName(name: string, index: number): string {
     return `f${index}_${identifier(name)}`;
 }
 
-/** The struct a native struct reference holds. */
-function structOf(kind: Held): number | undefined {
-    return kind.startsWith("struct:") ? Number(kind.slice(7)) : undefined;
-}
-
-/** The elements a native typed array holds. */
-function elementsOf(kind: Held): Held | undefined {
-    return kind.startsWith("array:") ? (kind.slice(6) as Held) : undefined;
-}
-
-/** The keys and values a native map holds. */
-function entriesOf(
-    kind: Held,
-): { readonly key: Held; readonly value: Held } | undefined {
-    return keyAndValue(kind, "map:");
-}
-
-/** The key and value of a native map's entry a `for...of` gives. */
-function entryOf(
-    kind: Held,
-): { readonly key: Held; readonly value: Held } | undefined {
-    return keyAndValue(kind, "entry:");
-}
-
-/** The `key|value` pair of kinds a held kind of `prefix` names. */
-function keyAndValue(
-    kind: Held,
-    prefix: string,
-): { readonly key: Held; readonly value: Held } | undefined {
-    if (!kind.startsWith(prefix)) return undefined;
-    const separator = kind.indexOf("|");
-    return {
-        key: kind.slice(prefix.length, separator) as Held,
-        value: kind.slice(separator + 1) as Held,
-    };
-}
-
 /** Own property keys as JavaScript orders them: array indices ascending, then the rest in order. */
 function ownKeyOrder(names: readonly string[]): string[] {
-    const index = (key: string) =>
-        /^(?:0|[1-9]\d{0,8})$/.test(key) ? Number(key) : undefined;
     return [
         ...names
-            .filter((key) => index(key) !== undefined)
-            .sort((a, b) => index(a)! - index(b)!),
-        ...names.filter((key) => index(key) === undefined),
+            .filter((key) => keyIndex(key) !== undefined)
+            .sort((a, b) => keyIndex(a)! - keyIndex(b)!),
+        ...names.filter((key) => keyIndex(key) === undefined),
     ];
-}
-
-/** The members a native set holds. */
-function membersOf(kind: Held): Held | undefined {
-    return kind.startsWith("set:") ? (kind.slice(4) as Held) : undefined;
-}
-
-/** The values a native dictionary (`Record<string, V>`) holds. */
-function dictionaryOf(kind: Held): Held | undefined {
-    return kind.startsWith("dictionary:")
-        ? (kind.slice("dictionary:".length) as Held)
-        : undefined;
 }
 
 /** Whether a value is a native container: an array, a map, a set, a dictionary, a typed array, whose copies share its storage. */
@@ -405,11 +372,6 @@ function indexedElements(kind: Held): Held | undefined {
     return (
         elementsOf(kind) ?? (typedOf(kind) !== undefined ? "number" : undefined)
     );
-}
-
-/** The C++ elements of a native typed array (`bbl::js::TypedArray`). */
-function typedOf(kind: Held): string | undefined {
-    return kind.startsWith("typed:") ? kind.slice(6) : undefined;
 }
 
 /** A primitive or native value that may be absent: the absent value it stands for, and its value's kind. */
@@ -526,26 +488,7 @@ export function functionCppName(fn: IrFunction): string {
 
 /** A C++ identifier fragment of a source name. */
 function identifier(name: string): string {
-    const spelled = name.replace(/[^A-Za-z0-9_]/g, "_");
-    return spelled === "" ? "anonymous" : spelled;
-}
-
-/** The UTF-8 bytes of one code point (WTF-8 for a lone surrogate, as the runtime stores it). */
-function utf8(point: number): number[] {
-    if (point < 0x80) return [point];
-    if (point < 0x800) return [0xc0 | (point >> 6), 0x80 | (point & 0x3f)];
-    if (point < 0x10000)
-        return [
-            0xe0 | (point >> 12),
-            0x80 | ((point >> 6) & 0x3f),
-            0x80 | (point & 0x3f),
-        ];
-    return [
-        0xf0 | (point >> 18),
-        0x80 | ((point >> 12) & 0x3f),
-        0x80 | ((point >> 6) & 0x3f),
-        0x80 | (point & 0x3f),
-    ];
+    return sanitizeCppIdentifier(name) || "anonymous";
 }
 
 /**
@@ -565,7 +508,7 @@ export function evaluatedOnceCpp(
         : "";
     if (unchanging)
         return `${attribute}const ${type.slice(attribute.length).replace(/^const /, "")}& ${name} = ${cpp};`;
-    return /^[A-Za-z_]\w*$/.test(cpp) && !/^(true|false|nullptr)$/.test(cpp)
+    return cppIdentifierPattern.test(cpp) && !/^(true|false|nullptr)$/.test(cpp)
         ? `${type} ${name} = bbl::ir::read_now(${cpp});`
         : `${type} ${name} = ${cpp};`;
 }
@@ -575,42 +518,10 @@ function movedInput(input: string): string {
     return input === "self" ? input : `bbl::js::take_temporary(${input})`;
 }
 
-/** A C++ string literal of a JavaScript string. */
-function stringLiteral(value: string): string {
-    let body = "";
-    for (let index = 0; index < value.length; index++) {
-        let point = value.charCodeAt(index);
-        const next = value.charCodeAt(index + 1);
-        if (
-            point >= 0xd800 &&
-            point <= 0xdbff &&
-            next >= 0xdc00 &&
-            next <= 0xdfff
-        ) {
-            point = 0x10000 + ((point - 0xd800) << 10) + (next - 0xdc00);
-            index++;
-        }
-        if (point === 0x22) body += '\\"';
-        else if (point === 0x5c) body += "\\\\";
-        else if (point >= 0x20 && point < 0x7f && point !== 0x3f)
-            body += String.fromCharCode(point);
-        // Octal escapes end after three digits: a following digit is never absorbed.
-        else
-            body += utf8(point)
-                .map((byte) => `\\${byte.toString(8).padStart(3, "0")}`)
-                .join("");
-    }
-    return `"${body}"`;
-}
-
+/** A double as C++ (`doubleCpp`), a negative one parenthesized as an operand. */
 function numberLiteral(value: number): string {
-    if (Number.isNaN(value)) return "std::numeric_limits<double>::quiet_NaN()";
-    if (!Number.isFinite(value))
-        return `${value < 0 ? "-" : ""}std::numeric_limits<double>::infinity()`;
-    if (Object.is(value, -0)) return "(-0.0)";
-    const text = String(value);
-    const spelled = /[.e]/.test(text) ? text : `${text}.0`;
-    return value < 0 ? `(${spelled})` : spelled;
+    const spelled = doubleCpp(value);
+    return spelled.startsWith("-") ? `(${spelled})` : spelled;
 }
 
 /** A spelled value and how it is held. */
@@ -742,27 +653,12 @@ const PROPERTY_READING_INTRINSICS: ReadonlySet<string> = new Set([
     "structuredClone",
 ]);
 
-/** The program's `bbl::StoredEngine`, through which a function not owning the engine reaches it (`engineReference`). */
-const storedEngine = STORED_ENGINE_HANDLE_CPP;
-
 /** The program's engine through its stored engine, which any function reaches once the engine is created. */
-export const STORED_ENGINE_CPP = `(*${storedEngine})`;
+export const STORED_ENGINE_CPP = `(*${STORED_ENGINE_HANDLE_CPP})`;
 
 /** The absent constants, as dynamic values. */
 const NULL_VALUE_CPP = "bbl::ir::Value(bbl::js::Null{})";
 const UNDEFINED_VALUE_CPP = "bbl::ir::Value()";
-
-/** A C++ condition: an operand's outer parentheses removed (`if ((a == b))` warns). */
-function condition(cpp: string): string {
-    if (!cpp.startsWith("(") || !cpp.endsWith(")")) return cpp;
-    let depth = 0;
-    for (let index = 0; index < cpp.length; index++) {
-        if (cpp[index] === "(") depth++;
-        else if (cpp[index] === ")") depth--;
-        if (depth === 0 && index < cpp.length - 1) return cpp;
-    }
-    return cpp.slice(1, -1);
-}
 
 function indent(lines: readonly string[]): string[] {
     return lines.map((line) => (line === "" ? line : `${indentUnit}${line}`));
@@ -1217,7 +1113,7 @@ class ProgramEmitter {
                 }),
             ),
             ...(this.engineProgram?.facts.engineLocal
-                ? [`bbl::StoredEngine ${storedEngine};`]
+                ? [`bbl::StoredEngine ${STORED_ENGINE_HANDLE_CPP};`]
                 : []),
             ...this.caches,
             ...this.globalDefinitions,
@@ -1475,7 +1371,7 @@ class ProgramEmitter {
             !scope?.function.locals.includes(engine) ||
             this.engineBlock === "closed"
         )
-            return `(*${storedEngine})`;
+            return `(*${STORED_ENGINE_HANDLE_CPP})`;
         // A realm application's engine is owned (`std::shared_ptr<bbl::Engine>`).
         return this.engineProgram?.facts.realm
             ? `(*${this.localName(engine)})`
@@ -1494,7 +1390,7 @@ class ProgramEmitter {
     ): string {
         return scope?.function.locals.includes(engine)
             ? `&${this.hostEngineReference(engine, scope, node)}`
-            : `(${storedEngine}.weak_key().expired() ? nullptr : &*${storedEngine})`;
+            : `(${STORED_ENGINE_HANDLE_CPP}.weak_key().expired() ? nullptr : &*${STORED_ENGINE_HANDLE_CPP})`;
     }
 
     /**
@@ -2157,7 +2053,7 @@ class ProgramEmitter {
         const fromDynamic =
             handle === "render-target" &&
             (read_.kind === "element" || read_.kind === "property") &&
-            held(this.storage.representation(read_.object)) === "value";
+            this.heldOf(read_.object) === "value";
         const spelled = fromDynamic
             ? this.natural(read_, "value", scope)
             : handle === "render-target"
@@ -2195,7 +2091,7 @@ class ProgramEmitter {
             // read off a dynamic place as it is there.
             boxed: () =>
                 (read_.kind === "element" || read_.kind === "property") &&
-                held(this.storage.representation(read_.object)) === "value"
+                this.heldOf(read_.object) === "value"
                     ? this.boxed(
                           this.natural(read_, "value", scope),
                           expression.node,
@@ -2255,8 +2151,8 @@ class ProgramEmitter {
                 : undefined;
         };
         return (
-            handleOf(held(this.storage.representation(expression))) ??
-            handleOf(held(this.storage.representation(read))) ??
+            handleOf(this.heldOf(expression)) ??
+            handleOf(this.heldOf(read)) ??
             element(expression) ??
             // A parameter every call passes one kind of engine object.
             (read.kind === "local"
@@ -2340,7 +2236,7 @@ class ProgramEmitter {
             read.value === "number"
                 ? { cpp, primitive: "number" }
                 : { cpp, handle: read.value },
-            held(this.storage.representation(expression)),
+            this.heldOf(expression),
             expression.node,
         );
     }
@@ -2474,11 +2370,7 @@ class ProgramEmitter {
             if (error instanceof IrRefusal) return undefined;
             throw error;
         }
-        const read = this.engineResult(
-            spelled,
-            held(this.storage.representation(expression)),
-            node,
-        );
+        const read = this.engineResult(spelled, this.heldOf(expression), node);
         const dynamic = this.propertyRead(
             { cpp: value, held: "value" },
             expression.name,
@@ -2618,9 +2510,7 @@ class ProgramEmitter {
         // A native primitive result (`addSprite2DIndex`'s index) is held as
         // the call's storage holds it; another result is its own.
         const resultHeld = (spelled: EngineSpelled): Held =>
-            spelled.primitive
-                ? held(this.storage.representation(expression))
-                : "void";
+            spelled.primitive ? this.heldOf(expression) : "void";
         if (bindings.length === 0)
             return this.engineResult(call, resultHeld(call), node);
         // The tuples read lane by lane run first, in source order: any other
@@ -2898,11 +2788,7 @@ class ProgramEmitter {
         );
         return (
             read &&
-            this.engineResult(
-                read,
-                held(this.storage.representation(expression)),
-                expression.node,
-            )
+            this.engineResult(read, this.heldOf(expression), expression.node)
         );
     }
 
@@ -3082,9 +2968,19 @@ class ProgramEmitter {
     }
 
     /** The C++ type of a stored value (a local, a parameter): `void` stores as a `Value`. */
-    private storedType(representation: Representation): string {
+    private storedType(representation: IrRepresentation): string {
         const kind = held(representation);
         return this.heldType(kind === "void" ? "value" : kind);
+    }
+
+    /** How a value is held, as storage represents it. */
+    private heldOf(value: IrStored): Held {
+        return held(this.storage.representation(value));
+    }
+
+    /** `undefined` as `kind` holds it. */
+    private undefinedAs(kind: Held, node: ts.Node): string {
+        return this.convert(UNDEFINED_VALUE_CPP, "value", kind, node);
     }
 
     /** `cpp`, held as `from`, as `to`: boxed or unboxed at the boundary; no implicit JavaScript conversion. */
@@ -3393,7 +3289,7 @@ class ProgramEmitter {
     private returnUndefined(kind: Held, node: ts.Node): string {
         return kind === "void"
             ? "return;"
-            : `return ${this.convert("bbl::ir::Value()", "value", kind, node)};`;
+            : `return ${this.undefinedAs(kind, node)};`;
     }
 
     // ── naming and scope ──────────────────────────────────────────────
@@ -3489,7 +3385,7 @@ class ProgramEmitter {
         // holds it (a settled promise of it passed on, `Promise<T>`).
         if (local === this.engineProgram?.facts.engineLocal)
             return "handle:engine";
-        const kind = held(this.storage.representation(local));
+        const kind = this.heldOf(local);
         return kind === "void" ? "value" : kind;
     }
 
@@ -3500,7 +3396,7 @@ class ProgramEmitter {
     ): string {
         // The program's engine read as a value: its stored engine, set at its creation.
         if (local === this.engineProgram?.facts.engineLocal)
-            return storedEngine;
+            return STORED_ENGINE_HANDLE_CPP;
         // A realm's local holding the engine's surface canvas, whose
         // declaration went (`eraseSurfaceCanvases`): the canvas element the
         // engine renders into, which its size reads read.
@@ -3707,7 +3603,7 @@ class ProgramEmitter {
         return this.program.functions[index]!;
     }
 
-    private resultRepresentation(fn: IrFunction): Representation {
+    private resultRepresentation(fn: IrFunction): IrRepresentation {
         const representation = this.storage.representation(fn);
         if (representation.kind !== "function")
             return refuse(
@@ -3974,7 +3870,7 @@ class ProgramEmitter {
             this.engineBlock = this.openBlocks.at(-1);
             // The engine answers the dynamic reads of the engine objects the
             // program holds as values (`install_engine_object_reads`).
-            return `auto ${name} = ${value}; ${storedEngine} = bbl::StoredEngine(${name}); bbl::ir::install_engine_object_reads(*${storedEngine});`;
+            return `auto ${name} = ${value}; ${STORED_ENGINE_HANDLE_CPP} = bbl::StoredEngine(${name}); bbl::ir::install_engine_object_reads(*${STORED_ENGINE_HANDLE_CPP});`;
         }
         const type = this.heldType(this.localHeld(local));
         if (this.globals.has(local))
@@ -4028,7 +3924,7 @@ class ProgramEmitter {
                 !this.celled(object.local) &&
                 !this.globals.has(object.local) &&
                 this.localHeld(object.local) === "string" &&
-                held(this.storage.representation(expression.index)) === "number"
+                this.heldOf(expression.index) === "number"
             )
                 this.stringIndexes.add(object.local);
         });
@@ -4266,11 +4162,7 @@ class ProgramEmitter {
                     () => [],
                 ),
             );
-        const start = block.statements.findIndex(
-            (statement) =>
-                statement.kind === "expression" &&
-                engineCallName(statement.value) === "startEngine",
-        );
+        const start = block.statements.findIndex(isEngineStartStatement);
         const engineLocal = this.engineProgram?.facts.engineLocal;
         // A realm application awaits its engine's start instead.
         if (!engineLocal || this.engineProgram?.facts.realm)
@@ -4383,11 +4275,10 @@ class ProgramEmitter {
               readonly at: number;
           }
         | undefined {
-        const starts = (each: IrStatement): boolean =>
-            each.kind === "expression" &&
-            engineCallName(each.value) === "startEngine";
         const index = block.statements.findIndex(
-            (each) => each.kind === "try" && each.body.statements.some(starts),
+            (each) =>
+                each.kind === "try" &&
+                each.body.statements.some(isEngineStartStatement),
         );
         const statement = block.statements[index];
         if (
@@ -4399,7 +4290,7 @@ class ProgramEmitter {
         )
             return undefined;
         const body = statement.body.statements;
-        const at = body.findIndex(starts);
+        const at = body.findIndex(isEngineStartStatement);
         let returns = false;
         for (const each of [statement.body, statement.finalizer])
             walker(
@@ -4514,7 +4405,7 @@ class ProgramEmitter {
                 return this.braced(this.block(statement.body, scope));
             case "if":
                 return [
-                    `if (${condition(this.test(statement.test, scope))}) {`,
+                    `if (${cppCondition(this.test(statement.test, scope))}) {`,
                     ...indent(this.block(statement.then, scope)),
                     ...(statement.otherwise
                         ? [
@@ -4579,7 +4470,7 @@ class ProgramEmitter {
                           ]
                         : []
                     : [
-                          `${frame.returned} = ${value ? this.expression(value, kind, scope) : this.convert("bbl::ir::Value()", "value", kind, node)};`,
+                          `${frame.returned} = ${value ? this.expression(value, kind, scope) : this.undefinedAs(kind, node)};`,
                       ];
             frame.returns = true;
             return [
@@ -4623,7 +4514,7 @@ class ProgramEmitter {
     ): string[] {
         if (!expression.delegate)
             return [
-                `co_yield ${expression.value ? this.expression(expression.value, "value", scope) : "bbl::ir::Value()"};`,
+                `co_yield ${expression.value ? this.expression(expression.value, "value", scope) : UNDEFINED_VALUE_CPP};`,
             ];
         const iteration = this.temporary();
         const next = this.temporary();
@@ -4645,7 +4536,7 @@ class ProgramEmitter {
     ): string[] {
         if (scope.result !== "value")
             return [
-                `co_return ${value ? this.expression(value, scope.result, scope) : this.convert("bbl::ir::Value()", "value", scope.result, scope.function.declaration)};`,
+                `co_return ${value ? this.expression(value, scope.result, scope) : this.undefinedAs(scope.result, scope.function.declaration)};`,
             ];
         return [
             value
@@ -4760,9 +4651,9 @@ class ProgramEmitter {
             );
             return [
                 ...(statement.testAfter
-                    ? ["do {", ...body, `} while (${condition(test)});`]
+                    ? ["do {", ...body, `} while (${cppCondition(test)});`]
                     : [
-                          `for (; ${condition(test)}; ${update}) {`,
+                          `for (; ${cppCondition(test)}; ${update}) {`,
                           ...body,
                           "}",
                       ]),
@@ -4871,7 +4762,7 @@ class ProgramEmitter {
                 entities,
             );
         if (filled) return [filled];
-        const iterable = held(this.storage.representation(statement.iterable));
+        const iterable = this.heldOf(statement.iterable);
         const elements = elementsOf(iterable);
         if (elements) {
             // A native array's elements by index, to its live length.
@@ -4907,9 +4798,7 @@ class ProgramEmitter {
         // A native map's `keys()` or `values()` (`mapIteration`): each
         // entry's part.
         const iteration = mapIteration(statement.iterable);
-        const map =
-            iteration &&
-            entriesOf(held(this.storage.representation(iteration.receiver)));
+        const map = iteration && entriesOf(this.heldOf(iteration.receiver));
         const container = map ? iteration.receiver : statement.iterable;
         const entries = map ? undefined : entriesOf(iterable);
         const part = map && (iteration.part === "keys" ? "first" : "second");
@@ -4930,7 +4819,7 @@ class ProgramEmitter {
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
-                    `const auto ${values} = ${this.expression(container, map ? held(this.storage.representation(container)) : iterable, scope)};`,
+                    `const auto ${values} = ${this.expression(container, map ? this.heldOf(container) : iterable, scope)};`,
                     `for (const auto& ${member} : ${values}) {`,
                     ...indent([
                         this.declaration(
@@ -4968,7 +4857,7 @@ class ProgramEmitter {
         scope: Scope,
     ): string[] {
         const object = this.temporary();
-        const kind = held(this.storage.representation(statement.object));
+        const kind = this.heldOf(statement.object);
         if (dictionaryOf(kind)) {
             // A native dictionary's keys as JavaScript orders them, one
             // deleted before its turn skipped.
@@ -5034,7 +4923,7 @@ class ProgramEmitter {
         const tests = statement.cases.flatMap((clause, index) =>
             clause.test
                 ? [
-                      `if (${condition(this.strictEquality(subject, this.operand(clause.test, scope), clause.test.node).cpp)}) ${selected} = ${index};`,
+                      `if (${cppCondition(this.strictEquality(subject, this.operand(clause.test, scope), clause.test.node).cpp)}) ${selected} = ${index};`,
                   ]
                 : [],
         );
@@ -5236,7 +5125,7 @@ class ProgramEmitter {
 
     /** The expression held as storage decided for it. */
     private spell(expression: IrExpression, scope: Scope): Spelled {
-        const kind = held(this.storage.representation(expression));
+        const kind = this.heldOf(expression);
         const natural = this.natural(expression, kind, scope);
         if (
             kind === "number" &&
@@ -5271,11 +5160,7 @@ class ProgramEmitter {
     private unconverted(expression: IrExpression, scope: Scope): Operand {
         return this.operandOf(
             expression,
-            this.natural(
-                expression,
-                held(this.storage.representation(expression)),
-                scope,
-            ),
+            this.natural(expression, this.heldOf(expression), scope),
         );
     }
 
@@ -5550,7 +5435,7 @@ class ProgramEmitter {
                 if (whole)
                     return this.engineResult(
                         whole,
-                        held(this.storage.representation(expression)),
+                        this.heldOf(expression),
                         node,
                     );
                 const surface = this.surfaceCanvasRead(expression, scope);
@@ -5573,7 +5458,7 @@ class ProgramEmitter {
                             expression.name,
                             expression,
                         ),
-                        held(this.storage.representation(expression)),
+                        this.heldOf(expression),
                         node,
                     );
                 const kindRead = this.engineKindRead(expression, scope);
@@ -5601,7 +5486,7 @@ class ProgramEmitter {
                 if (whole)
                     return this.engineResult(
                         whole,
-                        held(this.storage.representation(expression)),
+                        this.heldOf(expression),
                         node,
                     );
                 const named = this.namedEngineRead(expression, scope);
@@ -5688,8 +5573,7 @@ class ProgramEmitter {
                 if (
                     indexed.kind === "local" &&
                     this.stringIndexes.has(indexed.local) &&
-                    held(this.storage.representation(expression.index)) ===
-                        "number"
+                    this.heldOf(expression.index) === "number"
                 )
                     return {
                         cpp: `bbl::ir::string_element(${this.localName(indexed.local)}_units, ${this.expression(expression.index, "number", scope)})`,
@@ -5732,7 +5616,7 @@ class ProgramEmitter {
                 return this.arrayLiteral(expression, scope);
             case "closure": {
                 // A native closure is its cells.
-                const kind = held(this.storage.representation(expression));
+                const kind = this.heldOf(expression);
                 if (closureOf(kind) === undefined)
                     return this.closure(expression.function, scope, node);
                 if (this.withSelf.has(expression.function))
@@ -5842,7 +5726,7 @@ class ProgramEmitter {
                     return {
                         cpp: this.immediate(
                             this.heldType(kind),
-                            `if (${condition(test)}) return ${then}; return ${otherwise};`,
+                            `if (${cppCondition(test)}) return ${then}; return ${otherwise};`,
                         ),
                         held: kind,
                     };
@@ -6184,7 +6068,7 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const node = expression.node;
-        const kind = held(this.storage.representation(expression));
+        const kind = this.heldOf(expression);
         const object = this.operand(expression.object, scope);
         const given = this.operand(expression.index, scope);
         // A key its type says is a number, held dynamically, is read as one.
@@ -6344,7 +6228,7 @@ class ProgramEmitter {
                         prelude: holder.prelude,
                         read: `static_cast<double>(${holder.cpp}.size())`,
                         write: (value) =>
-                            `bbl::ir::native_set_length(${holder.cpp}, ${value});`,
+                            `bbl::js::array_truncate(${holder.cpp}, ${value});`,
                         held: "number",
                         lvalue: false,
                     };
@@ -6379,15 +6263,10 @@ class ProgramEmitter {
                             lvalue: false,
                         };
                     }
-                    const field = this.nativeField(struct, target.name, node);
-                    return {
-                        prelude: holder.prelude,
-                        read: `${holder.cpp}->${field.cpp}`,
-                        write: (value) =>
-                            `${holder.cpp}->${field.cpp} = ${value};`,
-                        held: field.held,
-                        lvalue: true,
-                    };
+                    return this.structFieldPlace(
+                        holder,
+                        this.nativeField(struct, target.name, node),
+                    );
                 }
                 this.dynamicReceiver(target.object, "A property store", node);
                 const holder = this.temporary();
@@ -6478,15 +6357,10 @@ class ProgramEmitter {
                         scope,
                         settled,
                     );
-                    const field = this.nativeField(struct, String(at), node);
-                    return {
-                        prelude: holder.prelude,
-                        read: `${holder.cpp}->${field.cpp}`,
-                        write: (value) =>
-                            `${holder.cpp}->${field.cpp} = ${value};`,
-                        held: field.held,
-                        lvalue: true,
-                    };
+                    return this.structFieldPlace(
+                        holder,
+                        this.nativeField(struct, String(at), node),
+                    );
                 }
                 const names = stringLiteralValues(target.index.type);
                 if (struct !== undefined && names) {
@@ -6640,11 +6514,7 @@ class ProgramEmitter {
         scope: Scope,
         byReference = false,
     ): { readonly prelude: readonly string[]; readonly cpp: string } {
-        const cpp = this.expression(
-            object,
-            held(this.storage.representation(object)),
-            scope,
-        );
+        const cpp = this.expression(object, this.heldOf(object), scope);
         if (/^[A-Za-z_]\w*$/.test(cpp)) return { prelude: [], cpp };
         const holder = this.temporary();
         // A struct's field is an lvalue a store writes through; another
@@ -6691,7 +6561,7 @@ class ProgramEmitter {
         // held natively: nothing to store.
         if (expression.overwritten && place.held !== "value")
             return {
-                cpp: this.convert(UNDEFINED_VALUE_CPP, "value", kind, node),
+                cpp: this.undefinedAs(kind, node),
                 held: kind,
             };
         const store = (value: Spelled): string =>
@@ -6794,7 +6664,7 @@ class ProgramEmitter {
         const owner =
             read.kind === "property" &&
             read.name === "buffer" &&
-            typedOf(held(this.storage.representation(read.object)))
+            typedOf(this.heldOf(read.object))
                 ? read.object
                 : undefined;
         const source = this.operand(owner ?? buffer.value, scope);
@@ -6843,7 +6713,7 @@ class ProgramEmitter {
             )
                 touches = true;
         }).expression(expression.value);
-        const part = held(this.storage.representation(expression.value));
+        const part = this.heldOf(expression.value);
         if (touches || (part !== "string" && part !== "number"))
             return undefined;
         const value = this.expression(expression.value, part, scope);
@@ -7512,7 +7382,7 @@ class ProgramEmitter {
     ): Spelled {
         const object = this.temporary();
         const fields = expression.layout.fields;
-        const kind = held(this.storage.representation(expression));
+        const kind = this.heldOf(expression);
         const struct = structOf(kind);
         if (struct !== undefined)
             return this.spreadStructLiteral(expression, struct, scope);
@@ -7536,7 +7406,7 @@ class ProgramEmitter {
                     const half = (fn: IrFunction | undefined): string =>
                         fn
                             ? this.closure(fn, scope, expression.node).cpp
-                            : "bbl::ir::Value()";
+                            : UNDEFINED_VALUE_CPP;
                     return `bbl::ir::define_accessor(${object}, ${stringLiteral(fields[member.field]!.name)}, ${half(member.get)}, ${half(member.set)});`;
                 }
             }
@@ -7573,7 +7443,7 @@ class ProgramEmitter {
                 };
         }
         // A native dictionary's own property: removed; a delete is true.
-        if (dictionaryOf(held(this.storage.representation(target.object)))) {
+        if (dictionaryOf(this.heldOf(target.object))) {
             const holder = this.nativeHolder(target.object, scope);
             const key =
                 target.kind === "property"
@@ -7678,7 +7548,7 @@ class ProgramEmitter {
         const fields = this.nativeStruct(struct).fields;
         if (
             fields.length === 0 ||
-            !fields.every((field) => /^(?:0|[1-9]\d{0,8})$/.test(field.name))
+            !fields.every((field) => keyIndex(field.name) !== undefined)
         )
             return refuse(node, "A native struct is read at a computed key.");
         const kind = this.storedHeld(fields[0]!.representation);
@@ -7720,6 +7590,20 @@ class ProgramEmitter {
     }
 
     /** A native struct's field `name`: its member and how it is held. */
+    /** A native struct's field as a place, through the struct reference `holder` holds. */
+    private structFieldPlace(
+        holder: { readonly prelude: readonly string[]; readonly cpp: string },
+        field: { readonly cpp: string; readonly held: Held },
+    ): SpelledPlace {
+        return {
+            prelude: holder.prelude,
+            read: `${holder.cpp}->${field.cpp}`,
+            write: (value) => `${holder.cpp}->${field.cpp} = ${value};`,
+            held: field.held,
+            lvalue: true,
+        };
+    }
+
     private nativeField(
         struct: number,
         name: string,
@@ -7739,7 +7623,7 @@ class ProgramEmitter {
     }
 
     /** How a stored value is held: `void` stores as a value. */
-    private storedHeld(representation: Representation): Held {
+    private storedHeld(representation: IrRepresentation): Held {
         const kind = held(representation);
         return kind === "void" ? "value" : kind;
     }
@@ -7749,7 +7633,7 @@ class ProgramEmitter {
         expression: IrExpression & { kind: "object" },
         scope: Scope,
     ): Spelled {
-        const kind = held(this.storage.representation(expression));
+        const kind = this.heldOf(expression);
         // A dictionary (`Record<string, V>`) made empty.
         if (dictionaryOf(kind) && expression.fields.length === 0)
             return { cpp: `${this.heldType(kind)}()`, held: kind };
@@ -7916,7 +7800,7 @@ class ProgramEmitter {
         expression: IrExpression & { kind: "array" },
         scope: Scope,
     ): Spelled {
-        const kind = held(this.storage.representation(expression));
+        const kind = this.heldOf(expression);
         // A tuple's struct: its elements, by index.
         const tuple = structOf(kind);
         if (tuple !== undefined)
@@ -7946,7 +7830,7 @@ class ProgramEmitter {
                         `${this.heldType(kind)} ${values}; ${expression.elements
                             .map((element) =>
                                 element.spread
-                                    ? `bbl::ir::native_append(${values}, ${spread(element.value)});`
+                                    ? `bbl::js::array_append(${values}, ${spread(element.value)});`
                                     : `${values}.push_back(${this.expression(element.value, native, scope)});`,
                             )
                             .join(" ")} return ${values};`,
@@ -8008,7 +7892,7 @@ class ProgramEmitter {
                 ? this.convert("index", second, kind, node)
                 : element
                   ? this.convert("element", element, kind, node)
-                  : this.convert(UNDEFINED_VALUE_CPP, "value", kind, node);
+                  : this.undefinedAs(kind, node);
         });
         const call = `${this.functionNames.get(fn)!}(${[...this.environment(fn, scope, node), ...receiver, ...parameters].join(", ")})`;
         const returned = held(this.resultRepresentation(fn));
@@ -8172,14 +8056,14 @@ class ProgramEmitter {
                 slots.push(() =>
                     parameter.initializer
                         ? "std::nullopt"
-                        : this.convert("bbl::ir::Value()", "value", kind, node),
+                        : this.undefinedAs(kind, node),
                 );
                 continue;
             }
             // A defaulted parameter given a dynamic value takes its default where it is undefined.
             const dynamic =
                 parameter.initializer !== undefined &&
-                held(this.storage.representation(argument.value)) === "value";
+                this.heldOf(argument.value) === "value";
             const index = take(
                 argument,
                 dynamic ? "value" : kind,
@@ -8307,7 +8191,7 @@ class ProgramEmitter {
                                         "value",
                                         scope,
                                     )
-                                  : "bbl::ir::Value()",
+                                  : UNDEFINED_VALUE_CPP,
                           ]
                         : [];
                 const environment = this.environment(fn, scope, node);
@@ -8404,7 +8288,7 @@ class ProgramEmitter {
                     node,
                 ).operands;
                 return {
-                    cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? "bbl::ir::Value()"})`,
+                    cpp: `bbl::ir::construct_error(self, ${message?.cpp ?? UNDEFINED_VALUE_CPP})`,
                     held: "void",
                 };
             }
@@ -8453,7 +8337,7 @@ class ProgramEmitter {
                 if (engineValue)
                     return this.engineResult(
                         engineValue,
-                        held(this.storage.representation(expression)),
+                        this.heldOf(expression),
                         node,
                     );
                 // An engine object's method of no result, read as a value
@@ -9259,7 +9143,7 @@ class ProgramEmitter {
             const held = hold(this.chainLink(part, kind, scope, statements));
             return optional ? presentPast(held) : held;
         };
-        const stored = held(this.storage.representation(link));
+        const stored = this.heldOf(link);
         const as = (natural: Spelled): Spelled => ({
             cpp: this.convert(natural.cpp, natural.held, stored, node),
             held: stored,
@@ -9397,7 +9281,7 @@ class ProgramEmitter {
                             target.cpp,
                             this.numeric(index, node),
                             elements,
-                            held(this.storage.representation(link)),
+                            this.heldOf(link),
                             node,
                         ),
                     );
@@ -9464,7 +9348,7 @@ class ProgramEmitter {
                                 ),
                             );
                             return as({
-                                cpp: "bbl::ir::Value()",
+                                cpp: UNDEFINED_VALUE_CPP,
                                 held: "value",
                             });
                         }
@@ -9689,9 +9573,8 @@ class ProgramEmitter {
     private servedEventCalls: Set<ts.Node> | undefined;
 
     /**
-     * A timer of an engine program: on the engine's queues, as the entry
-     * compiler runs it (`engineTimeout` and the engine calls of
-     * schedulers.ts); undefined for another call, or without an engine,
+     * A timer of an engine program: on the engine's queues
+     * (`engineTimeout` and the engine calls of schedulers.ts); undefined for another call, or without an engine,
      * where the realm's event loop runs timers. An animation frame is the
      * engine's frame; in a realm, once the engine is stopped, the window's
      * repaint on the realm's loop, which the browser goes on with, a
@@ -9888,7 +9771,7 @@ class ProgramEmitter {
     ): Spelled {
         const node = site.node;
         // A native array's construction and methods are the native array's.
-        const result = held(this.storage.representation(site));
+        const result = this.heldOf(site);
         if (name === "Object.values" && elementsOf(result))
             return this.nativeValues(args, result, scope, node);
         if (!receiver && containerOf(result)) {
@@ -9914,8 +9797,8 @@ class ProgramEmitter {
             args.length === 1 &&
             source &&
             !source.spread &&
-            (elementsOf(held(this.storage.representation(source.value))) ||
-                typedOf(held(this.storage.representation(source.value))))
+            (elementsOf(this.heldOf(source.value)) ||
+                typedOf(this.heldOf(source.value)))
         )
             speller = dynamicTypedConstruction(name) ?? speller;
         if (receiver && elementsOf(receiver.held)) {
@@ -9944,9 +9827,7 @@ class ProgramEmitter {
         // them (array indices ascending first).
         const keyed = args.length === 1 ? args[0]! : undefined;
         if (name === "Object.keys" && keyed && !keyed.spread) {
-            const struct = structOf(
-                held(this.storage.representation(keyed.value)),
-            );
+            const struct = structOf(this.heldOf(keyed.value));
             if (struct !== undefined) {
                 const ordered = ownKeyOrder(
                     this.nativeStruct(struct).fields.map((field) => field.name),

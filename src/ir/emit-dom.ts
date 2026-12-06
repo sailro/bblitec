@@ -58,7 +58,11 @@ import {
 } from "../compiler/ui-style-properties.js";
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
-import { holdsOnly, isNullable, unionMembers } from "../compiler/type-facts.js";
+import {
+    holdsOnly,
+    isNullable,
+    presentMembers,
+} from "../compiler/type-facts.js";
 import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
@@ -122,10 +126,7 @@ export function domViewOf(
         read.kind === "property" &&
         (read.name === "style" || read.name === "dataset")
     ) {
-        const present = unionMembers(read.object.type).filter(
-            (member) =>
-                !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
-        );
+        const present = presentMembers(read.object.type);
         if (
             present.length > 0 &&
             present.every(
@@ -217,12 +218,9 @@ function declaredTags(object: EngineOperand): ReadonlySet<string> | undefined {
 
 /** The tags each present member of an element type names; undefined where one names none. */
 function elementTypeTags(type: ts.Type): ReadonlySet<string> | undefined {
-    const tags = unionMembers(type)
-        .filter(
-            (member) =>
-                !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
-        )
-        .map((member) => elementInterfaceTag(member.getSymbol()?.name ?? ""));
+    const tags = presentMembers(type).map((member) =>
+        elementInterfaceTag(member.getSymbol()?.name ?? ""),
+    );
     return tags.length > 0 && tags.every((tag) => tag !== undefined)
         ? new Set(tags)
         : undefined;
@@ -280,10 +278,7 @@ function createdTag(object: EngineOperand): string | null | undefined {
 
 /** Whether an element handle is a canvas's 2D context (`canvas-2d.ts`), which is its canvas's handle. */
 function isCanvas2DContext(object: EngineOperand): boolean {
-    const present = unionMembers(object.expression.type).filter(
-        (member) =>
-            !(member.flags & (ts.TypeFlags.Null | ts.TypeFlags.Undefined)),
-    );
+    const present = presentMembers(object.expression.type);
     return (
         present.length > 0 &&
         present.every(
@@ -520,8 +515,7 @@ export interface UiElementStore {
 
 /**
  * An `innerHTML` store of markup creating form controls: the elements of
- * the markup the run stores built (`spellAuthoredMarkup`), as the entry
- * compiler builds them.
+ * the markup the run stores built (`spellAuthoredMarkup`).
  */
 function authoredMarkupCpp(
     engine: string,
@@ -674,9 +668,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     `A store of a value not held as a number to a canvas's ${name} is not spelled yet.`,
                 ),
         )};`;
-    // A form control's state, and the boolean attributes the entry
-    // compiler reflects (`ELEMENT_BOOLEANS`), from a value held as a
-    // boolean.
+    // A form control's state, and the boolean attributes it reflects
+    // (`ELEMENT_BOOLEANS`), from a value held as a boolean.
     const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
     if (flag) {
         const tag = declaredTag(object);

@@ -34,7 +34,6 @@ export const PROJECTED_UI_STYLE_PROPERTIES = new Set<string>([
     "animation",
     "animation-delay",
     "animation-duration",
-    "transition-duration",
     "background",
     "background-color",
     "background-clip",
@@ -289,17 +288,26 @@ export function auditsUiStyleValue(nativeProperty: string): boolean {
  * keyword first. A border image's source is packaged, which the caller
  * does.
  */
+/** A declaration's value without its `!important` mark, and whether it had one. */
+export function splitUiImportant(value: string): {
+    readonly value: string;
+    readonly important: boolean;
+} {
+    const mark = /\s*!\s*important\s*$/i.exec(value);
+    return mark
+        ? { value: value.slice(0, mark.index), important: true }
+        : { value, important: false };
+}
+
 export function rewrittenUiStyleValue(property: string, value: string): string {
     if (UI_BORDER_LINE_PROPERTIES.includes(property)) {
         // RmlUi's border shorthands read width, style and color in that
         // order and reset nothing they omit; spell every CSS value so.
-        const important = /\s*!important\s*$/i.exec(value);
-        const line = uiBorderLine(
-            important ? value.slice(0, important.index) : value,
-        );
+        const marked = splitUiImportant(value);
+        const line = uiBorderLine(marked.value);
         return line === undefined
             ? value
-            : line + (important ? " !important" : "");
+            : line + (marked.important ? " !important" : "");
     }
     return canonicalUiTransformOrigin(value);
 }

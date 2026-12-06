@@ -56,7 +56,6 @@ const resourceMetadataFields = {
         "recordGetters",
         "recordSetters",
         "runtimeRecordCpp",
-        "runtimeRecordMark",
         "sharedRecordContainer",
         "retainedNativeRecord",
         "recordProperties",

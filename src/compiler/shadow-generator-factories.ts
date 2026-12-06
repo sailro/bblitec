@@ -98,19 +98,7 @@ const esmDirectionalOptions = [
 ] as const;
 
 /** The ESM ordinal is generation's, not an option the scene passes. */
-const esmDirectionalEmitted = [
-    "mapSize",
-    "depthScale",
-    "bias",
-    "blurKernel",
-    "blurScale",
-    "darkness",
-    "frustumEdgeFalloff",
-    "orthoMinZ",
-    "orthoMaxZ",
-    "forceRefreshEveryFrame",
-    "esmIndex",
-] as const;
+const esmDirectionalEmitted = [...esmDirectionalOptions, "esmIndex"] as const;
 
 /**
  * What separates one pinned generator factory from another.

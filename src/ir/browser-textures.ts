@@ -14,7 +14,7 @@ import {
 } from "../compiler/browser-texture-function.js";
 import { findRepositoryRoot } from "../upstream-source.js";
 import { unview } from "./engine.js";
-import { PINNED_PACKAGE } from "./frontend.js";
+import { pinnedOperationCallee } from "./frontend.js";
 import type { IrExpression, IrProgram } from "./model.js";
 import { refuse } from "./refusal.js";
 import { rewriteFunction, walkFunction } from "./walk.js";
@@ -75,11 +75,7 @@ export function bakeBrowserTextureCalls(
                 kind: "call",
                 node,
                 type,
-                callee: {
-                    kind: "intrinsic",
-                    name: `${PINNED_PACKAGE}#bakedBrowserTexture`,
-                    optional: false,
-                },
+                callee: pinnedOperationCallee("bakedBrowserTexture"),
                 arguments: [engine],
                 optional: false,
             };

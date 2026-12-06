@@ -363,6 +363,9 @@ import {
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
+    isGenerationRecord,
+    numberLanes,
+    recordLanes,
     localsStoredThrough,
     programRoots,
     reachedFunctions,
@@ -750,6 +753,7 @@ import {
     type PbrSubsurfaceField,
     pbrLayerArguments,
     pbrLayerOptionNames,
+    pbrLayerOptionRefusal,
 } from "../pbr-layer-setters.js";
 import {
     soleClassMethod,
@@ -1869,8 +1873,8 @@ function pageElementId(expression: IrExpression): string | undefined {
 }
 
 /**
- * Each `innerHTML` store of markup generation knows, lowered as the entry
- * compiler lowers it (`lowerUiStaticMarkup`), its elements numbered per
+ * Each `innerHTML` store of markup generation knows, lowered by
+ * `lowerUiStaticMarkup`, its elements numbered per
  * owner: the local holding an element from its creation, never
  * reassigned. A query of such an owner whose one store is all the content
  * the program gives it finds the markup's elements at generation
@@ -2956,7 +2960,7 @@ function reachOnce(
         get sceneManifest() {
             return sceneManifest;
         },
-        fail: (node: ts.Node, message: string): never => refuse(node, message),
+        fail: refuse,
         isRuntimeResourceConstruction: () => false,
     };
     /**
@@ -2968,7 +2972,7 @@ function reachOnce(
         if (document !== UNKNOWN_AT_GENERATION) {
             const graph: unknown =
                 typeof document === "string" ? JSON.parse(document) : document;
-            if (!isPlainRecord(graph))
+            if (!isGenerationRecord(graph))
                 return refuse(
                     source.node,
                     "A node-particle graph is a JSON object.",
@@ -3114,9 +3118,9 @@ function reachOnce(
      */
     let unorderedDepth = 0;
     const sceneManifest = new SceneManifestRecorder({
-        fail: (node, message) => refuse(node, message),
+        fail: refuse,
         failAtFile: (message) => refuse(sourceFile, message),
-        refuseLoweredSite: (site, message) => refuse(site, message),
+        refuseLoweredSite: refuse,
         hasFeature: (feature) => features.has(feature),
         hasRegisteredScene: () => registered,
         isInFrameCallback: () => false,
@@ -3224,7 +3228,7 @@ function reachOnce(
         symbols: new CompilerSymbols(checker),
         options,
         unwrap: (expression) => unwrapExpression(expression),
-        fail: (node, message) => refuse(node, message),
+        fail: refuse,
     };
     /** The module export a zero-argument call of a scene module names, which generation runs. */
     const executedModule = (call: IrExpression) =>
@@ -3483,8 +3487,8 @@ function reachOnce(
         return { attachment, known: arm === undefined };
     };
     /**
-     * A render-texture slot's value (`describe`), checked as the entry
-     * compiler's `compileRenderTextureValue` checks it: a render target, or
+     * A render-texture slot's value (`describe`), checked as
+     * `compileRenderTextureValue` checks it: a render target, or
      * a texture a task publishes (`taskTextures`).
      */
     const renderTextureSlot = (
@@ -3500,7 +3504,7 @@ function reachOnce(
                 `${describe} is a render target or a texture a task publishes here.`,
             );
         compileRenderTextureValue(
-            { fail: (node, message) => refuse(node, message) },
+            { fail: refuse },
             value.node,
             texture
                 ? { kind: "render-texture", cpp: "", ...texture.facts }
@@ -3564,7 +3568,7 @@ function reachOnce(
             if (!RENDER_TARGET_OPTION_NAMES.includes(option.name))
                 refuse(bag.node, RENDER_TARGET_OPTIONS_REFUSAL);
         const tables = {
-            fail: (node: ts.Node, message: string) => refuse(node, message),
+            fail: refuse,
         };
         const field = (name: string) => objectField(bag, name);
         const text = (name: string) => {
@@ -3869,8 +3873,7 @@ function reachOnce(
         };
         // A uniform the material's block reads (`decidePbrMaterialOptions`):
         // generation's number, or one bound at run time from its field, which
-        // the composition row then leaves to the pin's default, as the entry
-        // compiler's.
+        // the composition row then leaves to the pin's default.
         const uniform = (name: string) => {
             const value = field(name);
             if (!value) return undefined;
@@ -4284,8 +4287,7 @@ function reachOnce(
     };
 
     /**
-     * The document a graph option is at generation, as the entry
-     * compiler's `staticDocumentText` proves it: what `generationDocument`
+     * The document a graph option is at generation: what `generationDocument`
      * knows, or packaged text with the local JSON edits generation follows
      * (`documentValue`). The run still fetches, parses and writes;
      * generation reads only the bytes the pinned compiler must see.
@@ -4365,7 +4367,7 @@ function reachOnce(
         if (graph !== UNKNOWN_AT_GENERATION) {
             // Generation reads the graph: a document it decoded included.
             consumedOptions.add(json);
-            if (!isPlainRecord(graph))
+            if (!isGenerationRecord(graph))
                 refuse(
                     json.node,
                     "A node material JSON document must be an object.",
@@ -4691,11 +4693,8 @@ function reachOnce(
         value: IrExpression,
         count: 2 | 3,
     ): Color3Lanes | Vec2Lanes | undefined => {
-        const known = generationValue(value);
-        if (!isGenerationList(known) || known.length !== count)
-            return undefined;
-        const lanes = known.filter((lane) => typeof lane === "number");
-        if (lanes.length !== count) return undefined;
+        const lanes = numberLanes(generationValue(value), count);
+        if (!lanes) return undefined;
         const [first = 0, second = 0, third = 0] = lanes;
         return count === 3 ? [first, second, third] : [first, second];
     };
@@ -4734,7 +4733,6 @@ function reachOnce(
         index: number,
     ): IrExpression | undefined =>
         call.kind === "call" ? call.arguments[index]?.value : undefined;
-    /** A string argument generation knows (a URL). */
     /** The member of the pinned `enumName` an argument names, by name or by the value generation knows. */
     const pinnedEnumArgument = (
         value: IrExpression,
@@ -4757,19 +4755,15 @@ function reachOnce(
     /**
      * The URLs a fetch of a known prefix and a run-time name ending it may
      * request (`fetch(BASE + name)`, `${BASE}/${name}`): each file of the
-     * local directory the prefix names (`packagedDirectory`), as the entry
-     * compiler packages it; undefined for another URL.
+     * local directory the prefix names (`packagedDirectory`); undefined for
+     * another URL.
      */
     const directoryUrls = (
         url: IrExpression,
         node: ts.Node,
     ): readonly string[] | undefined => {
         // Through a local never reassigned, its initializer.
-        const read = unview(url);
-        const value =
-            read.kind === "local" && !read.local.reassigned
-                ? unview(localInitializer(read.local) ?? read)
-                : read;
+        const value = heldValue(url);
         let prefix: string | undefined;
         if (value.kind === "binary" && value.operator === "+") {
             const head = generationValue(value.left);
@@ -4799,15 +4793,11 @@ function reachOnce(
     /**
      * The packaged files a URL whose unknown parts the known ones frame
      * may name (`${BASE}/${name}.png`): those of the one directory its
-     * known prefix names matching the frame (`packagedFiles`, the entry
-     * compiler's); undefined for another URL.
+     * known prefix names matching the frame (`packagedFiles`); undefined
+     * for another URL.
      */
     const patternUrls = (url: IrExpression): readonly string[] | undefined => {
-        const read = unview(url);
-        const value =
-            read.kind === "local" && !read.local.reassigned
-                ? unview(localInitializer(read.local) ?? read)
-                : read;
+        const value = heldValue(url);
         if (value.kind !== "template") return undefined;
         const parts: (string | undefined)[] = [value.strings[0] ?? ""];
         for (const [index, each] of value.values.entries()) {
@@ -5618,8 +5608,8 @@ function reachOnce(
                 if (atRunTime || assetRegistry.gltfAlreadyLoaded())
                     refuse(call.node, BONE_CONTROL.order);
                 return undefined;
-            // The loader's camera activation, in run order as the entry
-            // compiler records it; the call spells nothing.
+            // The loader's camera activation, in run order; the call
+            // spells nothing.
             case "enableGltfCameras":
                 if (atRunTime)
                     refuse(
@@ -6618,9 +6608,9 @@ function reachOnce(
                 const fields =
                     known !== undefined &&
                     known !== UNKNOWN_AT_GENERATION &&
-                    isKnownList(known)
+                    isGenerationList(known)
                         ? known.map((field) =>
-                              isKnownRecord(field) &&
+                              isGenerationRecord(field) &&
                               typeof field.name === "string" &&
                               typeof field.type === "string"
                                   ? { name: field.name, type: field.type }
@@ -6650,8 +6640,7 @@ function reachOnce(
                     reachFeature("sprite:billboard", call.node);
                 } else if (held === "text-renderable") {
                     // A text renderable's pipeline is settled before the
-                    // first attachment and the engine's start (the entry
-                    // compiler's text admissions).
+                    // first attachment and the engine's start.
                     if (textAttached || started)
                         refuse(
                             call.node,
@@ -6717,7 +6706,7 @@ function reachOnce(
                     object.layout.fields.flatMap((field, at) => {
                         const value = object.fields[at];
                         if (!names.includes(field.name))
-                            refuse(object.node, setter.refusal);
+                            refuse(object.node, pbrLayerOptionRefusal(setter));
                         return value ? [[field.name, value] as const] : [];
                     }),
                 );
@@ -7007,7 +6996,7 @@ function reachOnce(
                             {
                                 checker,
                                 resolveStaticExpression: unwrapExpression,
-                                fail: (node, message) => refuse(node, message),
+                                fail: refuse,
                                 holdsScene,
                             },
                             call.node,
@@ -7809,7 +7798,7 @@ function reachOnce(
                 const options = argument(call, 2);
                 const known = options ? generationValue(options) : {};
                 if (
-                    !isPlainRecord(known) ||
+                    !isGenerationRecord(known) ||
                     Object.entries(known).some(
                         ([name, value]) =>
                             !(
@@ -7906,7 +7895,7 @@ function reachOnce(
                 const known = options && generationValue(options);
                 if (
                     options &&
-                    (!isPlainRecord(known) ||
+                    (!isGenerationRecord(known) ||
                         Object.keys(known).some((key) => key !== "autoStart") ||
                         (known["autoStart"] !== undefined &&
                             typeof known["autoStart"] !== "boolean"))
@@ -7916,7 +7905,7 @@ function reachOnce(
                         "registerNodeParticleSet takes 'autoStart', a boolean generation knows.",
                     );
                 const autoStart =
-                    isPlainRecord(known) &&
+                    isGenerationRecord(known) &&
                     typeof known["autoStart"] === "boolean"
                         ? known["autoStart"]
                         : pinnedDefaultFlag("nodeParticleAutoStart");
@@ -8917,7 +8906,7 @@ function reachOnce(
                 const known = options && generationValue(options);
                 if (
                     !options ||
-                    !isKnownRecord(known) ||
+                    !isGenerationRecord(known) ||
                     Object.keys(known).some(
                         (key) =>
                             !(
@@ -8957,7 +8946,7 @@ function reachOnce(
                 const descriptor = argument(call, 1);
                 if (!descriptor) return undefined;
                 const known = generationValue(descriptor);
-                if (!isKnownRecord(known))
+                if (!isGenerationRecord(known))
                     return refuse(
                         descriptor.node,
                         SAMPLER_DESCRIPTOR_REFUSAL.unknown,
@@ -9809,8 +9798,8 @@ function reachOnce(
                 unstoredAreaLightImages.add(call);
                 return { kind: "area-light-image" };
             }
-            // The candidate containers, each packaged, as the entry
-            // compiler reads its suffixes (`ktxContainerCandidates`).
+            // The candidate containers, each packaged
+            // (`ktxContainerCandidates`).
             case "loadKtxTexture2D": {
                 const { url } = knownString(call, 1, name);
                 const suffixes = argument(call, 2);
@@ -9841,8 +9830,8 @@ function reachOnce(
                 );
                 return { kind: "texture", storage: "file" };
             }
-            // The `.basis` file generation transcodes, packaged as the entry
-            // compiler's: `basis-loader.ts` sets the texture object's invertY.
+            // The `.basis` file generation transcodes, packaged:
+            // `basis-loader.ts` sets the texture object's invertY.
             case "loadBasisTexture2D": {
                 const { url } = knownString(call, 1, name);
                 const path = assetPathCpp(
@@ -10239,8 +10228,8 @@ function reachOnce(
                 );
                 return undefined;
             }
-            // Its options, each a value generation knows, as the entry
-            // compiler reads them; its skybox refuses after a rotation.
+            // Its options, each a value generation knows; its skybox
+            // refuses after a rotation.
             case "addDdsEnvironmentBackground": {
                 texturedSkybox(
                     args[0],
@@ -10509,7 +10498,7 @@ function reachOnce(
                 const options = argument(call, 1);
                 const known = options ? generationValue(options) : {};
                 if (
-                    !isKnownRecord(known) ||
+                    !isGenerationRecord(known) ||
                     Object.keys(known).some(
                         (name) => name !== "previousDepth",
                     ) ||
@@ -11010,7 +10999,6 @@ function reachOnce(
         else if (ssao?.record === "task" && name === "normalTexture")
             storeSpellings.set(read, { kind: "ssao-normal", input: "read" });
     };
-    /** A store to an engine object's property; `plain` for `=`, not a compound one. */
     /**
      * The textures a material slot took a copy of, in run order, which a
      * later write of a UV transform property would not reach
@@ -11288,8 +11276,7 @@ function reachOnce(
         }
         // A material's record field store: one family's member
         // (`materialRecordField`) on a material of that family, and what
-        // the store changes of composition is recorded as the entry
-        // compiler records it.
+        // the store changes of composition is recorded.
         if (
             owner?.kind === "material" &&
             (MATERIAL_COMPOSITION_STORES.includes(name) ||
@@ -11656,8 +11643,8 @@ function reachOnce(
      */
     /**
      * Each arc-rotate camera's construction and the scalar stores run
-     * order made on it, while generation knows them all (the entry
-     * compiler's `arcRotateProgram` and `noteCameraRecordWrite`): what a
+     * order made on it, while generation knows them all
+     * (`arcRotateProgram`): what a
      * flow-map node-particle build replays. Null once a write it cannot
      * replay reached the camera.
      */
@@ -11679,7 +11666,7 @@ function reachOnce(
         const target = argument(call, 3);
         const known = target && generationValue(target);
         const axis = (name: "x" | "y" | "z"): number | undefined => {
-            if (!isPlainRecord(known)) return undefined;
+            if (!isGenerationRecord(known)) return undefined;
             const lane = known[name];
             return lane === undefined
                 ? 0
@@ -11868,7 +11855,7 @@ function reachOnce(
             {
                 unwrap: unwrapExpression,
                 checker,
-                fail: (at, message) => refuse(at, message),
+                fail: refuse,
             },
             node,
         );
@@ -12003,8 +11990,8 @@ function reachOnce(
     };
     /**
      * Whether a store is the material assignment of a recursive walk over a
-     * node's children that reaches it only for a mesh (the entry
-     * compiler's `isRecursiveImportedMeshWalk`): every scene node has
+     * node's children that reaches it only for a mesh
+     * (`isRecursiveImportedMeshWalk`): every scene node has
      * `children` and `rotationQuaternion`, so its arm runs exactly where
      * the node holds `_gpu`.
      */
@@ -12046,8 +12033,7 @@ function reachOnce(
         // its own (`makesOwnMeshes`): a loaded asset's, which takes its
         // material as a mesh generation does not know. Any mesh's
         // `receiveShadows` the run stores on its record, which the dynamic
-        // receivers compose (`recordReceiveShadowsStore`), as the entry
-        // compiler's store on a mesh it holds at run time.
+        // receivers compose (`recordReceiveShadowsStore`).
         const loadedMesh: Reached = { kind: "runtime-mesh" };
         const walked =
             name === "material" && recursiveMeshWalkStore(stored.node);
@@ -12763,10 +12749,8 @@ function reachOnce(
             const record = (
                 known: GenerationValue | typeof UNKNOWN_AT_GENERATION,
             ): Readonly<Record<string, GenerationValue>> =>
-                typeof known === "object" &&
-                known !== null &&
-                !Array.isArray(known)
-                    ? (known as Readonly<Record<string, GenerationValue>>)
+                isGenerationRecord(known)
+                    ? known
                     : fail(
                           "A splat fragment is a pinned export or an object literal generation knows.",
                       );
@@ -13194,7 +13178,6 @@ function reachOnce(
             ? { kind: "runtime-mesh", walk: first.walk }
             : { kind: "runtime-mesh" };
     };
-    /** `map.<method>(...)` on a local (`Map.prototype.set`, `get`, `has`), its arguments none spread. */
     /** A Map's `method` call: its receiver, key and (a set's) stored value; undefined for another value. */
     const mapMethodCall = (
         value: IrExpression,
@@ -13497,12 +13480,7 @@ function reachOnce(
             const entitiesOf = (
                 value: IrExpression,
             ): IrExpression | undefined => {
-                const read = unview(value);
-                const initializer =
-                    read.kind === "local" && !read.local.reassigned
-                        ? localInitializer(read.local)
-                        : undefined;
-                const entity = initializer ? unview(initializer) : read;
+                const entity = heldValue(value);
                 const list =
                     entity.kind === "element"
                         ? unview(entity.object)
@@ -14505,17 +14483,21 @@ function reachOnce(
      * read of it an element read or a `length` read no store targets, or a
      * `for...of`'s iterable.
      */
+    let storeTargets: Set<object> | undefined;
     const lengthKept = (local: IrLocal): boolean => {
-        const targets = new Set<object>();
-        for (const fn of program.functions)
-            walkFunction(fn, (each) => {
-                if (
-                    each.kind === "assign" ||
-                    each.kind === "update" ||
-                    each.kind === "delete"
-                )
-                    targets.add(each.target);
-            });
+        if (!storeTargets) {
+            storeTargets = new Set<object>();
+            for (const fn of program.functions)
+                walkFunction(fn, (each) => {
+                    if (
+                        each.kind === "assign" ||
+                        each.kind === "update" ||
+                        each.kind === "delete"
+                    )
+                        storeTargets!.add(each.target);
+                });
+        }
+        const targets = storeTargets;
         let reads = 0;
         let kept = 0;
         // The local itself, or one branch of a choice of it.
@@ -14722,8 +14704,8 @@ function reachOnce(
     /**
      * A counted loop (`countedLoop`) the reach walks once per iteration:
      * one whose body needs run order (`iterable`), or gives a mesh a
-     * material its counter chooses (`choosesMaterialBy`, the entry
-     * compiler's per-iteration specialization), left by no jump; whether
+     * material its counter chooses (`choosesMaterialBy`), left by no
+     * jump; whether
      * it was. Any other loop is walked out of run order.
      */
     const iterate = (loop: IrStatement & { kind: "loop" }): boolean => {
@@ -14906,7 +14888,8 @@ function reachOnce(
                 });
                 return found;
             });
-        const markOwner = enclosing(mark)?.owner;
+        const markFn = enclosing(mark);
+        const markOwner = markFn?.owner;
         const restores: IrExpression[] = [];
         for (const fn of program.functions)
             walkFunction(fn, (store) => {
@@ -14937,13 +14920,11 @@ function reachOnce(
                     return;
                 const held = unview(store.value);
                 // A local the mark's function sees, which nothing reassigns.
-                const markFn = enclosing(mark);
-                const storeFn = enclosing(store);
                 if (
                     held.kind === "local" &&
                     !held.local.reassigned &&
                     markFn &&
-                    (markFn === storeFn || markFn.captures.includes(held.local))
+                    (markFn === fn || markFn.captures.includes(held.local))
                 ) {
                     restores.push({
                         ...store,
@@ -14987,7 +14968,7 @@ function reachOnce(
                     !field ||
                     stores !== 1 ||
                     !markOwner ||
-                    storeFn?.owner !== markOwner
+                    fn.owner !== markOwner
                 )
                     fail(
                         "markMaterialUboDirty where a material holds an array other than a local its mark sees or a field of the mark's own `this` its class stores once is not reached yet.",
@@ -15017,7 +14998,7 @@ function reachOnce(
         get sceneManifest() {
             return sceneManifest;
         },
-        fail: (node: ts.Node, message: string): never => refuse(node, message),
+        fail: refuse,
     };
     /**
      * Erases what generation consumed (`generated`): its statements, the
@@ -15811,14 +15792,7 @@ function reachOnce(
     };
     /** What a program function's one `return` with a value returns; undefined for another. */
     const soleReturn = (fn: IrFunction): IrExpression | undefined => {
-        const returns: IrExpression[] = [];
-        walker(
-            () => undefined,
-            (statement) => {
-                if (statement.kind === "return" && statement.value)
-                    returns.push(statement.value);
-            },
-        ).block(fn.body);
+        const returns = returnedValues(fn);
         return returns.length === 1 ? returns[0] : undefined;
     };
     /**
@@ -16886,12 +16860,7 @@ function reachOnce(
         bytes: IrExpression | undefined,
     ): readonly string[] | undefined => {
         // Through the local a spilled await holds them in (`spillLeadingAwaits`).
-        const held = bytes && unview(bytes);
-        const spilled =
-            held?.kind === "local" && !held.local.reassigned
-                ? localInitializer(held.local)
-                : bytes;
-        const awaited = spilled && unview(spilled);
+        const awaited = bytes && heldValue(bytes);
         const read =
             awaited?.kind === "await" ? unview(awaited.value) : undefined;
         if (
@@ -16945,11 +16914,12 @@ function reachOnce(
                           ? expression.class.construct
                           : undefined;
                 if (callee) {
-                    callers.set(callee, [...(callers.get(callee) ?? []), fn]);
-                    callSites.set(callee, [
-                        ...(callSites.get(callee) ?? []),
-                        expression,
-                    ]);
+                    let calling = callers.get(callee);
+                    if (!calling) callers.set(callee, (calling = []));
+                    calling.push(fn);
+                    let sites = callSites.get(callee);
+                    if (!sites) callSites.set(callee, (sites = []));
+                    sites.push(expression);
                 }
                 // An engine object passed to a parameter whose object type
                 // names none, a property of which the program reads:
@@ -16977,8 +16947,8 @@ function reachOnce(
                     return;
                 }
                 // A run-time fetch selects among the packaged files of the
-                // URLs it may fetch (`packagedFetchCandidate`, the entry
-                // compiler's owned response), a missing one rejecting.
+                // URLs it may fetch (`packagedFetchCandidate`), a missing
+                // one rejecting.
                 if (name === "fetch" && expression.kind === "call")
                     refusalUnit(
                         expression.node,
@@ -17292,24 +17262,13 @@ function reachOnce(
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             if (
-                expression.kind === "call" &&
-                expression.callee.kind === "intrinsic" &&
-                CREATE_ELEMENT.includes(expression.callee.name) &&
+                creationTag(expression) === "style" &&
                 !heldCreations.has(expression)
-            ) {
-                const [tag] = expression.arguments;
-                const known =
-                    tag && !tag.spread ? unview(tag.value) : undefined;
-                if (
-                    known?.kind === "constant" &&
-                    typeof known.value === "string" &&
-                    known.value.toLowerCase() === "style"
-                )
-                    refuse(
-                        expression.node,
-                        "A created <style> element held other than in a local from its creation is not reached yet.",
-                    );
-            }
+            )
+                refuse(
+                    expression.node,
+                    "A created <style> element held other than in a local from its creation is not reached yet.",
+                );
             // A known style attribute (`lowerUiAttributeLiteral`).
             if (
                 expression.kind === "call" &&
@@ -17582,8 +17541,7 @@ function reachOnce(
             ? WINDOW_DOCUMENT_ENGINE_CPP
             : STORED_ENGINE_CPP;
         if (page?.hostUi) reachFeature("ui:rml", sourceFile);
-        // A presentation host presents its primary canvas (the entry
-        // compiler's `primaryPresentationCanvas`).
+        // A presentation host presents its primary canvas.
         if (facts.presentationHost)
             for (const feature of [
                 "ui:rml",
@@ -17775,8 +17733,8 @@ function reachOnce(
     if (mixed.length === 0) eraseGenerated();
     sceneManifest.settle();
     // The KTX2 images the program's packaged bytes hold, where a load
-    // selects one by content (`demandContentImages`), as the entry
-    // compiler packages them once its walk is done.
+    // selects one by content (`demandContentImages`), packaged once the
+    // walk is done.
     assetRegistry.registerContentImages();
 
     const positions = (nodes: readonly ts.Node[]): Set<number> =>
@@ -18185,7 +18143,7 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's uniforms are a list.");
     const uniforms = uniformList.map((entry, index): string => {
         if (typeof entry === "string") return entry;
-        if (!isKnownRecord(entry))
+        if (!isGenerationRecord(entry))
             return fail(
                 "Shader uniforms must be string or typed object literals.",
             );
@@ -18242,7 +18200,7 @@ function sceneShaderMaterial(
         (entry): CompiledShaderSampler => {
             const declaration =
                 typeof entry === "string" ? { name: entry } : entry;
-            if (!isKnownRecord(declaration))
+            if (!isGenerationRecord(declaration))
                 return fail(
                     "Shader samplers must be names or declaration object literals.",
                 );
@@ -18288,8 +18246,7 @@ function sceneShaderMaterial(
         },
     );
     checkShaderSamplerCount(samplerDeclarations.length, fail);
-    // Each external texture a WGSL name beside its companion, as the entry
-    // compiler's `compileShaderExternalTextures` reads them.
+    // Each external texture a WGSL name beside its companion.
     const externalList = knownList(known.externalTextures ?? []);
     if (!externalList)
         return fail("createShaderMaterial's externalTextures are a list.");
@@ -18304,14 +18261,13 @@ function sceneShaderMaterial(
         externalTextures.length,
         fail,
     );
-    // Each storage buffer a `{ name, type }` declaration, as the entry
-    // compiler's `compileShaderStorageBuffers` checks it.
+    // Each storage buffer a `{ name, type }` declaration.
     const storageList = knownList(known.storageBuffers ?? []);
     if (!storageList)
         return fail("createShaderMaterial's storageBuffers are a list.");
     const storageBuffers = storageList.map((entry) => {
         if (
-            !isKnownRecord(entry) ||
+            !isGenerationRecord(entry) ||
             Object.keys(entry).some((key) => key !== "name" && key !== "type")
         )
             return fail(
@@ -18332,7 +18288,7 @@ function sceneShaderMaterial(
     });
     checkShaderStorageBufferCount(storageBuffers.length, fail);
     const declaredDefines = known.defines ?? {};
-    if (!isKnownRecord(declaredDefines))
+    if (!isGenerationRecord(declaredDefines))
         return fail("createShaderMaterial's defines are an object.");
     const defines = sortShaderDefines(
         Object.entries(declaredDefines).map(([name, define]) => {
@@ -18592,7 +18548,7 @@ function effectWrapperDescriptor(value: IrExpression) {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return fail(
             "createEffectWrapper's descriptor is not an object generation knows here.",
         );
@@ -18608,7 +18564,7 @@ function effectWrapperDescriptor(value: IrExpression) {
     if (!bindings)
         return fail("createEffectWrapper 'bindings' is an array literal.");
     const entries = bindings.map((entry): EffectBindingEntry => {
-        if (!isKnownRecord(entry))
+        if (!isGenerationRecord(entry))
             return fail("An effect binding is an object literal.");
         for (const field of Object.keys(entry))
             if (
@@ -18690,7 +18646,7 @@ function effectRendererOptions(value: IrExpression): string {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return fail(
             "createEffectRenderer's options are not an object generation knows here.",
         );
@@ -18702,7 +18658,7 @@ function effectRendererOptions(value: IrExpression): string {
     const { clear, clearColor } = known;
     if (clear !== undefined && typeof clear !== "boolean")
         fail("createEffectRenderer's clear takes a boolean.");
-    if (clearColor !== undefined && !isKnownRecord(clearColor))
+    if (clearColor !== undefined && !isGenerationRecord(clearColor))
         return fail("createEffectRenderer's clearColor is an object.");
     const channel = (name: string, fallback: string): string => {
         const part = clearColor?.[name];
@@ -18728,7 +18684,7 @@ function spriteAtlasOptions(
     site: ts.Node,
 ): SpriteAtlasLoadOptions {
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return refuse(
             value.node,
             "loadSpriteAtlas's options are not an object generation knows here.",
@@ -18760,7 +18716,7 @@ function spriteAtlasOptions(
         return { [name]: String(field) };
     };
     const textureOptions = known.textureOptions ?? {};
-    if (!isKnownRecord(textureOptions))
+    if (!isGenerationRecord(textureOptions))
         return refuse(site, "loadSpriteAtlas's textureOptions is an object.");
     for (const name of Object.keys(textureOptions))
         if (name !== "addressModeU" && name !== "addressModeV")
@@ -18812,7 +18768,7 @@ function texture2DSettings(
 } {
     if (!value) return texture2DSettingsOf({}, site);
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return refuse(
             value.node,
             "loadTexture2D's options are not an object generation knows here.",
@@ -18849,7 +18805,7 @@ function runTimeTexture2DSettings(
     for (const member of members) {
         if (member.kind === "spread") {
             const spread = generationValue(member.value);
-            if (!isKnownRecord(spread))
+            if (!isGenerationRecord(spread))
                 return refuse(
                     member.value.node,
                     "loadTexture2D's options spread an object generation knows here.",
@@ -18893,8 +18849,7 @@ function texture2DSettingsOf(
     loaderOptions: Texture2DOptions | undefined;
 } {
     const settings = defaultTexture2DLoadSettings();
-    // Without a pinned spelling for one of them, none (as the entry
-    // compiler records them).
+    // Without a pinned spelling for one of them, none.
     let loaderOptions: Texture2DOptions | undefined = {};
     const record = <Name extends keyof Texture2DOptions>(
         name: Name,
@@ -19023,9 +18978,7 @@ function ssaoMember(member: { object: IrExpression; name: string }): boolean {
         );
     const settings = pinnedResourceValueKind(member.object.type);
     return (
-        settings === "ssao-temporal" ||
-        settings === "ssao-half-resolution" ||
-        settings === "ssao-motion-pruning"
+        settings !== undefined && Object.hasOwn(SSAO_REACHED_RECORDS, settings)
     );
 }
 
@@ -19076,7 +19029,7 @@ function reachedTaskDescriptor(
         return { value, known: generationValue(value) };
     };
     return {
-        fail: (node, message) => refuse(node, message),
+        fail: refuse,
         site: options.node,
         names: object.layout.fields.map((field) => field.name),
         property: (name) => objectField(options, name)?.node,
@@ -19170,7 +19123,7 @@ function knownOptionValue(
                     ? ["x", "y"]
                     : ["x", "y", "width", "height"];
             if (
-                !isPlainRecord(known) ||
+                !isGenerationRecord(known) ||
                 Object.keys(known).length !== fields.length ||
                 !fields.every((field) => field in known)
             )
@@ -19242,8 +19195,7 @@ function spelledTaskDescriptor(
 }
 
 /**
- * `createTextRenderable`'s options, spelled at run time as the entry
- * compiler's `compileRenderableOptions` snapshots them: each field in
+ * `createTextRenderable`'s options, snapshotted at run time: each field in
  * source order, a transform's components each read once in source order
  * then stored whole; `{}` where none are passed.
  */
@@ -20034,19 +19986,6 @@ function lineName(
           );
 }
 
-/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
-function recordLanes(
-    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
-    lanes: readonly string[],
-): number[] | undefined {
-    if (value === UNKNOWN_AT_GENERATION || !isKnownRecord(value))
-        return undefined;
-    const numbers = lanes
-        .map((lane) => value[lane])
-        .filter((lane): lane is number => typeof lane === "number");
-    return numbers.length === lanes.length ? numbers : undefined;
-}
-
 function isRgba(lanes: number[]): lanes is [number, number, number, number] {
     return lanes.length === 4;
 }
@@ -20092,19 +20031,12 @@ function gridOptions(options: IrExpression): Record<string, unknown> {
     return read;
 }
 
-/** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
 /**
  * Whether a loader's URL is an object URL: `URL.createObjectURL(...)`, or a
  * local nothing reassigns it initializes (`objectUrlArgument`).
  */
 function objectUrlArgument(value: IrExpression | undefined): boolean {
-    if (!value) return false;
-    const read = unview(value);
-    const held =
-        read.kind === "local" && !read.local.reassigned
-            ? localInitializer(read.local)
-            : read;
-    const call = held && unview(held);
+    const call = value && heldValue(value);
     return (
         call?.kind === "call" &&
         call.callee.kind === "intrinsic" &&
@@ -20560,30 +20492,11 @@ function computeBindingResourcesCpp(
         );
 }
 
-/** Whether a value generation knows is a list (`Array.isArray` types it `any[]`). */
-function isKnownList(
-    value: GenerationValue,
-): value is readonly GenerationValue[] {
-    return Array.isArray(value);
-}
-
 /** A list generation knows, or undefined. */
 function knownList(
     value: GenerationValue,
 ): readonly GenerationValue[] | undefined {
-    return isKnownList(value) ? value : undefined;
-}
-
-/** A list of `count` numbers generation knows, or undefined. */
-function numberLanes(
-    value: GenerationValue | undefined,
-    count: number,
-): number[] | undefined {
-    if (!Array.isArray(value) || value.length !== count) return undefined;
-    const lanes = value.filter(
-        (lane): lane is number => typeof lane === "number",
-    );
-    return lanes.length === count ? lanes : undefined;
+    return isGenerationList(value) ? value : undefined;
 }
 
 /**
@@ -20613,14 +20526,6 @@ export function containerLiteralEntity(
         : undefined;
 }
 
-/** A parsed JSON object. */
-/** Whether a generation value is a plain object (no array, no null). */
-export function isPlainRecord(
-    value: unknown,
-): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
 /**
  * A property animation's document as generation knows it
  * (`AnimationDocument`): numbers and booleans spelled as the literals
@@ -20634,7 +20539,7 @@ function animationDocument(
     const document: AnimationDocument = {
         fail,
         field: (name) => {
-            if (!isKnownRecord(known))
+            if (!isGenerationRecord(known))
                 return fail(
                     "A property animation's record is an object generation knows here.",
                 );
@@ -20671,7 +20576,6 @@ function animationDocument(
     return document;
 }
 
-/** An object literal's value generation knows. */
 /**
  * A pure-2D binding's options as generation knows them (`SPRITE2D_OPTIONS`),
  * over the pin's defaults; `runtimeOrigin` where a literal's `originPx`
@@ -20685,36 +20589,24 @@ function sprite2dKnownOptions(options: IrExpression | undefined): {
     const resolved: ParticleSprite2DOptions = sprite2dDefaults();
     if (!options) return { options: resolved, runtimeOrigin: false };
     const literal = unview(options);
-    const originField =
+    const origin =
         literal.kind === "object"
-            ? literal.layout.fields.findIndex(
-                  (each) => each.name === "originPx",
-              )
-            : -1;
+            ? objectFields(literal)?.get("originPx")
+            : undefined;
     const runtimeOrigin =
-        literal.kind === "object" &&
-        originField >= 0 &&
-        generationValue(literal.fields[originField]!) === UNKNOWN_AT_GENERATION;
+        origin !== undefined &&
+        generationValue(origin) === UNKNOWN_AT_GENERATION;
     // The fields generation knows, the run's origin left out.
-    let known = generationValue(options);
-    if (literal.kind === "object" && runtimeOrigin) {
-        const fields: { [key: string]: GenerationValue } = {};
-        let unknown = false;
-        for (const [index, each] of literal.layout.fields.entries()) {
-            if (index === originField) continue;
-            const value = generationValue(literal.fields[index]!);
-            if (value === UNKNOWN_AT_GENERATION) unknown = true;
-            else fields[each.name] = value;
-        }
-        known = unknown ? UNKNOWN_AT_GENERATION : fields;
-    }
+    const known = runtimeOrigin
+        ? knownFieldsBut(literal, "originPx")
+        : generationValue(options);
     const fail = (message: string): never => refuse(options.node, message);
     const record = (
         value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
         keys: readonly string[],
         refusal: string,
     ): { readonly [key: string]: GenerationValue } =>
-        isKnownRecord(value) &&
+        isGenerationRecord(value) &&
         Object.keys(value).every((key) => keys.includes(key))
             ? value
             : fail(refusal);
@@ -20785,7 +20677,7 @@ function generationJson(
         const items = value.map(generationJson);
         return items.every((item) => item !== undefined) ? items : undefined;
     }
-    if (!isKnownRecord(value)) return undefined;
+    if (!isGenerationRecord(value)) return undefined;
     const record: { [key: string]: LocalCubemapJson } = {};
     for (const [key, member] of Object.entries(value)) {
         const json = generationJson(member);
@@ -20816,18 +20708,6 @@ function knownFieldsBut(
     return known;
 }
 
-function isKnownRecord(
-    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
-): value is { readonly [key: string]: GenerationValue } {
-    return (
-        value !== UNKNOWN_AT_GENERATION &&
-        value !== null &&
-        typeof value === "object" &&
-        !Array.isArray(value)
-    );
-}
-
-/** `loadEnvironment`'s options, as generation knows them; refuses others. */
 /**
  * `loadHdrEnvironment`'s options generation knows, each the pin's default
  * where omitted (`hdrEnvironmentRefusal` judges them).
@@ -20838,7 +20718,7 @@ function hdrEnvironmentOptions(
 ): HdrEnvironmentLoadOptions {
     if (!value) return NO_HDR_ENVIRONMENT_OPTIONS;
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return refuse(
             value.node,
             "loadHdrEnvironment's options are not an object generation knows here.",
@@ -20889,7 +20769,7 @@ function ddsEnvironmentBrdfUrl(
 ): string {
     if (!value) return "";
     const known = generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return refuse(
             value.node,
             "loadDdsEnvironment's options are not an object generation knows here.",
@@ -20908,6 +20788,7 @@ function ddsEnvironmentBrdfUrl(
     return typeof known.brdfUrl === "string" ? known.brdfUrl : "";
 }
 
+/** `loadEnvironment`'s options, as generation knows them; refuses others. */
 function environmentOptions(
     value: IrExpression | undefined,
     site: ts.Node,
@@ -20918,7 +20799,7 @@ function environmentOptions(
     const known = runtimeBrdf
         ? knownFieldsBut(value, "brdfUrl")
         : generationValue(value);
-    if (!isKnownRecord(known))
+    if (!isGenerationRecord(known))
         return refuse(
             value.node,
             "loadEnvironment's options are not an object generation knows here.",
@@ -20988,13 +20869,13 @@ function knownBlendState(
     fail: (message: string) => never,
 ): CompiledBlendState {
     if (
-        !isKnownRecord(blend) ||
+        !isGenerationRecord(blend) ||
         !Object.keys(blend).every((key) => key === "color" || key === "alpha")
     )
         return fail("A blend state requires color and alpha components.");
     return blendStateOf((side) => {
         const component = blend[side];
-        if (!isKnownRecord(component))
+        if (!isGenerationRecord(component))
             return fail(`A blend state requires ${side}.`);
         const literal = (name: "operation" | "srcFactor" | "dstFactor") => {
             const value = component[name];
@@ -21064,7 +20945,6 @@ const MESH_DEFORMATIONS = [
     },
 ] as const;
 
-/** The engine object properties whose stores the reach records (`store`). */
 /** A node-particle system's lifecycle and animation steps, which a native set's system runs at run time. */
 const NATIVE_PARTICLE_STEPS: readonly string[] = [
     "startParticleSystem",
@@ -21072,6 +20952,7 @@ const NATIVE_PARTICLE_STEPS: readonly string[] = [
     "animateParticleSystem",
 ];
 
+/** The engine object properties whose stores the reach records (`store`). */
 const RECORDED_STORES: readonly string[] = [
     ...materialRecordProperties(),
     "diffuseTexture",
@@ -21093,7 +20974,6 @@ interface EngineFunctions {
     readonly pending: ReadonlyMap<IrFunction, IrExpression>;
 }
 
-/** The functions that run engine operations, themselves or through the program functions they call. */
 /**
  * Whether an expression writes through a value typed as a camera: a store,
  * update or delete whose place's object chain holds one, or a method call
@@ -21137,12 +21017,8 @@ function argumentChoices(argument: IrExpression): IrExpression[] {
     const owner = value.kind === "property" ? unview(value.object) : undefined;
     const iterable =
         owner?.kind === "local" ? loopIterable(owner.local) : undefined;
-    const held = iterable && unview(iterable);
     // Through a local declared with the list, never reassigned.
-    const list =
-        held?.kind === "local" && !held.local.reassigned
-            ? unview(localInitializer(held.local) ?? held)
-            : held;
+    const list = iterable && heldValue(iterable);
     if (value.kind === "property" && list?.kind === "array") {
         const fields = list.elements.map((element) =>
             element.spread
@@ -21246,7 +21122,7 @@ function retainedClearColor(
     const literal = unview(color).kind === "object";
     // Its channels `names` (all it has by default), each a number.
     const numbers = (names?: readonly string[]): boolean =>
-        isKnownRecord(known) &&
+        isGenerationRecord(known) &&
         (names ?? Object.keys(known)).every(
             (name) => typeof known[name] === "number",
         );

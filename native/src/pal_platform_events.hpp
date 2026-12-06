@@ -392,10 +392,15 @@ public:
         document_entries_ = std::move(forward);
     }
 
+    /** The Window realm's own entries' prefixes and names (`answer_replay_entry`). */
+    static constexpr std::string_view dataset_prefix = "Dataset@";
+    static constexpr std::string_view global_call_prefix = "GlobalCall@";
+    static constexpr std::string_view device_loss_entry = "DeviceLoss";
+
     /** `Dataset@key=value`, `GlobalCall@name` and `DeviceLoss`. */
     static bool is_document_entry(std::string_view code) {
-        return code.starts_with("Dataset@") || code.starts_with("GlobalCall@") ||
-               code == "DeviceLoss";
+        return code.starts_with(dataset_prefix) || code.starts_with(global_call_prefix) ||
+               code == device_loss_entry;
     }
 
     void dispatch(long frame, SDL_Window* window, Engine& engine) {

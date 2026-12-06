@@ -31,6 +31,7 @@ import {
     engineCallName,
     generationValue,
     isGenerationList,
+    isGenerationRecord,
     knownLoopElements,
     localCalledFunctions,
     localsStoredThrough,
@@ -677,7 +678,7 @@ function elementSelector(
         const outcomes = elements.map((element) =>
             path.length === 0
                 ? element
-                : isRecord(element)
+                : isGenerationRecord(element)
                   ? element[path[0]!]
                   : undefined,
         );
@@ -1165,13 +1166,15 @@ function boundParameters(arm: Arm): Map<IrLocal, GenerationValue> {
             continue;
         }
         const root = values.get(selector.parameter);
-        const record: Record<string, GenerationValue> = isRecord(root)
+        const record: Record<string, GenerationValue> = isGenerationRecord(root)
             ? { ...root }
             : {};
         let holder = record;
         for (const name of selector.path.slice(0, -1)) {
             const inner = holder[name];
-            const copy: Record<string, GenerationValue> = isRecord(inner)
+            const copy: Record<string, GenerationValue> = isGenerationRecord(
+                inner,
+            )
                 ? { ...inner }
                 : {};
             holder[name] = copy;
@@ -1182,12 +1185,6 @@ function boundParameters(arm: Arm): Map<IrLocal, GenerationValue> {
         values.set(selector.parameter, record);
     }
     return values;
-}
-
-function isRecord(
-    value: GenerationValue | undefined,
-): value is { readonly [key: string]: GenerationValue } {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**

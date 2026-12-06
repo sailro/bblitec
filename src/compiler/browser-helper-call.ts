@@ -36,9 +36,7 @@ export function isCanvasElement(
 
 /**
  * What a pipeline knows of a helper call's arguments and of the program,
- * which {@link isBrowserOnlyHelperCall} decides over: the entry
- * compiler's from its bindings and lowered values, the IR's from the
- * checker alone.
+ * which {@link isBrowserOnlyHelperCall} decides over, from the checker.
  */
 export interface BrowserHelperFacts {
     readonly checker: ts.TypeChecker;

@@ -1,15 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCompilerProgram } from "../src/compiler/program.js";
-import { engineStage, irPrimaryCanvasContext } from "../src/ir/engine.js";
-import { lowerProgram } from "../src/ir/frontend.js";
-import { printProgram } from "../src/ir/print.js";
+import { lowered, staged } from "./ir-fixture.js";
 
 // The packages a program imports that a native build replaces.
 
 test("the physics engine module's import and load reach nothing, and need no event loop", () => {
-    const { program, checker, sourceFile } = createCompilerProgram(
-        `import HavokPhysics from "@babylonjs/havok";
+    const source = `import HavokPhysics from "@babylonjs/havok";
 import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 
 async function main(): Promise<void> {
@@ -23,11 +19,9 @@ async function main(): Promise<void> {
 }
 
 main().catch(console.error);
-`,
-        "ir-physics-module.ts",
-    );
-    const ir = lowerProgram(program, checker, sourceFile);
-    const lines = printProgram(ir, checker).split("\n");
+`;
+    // The frontend's IR, before the engine stage reads it.
+    const lines = lowered(source, "ir-physics-module.ts").split("\n");
     assert.ok(
         lines.some((line) =>
             /declare hknp#\d+ = constant\(undefined\)/.test(line),
@@ -39,12 +33,5 @@ main().catch(console.error);
         !lines.some((line) => line.includes("locateFile")),
         lines.join("\n"),
     );
-    assert.equal(
-        engineStage(
-            ir,
-            checker,
-            irPrimaryCanvasContext(program, checker, sourceFile),
-        ).realm,
-        false,
-    );
+    assert.equal(staged(source, "ir-physics-module.ts").facts.realm, false);
 });

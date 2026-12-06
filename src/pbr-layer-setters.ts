@@ -78,8 +78,8 @@ export interface PbrLayerSetter {
         readonly feature: Feature;
         readonly refusal: string;
     }[];
-    /** The refusal of an option the setter does not reach. */
-    readonly refusal: string;
+    /** The layer's name in the refusal of an option it does not reach (`pbrLayerOptionRefusal`). */
+    readonly label: string;
     /** Records the call on PBR material `index`. */
     readonly record: (
         manifest: Pick<
@@ -117,8 +117,7 @@ export const PBR_LAYER_SETTERS: Readonly<
             },
             { name: "bumpTextureScale", default: "clearcoatBumpTextureScale" },
         ],
-        refusal:
-            "Reached clearcoat options support isEnabled, intensity, roughness, indexOfRefraction, and bumpTextureScale.",
+        label: "clearcoat",
         record: (manifest, index, layer) => {
             const intensity = layer.number("intensity");
             const roughness = layer.number("roughness");
@@ -156,8 +155,7 @@ export const PBR_LAYER_SETTERS: Readonly<
                 default: "iridescenceMaximumThickness",
             },
         ],
-        refusal:
-            "Reached iridescence options support isEnabled, intensity, indexOfRefraction, minimumThickness, and maximumThickness.",
+        label: "iridescence",
         record: (manifest, index, layer) => {
             const intensity = layer.number("intensity");
             const indexOfRefraction = layer.number("indexOfRefraction");
@@ -203,8 +201,7 @@ export const PBR_LAYER_SETTERS: Readonly<
                     "Sheen albedoScaling must be a static boolean; it selects the composed fragment.",
             },
         ],
-        refusal:
-            "Reached sheen options support isEnabled, color, roughness, intensity, texture, and albedoScaling.",
+        label: "sheen",
         record: (manifest, index, layer) => {
             const color = layer.color("color");
             const roughness = layer.number("roughness");
@@ -239,8 +236,7 @@ export const PBR_LAYER_SETTERS: Readonly<
                     "An anisotropy direction must be a static [x, y].",
             },
         ],
-        refusal:
-            "Reached anisotropy options support isEnabled, intensity, and direction.",
+        label: "anisotropy",
         record: (manifest, index, layer) => {
             const intensity = layer.number("intensity");
             const direction = layer.vec2("direction");
@@ -283,6 +279,12 @@ export const PBR_TRACKED_LAYER_FIELDS: Readonly<
     },
 };
 
+/** The refusal of an option a layer setter does not reach, naming those it does. */
+export function pbrLayerOptionRefusal(setter: PbrLayerSetter): string {
+    const names = pbrLayerOptionNames(setter);
+    return `Reached ${setter.label} options support ${names.slice(0, -1).join(", ")}, and ${names.at(-1)!}.`;
+}
+
 /** The option names a layer setter reaches: the flag, its values, its texture and its switches. */
 export function pbrLayerOptionNames(setter: PbrLayerSetter): string[] {
     return [
@@ -291,6 +293,36 @@ export function pbrLayerOptionNames(setter: PbrLayerSetter): string[] {
         ...(setter.texture ? [setter.texture.name] : []),
         ...(setter.switches ?? []).map((each) => each.name),
     ];
+}
+
+/** A pinned material default of `lanes` lanes (a number by default): its value and its C++. */
+function pinnedLayerDefault(
+    name: PinnedMaterialDefaultName,
+    lanes: 1,
+): { readonly value: number; readonly cpp: string };
+function pinnedLayerDefault(
+    name: PinnedMaterialDefaultName,
+    lanes: 3,
+): { readonly value: Color3Lanes; readonly cpp: string };
+function pinnedLayerDefault(
+    name: PinnedMaterialDefaultName,
+    lanes: 1 | 2 | 3 | undefined,
+): { readonly value: PbrLayerKnownValue | undefined; readonly cpp: string };
+function pinnedLayerDefault(
+    name: PinnedMaterialDefaultName,
+    lanes: 1 | 2 | 3 | undefined,
+): { readonly value: PbrLayerKnownValue | undefined; readonly cpp: string } {
+    return lanes === 3
+        ? {
+              value: pinnedDefaultColor3(name),
+              cpp: pinnedDefaultColor3Cpp(name),
+          }
+        : lanes === 2
+          ? { value: pinnedDefaultVec2(name), cpp: pinnedDefaultVec2Cpp(name) }
+          : {
+                value: pinnedDefaultNumber(name),
+                cpp: pinnedDefaultFloatCpp(name),
+            };
 }
 
 /**
@@ -324,11 +356,7 @@ export function pbrLayerArguments(
     setter.options.forEach((each, index) => {
         const value = passed[index]
             ? passed[index].known
-            : each.lanes === 3
-              ? pinnedDefaultColor3(each.default)
-              : each.lanes === 2
-                ? pinnedDefaultVec2(each.default)
-                : pinnedDefaultNumber(each.default);
+            : pinnedLayerDefault(each.default, each.lanes).value;
         if (value !== undefined) known.set(each.name, value);
     });
     return {
@@ -338,11 +366,7 @@ export function pbrLayerArguments(
                 ...setter.options.map(
                     (each, index) =>
                         passed[index]?.cpp() ??
-                        (each.lanes === 3
-                            ? pinnedDefaultColor3Cpp(each.default)
-                            : each.lanes === 2
-                              ? pinnedDefaultVec2Cpp(each.default)
-                              : pinnedDefaultFloatCpp(each.default)),
+                        pinnedLayerDefault(each.default, each.lanes).cpp,
                 ),
             ].join(", ");
         },
@@ -516,15 +540,9 @@ export function pbrSubsurfaceCall(
     const [intensityField, colorField, diffusionField, minField, maxField] =
         PBR_SUBSURFACE.fields;
     const number = (field: PbrSubsurfaceField) =>
-        resolve.number(field) ?? {
-            value: pinnedDefaultNumber(field.default),
-            cpp: pinnedDefaultFloatCpp(field.default),
-        };
+        resolve.number(field) ?? pinnedLayerDefault(field.default, 1);
     const color = (field: PbrSubsurfaceField) =>
-        resolve.color(field) ?? {
-            value: pinnedDefaultColor3(field.default),
-            cpp: pinnedDefaultColor3Cpp(field.default),
-        };
+        resolve.color(field) ?? pinnedLayerDefault(field.default, 3);
     const intensity = number(intensityField);
     const tint = color(colorField);
     const diffusionDistance = color(diffusionField);

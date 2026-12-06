@@ -8,6 +8,7 @@ import { linksThisContext } from "./host-ui.js";
 import {
     uiAppendChildCpp,
     uiAppendTextCpp,
+    uiClassNameRefusal,
     uiCreateElementCpp,
     uiSetAttributeCpp,
     uiSetInnerRmlCpp,
@@ -180,9 +181,12 @@ export function parseAuthoredMarkup(
                 )
                     fail(`attribute '${name}' is not supported on <${tag}>.`);
                 if (name === "class")
-                    for (const className of value.split(/\s+/).filter(Boolean))
-                        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(className))
-                            fail(`class '${className}' is not valid.`);
+                    for (const className of value
+                        .split(/\s+/)
+                        .filter(Boolean)) {
+                        const refusal = uiClassNameRefusal(className);
+                        if (refusal) fail(refusal);
+                    }
                 if (
                     tag === "button" &&
                     name === "type" &&
@@ -192,9 +196,7 @@ export function parseAuthoredMarkup(
                 if (
                     tag === "a" &&
                     name === "target" &&
-                    !["", "_self", "_parent", "_top"].includes(
-                        value.toLowerCase(),
-                    )
+                    !linksThisContext({ target: value })
                 )
                     fail(
                         `<a> target '${value}' opens another browsing context, which the native window does not have.`,

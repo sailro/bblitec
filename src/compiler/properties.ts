@@ -309,6 +309,26 @@ function indexRules<Rule extends { owner: ValueKind; property: string }>(
     return index;
 }
 
+/** Each (owner, property) pair's property rules, in table order (`propertyRulesOf`). */
+let propertyRulesByKey: Map<string, PropertyRule[]> | undefined;
+
+/** The property rules claiming `owner.property`, in table order. */
+function propertyRulesOf(
+    owner: string,
+    property: string,
+): readonly PropertyRule[] {
+    if (!propertyRulesByKey) {
+        propertyRulesByKey = new Map();
+        for (const rule of propertyRules) {
+            const key = `${rule.owner}:${rule.property}`;
+            let rules = propertyRulesByKey.get(key);
+            if (!rules) propertyRulesByKey.set(key, (rules = []));
+            rules.push(rule);
+        }
+    }
+    return propertyRulesByKey.get(`${owner}:${property}`) ?? [];
+}
+
 /** The rule in a table claiming this (owner kind, property) pair. */
 function ruleFor<Rule>(
     index: RuleIndex<Rule>,
@@ -352,10 +372,8 @@ export function fieldLocation(
     engineCpp: string,
     number = false,
 ): string | undefined {
-    for (const rule of propertyRules)
+    for (const rule of propertyRulesOf(owner, property))
         if (
-            rule.owner === owner &&
-            rule.property === property &&
             ("record" in rule || "field" in rule) &&
             (!number || ("value" in rule && rule.value === "number"))
         )
@@ -650,10 +668,8 @@ export function optionalRetagRead(
           readonly found: (ownerCpp: string, engineCpp: string) => string;
       }
     | undefined {
-    for (const rule of propertyRules)
+    for (const rule of propertyRulesOf(owner, property))
         if (
-            rule.owner === owner &&
-            rule.property === property &&
             "retag" in rule &&
             rule.retag &&
             "optionalFound" in rule &&
@@ -672,13 +688,8 @@ export function optionalFieldFound(
     owner: string,
     property: string,
 ): ((ownerCpp: string, engineCpp: string) => string) | undefined {
-    for (const rule of propertyRules)
-        if (
-            rule.owner === owner &&
-            rule.property === property &&
-            "optionalFound" in rule &&
-            rule.optionalFound
-        )
+    for (const rule of propertyRulesOf(owner, property))
+        if ("optionalFound" in rule && rule.optionalFound)
             return rule.optionalFound;
     return undefined;
 }
@@ -688,13 +699,8 @@ function helperRule(
     owner: string,
     property: string,
 ): (PropertyRead & { readonly helper?: string }) | undefined {
-    for (const rule of propertyRules)
-        if (
-            rule.owner === owner &&
-            rule.property === property &&
-            "helper" in rule
-        )
-            return rule;
+    for (const rule of propertyRulesOf(owner, property))
+        if ("helper" in rule) return rule;
     return undefined;
 }
 
@@ -703,12 +709,8 @@ function helperRule(
  * property that reads and produces nothing, which an await waits on.
  */
 export function isBarrierProperty(owner: string, property: string): boolean {
-    return propertyRules.some(
-        (rule) =>
-            rule.owner === owner &&
-            rule.property === property &&
-            "barrier" in rule &&
-            rule.barrier === true,
+    return propertyRulesOf(owner, property).some(
+        (rule) => "barrier" in rule && rule.barrier === true,
     );
 }
 
@@ -735,13 +737,8 @@ export function fieldValueKind(
     owner: string,
     property: string,
 ): string | undefined {
-    for (const rule of propertyRules)
-        if (
-            rule.owner === owner &&
-            rule.property === property &&
-            ("record" in rule || "field" in rule) &&
-            "value" in rule
-        )
+    for (const rule of propertyRulesOf(owner, property))
+        if (("record" in rule || "field" in rule) && "value" in rule)
             return rule.value;
     return undefined;
 }
@@ -753,13 +750,8 @@ export function fieldValueKind(
  * reads it as a value.
  */
 export function fieldOptionalScalar(owner: string, property: string): boolean {
-    for (const rule of propertyRules)
-        if (
-            rule.owner === owner &&
-            rule.property === property &&
-            ("record" in rule || "field" in rule) &&
-            "value" in rule
-        )
+    for (const rule of propertyRulesOf(owner, property))
+        if (("record" in rule || "field" in rule) && "value" in rule)
             return (
                 rule.nativeOptionalScalar !== undefined ||
                 (rule.value === "data" &&
@@ -782,14 +774,8 @@ export function accessNumberRead(
     property: string,
     ownerCpp: string,
 ): string | undefined {
-    for (const rule of propertyRules)
-        if (
-            rule.owner === owner &&
-            rule.property === property &&
-            "access" in rule &&
-            rule.access &&
-            rule.value === "number"
-        )
+    for (const rule of propertyRulesOf(owner, property))
+        if ("access" in rule && rule.access && rule.value === "number")
             return rule.access(ownerCpp);
     return undefined;
 }
@@ -803,10 +789,8 @@ export function fieldPrimitive(
     owner: string,
     property: string,
 ): "number" | "boolean" | "string" | undefined {
-    for (const rule of propertyRules)
+    for (const rule of propertyRulesOf(owner, property))
         if (
-            rule.owner === owner &&
-            rule.property === property &&
             ("record" in rule || "field" in rule) &&
             "value" in rule &&
             !rule.nativeOptionalScalar
@@ -2589,6 +2573,18 @@ export interface PlatformEventMember {
     readonly kind: "number" | "integer" | "boolean" | "string" | "touch-list";
     readonly payload?: "mouse" | "pointer";
 }
+/** A table's members, each read from its field as `kind` (through `payload`), as event member rows. */
+function eventMembers(
+    table: ReadonlyMap<string, string>,
+    kind: PlatformEventMember["kind"],
+    payload?: PlatformEventMember["payload"],
+): [string, PlatformEventMember][] {
+    return [...table].map(([member, field]) => [
+        member,
+        payload ? { field, kind, payload } : { field, kind },
+    ]);
+}
+
 /** A mouse or pointer event's members (`bbl::PlatformMouseEvent`) beyond its input payload's. */
 export const MOUSE_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
     new Map<string, PlatformEventMember>([
@@ -2605,28 +2601,13 @@ export const MOUSE_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
             { field: "pointer_id", kind: "number", payload: "pointer" },
         ],
         ["pressure", { field: "pressure", kind: "number", payload: "pointer" }],
-        ...[...MODIFIER_FIELDS].map(
-            ([member, field]): [string, PlatformEventMember] => [
-                member,
-                { field, kind: "boolean", payload: "mouse" },
-            ],
-        ),
-        ...[...MOUSE_EVENT_NUMBERS].map(
-            ([member, field]): [string, PlatformEventMember] => [
-                member,
-                { field, kind: "number", payload: "mouse" },
-            ],
-        ),
+        ...eventMembers(MODIFIER_FIELDS, "boolean", "mouse"),
+        ...eventMembers(MOUSE_EVENT_NUMBERS, "number", "mouse"),
     ]);
 /** A keyboard event's members (`bbl::PlatformKeyboardEvent`). */
 export const KEYBOARD_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
     new Map<string, PlatformEventMember>([
-        ...[...KEY_EVENT_FIELDS].map(
-            ([member, field]): [string, PlatformEventMember] => [
-                member,
-                { field, kind: "boolean" },
-            ],
-        ),
+        ...eventMembers(KEY_EVENT_FIELDS, "boolean"),
         ["code", { field: "code", kind: "string" }],
         ["key", { field: "key", kind: "string" }],
         ["location", { field: "location", kind: "integer" }],
@@ -2637,18 +2618,8 @@ export const KEYBOARD_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
  */
 export const TOUCH_EVENT_MEMBERS: ReadonlyMap<string, PlatformEventMember> =
     new Map<string, PlatformEventMember>([
-        ...[...TOUCH_EVENT_LISTS].map(
-            ([member, field]): [string, PlatformEventMember] => [
-                member,
-                { field, kind: "touch-list" },
-            ],
-        ),
-        ...[...MODIFIER_FIELDS].map(
-            ([member, field]): [string, PlatformEventMember] => [
-                member,
-                { field, kind: "boolean" },
-            ],
-        ),
+        ...eventMembers(TOUCH_EVENT_LISTS, "touch-list"),
+        ...eventMembers(MODIFIER_FIELDS, "boolean"),
     ]);
 
 /** `element.<name>` of a tree read (`parentNode`): the `std::optional` element; undefined for another member. */

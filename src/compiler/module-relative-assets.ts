@@ -3,8 +3,7 @@
  * that builds `new URL(path, moduleUrl)`, rewrites its pathname with
  * literal `replace`s, and returns its `href`. Called against the module's
  * own URL (`import.meta.url`) with a path generation knows, it folds to the
- * package path `moduleRelativeUrl` resolves (deployment.ts), in the entry
- * compiler and in the IR's engine stage alike.
+ * package path `moduleRelativeUrl` resolves (deployment.ts).
  */
 import ts from "typescript";
 import { libraryGlobal, namedMember } from "./symbols.js";

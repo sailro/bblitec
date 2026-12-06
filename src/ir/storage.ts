@@ -1,5 +1,6 @@
 import ts from "typescript";
 import { isStaticMember } from "../compiler/class-members.js";
+import { keyIndex } from "../compiler/syntax.js";
 import { site } from "./print.js";
 import {
     arrayElementType,
@@ -48,7 +49,7 @@ import {
     TYPED_ARRAY_ELEMENTS,
 } from "../engine-operations.js";
 import { engineCallName, localInitializer, unview } from "./engine.js";
-import { typedArrayElement } from "./typed-arrays.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
 import { helperHandleRead } from "../compiler/properties.js";
 import {
     declaredIn,
@@ -446,20 +447,10 @@ type Allocation =
     | DictionarySite
     | TypedSite;
 
-/** An allocation native code may hold: a struct, an array, a map. */
-type NativeAllocation =
-    | IrLayout
-    | ArraySite
-    | MapSite
-    | SetSite
-    | DictionarySite
-    | TypedSite
-    | IrFunction;
-
 /** What a native array or map holds: one primitive kind, or one native group's values. */
 type NativeElement =
     | { readonly kind: "held"; readonly representation: IrRepresentation }
-    | { readonly kind: "group"; readonly group: NativeAllocation };
+    | { readonly kind: "group"; readonly group: Allocation };
 
 /**
  * A native struct's field: a native group's value, a value held as its
@@ -480,7 +471,7 @@ type NativeField =
     | {
           readonly name: string;
           readonly kind: "group";
-          readonly group: NativeAllocation;
+          readonly group: Allocation;
       };
 
 /**
@@ -499,10 +490,7 @@ function fieldHeldKey(
         case "bigint":
             return held.kind;
         case "optional":
-            return held.value.kind === "number" ||
-                held.value.kind === "string" ||
-                held.value.kind === "boolean" ||
-                held.value.kind === "bigint"
+            return unboxed(held.value)
                 ? `optional:${held.absent}:${held.value.kind}`
                 : undefined;
         case "handle":
@@ -535,7 +523,7 @@ function fieldRepresentation(held: IrRepresentation): IrRepresentation {
  * elements, each struct group's fields.
  */
 interface NativeGroups {
-    readonly groups: ReadonlyMap<NativeAllocation, NativeAllocation>;
+    readonly groups: ReadonlyMap<Allocation, Allocation>;
     readonly elements: ReadonlyMap<ElementSite, NativeElement>;
     readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
     /** A struct group's absent value, where a place may hold none. */
@@ -550,10 +538,6 @@ interface NativeGroups {
     readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
 }
 
-/**
- * A typed array the program creates (`new Uint8Array(n)`), of C++
- * elements `type`; `element` holds nothing (its elements are numbers).
- */
 /** The `type` of a binary view site that is a DataView, not a typed array. */
 const DATA_VIEW = "DataView";
 
@@ -709,16 +693,21 @@ export function analyzeStorage(
      * lacks one.
      */
     const declaredFields = new Map<IrLayout, readonly string[]>();
-    const lacking = (layout: IrLayout): readonly string[] => {
-        let found = declaredFields.get(layout);
-        if (found) return found;
+    /** The type a literal's context declares it, absence aside; undefined for another layout. */
+    const declaredType = (layout: IrLayout): ts.Type | undefined => {
         const type =
             layout.kind === "literal" && ts.isExpression(layout.site)
                 ? checker.getContextualType(layout.site)
                 : undefined;
+        return type && checker.getNonNullableType(type);
+    };
+    const lacking = (layout: IrLayout): readonly string[] => {
+        let found = declaredFields.get(layout);
+        if (found) return found;
+        const type = declaredType(layout);
         found = type
             ? checker
-                  .getPropertiesOfType(checker.getNonNullableType(type))
+                  .getPropertiesOfType(type)
                   .map((property) => property.getName())
                   .filter(
                       (name) =>
@@ -737,13 +726,8 @@ export function analyzeStorage(
     const fieldType = (layout: IrLayout, name: string): ts.Type | undefined => {
         const own = layout.fields.find((each) => each.name === name);
         if (own) return own.type;
-        const type =
-            layout.kind === "literal" && ts.isExpression(layout.site)
-                ? checker.getContextualType(layout.site)
-                : undefined;
-        const property =
-            type &&
-            checker.getPropertyOfType(checker.getNonNullableType(type), name);
+        const type = declaredType(layout);
+        const property = type && checker.getPropertyOfType(type, name);
         return property && checker.getTypeOfSymbol(property);
     };
     const hasSlot = (layout: IrLayout, name: string): boolean =>
@@ -950,11 +934,10 @@ export function analyzeStorage(
                 expression(target.index, fn);
                 const object = expression(target.object, fn);
                 rule(object, (allocation) => {
-                    if (isArraySite(allocation)) {
-                        flow(into, allocation.element);
-                        flow(allocation.element, into);
-                    }
-                    if (isDictionarySite(allocation)) {
+                    if (
+                        isArraySite(allocation) ||
+                        isDictionarySite(allocation)
+                    ) {
                         flow(into, allocation.element);
                         flow(allocation.element, into);
                     }
@@ -1076,10 +1059,13 @@ export function analyzeStorage(
                     add(result, setSite(value.node));
                 else if (value.name === "Map" && args.length === 0)
                     add(result, mapSite(value.node));
-                else if (typedArrayElement(value.name))
+                else if (typedArrayClassElementCpp(value.name))
                     add(
                         result,
-                        typedSite(value.node, typedArrayElement(value.name)!),
+                        typedSite(
+                            value.node,
+                            typedArrayClassElementCpp(value.name)!,
+                        ),
                     );
                 else if (value.name === DATA_VIEW)
                     add(result, typedSite(value.node, DATA_VIEW));
@@ -1406,7 +1392,7 @@ export function analyzeStorage(
         if (
             self &&
             name.endsWith(".prototype.fill") &&
-            typedArrayElement(name.slice(0, -".prototype.fill".length))
+            typedArrayClassElementCpp(name.slice(0, -".prototype.fill".length))
         ) {
             flow(self, result);
             return;
@@ -1414,7 +1400,8 @@ export function analyzeStorage(
         // A typed array's slice (a copy) and subarray (a view) are typed
         // arrays of its elements.
         const typedRange = /^(\w+)\.prototype\.(?:slice|subarray)$/.exec(name);
-        const rangeElement = typedRange && typedArrayElement(typedRange[1]!);
+        const rangeElement =
+            typedRange && typedArrayClassElementCpp(typedRange[1]!);
         if (self && rangeElement) {
             add(result, typedSite(at.node, rangeElement));
             return;
@@ -2343,7 +2330,7 @@ export function analyzeStorage(
      * object.
      */
     function nativeAllocations(): NativeGroups {
-        type Native = NativeAllocation;
+        type Native = Allocation;
         // The classes whose instances may be native structs: no base, no
         // subclass, no library base, no private or computed member, never
         // read as a value (`instanceof`, `const K = C`), and no arrow
@@ -2721,7 +2708,7 @@ export function analyzeStorage(
             walkFunction(fn, (value) => {
                 const map = value.kind === "call" && mapMethodCall(value);
                 const key = value.kind === "call" && value.arguments[0];
-                if (!map || !key || !NATIVE_MAP_METHODS.has(map.name)) return;
+                if (!map || !key || !nativeMapMethod(map.name)) return;
                 for (const held of holds(map.receiver))
                     if (isMapSite(held)) {
                         const kinds = keyKinds.get(find(held)) ?? new Set();
@@ -2906,7 +2893,9 @@ export function analyzeStorage(
                     : [];
                 return named.length === 1 &&
                     !unionMembers(argument.type).some(absent)
-                    ? typedArrayElement(named[0]!.getSymbol()?.getName() ?? "")
+                    ? typedArrayClassElementCpp(
+                          named[0]!.getSymbol()?.getName() ?? "",
+                      )
                     : undefined;
             };
             call.arguments.forEach((argument, index) => {
@@ -2951,7 +2940,7 @@ export function analyzeStorage(
                     read?.kind === "property" &&
                     read.name === "buffer" &&
                     !read.optional &&
-                    typedArrayElement(
+                    typedArrayClassElementCpp(
                         read.object.type.getSymbol()?.getName() ?? "",
                     )
                         ? read
@@ -3091,7 +3080,7 @@ export function analyzeStorage(
             callee.kind === "intrinsic" &&
             callee.receiver &&
             callee.name.endsWith(`.prototype.${method}`)
-                ? typedArrayElement(
+                ? typedArrayClassElementCpp(
                       callee.name.slice(0, -`.prototype.${method}`.length),
                   )
                 : undefined;
@@ -3117,9 +3106,7 @@ export function analyzeStorage(
             isLayout(native) &&
             native.kind === "literal" &&
             native.fields.length > 0 &&
-            native.fields.every((each) =>
-                /^(?:0|[1-9]\d{0,8})$/.test(each.name),
-            );
+            native.fields.every((each) => keyIndex(each.name) !== undefined);
         const array = (native: Native) => isArraySite(native);
         // A function taking each argument as given (a default where absent).
         const plain = (fn: IrFunction): boolean =>
@@ -3400,9 +3387,7 @@ export function analyzeStorage(
                             } else if (
                                 value.callee.kind === "intrinsic" &&
                                 mapMethodCall(value) &&
-                                NATIVE_MAP_METHODS.has(
-                                    mapMethodCall(value)!.name,
-                                )
+                                nativeMapMethod(mapMethodCall(value)!.name)
                             ) {
                                 const receiver = mapMethodCall(value)!.receiver;
                                 use(receiver, isMapSite);
@@ -3480,7 +3465,7 @@ export function analyzeStorage(
                                     (native) =>
                                         nativeMethod(name)(native) ||
                                         (isMapSite(native) &&
-                                            NATIVE_MAP_METHODS.has(name)),
+                                            nativeMapMethod(name)),
                                 );
                                 // What a native class's method or a native
                                 // map takes stays native while they do.
@@ -3518,7 +3503,7 @@ export function analyzeStorage(
                             )
                                 use(value.arguments[0]!.value, isArraySite);
                             else if (
-                                typedArrayElement(value.name) &&
+                                typedArrayClassElementCpp(value.name) &&
                                 value.arguments.length === 1 &&
                                 !value.arguments[0]!.spread
                             )
@@ -3718,7 +3703,7 @@ export function analyzeStorage(
                     (part) =>
                         !untracked(part) ||
                         (!part.type.isUnion() &&
-                            typedArrayElement(
+                            typedArrayClassElementCpp(
                                 part.type.getSymbol()?.getName() ?? "",
                             ) === type),
                 )
@@ -4482,7 +4467,7 @@ export function analyzeStorage(
                         escape(root, "its elements are held dynamically");
                 }
         }
-        const groups = new Map<NativeAllocation, NativeAllocation>();
+        const groups = new Map<Allocation, Allocation>();
         for (const native of all)
             if (!escaped.has(find(native))) groups.set(native, find(native));
         const elements = new Map<ElementSite, NativeElement>();
@@ -4840,7 +4825,7 @@ export function analyzeStorage(
         const [kind] = kinds;
         return kinds.size > 1 ? "both" : (kind ?? "none");
     };
-    const groupRepresentation = (root: NativeAllocation): IrRepresentation =>
+    const groupRepresentation = (root: Allocation): IrRepresentation =>
         isArraySite(root) && natives.tuples.has(root)
             ? {
                   kind: "struct",

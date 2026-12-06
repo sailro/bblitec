@@ -11,21 +11,9 @@ import {
     type MemberAccess,
 } from "../compiler/syntax.js";
 import { unview } from "./engine.js";
+import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import type { IrExpression, IrLocal } from "./model.js";
-
-/** The array methods that change the array they are called on. */
-const MUTATING_ARRAY_METHODS: readonly string[] = [
-    "push",
-    "pop",
-    "shift",
-    "unshift",
-    "splice",
-    "sort",
-    "reverse",
-    "fill",
-    "copyWithin",
-];
 
 /**
  * `<node>.children`: the node, unviewed (the read views it as the
@@ -82,7 +70,7 @@ export function childrenMutation(
         value.callee.kind === "intrinsic" &&
         value.callee.receiver &&
         /^Array\.prototype\./.test(value.callee.name) &&
-        MUTATING_ARRAY_METHODS.includes(
+        mutatingArrayMethods.has(
             value.callee.name.slice("Array.prototype.".length),
         )
     )

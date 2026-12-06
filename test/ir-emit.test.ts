@@ -687,15 +687,29 @@ async function nodeSettled(source: string): Promise<{
     return { stdout: printed(lines), uncaught };
 }
 
-/** Emits the IR, compiles and runs it natively, and checks it prints what Node printed. */
-function check(
+/**
+ * Compiles `cpp` natively as `ir-emit/<name>`, runs it and checks it prints
+ * what `source` prints in Node, once its promise jobs ran where `settled`.
+ * The source must complete, unless `uncaught`: then the program ends in the
+ * error Node's run ends in, after the same output. `flags` join
+ * `OBSERVE_CONSOLE_FLAGS`.
+ */
+async function expectNodeOutput(
     t: TestContext,
     name: string,
-    builder: IrBuilder,
+    cpp: string,
+    source: string,
+    options: {
+        readonly settled?: boolean;
+        readonly uncaught?: boolean;
+        readonly flags?: readonly string[];
+    } = {},
 ): Promise<void> {
-    const program = builder.program();
-    const cpp = emitProgram(program, analyzeStorage(program, builder.checker));
-    const expected = nodeRun(builder.source);
+    const expected = options.settled
+        ? await nodeSettled(source)
+        : nodeRun(source);
+    if (!options.uncaught) assert.equal(expected.uncaught, undefined);
+    const flags = [...OBSERVE_CONSOLE_FLAGS, ...(options.flags ?? [])];
     return t.test(
         "generated C++ prints what Node prints",
         { skip: !native },
@@ -703,14 +717,14 @@ function check(
             if (expected.uncaught === undefined) {
                 runGeneratedProgram(native!, `ir-emit/${name}`, cpp, {
                     expectedOutput: expected.stdout,
-                    flags: OBSERVE_CONSOLE_FLAGS,
+                    flags,
                 });
                 return;
             }
             assert.throws(
                 () =>
                     runGeneratedProgram(native!, `ir-emit/${name}`, cpp, {
-                        flags: OBSERVE_CONSOLE_FLAGS,
+                        flags,
                     }),
                 (error: Error) => {
                     assert.match(error.message, /exit 1 \(0x1\)/);
@@ -728,6 +742,22 @@ function check(
                 },
             );
         },
+    );
+}
+
+/** Emits the IR, compiles and runs it natively, and checks it prints what Node printed. */
+function check(
+    t: TestContext,
+    name: string,
+    builder: IrBuilder,
+): Promise<void> {
+    const program = builder.program();
+    return expectNodeOutput(
+        t,
+        name,
+        emitProgram(program, analyzeStorage(program, builder.checker)),
+        builder.source,
+        { uncaught: true },
     );
 }
 
@@ -1436,18 +1466,7 @@ try {
 }
 `;
     const { cpp } = compileIrSource(source, { fileName: "private-names.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/private-names", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "private-names", cpp, source);
 });
 
 test("indexes a string through its code units, appends to a string in place, views buffers natively, calls native closures directly and remembers key strings, as Node does", (t) => {
@@ -1523,22 +1542,10 @@ console.log(raw.buffer.byteLength, firstByte(raw.buffer));
         cpp,
         /bbl::ir::data_view_get<bbl::ir::DataViewLane::uint16>\([^;]*, 0\.0, true\)/,
     );
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/string-index", cpp, {
-                expectedOutput: expected.stdout,
-                // The HostObject slot its DataView reaches (platform:web-objects).
-                flags: [
-                    ...OBSERVE_CONSOLE_FLAGS,
-                    ...irRuntimeMacroFlags(manifest.features),
-                ],
-            });
-        },
-    );
+    // The HostObject slot its DataView reaches (platform:web-objects).
+    return expectNodeOutput(t, "string-index", cpp, source, {
+        flags: irRuntimeMacroFlags(manifest.features),
+    });
 });
 
 test("holds a primitive that may be absent unboxed, as Node does", (t) => {
@@ -1579,18 +1586,7 @@ console.log(lookups());
     });
     assert.match(cpp, /std::optional<double>/);
     assert.match(cpp, /std::optional<std::string>/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/optional-primitives", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "optional-primitives", cpp, source);
 });
 
 test("holds an array, a map, a typed array and a closure that may be absent natively, as Node does", (t) => {
@@ -1666,18 +1662,7 @@ console.log(pipeline.finish());
     // a method that reads only the ones stored, are native.
     assert.match(cpp, /double f\d+_total\{\};/);
     assert.match(cpp, /double f\d+_scale\{\};/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/optional-natives", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "optional-natives", cpp, source);
 });
 
 test("holds literals of different keys in one native struct, a field absent where a literal lacks it, as Node does", (t) => {
@@ -1751,18 +1736,7 @@ console.log(byName.map((each) => each.name + each.n).join(","));
     // A struct read and written at a key its type names fields of.
     assert.match(cpp, /if \(\w+ == "upper"\) return \w+->f\d+_upper;/);
     assert.doesNotMatch(cpp, /make_object/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/literal-union", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "literal-union", cpp, source);
 });
 
 test("holds tuples read at constant indices as native structs, as Node does", (t) => {
@@ -1787,18 +1761,7 @@ for (const pair of pairs) {
     assert.match(cpp, /std::optional<std::string> f2_2\{\};/);
     assert.match(cpp, /std::optional<bool> f3_3\{\};/);
     assert.doesNotMatch(cpp, /make_array/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/tuples", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "tuples", cpp, source);
 });
 
 test("spreads native arrays into array literals and pushes, as Node does", (t) => {
@@ -1825,20 +1788,9 @@ function double(value: number): number {
 console.log((JSON.parse("[1,2,3]") as number[]).map(double).join(","), [4, 5].map(double).join(","));
 `;
     const { cpp } = compileIrSource(source, { fileName: "native-spread.ts" });
-    assert.match(cpp, /bbl::ir::native_append\(/);
+    assert.match(cpp, /bbl::js::array_append\(/);
     assert.doesNotMatch(cpp, /make_array/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/native-spread", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "native-spread", cpp, source);
 });
 
 test("holds a struct that may be null or undefined as an optional reference, as Node does", (t) => {
@@ -1864,18 +1816,7 @@ console.log(first?.width, none === null, getWall("ab")?.width, walls.size, missi
     });
     assert.match(cpp, /std::optional<bbl::js::Ref<native_\d+>>/);
     assert.doesNotMatch(cpp, /make_object/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/struct-null-undefined", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "struct-null-undefined", cpp, source);
 });
 
 test("holds an array that may be null or undefined as an optional of an optional, as Node does", (t) => {
@@ -1903,18 +1844,7 @@ for (const index of [0, 1, 2]) {
         fileName: "array-null-undefined.ts",
     });
     assert.match(cpp, /std::optional<std::optional<bbl::js::Array<double>>>/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/array-null-undefined", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "array-null-undefined", cpp, source);
 });
 
 test("holds nested function declarations that call themselves or one hoisted after them in cells, as Node does", (t) => {
@@ -1939,18 +1869,7 @@ console.log(run(3), run(4));
             cpp,
             new RegExp(`auto l\\d+_${name} = bbl::js::make_ref<`),
         );
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/hoisted-self-capture", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "hoisted-self-capture", cpp, source);
 });
 
 test("awaits an async function's native result through its coroutine's promise, as Node does", async (t) => {
@@ -1998,18 +1917,9 @@ console.log("started");
     assert.match(cpp, /bbl::ir::Value f\d+_held\(/);
     // Arguments evaluated into temporaries first: the coroutine's promise.
     assert.match(cpp, /co_await \[&\]\(\) -> bbl::js::Promise<double> \{/);
-    const expected = await nodeSettled(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/awaited-native", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "awaited-native", cpp, source, {
+        settled: true,
+    });
 });
 
 test("holds sets of strings and numbers natively, iterated live, as Node does", (t) => {
@@ -2049,18 +1959,7 @@ console.log(listed.join("|"), mixed.length, typeof mixed[0]);
     assert.match(cpp, /bbl::js::Set<std::string>/);
     assert.match(cpp, /bbl::js::Set<double>/);
     assert.doesNotMatch(cpp, /"has"|"add"|"delete"/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/native-sets", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "native-sets", cpp, source);
 });
 
 test("iterates a native map's entries as key and value copies, and its keys and values, live, as Node does", (t) => {
@@ -2099,18 +1998,7 @@ console.log(total, scores.size);
     assert.match(cpp, /bbl::js::Map<std::string, bbl::js::Ref<native_\d+>>/);
     assert.match(cpp, /std::pair<std::string, bbl::js::Ref<native_\d+>>/);
     assert.doesNotMatch(cpp, /bbl::ir::(map_get|map_set|iterate)\(/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/map-entries", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "map-entries", cpp, source);
 });
 
 test("tests a logical over a native object and its typed array as a truth value, keeping both native, as Node does", (t) => {
@@ -2130,18 +2018,7 @@ console.log(sky, total, mips.some((m) => m.indices && m.indices[0] === 1));
     const { cpp } = compileIrSource(source, { fileName: "tested-logicals.ts" });
     assert.match(cpp, /bbl::js::TypedArray<std::uint8_t>/);
     assert.match(cpp, /bbl::js::Ref<native_\d+>/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/tested-logicals", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "tested-logicals", cpp, source);
 });
 
 test("takes a native array parameter its function only reads by reference, as Node does", (t) => {
@@ -2169,18 +2046,7 @@ console.log(sum(xs), xs.join(","));
         cpp,
         /f\d+_fill\(\[\[maybe_unused\]\] bbl::js::Array<double> /,
     );
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/read-only-array", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "read-only-array", cpp, source);
 });
 
 test("holds an empty literal its type keys by strings as a native dictionary, as Node does", (t) => {
@@ -2217,21 +2083,10 @@ console.log(counts.light, counts.door, first.speed);
     });
     assert.match(cpp, /bbl::js::Dictionary<std::string, std::string>/);
     assert.match(cpp, /bbl::js::Dictionary<std::string, double>/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/native-dictionaries", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "native-dictionaries", cpp, source);
 });
 
-test("holds a property its type declares, which a store adds after the literal is made, in the literal's struct, as Node does", (t) => {
+test("holds a property its type declares, which a store adds after the literal is made, in the literal's struct, as Node does", async (t) => {
     const source = `
 interface Match {
     name: string;
@@ -2260,30 +2115,15 @@ console.log(sizes.road * 10 + sizes.curve);
         fileName: "added-properties.ts",
     });
     assert.doesNotMatch(cpp, /bbl::ir::make_object/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
     // Its keys read: the literal stays dynamic, its keys those Node lists.
     const keyed = `${source}console.log(Object.keys(matches[0]!).join(","), Object.keys(matches[1]!).join(","));\n`;
     const dynamic = compileIrSource(keyed, { fileName: "added-keys.ts" }).cpp;
     assert.match(dynamic, /bbl::ir::make_object/);
-    const keys = nodeRun(keyed);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/added-properties", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-            runGeneratedProgram(native!, "ir-emit/added-keys", dynamic, {
-                expectedOutput: keys.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    await expectNodeOutput(t, "added-properties", cpp, source);
+    return expectNodeOutput(t, "added-keys", dynamic, keyed);
 });
 
-test("copies a native struct's fields into a literal spreading it, skipping the fields its literals lack, and lists a struct's or dictionary's values, as Node does", (t) => {
+test("copies a native struct's fields into a literal spreading it, skipping the fields its literals lack, and lists a struct's or dictionary's values, as Node does", async (t) => {
     const source = `
 interface Vec3 { x: number; y: number; z: number }
 interface Frame { dir: Vec3; up: Vec3 }
@@ -2315,33 +2155,18 @@ for (const info of infos) console.log(info.id, info.radius, info.height, info.fl
     assert.match(cpp, /bbl::ir::record_values/);
     // A field a spread copies holds its object's field's kind.
     assert.match(cpp, /double f\d+_radius\{\}/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
     // A spread source a store gives undefined: its absence is no "not set".
     const undefinedStored = `${source}const reset = mob({ id: "d", radius: undefined });\nconsole.log(reset.radius === undefined, reset.height);\n`;
     const dynamic = compileIrSource(undefinedStored, {
         fileName: "struct-spreads-undefined.ts",
     }).cpp;
     assert.match(dynamic, /bbl::ir::define_spread/);
-    const undefinedExpected = nodeRun(undefinedStored);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/struct-spreads", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-            runGeneratedProgram(
-                native!,
-                "ir-emit/struct-spreads-undefined",
-                dynamic,
-                {
-                    expectedOutput: undefinedExpected.stdout,
-                    flags: OBSERVE_CONSOLE_FLAGS,
-                },
-            );
-        },
+    await expectNodeOutput(t, "struct-spreads", cpp, source);
+    return expectNodeOutput(
+        t,
+        "struct-spreads-undefined",
+        dynamic,
+        undefinedStored,
     );
 });
 
@@ -2362,18 +2187,7 @@ console.log(records.join(","), taken.length);
     const { cpp } = compileIrSource(source, { fileName: "array-spreads.ts" });
     assert.match(cpp, /bbl::ir::native_extremum/);
     assert.match(cpp, /bbl::ir::native_splice_spread/);
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/array-spreads", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "array-spreads", cpp, source);
 });
 
 test("awaits a static async method's native result, its class read only as the receiver of its static calls, as Node does", async (t) => {
@@ -2400,18 +2214,7 @@ void main();
         cpp,
         /bbl::js::Promise<bbl::js::Ref<native_\d+>> f\d+_Hud_create_async\(/,
     );
-    const expected = await nodeSettled(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/static-async", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "static-async", cpp, source, { settled: true });
 });
 
 test("runs an async method's coroutine on its own copy of its receiver, which outlives the call's argument, as Node does", async (t) => {
@@ -2431,18 +2234,9 @@ void new Counter().bump();
         cpp,
         /f\d+_Counter_bump_async\(\[\[maybe_unused\]\] bbl::js::Ref<native_\d+> self\)/,
     );
-    const expected = await nodeSettled(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/async-receiver", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "async-receiver", cpp, source, {
+        settled: true,
+    });
 });
 
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
@@ -2459,18 +2253,7 @@ console.log(new Int16Array([1, 2, 3, 4]).copyWithin(-1, -3, -2).join());
     const { cpp } = compileIrSource(source, {
         fileName: "typed-copy-within.ts",
     });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/typed-copy-within", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "typed-copy-within", cpp, source);
 });
 
 test("constructs an AggregateError of its iterable's errors, message and cause", (t) => {
@@ -2489,18 +2272,7 @@ try {
     const { cpp } = compileIrSource(source, {
         fileName: "aggregate-error.ts",
     });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/aggregate-error", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "aggregate-error", cpp, source);
 });
 
 test("reads a buffer through a DataView and decodes its bytes through a TextDecoder", (t) => {
@@ -2763,18 +2535,7 @@ function strictDelete(target: { a?: number }): boolean {
 attempt("strict delete", () => strictDelete(object as { a?: number }));
 `;
     const { cpp } = compileIrSource(source, { fileName: "frozen.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/frozen", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "frozen", cpp, source);
 });
 
 test("a return, break or continue goes through the finally blocks it leaves, which can override it", async (t) => {
@@ -2856,18 +2617,7 @@ console.log(walk);
 console.log(order.join(", "));
 `;
     const { cpp } = compileIrSource(source, { fileName: "completions.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/completions", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "completions", cpp, source);
 });
 
 test("regular expressions test, replace and construct as JavaScript does", (t) => {
@@ -2894,18 +2644,7 @@ try {
 }
 `;
     const { cpp } = compileIrSource(source, { fileName: "regexps.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/regexps", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "regexps", cpp, source);
 });
 
 test("dates keep their time value and UTC fields as JavaScript does", (t) => {
@@ -2927,8 +2666,6 @@ const stamp = Date.now;
 console.log(stamp() > 1e12);
 `;
     const { cpp } = compileIrSource(source, { fileName: "dates.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
     // Local time is the platform's: its forms refuse at their site.
     for (const [use, detail] of [
         [
@@ -2952,16 +2689,7 @@ console.log(stamp() > 1e12);
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
         );
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/dates", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "dates", cpp, source);
 });
 
 test("generators run lazily, delegate and close their iterations as JavaScript does", (t) => {
@@ -3006,8 +2734,6 @@ inner.next();
 try { inner.return(undefined); } catch (error) { console.log(error === failure); }
 `;
     const { cpp } = compileIrSource(source, { fileName: "generators.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
     for (const [use, detail] of [
         [
             "function* g(): Generator<number, number> { yield 1; return 2; }\nconsole.log([...g()]);",
@@ -3027,16 +2753,7 @@ try { inner.return(undefined); } catch (error) { console.log(error === failure);
             (error: unknown) =>
                 error instanceof CompileError && error.detail === detail,
         );
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/generators", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "generators", cpp, source);
 });
 
 test("console methods run their arguments, also called through a value", (t) => {
@@ -3055,18 +2772,7 @@ report(next());
 console.log(n);
 `;
     const { cpp } = compileIrSource(source, { fileName: "console-erased.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/console-erased", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "console-erased", cpp, source);
 });
 
 test("a product build of a console program writes nothing, its arguments still run", (t) => {
@@ -3263,16 +2969,5 @@ lines.push((2 / 3).toPrecision());
 console.log(lines.join(" "));
 `;
     const { cpp } = compileIrSource(source, { fileName: "to-precision.ts" });
-    const expected = nodeRun(source);
-    assert.equal(expected.uncaught, undefined);
-    return t.test(
-        "generated C++ prints what Node prints",
-        { skip: !native },
-        () => {
-            runGeneratedProgram(native!, "ir-emit/to-precision", cpp, {
-                expectedOutput: expected.stdout,
-                flags: OBSERVE_CONSOLE_FLAGS,
-            });
-        },
-    );
+    return expectNodeOutput(t, "to-precision", cpp, source);
 });

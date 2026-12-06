@@ -8,7 +8,7 @@
  * (`Frontend.moduleOrder`).
  */
 import ts from "typescript";
-import { declarationOrigin } from "../compiler/symbols.js";
+import { aliasTarget, declarationOrigin } from "../compiler/symbols.js";
 
 /** The first node of `files`' evaluation that is not closed; undefined where it is. */
 export function openEvaluationSite(
@@ -18,10 +18,7 @@ export function openEvaluationSite(
     const checked = new Set<ts.Node>();
     const resolved = (node: ts.Node): ts.Declaration | undefined => {
         const symbol = checker.getSymbolAtLocation(node);
-        const target =
-            symbol && symbol.flags & ts.SymbolFlags.Alias
-                ? checker.getAliasedSymbol(symbol)
-                : symbol;
+        const target = symbol && aliasTarget(checker, symbol);
         return target?.valueDeclaration ?? target?.declarations?.[0];
     };
     // A function body the evaluation runs (a declaration's, or a variable's

@@ -2,7 +2,7 @@
 
 // A prepared VAT payload as the IR program holds it: a record of the pin's
 // `PreparedVatBakeResult` shape, copied into the native payload field by
-// field as the entry compiler's `preparedVatFields` copies it. An absent
+// field. An absent
 // record or clip leaves NaN counts, which the pin's own checks refuse as
 // they refuse `undefined`. The engine reach proves no record carries bone
 // captures.

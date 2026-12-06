@@ -35,6 +35,10 @@ import {
     renderFeatureMacroHeaders,
     type FeatureMacroReach,
 } from "../src/feature-macros.js";
+import {
+    emitUpstreamGenerated,
+    type UpstreamEmitOptions,
+} from "../src/upstream-lower.js";
 import { developmentVcpkgInstall } from "../src/vcpkg-install.js";
 import { sceneAggregateSources } from "../src/native-scene-sources.js";
 import {
@@ -1015,7 +1019,23 @@ export function writeFixtureHeaders(
     return directory;
 }
 
-/** The defines a program run in `headlessRealmHost` builds with. */
+/**
+ * The feature macros `features` turn on, as fixture flags, as a scene
+ * build's macro headers define them; `macros`, when given, keeps only those.
+ */
+export function featureMacroFlags(
+    features: readonly string[],
+    macros?: readonly string[],
+): string[] {
+    return featureMacros
+        .filter(
+            (row) =>
+                (macros === undefined || macros.includes(row.macro)) &&
+                featureMacroValue(row, { features, imageCodecs: [] }),
+        )
+        .map((row) => `/D${row.macro}=1`);
+}
+
 /** The feature macros the IR runtime reads (`ir_runtime.hpp` includes their headers). */
 const IR_RUNTIME_MACROS: readonly string[] = [
     "BBLITE_WEB_OBJECTS",
@@ -1024,25 +1044,65 @@ const IR_RUNTIME_MACROS: readonly string[] = [
 
 /**
  * A generated IR program's runtime macros its manifest's features reach,
- * as fixture flags, as a scene build's macro headers define them: the
- * HostObject slot where it holds a web platform object
- * (platform:web-objects), JSON.stringify's toJSON step
+ * as fixture flags: the HostObject slot where it holds a web platform
+ * object (platform:web-objects), JSON.stringify's toJSON step
  * (data:json-to-json).
  */
 export function irRuntimeMacroFlags(features: readonly string[]): string[] {
-    return featureMacros
-        .filter(
-            (row) =>
-                IR_RUNTIME_MACROS.includes(row.macro) &&
-                featureMacroValue(row, { features, imageCodecs: [] }),
-        )
-        .map((row) => `/D${row.macro}=1`);
+    return featureMacroFlags(features, IR_RUNTIME_MACROS);
 }
 
+/** The defines a program run in `headlessRealmHost` builds with. */
 export const HEADLESS_REALM_FLAGS: readonly string[] = [
     "/DBBLITE_WORKERS=1",
     "/DBBLITE_HAS_UI=1",
 ];
+
+export interface IrNativeBuildOptions {
+    /** Flags beside the features' IR runtime macros: a realm's `HEADLESS_REALM_FLAGS`. */
+    readonly flags?: readonly string[];
+    /** What the upstream tree is emitted with; `DEFAULT_UPSTREAM_EMIT_OPTIONS` otherwise. */
+    readonly emit?: UpstreamEmitOptions;
+    /** Runs on the folder once its upstream tree is emitted, before the build. */
+    readonly prepare?: (directory: string) => void;
+}
+
+/**
+ * A generated IR program's C++ built natively (`/Zs`) in `artifacts/<name>`
+ * against the upstream tree its features emit, with their IR runtime macros
+ * and the options' flags, where a native compiler is available. Returns the
+ * compiler and the folder, for a further build against the same tree.
+ */
+export function buildIrNative(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    features: string[],
+    options: IrNativeBuildOptions = {},
+): { tools: WindowsBuildTools; directory: string } | undefined {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        return undefined;
+    }
+    const directory = resolve("artifacts", name);
+    mkdirSync(directory, { recursive: true });
+    emitUpstreamGenerated(directory, features, options.emit);
+    options.prepare?.(directory);
+    const file = resolve(directory, "main.cpp");
+    writeFileSync(file, cpp);
+    runNativeFixtureCompiler(tools, [
+        ...new Set([
+            ...(options.flags ?? []),
+            ...irRuntimeMacroFlags(features),
+        ]),
+        "/Zs",
+        "/I",
+        resolve(directory, "upstream/include"),
+        file,
+    ]);
+    return { tools, directory };
+}
 
 /**
  * An application realm on the native event loop, without a display; the

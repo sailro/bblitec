@@ -5,6 +5,7 @@ import type {
     IrExpression,
     IrFunction,
     IrObjectMember,
+    IrProgram,
     IrPlace,
     IrStatement,
 } from "./model.js";
@@ -221,6 +222,21 @@ export function walkFunction(
     for (const parameter of fn.parameters)
         if (parameter.initializer) walk.expression(parameter.initializer);
     walk.block(fn.body);
+}
+
+/** Whether any expression of a program's functions satisfies `test`. */
+export function someExpression(
+    program: IrProgram,
+    test: (expression: IrExpression) => boolean,
+): boolean {
+    let found = false;
+    for (const fn of program.functions) {
+        walkFunction(fn, (expression) => {
+            if (!found && test(expression)) found = true;
+        });
+        if (found) return true;
+    }
+    return false;
 }
 
 /**

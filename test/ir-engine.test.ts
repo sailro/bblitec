@@ -16,41 +16,31 @@ import type ts from "typescript";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { SHOWN_BODY_DISCARDED_REFUSAL } from "../src/compiler/physics-viewer-material.js";
 import { projectCompileResult } from "../src/compiler/compile-result.js";
-import { createCompilerProgram } from "../src/compiler/program.js";
 import { lowerIrSource } from "../src/ir/compile.js";
 import { LoweringContext } from "../src/lowering/context.js";
 import { NodeParticleLowerer } from "../src/lowering/node-particle-lowerer.js";
 import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
+    buildIrNative,
+    featureMacroFlags,
     HEADLESS_REALM_FLAGS,
-    irRuntimeMacroFlags,
-    optionalNativeFixtureTools,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
-import { featureMacros, featureMacroValue } from "../src/feature-macros.js";
-import {
-    DEFAULT_UPSTREAM_EMIT_OPTIONS,
-    emitUpstreamGenerated,
-} from "../src/upstream-lower.js";
+import { assertLines, lowered, staged } from "./ir-fixture.js";
+import { DEFAULT_UPSTREAM_EMIT_OPTIONS } from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
 import { nodeHierarchyFeatures } from "../src/compiler/output-projection.js";
 import { GenerationRefusal } from "../src/generation-refusal.js";
 import { packageGltfLoadPlan } from "../src/gltf-load-plan.js";
-import {
-    engineCallName,
-    engineStage,
-    irPrimaryCanvasContext,
-} from "../src/ir/engine.js";
+import { engineCallName } from "../src/ir/engine.js";
 import {
     engineEmission,
     NativeDefinitions,
     type EngineEmission,
     type EngineOperand,
 } from "../src/ir/emit-engine.js";
-import { lowerProgram } from "../src/ir/frontend.js";
 import type { IrExpression, IrProgram, IrStatement } from "../src/ir/model.js";
-import { printProgram } from "../src/ir/print.js";
 import { representationOf } from "../src/ir/storage.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import { pinnedLabPublicUrl } from "../src/pinned-lab-public.js";
@@ -95,45 +85,13 @@ async function main(): Promise<void> {
 main().catch(console.error);
 `;
 
-function staged(source: string): {
-    ir: IrProgram;
-    checker: ts.TypeChecker;
-    facts: ReturnType<typeof engineStage>;
-    dump: string;
-} {
-    const { program, checker, sourceFile } = createCompilerProgram(
-        source,
-        "ir-engine.ts",
-    );
-    const ir = lowerProgram(program, checker, sourceFile);
-    const facts = engineStage(
-        ir,
-        checker,
-        irPrimaryCanvasContext(program, checker, sourceFile),
-    );
-    return { ir, checker, facts, dump: printProgram(ir, checker) };
-}
-
-function assertLines(dump: string, expected: readonly string[]): void {
-    const lines = new Set(dump.split("\n"));
-    for (const line of expected)
-        assert.ok(lines.has(line), `missing line:\n${line}\nin:\n${dump}`);
-}
-
 test("lowers pinned package calls to engine intrinsics named by their pinned declaration", () => {
-    const { program, checker, sourceFile } = createCompilerProgram(
-        scene2,
-        "ir-engine.ts",
-    );
-    assertLines(
-        printProgram(lowerProgram(program, checker, sourceFile), checker),
-        [
-            "  declare engine#2 = await(call(intrinsic(babylon-lite#createEngine), local(canvas#1)))",
-            "  declare sphere#5 = call(intrinsic(babylon-lite#createSphere), local(engine#2))",
-            "  assign(property(local(light#4), diffuse), array(constant(1), constant(0), constant(0)))",
-            "  call(intrinsic(Promise.prototype.catch, call(function(main@1))), global(console.error))",
-        ],
-    );
+    assertLines(lowered(scene2, "ir-engine.ts"), [
+        "  declare engine#2 = await(call(intrinsic(babylon-lite#createEngine), local(canvas#1)))",
+        "  declare sphere#5 = call(intrinsic(babylon-lite#createSphere), local(engine#2))",
+        "  assign(property(local(light#4), diffuse), array(constant(1), constant(0), constant(0)))",
+        "  call(intrinsic(Promise.prototype.catch, call(function(main@1))), global(console.error))",
+    ]);
 });
 
 test("settles the entry wrapper's engine awaits and erases the canvas and its instrumentation", () => {
@@ -409,9 +367,8 @@ test("spells scene 2's engine statements", () => {
 /**
  * The manifest and CMake fragment the IR lowering of `source` projects (the
  * C++ aside, which the emitter spells), the entry's input digests aside, as
- * `test/fixtures/ir-manifests/<name>.json` records them: the entry
- * compiler's, which the IR pipeline replaced. `BBLITE_RECORD_IR_MANIFESTS=1`
- * records them again.
+ * `test/fixtures/ir-manifests/<name>.json` records them.
+ * `BBLITE_RECORD_IR_MANIFESTS=1` records them again.
  */
 function assertIrManifest(
     t: TestContext,
@@ -452,27 +409,26 @@ test("compiles scene 2 into its frame through the emitter's engine hook", () => 
         fileName: "scene2.ts",
         title: "Babylon Lite Native - Directional Light Sphere",
     });
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        "#include <bblite/runtime.hpp>",
-        "#include <bblite/upstream/camera_math.hpp>",
-        "#include <bblite/ir_runtime.hpp>",
-        "void bbl_register_scene(bbl::Scene& scene) {",
-        "const bbl::js::CollectOnExit collect_on_exit;",
-        "bbl_program::entry();",
-        "return bbl::report_uncaught_error(std::current_exception());",
-        // Handles are held as their native types, never boxed.
-        "[[maybe_unused]] bbl::Scene l3_scene = bbl::create_scene_context(l2_engine);",
-        "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
-        "bbl::handle_at(l2_engine.cameras, l3_scene.camera).near_plane = 1.0;",
-        "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
-        "static_cast<void>(bblscene::bbl_register_scene(l3_scene));",
-        "static_cast<void>(bbl::start_engine(l2_engine));",
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            "#include <bblite/runtime.hpp>",
+            "#include <bblite/upstream/camera_math.hpp>",
+            "#include <bblite/ir_runtime.hpp>",
+            "void bbl_register_scene(bbl::Scene& scene) {",
+            "const bbl::js::CollectOnExit collect_on_exit;",
+            "bbl_program::entry();",
+            "return bbl::report_uncaught_error(std::current_exception());",
+            // Handles are held as their native types, never boxed.
+            "[[maybe_unused]] bbl::Scene l3_scene = bbl::create_scene_context(l2_engine);",
+            "[[maybe_unused]] bbl::LightHandle l4_light = bbl::create_directional_light(l2_engine, bbl::Vec3{0.0f, -1.0f, 0.0f}, 1.0f);",
+            "bbl::handle_at(l2_engine.cameras, l3_scene.camera).near_plane = 1.0;",
+            "bbl::handle_at(l2_engine.lights, l4_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+            "static_cast<void>(bblscene::bbl_register_scene(l3_scene));",
+            "static_cast<void>(bbl::start_engine(l2_engine));",
+        ],
+        { trim: true },
+    );
 });
 
 test("reaches the engine outside the function creating it through the program's stored engine", () => {
@@ -507,19 +463,18 @@ main().catch(console.error);
 `,
         { fileName: "stored-engine.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        "bbl::StoredEngine stored_engine;",
-        // The function creating the engine owns it; the others reach it stored.
-        'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); bbl::ir::install_engine_object_reads(*stored_engine);',
-        "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
-        "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
-        "static_cast<void>(bbl::start_engine(l2_engine));",
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            "bbl::StoredEngine stored_engine;",
+            // The function creating the engine owns it; the others reach it stored.
+            'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); bbl::ir::install_engine_object_reads(*stored_engine);',
+            "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
+            "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
+            "static_cast<void>(bbl::start_engine(l2_engine));",
+        ],
+        { trim: true },
+    );
 });
 
 test("spells the canvas that is the engine's surface as the engine: its size reads, no lookup, no parameter", () => {
@@ -697,16 +652,16 @@ main().catch(console.error);
         { fileName: "frame-callback.ts" },
     );
     const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        // The local only the callback writes is declared: a cell the callback shares.
-        "l4_elapsed->init(0.0);",
-        // The callback reaches the engine through the program's stored engine.
-        'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};',
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            // The local only the callback writes is declared: a cell the callback shares.
+            "l4_elapsed->init(0.0);",
+            // The callback reaches the engine through the program's stored engine.
+            'bbl::handle_at((*stored_engine).lights, l3_light->ref("light")).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};',
+        ],
+        { trim: true },
+    );
     assert.ok(
         lines.some((line) =>
             line.startsWith(
@@ -741,17 +696,16 @@ main().catch(console.error);
 `,
         { fileName: "transform-component.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        // A double lane stores the value; a float lane computes in double and rounds once.
-        "bbl::handle_at(l1_engine.meshes, l3_box).position.x = 2.0;",
-        "bbl::handle_at(l1_engine.meshes, l3_box).scaling.y = static_cast<float>((static_cast<double>(bbl::handle_at(l1_engine.meshes, l3_box).scaling.y) + 0.5));",
-        "bbl::mark_mesh_dirty(l1_engine, l3_box);",
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            // A double lane stores the value; a float lane computes in double and rounds once.
+            "bbl::handle_at(l1_engine.meshes, l3_box).position.x = 2.0;",
+            "bbl::handle_at(l1_engine.meshes, l3_box).scaling.y = static_cast<float>((static_cast<double>(bbl::handle_at(l1_engine.meshes, l3_box).scaling.y) + 0.5));",
+            "bbl::mark_mesh_dirty(l1_engine, l3_box);",
+        ],
+        { trim: true },
+    );
 });
 
 test("runs an engine program's timers on the engine's queues", () => {
@@ -888,16 +842,15 @@ main().catch(console.error);
     const { cpp } = compileIrSource(source("meshes[0]!.position.x = 1;"), {
         fileName: "boxed-mesh.ts",
     });
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine<bbl::MeshHandle>(l3_sphere)});",
-        // Read back from its dynamic place, it is unboxed checked, then written through the engine.
-        'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            "[[maybe_unused]] bbl::ir::Value l4_meshes = bbl::ir::make_array({bbl::ir::box_engine<bbl::MeshHandle>(l3_sphere)});",
+            // Read back from its dynamic place, it is unboxed checked, then written through the engine.
+            'bbl::handle_at(l1_engine.meshes, bbl::ir::unbox_engine<bbl::MeshHandle>(bbl::ir::element(l4_meshes, 0.0), "a mesh")).position.x = 1.0;',
+        ],
+        { trim: true },
+    );
     // Its properties are the engine's: a dynamic access of one refuses at its site.
     for (const [use, detail] of [
         [
@@ -953,18 +906,17 @@ main().catch(console.error);
         if (mat) mat.alpha = 0.5;`),
         { fileName: "scene-meshes-stores.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const pattern of [
-        // The material a helper returns, made at run time, on each mesh.
-        /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
-        // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
-        /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
-        /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
-    ])
-        assert.ok(
-            lines.some((line) => pattern.test(line)),
-            `missing ${pattern} in:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            // The material a helper returns, made at run time, on each mesh.
+            /^bbl::set_mesh_material\(l\d+_engine, l\d+_mesh, \w+\(\)\);$/,
+            // A mesh's material slot boxed: undefined where it holds none (`box_engine`).
+            /^\[\[maybe_unused\]\] bbl::ir::Value l\d+_mat = bbl::ir::box_engine<bbl::MaterialHandle>\(bbl::handle_at\(l\d+_engine\.meshes, l\d+_mesh\)\.material\);$/,
+            /^bbl::handle_at\(l\d+_engine\.materials, bbl::ir::unbox_engine<bbl::MaterialHandle>\(l\d+_mat, "a material"\)\)\.alpha = static_cast<float>\(0\.5\);$/,
+        ],
+        { trim: true },
+    );
     // A shadow receiver the run marks composes the dynamic receivers.
     assert.match(
         compileIrSource(source("        mesh.receiveShadows = true;"), {
@@ -1354,8 +1306,8 @@ main().catch(console.error);
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("sprite:billboard-custom-shader"));
-    // The drawn atlas is the module's baked sprite atlas, as the entry
-    // compiler registers it, and the folded factory's canvas never runs.
+    // The drawn atlas is the module's baked sprite atlas, and the folded
+    // factory's canvas never runs.
     assert.deepEqual(
         manifest.assets.map((asset) => asset.kind),
         ["sprite-atlas"],
@@ -1516,20 +1468,7 @@ main().catch(console.error);
                 `static_cast<float>\\(bbl::ir::unbox<double>\\(bbl::ir::(?:get|field)\\(\\w+\\.ref\\("CLEAR"\\), (?:shape_\\d+\\(\\), \\d+, )?"${channel}"`,
             ),
         );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const directory = resolve("artifacts/ir-engine-native/sprite-clear");
-        mkdirSync(directory, { recursive: true });
-        emitUpstreamGenerated(directory, manifest.features);
-        const file = resolve(directory, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(directory, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/sprite-clear", cpp, manifest.features);
     assert.throws(
         () => compile("{ r: 0.82, g: 0.8 }"),
         (error: unknown) =>
@@ -1757,20 +1696,12 @@ main().catch(console.error);
                 "A scene that writes SceneNode transforms loads a glTF asset with punctual lights",
             ),
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/entities-lights");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/entities-lights",
+        cpp,
+        manifest.features,
+    );
     // A light is no scene node handle: no use holds an entity as one.
     assert.throws(
         () =>
@@ -1807,20 +1738,7 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::push_transform_node_child\(/);
     assert.doesNotMatch(cpp, /scene_node_children_value/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const directory = resolve("artifacts/ir-engine-native/children-push");
-        mkdirSync(directory, { recursive: true });
-        emitUpstreamGenerated(directory, manifest.features);
-        const file = resolve(directory, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(directory, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/children-push", cpp, manifest.features);
     // A copy of the list changed in the node's place refuses.
     for (const body of [
         "const list = flip.children; list.push(box);",
@@ -1854,21 +1772,12 @@ main().catch(console.error);
         passed.cpp,
         /bbl::push_transform_node_child\([^;]*std::get<bbl::TransformNodeHandle>\(/,
     );
-    if (tools) {
-        const directory = resolve(
-            "artifacts/ir-engine-native/children-parameter",
-        );
-        mkdirSync(directory, { recursive: true });
-        emitUpstreamGenerated(directory, passed.manifest.features);
-        const file = resolve(directory, "main.cpp");
-        writeFileSync(file, passed.cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(directory, "upstream/include"),
-            file,
-        ]);
-    }
+    buildIrNative(
+        t,
+        "ir-engine-native/children-parameter",
+        passed.cpp,
+        passed.manifest.features,
+    );
     // One whose calls pass nodes of two kinds: only the run knows its list.
     assert.throws(
         () =>
@@ -3354,17 +3263,16 @@ main().catch(console.error);
 `,
         { fileName: "engine-parameter.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        // The engine anywhere but its creating local is a `bbl::StoredEngine`,
-        // which an operation dereferences.
-        "bbl::StoredEngine f1_same([[maybe_unused]] bbl::StoredEngine l0_engine) {",
-        "static_cast<void>(bbl::start_engine((*f1_same(stored_engine))));",
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            // The engine anywhere but its creating local is a `bbl::StoredEngine`,
+            // which an operation dereferences.
+            "bbl::StoredEngine f1_same([[maybe_unused]] bbl::StoredEngine l0_engine) {",
+            "static_cast<void>(bbl::start_engine((*f1_same(stored_engine))));",
+        ],
+        { trim: true },
+    );
 });
 
 test("reads a tuple-valued option lane by lane, the tuple evaluated once before the call", () => {
@@ -3525,16 +3433,16 @@ main().catch(console.error);
     const lines = cpp.split("\n").map((line) => line.trim());
     // The window's primary canvas exists before the program runs, and its
     // readiness gates the capture.
-    for (const expected of [
-        "bbl::pal::window_defer_capture_until_canvas_ready();",
-        'static_cast<void>(bbl::ui_primary_canvas(bbl::pal::window_document_engine(), "renderCanvas"));',
-        "bbl::pal::update_window_document();",
-        "bbl::ir::start_entry(&bbl_program::entry);",
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            "bbl::pal::window_defer_capture_until_canvas_ready();",
+            'static_cast<void>(bbl::ui_primary_canvas(bbl::pal::window_document_engine(), "renderCanvas"));',
+            "bbl::pal::update_window_document();",
+            "bbl::ir::start_entry(&bbl_program::entry);",
+        ],
+        { trim: true },
+    );
     // The engine is held as its creation returns it, the pin's resizeSurface
     // installed on it, lowered once at namespace scope.
     assert.match(
@@ -3608,15 +3516,14 @@ main().catch(console.error);
 `,
         { fileName: "mesh-name.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = std::string("ball");',
-        'bbl::handle_at(l1_engine.meshes, l3_sphere).name = bbl::js::concat(std::string_view("ball"), bbl::js::NumberPart(l4_i));',
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            'bbl::handle_at(l1_engine.meshes, l3_sphere).name = std::string("ball");',
+            'bbl::handle_at(l1_engine.meshes, l3_sphere).name = bbl::js::concat(std::string_view("ball"), bbl::js::NumberPart(l4_i));',
+        ],
+        { trim: true },
+    );
 });
 
 test("unboxes a dynamic value into the handle slot that fixes its kind, checked", () => {
@@ -4237,20 +4144,12 @@ main().catch(console.error);
         cpp,
         /bbl::set_pbr_metallic_reflectance\([^;]*bbl::Color3\{static_cast<float>\(l\d+_red\), static_cast<float>\(0\.9\), static_cast<float>\(l\d+_blue\)\}/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/reflectance-color");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/reflectance-color",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("binds a vector set's receiver that runs code once, before the lane's writes", (t) => {
@@ -4277,20 +4176,7 @@ main().catch(console.error);
         cpp,
         /const auto (t\d+) = [^\n]*l\d+_meshes[^\n]*;\s*bbl::handle_at\([^;]*, \1\)\.scaling = bbl::Vec3\{-1\.0f, static_cast<float>\([^;]*at[^;]*\), 1\.0f\};\s*bbl::mark_mesh_dirty\(\w+, \1\);/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/receiver-once");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/receiver-once", cpp, manifest.features);
 });
 
 test("splits a material helper per call site where a setter in it takes what each call passes", () => {
@@ -5569,26 +5455,14 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::set_light_intensity\(bbl::handle_at\(/);
     assert.ok(manifest.features.includes("light:parameters"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/async-listener");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // A realm program runs on the window application's workers.
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A realm program runs on the window application's workers.
+    buildIrNative(
+        t,
+        "ir-engine-native/async-listener",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
+    );
 });
 
 test("hosts an editing gizmo on a utility layer over a scene's targets", () => {
@@ -6166,12 +6040,9 @@ test("presents an SSAO task's output, its settings stored by a key of several na
     );
     assert.match(cpp, /bbl::build_frame_graph_task\(/);
     assert.ok(manifest.features.includes("frame-graph:task-build"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/ssao-present");
-        mkdirSync(output, { recursive: true });
-        // The task's frame function is composed from its manifest, as the CLI composes it.
-        emitUpstreamGenerated(output, manifest.features, {
+    // The task's frame function is composed from its manifest, as the CLI composes it.
+    buildIrNative(t, "ir-engine-native/ssao-present", cpp, manifest.features, {
+        emit: {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             ssaoTasks: await Promise.all(
                 manifest.ssaoTasks.map(async (task) => ({
@@ -6182,16 +6053,8 @@ test("presents an SSAO task's output, its settings stored by a key of several na
                     ),
                 })),
             ),
-        });
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        },
+    });
     // A key of another type refuses.
     assert.throws(
         () =>
@@ -6246,24 +6109,7 @@ test("bakes a CSG2 solid generation plans into scene meshes from data with their
     assert.doesNotMatch(cpp, /createCsg2FromMesh|csg2Subtract|disposeCsg2/);
     assert.ok(manifest.features.includes("mesh:csg2"));
     assert.ok(manifest.sceneMeshes.some((mesh) => mesh.kind === "from-data"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/csg2");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/csg2", cpp, manifest.features);
     // A moved source, or a solid used after its disposal, refuses.
     assert.throws(
         () =>
@@ -6340,24 +6186,7 @@ test("bakes one CSG2 solid per row of a loop, selected at run time by the row's 
             .length >= 2,
         true,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/csg2-rows");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/csg2-rows", cpp, manifest.features);
     // A local only generation holds, written at run time, refuses.
     assert.throws(
         () =>
@@ -6419,24 +6248,7 @@ test("bakes one CSG solid per row of a loop through createMeshFromCsg", (t) => {
         manifest.sceneMeshes.filter((mesh) => mesh.kind === "from-data")
             .length >= 3,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/csg-rows");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/csg-rows", cpp, manifest.features);
     // A moved source refuses.
     assert.throws(
         () =>
@@ -6525,23 +6337,14 @@ main().catch(console.error);
         cpp,
         /l\d+_mat_in\.has_value\(\) \? bbl::js::take_temporary\(\*l\d+_mat_in\) : bbl::MaterialHandle\(l\d+_white->ref\("white"\)\)/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/defaulted-material");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
+    const built = buildIrNative(
+        t,
+        "ir-engine-native/defaulted-material",
+        cpp,
+        manifest.features,
+    );
+    if (built) {
+        const { tools, directory: output } = built;
         // `present`'s two forms take disjoint types: a call either form
         // accepts resolves as it did before the other existed.
         const forms = resolve(output, "present-forms.cpp");
@@ -6567,7 +6370,7 @@ static_assert(!TwoArguments<double> && !TwoArguments<bool> && !TwoArguments<std:
             resolve(output, "upstream/include"),
             forms,
         ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    }
 });
 
 test("reaches an SSAO task's temporal inputs, its records' settings and a run-time normal choice", () => {
@@ -7056,7 +6859,12 @@ void main();
     );
     assert.match(cpp, /\w+->loop\b/);
     assert.match(cpp, /\w+->current_time = 0(?:\.0)?;/);
-    buildIrNative(t, "property-group-record", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/property-group-record",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("bakes and packages a bounded browser texture producer's textures", (t) => {
@@ -7105,7 +6913,12 @@ void main();
                 adaptation.sourceSemantics.includes("makeFaceTexture"),
         ),
     );
-    buildIrNative(t, "browser-texture-producers", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/browser-texture-producers",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("stores a material's array again before a mark re-reads it, the array a field of the mark's own this", (t) => {
@@ -7163,7 +6976,12 @@ void main();
         cpp,
         /\.emissive_factor = bbl::Color3\{[^;]*self->f\d+_emissive[^;]*;\s*static_cast<void>\(bbl::mark_material_ubo_dirty\(/,
     );
-    buildIrNative(t, "material-array-mark", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/material-array-mark",
+        cpp,
+        manifest.features,
+    );
     // A mark the array is not read at refuses.
     assert.throws(
         () =>
@@ -8143,12 +7961,12 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type", "point"/,
+        /bbl::upstream::on_physics_collision\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsCollisionInfo>\(.+, \[\]\(const bbl::upstream::PhysicsCollisionInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type", "point"/,
     );
     // A trigger's record is its type alone (`PHYSICS_EVENT_INFO`).
     assert.match(
         cpp,
-        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsTriggerInfo>\(.+, \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"type"\}\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
+        /bbl::upstream::on_physics_trigger\(\w+, bbl::ir::event_callback<bbl::upstream::PhysicsTriggerInfo>\(.+, \[\]\(const bbl::upstream::PhysicsTriggerInfo& record\) \{ return bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"type"\}\); return shape; \}\(\), \{bbl::ir::box\(std::string\(bbl::upstream::physics_trigger_type_name\(record\.type\)\)\)\}\)/,
     );
     assert.ok(manifest.features.includes("physics:trigger"));
 });
@@ -8927,10 +8745,10 @@ void main();
     );
     buildIrNative(
         t,
-        "surface-helper",
+        "ir-engine-native/surface-helper",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 
@@ -9005,7 +8823,7 @@ main().catch(console.error);
         cpp,
         /bbl::update_pixels_texture\(\(\*stored_engine\), std::get<bbl::PixelsTexture>\(l\d+_fieldTex->ref\("fieldTex"\)\), bbl::ir::u8_array\(/,
     );
-    buildIrNative(t, "pixels-upload", cpp, manifest.features);
+    buildIrNative(t, "ir-engine-native/pixels-upload", cpp, manifest.features);
 });
 
 test("picks a sprite in an optional chain's call, and renders layers a list the run builds holds", (t) => {
@@ -9031,7 +8849,12 @@ main().catch(console.error);
         { fileName: "sprite-pick-chain.ts" },
     );
     assert.match(cpp, /\(bbl::pick_sprite_2d\(/);
-    buildIrNative(t, "sprite-pick-chain", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/sprite-pick-chain",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("pools a cloned glTF root's hierarchy, pins textures inertly, and loads a mapped URL list's element", (t) => {
@@ -9084,7 +8907,12 @@ main().catch(console.error);
     );
     assert.match(cpp, /bbl::set_hierarchy_instance_matrix\(/);
     assert.doesNotMatch(cpp, /acquire|release_texture/);
-    buildIrNative(t, "hierarchy-instance-pool", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/hierarchy-instance-pool",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("writes a sprite layer's view zoom and position lanes", (t) => {
@@ -9113,7 +8941,7 @@ main().catch(console.error);
         /\.sprite_layers, [^;]*\)\.view\.zoom = static_cast<float>\(/,
     ])
         assert.match(cpp, pattern);
-    buildIrNative(t, "sprite-view", cpp, manifest.features);
+    buildIrNative(t, "ir-engine-native/sprite-view", cpp, manifest.features);
 });
 
 test("sets a body's velocities and transform, places a child shape, and removes a body and a shape", () => {
@@ -10347,20 +10175,7 @@ main().catch(console.error);
         "animation:gltf-group-time",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/managed-groups");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/managed-groups", cpp, manifest.features);
     for (const [setup, detail] of [
         [
             "setAnimationAdditive(walk, { referenceFrame: 1, referenceTime: 0 });",
@@ -10442,20 +10257,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ir::get\([^;]*"tag"/);
     // The scene's, read only for its native field, is the scene.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/material-view");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/material-view", cpp, manifest.features);
 });
 
 test("folds a material's plugin list at generation and attaches it, a plugin constant read elsewhere refusing", (t) => {
@@ -10501,20 +10303,12 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /"Grey"|color\.r = color\.g/);
     assert.ok(manifest.features.includes("material:plugins"));
     assert.ok(manifest.features.includes("material:plugin-index"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/material-plugins");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/material-plugins",
+        cpp,
+        manifest.features,
+    );
     // A plugin the program also holds elsewhere may change: not folded.
     assert.throws(
         () =>
@@ -10607,7 +10401,12 @@ main().catch(console.error);
         2,
     );
     assert.ok(manifest.features.includes("material:plugin-textures"));
-    buildIrNative(t, "material-plugin-sites", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/material-plugin-sites",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("binds the textures a plugin factory's object binds at run time after the attach", (t) => {
@@ -10661,7 +10460,12 @@ main().catch(console.error);
         /bbl::set_material_plugins\([^;]*; bbl::ir::add_material_plugin_bound_textures\([^;]*\{\{"tileBT", "tileBS"\}, \{"tileDT", "tileDS"\}\}\);/,
     );
     assert.ok(manifest.features.includes("material:plugin-textures"));
-    buildIrNative(t, "material-plugin-textures", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/material-plugin-textures",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("writes regions of a pixels texture, makes a grid atlas, and stores the textures a helper is passed by their one storage", (t) => {
@@ -10723,20 +10527,7 @@ main().catch(console.error);
     // Both calls pass a pixels texture: the helper's store takes that setter.
     assert.match(cpp, /bbl::set_standard_diffuse_pixels_texture\(/);
     assert.ok(manifest.features.includes("texture:pixels-writes"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/pixels-writes");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/pixels-writes", cpp, manifest.features);
     // Textures of two storages: the store's setter is the run's to choose.
     assert.throws(
         () =>
@@ -10786,20 +10577,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ir::texture_uv_record\(\w+\)\.uv_invert_y = true;/);
     assert.match(cpp, /bbl::enable_material_uv_transform\(/);
     assert.ok(manifest.features.includes("material:standard-uv-transform"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/texture-uv");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/texture-uv", cpp, manifest.features);
     const refuses = (detail: string, after: string, invert?: string) =>
         assert.throws(
             () =>
@@ -10876,20 +10654,7 @@ main().catch(console.error);
     assert.equal(cpp.match(/bbl::set_pbr_lightmap\(/g)?.length, 2);
     assert.match(cpp, /static_cast<float>\(3\.2\)\)/);
     assert.ok(manifest.features.includes("material:lightmap"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/pbr-lightmap");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/pbr-lightmap", cpp, manifest.features);
     // Without the opt-in no extension detects the stamp.
     assert.throws(
         () => compile(""),
@@ -10952,20 +10717,7 @@ main().catch(console.error);
         /\.shadow_only = true; [^;]*\.shadow_only_color = \{0\.0f, 0\.0f, 0\.0f\}; [^;]*\.shadow_only_opacity = 0\.5f; [^;]*\.shadow_only_falloff = 1\.0f;/,
     );
     assert.ok(manifest.features.includes("loader:gltf-bone-control"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/bone-control");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/bone-control", cpp, manifest.features);
     // A load before the opt-in carries no skeletons.
     assert.throws(
         () => compile("", "enableBoneControl();"),
@@ -11012,22 +10764,12 @@ main().catch(console.error);
     assert.match(cpp, /bbl::ir::optional_typed_array<float>\([^;]*colors/);
     assert.match(cpp, /\.runtime_attribute_features = true;/);
     assert.ok(manifest.features.includes("renderer:clip-plane"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve(
-            "artifacts/ir-engine-native/clip-runtime-streams",
-        );
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/clip-runtime-streams",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("re-registers a scene after a topology change and reads its rebuild sentinel through a view alias", (t) => {
@@ -11060,21 +10802,9 @@ main().catch(console.error);
     // The alias is the scene: its sentinel is the native field.
     assert.match(cpp, /\w+\.topology_rebuild_pending/);
     assert.doesNotMatch(cpp, /"_rebuildHook"/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/scene-rebuild");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/scene-rebuild", cpp, manifest.features, {
+        flags: ["/DBBLITE_WORKERS=1"],
+    });
 });
 
 test("rotates a light by its quaternion and makes PBR materials whose factors the run chooses", (t) => {
@@ -11113,22 +10843,12 @@ main().catch(console.error);
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("light:hierarchy"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve(
-            "artifacts/ir-engine-native/light-quaternion-pbr-factors",
-        );
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/light-quaternion-pbr-factors",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("fills a clustered light container in a loop and adds it to the scene once, its spot layout recorded", (t) => {
@@ -11163,20 +10883,12 @@ main().catch(console.error);
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("light:clustered"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/clustered-lights");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/clustered-lights",
+        cpp,
+        manifest.features,
+    );
     for (const [after, option, detail] of [
         [
             "createClusteredPointLight(clustered, { position: [0, 0, 0], diffuse: [1, 1, 1] });",
@@ -11234,20 +10946,7 @@ main().catch(console.error);
     );
     for (const feature of ["loader:gltf-cameras", "camera:free"] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/gltf-cameras");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/gltf-cameras", cpp, manifest.features);
     assert.throws(
         () =>
             compileIrSource(
@@ -11309,20 +11008,12 @@ main().catch(console.error);
         /bbl::add_to_scene\(bbl::ir::present_optional\(self->f\d+_scene, /,
     );
     assert.doesNotMatch(cpp, /f\d+_scene = bbl::ir::Value\(\)/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/getter-scene-field");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/getter-scene-field",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("updates a thin-instance pool's count and publishes its matrices each frame", (t) => {
@@ -11358,22 +11049,12 @@ main().catch(console.error);
         "mesh:thin-instances-dynamic",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve(
-            "artifacts/ir-engine-native/thin-instance-updates",
-        );
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/thin-instance-updates",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("refreshes a render task's meshes and awaits a CSM static cache whose rejection is the promise's", (t) => {
@@ -11423,24 +11104,14 @@ main().catch(console.error);
         "shadow:csm-static-cache",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve(
-            "artifacts/ir-engine-native/task-refresh-csm-cache",
-        );
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // Awaiting the cache keeps the program asynchronous: a window realm's.
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // Awaiting the cache keeps the program asynchronous: a window realm's.
+    buildIrNative(
+        t,
+        "ir-engine-native/task-refresh-csm-cache",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
+    );
     for (const [cache, detail] of [
         [
             "{ staticCascadesPerFrame: 1 }",
@@ -11499,20 +11170,12 @@ main().catch(console.error);
         "mesh:ribbon",
     ] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/polyhedron-extrude");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/polyhedron-extrude",
+        cpp,
+        manifest.features,
+    );
     assert.throws(
         () =>
             compileIrSource(source("Math.floor(Math.random() * 4)"), {
@@ -11559,20 +11222,7 @@ main().catch(console.error);
         assert.match(cpp, pattern);
     for (const feature of ["gizmo:camera", "gizmo:light"] as const)
         assert.ok(manifest.features.includes(feature), feature);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/display-gizmos");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/display-gizmos", cpp, manifest.features);
     assert.throws(
         () =>
             compileIrSource(source(", { frustumColor: [1, 0, 0] }"), {
@@ -11907,24 +11557,7 @@ main().catch(console.error);
         /bbl::ir::u8_array\(bbl::ir::get\(source, "pixels", cache_pixels\), "createSpriteAtlasFromFrames"\)/,
     );
     assert.ok(manifest.features.includes("sprite:2d"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/atlas-frames");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/atlas-frames", cpp, manifest.features);
 });
 
 test("stores a material a class's method caches in a field's Map, joined over the local's writes, out of run order", () => {
@@ -12042,24 +11675,7 @@ main().catch(console.error);
         () => compile(`setShaderExternalTexture(material, "other", null);`),
         /declares no external texture 'other'/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/baked-video");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/baked-video", cpp, manifest.features);
 });
 
 test("writes a frozen buffer through an alias local, sizes a sprite sheet by its capacity and binds it in 2D at a run-time origin", (t) => {
@@ -12136,50 +11752,38 @@ main().catch(console.error);
         ),
         [{ set: 0, system: 0, sheet: true, observed: true, columns: ["age"] }],
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/frozen-sheet");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
+    // The column read's helper is the node-particle feature's (`BBLITE_HAS_NODE_PARTICLES`).
+    assert.ok(manifest.features.includes("particle:node"));
+    buildIrNative(t, "ir-engine-native/frozen-sheet", cpp, manifest.features, {
+        flags: ["/DBBLITE_HAS_NODE_PARTICLES=1"],
         // The frozen-set declarations the 2D request reaches, no bake needed for their header.
-        const lowered = new NodeParticleLowerer(new LoweringContext()).lower(
-            [],
-            [
-                {
-                    systems: [{ set: 0, system: 0 }],
-                    exact: false,
-                    autoStart: false,
-                    pixelsPerUnit: 220,
-                    originPx: [0, 0],
-                    invertY: true,
-                    retainFrozen: true,
-                },
-            ],
-            [],
-        );
-        writeFileSync(
-            resolve(
-                output,
-                "upstream/include/bblite/upstream/node_particles.hpp",
-            ),
-            lowered.header,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // The column read's helper is the node-particle feature's (`BBLITE_HAS_NODE_PARTICLES`).
-        assert.ok(manifest.features.includes("particle:node"));
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_HAS_NODE_PARTICLES=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        prepare: (output) => {
+            const lowered = new NodeParticleLowerer(
+                new LoweringContext(),
+            ).lower(
+                [],
+                [
+                    {
+                        systems: [{ set: 0, system: 0 }],
+                        exact: false,
+                        autoStart: false,
+                        pixelsPerUnit: 220,
+                        originPx: [0, 0],
+                        invertY: true,
+                        retainFrozen: true,
+                    },
+                ],
+                [],
+            );
+            writeFileSync(
+                resolve(
+                    output,
+                    "upstream/include/bblite/upstream/node_particles.hpp",
+                ),
+                lowered.header,
+            );
+        },
+    });
 });
 
 test("registers a node-particle set its blend modes enabled, its system frozen by a scalar store the bake replays", () => {
@@ -12402,37 +12006,7 @@ void run();
     for (const feature of ["renderer:text", "text:layout", "text:weight"])
         assert.ok(manifest.features.includes(feature), feature);
 });
-/**
- * A program's C++ built natively (`/Zs`) with its features' runtime macros
- * and `flags` (a realm's `HEADLESS_REALM_FLAGS`), where a native compiler
- * is available.
- */
-function buildIrNative(
-    t: TestContext,
-    name: string,
-    cpp: string,
-    features: string[],
-    flags: readonly string[] = [],
-): void {
-    const tools = optionalNativeFixtureTools(false);
-    if (!tools) {
-        t.diagnostic("Native compiler unavailable: the C++ is not built.");
-        return;
-    }
-    const directory = resolve("artifacts/ir-engine-native", name);
-    mkdirSync(directory, { recursive: true });
-    emitUpstreamGenerated(directory, features);
-    const file = resolve(directory, "main.cpp");
-    writeFileSync(file, cpp);
-    runNativeFixtureCompiler(tools, [
-        ...flags,
-        ...irRuntimeMacroFlags(features),
-        "/Zs",
-        "/I",
-        resolve(directory, "upstream/include"),
-        file,
-    ]);
-}
+
 test("spells a run-time packaged fetch, a Blob's stream through a DecompressionStream and a Response's arrayBuffer in a realm", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -12497,10 +12071,10 @@ void main();
     );
     buildIrNative(
         t,
-        "packaged-fetch-streams",
+        "ir-engine-native/packaged-fetch-streams",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 test("pipes a fetch's body through a program's own pull stream, reader and Response init in a realm", (t) => {
@@ -12583,10 +12157,10 @@ void main();
         assert.match(cpp, pattern);
     buildIrNative(
         t,
-        "program-streams",
+        "ir-engine-native/program-streams",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 test("hands a MeshLoD load a program's own fetch and registers the packaged files its run-time URL selects", () => {
@@ -12732,10 +12306,10 @@ void main();
         assert.match(cpp, pattern);
     buildIrNative(
         t,
-        "packaged-fetch-body",
+        "ir-engine-native/packaged-fetch-body",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 test("specializes a node material's graph from a packaged fetch's text and its local JSON edits, the run still fetching", () => {
@@ -12859,10 +12433,10 @@ void main();
     assert.ok(manifest.features.includes("material:shader-storage"));
     buildIrNative(
         t,
-        "shader-storage-csm",
+        "ir-engine-native/shader-storage-csm",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 test("declares an engine a local declared empty is assigned once, its reads past the block declaring it through the stored engine", (t) => {
@@ -12909,10 +12483,10 @@ void main();
     );
     buildIrNative(
         t,
-        "assigned-engine",
+        "ir-engine-native/assigned-engine",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 test("holds the engine a generic helper's settled promise passes on as the engine, boxed as its stored engine", (t) => {
@@ -12961,10 +12535,10 @@ void main();
     );
     buildIrNative(
         t,
-        "generic-engine",
+        "ir-engine-native/generic-engine",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 
@@ -13022,10 +12596,10 @@ void main();
     );
     buildIrNative(
         t,
-        "record-callbacks",
+        "ir-engine-native/record-callbacks",
         cpp,
         manifest.features,
-        HEADLESS_REALM_FLAGS,
+        { flags: HEADLESS_REALM_FLAGS },
     );
 });
 
@@ -13065,7 +12639,12 @@ main().catch(console.error);
         /bbl::scene_list_splice\([^;]*\.state->before_render, [^;]*, 1\.0\)/,
     ])
         assert.match(cpp, pattern);
-    buildIrNative(t, "scene-before-render", cpp, manifest.features);
+    buildIrNative(
+        t,
+        "ir-engine-native/scene-before-render",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("requests an engine's limits the run reads off the record its options hold", () => {
@@ -13396,24 +12975,12 @@ main().catch(console.error);
         /bbl::rebuild_material\([^;]*, false\); return completion\.has_value\(\) \? bbl::ir::promise_void\(completion\.value\(\)\) : bbl::ir::Value\(\);/,
     );
     assert.ok(manifest.features.includes("material:runtime-rebuild"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/runtime-rebuild");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/runtime-rebuild",
+        cpp,
+        manifest.features,
+    );
     assert.throws(
         () =>
             compile(
@@ -13487,24 +13054,7 @@ main().catch(console.error);
         /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::normal, bbl::StoredTexture\{/,
     );
     assert.ok(manifest.features.includes("material:runtime-rebuild"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/live-slots");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/live-slots", cpp, manifest.features);
     // A normal texture replaces one only where every PBR material it can be was created with one.
     assert.throws(
         () =>
@@ -14855,17 +14405,16 @@ main().catch(console.error);
     scene.imageProcessing.toneMapping = StandardToneMapping;`),
         { fileName: "image-processing.ts" },
     );
-    const lines = cpp.split("\n").map((line) => line.trim());
-    for (const expected of [
-        "l2_scene.environment.tone_mapping_enabled = false;",
-        "l2_scene.environment.exposure = 0.85f;",
-        "l2_scene.environment.contrast = 1.15f;",
-        'l2_scene.environment.tone_mapping = "StandardToneMapping";',
-    ])
-        assert.ok(
-            lines.includes(expected),
-            `missing line:\n${expected}\nin:\n${cpp}`,
-        );
+    assertLines(
+        cpp,
+        [
+            "l2_scene.environment.tone_mapping_enabled = false;",
+            "l2_scene.environment.exposure = 0.85f;",
+            "l2_scene.environment.contrast = 1.15f;",
+            'l2_scene.environment.tone_mapping = "StandardToneMapping";',
+        ],
+        { trim: true },
+    );
     for (const [store, detail] of [
         [
             "scene.imageProcessing.toneMappingEnabled = Math.random() > 2;",
@@ -15778,7 +15327,7 @@ console.log(getSprite2DHandleIndex(sprite), state.enabled);
     );
     assert.match(
         cpp,
-        /bbl::ir::make_object\(bbl::ir::Shape::literal\(\{"layer", "id"\}\), \{bbl::ir::box_engine<bbl::Sprite2DLayerHandle>\(layer\), bbl::ir::Value\(bbl::add_sprite_2d\(/,
+        /bbl::ir::make_object\(\[\]\(\) -> const bbl::ir::Shape& \{ static const bbl::ir::Shape& shape = bbl::ir::Shape::literal\(\{"layer", "id"\}\); return shape; \}\(\), \{bbl::ir::box_engine<bbl::Sprite2DLayerHandle>\(layer\), bbl::ir::Value\(bbl::add_sprite_2d\(/,
     );
     for (const spelled of [
         /bbl::update_sprite_2d_id\([^;]*, layer, id, /,
@@ -16831,20 +16380,7 @@ main().catch(console.error);
     assert.equal(cpp.match(/\.local_environment = /g)?.length, 3);
     assert.match(cpp, /#include <bblite\/ir_local_cubemap\.hpp>/);
     assert.ok(manifest.features.includes("material:local-cubemap"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/local-cubemap");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/local-cubemap", cpp, manifest.features);
     // A debug change packs the set anew over environments the call does not name.
     assert.throws(
         () => compile("true"),
@@ -16901,20 +16437,7 @@ main().catch(console.error);
         /bbl::StoredTexture \w+ = bbl::load_compressed_texture\(\w+, bbl::asset_path\("[^"]+-plane\.ktx"\), true\);/,
     );
     assert.ok(manifest.features.includes("texture:compressed"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/basis");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/basis", cpp, manifest.features);
 });
 
 test("bakes a seeded window, its restore, a column write and a live-count guard, then binds the frozen set in 2D", () => {
@@ -17026,20 +16549,7 @@ main().catch(console.error);
         cpp,
         /bbl::update_line_system\(\w+, \w+, std::vector<std::vector<bbl::Vec3>>\{\{bbl::Vec3\{0\.0f, 1\.0f, 0\.0f\}/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/line-material");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/line-material", cpp, manifest.features);
     // The material owns its flags: the system names none of them.
     assert.throws(
         () =>
@@ -17076,20 +16586,12 @@ main().catch(console.error);
         /bbl::on_scene_dispose\(\w+, bbl::ir::void_callback\(bbl::ir::callback_value\(bbl::attach_configurable_free_control\(\w+, \w+, \w+, bbl::ConfigurableFreeControlOptions\{std::vector<std::string>\{[^}]*\}, std::nullopt, std::nullopt, 5\.0\}\)\)/,
     );
     assert.ok(manifest.features.includes("camera:configurable-free"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/configurable-free");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/configurable-free",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("samples a colorless render target's depth through a no-color view and shows it as an emissive texture", (t) => {
@@ -17132,20 +16634,7 @@ main().catch(console.error);
     assert.ok(
         manifest.features.includes("material:standard-emissive-render-texture"),
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/sampled-depth");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features);
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/sampled-depth", cpp, manifest.features);
     assert.throws(
         () => compileIrSource(source(""), { fileName: "sampled-depth.ts" }),
         (error: unknown) =>
@@ -17195,24 +16684,19 @@ main().catch(console.error);
             texture: -1,
         },
     ]);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/uniform-effect");
-        mkdirSync(output, { recursive: true });
-        // The effect variants header is composed from the manifest's effects, as the CLI passes them.
-        emitUpstreamGenerated(output, manifest.features, {
-            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
-            effects: manifest.effects,
-        });
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // The effect variants header is composed from the manifest's effects, as the CLI passes them.
+    buildIrNative(
+        t,
+        "ir-engine-native/uniform-effect",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                effects: manifest.effects,
+            },
+        },
+    );
 });
 
 const FRAME_GRAPH_CONTEXT_PROGRAM = (
@@ -17267,25 +16751,18 @@ test("runs a frame-graph context's tasks, its update called each frame", (t) => 
     assert.doesNotMatch(cpp, /bbl_ensure_default_render_task/);
     assert.match(cpp, /bbl::register_frame_graph_context\(\*\w+\)/);
     assert.ok(manifest.features.includes("renderer:frame-graph"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve(
-            "artifacts/ir-engine-native/frame-graph-context",
-        );
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(output, manifest.features, {
-            ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
-            effects: manifest.effects,
-        });
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/frame-graph-context",
+        cpp,
+        manifest.features,
+        {
+            emit: {
+                ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
+                effects: manifest.effects,
+            },
+        },
+    );
 });
 
 test("refuses a frame-graph context option the pin does not declare", () => {
@@ -17347,26 +16824,10 @@ main().catch(console.error);
         /bbl::add_render_task_mesh\(\(\*\w+\), \w+, (\w+), bbl::handle_at\(\(\*\w+\)\.meshes, \1\)\.material, false\)/,
     );
     assert.match(cpp, /\.receives_shadows = true;/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/surface-depth");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // A realm program runs on the window application's workers.
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A realm program runs on the window application's workers.
+    buildIrNative(t, "ir-engine-native/surface-depth", cpp, manifest.features, {
+        flags: ["/DBBLITE_WORKERS=1"],
+    });
 });
 
 const CSM_CONDITIONAL_PROGRAM = (
@@ -17434,26 +16895,14 @@ test("selects CSM options a conditional spread decides by its run-time test", (t
         cpp,
         /bbl::enable_csm_static_cache\([^\n]*\(\(\w+_padding > 0\.0\) \? std::optional<double>\{\w+_padding\} : std::nullopt\)\)/,
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/csm-conditional");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // A realm program runs on the window application's workers.
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A realm program runs on the window application's workers.
+    buildIrNative(
+        t,
+        "ir-engine-native/csm-conditional",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
+    );
 });
 
 test("refuses a run-time test selecting a CSM option that decides generated resources", () => {
@@ -17529,7 +16978,7 @@ main().catch(console.error);
     // Each step, scalar and the override the run takes, natively.
     assert.match(
         cpp,
-        /bbl::js::set_random_override\(bbl::ir::random_callback\(/,
+        /bbl::js::set_random_override\(bbl::ir::number_callback\(/,
     );
     assert.match(
         cpp,
@@ -17609,24 +17058,7 @@ test("bakes prepared VAT payloads the run builds, their textures and counts read
     );
     assert.match(cpp, /bbl::Color4\{static_cast<float>\(/);
     assert.ok(manifest.features.includes("mesh:vat-prepared"));
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/vat-prepared");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(t, "ir-engine-native/vat-prepared", cpp, manifest.features);
 });
 
 test("refuses a prepared VAT record carrying bone captures", () => {
@@ -17710,24 +17142,12 @@ test("binds a bake's texture through a Texture2D of its GPU parts", (t) => {
         /static_cast<double>\(bbl::gpu_texture_texels\([^;]*\)\.height\)/,
     );
     assert.match(cpp, /bbl::StoredTexture\{bbl::gpu_parts_texture\(/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/vat-parts-texture");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    buildIrNative(
+        t,
+        "ir-engine-native/vat-parts-texture",
+        cpp,
+        manifest.features,
+    );
 });
 
 test("refuses a Texture2D of a view other than its texture's whole one", () => {
@@ -17806,12 +17226,9 @@ main().catch(console.error);
             ["createScreenSpaceAmbientOcclusionPostProcessTask", true, true],
         ],
     );
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/screen-space");
-        mkdirSync(output, { recursive: true });
-        // The factories are composed from the manifest's tasks, as the CLI composes them.
-        emitUpstreamGenerated(output, manifest.features, {
+    // The factories are composed from the manifest's tasks, as the CLI composes them.
+    buildIrNative(t, "ir-engine-native/screen-space", cpp, manifest.features, {
+        emit: {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             screenSpaceTasks: await Promise.all(
                 manifest.screenSpaceTasks.map(async (task) => ({
@@ -17819,16 +17236,8 @@ main().catch(console.error);
                     composed: await composeScreenSpaceTask(task),
                 })),
             ),
-        });
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        },
+    });
 });
 
 test("plays Web Audio through the Lite audio engine in a realm: packaged clips fetched and decoded, a graph of gains and looping sources, its parameters written each frame", (t) => {
@@ -17989,34 +17398,18 @@ void main();
         "createAudioEngineAsync",
         "createSoundSourceAsync",
     ]);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/audio-graph");
-        mkdirSync(output, { recursive: true });
+    buildIrNative(t, "ir-engine-native/audio-graph", cpp, manifest.features, {
+        // A realm program, built with the macros its features turn on.
+        flags: [
+            ...HEADLESS_REALM_FLAGS,
+            ...featureMacroFlags(manifest.features),
+        ],
         // The audio family's roots join the library header, as the CLI passes them.
-        emitUpstreamGenerated(output, manifest.features, {
+        emit: {
             ...DEFAULT_UPSTREAM_EMIT_OPTIONS,
             audioLibraryRoots: manifest.audioLibraryRoots ?? [],
-        });
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // A realm program, built with the macros its features turn on.
-        const macros = featureMacros
-            .filter((row) =>
-                featureMacroValue(row, {
-                    features: manifest.features,
-                    imageCodecs: [],
-                }),
-            )
-            .map((row) => `/D${row.macro}=1`);
-        runNativeFixtureCompiler(tools, [
-            ...new Set([...HEADLESS_REALM_FLAGS, ...macros]),
-            "/Zs",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        },
+    });
 });
 
 test("reads the window's size and a canvas's tabIndex, stores a created button's type, and keeps an element's animation a no-op", () => {
@@ -18191,9 +17584,13 @@ window.addEventListener("keydown", (event: KeyboardEvent) => {
         /target\.has_value\(\) && bbl::dom_target_has_tag\(\(\*target\), "input"\); \}\(bbl::ir::dom_instance_target\(/,
     );
     assert.ok(manifest.features.includes("input:dom"));
-    buildIrNative(t, "dom-instanceof", cpp, manifest.features, [
-        "/DBBLITE_HAS_UI=1",
-    ]);
+    buildIrNative(
+        t,
+        "ir-engine-native/dom-instanceof",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_HAS_UI=1"] },
+    );
 });
 
 test("reaches the compute family, each resource the kind its types prove, through wrappers' call sites", (t) => {
@@ -18232,26 +17629,14 @@ test("reaches the compute family, each resource the kind its types prove, throug
     );
     assert.match(cpp, /bbl::create_compute_storage_texture_mipmaps_task\(/);
     assert.match(cpp, /#include <bblite\/ir_compute\.hpp>/);
-    const tools = optionalNativeFixtureTools(false);
-    if (tools) {
-        const output = resolve("artifacts/ir-engine-native/compute-family");
-        mkdirSync(output, { recursive: true });
-        emitUpstreamGenerated(
-            output,
-            manifest.features,
-            DEFAULT_UPSTREAM_EMIT_OPTIONS,
-        );
-        const file = resolve(output, "main.cpp");
-        writeFileSync(file, cpp);
-        // A realm program runs on the window application's workers.
-        runNativeFixtureCompiler(tools, [
-            "/Zs",
-            "/DBBLITE_WORKERS=1",
-            "/I",
-            resolve(output, "upstream/include"),
-            file,
-        ]);
-    } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
+    // A realm program runs on the window application's workers.
+    buildIrNative(
+        t,
+        "ir-engine-native/compute-family",
+        cpp,
+        manifest.features,
+        { flags: ["/DBBLITE_WORKERS=1"] },
+    );
     // A binding the calls pass different engine objects selects the one the
     // run's value holds among those alone.
     const mixed = compileIrSource(

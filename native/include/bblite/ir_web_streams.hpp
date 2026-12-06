@@ -232,10 +232,7 @@ inline const Class response_class{"Response",
 
 /** A stream's or a reader's `cancel(reason)`: a promise of undefined. */
 [[nodiscard]] inline Value cancelled(const js::Promise<js::PromiseVoid>& cancel) {
-    js::Promise<Value> promise;
-    cancel.observe([promise](const js::PromiseVoid&) { promise.resolve(Value()); },
-                   [promise](std::exception_ptr error) { promise.reject(error); });
-    return promise_object(std::move(promise));
+    return promise_void(cancel);
 }
 
 /** A reason a program passes on (`cancel(reason)`, `controller.error(reason)`), as the native error. */
@@ -248,13 +245,9 @@ inline const Class response_class{"Response",
  * Response object holding it, rejected as the fetch is.
  */
 [[nodiscard]] inline Value fetch_response(const js::Promise<pal::HttpResponse>& fetched) {
-    js::Promise<Value> promise;
-    fetched.observe(
-        [promise](const pal::HttpResponse& response) {
-            promise.resolve(detail::make_builtin(response_class, HostObject(response)));
-        },
-        [promise](std::exception_ptr error) { promise.reject(error); });
-    return promise_object(std::move(promise));
+    return promise_value(fetched, [](const pal::HttpResponse& response) {
+        return detail::make_builtin(response_class, HostObject(response));
+    });
 }
 
 /** A fetch's input as its URL: a string, or a URL object's `href`. */
@@ -335,12 +328,9 @@ struct ProgramFetch {
 
 /** `response.arrayBuffer()`: a promise of its body's bytes as an ArrayBuffer object. */
 [[nodiscard]] inline Value response_array_buffer(const Value& response) {
-    const auto& held = detail::host_of<pal::HttpResponse>(response, "Body.prototype.arrayBuffer");
-    js::Promise<Value> promise;
-    pal::http_response_buffer(held).observe(
-        [promise](const js::ArrayBuffer& buffer) { promise.resolve(array_buffer_value(buffer)); },
-        [promise](std::exception_ptr error) { promise.reject(error); });
-    return promise_object(std::move(promise));
+    return promise_value(pal::http_response_buffer(detail::host_of<pal::HttpResponse>(
+                             response, "Body.prototype.arrayBuffer")),
+                         [](const js::ArrayBuffer& buffer) { return array_buffer_value(buffer); });
 }
 
 namespace detail {
@@ -352,11 +342,10 @@ template <typename Read>
 [[nodiscard]] Value response_body_text(const Value& response, const char* operation, Read read) {
     const auto& held = host_of<pal::HttpResponse>(response, operation);
     js::Promise<Value> promise;
-    pal::http_response_buffer(held).observe(
-        [promise, read](const js::ArrayBuffer& buffer) {
+    pal::http_response_text(held).observe(
+        [promise, read](const std::string& text) {
             try {
-                promise.resolve(read(js::decode_utf8_removing_bom(std::string_view(
-                    reinterpret_cast<const char*>(buffer.data()), buffer.byte_length()))));
+                promise.resolve(read(text));
             } catch (...) {
                 promise.reject(std::current_exception());
             }
@@ -392,17 +381,14 @@ template <typename Read>
 }
 /** `reader.read()`: a promise of `{ done, value }`, the chunk a Uint8Array. */
 [[nodiscard]] inline Value reader_read(const Value& reader) {
-    js::Promise<Value> promise;
-    detail::host_of<pal::BodyReader>(reader, "ReadableStreamDefaultReader.prototype.read")
-        .read()
-        .observe(
-            [promise](const pal::BodyReadResult& result) {
-                static const Shape& shape = Shape::literal({"done", "value"});
-                promise.resolve(make_object(
-                    shape, {Value(result.done), result.done ? Value() : u8_value(result.value)}));
-            },
-            [promise](std::exception_ptr error) { promise.reject(error); });
-    return promise_object(std::move(promise));
+    return promise_value(
+        detail::host_of<pal::BodyReader>(reader, "ReadableStreamDefaultReader.prototype.read")
+            .read(),
+        [](const pal::BodyReadResult& result) {
+            static const Shape& shape = Shape::literal({"done", "value"});
+            return make_object(
+                shape, {Value(result.done), result.done ? Value() : u8_value(result.value)});
+        });
 }
 /** `reader.cancel(reason)`. */
 [[nodiscard]] inline Value reader_cancel(const Value& reader, const Value& reason = Value()) {

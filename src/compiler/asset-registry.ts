@@ -110,10 +110,8 @@ function contentImages(
 export class AssetRegistry {
     constructor(private readonly context: AssetRegistryOwnerContext) {}
 
-    public readonly assetDecoders = new Map<
-        "configuration",
-        AssetDecoderConfiguration
-    >();
+    /** The decoder configuration the program set (`setAssetDecoderConfiguration`). */
+    private assetDecoders: AssetDecoderConfiguration | undefined;
     public readonly decoderBootstrapDepths: number[] = [];
     /** The source-keyed record for the most recent `loadGltf` call. */
     private lastGltfContainerAsset: CompileAsset | undefined;
@@ -122,7 +120,7 @@ export class AssetRegistry {
         configuration: AssetDecoderConfiguration,
         node: ts.Node,
     ): void {
-        const current = this.assetDecoders.get("configuration");
+        const current = this.assetDecoders;
         if (
             Object.entries(configuration).every(
                 ([key, value]) =>
@@ -147,10 +145,7 @@ export class AssetRegistry {
                 node,
                 "Asset decoder configuration requires definite setup before compressed asset loads.",
             );
-        this.assetDecoders.set("configuration", {
-            ...current,
-            ...configuration,
-        });
+        this.assetDecoders = { ...current, ...configuration };
     }
 
     public registerAsset(
@@ -159,7 +154,7 @@ export class AssetRegistry {
         faceSize?: number,
     ): CompileAsset {
         const asset = registerAsset(this.context, source, kind, faceSize);
-        const decoders = this.assetDecoders.get("configuration");
+        const decoders = this.assetDecoders;
         if ((kind === "gltf" || kind === "ktx2") && decoders)
             writable(asset).assetDecoders = decoders;
         return asset;
@@ -203,7 +198,7 @@ export class AssetRegistry {
      */
     public registerContentImages(): void {
         if (!this.contentImages) return;
-        const decoders = this.assetDecoders.get("configuration");
+        const decoders = this.assetDecoders;
         for (const asset of [...this.context.assets.values()]) {
             if (asset.kind !== "binary") continue;
             for (const image of contentImages(

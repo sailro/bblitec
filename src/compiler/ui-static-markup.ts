@@ -14,6 +14,8 @@ import {
     supportedUiSvgPaint,
 } from "../ui-svg-presentation.js";
 import { isUiMetadataAttribute } from "./ui-authored-markup.js";
+import { uiClassNameRefusal } from "./ui-operations.js";
+import { parseUiSelectorSequence } from "../ui-selector.js";
 
 /** The spelling that opens a runtime value's placeholder in a markup source. */
 const UI_MARKUP_HOLE_PREFIX = "__BBLITE_UI_MARKUP_";
@@ -312,9 +314,8 @@ export function lowerUiStaticMarkup(
                     for (const className of attributeValue
                         .split(/\s+/)
                         .filter(Boolean)) {
-                        if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(className)) {
-                            fail(`class '${className}' is not valid.`);
-                        }
+                        const refusal = uiClassNameRefusal(className);
+                        if (refusal) fail(refusal);
                         classes.add(className);
                     }
                 } else if (lowerName === "hidden") {
@@ -575,20 +576,19 @@ export function uiMarkupQuery(
     selector: string,
     id: string | undefined,
 ): UiMarkupQuery | undefined {
-    if (/^\.([A-Za-z_][A-Za-z0-9_-]*)$/.test(selector))
-        return { kind: "class", name: selector.slice(1), value: "" };
+    // One simple test, as the retained query parser reads it.
+    const steps = parseUiSelectorSequence(selector);
+    const test =
+        steps?.length === 1 && steps[0]!.tests.length === 1
+            ? steps[0]!.tests[0]
+            : undefined;
+    if (test?.kind === "class")
+        return { kind: "class", name: test.name, value: "" };
     if (id !== undefined) return { kind: "attribute", name: "id", value: id };
-    const matched = selector.match(
-        /^\[([A-Za-z_:][A-Za-z0-9_:.-]*)=["']([^"']*)["']\]$/,
-    );
-    if (matched)
-        return {
-            kind: "attribute",
-            name: matched[1]!.toLowerCase(),
-            value: matched[2]!,
-        };
-    return /^[A-Za-z][A-Za-z0-9-]*$/.test(selector)
-        ? { kind: "tag", name: selector.toLowerCase(), value: "" }
+    if (test?.kind === "equals")
+        return { kind: "attribute", name: test.name, value: test.value };
+    return test?.kind === "tag"
+        ? { kind: "tag", name: test.name, value: "" }
         : undefined;
 }
 

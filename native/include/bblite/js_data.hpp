@@ -1456,6 +1456,14 @@ template <typename T, typename Iterable, typename Transform>
 
 template <typename T, typename Iterable>
 inline void array_append(Array<T>& target, const Iterable& values) {
+    // A spread of itself appends the elements it held before.
+    if constexpr (std::is_same_v<Iterable, Array<T>>) {
+        if (target.identity() == values.identity()) {
+            const std::vector<T> copied(values.begin(), values.end());
+            target.insert(target.end(), copied.begin(), copied.end());
+            return;
+        }
+    }
     if constexpr (std::is_same_v<decltype(values.begin()), decltype(values.end())>) {
         target.insert(target.end(), values.begin(), values.end());
     } else {
