@@ -32,6 +32,7 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 - [ ] 4. Sets: `Set<T>` of primitives and native values.
 - [ ] 5. Tagged unions: unions of primitives and of native kinds held as a native variant.
 - [ ] 6. Boundaries: promises and async results of native values; object literals given to engine operations; closures given to DOM and engine callbacks.
+    - [x] Async results: an async function declaration each `await` of whose call reads it settles a native promise (`IrStorage.settled`); a promise held as a value keeps its results dynamic.
 - [ ] 7. JSON: parsed JSON data as a native JSON value.
 - [x] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
 - [x] Fix: antigravity-racer's runs crashed intermittently (access violation): a hoisted function declaration referring to itself or to one hoisted after it was copied into a closure before it existed; such a declaration lives in a cell (`capturedValue` in `src/ir/emit-cpp.ts`).

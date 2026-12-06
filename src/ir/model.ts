@@ -839,6 +839,13 @@ export interface IrStorage {
      * condition, a local only such places read).
      */
     lenient(value: IrExpression): boolean;
+    /**
+     * How an async function's promise holds its value where each `await`
+     * of its call reads it natively: its coroutine settles a native
+     * promise of it, which no value holds. Undefined where its promise is
+     * a value.
+     */
+    settled(fn: IrFunction): IrRepresentation | undefined;
     /** How a class's instances are held: a native struct, or dynamically. */
     instances(cls: IrClass): IrRepresentation;
     /** Whether every read of a local holding a closure calls it directly (`localClosure`): it holds no value. */

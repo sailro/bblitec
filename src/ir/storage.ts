@@ -269,6 +269,60 @@ function unboxed(representation: IrRepresentation): boolean {
 }
 
 /**
+ * The async functions whose promise no value holds: function declarations
+ * of no class, each reference to one a call an `await` takes directly,
+ * none returning a promise. Each one's coroutine settles a native promise
+ * of what it returns, which each `await` of its call reads
+ * (`IrStorage.settled`).
+ */
+function awaitedOnlyFunctions(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ReadonlySet<IrFunction> {
+    const awaited = new Set<IrExpression>();
+    const called: [IrExpression & { kind: "call" }, IrFunction][] = [];
+    const held = new Set<IrFunction>();
+    const returnsPromise = new Set<IrFunction>();
+    const thenable = (type: ts.Type): boolean =>
+        (type.isUnion() ? type.types : [type]).some(
+            (each) => checker.getPropertyOfType(each, "then") !== undefined,
+        );
+    for (const fn of program.functions) {
+        walkFunction(fn, (value) => {
+            if (value.kind === "await") awaited.add(unview(value.value));
+            else if (value.kind === "closure") held.add(value.function);
+            else if (value.kind === "call" && value.callee.kind === "function")
+                called.push([value, value.callee.function]);
+        });
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "return" &&
+                    statement.value &&
+                    thenable(statement.value.type)
+                )
+                    returnsPromise.add(fn);
+            },
+        ).block(fn.body);
+    }
+    // A call no `await` takes holds its promise as a value.
+    for (const [call, fn] of called)
+        if (call.optional || !awaited.has(call)) held.add(fn);
+    return new Set(
+        program.functions.filter(
+            (fn) =>
+                fn.async &&
+                !fn.generator &&
+                !fn.owner &&
+                ts.isFunctionDeclaration(fn.declaration) &&
+                !held.has(fn) &&
+                !returnsPromise.has(fn),
+        ),
+    );
+}
+
+/**
  * What a value can be, as the analysis tracks it: an object of a layout, a
  * function the program defines, or an array created at a site.
  */
@@ -430,6 +484,7 @@ export function analyzeStorage(
     engineObjects = true,
     bakedVideos = false,
 ): IrStorage {
+    const awaitedOnly = awaitedOnlyFunctions(program, checker);
     const nodes = new Map<object, FlowNode>();
     const fields = new Map<string, FlowNode>();
     const returns = new Map<IrFunction, FlowNode>();
@@ -559,7 +614,11 @@ export function analyzeStorage(
         return found;
     };
 
-    /** Binds a call's arguments to `fn`'s parameters and its result to `result`. */
+    /**
+     * Binds a call's arguments to `fn`'s parameters and its result to
+     * `result`; an async function's result is its promise, which holds
+     * what it returns only for the `await` of its call (`expression`).
+     */
     const call = (
         fn: IrFunction,
         args: readonly FlowNode[],
@@ -574,7 +633,7 @@ export function analyzeStorage(
                 for (const arg of args.slice(index)) flow(arg, rest.element);
             } else if (args[index]) flow(args[index], into);
         });
-        flow(returned(fn), result);
+        if (!fn.async) flow(returned(fn), result);
         if (self) flow(self, receiver(fn));
     };
 
@@ -923,7 +982,17 @@ export function analyzeStorage(
             case "template":
                 for (const part of value.values) expression(part, fn);
                 break;
-            case "await":
+            case "await": {
+                flow(expression(value.value, fn), result);
+                const awaited = unview(value.value);
+                if (
+                    awaited.kind === "call" &&
+                    awaited.callee.kind === "function" &&
+                    awaited.callee.function.async
+                )
+                    flow(returned(awaited.callee.function), result);
+                break;
+            }
             case "view":
                 flow(expression(value.value, fn), result);
                 break;
@@ -1678,6 +1747,23 @@ export function analyzeStorage(
     };
 
     /**
+     * How the promise of an async function each `await` of its call reads
+     * natively (`awaitedOnly`) holds its value: a native allocation it
+     * returns, or a primitive no return may leave unchecked; undefined
+     * where its promise holds a value.
+     */
+    const settled = (fn: IrFunction): IrRepresentation | undefined => {
+        if (!awaitedOnly.has(fn)) return undefined;
+        const type = checker.getAwaitedType(fn.returnType);
+        if (!type) return undefined;
+        const result = representationOf(checker, type, bakedVideos);
+        return (
+            nativeRepresentation(returns.get(fn), type) ??
+            (unboxed(result) && !returnsUnchecked(fn) ? result : undefined)
+        );
+    };
+
+    /**
      * Whether an expression may be the undefined of an unchecked read
      * whatever its checked type says: an element read past the end, an
      * optional chain that stops, an index signature's missing key, a
@@ -2406,6 +2492,14 @@ export function analyzeStorage(
             escapeAll(returns.get(fn)?.values ?? [], reason);
         };
         for (const [fn, why] of dynamicFunctions) calledDynamically(fn, why);
+        // What an async function returns settles a promise value, unless
+        // each `await` of its call reads it natively (`awaitedOnly`).
+        for (const fn of program.functions)
+            if (fn.async && !awaitedOnly.has(fn))
+                escapeAll(
+                    returns.get(fn)?.values ?? [],
+                    `returned by ${fn.name || "an async function"} (${site(fn.declaration)}), whose promise is held as a value`,
+                );
         // An engine operation takes a typed array of its parameter's
         // elements (`EngineArgument` "typed-array", "pixels") as it is.
         const engineTypedArguments = (
@@ -4067,6 +4161,7 @@ export function analyzeStorage(
     return {
         libraryClass,
         lenient,
+        settled,
         calledOnly: (local) => natives.calledLocals.has(local),
         instances: (cls) => {
             const root = natives.groups.get(cls.layout);

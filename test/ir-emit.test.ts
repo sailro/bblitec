@@ -624,9 +624,12 @@ class IrBuilder {
     }
 }
 
-/** What the source prints in Node, and the uncaught error that ends it, if any. */
-function nodeRun(source: string): {
-    readonly stdout: string;
+/**
+ * Runs the source in Node: the lines it prints (more as its promise jobs
+ * run), and the uncaught error that ends its script, if any.
+ */
+function nodeStart(source: string): {
+    readonly lines: readonly string[];
     readonly uncaught: string | undefined;
 } {
     const lines: string[] = [];
@@ -659,7 +662,29 @@ function nodeRun(source: string): {
                 ? `${error.name}: ${error.message}`
                 : String(error);
     }
-    return { stdout: lines.map((line) => `${line}\n`).join(""), uncaught };
+    return { lines, uncaught };
+}
+
+const printed = (lines: readonly string[]): string =>
+    lines.map((line) => `${line}\n`).join("");
+
+/** What the source's script prints in Node, and the uncaught error that ends it, if any. */
+function nodeRun(source: string): {
+    readonly stdout: string;
+    readonly uncaught: string | undefined;
+} {
+    const { lines, uncaught } = nodeStart(source);
+    return { stdout: printed(lines), uncaught };
+}
+
+/** What the source prints in Node once its script and its promise jobs ran. */
+async function nodeSettled(source: string): Promise<{
+    readonly stdout: string;
+    readonly uncaught: string | undefined;
+}> {
+    const { lines, uncaught } = nodeStart(source);
+    await new Promise((resolve) => setImmediate(resolve));
+    return { stdout: printed(lines), uncaught };
 }
 
 /** Emits the IR, compiles and runs it natively, and checks it prints what Node printed. */
@@ -1921,6 +1946,65 @@ console.log(run(3), run(4));
         { skip: !native },
         () => {
             runGeneratedProgram(native!, "ir-emit/hoisted-self-capture", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
+test("awaits an async function's native result through its coroutine's promise, as Node does", async (t) => {
+    const source = `
+interface Assets { name: string; count: number; tags: string[] }
+async function delay(): Promise<void> { await Promise.resolve(); }
+async function loadAssets(name: string): Promise<Assets> {
+    await delay();
+    return { name, count: name.length, tags: [name, "x"] };
+}
+async function total(assets: Assets): Promise<number> {
+    try {
+        await delay();
+        return assets.count * 2;
+    } finally {
+        console.log("finally", assets.name);
+    }
+}
+async function label(n: number): Promise<string> { return "n=" + n; }
+async function held(): Promise<number> { return 7; }
+let ticks = 0;
+function tick(): number { ticks += 1; return ticks; }
+async function scaled(assets: Assets, factor: number): Promise<number> { return assets.count * factor; }
+async function main(): Promise<void> {
+    const assets = await loadAssets("rock");
+    const doubled = await total(assets);
+    const pending = held();
+    const text = await label(doubled);
+    const seven = await pending;
+    const product = await scaled({ name: "s", count: tick(), tags: [] }, tick() + ticks);
+    console.log(assets.name, assets.tags.join("+"), doubled, text, seven, product);
+}
+void main();
+console.log("started");
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "awaited-native.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::js::Promise<bbl::js::Ref<native_\d+>> f\d+_loadAssets_async\(/,
+    );
+    assert.match(cpp, /bbl::js::Promise<double> f\d+_total_async\(/);
+    assert.match(cpp, /bbl::js::Promise<std::string> f\d+_label_async\(/);
+    assert.match(cpp, /bbl::ir::Value f\d+_held\(/);
+    // Arguments evaluated into temporaries first: the coroutine's promise.
+    assert.match(cpp, /co_await \[&\]\(\) -> bbl::js::Promise<double> \{/);
+    const expected = await nodeSettled(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/awaited-native", cpp, {
                 expectedOutput: expected.stdout,
                 flags: OBSERVE_CONSOLE_FLAGS,
             });

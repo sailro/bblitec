@@ -573,6 +573,8 @@ interface Spelled {
     readonly numeric?: string;
     /** A read's spelling as a double, checked to be one as `bbl::ir::unbox<double>` checks it. */
     readonly checked?: string;
+    /** Whether `cpp` is a promise (`bbl::js::Promise`) of what `held` holds: an awaited call's, awaiting it gives that. */
+    readonly promise?: true;
 }
 
 /** An operand of an operation whose operands JavaScript evaluates left to right. */
@@ -1164,7 +1166,9 @@ class ProgramEmitter {
             ...(this.engineProgram?.native.cpp() ?? []),
             "",
             ...functions.flatMap((fn) =>
-                this.lines(fn, () => [`${this.functionHead(fn)};`]),
+                this.lines(fn, () => [
+                    `${this.storage.settled(fn) ? this.coroutineHead(fn) : this.functionHead(fn)};`,
+                ]),
             ),
             ...classes.flatMap((cls) =>
                 this.lines(cls, () => [
@@ -3773,6 +3777,17 @@ class ProgramEmitter {
         return `${this.heldType(held(this.resultRepresentation(fn)))} ${this.functionNames.get(fn)!}(${this.parameterList(fn)})`;
     }
 
+    /** What an async function's coroutine settles its promise with: its native result (`IrStorage.settled`), else a value. */
+    private settledHeld(fn: IrFunction): Held {
+        const settled = this.storage.settled(fn);
+        return settled ? held(settled) : "value";
+    }
+
+    /** An async function's coroutine, which takes its receiver by value. */
+    private coroutineHead(fn: IrFunction): string {
+        return `bbl::js::Promise<${this.heldType(this.settledHeld(fn))}> ${this.functionNames.get(fn)!}_async(${this.parameterList(fn).replace("const bbl::ir::Value& self", "bbl::ir::Value self")})`;
+    }
+
     private scopeOf(fn: IrFunction, result: Held): Scope {
         return {
             function: fn,
@@ -3897,19 +3912,18 @@ class ProgramEmitter {
     /** The body's statements, then its end: running off it returns undefined, which only a dynamic result holds. */
     private bodyStatements(fn: IrFunction, scope: Scope): string[] {
         const body = this.block(fn.body, scope);
+        const exit = scope.async ? "co_return" : "return";
         const end = scope.generator
             ? ["co_return;"]
-            : scope.async
-              ? ["co_return bbl::ir::Value();"]
-              : scope.result === "void"
-                ? []
-                : scope.result === "value"
-                  ? ["return bbl::ir::Value();"]
-                  : optionalOf(scope.result)?.absent === "undefined"
-                    ? ["return std::nullopt;"]
-                    : [
-                          'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
-                      ];
+            : scope.result === "void"
+              ? []
+              : scope.result === "value"
+                ? [`${exit} bbl::ir::Value();`]
+                : optionalOf(scope.result)?.absent === "undefined"
+                  ? [`${exit} std::nullopt;`]
+                  : [
+                        'throw bbl::ir::Unsupported("A function whose result is unboxed returned undefined.");',
+                    ];
         return [...body, ...end];
     }
 
@@ -3945,7 +3959,11 @@ class ProgramEmitter {
 
     private functionDefinition(fn: IrFunction): string[] {
         const result = held(this.resultRepresentation(fn));
-        const scope = this.scopeOf(fn, result);
+        // An async function's returns settle its coroutine's promise.
+        const scope = this.scopeOf(
+            fn,
+            fn.async && !fn.generator ? this.settledHeld(fn) : result,
+        );
         if (fn.generator) return this.generatorDefinition(fn, scope);
         if (!fn.async)
             return [
@@ -3955,8 +3973,10 @@ class ProgramEmitter {
                 "",
             ];
         // An async function: a coroutine settling its promise, which the
-        // function returns as an object. The coroutine takes its receiver
-        // by value: it outlives the call's argument.
+        // function returns as an object; one each `await` of whose call
+        // reads its native promise (`IrStorage.settled`) has no object.
+        // The coroutine takes its receiver by value: it outlives the
+        // call's argument.
         if (result !== "value")
             refuse(
                 fn.declaration,
@@ -3969,14 +3989,18 @@ class ProgramEmitter {
             ...fn.parameters.map((parameter) => this.parameterName(parameter)),
         ];
         return [
-            `bbl::js::Promise<bbl::ir::Value> ${coroutine}(${this.parameterList(fn).replace("const bbl::ir::Value& self", "bbl::ir::Value self")}) {`,
+            `${this.coroutineHead(fn)} {`,
             ...indent(this.functionBody(fn, scope)),
             "}",
             "",
-            `${this.functionHead(fn)} {`,
-            `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map(movedInput).join(", ")}));`,
-            "}",
-            "",
+            ...(this.storage.settled(fn)
+                ? []
+                : [
+                      `${this.functionHead(fn)} {`,
+                      `${indentUnit}return bbl::ir::promise_object(${coroutine}(${inputs.map(movedInput).join(", ")}));`,
+                      "}",
+                      "",
+                  ]),
         ];
     }
 
@@ -4043,7 +4067,7 @@ class ProgramEmitter {
     /** The entry; a module awaiting at its top level is a coroutine. */
     private entryDefinition(): string[] {
         const entry = this.program.entry;
-        const scope = this.scopeOf(entry, "void");
+        const scope = this.scopeOf(entry, entry.async ? "value" : "void");
         return [
             entry.async
                 ? "bbl::js::Promise<bbl::ir::Value> entry() {"
@@ -4449,7 +4473,7 @@ class ProgramEmitter {
      * after the finally blocks; a generator's holds nothing.
      */
     private returnedHeld(scope: Scope): Held {
-        return scope.generator ? "void" : scope.async ? "value" : scope.result;
+        return scope.generator ? "void" : scope.result;
     }
 
     /**
@@ -4475,11 +4499,18 @@ class ProgramEmitter {
         ]);
     }
 
-    /** An async function's return settles its promise: a returned promise is adopted. */
+    /**
+     * An async function's return settles its promise: a returned promise is
+     * adopted; a native result (`IrStorage.settled`) is no promise.
+     */
     private asyncReturn(
         value: IrExpression | undefined,
         scope: Scope,
     ): string[] {
+        if (scope.result !== "value")
+            return [
+                `co_return ${value ? this.expression(value, scope.result, scope) : this.convert("bbl::ir::Value()", "value", scope.result, scope.function.declaration)};`,
+            ];
         return [
             value
                 ? `co_return bbl::ir::settlement(${this.expression(value, "value", scope)});`
@@ -4932,7 +4963,11 @@ class ProgramEmitter {
         }
         if (scope.generator) return ["co_return;"];
         if (scope.async)
-            return [`co_return bbl::ir::settlement(*${frame.returned});`];
+            return [
+                scope.result === "value"
+                    ? `co_return bbl::ir::settlement(*${frame.returned});`
+                    : `co_return std::move(*${frame.returned});`,
+            ];
         return [
             kind === "void"
                 ? "return;"
@@ -5115,11 +5150,18 @@ class ProgramEmitter {
         const combined = combine(names);
         return {
             cpp: this.immediate(
-                this.heldType(combined.held),
+                this.spelledType(combined),
                 `${declarations.join(" ")} return ${combined.cpp};`,
             ),
             held: combined.held,
+            ...(combined.promise ? { promise: true as const } : {}),
         };
+    }
+
+    /** The C++ type of a spelled value. */
+    private spelledType(spelled: Spelled): string {
+        const type = this.heldType(spelled.held);
+        return spelled.promise ? `bbl::js::Promise<${type}>` : type;
     }
 
     /** The expression's C++ as it is naturally held. */
@@ -5582,14 +5624,29 @@ class ProgramEmitter {
                 return this.update(expression, kind, scope);
             case "template":
                 return this.template(expression, scope);
-            case "await":
+            case "await": {
                 if (!scope.async)
                     return refuse(node, "An await outside an async function.");
                 this.lastAwait = node;
+                // The call of an async function whose promise no value
+                // holds: its coroutine's native promise, awaited.
+                const awaited = unview(expression.value);
+                if (
+                    awaited.kind === "call" &&
+                    awaited.callee.kind === "function" &&
+                    this.storage.settled(awaited.callee.function)
+                ) {
+                    const called = this.call(awaited, scope, true);
+                    return {
+                        cpp: `(co_await ${called.cpp})`,
+                        held: called.held,
+                    };
+                }
                 return {
                     cpp: `(co_await bbl::ir::awaited(${this.expression(expression.value, "value", scope)}))`,
                     held: "value",
                 };
+            }
             case "view": {
                 // A literal of a Texture2D's GPU parts cast to one (`TEXTURE2D_PARTS`).
                 const parts =
@@ -7730,6 +7787,7 @@ class ProgramEmitter {
     private call(
         expression: IrExpression & { kind: "call" },
         scope: Scope,
+        awaited = false,
     ): Spelled {
         const node = expression.node;
         const callee = expression.callee;
@@ -7768,7 +7826,16 @@ class ProgramEmitter {
                           ]
                         : [];
                 const environment = this.environment(fn, scope, node);
-                const result = held(this.resultRepresentation(fn));
+                // An awaited call of an async function whose promise no
+                // value holds (`IrStorage.settled`) calls its coroutine:
+                // a promise of what awaiting it gives.
+                const name = awaited
+                    ? `${this.functionNames.get(fn)!}_async`
+                    : this.functionNames.get(fn)!;
+                const result = awaited
+                    ? this.settledHeld(fn)
+                    : held(this.resultRepresentation(fn));
+                const promise = awaited ? { promise: true as const } : {};
                 // Spread arguments bind the parameters from their array, as a dynamic call does.
                 if (expression.arguments.some((argument) => argument.spread)) {
                     const { operands, array } = this.dynamicCallArguments(
@@ -7777,17 +7844,22 @@ class ProgramEmitter {
                         node,
                     );
                     const values = this.temporary();
-                    const invoke = `${this.functionNames.get(fn)!}(${[
+                    const invoke = `${name}(${[
                         ...environment,
                         ...receiver,
                         ...this.dynamicArguments(fn.parameters, values),
                     ].join(", ")})`;
                     return {
                         cpp: this.immediate(
-                            this.heldType(result),
+                            this.spelledType({
+                                cpp: invoke,
+                                held: result,
+                                ...promise,
+                            }),
                             `bbl::js::Array<bbl::ir::Value> ${values} = ${array(operands.map((operand) => operand.cpp))}; ${result === "void" ? `${invoke};` : `return ${invoke};`}`,
                         ),
                         held: result,
+                        ...promise,
                     };
                 }
                 const { operands, spell } = this.callArguments(
@@ -7797,8 +7869,9 @@ class ProgramEmitter {
                     node,
                 );
                 return this.sequenced(operands, (values) => ({
-                    cpp: `${this.functionNames.get(fn)!}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
+                    cpp: `${name}(${[...environment, ...receiver, ...spell(values)].join(", ")})`,
                     held: result,
+                    ...promise,
                 }));
             }
             case "super": {
