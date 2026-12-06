@@ -3881,16 +3881,27 @@ class ProgramEmitter {
                     ? `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`
                     : `[[maybe_unused]] const ${this.cellType(local)}& ${this.localName(local)}`,
             ),
-            ...(this.withSelf.has(fn)
-                ? [
-                      `[[maybe_unused]] const ${this.heldType(this.selfHeld(fn))}& self`,
-                  ]
-                : []),
+            ...this.selfParameter(fn),
             ...fn.parameters.map(
                 (parameter) =>
                     `[[maybe_unused]] ${this.parameterType(parameter)} ${this.parameterName(parameter)}`,
             ),
         ].join(", ");
+    }
+
+    /**
+     * A method's receiver parameter, none for a function: by reference, but
+     * by value for an async function or a generator, whose coroutine outlives
+     * the call's argument (a listener its target releases, a temporary).
+     */
+    private selfParameter(fn: IrFunction): string[] {
+        if (!this.withSelf.has(fn)) return [];
+        const type = this.heldType(this.selfHeld(fn));
+        return [
+            fn.async || fn.generator
+                ? `[[maybe_unused]] ${type} self`
+                : `[[maybe_unused]] const ${type}& self`,
+        ];
     }
 
     private functionHead(fn: IrFunction): string {
@@ -3903,9 +3914,9 @@ class ProgramEmitter {
         return settled ? held(settled) : "value";
     }
 
-    /** An async function's coroutine, which takes its receiver by value. */
+    /** An async function's coroutine, which takes its inputs by value (`selfParameter`). */
     private coroutineHead(fn: IrFunction): string {
-        return `bbl::js::Promise<${this.heldType(this.settledHeld(fn))}> ${this.functionNames.get(fn)!}_async(${this.parameterList(fn).replace("const bbl::ir::Value& self", "bbl::ir::Value self")})`;
+        return `bbl::js::Promise<${this.heldType(this.settledHeld(fn))}> ${this.functionNames.get(fn)!}_async(${this.parameterList(fn)})`;
     }
 
     private scopeOf(fn: IrFunction, result: Held): Scope {
@@ -4154,9 +4165,7 @@ class ProgramEmitter {
                 (local) =>
                     `[[maybe_unused]] ${this.cellType(local)} ${this.localName(local)}`,
             ),
-            ...(this.withSelf.has(fn)
-                ? ["[[maybe_unused]] bbl::ir::Value self"]
-                : []),
+            ...this.selfParameter(fn),
             ...fn.parameters.map((parameter) => {
                 const local = parameter.local;
                 if (!bound(parameter))

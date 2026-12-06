@@ -2414,6 +2414,37 @@ void main();
     );
 });
 
+test("runs an async method's coroutine on its own copy of its receiver, which outlives the call's argument, as Node does", async (t) => {
+    const source = `
+class Counter {
+    count = 0;
+    async bump(): Promise<void> {
+        await Promise.resolve();
+        this.count += 1;
+        console.log(this.count);
+    }
+}
+void new Counter().bump();
+`;
+    const { cpp } = compileIrSource(source, { fileName: "async-receiver.ts" });
+    assert.match(
+        cpp,
+        /f\d+_Counter_bump_async\(\[\[maybe_unused\]\] bbl::js::Ref<native_\d+> self\)/,
+    );
+    const expected = await nodeSettled(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/async-receiver", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
