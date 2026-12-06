@@ -10106,7 +10106,11 @@ export const ENGINE_OPERATIONS = operations({
         result: "texture",
         synchronous: true,
     },
-    /** The file, sampler and upload flags are `texture2DLoadSpelling`'s. */
+    /**
+     * The file, sampler and upload flags are `texture2DLoadSpelling`'s. In an
+     * application realm, a load an await takes is the realm loader's promise
+     * (the engine reach's `realmTextureLoadCpp`).
+     */
     loadTexture2D: {
         features: ["texture:file"],
         parameters: [
@@ -10124,7 +10128,7 @@ export const ENGINE_OPERATIONS = operations({
      * A KTX2 texture of an object URL, loaded in the window application:
      * the URL's bytes select the chain generation transcoded from the same
      * bytes in a packaged file (`object_url_ktx2_path`); the engine reach
-     * spells it whole (`objectUrlTextureLoadCpp`), a promise of the texture.
+     * spells it whole (`realmTextureLoadCpp`), a promise of the texture.
      */
     loadKtx2Texture2D: {
         features: ["texture:compressed", "texture:ktx2"],

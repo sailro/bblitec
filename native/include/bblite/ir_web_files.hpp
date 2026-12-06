@@ -109,9 +109,4 @@ inline Value file_reader_read_as_text(const Value& reader, const Value& blob) {
     return detail::file_reader_read_as_text(reader, Array<Value>{blob});
 }
 
-/** A texture load in the window application as a promise of the texture, boxed. */
-[[nodiscard]] inline Value texture_promise(const js::Promise<StoredTexture>& load) {
-    return promise_boxed(load);
-}
-
 } // namespace bbl::ir

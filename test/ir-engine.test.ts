@@ -8359,6 +8359,49 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /\b\w+_label\(/);
 });
 
+test("starts each element of an awaited Promise.all over an async map's literal in a function of its own, a realm's texture loads its loader's promises", () => {
+    const { cpp } = compileIrSource(
+        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadTexture2D, registerScene, startEngine } from "babylon-lite";
+import type { EngineContext, Texture2D } from "babylon-lite";
+async function loadTextures(engine: EngineContext): Promise<Record<string, Texture2D>> {
+    const definitions: readonly [string, string, boolean][] = [
+        ["first", "https://example.com/first.png", true],
+        ["second", "https://example.com/second.png", false],
+    ];
+    const pairs = await Promise.all(definitions.map(async ([name, url, srgb]) => [name, await loadTexture2D(engine, url, { srgb })] as const));
+    return Object.fromEntries(pairs);
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const textures = await loadTextures(engine);
+    const material = createStandardMaterial();
+    material.diffuseTexture = textures.first!;
+    const box = createBox(engine, 1);
+    box.material = material;
+    addToScene(scene, box);
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+        { fileName: "texture-pairs.ts" },
+    );
+    // Each element's load the realm loader's promise its own function awaits,
+    // both started before the Promise.all waits: no load of the file in place.
+    assert.equal(
+        cpp.match(
+            /co_await bbl::ir::awaited\(bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_file_texture\(/g,
+        )?.length,
+        2,
+    );
+    assert.doesNotMatch(cpp, /bbl::load_file_texture\(/);
+});
+
 test("inlines per call site an awaited async helper returning a record of engine objects, and a helper whose default parameter a call omits", (t) => {
     const directory = mkdtempSync(join(tmpdir(), "bblite-ir-async-helper-"));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -13199,7 +13242,7 @@ void main();
         /#include <bblite\/ir_web_files\.hpp>/,
         /bbl::ir::create_object_url\(/,
         /bbl::ir::revoke_object_url\(/,
-        /bbl::ir::texture_promise\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::ir::object_url_handle\(/,
+        /bbl::ir::promise_boxed\(bbl::pal::rejecting_load\(\[&\] \{ return bbl::pal::load_realm_ktx2_texture\([^;]*bbl::js::object_url_ktx2_path\(bbl::pal::window_document_engine\(\), bbl::ir::object_url_handle\(/,
         // The PNG's srgb is the run's, its other options generation's.
         /bbl::pal::load_realm_file_texture\([^;]*bbl::js::object_url_image\([^;]*bbl::TextureAddressMode::repeat[^;]*, false, (?!true|false)[^,]+, false\)/,
         /bbl::set_standard_diffuse_texture\(/,

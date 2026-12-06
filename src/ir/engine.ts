@@ -4258,12 +4258,16 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  * operations are then expressions of their own (an awaited
  * `Promise.all`'s, which `inlineHelpers` takes per call). An async
  * callback's, where an async function's awaited `Promise.all` takes the
- * list, as the entry compiler runs that ordered setup input: each
- * element's awaits run in the caller's, in order. A call it cannot unroll
- * stays. Whether one unrolled.
+ * list: each element the call of an async function of its own whose body
+ * returns the element's value, started in order as the callback's calls
+ * are, so that each element's awaits wait together, as the entry
+ * compiler's async body per element does. A call it cannot unroll stays.
+ * Whether one unrolled.
  */
 function unrollLiteralMap(program: IrProgram): boolean {
     let nextId = freshLocalId(program);
+    let nextFunctionId =
+        Math.max(-1, ...program.functions.map((fn) => fn.id)) + 1;
     const unrolled: { call: IrExpression; from: IrFunction }[] = [];
     // The lists an async function's awaited `Promise.all` takes whole.
     const awaitedLists = new Set<IrExpression>();
@@ -4310,6 +4314,7 @@ function unrollLiteralMap(program: IrProgram): boolean {
             const [, index] = callback.parameters;
             const fresh: IrLocal[] = [];
             const values: IrExpression[] = [];
+            const made: IrFunction[] = [];
             for (const [at, element] of elements.entries()) {
                 const folded = foldIteration(
                     {
@@ -4321,13 +4326,24 @@ function unrollLiteralMap(program: IrProgram): boolean {
                     new Map(index ? [[index.local, at]] : []),
                     new Map([[taker.element, element]]),
                 );
+                // An async callback's element runs in a function of its own.
+                const into: IrFunction = callback.async
+                    ? {
+                          ...callback,
+                          id: nextFunctionId++,
+                          parameters: [],
+                          locals: [],
+                          captures: [...callback.captures],
+                          body: { statements: [] },
+                      }
+                    : fn;
                 const moved =
                     folded &&
                     !folded.jump &&
                     movedStatements(
                         folded.statements,
                         callback,
-                        fn,
+                        into,
                         () => nextId++,
                     );
                 const [value] = moved ? moved.statements : [];
@@ -4337,10 +4353,31 @@ function unrollLiteralMap(program: IrProgram): boolean {
                     value?.kind !== "expression"
                 )
                     return undefined;
-                fresh.push(...moved.locals);
-                values.push(value.value);
+                if (into === fn) {
+                    fresh.push(...moved.locals);
+                    values.push(value.value);
+                    continue;
+                }
+                into.locals.push(...moved.locals);
+                into.body.statements.push({
+                    kind: "return",
+                    value: value.value,
+                });
+                made.push(into);
+                values.push({
+                    node: value.value.node,
+                    type: callback.returnType,
+                    kind: "call",
+                    callee: {
+                        kind: "value",
+                        value: { ...closure, kind: "closure", function: into },
+                    },
+                    arguments: [],
+                    optional: false,
+                });
             }
             fn.locals.push(...fresh);
+            program.functions = [...program.functions, ...made];
             unrolled.push({ call, from: callback });
             return {
                 node: call.node,

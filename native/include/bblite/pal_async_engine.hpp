@@ -172,9 +172,11 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, std::s
 
 /**
  * The promise `load` returns; a failure it throws before returning one
- * rejects the promise, as the pin's loaders report every failure.
+ * rejects the promise, as the pin's loaders report every failure. Not
+ * inlined: clang-cl's optimizer crashes (jump threading) on its handler
+ * inlined into a coroutine that awaits the promise in the same expression.
  */
-template <typename Load> auto rejecting_load(Load&& load) -> decltype(load()) {
+template <typename Load> [[gnu::noinline]] auto rejecting_load(Load&& load) -> decltype(load()) {
     try {
         return load();
     } catch (const WorkerTerminated&) {

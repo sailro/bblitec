@@ -4858,6 +4858,18 @@ function reachOnce(
         url && typeof withoutPathValues(() => generationValue(url)) !== "string"
             ? stringsOf(url)
             : undefined;
+    /** The calls an await takes whole, found once. */
+    let awaited: Set<IrExpression> | undefined;
+    const awaitedCalls = (): Set<IrExpression> => {
+        if (awaited) return awaited;
+        const found = new Set<IrExpression>();
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (expression.kind === "await")
+                    found.add(unview(expression.value));
+            });
+        return (awaited = found);
+    };
     /**
      * What generation knows of a value, else a closed builder's text over
      * the arguments it knows (`closedCallValue`: a URL helper's), a URL
@@ -9634,7 +9646,7 @@ function reachOnce(
                               "loadKtx2Texture2D's srgb is a boolean here.",
                           ))
                         : "false";
-                    return objectUrlTextureLoadCpp(
+                    return realmTextureLoadCpp(
                         `bbl::pal::load_realm_ktx2_texture(${engine}, bbl::js::object_url_ktx2_path(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))}), ${srgb})`,
                     );
                 });
@@ -9660,7 +9672,7 @@ function reachOnce(
                                   "loadTexture2D's srgb is a boolean here.",
                               ))
                             : undefined;
-                        return objectUrlTextureLoadCpp(
+                        return realmTextureLoadCpp(
                             `bbl::pal::load_realm_file_texture(${engine}, ${texture2DLoadSpelling(
                                 `bbl::js::object_url_image(bbl::pal::window_document_engine(), ${objectUrlHandleCpp(call, at(1))})`,
                                 settings,
@@ -9688,6 +9700,17 @@ function reachOnce(
                     argument(call, 2),
                     call.node,
                 );
+                // In an application realm, a load an await takes decodes in
+                // a native job while the realm runs, as the entry compiler's
+                // does: the promise the await takes.
+                const realmLoad = facts.realm && awaitedCalls().has(call);
+                if (realmLoad) heldResults.set(call, "value");
+                const loadCpp = (engine: string, load: string) =>
+                    realmLoad
+                        ? realmTextureLoadCpp(
+                              `bbl::pal::load_realm_file_texture(${engine}, ${load})`,
+                          )
+                        : reached.spell(engine, [engine, load]);
                 if (urls) {
                     const table = packagedAssetTableCpp(
                         urls.map((url) => ({
@@ -9702,7 +9725,7 @@ function reachOnce(
                         stringLiteral,
                     );
                     preparedCalls.set(call, (engine, operands) =>
-                        reached.spell(engine, [
+                        loadCpp(
                             engine,
                             texture2DLoadSpelling(
                                 packagedAssetLookupCpp(
@@ -9719,16 +9742,19 @@ function reachOnce(
                                 ),
                                 settings,
                             ),
-                        ]),
-                    );
-                } else if (known && asset)
-                    prepared.set(
-                        known.value,
-                        texture2DLoadSpelling(
-                            assetPathCpp(asset.output),
-                            settings,
                         ),
                     );
+                } else if (known && asset) {
+                    const load = texture2DLoadSpelling(
+                        assetPathCpp(asset.output),
+                        settings,
+                    );
+                    if (realmLoad)
+                        preparedCalls.set(call, (engine) =>
+                            loadCpp(engine, load),
+                        );
+                    else prepared.set(known.value, load);
+                }
                 const loaded: Reached = {
                     kind: "texture",
                     storage: "file",
@@ -20115,10 +20141,10 @@ function objectUrlHandleCpp(call: IrExpression, url: SpelledField): string {
 /**
  * A texture load in the window application (`bbl::pal::load_realm_*`) as a
  * promise of the texture, rejected as the load is, its throw at the call
- * included (`rejecting_load`, `bbl::ir::texture_promise`).
+ * included (`rejecting_load`), boxed.
  */
-function objectUrlTextureLoadCpp(load: string): string {
-    return `bbl::ir::texture_promise(bbl::pal::rejecting_load([&] { return ${load}; }))`;
+function realmTextureLoadCpp(load: string): string {
+    return `bbl::ir::promise_boxed(bbl::pal::rejecting_load([&] { return ${load}; }))`;
 }
 
 /** A storage buffer's data element: an engine operation's, or a byte view's. */
