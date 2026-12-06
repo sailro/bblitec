@@ -1,4 +1,4 @@
-import { writable } from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import type { LoweringServices } from "./lowering-services.js";
 /**
  * Particle simulation and static initialization execute in the ordered bake.
@@ -24,7 +24,6 @@ interface ParticleBufferContext
             | "unwrap"
             | "libraryGlobal"
             | "isRuntimeResourceConstruction"
-            | "compileNumber"
             | "emit"
         > {}
 
@@ -86,8 +85,7 @@ export const NATIVE_NODE_PARTICLES = {
  * the registration then walked, because the set's own count is the
  * graph's answer. Refused where either set is provider-backed, or a
  * native frozen buffer read or sprite sheet already holds either set's
- * buffer identity. The entry compiler and the IR's engine reach record
- * it here.
+ * buffer identity. The IR's engine reach records it here.
  */
 export function recordParticleSystemPush(
     sceneManifest: ParticleBufferContext["sceneManifest"],
@@ -251,7 +249,7 @@ function requireParticleColumn(
 }
 
 /**
- * `system.buffer.<column>[<index>] = <value>` in either pipeline: a bake
+ * `system.buffer.<column>[<index>] = <value>`: a bake
  * step where the value is a number generation knows and the system's
  * columns have not gone to run time; otherwise the slot the caller writes
  * natively (`runtime`), the column's request marked.
@@ -299,7 +297,7 @@ export function recordParticleBufferWrite(
     return "baked";
 }
 
-/** A live-count guard's refusals, in either pipeline. */
+/** A live-count guard's refusals. */
 export const PARTICLE_ALIVE_GUARD = {
     operator: "A particle buffer's live count is compared with === or !==.",
     value:

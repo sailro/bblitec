@@ -8,25 +8,6 @@ import {
 } from "node:path";
 import { cppTokens } from "./cpp-identifiers.js";
 
-export type NativeFunctionDefinition = {
-    lines: readonly string[];
-} & (
-    | { kind: "function"; source: string; prototype: string }
-    | { kind: "template"; name: string; prototype?: string }
-);
-
-/** A namespace-level definition and the source that owns its implementation. */
-export interface NativeDefinition {
-    source: string;
-    definition: string;
-}
-
-export interface DataPreamble {
-    standalone: string;
-    shared: string;
-    definitions: NativeDefinition[];
-}
-
 export interface SourceUnit {
     source: string;
     path: string;

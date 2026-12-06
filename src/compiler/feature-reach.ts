@@ -4,7 +4,6 @@ import { thinInstanceOwnershipFailure } from "../thin-instance-admission.js";
 import { sourceLocation } from "../source-location.js";
 import { impliedFeatures } from "./output-projection.js";
 import type { Feature } from "./types.js";
-import { ApplicationRealmRequired } from "./worker-modules.js";
 
 /** The features one compilation reached, and the first site reaching each. */
 export interface FeatureReachState {
@@ -15,7 +14,7 @@ export interface FeatureReachState {
 /** What reaching a feature reads of its compilation. */
 export interface FeatureReachHost {
     /** Whether the compilation runs in an application realm. */
-    readonly workers: boolean;
+    readonly realm: boolean;
     /** The entry file, which a site names by `entryName`. */
     readonly entry: ts.SourceFile;
     readonly entryName: string;
@@ -25,11 +24,9 @@ export interface FeatureReachHost {
 
 /**
  * Reach `feature` (and what it implies), recording its first site: the one
- * owner of reaching a feature, for the entry compiler and the IR
- * pipeline's engine reach alike. Refuses a reach its compilation cannot
- * hold (thin-instance ownership, high-precision matrices beside scene
- * matrix intrinsics) and throws `ApplicationRealmRequired` for a feature
- * only an application realm holds.
+ * owner of reaching a feature. Refuses a reach its compilation cannot hold
+ * (thin-instance ownership, high-precision matrices beside scene matrix
+ * intrinsics, a feature only an application realm holds outside one).
  */
 export function reachFeatureIn(
     state: FeatureReachState,
@@ -49,8 +46,11 @@ export function reachFeatureIn(
         });
         if (failure) host.fail(node, failure);
     }
-    if (!host.workers && featureRequiresApplicationRealm(feature, impliedBy))
-        throw new ApplicationRealmRequired();
+    if (!host.realm && featureRequiresApplicationRealm(feature, impliedBy))
+        host.fail(
+            node,
+            `An operation reaching ${feature}, which only an application realm holds, in a program that is not one is not reached.`,
+        );
     if (
         ((feature === "math:mat4-invert" ||
             feature === "math:mat4-create" ||

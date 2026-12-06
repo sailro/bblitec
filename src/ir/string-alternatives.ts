@@ -2,7 +2,7 @@
  * The strings an expression may evaluate to, where generation knows them
  * all: what a store lowered at generation (an `innerHTML`'s markup, a
  * style's `cssText`) lowers, one lowering per alternative chosen at run
- * time (the entry compiler's closed markup alternatives).
+ * time.
  */
 import {
     generationValue,
@@ -26,7 +26,7 @@ const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
     "Array.prototype.forEach",
 ]);
 
-/** The most alternatives one store lowers (the entry compiler's bound). */
+/** The most alternatives one store lowers. */
 export const STRING_ALTERNATIVE_LIMIT = 32;
 
 /**

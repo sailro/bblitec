@@ -51,7 +51,6 @@ export function realmHostAccessorCpp(name: string): string {
 /**
  * A read of the host accessor `name` as a double: a Window realm's current
  * value, else the single surface's constant; undefined for another name.
- * Both pipelines read host accessors through it.
  */
 export function hostAccessorCpp(
     name: string,

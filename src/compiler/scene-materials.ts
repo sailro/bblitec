@@ -1,10 +1,4 @@
-import {
-    emissionArray,
-    EmissionMap,
-    journaled,
-    writable,
-    type Mutable,
-} from "./emission-transaction.js";
+import { writable, type Mutable } from "./writable.js";
 import type {
     ScenePbrAnisotropyManifest,
     ScenePbrClearCoatManifest,
@@ -118,25 +112,19 @@ export function mergePbrStateWrites(
  * recording rules live here.
  */
 export class SceneMaterialRecorder {
-    public readonly scenePbrMaterials: ScenePbrMaterialManifest[] =
-        emissionArray([]);
-    public readonly standardMaterialPlugins: MaterialPluginManifest[][] =
-        emissionArray([]);
+    public readonly scenePbrMaterials: ScenePbrMaterialManifest[] = [];
+    public readonly standardMaterialPlugins: MaterialPluginManifest[][] = [];
     public readonly standardMaterialPluginInputs: PinnedStandardMaterialInput[][] =
-        emissionArray([]);
-    private readonly pluginIndexByKey = new EmissionMap<string, number>();
+        [];
+    private readonly pluginIndexByKey = new Map<string, number>();
     /** The PBR plugin lists material records hold, by signature from one. */
-    public readonly pbrPluginSignatures: MaterialPluginManifest[][] =
-        emissionArray([]);
-    private readonly pbrPluginIndexByKey = new EmissionMap<string, number>();
+    public readonly pbrPluginSignatures: MaterialPluginManifest[][] = [];
+    private readonly pbrPluginIndexByKey = new Map<string, number>();
     /** The distinct PBR plugins a list test or append names, by id from zero. */
-    public readonly pbrPlugins: MaterialPluginManifest[] = emissionArray([]);
-    private readonly pbrPluginIdByKey = new EmissionMap<string, number>();
+    public readonly pbrPlugins: MaterialPluginManifest[] = [];
+    private readonly pbrPluginIdByKey = new Map<string, number>();
     /** Composition-relevant PBR writes, one entry per target. */
-    private readonly pbrStateWrites = new EmissionMap<
-        string,
-        PbrMaterialStateWrites
-    >();
+    private readonly pbrStateWrites = new Map<string, PbrMaterialStateWrites>();
 
     /** The written state entries, in first-written order. */
     public get pbrMaterialStates(): PbrMaterialStateWrites[] {
@@ -283,7 +271,7 @@ export class SceneMaterialRecorder {
             known ? mergePbrStateWrites(known, added) : added,
         );
     }
-    @journaled private accessor sceneMaterialCount = 0;
+    private sceneMaterialCount = 0;
 
     /** The final creation count across families, for the manifest. */
     public get count(): number {

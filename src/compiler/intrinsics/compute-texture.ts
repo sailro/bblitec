@@ -1,4 +1,4 @@
-/** A compute storage texture's operations, which the entry compiler and the IR share. */
+/** A compute storage texture's operations. */
 export const COMPUTE_STORAGE_TEXTURE = {
     feature: "compute:storage-texture" as const,
     mipmapsFeature: "compute:texture-mipmaps" as const,

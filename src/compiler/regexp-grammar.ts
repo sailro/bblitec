@@ -10,10 +10,6 @@ export interface RegExpLayout {
     readonly global: boolean;
     /** The `u` flag; absent when unknown. */
     readonly unicode?: boolean;
-    /** Capture groups; absent for a pattern only known at run time. */
-    readonly captureCount?: number;
-    /** Whether a match can leave a capture undefined; absent when unknown. */
-    readonly optionalCaptures?: boolean;
 }
 
 type RegExpToken =

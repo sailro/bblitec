@@ -196,7 +196,7 @@ import {
 /**
  * What emission takes of an engine program: the engine stage's facts, the
  * engine spelling over the C++ naming the program's engine, and the frame
- * the program runs in (the entry compiler's includes and `main()`).
+ * the program runs in (its includes and `main()`).
  */
 export interface EngineProgram {
     readonly facts: EngineFacts;
@@ -1517,7 +1517,7 @@ class ProgramEmitter {
     /**
      * A size read of a canvas that is the engine's surface
      * (`EngineFacts.surfaceCanvases`): the engine's dimension
-     * (`canvasSizeCpp`), as the entry compiler reads it; undefined for
+     * (`canvasSizeCpp`); undefined for
      * another read.
      */
     private surfaceCanvasRead(
@@ -2280,8 +2280,8 @@ class ProgramEmitter {
     /**
      * `document.pointerLockElement === canvas` (or `!==`), `canvas` the
      * one the program's engine was created on (`EngineFacts.engineCanvases`):
-     * whether the engine holds the pointer lock, as the entry compiler reads
-     * it; undefined for another expression.
+     * whether the engine holds the pointer lock; undefined for another
+     * expression.
      */
     private pointerLockComparison(
         expression: Extract<IrExpression, { kind: "binary" }>,
@@ -4466,7 +4466,7 @@ class ProgramEmitter {
                 )
                     return [];
                 // `await createEngine(canvas)`: the native creation completes
-                // before it returns, as the entry compiler spells it; the
+                // before it returns; the
                 // engine is held as its creation holds it, not as the promise
                 // its call's type says.
                 const created =
@@ -5752,7 +5752,7 @@ class ProgramEmitter {
                 )
                     return { cpp: 'std::string("function")', held: "string" };
                 // `typeof ResizeObserver`: a Window interface native
-                // represents, as the entry compiler answers it.
+                // represents.
                 const represented =
                     expression.operator === "typeof" && tested.kind === "global"
                         ? windowInterfaceTypeof(
@@ -7442,8 +7442,7 @@ class ProgramEmitter {
             }
             return { cpp: window, held: "value" };
         }
-        // Outside a realm, the window's size is the engine's surface's, as
-        // the entry compiler reads it (`windowViewportValue`).
+        // Outside a realm, the window's size is the engine's surface's.
         const axis = windowViewportAxis(name);
         const engineLocal = this.engineProgram?.facts.engineLocal;
         if (axis && engineLocal && !this.engineProgram?.facts.realm)
@@ -9261,8 +9260,8 @@ class ProgramEmitter {
                 return as(this.chainLink(link.value, kind, scope, statements));
             case "property": {
                 // A read the property table spells through both links
-                // (`engine._pbrFallbackTex?.texture`), as the entry compiler
-                // reads it: the link is the engine's, always present.
+                // (`engine._pbrFallbackTex?.texture`): the link is the
+                // engine's, always present.
                 const path = this.enginePathRead(link, scope);
                 if (path) return as(path);
                 const retagged =
@@ -9686,8 +9685,8 @@ class ProgramEmitter {
      * schedulers.ts); undefined for another call, or without an engine,
      * where the realm's event loop runs timers. An animation frame is the
      * engine's frame; in a realm, once the engine is stopped, the window's
-     * repaint on the realm's loop, which the browser goes on with (the
-     * entry compiler's realm frame), a cancel following the same rule.
+     * repaint on the realm's loop, which the browser goes on with, a
+     * cancel following the same rule.
      */
     private engineTimer(
         name: string,

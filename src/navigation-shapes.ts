@@ -1,7 +1,6 @@
-// The navigation family both pipelines lower: the native calls each
-// operation spells, the build arm a `createNavMesh` reaches, and the
-// parameter structs' fields, one owner (the entry compiler's
-// `compileNavigationIntrinsic`, the IR's engine operation rows).
+// The navigation family: the native calls each operation spells, the build
+// arm a `createNavMesh` reaches, and the parameter structs' fields, one
+// owner (the IR's engine operation rows).
 import { handleCppType } from "./compiler/data-types/handles.js";
 import type { Feature } from "./compiler/types.js";
 import { pinnedAgentParamDefaults } from "./lowering/navigation-lowerer.js";

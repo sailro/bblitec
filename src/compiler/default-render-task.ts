@@ -15,7 +15,7 @@ export const DEFAULT_RENDER_TASK_FEATURES: readonly Feature[] = [
  * task is added to it (`addTask`, `addTaskAtStart`): the pin's own
  * default render, resolve and present passes into the scene's surface,
  * built once, the first time. One definition per program, named in
- * `bblscene`; both pipelines emit it as written here.
+ * `bblscene`, emitted as written here.
  */
 export const DEFAULT_RENDER_TASK_FUNCTION = "bbl_ensure_default_render_task";
 

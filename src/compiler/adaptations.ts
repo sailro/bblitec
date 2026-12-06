@@ -5,8 +5,8 @@ import { pixelsSourcePrefix } from "../executed-module-assets.js";
 import type { Feature } from "./types.js";
 
 /**
- * What the adaptations read of their compilation: the entry compiler's
- * lowering services, or the IR pipeline's engine reach.
+ * What the adaptations read of their compilation, the IR pipeline's engine
+ * reach.
  */
 export interface AdaptationContext extends Pick<
     LoweringServices,

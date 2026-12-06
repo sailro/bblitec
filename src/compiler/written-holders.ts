@@ -49,7 +49,7 @@ export function openHolder(type: ts.Type): boolean {
     );
 }
 
-/** @unjournaled Pure functions of the checked program, kept across replays. */
+/** Pure functions of the checked program. */
 const callsOf = new WeakMap<
     ts.Program,
     WeakMap<ts.Node, readonly ts.CallExpression[] | null>

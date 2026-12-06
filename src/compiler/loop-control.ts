@@ -18,10 +18,7 @@
  * only at a function-like whose return is its own.
  */
 import ts from "typescript";
-import {
-    findAnalysisNode,
-    findAnalysisNodeWithState,
-} from "./analysis-walk.js";
+import { findAnalysisNodeWithState } from "./analysis-walk.js";
 
 interface LoopControlQuery {
     /** Count `break` (default true). */
@@ -84,11 +81,6 @@ export function forEachReturn(
         );
 }
 
-interface ReturnQuery {
-    /** Count only a `return` that carries a value (default: any `return`). */
-    readonly valued?: boolean;
-}
-
 /** The `return` a block body ends with, or undefined (a concise body, another statement). */
 export function finalReturn(
     body: ts.Node | undefined,
@@ -96,22 +88,4 @@ export function finalReturn(
     if (!body || !ts.isBlock(body)) return undefined;
     const last = body.statements.at(-1);
     return last && ts.isReturnStatement(last) ? last : undefined;
-}
-
-/** The first `return` below the roots, in source order, or undefined. */
-export function firstReturn(
-    roots: readonly ts.Node[],
-    query: ReturnQuery = {},
-): ts.ReturnStatement | undefined {
-    for (const root of roots) {
-        const found = findAnalysisNode(
-            root,
-            (node): node is ts.ReturnStatement =>
-                ts.isReturnStatement(node) &&
-                (!query.valued || !!node.expression),
-            { functions: "skip" },
-        );
-        if (found) return found;
-    }
-    return undefined;
 }

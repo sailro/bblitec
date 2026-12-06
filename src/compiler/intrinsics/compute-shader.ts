@@ -4,7 +4,7 @@ import { stringLiteral } from "../../cpp-literals.js";
 import { computeShaderDefaultEntryPoint } from "../../lowering/compute-shader-lowerer.js";
 import type { UniformBufferIntrinsicContext } from "./uniform-buffer.js";
 
-/** A compute program both pipelines record: its artifact name, WGSL and entry point. */
+/** A compute program the manifest records: its artifact name, WGSL and entry point. */
 export interface ComputeProgram {
     readonly name: string;
     readonly source: string;
@@ -12,8 +12,7 @@ export interface ComputeProgram {
 }
 
 /**
- * A compute shader's creation, which the entry compiler and the IR share:
- * its features, its program (named by its WGSL and entry point) recorded
+ * A compute shader's creation: its features, its program (named by its WGSL and entry point) recorded
  * once in the manifest, its options' native members, and its spellings.
  */
 export const COMPUTE_SHADER = {

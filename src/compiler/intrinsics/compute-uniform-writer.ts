@@ -1,4 +1,4 @@
-/** The native spellings of a uniform writer's operations, which the entry compiler and the IR share. */
+/** The native spellings of a uniform writer's operations. */
 export const COMPUTE_UNIFORM_WRITER = {
     features: [
         "compute:task",

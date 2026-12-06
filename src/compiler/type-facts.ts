@@ -191,20 +191,6 @@ export function absentValueKind(
 }
 
 /**
- * The class whose instances a type describes: a class's instance type (a
- * generic one's instantiation, its `this`). Undefined for the constructor
- * (`typeof C`), which shares the class's symbol, and any other type.
- */
-export function classInstanceDeclaration(
-    type: ts.Type,
-): ts.ClassLikeDeclaration | undefined {
-    const declaration = type.symbol?.declarations?.find(ts.isClassLike);
-    return declaration && type.getConstructSignatures().length === 0
-        ? declaration
-        : undefined;
-}
-
-/**
  * Whether a type, or a class or interface type it extends at any depth,
  * passes `test`. An intersection passes when one of its members does; a
  * union when `unions` says ("some" member, "every" member, or "none").
@@ -360,47 +346,6 @@ export function fixedTupleElements(
     )
         ? elements.map((element) => element.type)
         : undefined;
-}
-
-/**
- * The types of a signature's parameters at `location`, a final rest
- * parameter of a tuple type without a rest element (how TypeScript spells
- * a bound function) as its elements.
- */
-function signatureParameterTypes(
-    checker: ts.TypeChecker,
-    signature: ts.Signature,
-    location: ts.Node,
-): readonly ts.Type[] {
-    const types = signature.parameters.map((parameter) =>
-        checker.getTypeOfSymbolAtLocation(parameter, location),
-    );
-    const last = signature.parameters.at(-1)?.valueDeclaration;
-    const lanes =
-        last && ts.isParameter(last) && last.dotDotDotToken
-            ? boundedTupleElements(checker, types.at(-1)!)
-            : undefined;
-    return lanes
-        ? [...types.slice(0, -1), ...lanes.map((lane) => lane.type)]
-        : types;
-}
-
-/** The most parameters a callable expression's signatures declare, tuple rest lanes counted. */
-export function callableParameterCount(
-    checker: ts.TypeChecker,
-    callable: ts.Expression,
-): number {
-    return Math.max(
-        0,
-        ...callSignatures(
-            checker,
-            checker.getTypeAtLocation(callable),
-            "exact",
-        ).map(
-            (signature) =>
-                signatureParameterTypes(checker, signature, callable).length,
-        ),
-    );
 }
 
 export interface ArrayShape {

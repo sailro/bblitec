@@ -1,7 +1,6 @@
 // Shader-material descriptors retain stable creation-order IDs and declared
 // resource slots. Scene-local stages lower through typed Shader IR after their
 // reached draws establish the mesh layout; unused descriptors need no stages.
-import { EmissionSet, EmissionMap } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import ts from "typescript";
@@ -61,21 +60,11 @@ export interface ShaderMaterialContext
             LoweringServices,
             | "checker"
             | "sceneManifest"
-            | "expectObjectLiteral"
-            | "expectStaticArrayLiteral"
-            | "staticListItems"
-            | "resolveStaticLiteral"
             | "objectProperty"
             | "compileValue"
-            | "compileNumber"
             | "compileStaticString"
-            | "castNumber"
-            | "compileShaderSource"
-            | "compileStringLiteral"
             | "symbols"
             | "emit"
-            | "emitDiscardedValue"
-            | "probeEmission"
             | "program"
             | "evaluationOrder"
             | "unwrap"
@@ -162,8 +151,7 @@ export function checkShaderSamplerCount(
 
 /**
  * Each external texture binds a texture/sampler pair after the samplers',
- * in the same slots: the pairs together stay within the sampler limit. In
- * either pipeline.
+ * in the same slots: the pairs together stay within the sampler limit.
  */
 export function checkShaderExternalTextureCount(
     samplers: number,
@@ -206,7 +194,7 @@ export function reserveSamplerPair(
 /**
  * A storage-buffer declaration of a shader material, `{ name, type }`:
  * its name a WGSL identifier no other generated one takes (`used`, which
- * it joins), its type a reached layout. Both pipelines check it.
+ * it joins), its type a reached layout.
  */
 export function shaderStorageBufferDeclaration(
     name: string,
@@ -234,7 +222,7 @@ export function shaderStorageBufferDeclaration(
     return { name, type };
 }
 
-/** A shader material's storage-buffer count, at most the reached one. Both pipelines check it. */
+/** A shader material's storage-buffer count, at most the reached one. */
 export function checkShaderStorageBufferCount(
     count: number,
     fail: (message: string) => never,
@@ -293,12 +281,11 @@ export function typedShaderUniform(
     return { signature: `${name}:${type}`, components };
 }
 
-/** A scene-local program's options, as each pipeline reads them (`reachSceneShaderProgram`). */
+/** A scene-local program's options, as the engine reach reads them (`reachSceneShaderProgram`). */
 export type SceneShaderProgramOptions = Omit<CompiledShaderProgram, "name">;
 
 /**
- * A scene-local `createShaderMaterial` program, the entry compiler's and
- * the IR's engine reach alike: the entry file's own WGSL compiles through
+ * A scene-local `createShaderMaterial` program: the entry file's own WGSL compiles through
  * the typed shader IR instead of matching a predeclared program. The pin's
  * `name` is optional and it carries the string onto the material without
  * reading it back -- nothing upstream composes from it. The identity is
@@ -456,8 +443,7 @@ export function reachFoldedShaderProgram(
 
 /**
  * The slot a uniform name generation knows writes in a shader variant's
- * value layout, the entry compiler's and the IR's engine reach alike: the
- * pin looks the name up at run time; here the layout is settled at
+ * value layout: the pin looks the name up at run time; here the layout is settled at
  * generation, so the write lowers to an offset.
  */
 export function shaderUniformSlot(
@@ -513,8 +499,7 @@ export function shaderTextureSlot(
 
 /**
  * The slot of external texture `name` in shader variant `variant`: its
- * pair's position in the binding order (`shaderSamplerDeclarations`). In
- * either pipeline.
+ * pair's position in the binding order (`shaderSamplerDeclarations`).
  */
 export function shaderExternalTextureSlot(
     sceneManifest: Pick<SceneManifestRecorder, "reachedShaderProgram">,
@@ -594,12 +579,12 @@ export function shaderThinInstanceLanes(
             },
         ]),
     );
-    const lanes = new EmissionMap<string, boolean>();
-    const seen = new EmissionMap<string, SceneMeshManifest>();
+    const lanes = new Map<string, boolean>();
+    const seen = new Map<string, SceneMeshManifest>();
     for (const mesh of meshes) {
         if (mesh.shaderVariant === undefined && !mesh.shaderVariants?.length)
             continue;
-        const variants = new EmissionSet([
+        const variants = new Set([
             ...(mesh.shaderVariant === undefined ? [] : [mesh.shaderVariant]),
             ...(mesh.shaderVariants ?? []),
         ]);

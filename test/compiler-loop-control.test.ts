@@ -1,15 +1,12 @@
 /**
- * The loop-control walks, pinned rule by rule: which control statements
- * leave the loop a statement sits in, where descent stops, and what a
- * return search sees. Each case is one shape a lowering distinguishes.
+ * The loop-control walk, pinned rule by rule: which control statements
+ * leave the loop a statement sits in, and where descent stops. Each case is
+ * one shape a lowering distinguishes.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
 import ts from "typescript";
-import {
-    enclosingLoopControl,
-    firstReturn,
-} from "../src/compiler/loop-control.js";
+import { enclosingLoopControl } from "../src/compiler/loop-control.js";
 
 /** The body of the first `for (;;)` in the snippet. */
 function loopBody(body: string): ts.Statement {
@@ -22,23 +19,6 @@ function loopBody(body: string): ts.Statement {
     const loop = file.statements[0];
     assert.ok(loop && ts.isForStatement(loop));
     return loop.statement;
-}
-
-/** The statements of a function body in the snippet. */
-function bodyStatements(body: string): readonly ts.Statement[] {
-    const file = ts.createSourceFile(
-        "body.ts",
-        `function f() { ${body} }`,
-        ts.ScriptTarget.ES2022,
-        true,
-    );
-    const declaration = file.statements[0];
-    assert.ok(
-        declaration &&
-            ts.isFunctionDeclaration(declaration) &&
-            declaration.body,
-    );
-    return declaration.body.statements;
 }
 
 test("a break or continue in the body is the enclosing loop's control", () => {
@@ -115,40 +95,4 @@ test("the first control statement in source order comes back", () => {
         loopBody("if (x) { continue; } break;"),
     );
     assert.ok(control && ts.isContinueStatement(control));
-});
-
-test("a return search descends loops and switches but not functions", () => {
-    const nested = bodyStatements(
-        "while (x) { switch (y) { case 1: return 2; } }",
-    );
-    const found = firstReturn(nested);
-    assert.ok(
-        found && found.expression && ts.isNumericLiteral(found.expression),
-    );
-    assert.equal(
-        firstReturn(bodyStatements("const g = () => { return 1; };")),
-        undefined,
-    );
-    assert.equal(
-        firstReturn(bodyStatements("function inner() { return 1; }")),
-        undefined,
-    );
-});
-
-test("a valued return search skips a bare return", () => {
-    const bare = bodyStatements("if (x) return;");
-    assert.ok(firstReturn(bare));
-    assert.equal(firstReturn(bare, { valued: true }), undefined);
-    const valued = bodyStatements("if (x) return; return 3;");
-    const found = firstReturn(valued, { valued: true });
-    assert.ok(found?.expression && ts.isNumericLiteral(found.expression));
-    assert.equal(found.expression.text, "3");
-});
-
-test("a return search over several roots reads them in order", () => {
-    const statements = bodyStatements("a(); if (x) return 1; return 2;");
-    const found = firstReturn(statements.slice(0, -1));
-    assert.ok(found?.expression && ts.isNumericLiteral(found.expression));
-    assert.equal(found.expression.text, "1");
-    assert.equal(firstReturn(statements.slice(0, 1)), undefined);
 });

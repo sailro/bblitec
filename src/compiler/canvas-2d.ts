@@ -1,9 +1,7 @@
 /**
- * A retained UI canvas's 2D context (`bblite/pal_ui.hpp`'s `ui_canvas_*`)
- * as both compilers spell it: the context methods whose arguments are
- * plain values and the properties it stores. A context is its canvas's
- * element handle. The entry compiler lowers the methods that take images,
- * pixels or a readback beside these.
+ * A retained UI canvas's 2D context (`bblite/pal_ui.hpp`'s `ui_canvas_*`):
+ * the context methods whose arguments are plain values and the properties
+ * it stores. A context is its canvas's element handle.
  */
 
 /** How a context method's argument or a stored property converts. */

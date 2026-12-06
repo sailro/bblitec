@@ -1,7 +1,6 @@
 /**
- * The run-time case split of an engine creation, as the entry compiler's
- * (`compileWithRuntimeCaseSplit`, and its per-element and per-call
- * specialization): a creation becomes a selection, at run time, among one
+ * The run-time case split of an engine creation (with its per-element and
+ * per-call specialization): a creation becomes a selection, at run time, among one
  * creation per outcome, each with the arguments generation knows under it,
  * which the engine reach reaches as any other.
  *
@@ -161,9 +160,8 @@ export function selectsPerCallSite(expression: IrExpression): boolean {
  * A function making a material at run time that it returns, called at
  * several sites, where an engine call outside it takes one call's result
  * as its material (a setter), or a setter in it takes the material with
- * what each call passes (a prepared argument reading its parameters): the
- * entry compiler inlines each call, so each result is a material of its
- * own, which a setter stamps alone. The function takes its call site's
+ * what each call passes (a prepared argument reading its parameters): each
+ * result is a material of its own, which a setter stamps alone. The function takes its call site's
  * index as a parameter of its own, and each creation it returns, and each
  * setter in it taking one, becomes one per site, selected by that index.
  */

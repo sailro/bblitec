@@ -1,4 +1,4 @@
-import { EmissionMap, writable } from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
 import type { AssignmentContext } from "./assignments.js";
@@ -16,8 +16,7 @@ export interface ParticleSheetContext {
 /**
  * `system._spriteSheet = { cellWidth, cellHeight, cellIndex, update }`:
  * the object literal's three value fields, after checking its shape and
- * its no-op `update` callback. The entry compiler and the IR's engine
- * reach read the sheet here.
+ * its no-op `update` callback. The IR's engine reach reads the sheet here.
  */
 export function frozenParticleSheetFields(
     context: ParticleSheetContext,
@@ -40,7 +39,7 @@ export function frozenParticleSheetFields(
             "A frozen particle sprite sheet is supplied as an object literal; replacing fields through a sheet-object alias is not lowered.",
         );
     }
-    const fields = new EmissionMap<string, ts.Expression>();
+    const fields = new Map<string, ts.Expression>();
     for (const property of object.properties) {
         if (
             (!ts.isPropertyAssignment(property) &&
@@ -132,8 +131,7 @@ export const PARTICLE_SHEET_INDICES =
     "Particle sprite-sheet cellIndex requires shared Uint16Array storage.";
 
 /**
- * The sheet joins its system's frozen buffer request (`sheet`), once; in
- * either pipeline.
+ * The sheet joins its system's frozen buffer request (`sheet`), once.
  */
 export function recordFrozenParticleSheet(
     context: Pick<AssignmentContext, "sceneManifest" | "fail">,

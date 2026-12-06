@@ -7,7 +7,7 @@ const PREVIOUS_DEPTH_FORMATS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `enableGeometryVelocity`'s rules and call, for both pipelines: why a
+ * `enableGeometryVelocity`'s rules and call: why a
  * geometry task's manifest refuses it (`refusal`, undefined where none),
  * the feature it reaches, its native call.
  */

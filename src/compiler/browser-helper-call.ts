@@ -1,13 +1,12 @@
 import ts from "typescript";
 import { writesUnobservedCanvasMetadata } from "./canvas-instrumentation.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
-import { EmissionSet } from "./emission-transaction.js";
 import { declaredInDomLibrary, namedMember } from "./symbols.js";
 import { callSignatures, isVoid, unionMembers } from "./type-facts.js";
 import type { NativeHostUi } from "./types.js";
 
 /** The two DOM types a drawing surface is declared as. */
-const CANVAS_TYPE_NAMES: ReadonlySet<string> = new EmissionSet([
+const CANVAS_TYPE_NAMES: ReadonlySet<string> = new Set([
     "HTMLCanvasElement",
     "OffscreenCanvas",
 ]);

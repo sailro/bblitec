@@ -1,7 +1,6 @@
 import { snakeCase } from "../cpp-literals.js";
 import { CAMERA_LIMIT_PROPERTIES } from "./camera-setters.js";
 import { type DataType } from "./data-types.js";
-import { EmissionMap } from "./emission-transaction.js";
 import {
     isEngineObjectKind,
     type EngineObjectKind,
@@ -612,7 +611,7 @@ const ENGINE_PATH_READS: readonly EnginePathRead[] = [
 
 /**
  * A stored texture's (`bbl::StoredTexture`, a file's or pixels') `width` or
- * `height` as a double. Both pipelines read it.
+ * `height` as a double.
  */
 export function storedTextureSizeCpp(
     texture: string,
@@ -716,7 +715,7 @@ export function isBarrierProperty(owner: string, property: string): boolean {
 /**
  * The engine's counter `engine.property` (`drawCallCount`) read as a
  * JavaScript number, for an engine held as `engineCpp`; undefined for
- * another property. Both pipelines read the engine's counters through it.
+ * another property.
  */
 export function engineCounter(
     property: string,
@@ -2544,13 +2543,13 @@ export function carriedMaterialFacts(
 }
 
 /** The modifier keys keyboard, mouse and touch events report (`bbl::PlatformModifierKeys`). */
-const MODIFIER_FIELDS = new EmissionMap<string, string>([
+const MODIFIER_FIELDS = new Map<string, string>([
     ["shiftKey", "shift_key"],
     ["ctrlKey", "ctrl_key"],
     ["altKey", "alt_key"],
     ["metaKey", "meta_key"],
 ]);
-const KEY_EVENT_FIELDS = new EmissionMap<string, string>([
+const KEY_EVENT_FIELDS = new Map<string, string>([
     ["repeat", "repeat"],
     ...MODIFIER_FIELDS,
     ["isComposing", "is_composing"],

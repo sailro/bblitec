@@ -23,8 +23,7 @@ export interface CompileResultParts {
 /**
  * A compilation's result: its features in feature order, their first
  * sites, the runtime and generated sources they reach, the application C++
- * and the manifest, in `manifest.json`'s key order. The one projection of
- * the entry compiler and the IR pipeline alike.
+ * and the manifest, in `manifest.json`'s key order.
  */
 export function projectCompileResult(parts: CompileResultParts): CompileResult {
     const features = featureOrder.filter((feature) =>

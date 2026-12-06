@@ -13,7 +13,6 @@
  * spread over a numeric container as a loop: `mathExtremeCall` spells their
  * argument list, for programs and pinned bodies alike.
  */
-import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";
 import {
     type LibraryGlobal,
@@ -86,7 +85,7 @@ function mathExtremeCall(
     return mathExtremeCpp(method, `{${args.join(", ")}}`);
 }
 
-export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new EmissionMap<
+export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
     string,
     MathMember
 >([
@@ -266,17 +265,19 @@ interface MathConstant {
 }
 
 /** Every `Math` constant: a numeric reader folds it, and a float sink spells it. */
-export const MATH_CONSTANTS: ReadonlyMap<string, MathConstant> =
-    new EmissionMap<string, MathConstant>([
-        ["PI", { value: Math.PI, floatCpp: "bbl::pi" }],
-        ["E", { value: Math.E }],
-        ["LN2", { value: Math.LN2 }],
-        ["LN10", { value: Math.LN10 }],
-        ["LOG2E", { value: Math.LOG2E }],
-        ["LOG10E", { value: Math.LOG10E }],
-        ["SQRT2", { value: Math.SQRT2, floatCpp: "std::sqrt(2.0f)" }],
-        ["SQRT1_2", { value: Math.SQRT1_2, floatCpp: "std::sqrt(0.5f)" }],
-    ]);
+export const MATH_CONSTANTS: ReadonlyMap<string, MathConstant> = new Map<
+    string,
+    MathConstant
+>([
+    ["PI", { value: Math.PI, floatCpp: "bbl::pi" }],
+    ["E", { value: Math.E }],
+    ["LN2", { value: Math.LN2 }],
+    ["LN10", { value: Math.LN10 }],
+    ["LOG2E", { value: Math.LOG2E }],
+    ["LOG10E", { value: Math.LOG10E }],
+    ["SQRT2", { value: Math.SQRT2, floatCpp: "std::sqrt(2.0f)" }],
+    ["SQRT1_2", { value: Math.SQRT1_2, floatCpp: "std::sqrt(0.5f)" }],
+]);
 
 /** `Math.<constant>` where `Math` is the library's object, or undefined. */
 export function mathConstantAccess(

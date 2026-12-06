@@ -3,8 +3,7 @@ import {
     ARGUMENT_HOLDING_METHODS,
     LIBRARY_CALL_FACTS,
 } from "./library-call-facts.js";
-import { isStoringDataCall, mutatingArrayMethods } from "./receiver-methods.js";
-import { runsArgumentAfterReturn } from "./schedulers.js";
+import { mutatingArrayMethods } from "./receiver-methods.js";
 import {
     calledDeclaration,
     declarationInDefaultLibrary,
@@ -62,41 +61,6 @@ export function literalHeldValuesAt(
         held,
         ...literalHeldValuesAt(held.value, held.path),
     ]);
-}
-
-/**
- * Whether `new` builds an object that may keep its arguments for its
- * methods (a parameter property, a field): anything but a library global,
- * whose storing ones (`new Map(entries)`) keep through isStoringDataCall.
- */
-function constructionKeepsArguments(
-    checker: ts.TypeChecker,
-    construction: ts.NewExpression,
-): boolean {
-    return libraryGlobal(checker, construction.expression) === undefined;
-}
-
-/**
- * The arguments a call or construction keeps past its return: a
- * construction for its methods, a storing data call (`push`, `splice`,
- * `fill`, `set`, `new Map(entries)`) in the container, a library
- * construction's callback it runs later (`new MutationObserver(cb)`).
- */
-export function keptArguments(
-    checker: ts.TypeChecker,
-    node: ts.Node,
-): readonly ts.Expression[] {
-    if (
-        (ts.isNewExpression(node) &&
-            constructionKeepsArguments(checker, node)) ||
-        isStoringDataCall(node, checker)
-    )
-        return node.arguments ?? [];
-    if (ts.isNewExpression(node))
-        return (node.arguments ?? []).filter((_, index) =>
-            runsArgumentAfterReturn(checker, node, index),
-        );
-    return [];
 }
 
 /**

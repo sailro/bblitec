@@ -1,5 +1,5 @@
 /**
- * A realm's own audio engine, as both pipelines spell it: its context opens
+ * A realm's own audio engine: its context opens
  * its device in a native job on the session, and the engine promise
  * settles after that device transition (the audio contract), the pin's
  * function building the engine on it with the options (`bbl::AudioEngineOptions`).

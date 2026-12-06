@@ -278,7 +278,7 @@ void main();
 
 /**
  * The engine statements of a staged program spelled through engine
- * emission, operands named `v_<local>` as the entry compiler names them:
+ * emission, operands named `v_<local>`:
  * what the C++ emitter's hook will produce for them.
  */
 function spelledStatements(
@@ -358,7 +358,7 @@ function spelledStatements(
     return main.body.statements.map(statement);
 }
 
-test("spells scene 2's engine statements as the entry compiler's main.cpp does", () => {
+test("spells scene 2's engine statements", () => {
     const { ir, checker } = staged(scene2);
     const emission = engineEmission({
         title: '"Babylon Lite Native - Directional Light Sphere"',
@@ -385,9 +385,8 @@ test("spells scene 2's engine statements as the entry compiler's main.cpp does",
             linkNavigation: () => "",
         },
     });
-    // The entry compiler's main.cpp for scene2, but the camera's two angles,
-    // which generation folds (`-Math.PI / 2` is exactly -1.5707963267948966)
-    // where the entry compiler spells the division, and `-1` as `-1.0f`.
+    // Scene 2's statements, the camera's two angles folded by generation
+    // (`-Math.PI / 2` is exactly -1.5707963267948966), and `-1` as `-1.0f`.
     assert.deepEqual(spelledStatements(ir, checker, emission), [
         'auto v_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native - Directional Light Sphere", 1280, 720});',
         "auto v_scene = bbl::create_scene_context(v_engine);",
@@ -448,7 +447,7 @@ test("records scene 2's features, scene records and adaptations", (t) => {
     assertIrManifest(t, "scene2", readFileSync(fileName, "utf8"), fileName);
 });
 
-test("compiles scene 2 into the entry compiler's frame through the emitter's engine hook", () => {
+test("compiles scene 2 into its frame through the emitter's engine hook", () => {
     const { cpp } = compileIrSource(scene2, {
         fileName: "scene2.ts",
         title: "Babylon Lite Native - Directional Light Sphere",
@@ -554,8 +553,8 @@ main().catch(console.error);
     const { cpp } = compileIrSource(source(""), {
         fileName: "surface-canvas.ts",
     });
-    // The size reads are the engine's dimensions, as the entry compiler
-    // spells them; the canvas parameter and its argument are gone.
+    // The size reads are the engine's dimensions; the canvas parameter and
+    // its argument are gone.
     assert.ok(
         cpp.includes("static_cast<double>((*stored_engine).options.width)"),
         cpp,
@@ -618,7 +617,7 @@ main().catch(console.error);
     const { cpp, manifest } = compileIrSource(source, {
         fileName: "surface-listener.ts",
     });
-    // The engine's own canvas target, as the entry compiler's; no document.
+    // The engine's own canvas target; no document.
     assert.match(
         cpp,
         /bbl::on_dom_pointer\([^,]+, bbl::DomEventTarget::canvas\(\), "pointerup"/,
@@ -718,7 +717,7 @@ main().catch(console.error);
     );
 });
 
-test("writes a mesh transform component through the entry compiler's owner", () => {
+test("writes a mesh transform component through its owner", () => {
     const { cpp } = compileIrSource(
         `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
@@ -755,7 +754,7 @@ main().catch(console.error);
         );
 });
 
-test("runs an engine program's timers on the engine's queues, as the entry compiler does", () => {
+test("runs an engine program's timers on the engine's queues", () => {
     const source = (delay: string) => `import {
     addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
     createDirectionalLight, registerScene,
@@ -2130,7 +2129,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a camera's view, projection and view-projection matrices as the entry compiler does, each a Float32Array copy", () => {
+test("reads a camera's view, projection and view-projection matrices, each a Float32Array copy", () => {
     const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, getProjectionMatrix, getViewMatrix, getViewProjectionMatrix, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
@@ -2271,7 +2270,7 @@ main().catch(console.error);
     );
 });
 
-test("packages a DDS environment and its BRDF table as the entry compiler does", () => {
+test("packages a DDS environment and its BRDF table", () => {
     const source = (
         options: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadDdsEnvironment, registerScene, startEngine } from "babylon-lite";
@@ -2313,7 +2312,7 @@ main().catch(console.error);
     );
 });
 
-test("packages an HDR environment as the entry compiler does, and refuses what it refuses", () => {
+test("packages an HDR environment, and refuses what it refuses", () => {
     const source = (
         options: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadHdrEnvironment, registerScene, startEngine } from "babylon-lite";
@@ -2638,7 +2637,7 @@ main().catch(console.error);
         );
 });
 
-test("stores a node material input's texture before registration, as the entry compiler does", () => {
+test("stores a node material input's texture before registration", () => {
     const source = (before: string, after: string) =>
         `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createSolidTexture2D, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -3112,7 +3111,7 @@ main().catch(console.error);
     );
 });
 
-test("stores a camera's viewport as the entry compiler does, its lanes fractions generation knows", () => {
+test("stores a camera's viewport, its lanes fractions generation knows", () => {
     const source = (viewport: string) =>
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -3560,7 +3559,7 @@ main().catch(console.error);
     );
 });
 
-test("reads a lane's component of a mesh where it is, as the entry compiler reads it", () => {
+test("reads a lane's component of a mesh where it is", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
 
@@ -3700,7 +3699,7 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
     );
 });
 
-test("stores a mesh's receiveShadows lane as the entry compiler does, a run-time value's function still spelled", () => {
+test("stores a mesh's receiveShadows lane, a run-time value's function still spelled", () => {
     const { cpp } = compileIrSource(
         `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
 
@@ -3979,7 +3978,7 @@ document.body.append(panel);
         { fileName: "page-no-engine.ts" },
     );
     const { cpp } = result;
-    // As the entry compiler's: a window application, no scene registered.
+    // A window application, no scene registered.
     assert.match(cpp, /return bbl::pal::run_window_application\(/);
     assert.ok(cpp.includes("bbl::ir::start_entry(&bbl_program::entry);"), cpp);
     assert.ok(!cpp.includes("bbl_register_scene"), cpp);
@@ -3998,7 +3997,7 @@ document.body.append(panel);
         assert.ok(result.manifest.features.includes(feature), feature);
 });
 
-test("finds a realm program's engine canvas as the entry compiler does", () => {
+test("finds a realm program's engine canvas", () => {
     const realm = (
         lookup: string,
     ) => `import { createEngine, startEngine } from "babylon-lite";
@@ -4030,7 +4029,7 @@ main().catch(console.error);
     );
 });
 
-test("constructs out of run order through the run-time consequences both pipelines share", () => {
+test("constructs out of run order through the run-time consequences", () => {
     const program = (body: string) => `import {
     addToScene, createArcRotateCamera, createDirectionalLight, createEngine, createSceneContext,
     createSphere, createStandardMaterial, registerScene, startEngine,
@@ -4176,7 +4175,7 @@ async function main(): Promise<void> {
 }
 main().catch(console.error);
 `;
-    // One creation per call site, as the entry compiler inlines each call:
+    // One creation per call site, each call inlined:
     // the setter stamps the third material alone.
     const emissive = (inHelper: string, outside: string) =>
         compileIrSource(source(inHelper, outside), {
@@ -4211,7 +4210,7 @@ main().catch(console.error);
     );
 });
 
-test("spells a metallic reflectance colour's lanes the run gives as the entry compiler's colour", (t) => {
+test("spells a metallic reflectance colour's lanes the run gives as a colour", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -4633,7 +4632,7 @@ await startEngine(engine);
         /std::visit\(\[&\]\(const auto& node\) \{ using Node = std::decay_t<decltype\(node\)>; if constexpr \(std::is_same_v<Node, bbl::AssetHandle>\) bbl::set_asset_root_parent\(/,
     );
     // A write through the moved root, or through any root once a node the
-    // run picks moved, follows a stale hierarchy (the entry compiler's rule).
+    // run picks moved, follows a stale hierarchy.
     for (const after of [
         "firstRoot.position.set(0, 1, 0);",
         `setParent(findNode(secondRoot, "inner")!, createTransformNode("puller"));
@@ -4696,7 +4695,7 @@ await startEngine(engine);
         { fileName: "clone-mesh.ts" },
     );
     // The clone viewed as a Mesh is held as one (`unitedSceneNode`), its scene
-    // mesh its own (`recordMeshClone`, the entry compiler's rule).
+    // mesh its own (`recordMeshClone`).
     assert.match(cpp, /bbl::ir::Binding<bbl::MeshHandle> \w+_copy;/);
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+_copy\.ref\("copy"\), /);
     assert.match(cpp, /\.name = std::string\("copy"\);/);
@@ -5490,7 +5489,7 @@ main().catch(console.error);
     );
 });
 
-test("keeps a realm program's canvas dataset writes, read back or not, as the entry compiler's window application does", () => {
+test("keeps a realm program's canvas dataset writes, read back or not", () => {
     const source = (
         read: string,
     ) => `import { createEngine, createSceneContext, getRenderTaskGpuTimings, onBeforeRender, registerScene, setRenderTaskGpuTimingEnabled, startEngine } from "babylon-lite";
@@ -5876,7 +5875,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::create_box\(/);
 });
 
-test("runs a frame yield as the entry compiler does: none before the loop, a frame's continuation after it", () => {
+test("runs a frame yield: none before the loop, a frame's continuation after it", () => {
     const source = (
         wait: string,
     ) => `import { createEngine, createSceneContext, invalidateRenderBundles, registerScene, startEngine } from "babylon-lite";
@@ -5938,8 +5937,7 @@ main().catch(console.error);
         /bbl::pal::window_defer_capture_until_canvas_ready\(\);/,
     );
     // An operation needing an application realm (a Window's mutation
-    // observer) makes the entry compiler's program a window application
-    // too, captured as the run's environment says: no gate needed.
+    // observer) makes the program a window application too, captured as the run's environment says: no gate needed.
     const realm = compileIrSource(
         source(
             "await new Promise<void>((resolve) => setTimeout(resolve, 1)); new MutationObserver(() => {}).observe(canvas, { attributes: true });",
@@ -5970,7 +5968,7 @@ if (canvas) {
     assert.match(cpp, /bbl::create_engine\(/);
 });
 
-test("settles async helpers an awaited Promise.all runs in order, as the entry compiler's ordered setup input", () => {
+test("settles async helpers an awaited Promise.all runs in order, an ordered setup input", () => {
     const source = (
         extra: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
@@ -6050,7 +6048,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::set_mesh_material\(\w+, \w+, \w+\);/);
 });
 
-test("composes an SSAO task with its enablers as the entry compiler decides it", () => {
+test("composes an SSAO task with its enablers", () => {
     const compile = (options: string) =>
         compileIrSource(
             `import { addTask, createArcRotateCamera, createEngine, createGeometryRendererTask, createSceneContext, createSsaoTask, enablePbrSsao, enableSsaoHalfResolution, GeometryTextureType, onBeforeRender, registerScene, resetSsaoTemporal, startEngine, waitForGpuIdle } from "babylon-lite";
@@ -6189,7 +6187,7 @@ test("presents an SSAO task's output, its settings stored by a key of several na
             file,
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
-    // A key of another type refuses as the entry compiler's.
+    // A key of another type refuses.
     assert.throws(
         () =>
             compileIrSource(
@@ -6261,7 +6259,7 @@ test("bakes a CSG2 solid generation plans into scene meshes from data with their
             file,
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
-    // A moved source, or a solid used after its disposal, refuses as the entry compiler's.
+    // A moved source, or a solid used after its disposal, refuses.
     assert.throws(
         () =>
             compileIrSource(
@@ -6380,7 +6378,7 @@ const CSG_PROGRAM = (body: string): string =>
         )
         .replace("    await initializeCsg2Async();\n", "");
 
-test("bakes one CSG solid per row of a loop, the entry compiler's createMeshFromCsg", (t) => {
+test("bakes one CSG solid per row of a loop through createMeshFromCsg", (t) => {
     const { cpp, manifest } = compileIrSource(
         CSG_PROGRAM(`const rows: Array<{ y: number; op: "subtract" | "intersect" | "union"; label: typeof crate }> = [
         { y: -4, op: "subtract", label: crate },
@@ -6434,7 +6432,7 @@ test("bakes one CSG solid per row of a loop, the entry compiler's createMeshFrom
             file,
         ]);
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
-    // A moved source refuses as the entry compiler's.
+    // A moved source refuses.
     assert.throws(
         () =>
             compileIrSource(
@@ -7056,7 +7054,7 @@ void main();
     buildIrNative(t, "property-group-record", cpp, manifest.features);
 });
 
-test("bakes a bounded browser texture producer's textures as the entry compiler packages them", (t) => {
+test("bakes and packages a bounded browser texture producer's textures", (t) => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
 import { createFaceMaterialThroughParameter, createTilePair } from "./fixtures/browser-texture/tiles.js";
@@ -7392,7 +7390,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /begin_scene_mesh_profile/);
 });
 
-test("reaches loadBabylon through the entry compiler's load and refuses an option it does not take", () => {
+test("reaches loadBabylon and refuses an option it does not take", () => {
     const program = (
         options: string,
     ) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
@@ -7495,7 +7493,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /client_x|pointerdown/);
 });
 
-test("reaches a Havok world and its primitive aggregates through the entry compiler's owners", () => {
+test("reaches a Havok world and its primitive aggregates through their owners", () => {
     const { cpp } = compileIrSource(
         `import HavokPhysics from "@babylonjs/havok";
 import { addToScene, applyPhysicsImpulse, createArcRotateCamera, createEngine, createHavokWorld, createPhysicsAggregate, createSceneContext, createSphere, onBeforeRender, PhysicsShapeType, registerScene, setPhysicsTimestepMs, startEngine } from "babylon-lite";
@@ -7913,7 +7911,7 @@ main().catch(console.error);
         );
 });
 
-test("spells a light's vector component and a mesh's bound overrides as the entry compiler does", () => {
+test("spells a light's vector component and a mesh's bound overrides", () => {
     const source = (
         extra: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createPointLight, createSceneContext, createSphere, onBeforeRender, registerScene, startEngine } from "babylon-lite";
@@ -8003,7 +8001,7 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("math:mat4-create"));
 });
 
-test("spells a physics constraint's options and limits as the entry compiler does", () => {
+test("spells a physics constraint's options and limits", () => {
     const source = (
         options: string,
         limits = "",
@@ -9531,7 +9529,7 @@ main().catch(console.error);
     );
 });
 
-test("reaches createEngine's sample count, pixel ratio cap and required limits through the entry compiler's rules", () => {
+test("reaches createEngine's sample count, pixel ratio cap and required limits", () => {
     const result = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -9588,7 +9586,7 @@ main().catch(console.error);
     );
 });
 
-test("records a mesh's receiveShadows store for composition, through the entry compiler's rule", () => {
+test("records a mesh's receiveShadows store for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
             lowerIrSource(
@@ -9623,7 +9621,7 @@ main().catch(console.error);
     );
 });
 
-test("records a PBR alpha store's blending for composition, through the entry compiler's rule", () => {
+test("records a PBR alpha store's blending for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
             lowerIrSource(
@@ -9727,7 +9725,7 @@ main().catch(console.error);
     );
 });
 
-test("configures a scene's default render task and its samples as the entry compiler does", () => {
+test("configures a scene's default render task and its samples", () => {
     const scene = (engineOptions: string, options: string) =>
         compileIrSource(
             `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -9957,7 +9955,7 @@ main().catch(console.error);
     );
 });
 
-test("reaches the frame graph's transmission store and a DDS environment background through the entry compiler's owners", () => {
+test("reaches the frame graph's transmission store and a DDS environment background through their owners", () => {
     const { cpp, manifest } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, getFrameGraph, registerScene, startEngine, type RenderTask } from "babylon-lite";
 import { addDdsEnvironmentBackground } from "babylon-lite/material/pbr/background-dds-environment.js";
@@ -9989,7 +9987,7 @@ main().catch(console.error);
     assert.doesNotMatch(cpp, /_tasks|_config/);
 });
 
-test("reaches a line system of polylines generation knows through the entry compiler's owners", () => {
+test("reaches a line system of polylines generation knows through its owners", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createLineSystem, createSceneContext, registerScene, startEngine } from "babylon-lite";
 const LINES = [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]] as const;
@@ -10015,7 +10013,7 @@ main().catch(console.error);
         assert.ok(manifest.features.includes(feature), feature);
 });
 
-test("folds a grid material from its options through the entry compiler's grid factory", () => {
+test("folds a grid material from its options through the grid factory", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -10040,7 +10038,7 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("material:shader"));
 });
 
-test("reaches an image skybox's faces and a glTF variant selection through the entry compiler's owners", () => {
+test("reaches an image skybox's faces and a glTF variant selection through their owners", () => {
     const skybox = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -10104,7 +10102,7 @@ main().catch(console.error);
     assert.ok(manifest.features.includes("mesh:mirrored"));
 });
 
-test("reaches a mesh's thin-instance pool and its colors through the entry compiler's records", () => {
+test("reaches a mesh's thin-instance pool and its colors through their records", () => {
     const { cpp, manifest } = compileIrSource(
         `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -12021,7 +12019,7 @@ main().catch(console.error);
         cpp,
         /bbl::set_shader_external_texture\(\S+, [^;]*, 0u, bbl::create_external_texture\(/,
     );
-    // A page lifecycle listener on the window is the pointer family's, as the entry compiler's.
+    // A page lifecycle listener on the window is the pointer family's.
     assert.match(cpp, /bbl::on_dom_pointer\([^;]*"beforeunload"/);
     assert.doesNotMatch(cpp, /createElement|captureStream|srcObject/);
     assert.ok(manifest.features.includes("material:shader-external-texture"));
@@ -13312,7 +13310,7 @@ void main();
     ])
         assert.ok(manifest.features.includes(feature), feature);
 });
-test("sizes a render target at run time from the canvas, as the entry compiler's render_target_dimension", () => {
+test("sizes a render target at run time from the canvas (render_target_dimension)", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {
@@ -13380,7 +13378,7 @@ main().catch(console.error);
         /A store to the engine property occlusionTexture of a material is not spelled yet/,
     );
     // After the start, the material's rows rebuilt, its completion a
-    // promise where the pin returns one, as the entry compiler's.
+    // promise where the pin returns one.
     const { cpp, manifest } = compileIrSource(
         source(
             "",
@@ -13421,7 +13419,7 @@ main().catch(console.error);
     );
 });
 
-test("stores a texture slot past the first build on materials a pushed list holds, as the entry compiler admits it", (t) => {
+test("stores a texture slot past the first build on materials a pushed list holds", (t) => {
     const program = (
         normal: string,
     ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPlane, createSceneContext, createStandardMaterial, loadTexture2D, onBeforeRender, rebuildMaterial, registerScene, startEngine } from "babylon-lite";
@@ -13474,7 +13472,7 @@ main().catch(console.error);
         program(", normalTexture: bump"),
         { fileName: "live-slots.ts" },
     );
-    // Each slot through the setter the entry compiler fills it with.
+    // Each slot through its setter.
     assert.match(
         cpp,
         /bbl::set_pbr_texture\([^;]*bbl::MaterialTextureSlot::base_color, bbl::StoredTexture\{/,
@@ -13897,8 +13895,7 @@ main().catch(console.error);
     const { cpp, manifest } = compileIrSource(source, { fileName });
     // The loop is kept: one material store, run per element.
     assert.equal(cpp.split("bbl::set_mesh_material(").length, 2, cpp);
-    // Each material row names the mesh its element's iteration made (the
-    // entry compiler records the loop's meshes as unknown).
+    // Each material row names the mesh its element's iteration made.
     assert.deepEqual(
         manifest.scenePbrMaterials.map((row) => [
             row.unlit === true,
@@ -14654,7 +14651,7 @@ main().catch(console.error);
 export {};
 `);
     for (const pattern of [
-        // Through a local declared with import.meta.url, as the entry compiler's binding.
+        // Through a local declared with import.meta.url.
         /declare MODEL#\d+ = constant\("\/models\/ship\.glb"\)/,
         // An absolute URL is itself.
         /constant\("https:\/\/example\.com\/a\.png"\)/,
@@ -14695,7 +14692,7 @@ export {};
     assert.ok(!manifest.features.includes("platform:web-objects"));
 });
 
-test("reads a parameter as the argument every call site passes, as the entry compiler's inlined call does", () => {
+test("reads a parameter as the argument every call site passes", () => {
     const program = (
         calls: string,
     ) => `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
@@ -14830,7 +14827,7 @@ main().catch(console.error);
     );
 });
 
-test("stores a scene's image processing as the entry compiler does", () => {
+test("stores a scene's image processing", () => {
     const source = (
         store: string,
     ) => `import { createEngine, createSceneContext, registerScene, startEngine, StandardToneMapping } from "babylon-lite";
@@ -15880,7 +15877,7 @@ await registerScene(createSceneContext(engine));
 await startEngine(engine);
 window.addEventListener("${type}", () => undefined);
 `;
-    // A DOM family's listener on the window, as the entry compiler's.
+    // A DOM family's listener on the window.
     const { cpp, manifest } = compileIrSource(source("resize"), {
         fileName: "window-resize.ts",
     });
@@ -15889,8 +15886,8 @@ window.addEventListener("${type}", () => undefined);
         /bbl::on_dom_pointer\([^;]*bbl::DomEventTarget::window\(\), "resize"/,
     );
     assert.ok(!manifest.features.includes("platform:window"));
-    // The error report's feature only an application realm holds: the
-    // entry compiler's signal to compile again as one is the IR's refusal.
+    // The error report's feature only an application realm holds: a
+    // program that is not one refuses.
     assert.throws(
         () => compileIrSource(source("error"), { fileName: "window-error.ts" }),
         /window-error\.ts:5:1: An operation reaching platform:window, which only an application realm holds, in a program that is not one is not reached\./,
@@ -16980,7 +16977,7 @@ main().catch(console.error);
         order: 10,
     });
     // A value the run computes: the run writes the column natively, by the
-    // set and system it names, as the entry compiler does.
+    // set and system it names.
     const runtime = compileIrSource(source("Math.round(canvas.width * 0.3)"), {
         fileName: "node-particles-2d.ts",
     });
@@ -17694,7 +17691,7 @@ test("binds a bake's texture through a Texture2D of its GPU parts", (t) => {
         VAT_PARTS_PROGRAM("texture.createView()"),
         VAT_PARTS_OPTIONS,
     );
-    // The entry compiler's spellings of each part and of the texture they make.
+    // The spellings of each part and of the texture they make.
     assert.match(cpp, /bbl::create_device_sampler\(/);
     assert.match(cpp, /\.mag_filter = std::string\("nearest"\)/);
     assert.match(cpp, /\.address_mode_u = std::string\("clamp-to-edge"\)/);
@@ -18017,7 +18014,7 @@ void main();
     } else t.diagnostic("Native compiler unavailable: the C++ is not built.");
 });
 
-test("reads the window's size and a canvas's tabIndex, stores a created button's type, and keeps an element's animation the entry compiler's no-op", () => {
+test("reads the window's size and a canvas's tabIndex, stores a created button's type, and keeps an element's animation a no-op", () => {
     const { cpp } = compileIrSource(
         `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 async function main(): Promise<void> {

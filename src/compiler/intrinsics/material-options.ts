@@ -48,16 +48,7 @@ interface MaterialOptionContext
             | "sceneManifest"
             | "checker"
             | "compileValue"
-            | "compileForDataSink"
-            | "expectKind"
-            | "expectObjectLiteral"
             | "objectProperty"
-            | "compileNumber"
-            | "compileBoolean"
-            | "probeEmission"
-            | "compileColor3"
-            | "compileColor4"
-            | "compileVec3"
             | "allocateTemporaryCppName"
             | "emit"
             | "program"
@@ -298,8 +289,7 @@ export type DecidedPbrMaterialOptions = Omit<
 >;
 
 /**
- * `createPbrMaterial`'s decision, the entry compiler's and the IR's engine
- * reach alike: the pin's defaults for absent options, the native option
+ * `createPbrMaterial`'s decision: the pin's defaults for absent options, the native option
  * literals, and the `scenePbrMaterials` row the pinned composer reads (the
  * pin's `createPbrMaterial` is `{...props}`, so the resolved values ARE
  * the material record its feature derivation reads).

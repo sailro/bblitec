@@ -1,6 +1,5 @@
 /**
- * A material's `plugins` list folded at generation for the IR pipeline,
- * through the entry compiler's own fold (`foldMaterialPluginList`): its
+ * A material's `plugins` list folded at generation (`foldMaterialPluginList`): its
  * plugins are object literals, written in place or held by module constants
  * only plugin stores read, their custom code run closed
  * (`closedRunContext`). What the fold would compile as a value (a

@@ -114,7 +114,7 @@ export interface ClassMemberTable {
     readonly staticElements: readonly StaticElement[];
 }
 
-/** Tables are pure functions of the program, so they outlive any emission transaction. */
+/** Tables are pure functions of the program. */
 const classMemberTables = new WeakMap<
     ts.ClassLikeDeclaration,
     ClassMemberTable
@@ -311,14 +311,6 @@ export function classChain(table: ClassMemberTable): ClassMemberTable[] {
     return chain;
 }
 
-/** Whether `table`'s class is `ancestor` or extends it. */
-function classExtends(
-    table: ClassMemberTable,
-    ancestor: ts.ClassLikeDeclaration,
-): boolean {
-    return classChain(table).some((link) => link.declaration === ancestor);
-}
-
 /**
  * The method an instance of `table`'s class runs for `name`: the nearest
  * declaration with a body, as the prototype chain resolves it. An abstract
@@ -375,7 +367,7 @@ interface MemberUses {
     readonly sinks: ts.Expression[];
 }
 
-/** @unjournaled Derived from the program alone, on first use. */
+/** Derived from the program alone, on first use. */
 const memberUsesByProgram = new WeakMap<ts.Program, MemberUses>();
 
 function memberUses(checker: ts.TypeChecker, program: ts.Program): MemberUses {
@@ -694,14 +686,6 @@ export class ClassHierarchy {
         return index.get(declaration) ?? [];
     }
 
-    /** Whether the class takes part in inheritance at all. */
-    public inHierarchy(declaration: ts.ClassLikeDeclaration): boolean {
-        return (
-            this.table(declaration).base !== undefined ||
-            this.subclasses(declaration).length > 0
-        );
-    }
-
     /** The class at the top of `declaration`'s chain. */
     public root(declaration: ts.ClassLikeDeclaration): ts.ClassLikeDeclaration {
         return classChain(this.table(declaration)).at(-1)!.declaration;
@@ -782,21 +766,5 @@ export class ClassHierarchy {
         return this.concreteClasses(this.root(declaration)).indexOf(
             declaration,
         );
-    }
-
-    /**
-     * The most derived class every one of `classes` is or extends: the
-     * static class a receiver narrowed to them can be read as.
-     */
-    public commonClass(
-        classes: readonly ts.ClassLikeDeclaration[],
-    ): ts.ClassLikeDeclaration {
-        const [first, ...rest] = classes;
-        if (!first) throw new Error("A common class needs at least one class.");
-        return classChain(this.table(first)).find((link) =>
-            rest.every((other) =>
-                classExtends(this.table(other), link.declaration),
-            ),
-        )!.declaration;
     }
 }

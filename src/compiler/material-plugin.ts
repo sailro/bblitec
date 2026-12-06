@@ -1,5 +1,5 @@
 import { isPbrMaterialValue } from "./values/model.js";
-import { EmissionSet, EmissionMap, writable } from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import type { LoweringServices } from "./lowering-services.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import {
@@ -284,11 +284,11 @@ function pinnedPluginContract(): PinnedPluginContract {
             return name;
         });
     contract = {
-        fragmentPoints: new EmissionSet([
+        fragmentPoints: new Set([
             ...names("FRAG_POINT_TO_SLOTS"),
             definitionsPoint(context, declaration),
         ]),
-        vertexPoints: new EmissionSet(names("VERT_POINT_TO_SLOT")),
+        vertexPoints: new Set(names("VERT_POINT_TO_SLOT")),
         textureType: samplerTypeDefault(context, declaration, "textureType"),
         samplerType: samplerTypeDefault(context, declaration, "samplerType"),
     };
@@ -380,7 +380,7 @@ export function foldMaterialPluginList(
                 "takes a signature index upstream; drop the assignment.",
         );
     }
-    const declared = new EmissionMap<string, string>();
+    const declared = new Map<string, string>();
     const folded = array.elements.map((element) =>
         foldMaterialPlugin(context, element, family, declared),
     );

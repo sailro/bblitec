@@ -1,6 +1,5 @@
 /**
- * A property animation group's plain-record target, as the entry compiler
- * lowers one (`PropertyAnimationTargetLowerer`'s callback targets): each
+ * A property animation group's plain-record target: each
  * path a scalar track, its write walking the record's owners off the root
  * at every sample and storing the number, its identity the final owner.
  */

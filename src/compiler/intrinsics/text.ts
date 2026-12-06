@@ -1,4 +1,4 @@
-import { writable } from "../emission-transaction.js";
+import { writable } from "../writable.js";
 import type { LoweringServices } from "../lowering-services.js";
 import {
     materializePinnedText,

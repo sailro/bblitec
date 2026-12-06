@@ -4,7 +4,6 @@ import type { Value } from "./types.js";
 /**
  * The shader composition a material's shadow caster reaches: the pair of
  * variants, and the caster's draw where the material's variant is not one.
- * Both pipelines record it.
  */
 export function recordShadowCasterMaterial(
     sceneManifest: Pick<
@@ -25,7 +24,7 @@ export function recordShadowCasterMaterial(
         sceneManifest.recordSceneShaderMaterialDraw(undefined, caster);
 }
 
-/** `setShadowCasterMaterial`'s native link. Both pipelines spell it. */
+/** `setShadowCasterMaterial`'s native link. */
 export function shadowCasterMaterialCpp(
     engine: string,
     material: string,

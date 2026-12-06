@@ -602,29 +602,29 @@ function declaredNames(statement: ts.Statement): string[] {
 /** The analysis of one execution: what runs, and the text that runs it. */
 class ExecutedClosure {
     private readonly symbols: CompilerSymbols;
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly parts = new Map<ts.SourceFile, FilePart>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly enclosing = new Map<
         string,
         { declaration: ts.Declaration; value: ExecutedArgument }
     >();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly opaque = new Map<string, ts.Declaration>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly opaquePinned = new Set<string>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly heldPinned = new Set<string>();
     /**
-     * @unjournaled Scratch of one execution's analysis, discarded with it:
+     * Scratch of one execution's analysis, discarded with it:
      * the expressions writing module-scope state, each run after reporting
      * where it writes (`program`'s `written`), which refuses the run.
      */
     private readonly guardedWrites = new Set<ts.Node>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly queue: Array<{ root: ts.Node; file: ts.SourceFile }> = [];
     /**
-     * @unjournaled Scratch of one execution's analysis, discarded with it:
+     * Scratch of one execution's analysis, discarded with it:
      * the deployment constants it reads, which run as their literals.
      */
     private readonly deployed = new Map<ts.Node, string | boolean | null>();

@@ -82,7 +82,7 @@ export function lowerEngineSoundsDisposal(name: string): {
 /**
  * `disposeAudioEngine(engine)`: what the engine holds disposed by the
  * disposal `disposer` names (`lowerEngineSoundsDisposal`), then its
- * context closed, as both pipelines spell it.
+ * context closed.
  */
 export function audioEngineDisposalCpp(
     disposer: string,

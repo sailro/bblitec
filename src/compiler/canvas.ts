@@ -9,8 +9,7 @@ export const CANVAS_FUNCTION_MEMBERS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * `matchMedia(query)` and its result's reads, as both pipelines spell
- * them: the Window realm's `bbl::pal::MediaQueryList` (`refusal` for a
+ * `matchMedia(query)` and its result's reads: the Window realm's `bbl::pal::MediaQueryList` (`refusal` for a
  * literal query outside the represented grammar, `parseMediaQuery`).
  */
 export const MEDIA_QUERY = {
@@ -69,7 +68,7 @@ export function windowViewportAxis(
 }
 
 /**
- * The window's size along `axis`, as both pipelines read it: the Window
+ * The window's size along `axis`: the Window
  * host's viewport in an application realm (no `engine`), else the engine's
  * surface size.
  */
@@ -82,7 +81,7 @@ export function windowViewportSizeCpp(
         : canvasSizeCpp(engine, { axis, client: false });
 }
 
-/** An OffscreenCanvas's `width` or `height` store, in both pipelines. */
+/** An OffscreenCanvas's `width` or `height` store. */
 export function offscreenCanvasSizeStoreCpp(
     canvas: string,
     axis: string,

@@ -414,7 +414,7 @@ function decodeExecutedVideoBake(
 
 // ── Lowering ─────────────────────────────────────────────────────────────────
 
-/** A baked video's native creation and its method's readyState write, in either pipeline. */
+/** A baked video's native creation and its method's readyState write. */
 export const BAKED_VIDEO = {
     createCpp: (
         asset: string,
@@ -431,7 +431,7 @@ export const BAKED_VIDEO = {
         `data:application/octet-stream;base64,${Buffer.from(frame).toString("base64")}`,
 } as const;
 
-/** @unjournaled A pure function of the checked program (`programBakesVideos`). */
+/** A pure function of the checked program (`programBakesVideos`). */
 const bakingPrograms = new WeakMap<ts.Program, boolean>();
 
 /**

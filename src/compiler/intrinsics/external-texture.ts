@@ -1,6 +1,6 @@
 const feature = "material:shader-external-texture";
 
-/** The external-texture operations' native spellings and refusal, in either pipeline. */
+/** The external-texture operations' native spellings and refusal. */
 export const EXTERNAL_TEXTURE = {
     feature,
     createCpp: (video: string): string =>

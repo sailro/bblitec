@@ -1,4 +1,3 @@
-import { EmissionSet } from "./emission-transaction.js";
 // Node graphs are specialized from inline objects, executed graph modules,
 // or immutable packaged text with statically known local JSON edits. Native
 // asset reads and source mutations remain in the generated startup code.
@@ -40,7 +39,7 @@ let pinnedNodeBlockModules: ReadonlySet<string> | undefined;
 
 /** The actual block modules shipped by the installed pinned package. */
 function pinnedNodeBlockModuleInventory(): ReadonlySet<string> {
-    pinnedNodeBlockModules ??= new EmissionSet(
+    pinnedNodeBlockModules ??= new Set(
         readdirSync(join(pinnedLibraryRoot(), nodeBlockModuleDirectory), {
             withFileTypes: true,
         })
@@ -66,7 +65,7 @@ export function selectedBlockEmitters(
     return emitters;
 }
 
-/** The pin's geometry block loader, which owns its registry fallback: a node material's `blockLoader` both pipelines take whole. */
+/** The pin's geometry block loader, which owns its registry fallback: a node material's `blockLoader` taken whole. */
 export const PINNED_GEOMETRY_BLOCK_LOADER = "loadNodeBlockEmitterWithGeometry";
 
 /**
@@ -110,7 +109,7 @@ export function closedSwitchBlockEmitters(
     }
 
     const emitters: NodeMaterialBlockEmitter[] = [];
-    const classNames = new EmissionSet<string>();
+    const classNames = new Set<string>();
     let hasRefusingDefault = false;
     for (const clause of statement.caseBlock.clauses) {
         if (ts.isDefaultClause(clause)) {
@@ -223,8 +222,8 @@ export function closedSwitchBlockEmitters(
 }
 
 /**
- * A reached node material's index in the composed variant table: the
- * entry compiler's and the IR's engine reach alike. Two calls naming the
+ * A reached node material's index in the composed variant table. Two
+ * calls naming the
  * same document compose one module and one variant, so a repeat reach
  * returns the first index; inputs belong to each material owner, and the
  * graph's shader can be shared even when callers initialize different
@@ -249,8 +248,7 @@ export function registerNodeMaterial(
  * of its light. A call that names the slot (`named`) is checked against
  * the one the generator was built on; a call that omits the list takes the
  * pin's own `[0, 1, ...]` default, which for a reached scene IS that slot
- * -- so only a stated disagreement can fail here. The entry compiler's and
- * the IR's engine reach alike.
+ * -- so only a stated disagreement can fail here.
  */
 export function nodeShadowLight(
     sceneManifest: {

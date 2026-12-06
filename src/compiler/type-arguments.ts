@@ -164,7 +164,7 @@ function referenceTarget(type: ts.Type): ts.Type | undefined {
 class TypeUnifier {
     /**
      * The (pattern, actual) pairs already matched, by type identity.
-     * @unjournaled Scratch of one unification, discarded with it.
+     * Scratch of one unification, discarded with it.
      */
     private readonly visited = new Map<ts.Type, Set<ts.Type>>();
 

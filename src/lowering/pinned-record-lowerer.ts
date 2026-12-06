@@ -454,8 +454,8 @@ interface ModuleVariable {
 }
 
 /**
- * A `RegExp`: the entry compiler's own runtime regular expression
- * (`bbl::js::RegExp`), empty while absent.
+ * A `RegExp`: the runtime regular expression (`bbl::js::RegExp`), empty
+ * while absent.
  */
 const regExpShape: RecordShape = {
     kind: "native",
@@ -652,7 +652,7 @@ export class PinnedRecordModel {
     private order_: EvaluationOrder | undefined;
 
     /**
-     * The entry compiler's evaluation-order analysis over this program
+     * The evaluation-order analysis over this program
      * (which operands of one expression must be read before the rest),
      * built on first use and shared by every body.
      */
@@ -2470,11 +2470,6 @@ export class PinnedRecordModel {
             : `${member.access(owner)}(${args.join(", ")})`;
     }
 
-    /** The shape of one member, for a native caller. */
-    public memberShape(record: string, name: string): RecordShape {
-        return this.member(record, name, this.recordSite(record)).shape;
-    }
-
     private recordSite(record: string): ts.Node {
         const spec = this.record(record).spec;
         return spec.native
@@ -3420,8 +3415,7 @@ export class PinnedRecordModel {
 
 /**
  * `Number`'s predicates over a dynamic value, which answers `false` unless
- * it holds a number (over a number they are the entry compiler's,
- * `numberPredicateCpp`).
+ * it holds a number (over a number, `numberPredicateCpp`).
  */
 const JSON_NUMBER_PREDICATES: ReadonlyMap<string, string> = new Map([
     ["isFinite", "bbl::pinned::json_is_finite"],

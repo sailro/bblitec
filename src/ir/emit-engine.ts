@@ -1024,7 +1024,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     : undefined;
             if (groupField)
                 return { cpp: groupField.cpp, primitive: groupField.kind };
-            // A media query list's state, as the entry compiler reads it.
+            // A media query list's state.
             if (
                 object.handle === "worker-media-query" &&
                 (MEDIA_QUERY.reads as readonly string[]).includes(name)
@@ -1039,7 +1039,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: physicsBodyNodeCpp(object.cpp),
                     handle: "scene-node",
                 };
-            // A utility layer's scene, as the entry compiler reads it.
+            // A utility layer's scene.
             if (object.handle === "utility-layer" && name === "scene")
                 return {
                     cpp: utilityLayerSceneCpp(options.engine, object.cpp),
@@ -1125,8 +1125,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 };
             }
             // A camera's world matrix, the typed array the pin keeps it in,
-            // copied as the entry compiler copies it into data
-            // (`camera_world_matrix`, the single store the pin performs).
+            // copied into data (`camera_world_matrix`, the single store the
+            // pin performs).
             if (object.handle === "camera" && name === "worldMatrix")
                 return {
                     cpp: `bbl::ir::typed_copy(bbl::upstream::camera_world_matrix(${recordAt(`${options.engine}.cameras`, object.cpp)}))`,
@@ -1197,7 +1197,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             if (object.handle && isBarrierProperty(object.handle, name))
                 return { cpp: "bbl::ir::Value()", value: true };
             // A render target's texture enters a Texture2D's storage as the
-            // facade that keeps its identity, as the entry compiler's does;
+            // facade that keeps its identity;
             // its depth texture where the target holds one, else undefined.
             const attachment =
                 object.handle === "render-target-texture" &&
@@ -1729,7 +1729,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 )};`;
             }
             // A text layer's scalar member, the previous value read first
-            // for a compound store, as the entry compiler's.
+            // for a compound store.
             const layerScalar =
                 object.handle === "text-layer"
                     ? TEXT_LAYER_SCALARS.get(name)
@@ -1925,7 +1925,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return `bbl::${standardDiffuseTexture(storage).setter}(${options.engine}, ${object.cpp}, ${storedDiffuseOperand(storage, `bbl::StoredTexture{${value.cpp}}`)});`;
             }
             // A PBR texture slot the engine reach recorded, filled through
-            // the setter the entry compiler fills it with.
+            // its setter.
             if (object.handle === "material") {
                 const spelling = options.storeSpellings.get(site);
                 if (spelling?.kind === "pbr-texture") {
@@ -1943,7 +1943,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         : set(object.cpp);
                 }
             }
-            // A mesh's receiveShadows lane, as the entry compiler stores it,
+            // A mesh's receiveShadows lane,
             // by whether the reach found the mesh's scene profile.
             if (object.handle === "mesh" && name === "receiveShadows") {
                 const spelling = options.storeSpellings.get(site);
@@ -1999,7 +1999,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 );
             // A light's name, which no read names: evaluated and kept
-            // nowhere, as the entry compiler's.
+            // nowhere.
             if (object.handle === "light" && name === "name")
                 return `static_cast<void>(${value.cpp});`;
             // A glTF group's mask, which generation folded (`storeSpellings`).
@@ -2183,7 +2183,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         refuse(node, "A node input's value is a number here."),
                 )};`;
             // The pin's `NormalizedViewport`, its lanes fractions generation
-            // knows (the entry compiler's `emitCameraViewportAssignment`):
+            // knows:
             // a lane a parameter holds, read at run time, every fraction its
             // call sites pass inside.
             if (object.handle === "camera" && name === "viewport") {
@@ -2283,8 +2283,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     numberListArray(value, colorArray.channels, name),
                 );
             // A material family's boolean, colour or number record field
-            // (`materialRecordField`, the entry compiler's table; the
-            // engine reach checked the family).
+            // (`materialRecordField`; the engine reach checked the family).
             const recordField =
                 object.handle === "material"
                     ? materialRecordField(name)
@@ -2358,8 +2357,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 )};`;
             }
-            // A mesh's private primitive state, as the entry compiler
-            // stores it: each value a conditional's arms may store one the
+            // A mesh's private primitive state: each value a conditional's arms may store one the
             // native state represents (`MESH_PRIMITIVE_OPTIONS`), read at run
             // time.
             const primitiveField =
@@ -2580,7 +2578,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             )
                 return `${editGizmoDisposePointerCpp(options.engine, object.cpp)} = [callback = bbl::ir::void_callback(${value.boxed?.() ?? refuse(node, "An edit gizmo's _disposePointer is held as a function value here.")})]() { callback(); };`;
             // Clearing a node clone's raw local matrix: native holds none,
-            // a no-op, as the entry compiler's.
+            // a no-op.
             if (
                 object.handle === "scene-node" &&
                 name === "_localMatrix" &&
@@ -2620,8 +2618,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             return `${location} = ${spellArgument(parameter, value, name)};`;
         },
         // A mesh's or a transform node's lane, or a camera's vector's
-        // (`cameraVectorField`), read where it is, as the entry compiler
-        // reads it (no feature reached).
+        // (`cameraVectorField`), read where it is (no feature reached).
         vectorComponentRead: (object, vector, component) => {
             const cameraVector =
                 object.handle === "camera"
@@ -2632,8 +2629,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: `${recordAt(`${options.engine}.cameras`, object.cpp)}.${cameraVector}.${component}`,
                     primitive: "number",
                 };
-            // A light's position or direction lane, its record's, as the
-            // entry compiler reads it.
+            // A light's position or direction lane, its record's.
             if (
                 object.handle === "light" &&
                 (vector === "position" || vector === "direction") &&
@@ -2723,7 +2719,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 ];
             }
             // A text layer's position lane, the previous value read first
-            // for a compound store, as the entry compiler's.
+            // for a compound store.
             if (
                 object.handle === "text-layer" &&
                 vector === "positionPx" &&
@@ -2870,7 +2866,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 if (statements) return statements;
             }
             // A splat cloud's lane, composed per frame (`build_splat_world`):
-            // a float store, nothing to mark, as the entry compiler's.
+            // a float store, nothing to mark.
             if (
                 object.handle === "splat-mesh" &&
                 transform &&
@@ -2887,7 +2883,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     `${place} = static_cast<float>(${operator === undefined ? number : `static_cast<double>(${place}) ${arithmetic(operator, node)} ${number}`});`,
                 ];
             }
-            // The scene's image processing, by the entry compiler's owner.
+            // The scene's image processing, by its owner.
             if (object.handle === "scene" && vector === "imageProcessing") {
                 if (!SCENE_IMAGE_PROCESSING_PROPERTIES.includes(component))
                     return refuse(
@@ -2926,7 +2922,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ];
                 }
             }
-            // `scene.lights.length = 0`, by the entry compiler's owner.
+            // `scene.lights.length = 0`, by its owner.
             if (
                 object.handle === "scene" &&
                 vector === "lights" &&
@@ -2986,8 +2982,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     spellArgument({ kind: "number", precision }, arg, vector),
                 );
             };
-            // A light's position or direction whole, through the setter
-            // the entry compiler's `compileLightVectorSet` calls.
+            // A light's position or direction whole, through its setter.
             const light =
                 object.handle === "light"
                     ? lightKind(object.expression)
@@ -3009,8 +3004,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 ];
             // A camera's vector, a component at a time through its
-            // generated setter, as the entry compiler's `writeVec3Lanes`;
-            // the arguments run before any write.
+            // generated setter; the arguments run before any write.
             const cameraVector =
                 object.handle === "camera"
                     ? cameraVectorField(vector)
@@ -3079,7 +3073,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     ),
                 ];
             // A text renderable's transform record, through its pinned
-            // setter, as the entry compiler's; the arguments run first.
+            // setter; the arguments run first.
             const textTransform =
                 object.handle === "text-renderable"
                     ? textRenderableTransform(vector)

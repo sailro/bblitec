@@ -148,7 +148,6 @@ import {
 import { compileAdaptations } from "../compiler/adaptations.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { reachFeatureIn } from "../compiler/feature-reach.js";
-import { ApplicationRealmRequired } from "../compiler/worker-modules.js";
 import { featureRequiresApplicationRealm } from "../feature-activation.js";
 import {
     packagedAssetLookupCpp,
@@ -712,7 +711,7 @@ import {
     type ShadowOptionSource,
 } from "../compiler/shadow-generator-factories.js";
 import { positiveCountLiteral } from "../compiler/option-helpers.js";
-import { writable } from "../compiler/emission-transaction.js";
+import { writable } from "../compiler/writable.js";
 import {
     RENDER_TARGET_DEPTH_SAMPLING,
     RENDER_TARGET_OPTION_NAMES,
@@ -857,14 +856,13 @@ import { vectorLanes } from "./emit-engine.js";
 
 /**
  * What an IR engine program reaches: its features (with their first sites)
- * and its scene composition, recorded through the entry compiler's owners
+ * and its scene composition, recorded through their owners
  * (`reachFeatureIn`, `SceneManifestRecorder`, `AssetRegistry`,
  * `compileAdaptations`) as the program runs its engine operations, in
  * order. The operations' facts
  * (features, scene mesh kinds, material families, light kinds) and scene
  * rules (`recordSceneLight`, `recordMeshMaterial`) are the shared engine
- * operations' (`src/engine-operations.ts`), which the entry compiler's
- * intrinsics follow too.
+ * operations' (`src/engine-operations.ts`).
  */
 export interface EngineReach {
     readonly features: Set<Feature>;
@@ -1640,7 +1638,7 @@ export type StoreSpelling =
           readonly kind: "ssao-normal";
           readonly input: "read" | "none" | "attachment" | "choice";
       }
-    /** A style declaration's store of a known value the entry compiler audits, audited. */
+    /** A style declaration's store of a known value generation audits, audited. */
     | { readonly kind: "audited-style" }
     /** A glTF group's `mask` store of a mask generation folded. */
     | {
@@ -1701,7 +1699,7 @@ export type StoreSpelling =
      * An `innerHTML` store of flat markup (`uiMarkupForm`'s): its known
      * text lowered at generation with a hole for each run-time operand,
      * each operand's text escaped into its hole at run time
-     * (`ui_escape_rml`), as the entry compiler spells it.
+     * (`ui_escape_rml`).
      */
     | {
           readonly kind: "lowered-flat";
@@ -1792,8 +1790,8 @@ const ELEMENT_QUERIES: ReadonlySet<string> = new Set([
 
 /**
  * The element tree an `innerHTML` store of form controls creates
- * (`parseAuthoredMarkup`, the entry compiler's), each attribute lowered
- * as the entry compiler lowers it (`lowerUiAttributeLiteral`). A link of
+ * (`parseAuthoredMarkup`), each attribute lowered by
+ * `lowerUiAttributeLiteral`. A link of
  * this browsing context navigates, as `location.assign` does: in a window
  * application, whose page then reads its location at run time
  * (`RuntimeSearchParamsRequired`, which lowers the program again).
@@ -1876,7 +1874,7 @@ function pageElementId(expression: IrExpression): string | undefined {
  * owner: the local holding an element from its creation, never
  * reassigned. A query of such an owner whose one store is all the content
  * the program gives it finds the markup's elements at generation
- * (`bbl::ui_query_markup`), as the entry compiler finds them: they are not
+ * (`bbl::ui_query_markup`): they are not
  * in the retained tree a run-time query walks, which answers only a query
  * of a created element no such markup may be inside (`retainedSubtrees`);
  * another element query refuses in a program storing markup. A link's
@@ -1949,8 +1947,7 @@ function reachInnerMarkup(
             }
         });
     if (stores.length === 0) return;
-    // A flat markup a store builds, as the entry compiler's
-    // `uiMarkupForm` takes it.
+    // A flat markup a store builds.
     const flatMarkup = (value: IrExpression) => flatString(value, uiMarkupHole);
     // Each store's markup: the one generation knows, else every markup it
     // may store (`stringAlternatives`).
@@ -2373,7 +2370,7 @@ function reachOnce(
     const taskTextures = new Map<IrExpression, TaskTexture>();
     const taskTargets = new Map<IrExpression, TaskTarget>();
     const keyedStores = new Map<IrExpression, readonly KeyedStore[]>();
-    /** Whether a live pure-2D binding draws from the seeded JS generator (the entry compiler's `reachJsRandom`). */
+    /** Whether a live pure-2D binding draws from the seeded JS generator. */
     let jsRandomReached = false;
     /**
      * `bridge.originPx[axis] = value` on a live binding's bridge, wherever
@@ -2758,8 +2755,7 @@ function reachOnce(
     /**
      * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`) on a shader material
      * the reach knows, by a name generation knows: the write to the slot
-     * generation resolves (`shaderUniformSlot`), as the entry compiler
-     * writes it. Any other write stays by name, which the native runtime
+     * generation resolves (`shaderUniformSlot`). Any other write stays by name, which the native runtime
      * resolves.
      */
     const uniformSlotWrite = (
@@ -2830,7 +2826,7 @@ function reachOnce(
     /**
      * `setShaderTexture` on a shader material whose program the reach
      * knows, by a name generation knows: the sampler slot its program
-     * declares the name at (`shaderTextureSlot`), the entry compiler's;
+     * declares the name at (`shaderTextureSlot`);
      * otherwise the operation's run-time lookup by name.
      */
     const textureSlotWrite = (
@@ -2860,8 +2856,7 @@ function reachOnce(
         );
     };
     /**
-     * The sources an img's src store may select (the entry compiler's
-     * `uiImageSourceCandidates`): a string generation knows, each arm's of
+     * The sources an img's src store may select: a string generation knows, each arm's of
      * a choice, or a host element's dataset value no source writes
      * (`hostDatasetSource`); undefined otherwise.
      */
@@ -2978,8 +2973,8 @@ function reachOnce(
             return { kind: "literal", graph };
         }
         const read = unview(source);
-        // A factory's arguments, the static JSON generation knows of each
-        // (the entry compiler's `staticArgumentJson`); a URL a producer
+        // A factory's arguments, the static JSON generation knows of each; a
+        // URL a producer
         // draws travels as the producer, which the driver runs in the same
         // page before the build (`executedUrlLocal`).
         const urlArguments: {
@@ -3135,36 +3130,24 @@ function reachOnce(
     /**
      * Whether an operation of the program reached a feature only an
      * application realm holds (the realm frame's own `REALM_FEATURES`
-     * aside): the entry compiler runs it as a window application too.
+     * aside): it runs as a window application too.
      */
     let operationRealm = false;
     let realmFrame = false;
     const reachFeature = (feature: Feature, site: ts.Node): void => {
         if (!realmFrame && featureRequiresApplicationRealm(feature))
             operationRealm = true;
-        try {
-            reachFeatureIn(
-                { features, featureSites },
-                {
-                    // A realm program runs in an application realm.
-                    workers: facts.realm,
-                    entry: sourceFile,
-                    entryName: fileName,
-                    fail: (node, message) =>
-                        refuse(node ?? sourceFile, message),
-                },
-                feature,
-                site,
-            );
-        } catch (error) {
-            // The entry compiler compiles again as a realm; the IR decides
-            // whether a program is one (`EngineFacts.realm`) and refuses.
-            if (!(error instanceof ApplicationRealmRequired)) throw error;
-            refuse(
-                site,
-                `An operation reaching ${feature}, which only an application realm holds, in a program that is not one is not reached.`,
-            );
-        }
+        reachFeatureIn(
+            { features, featureSites },
+            {
+                realm: facts.realm,
+                entry: sourceFile,
+                entryName: fileName,
+                fail: (node, message) => refuse(node ?? site, message),
+            },
+            feature,
+            site,
+        );
     };
     const fail = (node: ts.Node, message: string): never =>
         refuse(node, message);
@@ -3202,7 +3185,7 @@ function reachOnce(
         fail,
         reachFeature,
     };
-    /** The retained style lowering the entry compiler's UI lowers with (`UiStyleLowering`). */
+    /** The retained UI's style lowering (`UiStyleLowering`). */
     const uiStyles = new UiStyleLowering({
         assetRegistry,
         // A refusal of the host page's markup is the entry's.
@@ -3250,8 +3233,7 @@ function reachOnce(
      * generation runs and bakes, or an image at a URL generation knows.
      */
     const spriteAtlasAsset = (source: IrExpression): CompileAsset => {
-        // The factory call first, as the entry compiler's
-        // `registerSpriteAtlasAsset` takes it: also where generation folded
+        // The factory call first: also where generation folded
         // the call to the data URL it returns (`foldBrowserGeneratedStrings`).
         const drawn = unview(source);
         const reference = executedModule(drawn);
@@ -3282,7 +3264,7 @@ function reachOnce(
      * producer generation runs and bakes (`pixelsAssetSource`), prepared
      * as its packaged path, or a run-time Uint8Array, which engine emission
      * spells (`pixels`); and its sampler and sRGB options generation
-     * knows, prepared as the entry compiler spells them.
+     * knows, prepared.
      */
     const pixelsTexture = (
         call: IrExpression,
@@ -3301,8 +3283,8 @@ function reachOnce(
                 ? executedModule(produced)
                 : undefined;
         // A baked producer's source and the size generation knows, which a
-        // particle system's atlas partitions by (the entry compiler's
-        // `pixelsTexture` record); run-time pixels carry none.
+        // particle system's atlas partitions by (the `pixelsTexture`
+        // record); run-time pixels carry none.
         let baked: { source: string; output: string } | undefined;
         if (produced.kind === "call" && reference) {
             const asset = assetRegistry.registerAsset(
@@ -3410,8 +3392,8 @@ function reachOnce(
             );
     };
     /**
-     * A composite's scalar a program reads or writes at `site`, where the
-     * entry compiler finds its accessor pair (`compositeScalarAccessors`):
+     * A composite's scalar a program reads or writes at `site`, where it has
+     * an accessor pair (`compositeScalarAccessors`):
      * recorded, its accessor spelled there; false for another member.
      */
     const compositeScalar = (
@@ -3464,7 +3446,7 @@ function reachOnce(
      * An SSAO input a geometry renderer task's attachment fills (a normal or
      * velocity input), checked as a colour slot; with `choice`, a choice
      * only run time makes between one and none (`checked ? normals :
-     * undefined`), as the entry compiler's `compileNormalInput` takes it.
+     * undefined`).
      */
     const ssaoGeometryInput = (
         value: IrExpression,
@@ -3551,8 +3533,8 @@ function reachOnce(
             }),
         );
     /**
-     * A render target's descriptor generation knows, as the entry compiler
-     * spells it (`renderTargetOptionsCpp` over the shared tables): fixed
+     * A render target's descriptor generation knows
+     * (`renderTargetOptionsCpp` over the shared tables): fixed
      * extents or the engine's surface, and a sample count of 1 or 4 generation knows, a colour format
      * named or the engine's own (`engine.format`), a depth format.
      */
@@ -3613,7 +3595,7 @@ function reachOnce(
                 (each) => each.name === "width" || each.name === "height",
             );
         // The engine itself sizes a target to its surface: no extents of
-        // its own, as the entry compiler's `renderTargetSize` reads it.
+        // its own.
         const surfaceSized =
             sized?.kind === "local" &&
             values.get(sized.local)?.kind === "engine";
@@ -3697,9 +3679,8 @@ function reachOnce(
         };
     };
     /**
-     * A post-process pass or composite of the pin's effect tables, as the
-     * entry compiler decides it (`decidePostProcessTask`,
-     * `decidePostProcessComposite`): recorded in reach order, its
+     * A post-process pass or composite of the pin's effect tables
+     * (`decidePostProcessTask`, `decidePostProcessComposite`): recorded in reach order, its
      * descriptor's textures, target and camera spelled at run time.
      */
     const postProcessCall = (name: string, call: IrExpression): Reached => {
@@ -3761,8 +3742,7 @@ function reachOnce(
         };
     };
     /**
-     * A screen-space effect task, as the entry compiler decides it
-     * (`decideScreenSpaceTask`): recorded in reach order, its textures,
+     * A screen-space effect task (`decideScreenSpaceTask`): recorded in reach order, its textures,
      * camera and light spelled at run time.
      */
     const screenSpaceCall = (name: string, call: IrExpression): Reached => {
@@ -3822,7 +3802,7 @@ function reachOnce(
         runTime: PbrRunTimeProps;
         plugins?: { readonly list: IrExpression; readonly held: string };
     } => {
-        // No props are the empty props, as the entry compiler reads them.
+        // No props are the empty props.
         const fields =
             props === undefined
                 ? new Map<string, IrExpression>()
@@ -4465,7 +4445,7 @@ function reachOnce(
      * (`PINNED_GEOMETRY_BLOCK_LOADER`, which owns its registry fallback), a
      * selection `createNodeMaterialBlockLoader` made, or a program function
      * that is a closed switch over pinned block modules
-     * (`closedSwitchBlockEmitters`), as the entry compiler reads it.
+     * (`closedSwitchBlockEmitters`).
      */
     const nodeBlockLoader = (
         loader: IrExpression,
@@ -4500,7 +4480,7 @@ function reachOnce(
     };
     /**
      * A node material's `textures`: an object literal's names, each a
-     * texture held as Texture2D storage, as the entry compiler admits them;
+     * texture held as Texture2D storage;
      * pixel buffers and render attachments refuse.
      */
     const nodeMaterialTextureNames = (textures: IrExpression): string[] => {
@@ -4932,7 +4912,7 @@ function reachOnce(
     /**
      * Whether the program attaches a thin-instance pool (`setThinInstances`):
      * a pool operation on a mesh only the run knows (one a runtime record
-     * selects) then names a mesh owning one, as the entry compiler takes it
+     * selects) then names a mesh owning one
      * (`recordThinInstanceColorMesh`).
      */
     let pools: boolean | undefined;
@@ -4955,7 +4935,7 @@ function reachOnce(
      * Whether a mesh is a local of a synchronous function, never
      * reassigned, an engine operation made, read in that function: the
      * read runs in the segment that made the mesh, before any frame
-     * draws it (the entry compiler's `creationInSegment`).
+     * draws it.
      */
     const madeInSegment = (mesh: IrExpression | undefined): boolean => {
         const read = mesh && unview(mesh);
@@ -5020,8 +5000,7 @@ function reachOnce(
         );
     };
     /**
-     * The local-cubemap family (`LOCAL_CUBEMAP`, the entry compiler's
-     * rules): static calls before registration, each plan packed at
+     * The local-cubemap family (`LOCAL_CUBEMAP`): static calls before registration, each plan packed at
      * generation into the packet a material record or a probe set holds,
      * loaded over the states its environments' loads hold
      * (`bbl::ir::held_environment`).
@@ -5177,8 +5156,7 @@ function reachOnce(
     };
     /**
      * A browser texture producer's texture (`bakeBrowserTextureCalls`),
-     * packaged and made as the entry compiler binds it
-     * (`bakedTextureCreation`).
+     * packaged and made (`bakedTextureCreation`).
      */
     const bakedTexture = (call: IrExpression): Reached => {
         const texture =
@@ -5214,7 +5192,7 @@ function reachOnce(
      * A baked Canvas2D readback (`bakeCanvasReadbackCalls`): its pixels
      * packaged, and the images its producer's directory held packaged at
      * their logical paths, which a retained style may name at run time
-     * (`registerUiImageAsset`), as the entry compiler packages them.
+     * (`registerUiImageAsset`).
      */
     const bakedPixels = (call: IrExpression): undefined => {
         const baked =
@@ -5235,8 +5213,7 @@ function reachOnce(
     /**
      * An application's thin-instance upload helper's call
      * (`foldThinInstanceUploads`): the pin's upload of the pool the mesh
-     * holds, as the entry compiler lowers the helper
-     * (`lowerThinInstanceUploadBody`).
+     * holds (`lowerThinInstanceUploadBody`).
      */
     const thinInstanceUpload = (
         call: IrExpression,
@@ -5411,11 +5388,10 @@ function reachOnce(
             );
         }
         // A scene mesh's clone, or a loaded one's, a mesh of its own
-        // (`EngineOperation.cloneOf`, the entry compiler's rule); a mesh
+        // (`EngineOperation.cloneOf`); a mesh
         // the program types as one where the reach knows none, a clone of
         // any thin-instance owner. Out of run order, one record for the
-        // site, a clone of any owner, as the entry compiler records a
-        // callback's.
+        // site, a clone of any owner, as a callback's.
         const clonedArgument =
             reached.cloneOf === undefined
                 ? undefined
@@ -5589,10 +5565,9 @@ function reachOnce(
             // An overlay is a scene of its own, drawing over its base.
             case "createOverlayScene":
                 return newScene();
-            // Its promise settles on an application realm's loop, as the
-            // entry compiler's; the snapshot it holds is not represented.
+            // Its promise settles on an application realm's loop; the snapshot it holds is not represented.
             // The snapshot the native timing state holds, which only an
-            // application realm's engine owns (the entry compiler's).
+            // application realm's engine owns.
             case "getRenderTaskGpuTimings":
                 if (!facts.realm)
                     refuse(
@@ -5652,7 +5627,7 @@ function reachOnce(
                 generated.add(call);
                 return undefined;
             // The loader's CPU tangent retention, before the first load in
-            // run order, as the entry compiler checks it.
+            // run order.
             case "enableGltfCpuTangents":
                 if (atRunTime || assetRegistry.gltfAlreadyLoaded())
                     refuse(call.node, GLTF_CPU_TANGENTS_ORDER_REFUSAL);
@@ -5664,8 +5639,7 @@ function reachOnce(
                     call.node,
                     () => {
                         // A document a producer built at generation, self-
-                        // contained as the entry compiler's
-                        // `compileGeneratedGltfLoad` requires.
+                        // contained.
                         if (isGeneratedGltfData(value)) {
                             const external = rawGltfExternalResource(
                                 url,
@@ -5681,8 +5655,7 @@ function reachOnce(
                         if (!isFetchedGltfData(value))
                             return registerGltfContainer(gltf, call.node, url);
                         // A packaged fetch's bytes: the file, parsed as raw
-                        // data with no base URL, as the entry compiler's
-                        // `fetchedGltfSource`.
+                        // data with no base URL.
                         const source = resolveBundledAsset(
                             url,
                             fileName,
@@ -5699,7 +5672,7 @@ function reachOnce(
                 );
                 prepared.set(value, assetPathCpp(asset.output));
                 // A load after the cameras' activation takes them
-                // (`gltfLoadCpp`), as the entry compiler's.
+                // (`gltfLoadCpp`).
                 if (features.has("loader:gltf-cameras"))
                     preparedCalls.set(call, (_engine, [engine]) =>
                         gltfLoadCpp(
@@ -5785,7 +5758,7 @@ function reachOnce(
                 };
             }
             // The material the task draws the mesh with, recorded on the
-            // mesh's profile as the entry compiler records a draw.
+            // mesh's profile as a draw.
             case "addMeshToTask": {
                 const mesh = args[1];
                 const override = argument(call, 2);
@@ -5854,8 +5827,7 @@ function reachOnce(
                         "createRenderTarget takes its descriptor.",
                     );
                 // An extent the run computes (`{ width: canvas.width * k }`):
-                // the whole call, its size's lanes read at run time, as the
-                // entry compiler's `compileRenderTargetDimension`.
+                // the whole call, its size's lanes read at run time.
                 const descriptor = renderTargetDescriptor(options, () => "0u");
                 if (!descriptor.runTimeSized)
                     prepared.set(options, descriptor.cpp);
@@ -6000,7 +5972,7 @@ function reachOnce(
             }
             // Its frame sources, records the run holds, read at run time into
             // the native views over their pixels (`SPRITE_ATLAS_FROM_FRAMES`);
-            // its sampling and sRGB generation knows, as the entry compiler's.
+            // its sampling and sRGB generation knows.
             case "createSpriteAtlasFromFrames": {
                 const options = argument(call, 2);
                 const known = (
@@ -6149,7 +6121,7 @@ function reachOnce(
             }
             // Its program from the WGSL and entry point generation knows of
             // each options literal it may be passed (`possibleObjectFields`),
-            // recorded as the entry compiler's (`COMPUTE_SHADER.program`);
+            // recorded by `COMPUTE_SHADER.program`;
             // the artifact the run's WGSL selects among them, its other
             // options read at run time.
             case "createComputeShader": {
@@ -6468,8 +6440,8 @@ function reachOnce(
                 return undefined;
             }
             // Its options records generation knows the names of (each
-            // literal it may be passed, `possibleObjectFields`), as the
-            // entry compiler's retained options (`COMPUTE_TEXTURE_OPTIONS`):
+            // literal it may be passed, `possibleObjectFields`), as retained
+            // options (`COMPUTE_TEXTURE_OPTIONS`):
             // each field read at run time, an undefined one left absent; an
             // access a string generation knows.
             case "createComputeStorageTexture": {
@@ -6635,8 +6607,8 @@ function reachOnce(
                 });
                 return undefined;
             }
-            // Its fields' names and types generation knows, laid out as the
-            // entry compiler's (`computeUniformLayoutCpp`).
+            // Its fields' names and types generation knows, laid out by
+            // `computeUniformLayoutCpp`.
             case "createComputeUniformLayout": {
                 const list = argument(call, 0);
                 const known = list && generationValue(list);
@@ -7718,8 +7690,8 @@ function reachOnce(
                 return undefined;
             }
             // The text family's static path: the font loaded and each
-            // default text data shaped at generation (the entry compiler's
-            // `loadTextFont`, `recordTextData`).
+            // default text data shaped at generation (`loadTextFont`,
+            // `recordTextData`).
             case "loadFont": {
                 const source = argument(call, 0);
                 const url = source && generationValue(source);
@@ -7764,7 +7736,7 @@ function reachOnce(
                 const color = argument(call, 3);
                 const known = color && generationValue(color);
                 // A colour the run computes (slider values) makes the text
-                // live, its colour read at run time, as the entry compiler's.
+                // live, its colour read at run time.
                 const liveColor = known === UNKNOWN_AT_GENERATION;
                 if (liveColor) layout.live = true;
                 else if (color && known !== undefined) {
@@ -7825,7 +7797,7 @@ function reachOnce(
                 return undefined;
             }
             // Before the engine's start, nothing (the start builds from the
-            // final records), as the entry compiler's; its operands run no
+            // final records); its operands run no
             // code, its options are booleans generation knows. After it,
             // or where it may run after it, the material's rows rebuilt
             // (`RUNTIME_REBUILD_MATERIAL`), its completion a promise or
@@ -7887,7 +7859,7 @@ function reachOnce(
                 return undefined;
             }
             // A text update or a weight write lays the text out at run time:
-            // every text data is live, as the entry compiler makes it.
+            // every text data is live.
             case "updateDefaultTextData":
             case "updateTextData":
             case "loadFontWeightOffset":
@@ -7899,8 +7871,7 @@ function reachOnce(
                     return `bbl::create_text_renderable(${at(0).cpp}, ${textRenderableOptionsCpp(argument(call, 1), operands[1])})`;
                 });
                 return undefined;
-            // The scene's text list is settled before the engine's start
-            // (the entry compiler's text admissions).
+            // The scene's text list is settled before the engine's start.
             case "addTextRenderableToScene":
                 if (started)
                     refuse(
@@ -8173,8 +8144,7 @@ function reachOnce(
                 return undefined;
             }
             // A mesh's thin-instance pool and its streams
-            // (`THIN_INSTANCE_OPERATIONS`), as the entry compiler records
-            // them; a pool attached out of run order (whether a frame draws
+            // (`THIN_INSTANCE_OPERATIONS`); a pool attached out of run order (whether a frame draws
             // the mesh without it is the run's) is not reached yet.
             case "setThinInstances":
             case "setThinInstanceColors":
@@ -8186,8 +8156,8 @@ function reachOnce(
             case "enableThinInstanceGpuCulling": {
                 const mesh = args[0];
                 // A mesh the reach does not know, in a program making no
-                // mesh of its own, is a loaded one: the entry compiler
-                // records no scene mesh profile of its pool either.
+                // mesh of its own, is a loaded one: no scene mesh profile of
+                // its pool is recorded.
                 if (
                     name === "setThinInstances" &&
                     mesh === undefined &&
@@ -8319,7 +8289,7 @@ function reachOnce(
                 return undefined;
             }
             // An ArcRotate camera's limits, each a number; a limit typed
-            // optional (the entry compiler's nullable arm) is not spelled.
+            // optional is not spelled.
             case "setCameraLimits": {
                 const [camera] = args;
                 if (
@@ -8369,8 +8339,7 @@ function reachOnce(
                     );
                 return undefined;
             // A clustered light container, its lights and its addition to a
-            // scene, in run order as the entry compiler records them
-            // (`CLUSTERED_LIGHTS`).
+            // scene, in run order (`CLUSTERED_LIGHTS`).
             case "createClusteredLightContainer":
                 return {
                     kind: "clustered-light-container",
@@ -8463,8 +8432,8 @@ function reachOnce(
                     }),
                 };
             }
-            // A glTF group's additive reference, resolved here as the
-            // entry compiler resolves it (`ANIMATION_ADDITIVE`).
+            // A glTF group's additive reference, resolved here
+            // (`ANIMATION_ADDITIVE`).
             case "setAnimationAdditive": {
                 if (args[0]?.kind === "property-animation-group")
                     return refuse(call.node, gltfAnimationGroupOnly(name));
@@ -8525,7 +8494,7 @@ function reachOnce(
                 return undefined;
             }
             // A mesh from its streams: the optional ones present decide its
-            // scene mesh profile, as the entry compiler records it; one the
+            // scene mesh profile; one the
             // run may leave undefined is the run's, its mesh selecting its
             // attribute features at run time (`runtimeStreamsMeshCpp`).
             case "createMeshFromData": {
@@ -8980,7 +8949,7 @@ function reachOnce(
                 return undefined;
             }
             // The pool's sampler: its descriptor generation knows, each
-            // member a GPUSamplerDescriptor's, as the entry compiler reads it.
+            // member a GPUSamplerDescriptor's.
             case "getOrCreateSampler": {
                 const descriptor = argument(call, 1);
                 if (!descriptor) return undefined;
@@ -9116,8 +9085,7 @@ function reachOnce(
                     },
                 };
             }
-            // A material's shadow caster: its composition recorded, as the
-            // entry compiler's `shadowCasterMaterialWrite` records it.
+            // A material's shadow caster: its composition recorded.
             case "setShadowCasterMaterial": {
                 const [material, caster] = args;
                 if (
@@ -9173,7 +9141,7 @@ function reachOnce(
                 );
                 const index = registerNodeMaterial(sceneManifest, material);
                 // The textures travel under the names the call keyed them
-                // by, the join the pin performs (the entry compiler's).
+                // by, the join the pin performs.
                 preparedCalls.set(call, (engine, [owner, , options]) =>
                     reached.spell(engine, [
                         owner?.cpp ??
@@ -9315,7 +9283,7 @@ function reachOnce(
                 return undefined;
             // A PBR material composes its parallax extension from what it
             // holds when drawn: a state write of the material the reach
-            // knows, else of every asset's (the entry compiler's rule).
+            // knows, else of every asset's.
             case "setPbrParallaxOcclusion":
                 sceneManifest.recordPbrStateWrite(
                     args[0]?.kind === "material" ? args[0].value : {},
@@ -9458,8 +9426,8 @@ function reachOnce(
                             );
                     }
                 }
-                // The entry compiler spells a literal colour the program
-                // retains with a reader: generation knows its channels too.
+                // A literal colour the program retains is spelled with a
+                // reader: generation knows its channels too.
                 retainedClearColor(
                     objectField(options, "clearValue"),
                     true,
@@ -9684,7 +9652,7 @@ function reachOnce(
                 }
                 // A URL the run selects among packaged files (`selectedUrls`),
                 // each packaged: the load the same on every path, over the
-                // run's URL (the entry compiler's `compileDynamicPackagedAsset`).
+                // run's URL.
                 // Else the packaged files a URL framed around what the run
                 // fills in may name (`patternUrls`).
                 const url = argument(call, 1);
@@ -9701,8 +9669,8 @@ function reachOnce(
                     call.node,
                 );
                 // In an application realm, a load an await takes decodes in
-                // a native job while the realm runs, as the entry compiler's
-                // does: the promise the await takes.
+                // a native job while the realm runs: the promise the await
+                // takes.
                 const realmLoad = facts.realm && awaitedCalls().has(call);
                 if (realmLoad) heldResults.set(call, "value");
                 const loadCpp = (engine: string, load: string) =>
@@ -10102,7 +10070,7 @@ function reachOnce(
                 };
             }
             // The physics debug viewer over its line material's variant,
-            // folded from its colour, as the entry compiler folds it.
+            // folded from its colour.
             case "createPhysicsViewer": {
                 if (facts.realm)
                     refuse(call.node, PHYSICS_DEBUG_EXTRACTION_REFUSAL);
@@ -10220,8 +10188,7 @@ function reachOnce(
                         atRunTime,
                     ),
                 );
-                // A pinned factory's program, as the entry compiler holds
-                // it: no scene-local variant for the mesh to record.
+                // A pinned factory's program: no scene-local variant for the mesh to record.
                 return {
                     kind: "material",
                     value: {
@@ -10412,8 +10379,7 @@ function reachOnce(
                 // A brdfUrl only the run knows (a worker's message's): one
                 // of the packaged files it may select (`selectedUrls`), else
                 // of those the module-relative asset helper names
-                // (`moduleRelativeAssetUrls`), looked up at run time, as the
-                // entry compiler's `compileDynamicPackagedAsset`.
+                // (`moduleRelativeAssetUrls`), looked up at run time.
                 const options = argument(call, 2);
                 const brdf = options && finalObjectField(options, "brdfUrl");
                 const brdfUrls =
@@ -10505,8 +10471,7 @@ function reachOnce(
                 // Out of run order, a light joins whichever scene the run
                 // gives it, as does, anywhere, a light (one its type names)
                 // the reach knows none of: the scene composes its dynamic
-                // light arms, as the entry compiler's light without an
-                // identity.
+                // light arms, as a light without an identity.
                 const added = argument(call, 1);
                 const lightTyped =
                     added !== undefined &&
@@ -10530,7 +10495,7 @@ function reachOnce(
                 return undefined;
             }
             // The velocity of a geometry task's views, which composition reads
-            // at registration (`GEOMETRY_VELOCITY`, the entry compiler's rules).
+            // at registration (`GEOMETRY_VELOCITY`).
             case "enableGeometryVelocity": {
                 const [task] = args;
                 if (task?.kind !== "geometry-task")
@@ -10580,7 +10545,7 @@ function reachOnce(
                 return undefined;
             }
             // A light leaves the scene's light topology; a node reaches the
-            // node transforms, as the entry compiler's removal does. A
+            // node transforms. A
             // mesh, whichever builder made it, records nothing: its type
             // says so (`outOfOrderReach`'s rule).
             case "removeFromScene": {
@@ -10673,8 +10638,7 @@ function reachOnce(
                 });
                 return { kind: "geometry-task", manifest: decided.manifest };
             }
-            // An SSAO task as the entry compiler decides it
-            // (`decideSsaoTask`): its depth a geometry task's, its normal a
+            // An SSAO task (`decideSsaoTask`): its depth a geometry task's, its normal a
             // geometry attachment the creation passes; its camera, textures
             // and engine spelled at run time.
             case "createSsaoTask": {
@@ -10953,8 +10917,7 @@ function reachOnce(
             }
             case "registerScene":
                 // A scene presenting into an additional surface registers
-                // through its default render task, as the entry compiler
-                // registers one (`compileSceneRegistration`).
+                // through its default render task.
                 if (args[0]?.kind === "scene" && args[0].surface) {
                     for (const feature of SURFACE_SCENE_REGISTRATION.features)
                         reachFeature(feature, call.node);
@@ -11194,8 +11157,8 @@ function reachOnce(
         !makesOtherTextures();
     /**
      * The stores run order does not walk that may run after the engine's
-     * start: outside a block the reach runs in place (`runsInPlace`), as
-     * the entry compiler's run-time callback.
+     * start: outside a block the reach runs in place (`runsInPlace`), as a
+     * run-time callback.
      */
     const pastFirstBuild = new Set<IrExpression>();
     const store = (
@@ -11208,8 +11171,7 @@ function reachOnce(
     ): void => {
         const node = site.node;
         // An SSAO record's setting (`writtenSsaoSetting`), or a task's
-        // normal input, as the entry compiler's `emitSsaoSettingAssignment`
-        // records it: a setting that selects programs makes composition
+        // normal input: a setting that selects programs makes composition
         // build each of its modes.
         const ssao = ssaoReachedRecord(owner);
         if (ssao) {
@@ -11316,7 +11278,7 @@ function reachOnce(
             return;
         }
         // A material's colour array, which emission spells: what the store
-        // changes of composition, as the entry compiler records it.
+        // changes of composition.
         if (owner?.kind === "material" && materialColorArray(name)) {
             recordMaterialColorArrayStore(sceneManifest, owner.value, name);
             return;
@@ -11481,7 +11443,7 @@ function reachOnce(
         // A PBR texture prop the pin binds at the next rebuildMaterial
         // (`rebuilt`), stored past the first build (`pastFirstBuild`), on the
         // material it names, else on every scene-code PBR material it can
-        // be, as the entry compiler admits it (`pbrTextureSlotTargetRefusal`).
+        // be (`pbrTextureSlotTargetRefusal`).
         if (
             slotProp?.setup === "rebuilt" &&
             (owner === undefined || owner.kind === "material") &&
@@ -11542,8 +11504,7 @@ function reachOnce(
             return;
         }
         // A scene-code PBR material's ORM or base-colour slot written before
-        // its first build, as the entry compiler admits it
-        // (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
+        // its first build (`PBR_TEXTURE_SLOT_PROPS`): the slot takes the texture whole,
         // whatever made it (`set_pbr_texture`); its presence composes nothing.
         if (
             owner?.kind === "material" &&
@@ -11686,7 +11647,7 @@ function reachOnce(
      * object the reach does not know: a store to a program object's own
      * property (a type no engine handle's) is not the engine's, and a record
      * field that composes nothing, on a material whose type view proves its
-     * family (`materialTypeFamily`, the entry compiler's), is one store at
+     * family (`materialTypeFamily`), is one store at
      * run time that records nothing; another refuses, as does a scene's
      * camera out of run order, which run order settles.
      */
@@ -11837,7 +11798,7 @@ function reachOnce(
     /**
      * A store to a node-particle system in run order: a scalar the bake
      * replays as a step (`recordParticleScalar`), or its texture
-     * (`recordParticleTexture`), each the entry compiler's record.
+     * (`recordParticleTexture`).
      */
     /** The stores on a native set's system, spelled at run time (`native-particle-scalar`). */
     const nativeParticleStores = new Set<IrExpression>();
@@ -12009,8 +11970,8 @@ function reachOnce(
             );
     };
     /**
-     * `material.inputs.name.texture = texture` or `.value = number` (the
-     * entry compiler's `compileNodeInputMutation`): a plain store; a
+     * `material.inputs.name.texture = texture` or `.value = number`: a plain
+     * store; a
      * texture's before scene registration and the engine's start, in run
      * order or where an in-place block stands (`runsInPlace`), which the
      * material's binding then holds, a scalar's wherever the run writes
@@ -12136,8 +12097,7 @@ function reachOnce(
                 )
             )
                 return;
-            // A material's diffuse slot, on one only the run knows, as the
-            // entry compiler takes it on a material it does not name.
+            // A material's diffuse slot, on one only the run knows.
             if (
                 name === "diffuseTexture" &&
                 engineHandleKind(object) === "material"
@@ -12393,7 +12353,7 @@ function reachOnce(
      * The imported roots `setParent` moved in run order, by asset and
      * container, or every one (`undefined` in the set) where it moved a
      * scene node only the run knows: a later write through one is stale
-     * (`SET_PARENT.staleRootRefusal`, the entry compiler's rule).
+     * (`SET_PARENT.staleRootRefusal`).
      */
     const reparentedRoots = new Map<
         CompileAsset | undefined,
@@ -12624,8 +12584,8 @@ function reachOnce(
             if (owner === "scene" && value.name === "defaultRenderTask")
                 for (const feature of DEFAULT_RENDER_TASK_READ.features)
                     reachFeature(feature, value.node);
-            // A text data's runs are a live one's, as the entry compiler
-            // makes every text data live where its runs are read.
+            // A text data's runs are a live one's: every text data is live
+            // where its runs are read.
             if (owner === "text-data" && value.name === "runs") {
                 promoteLiveTextData(textRecords);
                 reachFeature("text:layout", value.node);
@@ -13090,8 +13050,8 @@ function reachOnce(
             : undefined;
     /**
      * An element of a list a recursive visitor fills from a container's
-     * entities (`recursiveMeshFlattenFill`, the entry compiler's proof that
-     * every push is a mesh of the walk): a mesh of that container, where
+     * entities (`recursiveMeshFlattenFill`, the proof that every push is a
+     * mesh of the walk): a mesh of that container, where
      * the list is `Mesh[]`, read only as an element, its length, by a loop
      * over it or by the proven visit (`readsOnlyAllow`). A loop's element
      * is one of them, not every one (`wholeWalkElement`). Its walk is the
@@ -13138,7 +13098,7 @@ function reachOnce(
      * `<walk>(container)`, a proven flatten's call on one glTF container:
      * the list of the container's meshes. Where an element is every mesh in
      * turn (`whole`), packaging proves the walk visits each mesh once
-     * (`demandMeshWalk`, the entry compiler's `evaluateMeshWalks`).
+     * (`demandMeshWalk`, `evaluateMeshWalks`).
      */
     const flattenedMeshes = (
         value: IrExpression,
@@ -13455,8 +13415,7 @@ function reachOnce(
         if (!owners.includes(owner)) owners.push(owner);
         entitiesOwners.set(read.node, owners);
         // A proven recursive fill of an empty mesh list: the packaged
-        // preorder walk of each container it reads, as the entry compiler
-        // folds it (`assetRecursiveFlattenDeclaration`); emission fills
+        // preorder walk of each container it reads; emission fills
         // the list from the walk in the loop's place.
         if (fillOfEntities(read)) {
             if (!owner.asset)
@@ -14782,8 +14741,8 @@ function reachOnce(
      * A `for...of` left by no jump, walked once per element in run order,
      * the loop kept (`walkPaths`): one whose body gives a mesh a material
      * its element chooses (`choosesMaterialBy`), over values generation
-     * knows (`knownElements`, the entry compiler's per-element
-     * specialization), the loop's local at each; one whose body runs an
+     * knows (`knownElements`, a per-element specialization), the loop's
+     * local at each; one whose body runs an
      * engine operation that reaches no other way out of run order
      * (`needsRunOrder`) or chooses a mesh's material over values
      * generation does not know, its iterable run once, in order, over a tuple the
@@ -16248,7 +16207,7 @@ function reachOnce(
             return "whole";
         // A scene, a camera, a light, a shadow generator or a utility layer
         // a function out of run order makes (a game mode's), reached once
-        // at its site, as the entry compiler compiles each site once; a
+        // at its site; a
         // light it adds joins the scene's dynamic lights. Run order, where
         // it walks the site, records each one's identity.
         if (
@@ -16281,7 +16240,7 @@ function reachOnce(
      * the function the block is the body of (the parameter itself, or a
      * creation a case split selects by it, `splitCreationCases`): a
      * material each call names, which only the walk of that call knows
-     * (the entry compiler's call inlined). So does an engine call passing
+     * (the call inlined). So does an engine call passing
      * such a parameter where its reach reads the value generation knows (a
      * `color3` parameter `known`, `setPbrUnlit`'s tint).
      */
@@ -16373,7 +16332,7 @@ function reachOnce(
      * An engine operation out of run order (`outOfOrderReach`): one that
      * records nothing per call as in run order; a construction by a
      * factory with a runtime profile through the run-time consequences
-     * both pipelines share (`constructAtRunTime`), a mesh drawing through
+     * (`constructAtRunTime`), a mesh drawing through
      * its profile (`runtimeMeshes`); any other refuses.
      */
     const constructAt = (
@@ -17190,7 +17149,7 @@ function reachOnce(
     /** Whether the program calls `fn` at one site, and takes it as a value nowhere. */
     const calledOnce = (fn: IrFunction): boolean =>
         callers.get(fn)?.length === 1 && !referenced.has(fn);
-    // A realm program runs as the entry compiler's window application:
+    // A realm program runs as a window application:
     // its event loop and workers, the window its engine renders into, and
     // the RmlUi document that window hosts.
     if (facts.realm) {
@@ -17205,8 +17164,7 @@ function reachOnce(
     body(program.entry);
     // A worker module's message listeners on its global (`self`), each a
     // function literal: the worker's run once its parent posts, followed
-    // in order after the module's own code, as the entry compiler
-    // activates them.
+    // in order after the module's own code.
     for (const fn of program.functions)
         walkFunction(fn, (value) => {
             if (
@@ -17296,7 +17254,7 @@ function reachOnce(
         );
 
     // A created <style> element's text is its sheet, lowered at generation
-    // as the entry compiler lowers it (`UiStyleLowering`): the element held
+    // (`UiStyleLowering`): the element held
     // in a local from its creation, or in a field every store of which
     // creates one (`fieldElementTag`), which its text's stores name.
     const heldCreations = new Set<IrExpression>();
@@ -17349,8 +17307,7 @@ function reachOnce(
                         "A created <style> element held other than in a local from its creation is not reached yet.",
                     );
             }
-            // A known style attribute, lowered as the entry compiler lowers
-            // one (`lowerUiAttributeLiteral`).
+            // A known style attribute (`lowerUiAttributeLiteral`).
             if (
                 expression.kind === "call" &&
                 expression.callee.kind === "intrinsic" &&
@@ -17433,8 +17390,8 @@ function reachOnce(
                     });
                 return;
             }
-            // A known value of a style property the entry compiler audits
-            // at generation (`auditsUiStyleValue`), audited here too.
+            // A known value of a style property generation audits
+            // (`auditsUiStyleValue`).
             if (domViewOf(expression.target.object) === "style") {
                 const native = nativeUiStyleProperty(expression.target.name);
                 const known =
@@ -17456,8 +17413,7 @@ function reachOnce(
                 }
                 return;
             }
-            // An img's src: every source the store may select packaged, as
-            // the entry compiler's `emitUiImageSource` packages them; the
+            // An img's src: every source the store may select packaged; the
             // store sets the source the run selects. A store whose sources
             // generation cannot find is refused where it is spelled.
             const sources =
@@ -17523,8 +17479,7 @@ function reachOnce(
                 );
         });
     // A list literal holding lights, data the run may add them from: each
-    // light's slot its index in it, as the entry compiler's
-    // (`recordDataLightSlot`); one only an unread local holds is none.
+    // light's slot its index in it (`recordDataLightSlot`); one only an unread local holds is none.
     const readLocals = new Set<IrLocal>();
     const unreadHeld = new Set<IrExpression>();
     for (const fn of program.functions)
@@ -17565,7 +17520,7 @@ function reachOnce(
             });
         });
     // A node or element interface's `instanceof` tests a native DOM target
-    // (`domInstanceOfCpp`), as the entry compiler reaches it.
+    // (`domInstanceOfCpp`).
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
             const right =
@@ -17605,7 +17560,7 @@ function reachOnce(
     });
 
     /**
-     * The host page's markup (`hostUiCpp`, as the entry compiler lowers it)
+     * The host page's markup (`hostUiCpp`)
      * on its engine's document: a realm's is the window's, made before the
      * entry runs, under the ids it looks its primary canvas up by; the scene
      * engine's is made once the engine is created, which binds its surface
@@ -17795,8 +17750,7 @@ function reachOnce(
                 },
                 () => undefined,
             );
-    // An ungated realm program the entry compiler runs as a plain engine
-    // program (no operation of its own needs an application realm) would
+    // An ungated realm program run as a plain engine program (no operation of its own needs an application realm) would
     // capture the window's first frame, before its entry draws.
     if (facts.ungatedAwait && !operationRealm)
         refuse(
@@ -18111,7 +18065,7 @@ interface RuntimeShaderDefault {
 
 /**
  * A scene-local shader material's program from options generation knows
- * (`reachSceneShaderProgram`, the entry compiler's owner); the options
+ * (`reachSceneShaderProgram`); the options
  * the reach does not follow yet (samplers, external textures, storage
  * buffers, an explicit blend) refuse.
  */
@@ -18265,8 +18219,8 @@ function sceneShaderMaterial(
             return separator < 1 ? signature : signature.slice(0, separator);
         }),
     );
-    // Each sampler a name or a typed declaration, as the entry compiler
-    // reads them (`shaderSamplerSampleType`, `shaderSamplerViewDimension`).
+    // Each sampler a name or a typed declaration (`shaderSamplerSampleType`,
+    // `shaderSamplerViewDimension`).
     const samplerList = knownList(known.samplers ?? []);
     if (!samplerList)
         return fail("createShaderMaterial's samplers are a list.");
@@ -19177,7 +19131,7 @@ function reachedTaskDescriptor(
 
 /**
  * A pinned factory option of the shape its config declares, from the value
- * generation knows (the entry compiler's `compileOptionValue` rule).
+ * generation knows.
  */
 function knownOptionValue(
     value: IrExpression,
@@ -19753,8 +19707,8 @@ function createdPbrMaterialCpp(
 }
 
 /**
- * What `createEngine`'s options set of the native engine's creation: the
- * entry compiler's (`EngineCreationOptions`), and the names of the
+ * What `createEngine`'s options set of the native engine's creation
+ * (`EngineCreationOptions`), and the names of the
  * `requiredLimits` the run reads off the record the options hold, where
  * generation does not know them.
  */
@@ -20000,8 +19954,8 @@ function linesCpp(
 }
 
 /**
- * A line material's flags through the pin's defaults (the entry compiler's
- * `lineMaterialFlags`), its thin-instance pair checked; `options` is the
+ * A line material's flags through the pin's defaults, its thin-instance
+ * pair checked; `options` is the
  * call where it names none.
  */
 function lineMaterialKnownFlags(
@@ -20127,8 +20081,7 @@ function gridOptions(options: IrExpression): Record<string, unknown> {
 /** A prepared call's operand `index` as emission spells it; a call that passes none refuses. */
 /**
  * Whether a loader's URL is an object URL: `URL.createObjectURL(...)`, or a
- * local nothing reassigns it initializes (the entry compiler's
- * `objectUrlArgument`).
+ * local nothing reassigns it initializes (`objectUrlArgument`).
  */
 function objectUrlArgument(value: IrExpression | undefined): boolean {
     if (!value) return false;
@@ -20210,7 +20163,7 @@ function spelledOperand(
 /**
  * `createPhysicsAggregate`'s options, which emission spells at run time
  * (`physicsAggregateOptionsFromBag`): an object literal of the options
- * the entry compiler reads, its mass named.
+ * read, its mass named.
  */
 function checkPhysicsAggregateOptions(options: IrExpression): void {
     const object = unview(options);
@@ -20623,8 +20576,7 @@ function numberLanes(
  * The clone the pin's container of one entity holds,
  * `{ entities: [cloneTransformNode(node)] }` (a clone a run-time choice
  * places as a container): the native runtime holds it as the clone's asset
- * container (`bbl::cloned_asset_container`, the entry compiler's
- * `projectAssetContainer`). Undefined for another expression.
+ * container (`bbl::cloned_asset_container`). Undefined for another expression.
  */
 export function containerLiteralEntity(
     expression: IrExpression,
@@ -20710,7 +20662,7 @@ function animationDocument(
  * A pure-2D binding's options as generation knows them (`SPRITE2D_OPTIONS`),
  * over the pin's defaults; `runtimeOrigin` where a literal's `originPx`
  * is a pair the run computes, which the binding then takes at run time
- * (`particleSprite2DCpp`) as the entry compiler's `sprite2dOptions` does.
+ * (`particleSprite2DCpp`).
  */
 function sprite2dKnownOptions(options: IrExpression | undefined): {
     readonly options: ParticleSprite2DOptions;
@@ -21015,7 +20967,7 @@ function recordsNothingPerCall(operation: EngineOperation): boolean {
 
 /**
  * A descriptor's `GPUBlendState` generation knows: its color and alpha
- * components' literals (`blendStateOf`, the entry compiler's rule).
+ * components' literals (`blendStateOf`).
  */
 function knownBlendState(
     blend: GenerationValue,

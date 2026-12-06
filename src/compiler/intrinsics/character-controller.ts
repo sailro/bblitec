@@ -1,6 +1,6 @@
 /**
- * The pin's character controller (`bbl::character`, lowered from it) as
- * both pipelines spell it: its creation and capsule options, its vector
+ * The pin's character controller (`bbl::character`, lowered from it): its
+ * creation and capsule options, its vector
  * setters and getters, and its trigger-collision subscription.
  */
 export const CHARACTER_CONTROLLER = {

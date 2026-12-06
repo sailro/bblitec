@@ -21,7 +21,6 @@ interface MeshFeatureBits {
     MSH_HAS_SKELETON: number;
     MSH_VAT: number;
     MSH_HAS_MORPH_TARGETS: number;
-    MSH_HAS_VERTEX_COLOR: number;
     MSH_HAS_UV2: number;
     MSH_FLAT_NORMAL: number;
     MSH_HAS_THIN_INSTANCES: number;

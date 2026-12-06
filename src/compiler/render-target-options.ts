@@ -8,8 +8,7 @@ import type { OptionTable, TableOption } from "./table-options.js";
 import type { Feature } from "./types.js";
 
 /**
- * A render target's descriptor (`RenderTargetOptions`), as both pipelines
- * spell it: the options a call may name, their pinned tables, and the
+ * A render target's descriptor (`RenderTargetOptions`): the options a call may name, their pinned tables, and the
  * native initializer from their spellings.
  */
 
@@ -94,7 +93,7 @@ export interface RenderTargetOptionSpellings {
 }
 
 /** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
-/** A render-target texture's depth sampling (`withSampledDepthTexture`), in either pipeline. */
+/** A render-target texture's depth sampling (`withSampledDepthTexture`). */
 export const RENDER_TARGET_DEPTH_SAMPLING = {
     provider:
         "Render-target depth sampling requires withSampledDepthTexture or an absent provider.",

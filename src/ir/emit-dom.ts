@@ -141,8 +141,7 @@ export function domViewOf(
 
 /**
  * The backing dimension a canvas element's `name` is (`width`, `height`),
- * a retained UI canvas's, as the entry compiler reads and writes it
- * (`uiCanvasSizeCpp`); undefined for another element or property.
+ * a retained UI canvas's (`uiCanvasSizeCpp`); undefined for another element or property.
  */
 function canvasBackingAxis(
     object: EngineOperand,
@@ -161,8 +160,7 @@ function isCanvasElement(object: EngineOperand): boolean {
 }
 
 /**
- * An element's boolean states, as the entry compiler reads and stores
- * them: a form control's `checked` and `selected`, and the boolean
+ * An element's boolean states: a form control's `checked` and `selected`, and the boolean
  * attributes it reflects on any element (`hidden`), on a form control
  * (`disabled`) or on a details element (`open`); each with the tags it
  * requires (none for any element) and the refusal of another.
@@ -197,8 +195,7 @@ const ELEMENT_BOOLEANS: ReadonlyMap<
 ]);
 
 /**
- * An element's tag, as the entry compiler's `declaredUiTag` knows it: the
- * one it was created with (`createdTag`), or the one its declared HTML
+ * An element's tag: the one it was created with (`createdTag`), or the one its declared HTML
  * interface names (`elementInterfaceTag`) when every present member of
  * its type names the same one.
  */
@@ -208,8 +205,7 @@ function declaredTag(object: EngineOperand): string | undefined {
 }
 
 /**
- * The tags an element may be, as the entry compiler's `declaresUiTags`
- * reads them: the one it was created with, or the one each present member
+ * The tags an element may be: the one it was created with, or the one each present member
  * of its declared type names; undefined where one names none.
  */
 function declaredTags(object: EngineOperand): ReadonlySet<string> | undefined {
@@ -343,7 +339,7 @@ export function uiElementRead(
     if (name === "canvas" && isCanvas2DContext(object))
         return { cpp: object.cpp, handle: "ui-element" };
     // A form control's state or a reflected boolean attribute
-    // (`ELEMENT_BOOLEANS`), as the entry compiler reads it.
+    // (`ELEMENT_BOOLEANS`).
     const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
     if (flag) {
         const tag = declaredTag(object);
@@ -368,8 +364,7 @@ export function uiElementRead(
         name === "value" &&
         declaresTags(object, UI_FORM_VALUE_TAGS)
     ) {
-        // A created file input's value the entry compiler does not read as
-        // a form value.
+        // A created file input's value is not read as a form value.
         if (createdFileInput(object))
             refuseDom(node, "A file input's value is not spelled yet.");
         return {
@@ -397,7 +392,7 @@ export function uiElementRead(
             cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
             primitive: "string",
         };
-    // A layout extent, as the entry compiler reads it: a canvas's client
+    // A layout extent: a canvas's client
     // box its window element's.
     const extent = view === "element" ? UI_LAYOUT_EXTENTS.get(name) : undefined;
     if (extent)
@@ -412,7 +407,7 @@ export function uiElementRead(
                     : uiLayoutExtentCpp(engine, object.cpp, extent),
             primitive: "number",
         };
-    // A canvas's tabIndex is its own, as the entry compiler reads it.
+    // A canvas's tabIndex is its own.
     if (view === "element" && name === "tabIndex")
         return {
             cpp:
@@ -453,8 +448,8 @@ export function uiElementRead(
             cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; if (!found.has_value()) return bbl::ir::Value(); return bbl::ir::Value(*found); }()`,
         };
     }
-    // A reflected string attribute, its content attribute's value, as the
-    // entry compiler reads it; an IDL attribute's own getter is not.
+    // A reflected string attribute, its content attribute's value; an IDL
+    // attribute's own getter is not.
     const reflected =
         view === "element" ? UI_REFLECTED_ATTRIBUTES.get(name) : undefined;
     if (reflected?.readable && !UI_IDL_ATTRIBUTES.has(name)) {
@@ -590,7 +585,7 @@ function chosenLoweringCpp(
 
 /**
  * A store to a retained UI element's property, as a statement, through
- * the entry compiler's UI operations (`ui-operations.ts`): its text, or a
+ * the UI operations (`ui-operations.ts`): its text, or a
  * string attribute it reflects (checked at run time against the elements
  * declaring it, whose tag the IR does not know). False for another
  * handle's store.
@@ -642,8 +637,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         )};`;
     const view = viewOf(object);
     const written = unview(value.expression);
-    // `cssText` is the element's style attribute (the entry compiler's
-    // `compileUiStyleString`).
+    // `cssText` is the element's style attribute.
     if (view === "style" && name === "cssText")
         return store.lowered
             ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("style"), chosenLoweringCpp(store.lowered, text))};`
@@ -708,7 +702,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     )
         };`;
     }
-    // A download anchor, as the entry compiler stores it: its object URL
+    // A download anchor: its object URL
     // (`URL.createObjectURL`'s) and its file name.
     if (
         name === "href" &&
@@ -718,7 +712,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::ir::object_url_handle(${text()})`)};`;
     if (name === "download" && declaresTags(object, ["a", "area"]))
         return `${uiSetDownloadNameCpp(engine, object.cpp, text())};`;
-    // A created input's type a known one, as the entry compiler stores it:
+    // A created input's type a known one:
     // "file" a file input (`createdFileInput`), whose accept is a known
     // list (`validateFileAccept`); a retained control's its attribute.
     if (name === "type" && createdTag(object) === "input") {
@@ -744,20 +738,20 @@ export function uiElementWrite(store: UiElementStore): string | false {
                   );
         return `${uiSetFileAcceptCpp(engine, object.cpp, stringLiteral(validateFileAccept({ fail: (_node, message) => refused(message) }, accept, node)))};`;
     }
-    // A link's href: its navigation installed, then its attribute, as the
-    // entry compiler stores it (the reach read the location at run time).
+    // A link's href: its navigation installed, then its attribute (the
+    // reach read the location at run time).
     if (
         name === "href" &&
         (store.pageLink || declaresTags(object, ["a", "area"]))
     )
         return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
-    // A form control's value, as the entry compiler stores it.
+    // A form control's value.
     if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {
         if (createdFileInput(object))
             refused("A file input's value is not spelled yet.");
         return `${uiSetFormValueCpp(engine, object.cpp, text())};`;
     }
-    // A tabIndex, as the entry compiler stores it: a canvas keeps its own.
+    // A tabIndex: a canvas keeps its own.
     if (view === "element" && name === "tabIndex") {
         const canvas = declaredTag(object) === "canvas";
         const refusal = uiTabIndexStoreRefusal(
@@ -776,8 +770,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
             ? `static_cast<void>(${order});`
             : `${uiSetTabIndexCpp(engine, object.cpp, order)};`;
     }
-    // An img's src, its sources packaged: the source the run selects, as
-    // the entry compiler's `emitUiImageSource` sets it.
+    // An img's src, its sources packaged: the source the run selects.
     if (name === "src" && declaresTags(object, ["img"]))
         return store.imageSource
             ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), store.imageSource.literal === undefined ? text() : stringLiteral(store.imageSource.literal))};`
@@ -795,8 +788,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
         ].join(" ");
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     // An IDL attribute with a setter of its own (a script's or a video's
-    // src) where the element may declare it, as the entry compiler's
-    // `uiIdlAttribute` finds it; another element's is its attribute.
+    // src) where the element may declare it (`uiIdlAttribute`); another
+    // element's is its attribute.
     const declared = declaredTags(object);
     const idl = UI_IDL_ATTRIBUTES.get(name)?.some(
         (attribute) =>
@@ -805,9 +798,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
             declared === undefined ||
             [...declared].some((tag) => attribute.tags!.includes(tag)),
     );
-    // A link's navigation and an input's type are the entry compiler's,
-    // by what it knows of the element; another element's type (a button's)
-    // is its attribute.
+    // A link's navigation and an input's type lower by what is known of
+    // the element; another element's type (a button's) is its attribute.
     if (
         !reflected ||
         idl ||
@@ -845,7 +837,7 @@ export interface UiStyleWriteInput {
     /** The value's C++, held as a string; refuses another. */
     readonly text: () => string;
     readonly important: boolean;
-    /** Whether generation audited its known value as the entry compiler does (the reach's). */
+    /** Whether generation audited its known value (the reach's). */
     readonly audited: boolean;
     readonly refused: (message: string) => never;
 }
@@ -871,7 +863,7 @@ export function uiElementDelete(
 export function uiStyleSurfaceRefusal(css: string): string | undefined {
     if (isCustomStyleProperty(css)) return undefined;
     if (DEGRADED_UI_STYLE_PROPERTIES.has(css))
-        return `The style property ${css}, which the entry compiler accepts degraded, is not spelled yet.`;
+        return `The style property ${css}, which the retained UI accepts degraded, is not spelled yet.`;
     if (
         !INERT_UI_STYLE_PROPERTIES.has(css) &&
         !PROJECTED_UI_STYLE_PROPERTIES.has(css)
@@ -881,12 +873,10 @@ export function uiStyleSurfaceRefusal(css: string): string | undefined {
 }
 
 /**
- * A style write, as statements, as the entry compiler
- * writes it (`ui-style-properties.ts`): a property of the reviewed
+ * A style write, as statements (`ui-style-properties.ts`): a property of the reviewed
  * surface, its value rewritten into RmlUi's grammar when the projection
  * rewrites a known one, a shorthand's omitted longhands reset first. What
- * the entry compiler audits or packages at generation, or records as
- * degraded, refuses.
+ * generation audits or packages, or records as degraded, refuses.
  */
 export function uiStyleWrite(input: UiStyleWriteInput): string {
     const {
@@ -916,7 +906,7 @@ export function uiStyleWrite(input: UiStyleWriteInput): string {
         !input.audited
     )
         refused(
-            `A known value of the style property ${css}, which the entry compiler audits at generation, is not spelled yet.`,
+            `A known value of the style property ${css}, which generation audits, is not spelled yet.`,
         );
     const style = (cpp: string): string =>
         uiSetStylePropertyCpp(

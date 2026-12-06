@@ -6,4 +6,4 @@ export interface UniformBufferIntrinsicContext
     extends
         IntrinsicCallContext,
         RetainedOptionsContext,
-        Pick<LoweringServices, "allocateTemporaryCppName" | "compileNumber"> {}
+        Pick<LoweringServices, "allocateTemporaryCppName"> {}

@@ -1,6 +1,5 @@
 /**
- * A shader stage's builder call run at generation, as the entry compiler's
- * `compileShaderSource` runs it: a module-scope function the program calls
+ * A shader stage's builder call run at generation: a module-scope function the program calls
  * for a `createShaderMaterial` source, run closed
  * (`executeApplicationFunction`) over the arguments generation knows
  * (`shaderSourceValue`), and one taking a number only the run knows run
@@ -101,7 +100,7 @@ export function closedRunContext(
 /**
  * A call of a module-scope function of the program, its parameters plain
  * identifiers and no more arguments than them: a builder a closed run
- * evaluates whole (the entry compiler's `runGenerationCall`).
+ * evaluates whole.
  */
 function closedBuilder(value: IrExpression):
     | {

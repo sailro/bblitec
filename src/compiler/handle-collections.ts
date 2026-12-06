@@ -1,5 +1,5 @@
 // Handle collections carry engine identity, generation-known members and asset traversal contracts.
-import { writable } from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import ts from "typescript";
 import { resolveFunctionDeclaration } from "./user-functions.js";
 import { isLibraryStatic } from "./symbols.js";

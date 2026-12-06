@@ -1,7 +1,6 @@
 /**
  * The engine API's operations as the native runtime spells them: one owner
- * per native call, shared by the entry compiler's intrinsics
- * (`src/compiler/intrinsics/*`) and the IR pipeline's engine emission
+ * per native call, which the IR pipeline's engine emission spells
  * (`src/ir/emit-engine.ts`). An operation states the native call over its
  * arguments' spellings, each argument's native form, and what generation
  * knows of it (whether the runtime completes it before returning, which
@@ -618,7 +617,7 @@ function orthographicBoundsFromBag(bounds: SpelledField): string {
 }
 
 /**
- * `setParent(child, parent)` as both pipelines spell it: a transform node
+ * `setParent(child, parent)`: a transform node
  * under another or none, a mesh under a mesh, a transform node or none (no
  * parent the handle's null state), an imported root under a transform
  * node; a scene node only the run knows the kind of, under a transform
@@ -814,7 +813,7 @@ function vec3PathFromField(path: SpelledField, what: string): string {
 }
 
 /**
- * `createSurface(engine, canvas)` as both pipelines spell it: a surface
+ * `createSurface(engine, canvas)`: a surface
  * presenting into a canvas element of the page, beside the engine's own.
  */
 const ADDITIONAL_SURFACE = {
@@ -830,7 +829,7 @@ const ADDITIONAL_SURFACE = {
 
 /**
  * The pinned Vec3 math (src/math: add-vec3.ts, vec3-ref.ts and the rest)
- * as both pipelines spell it over `bbl::Vec3d` operands `a`, `b`, `v`: each
+ * over `bbl::Vec3d` operands `a`, `b`, `v`: each
  * result's lanes, or its number, in the pin's own arithmetic.
  */
 const VEC3_MATH = {
@@ -874,7 +873,7 @@ const VEC3_MATH = {
 } as const;
 
 /**
- * `physicsRaycast(world, from, to, query?)` as both pipelines spell it: the
+ * `physicsRaycast(world, from, to, query?)`: the
  * generated query over its two points and its filter (every membership and
  * every collision group, triggers missed, where the query names none).
  */
@@ -905,7 +904,7 @@ const PHYSICS_RAYCAST = {
         `bbl::upstream::physics_raycast(${world}, ${from}, ${to}, ${filter})`,
 } as const;
 
-/** A physics body's linear or angular velocity as both pipelines read it: the generated getter's `bbl::Vec3d`. */
+/** A physics body's linear or angular velocity: the generated getter's `bbl::Vec3d`. */
 function physicsBodyVelocityCpp(
     which: "linear" | "angular",
     world: string,
@@ -943,7 +942,7 @@ function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
     };
 }
 
-/** The physics shape queries both pipelines reach (`PHYSICS_SHAPE_QUERY`). */
+/** The physics shape queries (`PHYSICS_SHAPE_QUERY`). */
 type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
 
 /**
@@ -1082,8 +1081,7 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
 /**
- * `child.parent = node` on a mesh or a transform node, as both pipelines
- * spell it: `IParentable.parent`, the link alone. Upstream the write
+ * `child.parent = node` on a mesh or a transform node: `IParentable.parent`, the link alone. Upstream the write
  * leaves `children` alone (the traversal list is pushed separately) and
  * the world composes through the link lazily. A mesh takes a mesh, a
  * transform node, a light (whose world its record composes live) or null;
@@ -1276,7 +1274,7 @@ export const GPU_PICKING = {
 } as const;
 
 /**
- * `normalizeVec3TupleOrUp(x, y, z, epsilon?)` as both pipelines spell it:
+ * `normalizeVec3TupleOrUp(x, y, z, epsilon?)`:
  * the pinned body's triple, as the fresh tuple a scene holds.
  */
 const NORMALIZE_VEC3 = {
@@ -1287,7 +1285,7 @@ const NORMALIZE_VEC3 = {
 
 /**
  * A scene-authored skeleton (src/skeleton/create-skeleton.ts,
- * update-skeleton-bone-matrices.ts) as both pipelines spell it: its joint
+ * update-skeleton-bone-matrices.ts): its joint
  * and weight streams and its bone palette, snapshotted at each call (the
  * pin uploads at exactly those calls), its attachment to a scene mesh.
  */
@@ -1323,7 +1321,7 @@ export const SPLAT_DATA_UPDATE = {
 
 /**
  * `enableRenderTaskTransmission(task, engine, options)` in the pin's raw
- * mode, as both pipelines spell it: `applyTransmissionOptions` stores each
+ * mode: `applyTransmissionOptions` stores each
  * given option on the task (an omitted one `std::nullopt`) and the grab's
  * reads stay live. The linear arm retargets the task to an offscreen HDR
  * target with a trailing tone-map pass, which is not lowered. A target not
@@ -1862,7 +1860,7 @@ const GROUND_HEIGHT_MAP_OPTIONS: EngineOptions<
 const CYLINDER_OPTIONS: EngineOptions<
     [string, string, string, string, string, string]
 > = {
-    // In the order the entry compiler compiles them: the shorthand first.
+    // The shorthand first.
     names: [
         "diameter",
         "height",
@@ -2105,7 +2103,7 @@ const ANIMATION_MANAGER_UPDATE = {
 /**
  * `createAnimationManager`'s options spelled at run time: its engine, fixed
  * step and update callback; with an update callback and no engine, the
- * manager runs on the program's (the entry compiler's presentation host).
+ * manager runs on the program's.
  */
 function animationManagerFromBag(bag: SpelledField, engine: string): string {
     const names =
@@ -2270,7 +2268,7 @@ const SCENE_REGISTRATION = {
         `bbl::rebuild_scene_renderables(${scene})`,
 } as const;
 
-/** `disposeEngine(engine)`, as both pipelines spell it. */
+/** `disposeEngine(engine)`. */
 const ENGINE_DISPOSAL = {
     feature: "engine:dispose",
     cpp: (engine: string): string => `bbl::dispose_engine(${engine})`,
@@ -2563,8 +2561,8 @@ function attachControlCpp(
 }
 
 /**
- * The geospatial camera family as both pipelines spell it
- * (src/camera/geospatial-camera.ts, geospatial-camera-controls.ts).
+ * The geospatial camera family (src/camera/geospatial-camera.ts,
+ * geospatial-camera-controls.ts).
  */
 const GEOSPATIAL_CAMERA = {
     feature: "camera:geospatial",
@@ -3671,7 +3669,7 @@ function physicsNodeCpp(node: string, sceneNode = false): string {
         : `bbl::upstream::physics_node(${node})`;
 }
 
-/** Why `addPhysicsShapeChildFromParent` refuses a node, both pipelines' words. */
+/** Why `addPhysicsShapeChildFromParent` refuses a node. */
 export const PHYSICS_CHILD_PLACEMENT_REFUSAL =
     "Physics child placement requires a mesh or transform node.";
 
@@ -3951,8 +3949,7 @@ export const SURFACE_SCENE_REGISTRATION = {
 
 /**
  * `scene.defaultRenderTask`: the scene's default render task, built first
- * (`defaultRenderTaskFunction`) as the entry compiler builds it before it
- * reads one; no task (an invalid handle) where the scene has none.
+ * (`defaultRenderTaskFunction`) before one is read; no task (an invalid handle) where the scene has none.
  */
 export const DEFAULT_RENDER_TASK_READ = {
     features: DEFAULT_RENDER_TASK_FEATURES,
@@ -3971,7 +3968,7 @@ function gpuTaskTimingStateCpp(engine: string): string {
     return `bbl::pal::gpu_task_timing_state(${engine})`;
 }
 
-/** `ProceduralSkyOptions`' numbers beside its `sunDirection`, as both pipelines fill them. */
+/** `ProceduralSkyOptions`' numbers beside its `sunDirection`. */
 const PROCEDURAL_SKY_SCALARS = [
     "luminance",
     "turbidity",
@@ -4043,7 +4040,7 @@ function renderTaskGpuTimingSupportedCpp(state: string): string {
     return `bbl::is_render_task_gpu_timing_supported(${state})`;
 }
 
-/** A render task's targets (`task.config.rt`, `.rst`), the native struct both pipelines read. */
+/** A render task's targets (`task.config.rt`, `.rst`), a native struct. */
 export function renderTaskTargetsCpp(engine: string, task: string): string {
     return `bbl::render_task_targets(${engine}, ${task})`;
 }
@@ -4406,7 +4403,7 @@ function csgOutput(
     };
 }
 
-/** Why `setEngineSize` of an engine no realm owns refuses, in both pipelines. */
+/** Why `setEngineSize` of an engine no realm owns refuses. */
 export const ENGINE_SIZE_REFUSAL =
     "Explicit engine size currently requires a realm-owned canvas.";
 
@@ -4422,7 +4419,7 @@ function detachFunctionCpp(native: string): string {
 }
 
 /**
- * `attachConfigurableFreeControl`'s options, in either pipeline: each key
+ * `attachConfigurableFreeControl`'s options: each key
  * list a vector of key codes, the multiplier a double, a missing one the
  * native default (`std::nullopt`).
  */
@@ -4685,7 +4682,7 @@ export function conditionalTestCpp(test: SpelledField): string {
  * An options bag's spellings by name, `resolve` reading a plain literal:
  * where a conditional spread decides some (`SpelledField.arms`), each arm
  * resolved and an option they spell apart selected by the spread's test
- * (`selectConditionalOptions`, the entry compiler's rule); `fixed`
+ * (`selectConditionalOptions`); `fixed`
  * options decide generated artifacts and refuse to differ.
  */
 function resolvedBagOptions(
@@ -4722,8 +4719,7 @@ const FRAME_GRAPH_CONTEXT_UPDATE = {
 /**
  * A task's gate store over the native value it takes: `executionEnabled`,
  * the Task's optional gate (absent runs it), or a render task's `enabled`,
- * the app's own gate beside it (absent reads as on). Both pipelines spell
- * it here.
+ * the app's own gate beside it (absent reads as on).
  */
 export function taskGateStoreCpp(
     engine: string,
@@ -4736,7 +4732,7 @@ export function taskGateStoreCpp(
 
 /**
  * `setLightIntensity(light, value)` / `setLightDiffuseColor(light, rgb)`:
- * the light record's setter; both pipelines spell it here.
+ * the light record's setter.
  */
 function lightParameterSetCpp(
     engine: string,
@@ -4766,8 +4762,8 @@ function lightParameterSet(color: boolean): EngineOperation {
 
 /**
  * `buildFrameGraphTask(graph, task)`: one task already in a live graph
- * recorded again, of the kinds its native record lowers; both pipelines
- * spell and refuse it here.
+ * recorded again, of the kinds its native record lowers; spelled and
+ * refused here.
  */
 export const FRAME_GRAPH_TASK_BUILD: {
     readonly feature: Feature;
@@ -4929,7 +4925,7 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
 
 /**
  * A three-lane value, `{ x, y, z }` or `[x, y, z]`, as a `bbl::Vec3d`
- * (the entry compiler's `compileVec3`, at double precision); refused where
+ * (at double precision); refused where
  * its lanes are not numbers spelled here.
  */
 function vec3dFromField(value: SpelledField, what: string): string {
@@ -4951,7 +4947,7 @@ function vec3dFromField(value: SpelledField, what: string): string {
  * An editing widget's options as its native factory takes them after the
  * engine and the layer (`editGizmoCpp`): the axis, then each optional
  * member (`gizmoOptionCpp`); the members only a pointer drag installs
- * refuse by name, as the entry compiler's do.
+ * refuse by name.
  */
 function editGizmoArgumentsFromBag(
     shape: EditGizmoShape,
@@ -5242,8 +5238,8 @@ export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
 
 /**
  * The Lite audio engine a realm program opens, a source over a node it
- * built, and the engine's unlock, as the entry compiler spells them
- * (`realmAudioEngineCpp`, `soundSourceCpp`, `audioEngineUnlockCpp`): an
+ * built, and the engine's unlock (`realmAudioEngineCpp`, `soundSourceCpp`,
+ * `audioEngineUnlockCpp`): an
  * engine opened on the program's audio session, each promise boxed. Their
  * options are not spelled yet.
  */
@@ -5629,7 +5625,7 @@ export const RUNTIME_REBUILD_MATERIAL = {
 /**
  * `createTextLayer`'s options (`bbl::TextLayerOptions`), each member stored
  * in source order (`TEXT_LAYER_SCALARS`), a position's lanes each read
- * once in source order, then stored whole, as the entry compiler's.
+ * once in source order, then stored whole.
  */
 export function textLayerOptionsCpp(options: SpelledField): string {
     const statements: string[] = [];
@@ -5754,8 +5750,8 @@ function textRunRefCpp(boxed: string): string {
 
 /**
  * A `GlyphRun` value: a run held, or `{ ...run, member: value }` copying
- * one with members replaced (`defaultColor`, `pixelsPerFontUnit`), as the
- * entry compiler's `textRunValue`; a run's glyphs come from the pinned
+ * one with members replaced (`defaultColor`, `pixelsPerFontUnit`); a run's
+ * glyphs come from the pinned
  * layout of a run held.
  */
 function textRunValueCpp(value: SpelledField): string {
@@ -5789,7 +5785,7 @@ function textRunValueCpp(value: SpelledField): string {
 
 /**
  * `updateTextData`'s update (`bbl::TextDataUpdate`), member by member in
- * source order, as the entry compiler's; which members an operation reads
+ * source order; which members an operation reads
  * is the lowered `updateTextData`'s own switch.
  */
 function textDataUpdateCpp(update: SpelledField): string {
@@ -5861,7 +5857,7 @@ export function retainedRenderTextureCpp(
 /**
  * `addTask` / `addTaskAtStart` on a scene: the scene's default render task
  * built first (`defaultRenderTaskFunction`, defined once), then the task
- * added live, as the entry compiler adds it to a scene.
+ * added live.
  */
 function sceneTaskAdd(atStart: boolean): EngineOperation {
     return {
@@ -5948,7 +5944,7 @@ function optionalPhysicsPointCpp(point: SpelledField): string {
 
 /**
  * The `ParallaxOcclusionProps` members after `heightTexture`, the native
- * field each lands in and its kind, as both pipelines read them.
+ * field each lands in and its kind.
  */
 const PARALLAX_OCCLUSION_PROPS = [
     ["heightScale", "height_scale", "number"],
@@ -5985,7 +5981,7 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
     );
 }
 
-/** `createBankedFreeCamera`, its up vector the pin's default where omitted. Both pipelines spell it. */
+/** `createBankedFreeCamera`, its up vector the pin's default where omitted. */
 function bankedFreeCameraCpp(
     engine: string,
     position: string,
@@ -5995,17 +5991,17 @@ function bankedFreeCameraCpp(
     return `bbl::create_banked_free_camera(${engine}, ${position}, ${target}, ${up ?? "bbl::Vec3d{0.0, 1.0, 0.0}"})`;
 }
 
-/** `createQuatFromLookDirectionRH`'s four lanes. Both pipelines spell it. */
+/** `createQuatFromLookDirectionRH`'s four lanes. */
 function lookDirectionQuatCpp(forward: string, up: string): string {
     return `bbl::upstream::quat_from_look_direction_rh(${forward}, ${up})`;
 }
 
-/** `disposeSurface`. Both pipelines spell it. */
+/** `disposeSurface`. */
 function surfaceDisposalCpp(surface: string): string {
     return `bbl::dispose_surface(${surface})`;
 }
 
-/** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. Both pipelines spell it. */
+/** A shader material's texture slot by its sampler's name, a CSM receiver's (`csm`) or another's. */
 function shaderTextureSlotByNameCpp(
     engine: string,
     material: string,
@@ -6015,7 +6011,7 @@ function shaderTextureSlotByNameCpp(
     return `bbl::shader_texture_slot_by_name(${engine}, ${material}, ${name}, ${csm})`;
 }
 
-/** A shader material's storage buffer bound at its slot, or by its name (`byName`). Both pipelines spell it. */
+/** A shader material's storage buffer bound at its slot, or by its name (`byName`). */
 function shaderStorageBufferCpp(
     engine: string,
     material: string,
@@ -6026,7 +6022,7 @@ function shaderStorageBufferCpp(
     return `bbl::set_shader_storage_buffer${byName ? "_by_name" : ""}(${engine}, ${material}, ${slot}, ${buffer})`;
 }
 
-/** `onCsmReceiverUpdate`: the receiver packer's subscription, its native disposer. Both pipelines spell it. */
+/** `onCsmReceiverUpdate`: the receiver packer's subscription, its native disposer. */
 function csmReceiverUpdateCpp(
     engine: string,
     generator: string,
@@ -6035,17 +6031,17 @@ function csmReceiverUpdateCpp(
     return `bbl::on_csm_receiver_update(${engine}, ${generator}, ${callback})`;
 }
 
-/** `disposeUtilityLayer`. Both pipelines spell it. */
+/** `disposeUtilityLayer`. */
 function utilityLayerDisposalCpp(engine: string, layer: string): string {
     return `bbl::dispose_utility_layer(${engine}, ${layer})`;
 }
 
-/** The meshes the pin's container walk finds under scene nodes (`getContainerMeshes({ entities })`), as both pipelines spell it. */
+/** The meshes the pin's container walk finds under scene nodes (`getContainerMeshes({ entities })`). */
 function nodeContainerMeshesCpp(engine: string, nodes: string): string {
     return `bbl::container_meshes(${engine}, ${nodes})`;
 }
 
-/** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds, as both pipelines spell it. */
+/** `getPhysicsBodyInstanceCount`: how many native bodies a (thin-instanced) body holds. */
 function physicsBodyInstanceCountCpp(body: string): string {
     return `bbl::upstream::get_physics_body_instance_count(${body})`;
 }
@@ -6086,8 +6082,7 @@ export const PHYSICS_PRIVATE = {
  * Havok's native body calls a program makes through a world's `_hknp`:
  * each its native function, the shapes of its arguments after the body
  * (a number list, or a transform's position and rotation lists) and of
- * its `[status, value]` result where it returns one. Both pipelines spell
- * them.
+ * its `[status, value]` result where it returns one.
  */
 const HAVOK_NATIVE_CALLS: Readonly<
     Record<
@@ -6336,8 +6331,7 @@ const PHYSICS_MASS_PROPERTIES = {
 
 /**
  * A physics shape's collision filter masks, by the pin's setter: the mask
- * the pin hands the back end as a uint32 (ToUint32), as both pipelines
- * spell it.
+ * the pin hands the back end as a uint32 (ToUint32).
  */
 const PHYSICS_SHAPE_FILTER_MASKS = {
     setPhysicsShapeFilterMembershipMask:
@@ -6494,7 +6488,7 @@ function physicsInfoValueCpp(
 /**
  * `setEnvironmentRotation` and a visible textured environment skybox:
  * native rotates no such skybox, so each refuses where the other came
- * first in run order. Both pipelines read these.
+ * first in run order.
  */
 export const ENVIRONMENT_ROTATION = {
     texturedSkyboxRefusal:
@@ -6518,7 +6512,7 @@ const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
 /**
  * A shadow generator's deformable-bounds registration, a flag its caster
  * fit reads where it fills a caster's bounds (the pin's bounds provider):
- * its feature and its native call, for both pipelines.
+ * its feature and its native call.
  */
 const DEFORMABLE_SHADOW_BOUNDS = {
     enableMorphTargetShadows: {
@@ -6742,7 +6736,7 @@ export const ENGINE_OPERATIONS = operations({
         result: "bounding-box-gizmo",
         synchronous: true,
     },
-    /** Its node a transform node, as the entry compiler's `compileBoundingBoxAttach` requires. */
+    /** Its node a transform node. */
     attachBoundingBoxGizmoToNode: {
         ordered: true,
         features: [],
@@ -7120,7 +7114,7 @@ export const ENGINE_OPERATIONS = operations({
     ),
     shapeProximity: physicsShapeQueryRow("shapeProximity"),
     shapeCast: physicsShapeQueryRow("shapeCast"),
-    /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is the entry compiler's alone. */
+    /** Its result the pin's record (`bbl::ir::physics_raycast_value`); a query bag is not spelled. */
     physicsRaycast: {
         features: [],
         parameters: [
@@ -9604,8 +9598,8 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * `getContainerMeshes(container)` of a loaded container: its asset's
-     * mesh collection, which the loader filled in the walk's order (the
-     * entry compiler's `assetMeshCollection`), as the program's array.
+     * mesh collection, which the loader filled in the walk's order, as the
+     * program's array.
      */
     /**
      * `getContainerMeshes({ entities })` (`foldNodeContainerMeshes`): a
@@ -9971,8 +9965,7 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * src/scene/transform-node.ts's deep clone of a scene node, whichever
      * node it is at run time (a mesh, a transform node, an imported root):
-     * `clone_scene_node` routes it as the pin's `"_gpu" in src` arm does,
-     * as the entry compiler spells a node it holds at run time.
+     * `clone_scene_node` routes it as the pin's `"_gpu" in src` arm does.
      */
     cloneTransformNode: {
         features: ["mesh:clone", "scene:node-transforms"],
@@ -9985,8 +9978,7 @@ export const ENGINE_OPERATIONS = operations({
     },
     /**
      * src/mesh/hierarchy-instance-pool.ts's pool over a cloned imported
-     * root's hierarchy (the entry compiler's
-     * `compileCreateHierarchyInstancePool`): the clone's container, which
+     * root's hierarchy: the clone's container, which
      * native checks at run time; the engine reach proves the clone. The pin
      * links the hierarchy before it snapshots mesh worlds; native loading
      * flattened it, and the scene core owns the matrix helpers.
@@ -10760,8 +10752,8 @@ export const ENGINE_OPERATIONS = operations({
      * `controller.onTriggerCollisionObservable.add(handler)`: the handler
      * takes each `CharacterCollisionEvent` (`PHYSICS_EVENT_INFO`). No
      * export names it: the engine stage rewrites the call to this
-     * operation (`characterTriggerSubscriptions`), as the entry compiler
-     * recognizes it; the remover it returns is not reached.
+     * operation (`characterTriggerSubscriptions`); the remover it returns is
+     * not reached.
      */
     characterControllerTriggerCollision: {
         features: [],
@@ -10787,14 +10779,14 @@ export const ENGINE_OPERATIONS = operations({
      * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
      * `spriteRendererUpdate` runs before it reads its layers. No export
      * names it: the engine stage rewrites the push to this operation
-     * (`spriteRendererHookPushes`), as the entry compiler recognizes it.
+     * (`spriteRendererHookPushes`).
      */
     /**
      * A bounded browser texture producer's texture
      * (`browserTextureFunctionShape`): no export names it; the IR rewrites
      * each producer call to one call per texture it returns
-     * (`bakeBrowserTextureCalls`), which the engine reach spells as the
-     * entry compiler binds it (`bakedTextureCreation`).
+     * (`bakeBrowserTextureCalls`), which the engine reach spells
+     * (`bakedTextureCreation`).
      */
     bakedBrowserTexture: {
         features: [],
@@ -10816,8 +10808,8 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * An application's thin-instance matrix upload helper's call: no export
      * names it; the IR rewrites each call of the helper
-     * (`foldThinInstanceUploads`), which the engine reach spells as the
-     * entry compiler lowers it (`lowerThinInstanceUploadBody`).
+     * (`foldThinInstanceUploads`), which the engine reach spells
+     * (`lowerThinInstanceUploadBody`).
      */
     uploadThinInstanceMatrices: {
         features: THIN_INSTANCE_UPDATES.features,
@@ -11341,7 +11333,7 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * Re-uploads the material's UBO; the engine reach refuses it where a
      * material field holds an array the program may change, which the pin
-     * re-reads there (the entry compiler re-writes those fields first).
+     * re-reads there.
      */
     markMaterialUboDirty: {
         features: ["material:ubo-dirty"],
@@ -11384,7 +11376,7 @@ export const ENGINE_OPERATIONS = operations({
     /**
      * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`
      * (`foldCsmReceiverTextures`): the generator's receiver depth array at
-     * the sampler's slot, as the entry compiler sets it.
+     * the sampler's slot.
      */
     "setShaderTexture(getCsmReceiverTexture)": {
         features: ["material:shader"],
@@ -11494,7 +11486,7 @@ export const ENGINE_OPERATIONS = operations({
      * A bounded video producer's video, the frame generation baked
      * (`BAKED_VIDEO.createCpp`), prepared by the engine reach. No export
      * names it: the engine stage rewrites the producer to it
-     * (`foldVideoProducers`), as the entry compiler bakes the producer.
+     * (`foldVideoProducers`).
      */
     createBakedVideo: {
         features: [EXTERNAL_TEXTURE.feature],
@@ -12383,7 +12375,7 @@ function operations<
 /**
  * `updateMeshPositions(engine, mesh, values, vertexOffset?, vertexCount?,
  * sourceVertexOffset?)` and the other attributes' updates: the pin's range
- * write (`update_mesh_<attribute>`), as both pipelines spell it.
+ * write (`update_mesh_<attribute>`).
  */
 const MESH_ATTRIBUTE_UPDATES = {
     operations: [
@@ -12724,7 +12716,7 @@ export const BONE_CONTROL = {
         `bbl::bake_skeleton(${engine}, ${skeleton})`,
 } as const;
 
-/** `setPbrLightmap`'s refusals, in either pipeline. */
+/** `setPbrLightmap`'s refusals. */
 export const PBR_LIGHTMAP_REFUSALS = {
     texture:
         "A reached lightmap is a `loadTexture2D` image: the " +
@@ -12881,7 +12873,7 @@ export const SHADER_UNIFORM_WRITE_LANES = {
 /**
  * A uniform setter (`SHADER_UNIFORM_WRITE_LANES`): by the uniform's name,
  * which the native runtime resolves (where the program and the name are
- * known, both pipelines write its slot directly, `shaderUniformSlot`).
+ * known, its slot is written directly, `shaderUniformSlot`).
  */
 function shaderUniformWrite(): EngineOperation {
     return {

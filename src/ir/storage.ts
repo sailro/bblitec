@@ -5383,7 +5383,7 @@ function nativeHandleKind(
     const engine = engineHandleKind(type);
     if (engine || !type.symbol) return engine;
     // A program declaring a bounded video producer holds the videos
-    // generation bakes (`programBakesVideos`), as the entry compiler does.
+    // generation bakes (`programBakesVideos`).
     if (
         bakedVideos &&
         libraryName(type.symbol) === "HTMLVideoElement" &&

@@ -1,10 +1,5 @@
-import type { ValueBase, ValueFields, ValueKind } from "../types.js";
+import type { ValueBase, ValueKind } from "../types.js";
 import type { ValuePayloads } from "./payloads.js";
-import {
-    generationPayloadFields,
-    type GenerationPayloadKey,
-} from "./payloads.js";
-import { valueMetadataFields } from "./metadata.js";
 
 type PayloadKey = {
     [K in keyof ValuePayloads]: keyof ValuePayloads[K];
@@ -16,8 +11,8 @@ type PayloadValue<K extends keyof ValuePayloads> = {
 
 /**
  * The value kind determines which compile-time payload it may carry. A value
- * is compiler state a declined probe must restore, so its fields are written
- * in place only through `writable()`.
+ * is compiler state: its fields are written in place only through
+ * `writable()`.
  */
 export type Value<K extends ValueKind = ValueKind> = Readonly<
     | PayloadValue<Extract<K, keyof ValuePayloads>>
@@ -25,43 +20,6 @@ export type Value<K extends ValueKind = ValueKind> = Readonly<
               Record<PayloadKey, never>
           >)
 >;
-
-const payloadFields = new Map<ValueKind, ReadonlySet<string>>(
-    Object.entries({ ...valueMetadataFields, ...generationPayloadFields }).map(
-        ([kind, fields]) => [kind as ValueKind, new Set<string>(fields)],
-    ),
-);
-const allPayloadFields = new Set(
-    [...payloadFields.values()].flatMap((fields) => [...fields]),
-);
-
-/** Reclassify transported metadata without carrying fields from another kind. */
-export function valueForKind<K extends ValueKind>(
-    kind: K,
-    fields: ValueFields & Pick<Value, GenerationPayloadKey>,
-): Value<K> {
-    const allowed = payloadFields.get(kind);
-    const metadata = Object.fromEntries(
-        Object.entries(fields).filter(
-            ([key]) =>
-                key !== "kind" &&
-                (!allPayloadFields.has(key) || allowed?.has(key)),
-        ),
-    );
-    // The field registry validates this dynamic projection; cpp and kind are explicit.
-    return { ...metadata, cpp: fields.cpp, kind } as Value<K>;
-}
-
-/** Restore transported facts after materializing a native data leaf. */
-export function withNativeMetadata(
-    value: Value,
-    source: Value | undefined,
-): Value {
-    return valueForKind(value.kind, {
-        ...nativeDataMetadata(source),
-        ...value,
-    });
-}
 
 /** The shader variants a material may draw, when generation knows them. */
 export function shaderVariantsOf(value: Value): readonly string[] | undefined {
@@ -112,25 +70,6 @@ export function jsonAbsenceCpp(
 /** The native test that an optional expression holds a value. */
 export function optionalPresentCpp(cpp: string): string {
     return `${cpp}.has_value()`;
-}
-
-/** Native data views retain shared metadata, without generation-only payloads. */
-export function nativeDataMetadata(value: Value | undefined): ValueFields {
-    if (!value) return { cpp: "" };
-    const {
-        kind,
-        abruptCompletion,
-        coroutineResult,
-        promiseResult,
-        promiseType,
-        textFont,
-        csgSolid,
-        csg2Solid,
-        executedUrl,
-        animationGroupMask,
-        ...metadata
-    } = value;
-    return metadata;
 }
 
 /** Whether a material value is a PBR material's: a scene creation or a loaded asset's. */

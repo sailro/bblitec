@@ -1,5 +1,5 @@
 /**
- * `MutationObserver` as both pipelines lower it: a callback called without
+ * `MutationObserver`: a callback called without
  * mutation records, `observe(element, options)` of attribute changes
  * (optionally over the subtree, filtered by name), and `disconnect()`, over
  * the Window realm's `bbl::pal::MutationObserver`.

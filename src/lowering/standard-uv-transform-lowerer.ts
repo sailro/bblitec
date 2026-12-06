@@ -82,7 +82,7 @@ export const TEXTURE_UV_PROPERTIES: Readonly<
     invertY: { record: "uv_invert_y", value: "boolean" },
 };
 
-/** Why a store of a `TEXTURE_UV_PROPERTIES` property refuses, in either pipeline. */
+/** Why a store of a `TEXTURE_UV_PROPERTIES` property refuses. */
 export const TEXTURE_UV_REFUSALS = {
     storage: (property: string): string =>
         `Reached '${property}' writes land on a ` +

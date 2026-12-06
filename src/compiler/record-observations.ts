@@ -8,18 +8,8 @@ import {
     type ObservedWrite,
     type ProgramObservations,
 } from "./program-observations.js";
-import {
-    determinedTypeArguments,
-    mentionsTypeParameter,
-} from "./type-arguments.js";
-import { bindingReferences } from "./binding-references.js";
 import { OPEN_HOLDER_FLAGS } from "./written-holders.js";
-import { declaredSymbol } from "./symbols.js";
-import {
-    outermostWrapper,
-    variableKind,
-    isGeneratorFunction,
-} from "./syntax.js";
+import { isGeneratorFunction } from "./syntax.js";
 
 /** What a record-observation question reads: the program and the code its calls run. */
 interface RecordObservationContext {
@@ -116,8 +106,8 @@ function buildsFreshObject(write: ObservedWrite): boolean {
 }
 
 /**
- * @unjournaled {@link recordFieldIsWritten}'s answers by record type and
- * question: pure functions of the checked program, kept across replays.
+ * {@link recordFieldIsWritten}'s answers by record type and
+ * question: pure functions of the checked program.
  */
 const writtenFields = new WeakMap<ts.Type, Map<string, boolean>>();
 
@@ -213,86 +203,6 @@ function fieldWriteFound(
             (write) => write.property === property && relevant(write),
         ) !== undefined
     );
-}
-
-/**
- * What a function's type parameter stands for over the program: the type
- * each call binds it to (`determinedTypeArguments`), where every reference
- * to the function calls it, and a binding to a type parameter of the
- * calling function stands for what that one does. Undefined where the
- * parameter is no named function's, a reference hands the function on, or
- * a binding is a type that mentions a type parameter.
- */
-function typeParameterBindings(
-    context: RecordObservationContext,
-    parameter: ts.Type,
-    active: ReadonlySet<ts.Symbol> = new Set(),
-): readonly ts.Type[] | undefined {
-    const symbol = parameter.symbol;
-    if (!symbol || active.has(symbol)) return undefined;
-    let bound = typeParameterAnswers.get(symbol);
-    if (bound === undefined) {
-        bound =
-            boundTypeArguments(
-                context,
-                parameter,
-                new Set([...active, symbol]),
-            ) ?? null;
-        // An answer that leaned on an enclosing parameter being resolved
-        // is that resolution's alone.
-        if (active.size === 0) typeParameterAnswers.set(symbol, bound);
-    }
-    return bound ?? undefined;
-}
-
-/** @unjournaled {@link typeParameterBindings} by type parameter: pure functions of the checked program. */
-const typeParameterAnswers = new WeakMap<
-    ts.Symbol,
-    readonly ts.Type[] | null
->();
-
-/** {@link typeParameterBindings}, computed. */
-function boundTypeArguments(
-    context: RecordObservationContext,
-    parameter: ts.Type,
-    active: ReadonlySet<ts.Symbol>,
-): readonly ts.Type[] | undefined {
-    const { program, checker } = context;
-    const declaration = parameter.symbol.declarations?.find(
-        ts.isTypeParameterDeclaration,
-    );
-    const owner = declaration?.parent;
-    const name =
-        owner && ts.isFunctionDeclaration(owner)
-            ? owner.name
-            : owner &&
-                (ts.isArrowFunction(owner) || ts.isFunctionExpression(owner)) &&
-                ts.isVariableDeclaration(owner.parent) &&
-                owner.parent.initializer === owner &&
-                variableKind(owner.parent) === "const" &&
-                ts.isIdentifier(owner.parent.name)
-              ? owner.parent.name
-              : undefined;
-    const binding = name && declaredSymbol(checker, name);
-    if (!owner || !binding || !ts.isFunctionLike(owner)) return undefined;
-    const types: ts.Type[] = [];
-    for (const site of bindingReferences(program, checker, binding)) {
-        const reference = outermostWrapper(site);
-        const call = reference.parent;
-        if (!ts.isCallExpression(call) || call.expression !== reference)
-            return undefined;
-        const type = determinedTypeArguments(checker, call, owner).get(
-            parameter.symbol,
-        );
-        if (!type) return undefined;
-        if ((type.flags & ts.TypeFlags.TypeParameter) !== 0) {
-            const outer = typeParameterBindings(context, type, active);
-            if (!outer) return undefined;
-            types.push(...outer);
-        } else if (mentionsTypeParameter(checker, type)) return undefined;
-        else types.push(type);
-    }
-    return types;
 }
 
 /**

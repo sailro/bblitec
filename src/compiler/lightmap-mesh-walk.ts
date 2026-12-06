@@ -1,8 +1,7 @@
 /**
  * A lightmap walk over `scene.meshes` folded at generation: its mesh-name
  * filter as the closed predicate a document's meshes are matched against
- * (`SceneMeshNamePredicate`), for a `setPbrLightmap` on a loaded material,
- * in either pipeline.
+ * (`SceneMeshNamePredicate`), for a `setPbrLightmap` on a loaded material.
  */
 import ts from "typescript";
 import { enclosingLoopControl } from "./loop-control.js";

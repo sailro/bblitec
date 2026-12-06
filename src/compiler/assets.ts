@@ -1,4 +1,3 @@
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 // Asset registration: from a scene URL to a packaged local file.
 //
@@ -31,8 +30,8 @@ import { stringLiteral } from "../cpp-literals.js";
 
 /**
  * What registering an asset reads of its compilation: its records, its
- * resolved options and its refusal. The entry compiler's lowering services
- * provide it, and so does the IR pipeline's engine reach.
+ * resolved options and its refusal, which the IR pipeline's engine reach
+ * provides.
  */
 export interface AssetRecordContext extends Pick<
     LoweringServices,
@@ -43,9 +42,7 @@ export interface AssetRecordContext extends Pick<
 
 /** An asset registration that also reads the source naming it. */
 export interface AssetRegistryContext
-    extends
-        AssetRecordContext,
-        Pick<LoweringServices, "symbols" | "unwrap" | "compileStringLiteral"> {}
+    extends AssetRecordContext, Pick<LoweringServices, "symbols" | "unwrap"> {}
 
 /** A packaged asset's path beside the executable, from its output name. */
 export function assetPathCpp(output: string): string {
@@ -142,7 +139,7 @@ const SPLAT_CONTAINER_ROWS: readonly SplatContainer[] = [
 export const SPLAT_CONTAINERS: ReadonlyMap<
     CompileAsset["kind"],
     SplatContainer
-> = new EmissionMap(SPLAT_CONTAINER_ROWS.map((row) => [row.kind, row]));
+> = new Map(SPLAT_CONTAINER_ROWS.map((row) => [row.kind, row]));
 
 /**
  * The row one pinned loader's own name selects.
@@ -167,8 +164,10 @@ export function splatContainerByLoader(
  * extension and be missed by all, which is why the set is the container
  * table plus the plain rows rather than a second hand-kept list.
  */
-export const SPLAT_ASSET_KINDS: ReadonlySet<CompileAsset["kind"]> =
-    new EmissionSet(["splat", ...SPLAT_CONTAINERS.keys()]);
+export const SPLAT_ASSET_KINDS: ReadonlySet<CompileAsset["kind"]> = new Set([
+    "splat",
+    ...SPLAT_CONTAINERS.keys(),
+]);
 
 export function registerAsset(
     context: AssetRecordContext,

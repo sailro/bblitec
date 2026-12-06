@@ -1,6 +1,6 @@
 /**
  * A Canvas2D readback a closed producer's canvas answers
- * (`canvasReadbackProducer`), as the entry compiler bakes it: the producer
+ * (`canvasReadbackProducer`): the producer
  * runs in Chromium at generation (`bakeCanvasReadback`), and the readback
  * stands in the program as the pixels it read, a `bakedCanvasPixels` call
  * the engine reach spells over their packaged bytes. What the bake drew

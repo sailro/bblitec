@@ -3,7 +3,6 @@ import {
     jsToUint32Call,
 } from "../../lowering/pinned-operators.js";
 import { float32Literal } from "../../cpp-literals.js";
-import { EmissionMap } from "../emission-transaction.js";
 import { TYPED_ARRAY_CLASSES } from "../../typed-array-classes.js";
 import type { TypedArrayKind } from "./model.js";
 
@@ -88,19 +87,18 @@ const TYPED_ARRAYS: Readonly<Record<TypedArrayKind, TypedArrayRecord>> = {
     },
 };
 
-export const TYPED_ARRAY_KINDS: ReadonlyMap<string, TypedArrayKind> =
-    new EmissionMap(
-        (
-            Object.entries(TYPED_ARRAY_CLASSES) as [
-                TypedArrayKind,
-                (typeof TYPED_ARRAY_CLASSES)[TypedArrayKind],
-            ][]
-        ).map(([kind, type]) => [type.name, kind]),
-    );
+export const TYPED_ARRAY_KINDS: ReadonlyMap<string, TypedArrayKind> = new Map(
+    (
+        Object.entries(TYPED_ARRAY_CLASSES) as [
+            TypedArrayKind,
+            (typeof TYPED_ARRAY_CLASSES)[TypedArrayKind],
+        ][]
+    ).map(([kind, type]) => [type.name, kind]),
+);
 
 /** BigInt64Array and BigUint64Array, by constructor name. */
 export const BIGINT_ARRAY_KINDS: ReadonlyMap<string, "i64array" | "u64array"> =
-    new EmissionMap([
+    new Map([
         ["BigInt64Array", "i64array"],
         ["BigUint64Array", "u64array"],
     ]);
@@ -128,18 +126,10 @@ export function typedArrayClassBytesPerElement(
 export const BUFFER_VIEW_KINDS: ReadonlyMap<
     string,
     "arraybuffer" | "dataview"
-> = new EmissionMap([
+> = new Map([
     ["ArrayBuffer", "arraybuffer"],
     ["DataView", "dataview"],
 ]);
-
-export function typedArrayStem(kind: TypedArrayKind): string {
-    return TYPED_ARRAYS[kind].stem;
-}
-
-export function typedArrayCppType(kind: TypedArrayKind): string {
-    return TYPED_ARRAYS[kind].cppType;
-}
 
 /** What a constant table of the kind stores for each element. */
 export function typedArrayElement(

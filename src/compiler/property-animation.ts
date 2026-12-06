@@ -1,4 +1,3 @@
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import { tableEntryOr, type TableOption } from "./table-options.js";
 
 const trackInterpolation: TableOption = {
@@ -54,7 +53,7 @@ interface PropertyAnimationLane {
 export const propertyAnimationLanes: ReadonlyMap<
     string,
     PropertyAnimationLane
-> = new EmissionMap([
+> = new Map([
     [
         "position",
         {
@@ -200,9 +199,8 @@ export function resolvePropertyAnimationPath(
 
 /**
  * A property animation's document (a clip's name, tracks and keys, a
- * group's options) as a pipeline reads it: the entry compiler from the
- * source's literals (`sourceAnimationDocument`), the IR from what
- * generation knows. Numbers and booleans are spelled; strings are known.
+ * group's options) as the IR reads it from what generation knows. Numbers
+ * and booleans are spelled; strings are known.
  */
 export interface AnimationDocument {
     /** Refuses at the document's site. */
@@ -223,7 +221,7 @@ export interface AnimationDocument {
     knownString(refusal: string): string;
 }
 
-/** A property animation clip as both pipelines lower it (`propertyAnimationClip`). */
+/** A property animation clip as it lowers (`propertyAnimationClip`). */
 export interface PropertyAnimationClip {
     readonly cpp: string;
     readonly frameRate: string;
@@ -324,7 +322,7 @@ export function propertyAnimationClip(
             .map((track) => track.field("frameRate"))
             .filter((value) => value !== undefined)
             .map((value) => value.number("double"));
-        const distinct = [...new EmissionSet(trackFrameRates)];
+        const distinct = [...new Set(trackFrameRates)];
         if (distinct.length > 1) {
             tracksDocument.fail(
                 "Property animation tracks require one shared frame rate when clip options omit frameRate.",
@@ -332,7 +330,7 @@ export function propertyAnimationClip(
         }
         frameRate = distinct[0] ?? "60.0";
     }
-    const targets = new EmissionSet<PropertyAnimationTargetKind>();
+    const targets = new Set<PropertyAnimationTargetKind>();
     const paths: string[] = [];
     // Each track's last key time, of which the clip's duration is the
     // greatest (`createPropertyAnimationClip`, its Float32Array inputs).

@@ -1,10 +1,8 @@
 /**
- * The retained UI's style rules (`bblite/pal_ui.hpp`), for both
- * compilers: the CSS properties the projection renders, treats as inert
+ * The retained UI's style rules (`bblite/pal_ui.hpp`): the CSS properties the projection renders, treats as inert
  * hints or accepts degraded; the values it rewrites into RmlUi's grammar at
  * generation; the longhands a shorthand resets; and the native style
- * writes. The entry compiler's projection adds its generation-time audits
- * and asset packaging around them.
+ * writes.
  */
 import { UI_BORDER_IMAGE_LONGHANDS } from "../ui-border-image.js";
 import { UI_BORDER_LINE_PROPERTIES, uiBorderLine } from "../ui-borders.js";

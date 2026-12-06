@@ -1,10 +1,4 @@
-import { assetRootMutationStates } from "./types.js";
-import {
-    emissionArray,
-    EmissionMap,
-    journaled,
-    writable,
-} from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import ts from "typescript";
 import {
     documentAssetSource,
@@ -24,16 +18,15 @@ import {
     readFilePrefix,
     urlFilePath,
 } from "../asset-source.js";
-import { SET_PARENT } from "../engine-operations.js";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
-import type { CompileAsset, Feature, Value } from "./types.js";
+import type { CompileAsset, Feature } from "./types.js";
 import type { LoweringServices } from "./lowering-services.js";
 
 /**
- * What the asset registry reads of its compilation: the entry compiler's
- * lowering services, or the IR pipeline's engine reach.
+ * What the asset registry reads of its compilation, the IR pipeline's
+ * engine reach.
  */
 export interface AssetRegistryOwnerContext
     extends
@@ -66,7 +59,7 @@ interface ContentImage {
 }
 
 /**
- * @unjournaled The KTX2 images each packaged source holds, with the local
+ * The KTX2 images each packaged source holds, with the local
  * file's modification time and size they were read at: pure functions of
  * those bytes, kept across compiles.
  */
@@ -117,14 +110,13 @@ function contentImages(
 export class AssetRegistry {
     constructor(private readonly context: AssetRegistryOwnerContext) {}
 
-    public readonly assetDecoders = new EmissionMap<
+    public readonly assetDecoders = new Map<
         "configuration",
         AssetDecoderConfiguration
     >();
-    public readonly decoderBootstrapDepths: number[] = emissionArray([]);
+    public readonly decoderBootstrapDepths: number[] = [];
     /** The source-keyed record for the most recent `loadGltf` call. */
-    @journaled private accessor lastGltfContainerAsset:
-        CompileAsset | undefined;
+    private lastGltfContainerAsset: CompileAsset | undefined;
 
     public setAssetDecoderConfiguration(
         configuration: AssetDecoderConfiguration,
@@ -193,7 +185,7 @@ export class AssetRegistry {
     }
 
     /** A loader selects a packaged image by the bytes behind an object URL. */
-    @journaled private accessor contentImages = false;
+    private contentImages = false;
 
     /**
      * `loadKtx2Texture2D` of an object URL: the bytes the program holds
@@ -226,33 +218,6 @@ export class AssetRegistry {
                 );
                 if (decoders) writable(registered).assetDecoders = decoders;
             }
-        }
-    }
-
-    /**
-     * Records that `setParent` transferred this imported root's hierarchy.
-     * The token follows aliases of this handle, rather than the source-keyed
-     * asset record shared by repeated loads.
-     */
-    public markAssetRootReparented(root: Value, node: ts.Node): void {
-        if (!root.assetRootState) {
-            this.context.fail(
-                node,
-                "An imported root is missing its compile-time handle identity.",
-            );
-        }
-        for (const state of assetRootMutationStates(root))
-            writable(state).reparented = true;
-    }
-
-    /**
-     * The current root setters address the asset's outer transform. After
-     * `setParent`, the hierarchy follows the new TransformNode instead, so a
-     * later write through the old root handle would mutate stale state.
-     */
-    public assertAssetRootWritable(root: Value, node: ts.Node): void {
-        if (assetRootMutationStates(root).some((state) => state.reparented)) {
-            this.context.fail(node, SET_PARENT.staleRootRefusal);
         }
     }
 

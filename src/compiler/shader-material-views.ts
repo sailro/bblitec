@@ -26,17 +26,10 @@ import type { Value } from "./types.js";
 export interface ShaderMaterialView {
     /** The source material as the view read it. */
     readonly source: Value;
-    /** The declaration of the binding naming the source, when nothing rebinds it. */
-    readonly sourceName?: ts.Identifier;
     /** Each program the view may draw, by variant name, to the source variant it derives from. */
     readonly programs: ReadonlyMap<string, string>;
     /** The programs the view was declared with, before any definition. */
     readonly declared: ReadonlyMap<string, string>;
     /** The programs each definition statement left the view with. */
     readonly defined: ReadonlyMap<ts.Statement, ReadonlyMap<string, string>>;
-    /**
-     * The source's variant is the run time's, so a program is selected
-     * from the view's variant even where one variant is created.
-     */
-    readonly runtimeSource?: true;
 }

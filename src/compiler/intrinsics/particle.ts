@@ -1,4 +1,4 @@
-import { writable } from "../emission-transaction.js";
+import { writable } from "../writable.js";
 import type { LoweringServices } from "../lowering-services.js";
 // The node-particle family records graph builds and source lifecycle calls.
 // Frozen systems execute the pin during generation, preserving V8-dependent
@@ -52,15 +52,10 @@ interface ParticleIntrinsicContext
         Pick<
             LoweringServices,
             | "sceneManifest"
-            | "requireDefaultEngine"
             | "compileStaticString"
-            | "reachJsRandom"
-            | "expectObjectLiteral"
             | "objectProperty"
             | "emit"
             | "allocateTemporaryCppName"
-            | "compileForDataSink"
-            | "compileNumber"
         > {}
 
 /** The options a node-particle build takes. */
@@ -84,7 +79,7 @@ function isLive(context: ParticleBakeContext, set: number): boolean {
     );
 }
 
-/** A pure-2D binding's option names, its layer's, in either pipeline. */
+/** A pure-2D binding's option names, its layer's. */
 export const SPRITE2D_OPTIONS = {
     keys: ["autoStart", "pixelsPerUnit", "originPx", "invertY", "layer"],
     keysRefusal:

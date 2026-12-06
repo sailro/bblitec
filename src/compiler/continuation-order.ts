@@ -66,7 +66,7 @@ type OrderContext = Pick<
     | "unwrap"
 >;
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const suspendingActivations = new WeakMap<ts.Node, boolean>();
 
 /**
@@ -107,7 +107,7 @@ function activationMaySuspend(
     return suspends;
 }
 
-/** @unjournaled Pure functions of the checked source, by entry file and start. */
+/** Pure functions of the checked source, by entry file and start. */
 const answers = new WeakMap<
     ts.SourceFile,
     WeakMap<ts.Node, WeakMap<ts.Node, boolean>>
@@ -193,7 +193,7 @@ export function reactionOrderIsUnobservable(
     });
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const deferredFootprints = new WeakMap<ts.Node, Access>();
 
 /**
@@ -263,7 +263,7 @@ function isImmutableBinding(declaration: ts.Declaration): boolean {
     );
 }
 
-/** @unjournaled A whole-program analysis of compiler inputs, built on first use. */
+/** A whole-program analysis of compiler inputs, built on first use. */
 const pageNestings = new WeakMap<ts.TypeChecker, PageNesting>();
 
 /** Which page elements may sit inside which ({@link PageNesting}), once per program. */
@@ -312,11 +312,11 @@ function unreachedTarget(
  * it is a start of its own.
  */
 class InterveningCode {
-    /** @unjournaled One query's walk over checked source, discarded with it. */
+    /** One query's walk over checked source, discarded with it. */
     public readonly code: CodePart[] = [];
-    /** @unjournaled One query's walk over checked source, discarded with it. */
+    /** One query's walk over checked source, discarded with it. */
     public open = false;
-    /** @unjournaled One query's walk over checked source, discarded with it. */
+    /** One query's walk over checked source, discarded with it. */
     private readonly returned = new Set<ts.Node>();
 
     public constructor(private readonly context: OrderContext) {}
@@ -709,7 +709,7 @@ interface ProgramIndex {
     readonly engineCallbacksOpen: boolean;
 }
 
-/** @unjournaled A whole-program analysis of compiler inputs, built on first use. */
+/** A whole-program analysis of compiler inputs, built on first use. */
 const programIndexes = new WeakMap<ts.TypeChecker, ProgramIndex>();
 
 function programIndex(context: OrderContext): ProgramIndex {

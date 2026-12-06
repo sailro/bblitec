@@ -1,7 +1,6 @@
-// A scene-adjacent module's pure JSON pass, executed during entry
-// compilation.
+// A scene-adjacent module's pure JSON pass, executed during compilation.
 //
-// The entry compiler is synchronous by design, and so is the evaluation
+// Compilation is synchronous by design, and so is the evaluation
 // behind this: `executed-module-graph.ts` runs the module graph as CommonJS
 // in a fresh realm of this process, so the corpus's own TypeScript runs as
 // written without a child process. Each outcome is memoized here per
@@ -24,9 +23,7 @@ export class ModuleJsonDeclined extends Error {
 
 /**
  * One evaluation per (module, export, arguments) within a compile, success
- * and classified decline alike. The outcome is a fact about the files on
- * disk, not emission state, so a rolled-back probe keeps it (a plain Map,
- * not an EmissionMap).
+ * and classified decline alike: a fact about the files on disk.
  */
 const outcomes = new Map<string, ModuleJsonOutcome>();
 

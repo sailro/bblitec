@@ -23,7 +23,7 @@ function align4(value: number): number {
     return (value + 3) & ~3;
 }
 
-/** `createUniformEffectWrapper`'s rules, in either pipeline. */
+/** `createUniformEffectWrapper`'s rules. */
 export const UNIFORM_EFFECT = {
     options: ["name", "fragmentWGSL", "uniformByteLength"],
     optionsRefusal:
@@ -68,8 +68,7 @@ export function uniformEffectManifest(
 }
 
 /**
- * A `createEffectWrapper` descriptor's record, the entry compiler's and the
- * IR's engine reach alike: the pin's own default name when it names none,
+ * A `createEffectWrapper` descriptor's record: the pin's own default name when it names none,
  * and a fragment body that is not empty.
  */
 export function effectWrapperRecord(
@@ -119,8 +118,7 @@ export interface EffectBindingEntry {
 }
 
 /**
- * The `bindings` array, read as the pin reads it, the entry compiler's and
- * the IR's engine reach alike: sorted by binding number, duplicates
+ * The `bindings` array, read as the pin reads it: sorted by binding number, duplicates
  * refused, and each sampler resolved to the texture it pairs with.
  */
 export function effectBindings(

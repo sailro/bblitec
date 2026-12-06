@@ -182,7 +182,7 @@ export function materialPluginListKey(
 /** The pin's `pluginSignature`, resolved once. */
 let pinnedPluginSignature: ((...parameters: unknown[]) => unknown) | undefined;
 
-/** @unjournaled Each plugin's own key: a pure function of its manifest. */
+/** Each plugin's own key: a pure function of its manifest. */
 const pluginKeys = new WeakMap<MaterialPluginManifest, string>();
 
 function pluginKey(plugin: MaterialPluginManifest): string {

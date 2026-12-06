@@ -1,6 +1,6 @@
 /**
- * A realm engine's GPU storage buffer (`createStorageBuffer` with options),
- * which the entry compiler and the IR share: its features, its options
+ * A realm engine's GPU storage buffer (`createStorageBuffer` with options):
+ * its features, its options
  * (a label and flags), its spelling and refusals.
  */
 export const COMPUTE_STORAGE_BUFFER = {

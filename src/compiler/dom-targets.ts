@@ -58,10 +58,6 @@ const WINDOW_INTERFACES: ReadonlyMap<string, WindowInterface> = new Map<
     ["Request", { kind: "platform", typeOf: "undefined" }],
 ]);
 
-export function isWindowObserver(name: string | undefined): boolean {
-    return WINDOW_INTERFACES.get(name ?? "")?.kind === "observer";
-}
-
 /**
  * `typeof` of a represented Window interface or object: undefined in a
  * dedicated worker, else function (object for a platform object). Outside an
@@ -86,7 +82,7 @@ export function elementInterfaceTag(name: string): string | undefined {
         : undefined;
 }
 
-/** An element interface's test on a native DOM target (`bbl::DomEventTargetValue`), as both pipelines spell it. */
+/** An element interface's test on a native DOM target (`bbl::DomEventTargetValue`). */
 function elementInterfaceTestCpp(
     test: ElementInterfaceTest,
     target: string,

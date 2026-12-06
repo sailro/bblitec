@@ -46,7 +46,7 @@ export function documentUrlCpp(
 
 /**
  * `location.search = query` or `location.href = url` (`member`) of
- * `value`, the document's live href `href`, as both pipelines spell it;
+ * `value`, the document's live href `href`;
  * `location.assign(url)` is the href's.
  */
 export function windowLocationStoreCpp(
@@ -61,7 +61,7 @@ export function windowLocationStoreCpp(
 
 /**
  * `document.hidden` (a bool) or `document.visibilityState` (a string) over
- * the document's hidden state `hiddenCpp`. Both pipelines read it.
+ * the document's hidden state `hiddenCpp`.
  */
 export function documentVisibilityCpp(
     hiddenCpp: string,

@@ -355,7 +355,7 @@ class Frontend {
     private nextLabel = 0;
     private nextLocal = 0;
     private current!: FunctionState;
-    /** The browser-only helper calls lowered to nothing, as the entry compiler erases them. */
+    /** The browser-only helper calls lowered to nothing. */
     private browserHelpers!: BrowserHelperErasure;
 
     public constructor(
@@ -431,7 +431,7 @@ class Frontend {
 
     /**
      * The page's inline module script (`PageLoader`): its top level, the
-     * entry import last, as the entry compiler requires.
+     * entry import last.
      */
     private loaderScript(
         loader: PageLoaderProgram,
@@ -3180,7 +3180,7 @@ class Frontend {
         const enumValue = enumMemberConstant(this.checker, node);
         if (enumValue !== undefined) return this.constant(node, enumValue);
         // `import.meta.url`: natively a module's URL is the package's public
-        // root, as the entry compiler reads it (`nativeModuleUrl`).
+        // root (`nativeModuleUrl`).
         if (isImportMetaUrlSyntax(node))
             return this.constant(node, nativeModuleUrl);
         const math = mathConstantAccess(node, globals, members);
@@ -3431,7 +3431,7 @@ class Frontend {
 
     /**
      * `scene.lights.push(light)`, which is what the pin's `addToScene`
-     * does with a light (the entry compiler's `compileSceneLightPush`):
+     * does with a light:
      * that engine call, the push's length unread; undefined for another
      * call.
      */

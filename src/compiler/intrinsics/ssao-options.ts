@@ -6,7 +6,6 @@
 // pin's answer. The enablers record what composition has to build for and
 // emit the native call that installs the same state at run time.
 import ts from "typescript";
-import { EmissionSet } from "../emission-transaction.js";
 import type {
     GeometryTextureTypeName,
     PostProcessOptionValue,
@@ -26,7 +25,7 @@ import { unionMembers } from "../type-facts.js";
 import type { SceneManifestRecorder } from "../scene-manifest.js";
 
 /** The config members the task reads as handles, or compiles itself. */
-const HANDLE_OPTIONS = new EmissionSet([
+const HANDLE_OPTIONS = new Set([
     "name",
     "depthTexture",
     "normalTexture",
@@ -79,7 +78,7 @@ export const SSAO_RECORD_FIELDS: Readonly<
     },
 };
 
-/** Why a write of an SSAO record's setting is not lowered, as both pipelines refuse it. */
+/** Why a write of an SSAO record's setting is not lowered. */
 export function ssaoWriteRefusal(
     record: SsaoRecord,
     setting: string,
@@ -188,7 +187,7 @@ export function ssaoTemporalCpp(task: string): string {
     return `bbl::SsaoTemporalRef{${task}}`;
 }
 
-/** The SSAO entry points' native calls, which both pipelines spell. */
+/** The SSAO entry points' native calls. */
 export const SSAO_CALLS = {
     /** The generated factory of the task `taskIndex` composed. */
     task: (
@@ -286,8 +285,8 @@ export interface SsaoTemporalDecision {
 
 /**
  * `config.temporal`: a boolean, or the reconstruction options this port
- * carries, as both pipelines decide them; each pipeline compiles the
- * velocity input and a run-time `historySamples` the decision names.
+ * carries; the velocity input and a run-time `historySamples` the decision
+ * names compile beside it.
  */
 export function decideSsaoTemporal(
     descriptor: TaskDescriptor,

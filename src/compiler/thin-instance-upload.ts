@@ -12,8 +12,8 @@ import { namedMember } from "./symbols.js";
  * matrix upload helper: a pool's `GPUQueue.writeBuffer` of the whole
  * Float32Array byte range, falling back to the pin's dirty range
  * (`_version`, `_dirtyMin`, `_dirtyMax`) where the GPU buffer does not
- * exist yet; undefined for another function. Both pipelines lower its
- * calls (`lowerThinInstanceUploadBody`).
+ * exist yet; undefined for another function. Its calls lower through
+ * `lowerThinInstanceUploadBody`.
  */
 export function thinInstanceUploadParameters(
     checker: ts.TypeChecker,

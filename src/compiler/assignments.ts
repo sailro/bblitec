@@ -1,7 +1,7 @@
 import { recordMeshMaterial } from "../engine-operations.js";
 import { isPbrMaterialValue } from "./values/model.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
-import { writable } from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import type { LoweringServices } from "./lowering-services.js";
 type AssignmentValueKind = "color3" | "number";
 
@@ -160,8 +160,7 @@ export interface MaterialRecordField {
  * a boolean, a colour or a number (`disableLighting`, `emissiveColor`,
  * `alpha`), with the lane keeping the program's own number where the
  * record has one (`environmentIntensity`), or as a field pair holding two
- * numbers (`uvScale`), as the entry compiler's record-field assignment
- * stores it; undefined for any other.
+ * numbers (`uvScale`); undefined for any other.
  */
 export function materialRecordField(
     property: string,
@@ -219,8 +218,7 @@ export interface MeshRecordField {
 /**
  * A mesh's property the program writes as one boolean record field
  * (`hasVertexAlpha`, `pickable`, `visible` which also takes
- * `undefined`), as the entry compiler's record-field assignment stores
- * it; undefined for any other.
+ * `undefined`); undefined for any other.
  */
 export function meshRecordField(property: string): MeshRecordField | undefined {
     const found = recordFieldAssignments.find(
@@ -750,11 +748,7 @@ export interface AssignmentContext
         Pick<
             LoweringServices,
             | "options"
-            | "noteImpureRead"
             | "evaluationOrder"
-            | "dynamicBindings"
-            | "parameterObjects"
-            | "storageTakenDuringAttempt"
             | "libraryGlobal"
             | "isRuntimeResourceConstruction"
             | "isRuntimeCallback"
@@ -763,52 +757,21 @@ export interface AssignmentContext
             | "checker"
             | "program"
             | "expectStaticArrayElements"
-            | "classOf"
             | "sceneManifest"
             | "hasRegisteredScene"
             | "hasFeature"
-            | "boundPixelsTextures"
             | "resolveStaticExpression"
-            | "resolveThisField"
-            | "resolveRecordValue"
-            | "compileRecordSetter"
             | "compileValue"
-            | "probeEmission"
-            | "compileForDataSink"
-            | "bindClassDataField"
-            | "bindClassField"
-            | "emitOptionalResourceAssignment"
-            | "emitUiPropertyAssignment"
-            | "compileNumber"
-            | "compileBoolean"
-            | "increaseIndent"
-            | "decreaseIndent"
-            | "enterRuntimeControlFlow"
-            | "leaveRuntimeControlFlow"
-            | "compileColor3"
-            | "captureNativeExpression"
-            | "compileColor4"
-            | "compileVec3"
             | "objectProperty"
             | "unwrap"
             | "importedName"
-            | "expectKind"
-            | "expectSameEngine"
-            | "requireEngine"
             | "assetRegistry"
-            | "eraseBrowserInstrumentation"
-            | "noteErasedElementWrite"
-            | "isNativeUiValueExpression"
             | "emit"
-            | "emitDiscardedValue"
             | "allocateTemporaryCppName"
             | "reachFeature"
-            | "reachJsData"
             | "propertyName"
             | "probeStaticArrayLiteral"
-            | "staticStringElements"
             | "compileStaticString"
-            | "compileStringLiteral"
             | "withRecordScopes"
             | "compileStoredDataFunction"
             | "cppString"
@@ -864,14 +827,14 @@ import { type PbrTextureSlot } from "./pbr-texture-slots.js";
 import { recordAt } from "./record-access.js";
 import { isPinnedType } from "./data-types.js";
 
-/** Why a store to an imported root's or its clone's `_localMatrix` other than `undefined` refuses. Both pipelines refuse it. */
+/** Why a store to an imported root's or its clone's `_localMatrix` other than `undefined` refuses. */
 export const LOCAL_MATRIX_CLEAR_ONLY =
     "An imported root or its clone only exposes clearing _localMatrix with undefined.";
 
 /**
  * `mesh.renderOrder = order` on the mesh record `record`: the order, and
  * whether the mesh has one (`hasCpp`; none leaves the renderer's family
- * default). Both pipelines store it through it.
+ * default).
  */
 export function meshRenderOrderStoreCpp(
     record: string,
@@ -1240,8 +1203,7 @@ export function recordPbrTextureSlotWrite(
  * undefined: the target is a PBR material; an occlusion texture replaces
  * a loaded material's, whose composed variant carries the slot; a normal
  * texture replaces one of the material it names, else of every scene-code
- * PBR material it can be, each created with one. Both pipelines decide it
- * here.
+ * PBR material it can be, each created with one.
  */
 export function pbrTextureSlotTargetRefusal(
     property: string,

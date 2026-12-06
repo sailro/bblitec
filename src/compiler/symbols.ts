@@ -20,11 +20,7 @@ import {
     isParsedSource,
 } from "./syntax.js";
 import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
-import {
-    admitsUndefined,
-    boundedTupleElements,
-    nullability,
-} from "./type-facts.js";
+import { boundedTupleElements } from "./type-facts.js";
 import { numberFormatOf } from "./number-intrinsics.js";
 
 /** The two names a scene spells the pinned package with. */
@@ -234,62 +230,6 @@ export function pinnedTypingsModule(path: string): string | undefined {
 }
 
 /**
- * The first name a file imports or re-exports by name from the pinned
- * package, its entry or a subpath, that the module it names does not
- * export. TypeScript binds such a name to an error type, which no storage
- * decision may read as the program's; a subpath naming no pinned module
- * exports nothing.
- */
-export function missingPinnedExport(
-    checker: ts.TypeChecker,
-    file: ts.SourceFile,
-):
-    | {
-          readonly node: ts.ImportSpecifier | ts.ExportSpecifier;
-          readonly name: string;
-          readonly specifier: string;
-      }
-    | undefined {
-    for (const statement of file.statements) {
-        if (
-            !ts.isImportDeclaration(statement) &&
-            !ts.isExportDeclaration(statement)
-        )
-            continue;
-        const module = statement.moduleSpecifier;
-        if (
-            !module ||
-            !ts.isStringLiteral(module) ||
-            !isBabylonModule(module.text)
-        )
-            continue;
-        const bindings = ts.isImportDeclaration(statement)
-            ? statement.importClause?.namedBindings
-            : statement.exportClause;
-        if (
-            !bindings ||
-            ts.isNamespaceImport(bindings) ||
-            ts.isNamespaceExport(bindings)
-        )
-            continue;
-        const moduleSymbol = checker.getSymbolAtLocation(module);
-        const exported = new Set(
-            moduleSymbol
-                ? checker
-                      .getExportsOfModule(moduleSymbol)
-                      .map(({ name }) => name)
-                : [],
-        );
-        for (const node of bindings.elements) {
-            const name = specifierSourceName(node);
-            if (!exported.has(name))
-                return { node, name, specifier: module.text };
-        }
-    }
-    return undefined;
-}
-
-/**
  * The package a scene loads the physics solver's WASM module from.
  *
  * The pin takes that module as a parameter (`createHavokWorld(scene, hknp)`)
@@ -456,7 +396,7 @@ interface TypeAnswer {
     settled: boolean;
 }
 
-/** @unjournaled Checkers whose type answers are kept (`programChecker`). */
+/** Checkers whose type answers are kept (`programChecker`). */
 const settledCheckers = new WeakSet<ts.TypeChecker>();
 
 /**
@@ -474,7 +414,7 @@ export function programChecker(program: ts.Program): ts.TypeChecker {
     if (settledCheckers.has(checker)) return checker;
     settledCheckers.add(checker);
     const ask = checker.getTypeAtLocation.bind(checker);
-    /** @unjournaled Parsed source is immutable for a checker: settled answers hold for every replay. */
+    /** Parsed source is immutable for a checker: settled answers hold. */
     const answers = new WeakMap<ts.Node, TypeAnswer>();
     checker.getTypeAtLocation = (node: ts.Node): ts.Type => {
         if (!isParsedSource(node)) return ask(node);
@@ -630,7 +570,7 @@ type NameResolver = (
     identifier: ts.Identifier,
 ) => ts.Symbol | undefined;
 
-/** @unjournaled Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
+/** Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
 const fileSymbolNames = new WeakMap<
     NameResolver,
     WeakMap<
@@ -988,7 +928,7 @@ export function namedMember(
     return member;
 }
 
-/** @unjournaled Pure functions of the checked source: each keyed access's member. */
+/** Pure functions of the checked source: each keyed access's member. */
 const keyedMembers = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.ElementAccessExpression, NamedMember | null>
@@ -1073,32 +1013,6 @@ export function forwardedCallShape(
         : undefined;
 }
 
-/**
- * A library prototype's method a forwarded call runs on another receiver
- * (`Array.prototype.push.call(xs, v)`), or undefined.
- */
-export function borrowedPrototypeMethod(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-):
-    | {
-          readonly owner: string;
-          readonly method: string;
-          readonly invoke: string;
-      }
-    | undefined {
-    const shape = forwardedCallShape(checker, call);
-    if (!shape || shape.method === "bind") return undefined;
-    const method = namedMember(checker, unwrapExpression(shape.target));
-    const prototype =
-        method && namedMember(checker, unwrapExpression(method.expression));
-    if (!method || prototype?.name !== "prototype") return undefined;
-    const owner = libraryGlobal(checker, prototype.expression);
-    return owner === undefined
-        ? undefined
-        : { owner, method: method.name, invoke: shape.method };
-}
-
 /** Whether a callee names the library static `owner.name` ({@link libraryStaticMember}). */
 export function isLibraryStatic(
     checker: ts.TypeChecker,
@@ -1124,25 +1038,6 @@ function keyMayRunCode(checker: ts.TypeChecker, key: ts.Expression): boolean {
                 memberAccessors(checker, node, "get").length > 0,
             { functions: "skip", types: "skip" },
         )
-    );
-}
-
-/**
- * Whether a value can carry `key` as its type knows it: a declared property,
- * an index signature, or a type that names no members (`any`, `unknown`).
- */
-export function typeMayHoldKey(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-    key: string,
-): boolean {
-    const type = checker.getNonNullableType(
-        checker.getTypeAtLocation(expression),
-    );
-    return (
-        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
-        checker.getPropertyOfType(type, key) !== undefined ||
-        checker.getIndexInfosOfType(type).length > 0
     );
 }
 
@@ -1318,19 +1213,6 @@ export interface NullishComparison {
     readonly negated: boolean;
 }
 
-/** Whether an expression's type admits the nullish value `literal`. */
-export function typeMayHoldNullish(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-    literal: "null" | "undefined",
-): boolean {
-    const type = checker.getTypeAtLocation(expression);
-    return literal === "undefined"
-        ? admitsUndefined(type)
-        : nullability(type).null ||
-              (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-}
-
 export function nullishComparison(
     checker: ts.TypeChecker,
     expression: ts.Expression,
@@ -1442,11 +1324,6 @@ export class CompilerSymbols implements SymbolNames {
     /** See {@link libraryGlobal}. */
     public libraryGlobal(expression: ts.Expression): string | undefined {
         return libraryGlobal(this.checker, expression);
-    }
-
-    /** See {@link isGlobalUndefined}. */
-    public isGlobalUndefined(expression: ts.Expression): boolean {
-        return isGlobalUndefined(this.checker, expression);
     }
 
     public isNullishLiteral(expression: ts.Expression): boolean {
@@ -1577,11 +1454,6 @@ export class CompilerSymbols implements SymbolNames {
             symbol = this.checker.getImmediateAliasedSymbol(symbol);
         }
         return undefined;
-    }
-
-    /** See {@link isPhysicsEngineModuleImport}. */
-    public isPhysicsEngineModule(identifier: ts.Identifier): boolean {
-        return isPhysicsEngineModuleImport(this.checker, identifier);
     }
 
     public importedName(

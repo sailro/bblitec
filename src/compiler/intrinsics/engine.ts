@@ -33,7 +33,7 @@ function assertPinnedResizeEngine(): void {
 }
 
 /**
- * `resizeEngine(engine)` (and `resizeSurface`), as both pipelines spell it:
+ * `resizeEngine(engine)` (and `resizeSurface`):
  * nothing, since native frame loops already refresh every surface's extent
  * from its window (`assertPinnedResizeEngine`); with workers, the installed
  * resize a cap write needs.

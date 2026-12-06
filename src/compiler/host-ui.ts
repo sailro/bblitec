@@ -2,7 +2,6 @@ import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
 import { accessKey, writeSites } from "./syntax.js";
 import { namedMember } from "./symbols.js";
-import { EmissionSet } from "./emission-transaction.js";
 import { recordAt } from "./record-access.js";
 import {
     nativeHostUiElements,
@@ -37,7 +36,6 @@ export function linksThisContext(
  * markup declares it, where no program source may write the attribute: a
  * dataset write or delete of its key, an attribute call naming it or a
  * dynamic name, or an Object.assign into a dataset. Undefined otherwise.
- * Both pipelines read an image source's candidates through it.
  */
 export function hostDatasetSource(
     context: {
@@ -174,7 +172,7 @@ export function hostUiCpp(context: HostUiContext): string[] {
         (id) =>
             `${indent}static_cast<void>(${uiPrimaryCanvasCpp(engine, context.cppString(id))});`,
     );
-    const ids = new EmissionSet<string>(context.primaryIds);
+    const ids = new Set<string>(context.primaryIds);
 
     // The document's own sheets precede its markup, as a page's head does.
     const sheets = page?.hostUi

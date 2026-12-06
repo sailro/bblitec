@@ -1,12 +1,10 @@
 /**
  * Static markup an element's `innerHTML` receives, lowered to the RML its
- * retained element holds (`bbl::ui_set_inner_rml`), as both pipelines
- * lower it: the browser's tree for the markup, its tags and attributes
+ * retained element holds (`bbl::ui_set_inner_rml`): the browser's tree for the markup, its tags and attributes
  * bounded to the retained subset, each element numbered (`data-bbl-node`)
  * so a query of the markup finds it (`bbl::ui_query_markup`).
  */
 import type { Feature } from "./types.js";
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import {
     parseHtmlFragment,
     type HtmlFragmentNode,
@@ -109,7 +107,7 @@ export function lowerUiStaticMarkup(
         }
     > = {
         svg: {
-            allowed: new EmissionSet([
+            allowed: new Set([
                 "viewbox",
                 "fill",
                 "stroke",
@@ -121,10 +119,10 @@ export function lowerUiStaticMarkup(
                 "xmlns",
                 "preserveaspectratio",
             ]),
-            numeric: new EmissionSet(["width", "height", "stroke-width"]),
+            numeric: new Set(["width", "height", "stroke-width"]),
         },
         path: {
-            allowed: new EmissionSet([
+            allowed: new Set([
                 "d",
                 "fill",
                 "stroke",
@@ -132,10 +130,10 @@ export function lowerUiStaticMarkup(
                 "stroke-linecap",
                 "stroke-linejoin",
             ]),
-            numeric: new EmissionSet(["stroke-width"]),
+            numeric: new Set(["stroke-width"]),
         },
         rect: {
-            allowed: new EmissionSet([
+            allowed: new Set([
                 "x",
                 "y",
                 "width",
@@ -146,7 +144,7 @@ export function lowerUiStaticMarkup(
                 "stroke",
                 "stroke-width",
             ]),
-            numeric: new EmissionSet([
+            numeric: new Set([
                 "x",
                 "y",
                 "width",
@@ -159,7 +157,7 @@ export function lowerUiStaticMarkup(
         // A packaged raster drawn at its viewport rectangle; the PAL
         // inlines it for RmlUi's SVG plugin.
         image: {
-            allowed: new EmissionSet([
+            allowed: new Set([
                 "href",
                 "x",
                 "y",
@@ -167,7 +165,7 @@ export function lowerUiStaticMarkup(
                 "height",
                 "preserveaspectratio",
             ]),
-            numeric: new EmissionSet(["x", "y", "width", "height"]),
+            numeric: new Set(["x", "y", "width", "height"]),
         },
     };
     const markupHole = new RegExp(UI_MARKUP_HOLE_PATTERN, "i");
@@ -227,8 +225,8 @@ export function lowerUiStaticMarkup(
         const attributes = Object.entries(node.attributes ?? {}).map(
             ([name, attributeValue]) => ({ name, value: attributeValue }),
         );
-        const classes = new EmissionSet<string>();
-        const attributeNames = new EmissionSet<string>();
+        const classes = new Set<string>();
+        const attributeNames = new Set<string>();
         const loweredAttributes: Array<{ name: string; value: string }> = [];
         const validateSharedSvgAttribute = (
             name: string,
@@ -276,7 +274,7 @@ export function lowerUiStaticMarkup(
                 /^(?:\d+(?:\.\d*)?|\.\d+)%$/.test(attributeValue.trim());
             percentageViewport ||= viewportPercentage;
             if (!insideSvg && tag !== "svg") {
-                const allowed = new EmissionSet([
+                const allowed = new Set([
                     "class",
                     "style",
                     "id",
@@ -527,7 +525,7 @@ export function lowerUiStaticMarkup(
             id: nextMarkupNodeId++,
             tag,
             classes,
-            attributes: new EmissionMap(
+            attributes: new Map(
                 loweredAttributes.map(({ name, value }) => [
                     name.toLowerCase(),
                     value,

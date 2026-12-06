@@ -1,32 +1,13 @@
-import type { DataType, HandleKind } from "./data-types/model.js";
+import type { HandleKind } from "./data-types/model.js";
+import ts from "typescript";
+import { declaredIn, declaredInDomLibrary, libraryName } from "./symbols.js";
+import { callSignatures, inheritsFrom } from "./type-facts.js";
 export type { DataType, TypedArrayKind } from "./data-types/model.js";
 export { handleCppType } from "./data-types/handles.js";
 export {
     pinnedSourceHandleKind,
     pinnedRecordHandleKind,
 } from "./data-types/pinned-handles.js";
-import ts from "typescript";
-import { declaredIn, declaredInDomLibrary, libraryName } from "./symbols.js";
-import { callSignatures, inheritsFrom } from "./type-facts.js";
-
-/**
- * The element exposed by a native data-container `for...of` loop.
- * Maps expose a typed key/value entry rather than the all-number tuple used
- * for ordinary numeric tuple values.
- */
-/**
- * What one for...of step binds: an element, a Map's `[key, value]`, or --
- * for `array.entries()`/`array.keys()` -- the element beside its index,
- * or the index alone. The index variants carry the native loop counter
- * they read, because the loop walks the array by index so an entry's
- * value is the element in place.
- */
-export type DataIterationElement =
-    | DataType
-    | { kind: "map-entry"; key: DataType; value: DataType }
-    | { kind: "set-entry"; element: DataType }
-    | { kind: "array-entry"; element: DataType; indexCpp: string }
-    | { kind: "array-index"; indexCpp: string };
 
 export function propertyIsReadOnly(property: ts.Symbol): boolean {
     return (property.declarations ?? []).some(
@@ -67,7 +48,7 @@ export function isPinnedType(type: ts.Type, names: readonly string[]): boolean {
     );
 }
 
-/** The pin's `Mat4`: the reached native matrix producers own its F32 storage. Both pipelines read it so. */
+/** The pin's `Mat4`: the reached native matrix producers own its F32 storage. */
 export function pinnedMatrix(type: ts.Type): boolean {
     return isPinnedType(type, ["Mat4"]);
 }

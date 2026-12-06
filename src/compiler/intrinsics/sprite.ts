@@ -74,7 +74,7 @@ export const spriteDepthMode: TableOption = {
     label: "depth_mode",
 };
 
-/** `createSpriteAtlasFromFrames`' native spelling and refusals, in either pipeline. */
+/** `createSpriteAtlasFromFrames`' native spelling and refusals. */
 export const SPRITE_ATLAS_FROM_FRAMES = {
     /** One source's frame view, its fields spelled (`pixels` a pointer to its `js::U8Array`). */
     frameViewCpp: (frame: {
@@ -168,7 +168,7 @@ export function spriteAtlasLoadOptionsCpp(
     );
 }
 
-/** `clearBillboardSprites(system)`'s native call, in either pipeline. */
+/** `clearBillboardSprites(system)`'s native call. */
 export function clearBillboardSpritesCpp(
     engine: string,
     system: string,

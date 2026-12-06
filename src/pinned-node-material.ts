@@ -447,7 +447,6 @@ interface PinnedNodeGeometryViewModule {
 
 interface PinnedNodeGeometryResources {
     _geomState: PinnedNodeBuildState;
-    _attrNames: readonly string[];
     _needsGpUbo: boolean;
 }
 

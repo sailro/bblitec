@@ -18,8 +18,8 @@ import {
 
 const native = optionalNativeFixtureTools(false);
 
-// The browser host's operations through the IR pipeline, spelled by the
-// owners the entry compiler spells them with.
+// The browser host's operations through the IR pipeline, spelled by their
+// owners.
 
 test("requests and cancels an animation frame on the realm's loop in a program without an engine", () => {
     const { cpp } = compileIrSource(
@@ -53,7 +53,7 @@ console.log(start >= 0, end >= start, sum);
     });
 });
 
-test("performance.now reads the platform clock the entry compiler reads in an engine program", () => {
+test("performance.now reads the platform clock in an engine program", () => {
     const { cpp } = compileIrSource(
         `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
 
@@ -90,7 +90,7 @@ main().catch(console.error);
 `;
 }
 
-test("creates, appends, writes attributes and class lists through the entry compiler's UI operations", () => {
+test("creates, appends, writes attributes and class lists through the UI operations", () => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`    const panel = document.createElement("DIV");
     const label = document.createElement("span");
@@ -118,7 +118,7 @@ test("creates, appends, writes attributes and class lists through the entry comp
     assert.match(cpp, /#include <bblite\/pal_ui\.hpp>/);
 });
 
-test("refuses the element operations the entry compiler lowers by what it knows of the element", () => {
+test("refuses the element operations that lower by what is known of the element", () => {
     for (const [body, message] of [
         [
             "document.createElement(String(Math.random()));",
@@ -130,7 +130,7 @@ test("refuses the element operations the entry compiler lowers by what it knows 
         ],
         [
             'document.createElement("div").setAttribute("style", `color: ${String(Math.random())}`);',
-            "The attribute 'style', which the entry compiler lowers by what it knows of the element, is not spelled yet.",
+            "The attribute 'style', which lowers by what is known of the element, is not spelled yet.",
         ],
         [
             'document.createElement("div").classList.add("2x");',
@@ -148,7 +148,7 @@ test("refuses the element operations the entry compiler lowers by what it knows 
         );
 });
 
-test("reads a form control's checkedness, selectedness and value through the entry compiler's UI operations", () => {
+test("reads a form control's checkedness, selectedness and value through the UI operations", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const toggle = document.getElementById("toggle") as HTMLInputElement;
     const quality = document.getElementById("quality") as HTMLSelectElement;
@@ -183,7 +183,7 @@ test("reads a form control's checkedness, selectedness and value through the ent
         );
 });
 
-test("stores a form control's state and boolean attributes through the entry compiler's UI operations", () => {
+test("stores a form control's state and boolean attributes through the UI operations", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const toggle = document.getElementById("toggle") as HTMLInputElement;
     const option = document.getElementById("high") as HTMLOptionElement;
@@ -475,7 +475,7 @@ test("calls a keyboard or touch listener reading its event with its record, and 
     );
     assert.match(held.cpp, /bbl::off_dom_keyboard\(/);
     // A page lifecycle listener on the window: the pointer family's Window
-    // path, as the entry compiler's.
+    // path.
     const unload = compileIrSource(
         engineProgram(`    const save = (): void => { console.log("saved"); };
     window.addEventListener("beforeunload", save);
@@ -545,7 +545,7 @@ test("groups an element property the IR does not spell as browser work", () => {
     );
 });
 
-test("calls localStorage's methods as the entry compiler does, a missing key reading null", () => {
+test("calls localStorage's methods, a missing key reading null", () => {
     const { cpp, manifest } = compileIrSource(
         engineProgram(`    localStorage.setItem("world", JSON.stringify({ parts: 1 }));
     const saved = localStorage.getItem("world");
@@ -563,7 +563,7 @@ test("calls localStorage's methods as the entry compiler does, a missing key rea
     assert.ok(manifest.features.includes("storage:local"));
 });
 
-test("reads an element's layout extents as the entry compiler does, a canvas's client box its window element's", () => {
+test("reads an element's layout extents, a canvas's client box its window element's", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const panel = document.createElement("div");
     const pad = document.createElement("canvas");
@@ -578,7 +578,7 @@ test("reads an element's layout extents as the entry compiler does, a canvas's c
         assert.match(cpp, pattern);
 });
 
-test("stores and reads an element's tabIndex as the entry compiler does, a canvas keeping its own", () => {
+test("stores and reads an element's tabIndex, a canvas keeping its own", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const label = document.createElement("span");
     label.tabIndex = -1;
@@ -612,7 +612,7 @@ test("stores and reads an element's tabIndex as the entry compiler does, a canva
         );
 });
 
-test("writes an element's text and the string attributes it reflects through the entry compiler's UI operations", () => {
+test("writes an element's text and the string attributes it reflects through the UI operations", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const image = document.createElement("img");
     const score: string = String(42);
@@ -629,7 +629,7 @@ test("writes an element's text and the string attributes it reflects through the
         assert.match(cpp, pattern);
 });
 
-test("lowers a created <style> element's sheet and an element's click listener as the entry compiler does", () => {
+test("lowers a created <style> element's sheet and an element's click listener", () => {
     const page = (
         body: string,
     ) => `const sheet = document.createElement("style");
@@ -785,7 +785,7 @@ new Swatches().build();
                 "An element query in a program storing innerHTML markup",
             ),
     );
-    // An element's focus and blur, as the entry compiler's on a node.
+    // An element's focus and blur on a node.
     const blurred = compileIrSource(
         page("").replace(
             'button.addEventListener("click", () => {',
@@ -842,7 +842,7 @@ new Swatches().build();
         );
 });
 
-test("refuses the element writes the entry compiler lowers by what it knows of the element", () => {
+test("refuses the element writes that lower by what is known of the element", () => {
     for (const [body, message] of [
         [
             'document.createElement("style").textContent = "p {}";',
@@ -864,7 +864,7 @@ test("refuses the element writes the entry compiler lowers by what it knows of t
         );
 });
 
-test("writes a known style attribute as the entry compiler lowers it", () => {
+test("writes a known style attribute", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const base = "position:absolute;bottom:12px;";
     const button = document.createElement("button");
@@ -896,7 +896,7 @@ test("stores null and undefined to textContent, a nullable DOMString, as empty t
     assert.match(cpp, /bbl::ui_set_text\([^;]*bbl::ir::nullable_dom_string\(/);
 });
 
-test("writes an element's style as the entry compiler's style rules write it", () => {
+test("writes an element's style through the style rules", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const box = document.createElement("div");
     const shade: string = String(0.5);
@@ -910,7 +910,7 @@ test("writes an element's style as the entry compiler's style rules write it", (
         { fileName: "dom-style.ts" },
     );
     for (const pattern of [
-        // A known value the entry compiler audits, audited at generation.
+        // A known value, audited at generation.
         /bbl::ui_set_style_property\(\w+, \w+box, "filter", std::string\("brightness\(0\.5\) drop-shadow\(2px 2px red\)"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "color", std::string\("red"\)\);/,
         /bbl::ui_set_style_property\(\w+, \w+box, "opacity", \w+shade\);/,
@@ -924,11 +924,11 @@ test("writes an element's style as the entry compiler's style rules write it", (
         assert.match(cpp, pattern);
 });
 
-test("refuses the style writes the entry compiler audits, packages or degrades", () => {
+test("refuses the style writes generation audits, packages or degrades", () => {
     for (const [body, message] of [
         [
             'box.style.backdropFilter = "blur(2px)";',
-            "The style property backdrop-filter, which the entry compiler accepts degraded, is not spelled yet.",
+            "The style property backdrop-filter, which the retained UI accepts degraded, is not spelled yet.",
         ],
         [
             'box.style.filter = "url(#glow)";',
@@ -1079,7 +1079,7 @@ test("queries the document and elements by literal selectors as retained queries
     );
 });
 
-test("removes a node, or a parent's child, as the entry compiler does", () => {
+test("removes a node, or a parent's child", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const list = document.createElement("ul");
     const item = document.createElement("li");
@@ -1139,7 +1139,7 @@ test("queries every element a literal selector matches, as an array of them boxe
         assert.match(cpp, pattern);
 });
 
-test("folds the page's query at generation in the engine stage, as the entry compiler does", () => {
+test("folds the page's query at generation in the engine stage", () => {
     const { cpp } = compileIrSource(
         engineProgram(`    const params = new URLSearchParams(window.location.search);
     const shouldFreeze = params.has("freeze");
@@ -1206,7 +1206,7 @@ console.log(record.toString(), pairs.toString(), copy.toString(), pairs.has("b")
     });
 });
 
-test("erases a browser-only helper call as the entry compiler does, with its result's method calls", () => {
+test("erases a browser-only helper call, with its result's method calls", () => {
     const directory = resolve("artifacts/ir-browser-helpers");
     mkdirSync(directory, { recursive: true });
     writeFileSync(
@@ -1248,7 +1248,7 @@ main().catch(console.error);
     });
     assert.doesNotMatch(cpp, /installProgress|fetch|loadingSize|toFixed/);
     // The adaptations count the call and the method call erased, and the
-    // canvas lookup, as the entry compiler's do.
+    // canvas lookup.
     assert.match(
         manifest.adaptations.find(
             (adaptation) => adaptation.id === "browser-setup-erasure",

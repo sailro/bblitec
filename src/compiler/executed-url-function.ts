@@ -1,4 +1,3 @@
-import { EmissionWeakMap } from "./emission-transaction.js";
 /**
  * A URL a scene function produces from a canvas it draws, executed at
  * generation by the bake that consumes it.
@@ -70,7 +69,7 @@ function isExecutedUrlFunction(
 }
 
 /** The verdict per declaration, as the texture producer gate caches its shape. */
-const urlProducers = new EmissionWeakMap<ts.Node, boolean>();
+const urlProducers = new WeakMap<ts.Node, boolean>();
 
 /**
  * The module and export a call of a bounded URL producer

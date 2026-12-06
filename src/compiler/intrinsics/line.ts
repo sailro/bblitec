@@ -15,7 +15,7 @@ export const LINE_MATERIAL_OPTIONS = [
 /** The `createLineSystem` options that describe geometry rather than material. */
 const GEOMETRY_OPTIONS = ["name", "lines", "colors", "material"] as const;
 
-/** A line material's and a line system's refusals, in either pipeline. */
+/** A line material's and a line system's refusals. */
 export const LINE_MATERIAL_REFUSALS = {
     options:
         "Reached line materials support name, color, vertex-colour and vertex-alpha state, thin instances and depthWrite.",
@@ -88,7 +88,7 @@ export const LINES_SHAPE: LineSystemShape = {
 /**
  * A line material whose colour differs from its program's registered one
  * (`lineMaterialOwnColor`): created, then its `lineColor` uniform at
- * `offset` written, as both pipelines spell it.
+ * `offset` written.
  */
 export function ownColorLineMaterialCpp(
     engine: string,

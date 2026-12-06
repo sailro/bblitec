@@ -247,8 +247,7 @@ const resourceValues = {
     },
     // A frame-graph context as the IR holds it, which its engine owns
     // (`bbl::ir::held_frame_graph_context`): the program's locals end with
-    // its main. The entry compiler's `frame-graph-context` value is the
-    // context itself, in the scope its program runs in.
+    // its main.
     "frame-graph-context-handle": {
         cppType: "std::shared_ptr<bbl::FrameGraphContext>",
         pinnedType: "FrameGraphContext",

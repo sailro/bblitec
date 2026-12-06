@@ -1,6 +1,5 @@
 import { assetPathCpp } from "./assets.js";
 // Closed browser texture producers execute in Chromium; the bake records texture bytes and options.
-import { EmissionMap, EmissionWeakMap } from "./emission-transaction.js";
 import { imageCodecs } from "../image-codec-manifest.js";
 
 import ts from "typescript";
@@ -442,9 +441,9 @@ interface CachedBrowserTextureBake {
 }
 
 const maximumBakeMemoBytes = 64 * 1024 * 1024;
-const bakes = new EmissionMap<string, CachedBrowserTextureBake>();
+const bakes = new Map<string, CachedBrowserTextureBake>();
 let bakeMemoBytes = 0;
-const producerBakes = new EmissionWeakMap<
+const producerBakes = new WeakMap<
     ts.SourceFile,
     Map<string, BrowserTextureBake>
 >();
@@ -548,7 +547,7 @@ export function bakeBrowserTextureFunction(
     if (memoKey !== undefined) memoizeBake(memoKey, decoded);
     if (memoEnabled) {
         const sourceMemo =
-            producerMemo ?? new EmissionMap<string, BrowserTextureBake>();
+            producerMemo ?? new Map<string, BrowserTextureBake>();
         sourceMemo.set(producerKey, decoded);
         if (!producerMemo) {
             producerBakes.set(shape.sourceFile, sourceMemo);
@@ -904,7 +903,7 @@ function runBrowserTextureFunctionInChromium(
     });
 }
 
-const producerShapes = new EmissionWeakMap<
+const producerShapes = new WeakMap<
     ts.Node,
     BrowserTextureFunctionShape | null
 >();
@@ -922,7 +921,7 @@ export function cachedBrowserTextureFunctionShape(
 }
 
 /**
- * One baked texture's creation, as both compilers make it: its packaged
+ * One baked texture's creation: its packaged
  * asset, the feature it reaches and the native call making it on an
  * engine (`cpp`); a pixels texture's source and size (`pixels`, its
  * `asset` the packaged output name), a file's PNG size where it has one.

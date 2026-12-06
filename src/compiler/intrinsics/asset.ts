@@ -1,4 +1,4 @@
-import { EmissionWeakMap, writable } from "../emission-transaction.js";
+import { writable } from "../writable.js";
 import ts from "typescript";
 import { knownCondition } from "../values/model.js";
 import type {
@@ -180,7 +180,7 @@ export function hdrEnvironmentRefusal(options: HdrEnvironmentLoadOptions):
 /**
  * What `loadHdrEnvironment(scene, url, options)` packages, reaches and
  * calls, for options `hdrEnvironmentRefusal` admits: the one owner of its
- * rules, for the entry compiler and the IR's engine reach.
+ * rules.
  */
 export function hdrEnvironmentLoad(
     registry: Pick<AssetRegistry, "registerAsset">,
@@ -225,7 +225,7 @@ export function hdrEnvironmentLoad(
  * calls (src/loader-env/load-dds-env.ts): the prefiltered cubemap, which is
  * the IBL source itself, and the BRDF lookup table; the pin accepts
  * `skipSkybox` and `skipGround` and creates neither. The one owner of its
- * rules, for the entry compiler and the IR's engine reach.
+ * rules.
  */
 export function ddsEnvironmentLoad(
     registry: Pick<AssetRegistry, "registerAsset" | "resolveBundledAsset">,
@@ -257,8 +257,7 @@ export function ddsEnvironmentLoad(
 
 /**
  * What `loadEnvironment(scene, url, options)` packages, reaches and
- * calls, decided by its URLs and flags alone: the one owner of its rules,
- * for the entry compiler and the IR's engine reach.
+ * calls, decided by its URLs and flags alone: the one owner of its rules.
  */
 export function environmentLoad(
     registry: Pick<AssetRegistry, "registerAsset" | "resolveBundledAsset">,
@@ -338,7 +337,7 @@ export const SPLAT_FRAGMENT_STRINGS =
  * A `GsShaderFragment` a scene declares, as the pin's record has it: its
  * field names, then its id, its helper functions where it has some, and
  * its fragment slots, each read when asked; any other field, or no slots,
- * refuses. Both pipelines read the record through it.
+ * refuses.
  */
 export function sceneSplatFragmentManifest(
     record: {
@@ -429,7 +428,7 @@ export function rawGltfDataRefusal(external: string): string {
     );
 }
 
-const gltfThinInstanceSelections = new EmissionWeakMap<CompileAsset, boolean>();
+const gltfThinInstanceSelections = new WeakMap<CompileAsset, boolean>();
 
 /** The options `loadBabylon` takes. */
 export const BABYLON_LOAD_OPTIONS: readonly string[] = [
@@ -490,7 +489,7 @@ export function registerBabylonLoad(
     };
 }
 
-/** What a glTF container load reads of its compilation: the entry compiler's, or the IR's engine reach. */
+/** What a glTF container load reads of the engine reach. */
 export interface GltfContainerContext {
     readonly assetRegistry: Pick<
         AssetRegistry,
@@ -551,9 +550,9 @@ function gltfContainerDocument(
 }
 
 /** Per glTF asset, whether its container's entities are its root alone. */
-const gltfSoleRoots = new EmissionWeakMap<CompileAsset, boolean>();
+const gltfSoleRoots = new WeakMap<CompileAsset, boolean>();
 
-/** Why a container's `entities` is not read as a list, both pipelines' words. */
+/** Why a container's `entities` is not read as a list. */
 export const ENTITIES_LIST_REFUSALS = {
     container:
         "Reading entities as a list is lowered for a glTF container, whose entities are its synthetic root.",

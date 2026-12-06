@@ -149,7 +149,7 @@ import {
  *   its lookup is erased, and its size reads are the engine's.
  * - A module-relative asset helper's call against the module's own URL
  *   (`demoAssetUrl("./model.glb", import.meta.url)`), its path known,
- *   is the package path the entry compiler folds it to.
+ *   is the package path it folds to.
  *
  * Anything else of the browser stays, and emission refuses it. A program
  * that reaches no engine operation is left as it is.
@@ -196,7 +196,7 @@ export interface EngineFacts {
      * In a realm program without a canvas ready gate, the await the IR
      * does not settle that keeps it asynchronous: the engine reach refuses
      * it unless an operation of the program needs an application realm,
-     * as the entry compiler then runs it as a window application too.
+     * which then runs it as a window application too.
      */
     readonly ungatedAwait?: ts.Node;
     /**
@@ -208,16 +208,14 @@ export interface EngineFacts {
     /**
      * Outside a realm, the canvases that are the engine's surface
      * (`surfaceCanvasLocals`): no storage holds one, and a read of its
-     * size is the engine's (`canvasSizeAxis`), as the entry compiler
-     * reads it.
+     * size is the engine's (`canvasSizeAxis`).
      */
     readonly surfaceCanvases: ReadonlySet<IrLocal>;
     /**
      * In a realm or under a presentation host, the locals holding the
      * document's canvas and the parameters every call passes one
      * (`withPassedParameters`): a retained UI canvas whose client box is
-     * the engine surface's (`canvasSizeAxis`), as the entry compiler reads
-     * a primary canvas's.
+     * the engine surface's (`canvasSizeAxis`), as a primary canvas's.
      */
     readonly documentCanvases: ReadonlySet<IrLocal>;
     /**
@@ -301,9 +299,8 @@ export function engineStage(
     if (program.loader) settleLoader(program, program.loader);
     dropUncalledDeclarations(program);
     hoistConditionalAwaits(program);
-    // A page running startup scripts is a window application, as the entry
-    // compiler compiles it (`ApplicationRealmRequired`): its scripts and
-    // its entry share the window realm's loop, where its awaits wait.
+    // A page running startup scripts is a window application: its scripts
+    // and its entry share the window realm's loop, where its awaits wait.
     const pageRealm = program.startup.length > 0;
     let engine = false;
     for (const fn of program.functions)
@@ -462,8 +459,8 @@ export function engineStage(
     // program never raises is the run's, which a window-frame capture takes
     // at the window's first frame, before the asynchronous entry draws.
     // Generation does not know the run's capture mode: an ungated realm
-    // program is one only where the entry compiler's is too (the engine
-    // reach's `ungatedAwait` check).
+    // program is one only where the engine reach's `ungatedAwait` check
+    // allows it.
     let ungatedAwait: ts.Node | undefined;
     if (realm && !canvasReadyGate && !workerModule) {
         const kept = program.functions.find(
@@ -535,7 +532,7 @@ function engineCreationCanvases(program: IrProgram): Set<IrLocal> {
  * A call of a scene helper that draws a canvas and returns its data URL
  * (`createFenceTextureUrl()`), every argument a value generation knows:
  * the string the helper returns, which generation runs in the capture
- * browser (the entry compiler's `browserGeneratedString`), so the helper's
+ * browser, so the helper's
  * canvas code never runs. Whether one was folded.
  */
 function foldBrowserGeneratedStrings(
@@ -919,8 +916,7 @@ function freshLocalId(program: IrProgram): number {
 /**
  * The presentation host of a program reaching the engine without creating
  * one, which draws its primary canvas through a 2D context
- * (`canvasContextIds`), as the entry compiler's `requirePresentationHost`
- * lowers it: an engine `createEngine()` makes first in the entry, on
+ * (`canvasContextIds`): an engine `createEngine()` makes first in the entry, on
  * which its animation manager runs and whose document holds the canvas,
  * and which `startEngine` starts last. Undefined for a program drawing no
  * canvas.
@@ -1173,8 +1169,7 @@ const PINNED_WGSL_TAG = `${PINNED_PACKAGE}#wgsl`;
 /**
  * The arguments each call site passes a parameter of a function the program
  * only calls directly, where every call reads that argument through the
- * parameter (`passedArgument`, the entry compiler's inlined-argument
- * rule): a read of the parameter has their value at generation when they
+ * parameter (`passedArgument`): a read of the parameter has their value at generation when they
  * all have the same primitive one.
  */
 const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
@@ -2524,8 +2519,7 @@ function recordInitializer(local: IrLocal): IrExpression | undefined {
  * The document a value is at generation when it is a literal the program
  * reads as data (a node material's graph): its own value, or that of the
  * object or array literal a local never reassigned was declared with,
- * which generation folds as the entry compiler's `staticGraphDocument`
- * does; `UNKNOWN_AT_GENERATION` for anything computed.
+ * which generation folds; `UNKNOWN_AT_GENERATION` for anything computed.
  */
 export function generationDocument(
     expression: IrExpression,
@@ -2778,7 +2772,7 @@ export function generationValue(
 /**
  * `typeof value` the native platform answers whatever the run: a global or
  * a canvas element's member natively a function (`NATIVE_FUNCTION_GLOBALS`,
- * `CANVAS_FUNCTION_MEMBERS`, the entry compiler's); undefined otherwise.
+ * `CANVAS_FUNCTION_MEMBERS`); undefined otherwise.
  */
 export function nativeTypeof(operand: IrExpression): "function" | undefined {
     const read = unview(operand);
@@ -3098,15 +3092,13 @@ function bodyValue(
 }
 
 /**
- * A library call generation answers, as the entry compiler's browser
- * evaluation does: a known number's or string's method (`knownMethodCall`),
+ * A library call generation answers: a known number's or string's method (`knownMethodCall`),
  * `parseFloat` of a known string, and a read of a query a
  * `URLSearchParams` built from a known text holds (search-params.ts).
  */
 /**
  * Whether generation reads an approximated `Math` member's JavaScript
- * value (`foldMathCall`'s `formatted`): only where the entry compiler
- * does, into text JavaScript formats (a number's `toFixed`) or an
+ * value (`foldMathCall`'s `formatted`): only into text JavaScript formats (a number's `toFixed`) or an
  * argument of a function it evaluates for a scalar; the exact members fold
  * everywhere.
  */
@@ -3175,8 +3167,8 @@ function generationCall(
             values,
             pattern,
         );
-    // A `Math` member of numbers generation knows, as the entry compiler
-    // folds it (`foldMathCall`, the one table).
+    // A `Math` member of numbers generation knows (`foldMathCall`, the one
+    // table).
     const math = /^Math\.(\w+)$/.exec(call.callee.name);
     if (math) {
         const numbers = values.filter(
@@ -3360,7 +3352,7 @@ function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
 /**
  * A module-relative asset helper's call (`moduleRelativeAssetHelper`)
  * against the module's own URL, its path a string generation knows, as the
- * package path the entry compiler folds it to (`moduleRelativeUrl`). Its
+ * package path it folds to (`moduleRelativeUrl`). Its
  * operands run no code (`hasEffects`): the fold drops their evaluation.
  * A helper no call reaches any more is absorbed, so emission spells none.
  */
@@ -3454,8 +3446,7 @@ const moduleAssetUrls = new WeakMap<IrProgram, Set<string>>();
 /**
  * The URLs the program's calls of the module-relative asset helper name
  * (`demoAssetUrl("./brdf.png", import.meta.url)`): the packaged files a
- * URL generation knows nothing of may select, as the entry compiler's
- * `staticAssetUrlCandidates`.
+ * URL generation knows nothing of may select (`staticAssetUrlCandidates`).
  */
 export function moduleRelativeAssetUrls(program: IrProgram): readonly string[] {
     return [...(moduleAssetUrls.get(program) ?? [])].sort();
@@ -3496,8 +3487,8 @@ export function isGeneratedGltfData(expression: IrExpression): boolean {
 }
 
 /**
- * A call of a glTF producer (`gltfProducerShape`), run at generation as the
- * entry compiler's `compileExecutedGltfFunctionCall` runs it, closed: the
+ * A call of a glTF producer (`gltfProducerShape`), run at generation,
+ * closed: the
  * call is `loadGltf(engine, document)` over the `data:` URL its run built
  * (`isGeneratedGltfData`), and a producer no other call reaches goes.
  */
@@ -3576,8 +3567,7 @@ export function bakedVideoOf(
 
 /**
  * A bounded video producer (`executedVideoFunctionShape`), run at
- * generation as the entry compiler's `compileExecutedVideoFunctionCall`
- * runs it: its body becomes the video it returns, the frame generation
+ * generation: its body becomes the video it returns, the frame generation
  * baked (`createBakedVideo`), held by the record it returns, whose method
  * writes the readyState the bake measured it to leave
  * (`setBakedVideoReadyState`). Awaiting nothing then, its awaits settle
@@ -3764,8 +3754,7 @@ export function isDocumentPart(expression: IrExpression): boolean {
 }
 
 /**
- * An await of a compressed JSON document, decoded at generation as the
- * entry compiler's `compileCompressedJsonCall` decodes it: a call of a
+ * An await of a compressed JSON document, decoded at generation: a call of a
  * gzip/base64 JSON decoder (`isGzipBase64JsonDecoder`) over a string
  * generation knows, its `then` of an input-name alias restorer
  * (`isInputNameAliasRestorer`), or a call without arguments of a function
@@ -4072,8 +4061,7 @@ function foldIteration(
 
 /**
  * Each `for...of` over a list a decoded document holds, which no run
- * reads: unrolled at generation, as the entry compiler expands a loop over
- * static data, into one block per element of its body as generation knows
+ * reads: unrolled at generation, into one block per element of its body as generation knows
  * it there (`foldIteration`), an element a jump leaves before anything
  * runs leaving none. A loop it cannot unroll stays, and a run reading the
  * document refuses. What only such a loop read goes after: a declaration
@@ -4187,8 +4175,7 @@ function dropUnreadArguments(
  * Each `list.forEach(callback)` statement over a read-only array literal
  * (`literalElements`) whose callback (`iterationElementTaker`), an arrow
  * function holding no function of its own, reaches an engine operation:
- * unrolled at generation, as the entry compiler unrolls a static iteration
- * (`staticIterationCall`), into one block per element of the callback's body
+ * unrolled at generation (`staticIterationCall`), into one block per element of the callback's body
  * as generation knows it there (`foldIteration`): its element at the
  * element's literal, its index at the element's, a bare `return` the end of
  * the element's statements, each local it declares a fresh local of the
@@ -4260,8 +4247,8 @@ function unrollLiteralForEach(program: IrProgram): boolean {
  * (`literalElements`) whose callback (`iterationElementTaker`), an arrow
  * function holding no function of its own and returning one value, the
  * declarations before it ones generation folds (a destructured element's
- * parts), reaches an engine operation: unrolled at generation, as the
- * entry compiler unrolls a static iteration (`staticIterationCall`), into
+ * parts), reaches an engine operation: unrolled at generation
+ * (`staticIterationCall`), into
  * the array literal of each element's value as generation knows it there
  * (`foldIteration`), each call in it the element's own. Each element's
  * operations are then expressions of their own (an awaited
@@ -4401,8 +4388,8 @@ function unrollLiteralMap(program: IrProgram): boolean {
 
 /**
  * The calls of program helpers called at two sites or more that the
- * engine reach follows no record through, inlined at each call site, as
- * the entry compiler inlines each call: each call's operations are then
+ * engine reach follows no record through, inlined at each call site: each
+ * call's operations are then
  * expressions of its own, which the reach walks and emission spells per
  * call.
  * - A call that is a statement or a declaration's value, of a helper
@@ -4545,8 +4532,8 @@ function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
             rewriteBlocks(fn.body, (statement) => {
                 // An array literal, or an awaited `Promise.all` of one, one
                 // of whose elements such a call is: each element a
-                // declaration of its own in order, as the entry compiler
-                // runs that input (its ordered setup input), awaited where
+                // declaration of its own in order (an ordered setup input),
+                // awaited where
                 // the `Promise.all` awaits it (a settled helper's call
                 // completes); the value the array of them.
                 const whole =
@@ -5078,8 +5065,8 @@ function returnedFor(
  * Each call of a parameter nothing reassigns that every call site passes
  * the same function literal (`passedArguments`), one capturing no local
  * and returning one value, every argument a constant or a local nothing
- * reassigns: that value for the call's arguments (`returnedFor`), as the
- * entry compiler inlines a callback it is handed; a call site then passes
+ * reassigns: that value for the call's arguments (`returnedFor`); a call
+ * site then passes
  * the parameter nothing (`dropUnreadArguments`). Generation folds what it
  * folds of the value (a module-relative asset URL,
  * `foldModuleRelativeAssets`). Whether one was.
@@ -5416,12 +5403,11 @@ export function jsonArgument(
 }
 
 /**
- * A pass over decoded documents, as the entry compiler's
- * `compileCompressedJsonCall` folds one: the input-name alias restorer
+ * A pass over decoded documents: the input-name alias restorer
  * over a document (`restoreInputNameAliases`), or a function a module
  * other than the entry's declares, called with a document and data
- * generation knows, run at generation (`executeApplicationFunction`, the
- * entry compiler's `derivedJsonPass`) without writing through its
+ * generation knows, run at generation (`executeApplicationFunction`)
+ * without writing through its
  * arguments: what it returns. Undefined for any other call.
  */
 function documentPass(
@@ -5641,8 +5627,7 @@ export function isFetchedGltfData(expression: IrExpression): boolean {
 /**
  * A fetch of a URL generation knows, with at most a cache mode, whose
  * response the program reads only through `ok` and one `arrayBuffer()`
- * that `loadGltf` parses: the entry compiler's generation-time response
- * (`compileStaticFetch`). `ok` folds to true, the bytes to the URL
+ * that `loadGltf` parses: a generation-time response. `ok` folds to true, the bytes to the URL
  * (`isFetchedGltfData`), and the fetch and its response go; the engine
  * reach packages the file, refusing one it cannot read or that needs a
  * base URL. Any other fetch stays, which emission refuses.
@@ -5796,7 +5781,7 @@ function foldPackagedFetches(program: IrProgram): void {
 
 /**
  * Whether a value is the module's own URL: `import.meta.url`, or a local
- * never reassigned declared with it, as the entry compiler's binding reads it.
+ * never reassigned declared with it.
  */
 function isModuleUrl(expression: IrExpression): boolean {
     const read = unview(expression);
@@ -5816,8 +5801,7 @@ function isModuleUrl(expression: IrExpression): boolean {
 
 /**
  * Reads a pinned constant's member (`PhysicsShapeType.SPHERE`) as the
- * constant it is (`pinnedConstantProperty`), as the entry compiler reads
- * one: the pin declares no object holding it.
+ * constant it is (`pinnedConstantProperty`): the pin declares no object holding it.
  */
 function foldPinnedConstants(
     program: IrProgram,
@@ -5899,8 +5883,8 @@ function spriteRendererHookPushes(
 /**
  * A statement subscribing a handler to a character controller's trigger
  * collisions (`controller.onTriggerCollisionObservable.add(handler)`): the
- * engine operation that does (`characterControllerTriggerCollision`), as
- * the entry compiler recognizes the observable. A subscription whose
+ * engine operation that does (`characterControllerTriggerCollision`). A
+ * subscription whose
  * remover is kept stays a call, which emission refuses.
  */
 function characterTriggerSubscriptions(
@@ -5956,7 +5940,7 @@ function characterTriggerSubscriptions(
 
 /**
  * Reads the page's `location` as the values generation knows (the
- * deployment's, `deploymentLocation`), as the entry compiler folds them.
+ * deployment's, `deploymentLocation`).
  */
 function foldLocation(
     program: IrProgram,
@@ -5985,8 +5969,7 @@ function foldLocation(
 }
 
 /**
- * The page's inline module script (`IrProgram.loader`) settled as the
- * entry compiler lowers it (`PageLoader`): the branches generation
+ * The page's inline module script (`IrProgram.loader`) settled: the branches generation
  * decides pruned, its entry import must then run unconditionally, last;
  * its marker goes, the entry's own evaluation following the script.
  */
@@ -6031,7 +6014,7 @@ function settleLoader(
 
 /**
  * Declares the value a read of a query object built from a known text
- * has at generation, as the entry compiler folds it, where the reads'
+ * has at generation, where the reads'
  * receivers and arguments run no code; then erases the query objects
  * nothing reads any more: building one runs no code.
  */
@@ -6306,8 +6289,8 @@ function inert(value: IrExpression): boolean {
 
 /**
  * Keeps only the branch an `if` or a conditional expression takes where
- * generation settles its condition and evaluating it runs no code, as the
- * entry compiler lowers a condition it settled: the other branch is
+ * generation settles its condition and evaluating it runs no code: the
+ * other branch is
  * unreachable, and its machinery (an import, an engine operation) is not
  * reached. A pruned conditional is its branch viewed at its type. A test
  * of the page's canvas holds (`pageCanvasRead`).
@@ -6514,9 +6497,8 @@ export function finalObjectField(
  * for another value.
  */
 /**
- * An options literal as both pipelines resolve its conditional spreads
- * (`...(test ? { a } : {})`, the entry compiler's
- * `conditionalOptionObjects`): its fields, or its first such spread's test
+ * An options literal with its conditional spreads resolved
+ * (`...(test ? { a } : {})`): its fields, or its first such spread's test
  * and the literal with each arm's fields in the spread's place.
  */
 export type OptionLiteral =
@@ -6701,8 +6683,8 @@ function partialRecords(
 }
 
 /**
- * The engine's sample count from the count `createEngine` names, as the
- * entry compiler's `knownEngineSampleCount` reads it.
+ * The engine's sample count from the count `createEngine` names
+ * (`knownEngineSampleCount`).
  */
 export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
     return knownEngineSampleCount(
@@ -7073,7 +7055,7 @@ function settledAwait(
 /**
  * Per program (by its checker), whether the reactions a `then` call
  * registers may run at once, ahead of the code after it
- * (`reactionOrderIsUnobservable`, the entry compiler's): the stage's
+ * (`reactionOrderIsUnobservable`): the stage's
  * `order`.
  */
 const reactionsAtOnce = new WeakMap<
@@ -7142,8 +7124,8 @@ const settledHelpers = new WeakSet<IrFunction>();
  * surface canvases allow it outside a realm: `surfaceCanvasesOutsideRealm`),
  * and none of whose
  * returns hands back a promise: innermost first, so the awaits of its calls
- * settle in turn (`settledAwait`). As the entry compiler's synchronous
- * await, nothing else runs while one is pending. The awaits settled in them.
+ * settle in turn (`settledAwait`). As a synchronous await, nothing else
+ * runs while one is pending. The awaits settled in them.
  */
 function settleAwaitedHelpers(
     program: IrProgram,
@@ -7231,8 +7213,8 @@ export function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
 /**
  * Whether the program calls `fn` by name at one site at least, each awaited,
  * and takes it as a value nowhere. A call that is an element of an awaited
- * `Promise.all([...])` is awaited too: the entry compiler runs that input in
- * order, each element to completion (its ordered setup input).
+ * `Promise.all([...])` is awaited too: that input runs in order, each
+ * element to completion (an ordered setup input).
  */
 function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
     let calls = 0;
@@ -7271,7 +7253,7 @@ function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
  * Whether every call of `fn` is a statement (`void f()` included), called
  * by name or through a local its closure initializes and every read of
  * which calls it, whose activation may run to its end where it starts
- * (`activationOrderIsUnobservable`, the entry compiler's): what it runs
+ * (`activationOrderIsUnobservable`): what it runs
  * after its first await and what JavaScript runs before that touch
  * disjoint state.
  */
@@ -7409,9 +7391,8 @@ function settleAwaits(
 
 /**
  * `main().catch(reporter)` at the top level of a program without an
- * engine, whose reporter only reports (`hasOnlyReportingEffects`, the
- * entry compiler's `entryReporterPromise`: a dataset error, a diagnostic
- * element, the console): the call alone, the native uncaught-error report
+ * engine, whose reporter only reports (`hasOnlyReportingEffects`: a
+ * dataset error, a diagnostic element, the console): the call alone, the native uncaught-error report
  * standing in, its reporter's functions gone.
  */
 function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
@@ -7671,7 +7652,7 @@ function settleStatement(
         const value = settleIn(statement.value, settled, checker);
         if (value === statement.value) return undefined;
         // A discarded `await Promise.all([...])` settles to its elements,
-        // each a statement run in order, as the entry compiler emits them.
+        // each a statement run in order.
         const discarded = unview(statement.value).kind === "await";
         return discarded && value.kind === "array"
             ? {
@@ -8774,7 +8755,7 @@ const SURFACE_CANVAS_METHODS: ReadonlySet<string> = new Set([
  * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
  * read (`canvasSizeAxis`), a measure of its box (`getBoundingClientRect`)
  * or a listener's target (`addEventListener`, `removeEventListener`),
- * which emission spells over the engine (its canvas the entry compiler's
+ * which emission spells over the engine (its canvas
  * `DomEventTarget::canvas()`); any other use refuses. Returns the erased
  * lookups.
  */
@@ -8975,7 +8956,7 @@ function canvasLocals(program: IrProgram): Set<IrLocal> {
 type ReactionOrderContext = Parameters<typeof reactionOrderIsUnobservable>[0];
 
 /**
- * What the entry compiler's reaction order reads of an IR program
+ * What the reaction order reads of an IR program
  * (`reactionOrderIsUnobservable`): its files, their symbols and the
  * program's evaluation order (`EvaluationOrder.ofProgram`), its entry's
  * options; the IR pipeline takes no host page.
@@ -9030,8 +9011,8 @@ export function irPrimaryCanvasContext(
 
 /**
  * Whether the program writes a canvas's `dataset.ready`, through a local or
- * a parameter holding a canvas (the entry compiler's
- * `windowCanvasReadyGate` reads the element whatever binding holds it).
+ * a parameter holding a canvas (the element is read whatever binding holds
+ * it).
  */
 function writesCanvasReady(
     program: IrProgram,
@@ -9083,8 +9064,7 @@ function canvasDatasetWrites(
 }
 
 /**
- * Whether the program reads a member of a canvas's dataset back (the
- * entry compiler's `readsCanvasDataset`): a store is a place, not a read.
+ * Whether the program reads a member of a canvas's dataset back: a store is a place, not a read.
  */
 function readsCanvasDataset(
     program: IrProgram,
@@ -9104,9 +9084,8 @@ function readsCanvasDataset(
 
 /**
  * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`:
- * erased where its values are instrumentation, and, as the entry compiler
- * erases write-only dataset instrumentation (`erasesByContract`), wherever
- * the program reads no member of a canvas's dataset back (`datasetRead`).
+ * erased where its values are instrumentation, and, as write-only dataset
+ * instrumentation, wherever the program reads no member of a canvas's dataset back (`datasetRead`).
  * A realm's document keeps its canvas's dataset whole, as the entry
  * compiler's window application does: the ready gate its capture waits for
  * (`writesCanvasReady`) and the state a capture settles on.
@@ -9174,8 +9153,7 @@ export const DISPATCH_CUSTOM_EVENTS: ReadonlyMap<
 /**
  * `dispatchEvent(new CustomEvent(type, init))` on the window or the
  * document: the event the call constructs is the dispatch's own, so the
- * dispatch takes its type and init (as the entry compiler dispatches an
- * owned payload).
+ * dispatch takes its type and init (an owned payload).
  */
 function dispatchCustomEventsWhole(program: IrProgram): void {
     for (const fn of program.functions)
@@ -9210,8 +9188,7 @@ export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
 /**
  * `form.elements.namedItem(name)` as the form's own lookup: the
  * collection, live over the form's controls, is read for that call only,
- * so the call takes the form (as the entry compiler's
- * `compileFormNamedItem` does); another read of `elements` stays.
+ * so the call takes the form; another read of `elements` stays.
  */
 function lookUpFormItemsOnTheForm(program: IrProgram): void {
     for (const fn of program.functions)
@@ -9325,8 +9302,7 @@ function foldEventHandlerStores(program: IrProgram): void {
  * A sprite renderer's target and a texture's GPU texture as the engine
  * holds them: `setSpriteRendererTarget(renderer, null)` its target
  * cleared (`clearSpriteRendererTarget`), and `texture.texture.destroy()`
- * the texture's disposal (`destroyTexture2D`), as the entry compiler
- * spells them.
+ * the texture's disposal (`destroyTexture2D`).
  */
 function foldSpriteRenderTargets(program: IrProgram): void {
     const engineCall = (
@@ -9520,9 +9496,8 @@ function wrapPinnedOperationValues(
 }
 
 /**
- * The private Lite physics records a program reads past the public API,
- * as the entry compiler reads them (`readPhysicsProperty`,
- * `compilePhysicsMethodCall`): `body._world` and `body._hkBody`,
+ * The private Lite physics records a program reads past the public API:
+ * `body._world` and `body._hkBody`,
  * `world._bodies.includes(body)` and its `length`,
  * `world._thin?.count(body)`, `world._thin!.instance(body, index)` and
  * `world._hknp`'s body calls, each the engine operation of its member
@@ -9676,7 +9651,7 @@ function foldPhysicsPrivateMembers(program: IrProgram): void {
 
 /**
  * `getContainerMeshes({ entities: [...] })` over scene nodes the program
- * holds, the entry compiler's `compileNodeContainerMeshes`: the walk of
+ * holds: the walk of
  * its operation of its own. One cloned entity alone stays: emission holds
  * that container as the clone's asset (`containerLiteralEntity`).
  */
@@ -9724,7 +9699,7 @@ function foldNodeContainerMeshes(program: IrProgram): void {
  * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`:
  * the receiver texture's native value is the generator, which the shader
  * binds at the sampler's slot (`setShaderTexture(getCsmReceiverTexture)`),
- * as the entry compiler's `csmReceiverTexture` sets it. Another use of a
+ * as `csmReceiverTexture` sets it. Another use of a
  * receiver texture stays, which the engine reach refuses.
  */
 function foldCsmReceiverTextures(program: IrProgram): void {
@@ -9827,7 +9802,7 @@ function foldTopLevelWindowIdentity(program: IrProgram): void {
  * A read of a member of the global object no library declares and the
  * program never writes (`(globalThis as { __DEMO_ENGINE_KB?: number })
  * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
- * defines it, so it reads undefined, as the entry compiler reads it. A
+ * defines it, so it reads undefined. A
  * program handing the global object to a call may define any member: then
  * none is folded. So is a local declared with the global object
  * (`const w = window as unknown as Pickers`) whose every read is a member

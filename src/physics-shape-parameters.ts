@@ -1,7 +1,7 @@
 /**
  * The pinned `PhysicsShapeParameters` geometry lanes and their native
- * spellings: one owner for the entry compiler, its lowerer, the engine
- * operations table and the IR's engine reach.
+ * spellings: one owner for its lowerer, the engine operations table and
+ * the IR's engine reach.
  */
 
 /**

@@ -1,4 +1,3 @@
-import { EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { declaredSymbol } from "./symbols.js";
 // `Math.random = <arrow>`: the deterministic seed a scene installs before
@@ -52,7 +51,7 @@ import {
 
 export interface DeterministicRandomContext extends Pick<
     LoweringServices,
-    "libraryGlobal" | "sceneManifest" | "compileForDataSink" | "emit" | "fail"
+    "libraryGlobal" | "sceneManifest" | "emit" | "fail"
 > {}
 
 /** Whether an expression is the bare `Math.random` function reference. */
@@ -106,7 +105,7 @@ function capturedDeclarations(
         name: ts.Identifier;
         initializer: ts.NumericLiteral;
     }> = [];
-    const declared = new EmissionSet<ts.Symbol>();
+    const declared = new Set<ts.Symbol>();
     const collectDeclared = (node: ts.Node): void => {
         // A factory's parameters are bound by the call, and its own name
         // binds the declaration itself; neither is closed over.

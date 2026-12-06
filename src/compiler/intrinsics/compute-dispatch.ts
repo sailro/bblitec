@@ -1,6 +1,5 @@
 /**
- * A compute dispatch's operations, which the entry compiler and the IR
- * share: its features, its size's dimensions (x required), its options
+ * A compute dispatch's operations: its features, its size's dimensions (x required), its options
  * (a size record and `enabled`), and its spellings and refusals.
  */
 export const COMPUTE_DISPATCH = {

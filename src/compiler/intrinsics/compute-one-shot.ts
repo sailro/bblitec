@@ -1,4 +1,4 @@
-/** A compute one-shot's operations, which the entry compiler and the IR share. */
+/** A compute one-shot's operations. */
 export const COMPUTE_ONE_SHOT = {
     feature: "compute:one-shot" as const,
     createCpp: (task: string) => `bbl::create_compute_one_shot(${task})`,

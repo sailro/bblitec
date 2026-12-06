@@ -1,4 +1,4 @@
-/** A compute task's operations, which the entry compiler and the IR share. */
+/** A compute task's operations. */
 export const COMPUTE_TASK = {
     feature: "compute:task" as const,
     executionFeature: "compute:task-execution" as const,

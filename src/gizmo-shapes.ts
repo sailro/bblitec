@@ -1,6 +1,5 @@
-// The editing gizmos both pipelines lower: each widget's shape and the
-// native calls it spells, one owner (the entry compiler's
-// `compileEditGizmo`, the IR's engine operation rows).
+// The editing gizmos: each widget's shape and the native calls it spells,
+// one owner (the IR's engine operation rows).
 import {
     handleCppType,
     type ResourceKind,

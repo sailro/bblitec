@@ -35,7 +35,7 @@ export interface IrProgram {
     /**
      * The browser expressions the frontend lowered to nothing (an erased
      * browser helper's call, its result's method calls), which the
-     * adaptations count as the entry compiler's do.
+     * adaptations count.
      */
     readonly erasedBrowser: readonly ts.Node[];
     /**

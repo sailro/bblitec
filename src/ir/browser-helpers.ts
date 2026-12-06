@@ -19,14 +19,13 @@ import { unionMembers } from "../compiler/type-facts.js";
 import type { NativeHostUi } from "../compiler/types.js";
 
 /**
- * The browser-only helper calls the IR erases, as the entry compiler
- * erases them (`isBrowserOnlyHelperCall`): a call to a function of a
+ * The browser-only helper calls the IR erases (`isBrowserOnlyHelperCall`): a call to a function of a
  * module naming no pinned API, over the canvas's unobserved metadata or
  * browser values, whose result has no native data (the demos'
  * `installFetchProgress`). The IR's facts are the checker's alone and
  * conservative: an argument typed by the DOM holds native state, any data
  * property of the result is native data, and no other argument is browser
- * input, so the IR erases no call the entry compiler keeps.
+ * input.
  *
  * An erased call lowers to nothing; so does a `const` holding its result
  * and each call of a method on it, and so does a function whose every
@@ -38,7 +37,7 @@ export class BrowserHelperErasure {
     private readonly calls = new Map<ts.CallExpression, boolean>();
     private readonly erasedFunctions = new Set<ts.Node>();
     private readonly erasedResults = new Set<ts.Node>();
-    /** The expressions lowered to nothing, as the entry compiler records them (`erasedBrowserExpressions`). */
+    /** The expressions lowered to nothing (`erasedBrowserExpressions`). */
     public readonly erased: ts.Node[] = [];
 
     public constructor(

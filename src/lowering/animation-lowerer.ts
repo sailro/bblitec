@@ -481,7 +481,7 @@ ${operations}
      * finite/non-negative guard, the `group._additive` store, and the
      * owner enable.
      *
-     * The entry compiler resolves the OPTIONS at generation — the
+     * Generation resolves the OPTIONS — the
      * mutual exclusion and the sign/finiteness refuse there exactly
      * where the pin throws — so what reaches this function is the
      * reference already selected: a time, or a frame the emitted
@@ -505,8 +505,8 @@ ${operations}
                 mixerModule,
                 "setAnimationAdditive",
             );
-        // The pin refuses the option pair; the entry compiler refuses the
-        // same pair at generation, so the throw is asserted rather than
+        // The pin refuses the option pair; generation refuses the same
+        // pair, so the throw is asserted rather than
         // emitted.
         this.expectOneShape(
             setAdditive,
@@ -623,7 +623,7 @@ void set_animation_additive(
     Engine& engine,
     AnimationGroupHandle group,
     double reference_time) {
-    // The pinned guard; the entry compiler has already refused a
+    // The pinned guard; generation has already refused a
     // non-static or negative reference, so this is the runtime mirror.
     if (
         !std::isfinite(reference_time) ||

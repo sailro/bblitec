@@ -1,4 +1,3 @@
-import { EmissionSet } from "./emission-transaction.js";
 import { fileTypes } from "../file-types.js";
 import type { LoweringServices } from "./lowering-services.js";
 import ts from "typescript";
@@ -12,25 +11,14 @@ export interface BrowserFileContext extends Pick<
     LoweringServices,
     | "objectProperty"
     | "checker"
-    | "dynamicBindings"
     | "options"
-    | "defaultEngine"
     | "unwrap"
     | "resolveStaticExpression"
     | "libraryGlobal"
     | "propertyName"
     | "compileValue"
-    | "compileStringLiteral"
-    | "compileNumber"
     | "cppString"
-    | "expectArgumentCount"
-    | "expectKind"
-    | "expectSameEngine"
-    | "requireEngine"
-    | "requireDefaultEngine"
     | "reachFeature"
-    | "reachJsData"
-    | "reachFileReader"
     | "fail"
 > {}
 
@@ -48,7 +36,7 @@ export function validateFileAccept(
     if (value.length === 0) return "";
     const tokens = value.split(",").map((token) => token.trim());
     const canonical: string[] = [];
-    const extensions = new EmissionSet<string>();
+    const extensions = new Set<string>();
     for (const token of tokens) {
         if (token.length === 0) {
             context.fail(node, "File input accept contains an empty entry.");
@@ -89,5 +77,5 @@ export function validateFileAccept(
             "File input accept must contain a safe extension or a supported MIME type.",
         );
     }
-    return [...new EmissionSet(canonical)].join(",");
+    return [...new Set(canonical)].join(",");
 }

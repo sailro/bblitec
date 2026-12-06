@@ -9,8 +9,8 @@
  * guard stays where the pin keeps it, in the UBO writer. A setter's
  * texture option, where it has one, binds through its own native call;
  * the other texture slots are rejected: each needs its own binding pair,
- * and no reached scene carries one. Both pipelines read this table; the
- * native call is the operation's (`ENGINE_OPERATIONS`).
+ * and no reached scene carries one. The native call is the operation's
+ * (`ENGINE_OPERATIONS`).
  */
 import {
     pinnedDefaultColor3,
@@ -369,7 +369,7 @@ export function pbrLayerArguments(
  * translucency plus one thickness texture, every value static, since the
  * pinned material block is composed at generation. The pin's colour and
  * intensity texture arms and their live UV transforms are refused until a
- * reached scene measures them. Both pipelines read this table.
+ * reached scene measures them.
  */
 export const PBR_SUBSURFACE = {
     refusal:
@@ -442,7 +442,6 @@ export type PbrSubsurfaceField = (typeof PBR_SUBSURFACE.fields)[number];
  * both file-texture slots and the alpha-only metallic-map switch, which the
  * setter stamps where supplied before it registers the extension (an empty
  * object too). A colour alone decides the fragment arm, so it is static then.
- * Both pipelines read this table.
  */
 export const PBR_METALLIC_REFLECTANCE = {
     feature: "material:metallic-reflectance",

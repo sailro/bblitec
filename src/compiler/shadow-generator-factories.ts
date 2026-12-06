@@ -1,6 +1,5 @@
 /**
- * The pinned shadow generator factories' rows and what both pipelines read
- * of them: an option's spelling in a factory's options struct and what
+ * The pinned shadow generator factories' rows and what is read of them: an option's spelling in a factory's options struct and what
  * `setShadowTaskCasterMeshes` records.
  */
 import type { SceneManifestRecorder } from "./scene-manifest.js";

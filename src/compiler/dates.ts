@@ -1,7 +1,5 @@
-import { EmissionMap } from "./emission-transaction.js";
-
 /** The calendar and clock fields the `get<Field>`/`getUTC<Field>` getters read. */
-const DATE_FIELDS: ReadonlyMap<string, string> = new EmissionMap([
+const DATE_FIELDS: ReadonlyMap<string, string> = new Map([
     ["FullYear", "year"],
     ["Month", "month"],
     ["Date", "date"],
@@ -13,7 +11,7 @@ const DATE_FIELDS: ReadonlyMap<string, string> = new EmissionMap([
 ]);
 
 /** How many fields each `set<Field>`/`setUTC<Field>` setter takes, from its own on. */
-const DATE_SETTER_ARITY: ReadonlyMap<string, number> = new EmissionMap([
+const DATE_SETTER_ARITY: ReadonlyMap<string, number> = new Map([
     ["FullYear", 3],
     ["Month", 2],
     ["Date", 1],

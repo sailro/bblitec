@@ -1,5 +1,5 @@
 // A mesh's private primitive state (`mesh._topology`, `_primitive`,
-// `_primitiveFeatures`), which both pipelines store into its record.
+// `_primitiveFeatures`), which a store writes into its record.
 import type { TableOption } from "./table-options.js";
 import { stringLiteral } from "../cpp-literals.js";
 

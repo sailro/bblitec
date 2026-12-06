@@ -9,7 +9,6 @@
 // forwarded whole to the pin's own factory, which clamps them at composition
 // (`pinned-screen-space.ts`) -- so a default or a range the pin changes is
 // the pin's answer, not this file's.
-import { EmissionSet } from "../emission-transaction.js";
 import { handleCppType } from "../data-types.js";
 import {
     screenSpaceFacts,
@@ -25,7 +24,7 @@ import {
 } from "./post-process-options.js";
 
 /** The config members the task reads as handles rather than settings. */
-const HANDLE_OPTIONS = new EmissionSet([
+const HANDLE_OPTIONS = new Set([
     "name",
     "sourceTexture",
     "depthTexture",
@@ -38,7 +37,7 @@ const HANDLE_OPTIONS = new EmissionSet([
  * One screen-space task of `intrinsic`: its name, settings and which
  * optional textures it names, generation's; the generated factory's
  * arguments after the engine (`bbl::create_screen_space_task_<index>`),
- * the run's. Both pipelines decide it here.
+ * the run's.
  */
 export function decideScreenSpaceTask(
     descriptor: TaskDescriptor,

@@ -1,5 +1,5 @@
 // Geometry renderer tasks: `createGeometryRendererTask`'s descriptor,
-// decided once for both pipelines, and the render textures a geometry task
+// decided once, and the render textures a geometry task
 // publishes.
 //
 // The descriptor's names, attachment types, formats and clear values are

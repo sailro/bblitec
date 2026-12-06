@@ -1,11 +1,6 @@
-import type { NativeDeclaration } from "./native-declarations.js";
 import type { Feature } from "./types.js";
 import { reachesShadowGenerator } from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
-import {
-    type NativeFunctionDefinition,
-    type DataPreamble,
-} from "./source-units.js";
 
 /**
  * The output projection: the feature→sources authority and the renders
@@ -696,26 +691,14 @@ interface MainCppProjection {
     imageDecodeReached: boolean;
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
-    audioSessionReached?: boolean;
     continuationStorageReached?: boolean;
     /** A reached constructed promise can end a synchronous activation at its await. */
     pendingActivations?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
-    renderDataPreamble: () => DataPreamble;
-    /**
-     * The PBR plugin list algebra and the derived shader variants, over the
-     * signatures and recipes the whole program reaches.
-     */
-    renderMaterialFunctions?: () => string;
-    nativeFunctions: readonly NativeFunctionDefinition[];
-    staticNativeDeclarations: readonly string[];
     /** The emitted entry-body lines; the render marks unused locals in place. */
     body: string[];
-    /** The admitted entry statements before the sole top-level startEngine. */
-    physicsDebugConstructionBody?: readonly string[];
-    nativeDeclarations?: ReadonlyMap<string, NativeDeclaration>;
 }
 
 /** What main.cpp's includes depend on. */

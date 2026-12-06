@@ -1,6 +1,6 @@
 /**
  * A shader stage's builder run at generation over arguments with numbers
- * generation does not know, for both pipelines.
+ * generation does not know.
  *
  * Native pipelines are generated before the program runs, so a stage
  * spelling a run-time number is one pipeline whose material block receives

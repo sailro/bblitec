@@ -1,13 +1,11 @@
 /**
  * Constructions at a time and a count generation does not know (in a
  * loop, a run-time branch or a callback; in a function its caller runs
- * more than once), the consequences both pipelines give them: what such a
+ * more than once), and their consequences: what such a
  * construction records becomes a runtime profile rather than a definite
  * row, a mesh draws through its profile, and a material takes no scene
- * material slot. Which constructions those are is each pipeline's own
- * decision.
+ * material slot.
  */
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import type {
     CompositionMark,
     SceneManifestRecorder,
@@ -20,7 +18,7 @@ import type {
  * remain ordinary runtime numeric expressions.
  */
 const runtimeProfileMeshFactories: ReadonlyMap<string, readonly string[]> =
-    new EmissionMap([
+    new Map([
         ["createBox", []],
         ["createPlane", []],
         ["createGround", ["subdivisions"]],
@@ -30,7 +28,7 @@ const runtimeProfileMeshFactories: ReadonlyMap<string, readonly string[]> =
     ]);
 /** The native factories with a closed call-site profile, not a baked body. */
 export const runtimeProfileConstructionIntrinsics: ReadonlySet<string> =
-    new EmissionSet([
+    new Set([
         ...runtimeProfileMeshFactories.keys(),
         "createMeshFromData",
         // A line system is a data mesh over its line material.

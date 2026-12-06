@@ -8,7 +8,7 @@ import type { LoweringServices } from "./lowering-services.js";
 /**
  * The packaged files a URL with unknown fragments (undefined parts) can
  * name: the files of the one local directory its known prefix names that
- * its known parts frame. Both pipelines read it.
+ * its known parts frame.
  */
 export function packagedFiles(
     context: {

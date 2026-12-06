@@ -28,7 +28,7 @@ function promiseExecutor(
  * unwrapped: the single-frame yield a pinned scene uses to let one more
  * frame draw. Matched structurally, never by counting `new Promise`: a
  * multi-frame wait or one that resolves on another condition is not it.
- * How both pipelines lower it: `BrowserErasure.isFrameYield`.
+ * Its lowering: `BrowserErasure.isFrameYield`.
  */
 export function isFrameYield(
     expression: ts.Expression,

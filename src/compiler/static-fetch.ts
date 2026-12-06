@@ -16,21 +16,14 @@ export interface StaticFetchContext extends Pick<
     | "options"
     | "compileValue"
     | "unwrap"
-    | "compileStringLiteral"
-    | "staticAssetUrlCandidates"
     | "cppString"
     | "libraryGlobal"
     | "assetRegistry"
-    | "reachJsData"
     | "reachFeature"
-    | "probeEmission"
     | "propertyName"
     | "fail"
     | "checker"
     | "sourceFiles"
-    | "inlinedCallArgument"
-    | "inlinedParameterArgument"
-    | "runCallOverHeldData"
 > {}
 
 export function readablePackagedAsset(
@@ -59,7 +52,7 @@ export interface PackagedFetchCandidate {
  * The packaged candidate a run-time fetch of a URL generation knows
  * selects: its file, packaged as binary, keyed by the URL; no output where
  * the deployment's public directory holds no file there, which rejects when
- * fetched, as a URL outside the package does. Both pipelines read it.
+ * fetched, as a URL outside the package does.
  */
 export function packagedFetchCandidate(
     context: Pick<StaticFetchContext, "assetRegistry" | "options">,
@@ -143,7 +136,6 @@ export function packagedResponsesRegistrationCpp(
  * name under the prefix and the URL a fetch of it requests: the closed set
  * a run-time name selects among. Undefined for a prefix naming no local
  * directory (a network one); a refusal for one holding no readable file.
- * Both pipelines package it.
  */
 export function packagedDirectory(
     context: Pick<StaticFetchContext, "options">,
@@ -211,7 +203,6 @@ export function packagedDirectory(
 /**
  * The packaged-asset path the `std::string` `keyCpp` selects among the
  * `(key, output)` string pairs `tableCpp` holds, an unknown key throwing.
- * Both pipelines spell it.
  */
 export function packagedAssetLookupCpp(
     tableCpp: string,

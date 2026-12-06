@@ -12,7 +12,6 @@
  * way `LoweringContext.assertSuppliedOptions` refuses one for a pinned body,
  * because the factory would take its default for it silently.
  */
-import { EmissionMap, EmissionSet } from "../emission-transaction.js";
 import ts from "typescript";
 import {
     sharedPinnedContext,
@@ -47,10 +46,7 @@ interface DeclaredMember {
     readonly type: ts.TypeNode;
 }
 
-const memberCache = new EmissionMap<
-    string,
-    ReadonlyMap<string, DeclaredMember>
->();
+const memberCache = new Map<string, ReadonlyMap<string, DeclaredMember>>();
 
 /** Membership uses the same own and inherited members as type classification. */
 export function pinnedOptionDeclares(
@@ -102,13 +98,13 @@ function configMembers(
             `Expected ${factory.factory} to take its config interface first.`,
         );
     }
-    const members = new EmissionMap<string, DeclaredMember>();
+    const members = new Map<string, DeclaredMember>();
     collectInterfaceMembers(
         source,
         factory.module,
         config.typeName.text,
         members,
-        new EmissionSet(),
+        new Set(),
     );
     memberCache.set(cacheKey, members);
     return members;

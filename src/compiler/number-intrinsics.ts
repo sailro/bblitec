@@ -1,9 +1,8 @@
-import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";
 import { typedArrayClassBytesPerElement } from "./data-types/typed-arrays.js";
 import type { LibraryGlobal } from "./symbols.js";
 
-const constants: ReadonlyMap<string, number> = new EmissionMap([
+const constants: ReadonlyMap<string, number> = new Map([
     ["MAX_SAFE_INTEGER", Number.MAX_SAFE_INTEGER],
     ["MIN_SAFE_INTEGER", Number.MIN_SAFE_INTEGER],
     ["EPSILON", Number.EPSILON],
@@ -30,7 +29,7 @@ export function numberConstant(
 const predicates: ReadonlyMap<
     string,
     { cpp: string; fold: (value: number) => boolean }
-> = new EmissionMap([
+> = new Map([
     ["isFinite", { cpp: "std::isfinite", fold: Number.isFinite }],
     ["isNaN", { cpp: "std::isnan", fold: Number.isNaN }],
     [
@@ -55,7 +54,7 @@ export type NumberFormat = "toFixed" | "toPrecision" | "toExponential";
 const NUMBER_FORMAT_DIGITS: ReadonlyMap<
     NumberFormat,
     readonly [number, number]
-> = new EmissionMap<NumberFormat, readonly [number, number]>([
+> = new Map<NumberFormat, readonly [number, number]>([
     ["toFixed", [0, 100]],
     ["toPrecision", [1, 100]],
     ["toExponential", [0, 100]],

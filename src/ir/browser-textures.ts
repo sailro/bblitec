@@ -1,6 +1,6 @@
 /**
- * Bounded browser texture producers (`browserTextureFunctionShape`), as the
- * entry compiler bakes them: a call `producer(engine)` (awaited where the
+ * Bounded browser texture producers (`browserTextureFunctionShape`), baked:
+ * a call `producer(engine)` (awaited where the
  * producer is asynchronous) runs in Chromium at generation, and stands in
  * the program as what it returned, each texture a `bakedBrowserTexture`
  * call the engine reach spells (`bakedTextureCreation`).

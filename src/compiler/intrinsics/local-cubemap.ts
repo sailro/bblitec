@@ -8,7 +8,7 @@ import {
 } from "../../pinned-local-cubemap.js";
 
 /**
- * The local-cubemap family's rules, in either pipeline: every call is
+ * The local-cubemap family's rules: every call is
  * static and runs before registration; its plan is packed at generation
  * (`packLocalCubemapSync`) into the packet a material record holds.
  */

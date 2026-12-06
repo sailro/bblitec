@@ -48,7 +48,7 @@ export const LINEAR_DEPTH_OPTIONS: readonly string[] = ["near", "far"];
 /**
  * A call's plane pair: each plane the option `plane` finds, a number
  * generation knows (`known`), or the pin's own default where the call
- * names none. The entry compiler's and the IR's engine reach alike.
+ * names none.
  */
 export function linearDepthPlanes(
     plane: (name: "near" | "far") =>

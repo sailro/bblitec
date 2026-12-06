@@ -104,7 +104,6 @@ interface LiveGraphInput {
     targetBlockId: number | null;
     targetConnectionName: string | null;
     value?: unknown;
-    valueType?: string;
 }
 
 /** One parsed block, as the pin's `ParsedParticleBlock` serializes. */

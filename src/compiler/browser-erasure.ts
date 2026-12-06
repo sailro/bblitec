@@ -19,7 +19,7 @@ import { HOST_PRIMARY_CANVAS_ID } from "../host-primary-canvas.js";
 
 /**
  * Each program's primary canvas ids, keyed by its entry: a fact of the
- * parsed program, so a replay or a declined probe keeps it.
+ * parsed program.
  */
 const primaryCanvasIdsByEntry = new WeakMap<
     ts.SourceFile,
@@ -28,8 +28,8 @@ const primaryCanvasIdsByEntry = new WeakMap<
 
 /**
  * What the engine canvas ids read of a program: its files and their
- * symbols, and whether a host page authors its canvas. The entry compiler
- * passes its lowering services; the IR builds one from its program.
+ * symbols, and whether a host page authors its canvas, which the IR builds
+ * from its program.
  */
 export interface PrimaryCanvasContext {
     readonly checker: ts.TypeChecker;

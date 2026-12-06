@@ -270,8 +270,8 @@ function unicodeUnitPattern(
 }
 
 /**
- * A RegExp of a known pattern and flags as `bbl::js::RegExp` constructs it,
- * for the entry compiler and the IR alike: the g, i and u flags (another
+ * A RegExp of a known pattern and flags as `bbl::js::RegExp` constructs it:
+ * the g, i and u flags (another
  * refuses; `site` names the construct), a `u` pattern rewritten over UTF-16
  * units with its case folding (`unicodeUnitPattern`). `pattern` is the
  * pattern the runtime matches.

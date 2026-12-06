@@ -957,8 +957,8 @@ function element(
 }
 
 /**
- * The retained UI's element operations (`ui-operations.ts`, shared with
- * the entry compiler), on a program's engine: elements created with a tag
+ * The retained UI's element operations (`ui-operations.ts`), on a program's
+ * engine: elements created with a tag
  * generation knows, appended, their attributes and class lists written.
  * An element is its `handle:ui-element`, a class list its element's.
  */
@@ -1501,8 +1501,8 @@ function uiRows(): [string, Speller][] {
             },
         ],
         // Web Animations stay outside the retained UI: an element's
-        // animation is the entry compiler's no-op (its
-        // `substituted-ui-runtime` adaptation), the state around it kept.
+        // animation is a no-op (the `substituted-ui-runtime` adaptation),
+        // the state around it kept.
         [
             "Animatable.prototype.animate",
             (call, spelling) => {
@@ -1512,8 +1512,7 @@ function uiRows(): [string, Speller][] {
         ],
         // The canvas the engine draws to takes keyboard focus natively; a
         // retained UI element, a realm application's canvas included,
-        // through the UI's focus (`focusVisible` not spelled yet), as the
-        // entry compiler focuses it.
+        // through the UI's focus (`focusVisible` not spelled yet).
         [
             "HTMLOrSVGElement.prototype.focus",
             (call, spelling) => {
@@ -1584,7 +1583,7 @@ function uiRows(): [string, Speller][] {
                     UI_PROJECTED_ATTRIBUTES.has(attribute.toLowerCase())
                 )
                     spelling.refuse(
-                        `The attribute '${attribute}', which the entry compiler lowers by what it knows of the element, is not spelled yet.`,
+                        `The attribute '${attribute}', which lowers by what is known of the element, is not spelled yet.`,
                     );
                 return {
                     cpp: uiSetAttributeCpp(
@@ -1747,8 +1746,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
                               "self outside a worker module is not spelled yet.",
                           ),
             ],
-            // The focused element, as the entry compiler reads it
-            // (`ui_active_element`).
+            // The focused element (`ui_active_element`).
             [
                 "document.activeElement",
                 (spelling) => ({
@@ -1808,9 +1806,7 @@ export const IR_GLOBAL_VALUES: ReadonlyMap<
 
 /**
  * The listener family an element's listener for `type` joins: a named one,
- * an element's load and error being its resource's, and its resize none,
- * as the entry compiler's listener on an element node
- * (`emitDomEventListener`).
+ * an element's load and error being its resource's, and its resize none.
  */
 function elementListenerFamily(
     type: string,
@@ -1954,8 +1950,7 @@ const ELEMENT_LISTENER_CHANGES: ReadonlySet<string> = new Set([
 
 /**
  * `element.addEventListener(type, listener)` and `removeEventListener` on a
- * retained element, through the entry compiler's DOM listener families
- * (`dom-listeners.ts`): a type an element's family dispatches, generation
+ * retained element, through the DOM listener families (`dom-listeners.ts`): a type an element's family dispatches, generation
  * knowing it, options it knows (`knownListenerOptions`), and a program
  * function, its identity the
  * function's (one the call creates, or one a local holds). An added one
@@ -2006,7 +2001,7 @@ function domListenerRows(): [string, Speller][] {
                 spelling,
             );
             // The engine's surface canvas outside a realm: the engine's own
-            // canvas target, as the entry compiler's.
+            // canvas target.
             const surface = spelling.surfaceCanvasEngine();
             const element = surface
                 ? undefined
@@ -2060,8 +2055,8 @@ function domListenerRows(): [string, Speller][] {
                 held: "void",
             };
         };
-    // A pointer capture on a retained element (the entry compiler's
-    // `POINTER_CAPTURE_OPERATIONS`), the element evaluated before the id.
+    // A pointer capture on a retained element (`POINTER_CAPTURE_OPERATIONS`),
+    // the element evaluated before the id.
     const capture =
         (name: string, operation: string): Speller =>
         (call, spelling) => {
@@ -2221,8 +2216,8 @@ function listenerCallback(
 }
 
 /**
- * The family of a window listener for `type` the entry compiler spells as
- * a DOM listener on the window (`DomEventTarget::window()`,
+ * The family of a window listener for `type` spelled as a DOM listener on
+ * the window (`DomEventTarget::window()`,
  * `windowListenerFamily`): a named one reaching no feature beyond
  * `input:dom`.
  */
@@ -2336,7 +2331,7 @@ function domTargetChange(
  * and rejection reports (`window_on_application_error`) and its custom
  * events (`on_dom_custom`), each listener a function the call creates,
  * called with its event as a record (`application_error_value`,
- * `custom_event_value`), as the entry compiler's window listeners read it.
+ * `custom_event_value`).
  */
 function windowListenerRows(): [string, Speller][] {
     const domChange = (
@@ -2438,8 +2433,8 @@ function customListenerChangeCpp(
 
 /**
  * `document.addEventListener("visibilitychange", listener)` and its
- * removal: the engine's document visibility (`on_visibility_change`), as
- * the entry compiler's platform listener, the listener a program function
+ * removal: the engine's document visibility (`on_visibility_change`), the
+ * listener a program function
  * declaring no parameter; a custom event's, a program function declaring
  * at most its event (`customListenerChangeCpp`).
  */
@@ -2539,8 +2534,7 @@ function documentListenerRows(): [string, Speller][] {
 /**
  * `Object.defineProperty(globalThis, name, { get, configurable })` in an
  * application realm: a host accessor (`devicePixelRatio`) the getter
- * answers (`defineHostAccessor`), as the entry compiler defines it; the
- * descriptor a literal of a getter and a known `configurable`.
+ * answers (`defineHostAccessor`); the descriptor a literal of a getter and a known `configurable`.
  */
 function hostAccessorRows(): [string, Speller][] {
     return [
@@ -2623,7 +2617,7 @@ function windowObjectRows(): [string, Speller][] {
               );
     return [
         // The engine's gamepad slots, each a snapshot of its gamepad
-        // (`gamepads_value`), as the entry compiler's `platform_gamepads`.
+        // (`gamepads_value`).
         [
             "navigator.getGamepads",
             (call, spelling) => {
@@ -2865,8 +2859,8 @@ function webStorageArea(name: string): keyof typeof WEB_STORAGE_AREAS {
 }
 
 /**
- * `localStorage` and `sessionStorage`'s methods (`STORAGE_METHODS`), as
- * the entry compiler calls them (`storageValue`): each the area's own
+ * `localStorage` and `sessionStorage`'s methods (`STORAGE_METHODS`,
+ * `storageValue`): each the area's own
  * operation on string keys and values, `getItem` answering null for a
  * missing key.
  */
@@ -2947,7 +2941,7 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         ),
         // The web platform objects, each the IR runtime's HostObject
         // (platform:web-objects): a Compression Stream's zlib transform,
-        // and a Blob and its object URLs the entry compiler's file bridge.
+        // and a Blob and its object URLs the file bridge.
         ...webAudioRows().map(([name]): [string, readonly Feature[]] => [
             name,
             webAudioFeatures(name),
@@ -3090,7 +3084,7 @@ function promiseRows(): [string, Speller][] {
 
 /**
  * RegExp: a construction of known pattern and flags is a literal's
- * (`regexpConstruction`, the entry compiler's); another is made at run
+ * (`regexpConstruction`); another is made at run
  * time, where the `u` flag's rewrite is not.
  */
 function regexpRows(): [string, Speller][] {
@@ -3250,8 +3244,8 @@ function searchParamsRows(): [string, Speller][] {
 }
 
 /**
- * Date: its time value and its UTC fields, by the entry compiler's rules
- * (`dateFieldMethod`, `dateUtcArgumentsCpp`). Local time (a string form,
+ * Date: its time value and its UTC fields (`dateFieldMethod`,
+ * `dateUtcArgumentsCpp`). Local time (a string form,
  * calendar fields, `get<Field>`) is the platform's, which these rows do
  * not reach.
  */
@@ -3829,8 +3823,8 @@ function objectUrlRows(): [string, Speller][] {
 /**
  * A Web Audio graph an application builds: its context's node factories and
  * decode, a node's edges and a source's schedule, a parameter's automation,
- * each held as the handle the entry compiler holds and spelled through the
- * records both pipelines share (`webAudioMemberCall`); each row's features
+ * each held as its handle and spelled through its records
+ * (`webAudioMemberCall`); each row's features
  * are `webAudioFeatures`.
  */
 function webAudioRows(): [string, Speller][] {
@@ -4216,8 +4210,8 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 >([
     ...mathRows(),
     ...workerRows(),
-    // Browser instrumentation, which the entry compiler erases: the
-    // arguments run, and nothing is written (`console_erased`).
+    // Browser instrumentation, erased: the arguments run, and nothing is
+    // written (`console_erased`).
     ...CONSOLE_METHODS.map((method): [string, Speller] => [
         `console.${method}`,
         (call, spelling) => ({
@@ -4775,8 +4769,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         },
     ],
     // The native window has no session history or address bar: a state
-    // entry changes nothing a run observes but its arguments' evaluation
-    // (the entry compiler erases the call).
+    // entry changes nothing a run observes but its arguments' evaluation.
     ...["history.replaceState", "history.pushState"].map(
         (name): [string, Speller] => [
             name,
@@ -4820,7 +4813,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                     spelling.refuse(
                         "A dispatched CustomEvent's type is a custom event name generation knows.",
                     );
-                // A nullish init is none, as the entry compiler's absent one.
+                // A nullish init is none, as an absent one.
                 const absent = jsonAbsenceCpp("undefined");
                 const options = init
                     ? `[](const bbl::ir::Value& init) { return bbl::ir::is_nullish(init) ? ${absent} : bbl::js::json_parse(bbl::ir::json_stringify(init)); }(${spelling.convert(init, "value")})`

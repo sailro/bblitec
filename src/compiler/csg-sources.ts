@@ -1,8 +1,7 @@
 /**
  * A CSG source mesh as generation replays it: the builder call that made the
- * mesh, and its options as numbers. The entry compiler and the IR's engine
- * reach both decide a CSG solid's source here, each over its own reading of
- * the syntax (`CsgSourceServices`) and of the options' numbers
+ * mesh, and its options as numbers, over the engine reach's reading of the
+ * syntax (`CsgSourceServices`) and of the options' numbers
  * (`CsgBuilderOptions`).
  */
 import ts from "typescript";
@@ -164,8 +163,8 @@ export function csgSourceMesh(
 
 /**
  * `createMeshFromCsg`: the pinned bake of a solid, one mesh from its
- * packaged streams (`CSG_OUTPUT_MESH`). Both pipelines plan, bake and
- * refuse it here; what it reaches is the rows' (`CSG_OUTPUT_FEATURES`).
+ * packaged streams (`CSG_OUTPUT_MESH`), planned, baked and refused here;
+ * what it reaches is the rows' (`CSG_OUTPUT_FEATURES`).
  */
 export const CSG_OUTPUT = {
     sourceRefusal:
@@ -191,8 +190,8 @@ export const CSG_OUTPUT = {
  * `createMeshFromCsg2` / `createMeshesFromCsg2`: the pinned bake of a
  * solid, each output a mesh from its packaged streams (`CSG_OUTPUT_MESH`)
  * with its slot's material, which the list names among Standard
- * materials. Both pipelines bake and refuse it here; what it reaches is
- * the rows' (`CSG2_OUTPUT_FEATURES`).
+ * materials, baked and refused here; what it reaches is the rows'
+ * (`CSG2_OUTPUT_FEATURES`).
  */
 export const CSG2_OUTPUT = {
     materialListRefusal:

@@ -159,21 +159,6 @@ export function wrappersUnder(
     return wrappers;
 }
 
-/** The wrappers around a node, innermost first, up to its consumer. */
-export function wrappersAround(
-    node: ts.Node,
-    options?: UnwrapOptions,
-): readonly ts.Expression[] {
-    const wrappers: ts.Expression[] = [];
-    for (
-        let parent = node.parent;
-        parent !== undefined && isExpressionWrapper(parent, options);
-        parent = parent.parent
-    )
-        wrappers.push(parent);
-    return wrappers;
-}
-
 /** Whether `outer` lexically contains `inner`. */
 export function encloses(outer: ts.Node, inner: ts.Node): boolean {
     for (let current = inner.parent; current; current = current.parent)
@@ -211,11 +196,6 @@ interface ClimbOptions {
  * always truthy.
  */
 export type ValueClass = "truthy" | "falsy" | "nullish";
-
-/** The class of a string value: the empty string is falsy. */
-export function valueClassOfString(text: string): ValueClass {
-    return text === "" ? "falsy" : "truthy";
-}
 
 const anyValue: ReadonlySet<ValueClass> = new Set([
     "truthy",
@@ -293,19 +273,6 @@ export function choosesOperand(parent: ts.Node): boolean {
             ts.isBinaryExpression(parent) &&
             parent.operatorToken.kind === ts.SyntaxKind.CommaToken
         )
-    );
-}
-
-/**
- * Whether a node evaluates some of its operands only on some runs: a choice
- * ({@link choosesOperand}), a logical assignment, or an optional chain.
- */
-export function guardsOperands(node: ts.Node): boolean {
-    return (
-        choosesOperand(node) ||
-        (ts.isBinaryExpression(node) &&
-            isLogicalAssignmentOperator(node.operatorToken.kind)) ||
-        ts.isOptionalChain(node)
     );
 }
 
@@ -935,23 +902,6 @@ export function isAssignmentExpression(
     );
 }
 
-/** How many arguments a call must pass: parameters without a default, `?` or rest. */
-export function requiredParameterCount(
-    parameters: readonly ts.ParameterDeclaration[],
-): number {
-    // Positional: `(a = 1, b)` needs two arguments for `b` to receive one.
-    let count = 0;
-    parameters.forEach((parameter, index) => {
-        if (
-            !parameter.initializer &&
-            !parameter.questionToken &&
-            !parameter.dotDotDotToken
-        )
-            count = index + 1;
-    });
-    return count;
-}
-
 /** What one parameter of a called declaration receives from a call. */
 export type ParameterInput =
     /** The argument at its position. */
@@ -1170,7 +1120,7 @@ function inDestructuringPattern(node: ts.Node): boolean {
     );
 }
 
-/** @unjournaled Parsed syntax is immutable: an assignment's or loop head's write sites, kept. */
+/** Parsed syntax is immutable: an assignment's or loop head's write sites, kept. */
 const parsedWriteSites = new WeakMap<ts.Node, readonly WriteSite[]>();
 
 const NO_WRITE_SITES: readonly WriteSite[] = [];
@@ -1287,45 +1237,6 @@ export function writeSiteOf(expression: ts.Expression): WriteSite | undefined {
             return writeSites(parent).find((site) => site.target === target);
         current = parent;
     }
-}
-
-/**
- * The identifiers whose values a stored expression holds as they are: the
- * expression itself, a member, element or spread of a literal it builds,
- * or an operand it yields ({@link yieldedOperands}). A value computed from
- * an identifier (a call's result) holds none of them.
- */
-function heldIdentifiers(
-    expression: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression = unwrapExpression,
-): readonly ts.Identifier[] {
-    return yieldedOperands(expression, unwrap).flatMap(({ operand }) =>
-        literalHeldIdentifiers(operand, unwrap),
-    );
-}
-
-function literalHeldIdentifiers(
-    node: ts.Expression,
-    unwrap: (node: ts.Expression) => ts.Expression,
-): readonly ts.Identifier[] {
-    if (ts.isIdentifier(node)) return [node];
-    if (ts.isSpreadElement(node))
-        return heldIdentifiers(node.expression, unwrap);
-    if (ts.isArrayLiteralExpression(node))
-        return node.elements.flatMap((element) =>
-            heldIdentifiers(element, unwrap),
-        );
-    if (ts.isObjectLiteralExpression(node))
-        return node.properties.flatMap((property) =>
-            ts.isPropertyAssignment(property)
-                ? heldIdentifiers(property.initializer, unwrap)
-                : ts.isShorthandPropertyAssignment(property)
-                  ? [property.name]
-                  : ts.isSpreadAssignment(property)
-                    ? heldIdentifiers(property.expression, unwrap)
-                    : [],
-        );
-    return [];
 }
 
 /** A declaration that binds its name in scope. */
@@ -1836,7 +1747,7 @@ export function objectProperty(
 }
 
 /**
- * @unjournaled A pure function of the parsed literal: the member writing
+ * A pure function of the parsed literal: the member writing
  * each key of a literal with no spread and no run-time key, where the last
  * one writing a key decides it (`lastWriter`); null for any other literal.
  */
@@ -2467,29 +2378,6 @@ export function isConstDeclaration(
 }
 
 /**
- * Whether a function is a module's own: a `function` statement of a source
- * file, or the function literal a file's `const` is initialized with,
- * through parentheses and type assertions. Nothing rebinds either, and
- * neither closes over a local binding.
- */
-export function isModuleScopeFunction(declaration: ts.Node): boolean {
-    if (ts.isFunctionDeclaration(declaration))
-        return ts.isSourceFile(declaration.parent);
-    if (
-        !ts.isArrowFunction(declaration) &&
-        !ts.isFunctionExpression(declaration)
-    )
-        return false;
-    const binding = outermostWrapper(declaration).parent;
-    return (
-        ts.isVariableDeclaration(binding) &&
-        variableKind(binding) === "const" &&
-        ts.isVariableStatement(binding.parent.parent) &&
-        ts.isSourceFile(binding.parent.parent.parent)
-    );
-}
-
-/**
  * The construct a jump binds by the language's rule: a bare return its
  * function, a labeled jump its labeled statement, a continue the nearest
  * loop and a break the nearest loop or switch.
@@ -2625,7 +2513,7 @@ export function runsBeforeFirstSuspension(
     return true;
 }
 
-/** @unjournaled Parsed syntax is immutable: a body's first suspension point, or null, kept. */
+/** Parsed syntax is immutable: a body's first suspension point, or null, kept. */
 const firstSuspensions = new WeakMap<ts.Node, ts.Node | null>();
 
 /** The first suspension point, in source order, of the activation running `body`. */
@@ -2644,7 +2532,7 @@ function firstSuspension(body: ts.Node): ts.Node | undefined {
     return known ?? undefined;
 }
 
-/** @unjournaled Parsed syntax is immutable: whether a loop suspends, kept. */
+/** Parsed syntax is immutable: whether a loop suspends, kept. */
 const suspendingLoops = new WeakMap<ts.IterationStatement, boolean>();
 
 /** {@link containsSuspension} of a loop, kept per loop. */
@@ -2655,7 +2543,7 @@ function loopSuspends(loop: ts.IterationStatement): boolean {
     return known;
 }
 
-/** @unjournaled Parsed syntax is immutable: a queried node's fingerprint, kept. */
+/** Parsed syntax is immutable: a queried node's fingerprint, kept. */
 const sourceFingerprints = new WeakMap<ts.Node, string>();
 
 /**

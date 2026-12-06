@@ -4,8 +4,8 @@ import {
 } from "../../lowering/compute-binding-decl-lowerer.js";
 
 /**
- * A compute binding declaration (`computeTextureBinding(name, options)`),
- * which the entry compiler and the IR share: its factories by name, its
+ * A compute binding declaration (`computeTextureBinding(name, options)`):
+ * its factories by name, its
  * options' native members and forms, its required options and refusals.
  */
 export const COMPUTE_BINDING_DECL = {

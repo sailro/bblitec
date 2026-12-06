@@ -22,7 +22,7 @@ import {
 } from "./syntax.js";
 import { holdsOnly, PRIMITIVE_KINDS } from "./type-facts.js";
 
-/** Immutable checked-source facts, independent of emission and its rollbacks. */
+/** Immutable checked-source facts, independent of emission. */
 interface RegExpEffects {
     readonly files: readonly ts.SourceFile[];
     readonly references: Map<ts.Symbol, ts.Identifier[]>;

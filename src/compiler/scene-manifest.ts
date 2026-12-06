@@ -8,18 +8,10 @@ import type { CompileAdaptation } from "../fidelity.js";
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import type { MaterialPluginManifest } from "../pinned-material-plugins.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
-import {
-    emissionArray,
-    EmissionMap,
-    emissionRecord,
-    EmissionSet,
-    journaled,
-    writable,
-} from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import { nodeParticleManifest } from "./intrinsics/particle.js";
 import type { LoweringServices } from "./lowering-services.js";
 import { SceneMaterialRecorder } from "./scene-materials.js";
-import { ShaderDerivationRecorder } from "./shader-derivations.js";
 import {
     drawsOnInstanceLanes,
     shaderThinInstanceLanes,
@@ -62,9 +54,8 @@ import type {
 } from "./types.js";
 
 /**
- * What the scene manifest reads of its compilation: the entry compiler's
- * lowering services, or the IR pipeline's engine reach
- * (`src/ir/engine-reach.ts`).
+ * What the scene manifest reads of its compilation, the IR pipeline's
+ * engine reach (`src/ir/engine-reach.ts`).
  */
 export interface SceneManifestContext extends Pick<
     LoweringServices,
@@ -85,18 +76,6 @@ export interface SceneManifestContext extends Pick<
     readonly assets: Pick<LoweringServices["assets"], "values">;
     /** Whether the program's engine started before the current site. */
     readonly engineLifecycle: { engineHasStarted(): boolean };
-}
-
-/** The generation-owned construction ordinals a resource checkpoint compares. */
-export interface ResourceConstructionState {
-    readonly counters: readonly number[];
-    /**
-     * glTF containers: packaged files are deduplicated inputs, not runtime
-     * allocation ordinals (closed-directory discovery can happen inside a
-     * loop), and profiled loads announce their rows by document.
-     */
-    readonly gltfContainers: number;
-    readonly lightIdentities: readonly NonNullable<Value["lightIdentity"]>[];
 }
 
 /** What the program reached of one SSAO task after its creation. */
@@ -134,57 +113,41 @@ export type SceneManifestRecords = Omit<
 >;
 
 export class SceneManifestRecorder {
-    public readonly reachedTextData: CompiledTextData[] = emissionArray([]);
-    public readonly reachedComputePrograms: CompiledComputeProgram[] =
-        emissionArray([]);
-    public readonly reachedShaderPrograms: CompiledShaderProgram[] =
-        emissionArray([]);
-    public readonly reachedNodeMaterials: CompiledNodeMaterial[] =
-        emissionArray([]);
-    public readonly meshWalks: CompiledMeshWalk[] = emissionArray([]);
-    public readonly reachedNodeParticles: CompiledNodeParticles =
-        emissionRecord({
-            sets: emissionArray([]),
-            steps: emissionArray([]),
-            billboards: emissionArray([]),
-            registrations: emissionArray([]),
-            textures: emissionArray([]),
-            sprite2d: emissionArray([]),
-            buffers: emissionArray([]),
-        });
-    public readonly geometryOutputTasks: GeometryOutputTaskManifest[] =
-        emissionArray([]);
+    public readonly reachedTextData: CompiledTextData[] = [];
+    public readonly reachedComputePrograms: CompiledComputeProgram[] = [];
+    public readonly reachedShaderPrograms: CompiledShaderProgram[] = [];
+    public readonly reachedNodeMaterials: CompiledNodeMaterial[] = [];
+    public readonly meshWalks: CompiledMeshWalk[] = [];
+    public readonly reachedNodeParticles: CompiledNodeParticles = {
+        sets: [],
+        steps: [],
+        billboards: [],
+        registrations: [],
+        textures: [],
+        sprite2d: [],
+        buffers: [],
+    };
+    public readonly geometryOutputTasks: GeometryOutputTaskManifest[] = [];
     /** `enableGeometryVelocity`'s previous-depth contract, by task shader index. */
-    private readonly geometryVelocity = new EmissionMap<number, boolean>();
-    private readonly copyTasks: string[] = emissionArray([]);
+    private readonly geometryVelocity = new Map<number, boolean>();
+    private readonly copyTasks: string[] = [];
     /** The pinned audio functions the program calls (`upstream_static_sound.hpp`). */
-    private readonly audioLibraryRoots = new EmissionSet<string>();
-    public readonly postProcessTasks: PostProcessTaskManifest[] = emissionArray(
-        [],
-    );
-    public readonly postProcessComposites: PostProcessCompositeManifest[] =
-        emissionArray([]);
-    public readonly screenSpaceTasks: ScreenSpaceTaskManifest[] = emissionArray(
-        [],
-    );
-    public readonly ssaoTasks: SsaoTaskManifest[] = emissionArray([]);
+    private readonly audioLibraryRoots = new Set<string>();
+    public readonly postProcessTasks: PostProcessTaskManifest[] = [];
+    public readonly postProcessComposites: PostProcessCompositeManifest[] = [];
+    public readonly screenSpaceTasks: ScreenSpaceTaskManifest[] = [];
+    public readonly ssaoTasks: SsaoTaskManifest[] = [];
     /** What the program reached of each SSAO task after its creation, by task index. */
-    private readonly ssaoReach = new EmissionMap<number, SsaoTaskReach>();
+    private readonly ssaoReach = new Map<number, SsaoTaskReach>();
     /** The clustered container this scene added, if it added one. */
-    @journaled private accessor clusteredContainer:
-        ClusteredContainerState | undefined;
+    private clusteredContainer: ClusteredContainerState | undefined;
     /** The pinned tone-mapping export the scene selected, if any. */
-    @journaled private accessor selectedToneMapping: string | undefined;
-    private readonly effects: Readonly<EffectManifest>[] = emissionArray([]);
+    private selectedToneMapping: string | undefined;
+    private readonly effects: Readonly<EffectManifest>[] = [];
     private readonly sceneMaterials = new SceneMaterialRecorder();
     /** Recipe stores and the materials derived from them. */
-    public readonly shaderDerivations = new ShaderDerivationRecorder();
-    private readonly sceneMaterialGltfAssetsBefore: number[] = emissionArray(
-        [],
-    );
-    private readonly sceneMeshes: Readonly<SceneMeshManifest>[] = emissionArray(
-        [],
-    );
+    private readonly sceneMaterialGltfAssetsBefore: number[] = [];
+    private readonly sceneMeshes: Readonly<SceneMeshManifest>[] = [];
     private readonly shadowGenerators: Array<
         Readonly<
             Omit<ShadowGeneratorManifest, "casters"> & {
@@ -194,53 +157,32 @@ export class SceneManifestRecorder {
                 site: ts.Node;
             }
         >
-    > = emissionArray([]);
-    private readonly shadowReceiverMeshes = new EmissionSet<number>();
-    @journaled private accessor dynamicShadowReceivers = false;
-    private readonly meshOpacityMeshes = new EmissionSet<number>();
-    @journaled private accessor dynamicMeshOpacity = false;
-    /**
-     * `mesh.id`, by the handle spelling the write named, and the meshes each
-     * id names.
-     *
-     * `Mesh.id` is not `SceneNode.name`: the pin declares it separately as
-     * the unique id a source file carries, and `src/render/mesh-light-selection.ts`
-     * `lightAffectsMesh` is its only admitted reader. So the string is a join key rather
-     * than record state, and the join folds here exactly as the `.babylon`
-     * loader folds its own `meshes_by_id` — an id names a LIST,
-     * because nothing upstream enforces uniqueness.
-     */
-    private readonly sceneMeshesById = new EmissionMap<
-        string,
-        readonly string[]
-    >();
-    /** The id each mesh handle currently carries, so a rewrite is visible. */
-    private readonly sceneMeshIdByHandle = new EmissionMap<string, string>();
-    /** Every id an emitted light include set has already resolved against. */
-    private readonly resolvedLightMeshIds = new EmissionSet<string>();
+    > = [];
+    private readonly shadowReceiverMeshes = new Set<number>();
+    private dynamicShadowReceivers = false;
+    private readonly meshOpacityMeshes = new Set<number>();
+    private dynamicMeshOpacity = false;
     /** The active lights and kinds, kept in one receiver-binding order. */
     private readonly sceneLights: Array<{
         identity: NonNullable<Value["lightIdentity"]>;
         kind: LightKind;
-    }> = emissionArray([]);
+    }> = [];
     /** Scene topology survives value reconstruction through record fields. */
-    private readonly sceneTopologyStates = new EmissionMap<
+    private readonly sceneTopologyStates = new Map<
         string,
         NonNullable<Value["sceneTopologyState"]>
     >();
-    @journaled private accessor dynamicSceneLights = false;
-    @journaled private accessor mutableToneMappingEnabled = false;
+    private dynamicSceneLights = false;
+    private mutableToneMappingEnabled = false;
     private readonly sceneSpriteCustomShaders: Readonly<SpriteCustomShaderManifest>[] =
-        emissionArray([]);
-    private readonly scenePickDiscardRules: PickDiscardRuleManifest[] =
-        emissionArray([]);
+        [];
+    private readonly scenePickDiscardRules: PickDiscardRuleManifest[] = [];
     /**
      * The splat shader plugins one `loadSplat` call passed, in its order.
      * Undefined until a call records one, so an empty list stays
      * distinguishable from no list at all.
      */
-    @journaled private accessor sceneSplatFragments:
-        SplatFragmentManifest[] | undefined;
+    private sceneSplatFragments: SplatFragmentManifest[] | undefined;
     /**
      * Which material each scene-code mesh ended up carrying.
      *
@@ -251,7 +193,7 @@ export class SceneManifestRecorder {
      * their materials, and scene 65 does exactly that. Recorded per mesh
      * here and joined to the casters when the manifest is built.
      */
-    private readonly sceneMeshMaterials = new EmissionMap<
+    private readonly sceneMeshMaterials = new Map<
         number,
         {
             readonly pbrMaterial: number | null;
@@ -261,21 +203,14 @@ export class SceneManifestRecorder {
     /** Every reachable assignment, rather than only the final assignment the
      *  lazy shadow view needs. This closes each PBR material over the meshes
      *  it can actually draw on. */
-    private readonly scenePbrMaterialMeshes = new EmissionMap<
-        number,
-        Set<number>
-    >();
-    private readonly scenePbrMaterialsWithUnknownMesh =
-        new EmissionSet<number>();
-    private readonly unknownMaterialMeshProfiles = new EmissionSet<
+    private readonly scenePbrMaterialMeshes = new Map<number, Set<number>>();
+    private readonly scenePbrMaterialsWithUnknownMesh = new Set<number>();
+    private readonly unknownMaterialMeshProfiles = new Set<
         number | undefined
     >();
-    private readonly shadowCasterShaderVariants = new EmissionMap<
-        string,
-        string
-    >();
-    private readonly shaderMaterialSources = new EmissionMap<string, ts.Node>();
-    private readonly shaderMaterialDraws = new EmissionMap<
+    private readonly shadowCasterShaderVariants = new Map<string, string>();
+    private readonly shaderMaterialSources = new Map<string, ts.Node>();
+    private readonly shaderMaterialDraws = new Map<
         number | undefined,
         Set<string>
     >();
@@ -284,22 +219,20 @@ export class SceneManifestRecorder {
      * on those whose instance lanes it can draw with, and checks the mesh
      * it lands on at run time.
      */
-    private readonly possibleShaderMaterialDraws = new EmissionMap<
+    private readonly possibleShaderMaterialDraws = new Map<
         number,
         Set<string>
     >();
-    @journaled private accessor standardMaterialUnknownMesh = false;
-    private readonly runtimeMaterialProfiles = new EmissionSet<number>();
-    @journaled private accessor runtimeMeshProfileCount = 0;
-    @journaled private accessor profiledGltfLoads = false;
-    /** The scene mesh profile each mesh-producing call last produced. */
-    private readonly meshCreations = new EmissionMap<ts.Node, number>();
-    private readonly runtimeShaderProfiles = new EmissionSet<number>();
-    private readonly runtimeNodeProfiles = new EmissionSet<number>();
-    @journaled private accessor reachedPlainSpriteLayer = false;
+    private standardMaterialUnknownMesh = false;
+    private readonly runtimeMaterialProfiles = new Set<number>();
+    private runtimeMeshProfileCount = 0;
+    private profiledGltfLoads = false;
+    private readonly runtimeShaderProfiles = new Set<number>();
+    private readonly runtimeNodeProfiles = new Set<number>();
+    private reachedPlainSpriteLayer = false;
     /** A standalone SpriteRenderer needs the pure-2D vertex permutation. */
-    @journaled private accessor reachedPureSpriteVertex = false;
-    @journaled private accessor reachedPlainBillboardSystem = false;
+    private reachedPureSpriteVertex = false;
+    private reachedPlainBillboardSystem = false;
 
     constructor(private readonly context: SceneManifestContext) {}
 
@@ -681,45 +614,6 @@ export class SceneManifestRecorder {
         }
     }
 
-    /** Whether generation registered a runtime-profiled scene mesh. */
-    public hasRuntimeMeshProfiles(): boolean {
-        return this.runtimeMeshProfileCount > 0;
-    }
-
-    /**
-     * Feature/fact writes such as thin-instance updates are not construction.
-     * Only changes to generation-owned ordinals or baked work make a helper's
-     * runtime return invalidate the surrounding static iteration count.
-     */
-    public constructionState(): ResourceConstructionState {
-        return {
-            counters: [
-                this.sceneMeshes.length - this.runtimeMeshProfileCount,
-                this.sceneMaterials.count - this.runtimeMaterialProfiles.size,
-                this.shadowGenerators.length,
-                this.reachedShaderPrograms.length -
-                    this.runtimeShaderProfiles.size,
-                this.reachedNodeMaterials.length -
-                    this.runtimeNodeProfiles.size,
-                this.effects.length,
-                this.geometryOutputTasks.length,
-                this.postProcessTasks.length,
-                this.postProcessComposites.length,
-                this.sceneSpriteCustomShaders.length,
-                this.reachedNodeParticles.steps.length,
-                this.reachedNodeParticles.registrations.length,
-                this.reachedNodeParticles.textures.length,
-                this.reachedNodeParticles.sprite2d.length,
-                // Construction/bake entries are append-only during lowering.
-                // Their counts detect changes without rehashing immutable graphs.
-                this.reachedNodeParticles.sets.length,
-                this.reachedNodeParticles.billboards.length,
-            ],
-            gltfContainers: this.currentGltfAssetCount(),
-            lightIdentities: this.sceneLights.map(({ identity }) => identity),
-        };
-    }
-
     /** The record counts a later `repeatComposition` or profile pass starts from. */
     public compositionMark(): CompositionMark {
         return {
@@ -779,22 +673,9 @@ export class SceneManifestRecorder {
         }
     }
 
-    public recordMeshCreation(call: ts.Node, sceneMeshIndex: number): void {
-        this.meshCreations.set(call, sceneMeshIndex);
-    }
-
-    public meshCreationProfile(call: ts.Node): number | undefined {
-        return this.meshCreations.get(call);
-    }
-
     /** glTF containers take native profiles instead of creation order (see the manifest field). */
     public recordProfiledGltfLoads(): void {
         this.profiledGltfLoads = true;
-    }
-
-    /** Whether a runtime-profiled construction already took a material row. */
-    public hasRuntimeMaterialProfiles(): boolean {
-        return this.runtimeMaterialProfiles.size > 0;
     }
 
     /**
@@ -971,19 +852,16 @@ export class SceneManifestRecorder {
 
     /**
      * The functions material code calls once generation closed their tables:
-     * the plugin list algebra a program's list tests and appends call, and
-     * each derivation site's source-to-derived shader variant.
+     * the plugin list algebra a program's list tests and appends call.
      */
     public materialFunctionsCpp(): string {
-        const functions = [
-            this.sceneMaterials.pbrPluginFunctionsCpp(),
-            this.shaderDerivations.functionsCpp(),
-        ].filter((lines) => lines.length > 0);
-        if (functions.length === 0) return "";
+        const lines = this.sceneMaterials.pbrPluginFunctionsCpp();
+        if (lines.length === 0) return "";
         return [
             "namespace bblscene {",
             "",
-            ...functions.flatMap((lines) => [...lines, ""]),
+            ...lines,
+            "",
             "}  // namespace bblscene",
         ].join("\n");
     }
@@ -1144,29 +1022,6 @@ export class SceneManifestRecorder {
     }
 
     /**
-     * One `pickAsync` discard rule. The pin caches a rule's pipelines by its
-     * `key` and builds them from the first rule bearing it; the native pick
-     * selects the composed rule by key, so a key names one rule.
-     */
-    public recordPickDiscardRule(
-        rule: PickDiscardRuleManifest,
-        node: ts.Node,
-    ): void {
-        const known = this.scenePickDiscardRules.find(
-            (entry) => entry.key === rule.key,
-        );
-        if (!known) {
-            this.scenePickDiscardRules.push(rule);
-            return;
-        }
-        if (JSON.stringify(known) !== JSON.stringify(rule))
-            this.context.fail(
-                node,
-                `Two pickAsync discard rules share the key '${rule.key}' with different members; the native pick selects its composed pipelines by key.`,
-            );
-    }
-
-    /**
      * The shader plugins one `loadSplat` call passed.
      *
      * Upstream keys its module cache by the plugin ids, so two clouds
@@ -1222,8 +1077,7 @@ export class SceneManifestRecorder {
     public recordDataLightSlot(value: Value, index: number): void {
         if (!value.lightIdentity) return;
         const slots =
-            value.lightIdentity.dataCollectionIndices ??
-            new EmissionSet<number>();
+            value.lightIdentity.dataCollectionIndices ?? new Set<number>();
         slots.add(index);
         writable(value.lightIdentity).dataCollectionIndices = slots;
     }
@@ -1326,7 +1180,7 @@ export class SceneManifestRecorder {
         meshIndex !== undefined
             ? this.possibleShaderMaterialDraws
             : this.shaderMaterialDraws;
-        const variants = draws.get(meshIndex) ?? new EmissionSet<string>();
+        const variants = draws.get(meshIndex) ?? new Set<string>();
         if (material.sceneShaderVariant !== undefined)
             variants.add(material.sceneShaderVariant);
         for (const variant of material.possibleSceneShaderVariants ?? [])
@@ -1363,7 +1217,7 @@ export class SceneManifestRecorder {
         const shaderMesh = this.sceneMeshes[meshIndex];
         if (shaderMesh) {
             if (this.context.isInRuntimeControlFlow()) {
-                const variants = new EmissionSet([
+                const variants = new Set([
                     ...(shaderMesh.shaderVariant === undefined
                         ? []
                         : [shaderMesh.shaderVariant]),
@@ -1400,8 +1254,7 @@ export class SceneManifestRecorder {
         meshIndex: number,
     ): void {
         const meshes =
-            this.scenePbrMaterialMeshes.get(materialIndex) ??
-            new EmissionSet<number>();
+            this.scenePbrMaterialMeshes.get(materialIndex) ?? new Set<number>();
         meshes.add(meshIndex);
         this.scenePbrMaterialMeshes.set(materialIndex, meshes);
     }
@@ -1516,80 +1369,6 @@ export class SceneManifestRecorder {
     public recordMeshOpacityTarget(sceneMeshIndex: number | undefined): void {
         if (sceneMeshIndex === undefined) this.dynamicMeshOpacity = true;
         else this.meshOpacityMeshes.add(sceneMeshIndex);
-    }
-
-    /**
-     * `mesh.id = "..."`, by the handle spelling the write named.
-     *
-     * Nothing is emitted: the pin's only admitted reader of `Mesh.id` is
-     * `lightAffectsMesh`, whose join `resolveSceneMeshIds` folds, so the string
-     * has no run-time reader to store it for. A write that would make an
-     * ALREADY-emitted include set stale refuses instead, because the fold
-     * cannot revisit a statement it has written.
-     */
-    public recordSceneMeshId(meshCpp: string, id: string, node: ts.Node): void {
-        const previous = this.sceneMeshIdByHandle.get(meshCpp);
-        if (previous === id) return;
-        const stale = this.resolvedLightMeshIds.has(id)
-            ? id
-            : previous !== undefined && this.resolvedLightMeshIds.has(previous)
-              ? previous
-              : undefined;
-        if (stale !== undefined) {
-            this.context.fail(
-                node,
-                `Mesh id "${stale}" already resolved a light's ` +
-                    "includedOnlyMeshIds, so this write would change a " +
-                    "selection generation has emitted. Assign every " +
-                    "mesh id before restricting a light by it.",
-            );
-        }
-        if (previous !== undefined) {
-            const bound = this.sceneMeshesById.get(previous);
-            const at = bound?.indexOf(meshCpp) ?? -1;
-            if (bound && at >= 0) writable(bound).splice(at, 1);
-        }
-        this.sceneMeshIdByHandle.set(meshCpp, id);
-        const meshes = this.sceneMeshesById.get(id);
-        if (meshes) {
-            if (!meshes.includes(meshCpp)) writable(meshes).push(meshCpp);
-        } else {
-            this.sceneMeshesById.set(id, [meshCpp]);
-        }
-    }
-
-    /**
-     * The meshes a light's `includedOnlyMeshIds` set names, as handle
-     * spellings, in the Set's own insertion order.
-     *
-     * The pin gates on the SET being non-empty (`included?.size`), not on
-     * what it resolves to, so an id no mesh carries would light nothing at
-     * all — a state an index vector cannot express, since an empty one is
-     * how the record says "every mesh". That id refuses here rather than
-     * silently taking the other arm.
-     */
-    public resolveSceneMeshIds(
-        ids: readonly string[],
-        node: ts.Node,
-    ): string[] {
-        const meshes: string[] = [];
-        for (const id of new EmissionSet(ids)) {
-            const bound = this.sceneMeshesById.get(id);
-            if (!bound || bound.length === 0) {
-                this.context.fail(
-                    node,
-                    `No mesh carries the id "${id}". A light include ` +
-                        "set naming an id no mesh has lights nothing " +
-                        "upstream, which the folded per-mesh index list " +
-                        "cannot express.",
-                );
-            }
-            this.resolvedLightMeshIds.add(id);
-            for (const mesh of bound) {
-                if (!meshes.includes(mesh)) meshes.push(mesh);
-            }
-        }
-        return meshes;
     }
 
     /** Place a light in the current scene topology and bind its generators. */

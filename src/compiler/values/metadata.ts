@@ -249,11 +249,3 @@ export type ValueMetadataPayloads = {
 };
 
 export type ValueMetadataKey = keyof ValueMetadataPayloads["data"];
-
-export function metadataFieldsForKind(
-    kind: ValueKind,
-): readonly ValueMetadataKey[] {
-    const fields: Partial<Record<ValueKind, readonly ValueMetadataKey[]>> =
-        valueMetadataFields;
-    return fields[kind] ?? [];
-}

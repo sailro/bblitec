@@ -26,7 +26,7 @@ export type EntryOptions = Pick<
  * An entry's name (`fileName`), its native window (the compile options',
  * or the defaults), its page search, its deployment (site and public URLs,
  * public directory, environment) and how it reads asset bytes: the one
- * owner of their defaults, for the entry compiler and the IR pipeline.
+ * owner of their defaults.
  */
 export function entryOptions(
     options: CompileOptions,

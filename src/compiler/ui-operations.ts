@@ -1,9 +1,6 @@
 /**
- * The retained UI's element operations (`bblite/pal_ui.hpp`) as both
- * compilers spell them: the rules a created element's tag follows and the
- * native call each DOM operation is. The entry compiler adds its static
- * projection of the document around them; the IR pipeline spells them as
- * they come.
+ * The retained UI's element operations (`bblite/pal_ui.hpp`): the rules a
+ * created element's tag follows and the native call each DOM operation is.
  */
 
 /** Tags the retained projection creates for itself, which a program may not. */
@@ -148,8 +145,8 @@ export function uiInsertTextCpp(
 }
 
 /**
- * The attributes whose write the entry compiler lowers beyond
- * `ui_set_attribute`, by what it knows of the element: a file input's
+ * The attributes whose write lowers beyond `ui_set_attribute`, by what is
+ * known of the element: a file input's
  * (`type`, `accept`, `multiple`, directories), a link's navigation, an
  * image source, a style declaration list, `hidden`.
  */
@@ -632,7 +629,7 @@ export type UiIdlAttribute = {
     | { kind: "readback"; value: "ended" | "currentTime" | "duration" }
 );
 
-/** A reflected string attribute's read (`element.className`): its content attribute's value. Both pipelines read it. */
+/** A reflected string attribute's read (`element.className`): its content attribute's value. */
 export function uiGetAttributeCpp(
     engine: string,
     element: string,

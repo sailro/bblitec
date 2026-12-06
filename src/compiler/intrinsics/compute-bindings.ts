@@ -1,8 +1,8 @@
 import { stringLiteral } from "../../cpp-literals.js";
 
 /**
- * A compute binding set (`createComputeBindingSet(shader, resources)`),
- * which the entry compiler and the IR share: each resource by the engine
+ * A compute binding set (`createComputeBindingSet(shader, resources)`):
+ * each resource by the engine
  * object it is -- a buffer as its whole range, a texture, sampler or
  * storage texture as itself -- or a buffer range record of its buffer,
  * offset and size; its spellings and refusals.

@@ -21,7 +21,7 @@ const AUDIO_NODE_TYPES: ReadonlyMap<string, string> = new Map([
     ...BIQUAD_FILTER_KINDS,
 ]);
 
-/** Whether `type` is a reached oscillator or filter type, which both pipelines store. */
+/** Whether `type` is a reached oscillator or filter type, which a store takes. */
 export function isAudioNodeType(type: unknown): type is string {
     return typeof type === "string" && AUDIO_NODE_TYPES.has(type);
 }
@@ -29,7 +29,7 @@ export function isAudioNodeType(type: unknown): type is string {
 /**
  * The decoders a decode of fetched bytes needs: each packaged source's
  * codec, by its bytes; every decoder where generation cannot trace them
- * (`sources` undefined). Both pipelines read it.
+ * (`sources` undefined).
  */
 export function decodedAudioCodecs(
     sources: readonly string[] | undefined,
@@ -76,7 +76,7 @@ export type AudioWriteForm =
 /**
  * An application property write the records spell (`webAudioMemberAssign`
  * of `record`): its value's form and the feature it reaches; undefined for
- * a member they do not write. Both pipelines read it.
+ * a member they do not write.
  */
 export function audioWrite(
     kind: string,

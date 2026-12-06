@@ -1,6 +1,6 @@
 /**
  * A scene's image-processing properties (`scene.imageProcessing.<name> =
- * value`), as both pipelines store them on the scene's environment.
+ * value`), stored on the scene's environment.
  */
 
 import { stringLiteral } from "../cpp-literals.js";

@@ -146,7 +146,7 @@ export interface IrCompilation {
     readonly postProcessCompositeCount: number;
     /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
     readonly screenSpaceTaskCount: number;
-    /** The material functions over the tables the reach closed (`materialFunctionsCpp`), as the entry compiler projects them. */
+    /** The material functions over the tables the reach closed (`materialFunctionsCpp`). */
     readonly materialFunctions: string;
     /** The host page's markup and surface binding (`EngineReach.hostUi`). */
     readonly hostUi: readonly string[];
@@ -195,7 +195,7 @@ function lowerIrProgram(
  * A lowering, its page's location folded at generation, or read at run
  * time where the program navigates (`RuntimeSearchParamsRequired`, which
  * the stage meeting a navigation throws): then lowered again from the
- * start, as the entry compiler compiles again.
+ * start.
  */
 function withRuntimeLocation<T>(lower: (runtimeLocation: boolean) => T): T {
     try {
@@ -853,8 +853,7 @@ ${entry}
 }
 
 /**
- * A realm application's initialization, as the entry compiler's host
- * prologue: the window document's markup (`EngineReach.hostUi`: its host
+ * A realm application's initialization: the window document's markup (`EngineReach.hostUi`: its host
  * page's, and its primary canvas under each id the program looks it up
  * by), the document brought up to date, then the entry.
  */

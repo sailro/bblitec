@@ -10,7 +10,6 @@ import {
     isCustomStyleProperty,
     rewrittenUiStyleValue,
 } from "./ui-style-properties.js";
-import { EmissionSet } from "./emission-transaction.js";
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
 import {
@@ -129,8 +128,7 @@ export type LoweredUiStyleRule = UiStyleSelectorShape &
     };
 
 /**
- * The retained UI's style lowering, the entry compiler's and the IR's: a
- * style declaration list as RmlUi takes it (`lowerUiAttributeLiteral`),
+ * The retained UI's style lowering: a style declaration list as RmlUi takes it (`lowerUiAttributeLiteral`),
  * a `<style>` element's sheet as the native rules that replace its own
  * (`uiStyleSheetRuleStatements`), what each refuses at generation, and
  * what it accepts degraded or scoped, which the scene's adaptations record.
@@ -260,7 +258,7 @@ export class UiStyleLowering {
      * percentage, which RmlUi's parser reads as CSS does: `vertical-align`
      * raises the box by it (a percentage of its line height).
      */
-    private static readonly PRESENTATION_LENGTHS = new EmissionSet<string>([
+    private static readonly PRESENTATION_LENGTHS = new Set<string>([
         "vertical-align",
     ]);
 
@@ -325,14 +323,15 @@ export class UiStyleLowering {
      * `background-clip:text` shimmer combination). Outside that combination
      * nothing lowers them, so they refuse rather than silently dropping.
      */
-    private static readonly GRADIENT_TEXT_UI_STYLE_PROPERTIES =
-        new EmissionSet<string>([
+    private static readonly GRADIENT_TEXT_UI_STYLE_PROPERTIES = new Set<string>(
+        [
             "-webkit-background-clip",
             "-webkit-text-stroke",
             "background-clip",
             "background-size",
             "filter",
-        ]);
+        ],
+    );
 
     /** The one gradient-text `filter` form the projection consumes. */
     private static readonly GRADIENT_TEXT_SHADOW_PATTERN =
@@ -404,13 +403,13 @@ export class UiStyleLowering {
      * Style properties accepted with a recorded rendering degradation, for
      * this scene's `substituted-ui-runtime` fidelity adaptation.
      */
-    public readonly uiDegradedStyleProperties = new EmissionSet<string>();
+    public readonly uiDegradedStyleProperties = new Set<string>();
 
     /**
      * Reviewed scoped selectors retained in typed form instead of widened to
      * global rules, recorded in the `substituted-ui-runtime` adaptation.
      */
-    public readonly uiScopedSheetSelectors = new EmissionSet<string>();
+    public readonly uiScopedSheetSelectors = new Set<string>();
 
     /** CSS math, literal or over var(), resolves natively only in the shapes the PAL math folds. */
     private refuseUnresolvableMath(
@@ -453,7 +452,7 @@ export class UiStyleLowering {
      * only the static property names are policed here.
      */
     /**
-     * @unjournaled The runtime holes of the style template being lowered
+     * The runtime holes of the style template being lowered
      * that hold numbers (`compileUiStyleString`), by index: set for that one
      * lowering and restored when it ends.
      */
@@ -1210,7 +1209,7 @@ export class UiStyleLowering {
      * A style template (`cssText`) lowered with a run-time hole for each
      * substitution (`uiStyleHole` in `source`; `numeric` the holes holding
      * numbers): its fixed chunks and its holes, by substitution order, each
-     * hole's text joined in at run time, as both pipelines spell it.
+     * hole's text joined in at run time.
      */
     public lowerUiStyleTemplate(
         source: string,
@@ -1824,7 +1823,7 @@ export class UiStyleLowering {
     }
 
     /** RmlUi string and list values its animations do not key. */
-    private static readonly UI_UNKEYED_PROPERTIES = new EmissionSet<string>([
+    private static readonly UI_UNKEYED_PROPERTIES = new Set<string>([
         "bbl-background-image",
         "bbl-background-size",
         "bbl-background-repeat",

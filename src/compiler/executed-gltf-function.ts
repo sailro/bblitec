@@ -14,9 +14,8 @@
  * Shape: a module-scope function declaration whose last statement returns
  * `loadGltf(engine, new Blob(...))`, `engine` a parameter read nowhere else.
  * A function of another shape is an ordinary call, and the inliner owns it;
- * one of this shape that cannot run at generation refuses. The shape, the
- * run's `loadGltf` and its document are both pipelines' (the IR folds the
- * call before its engine reach, `foldGltfProducers`).
+ * one of this shape that cannot run at generation refuses. The IR folds the
+ * call before its engine reach (`foldGltfProducers`).
  */
 import ts from "typescript";
 import { GLB_MAGIC } from "../gltf-document.js";

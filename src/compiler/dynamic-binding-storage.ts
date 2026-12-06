@@ -2,7 +2,7 @@ import ts from "typescript";
 import type { DataType } from "./data-types.js";
 import type { NativeRecordStorageDemand } from "./native-record-storage.js";
 
-/** Storage choices survive replay; generated type names belong to one registry. */
+/** A binding's storage choice; generated type names belong to one registry. */
 export type DynamicBindingStorage =
     | "source"
     | "array"

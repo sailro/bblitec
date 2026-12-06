@@ -17,7 +17,7 @@ interface AnalysisWalkPolicy {
 
 type AnalysisMatch = boolean | "skip";
 
-/** @unjournaled Parsed syntax is immutable: each file's node list, kept. */
+/** Parsed syntax is immutable: each file's node list, kept. */
 const fileNodes = new WeakMap<ts.SourceFile, readonly ts.Node[]>();
 
 /**
@@ -42,7 +42,7 @@ export function sourceFileNodes(file: ts.SourceFile): readonly ts.Node[] {
     return nodes;
 }
 
-/** @unjournaled Parsed syntax is immutable: each file's identifiers by name, kept. */
+/** Parsed syntax is immutable: each file's identifiers by name, kept. */
 const fileIdentifiers = new WeakMap<
     ts.SourceFile,
     ReadonlyMap<string, readonly ts.Identifier[]>
@@ -141,7 +141,7 @@ export function forEachAnalysisNode(
 /**
  * A walk over a program's source files (not its declaration files) keeping,
  * in source order, what `select` maps each node to: run once per file list
- * and kept for every replay.
+ * and kept.
  */
 export function sourceFilesWalk<T, A extends readonly unknown[] = []>(
     select: (node: ts.Node, ...args: A) => T | undefined,

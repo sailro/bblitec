@@ -1,5 +1,4 @@
-// An options literal's conditional spread (`...(test ? { a } : {})`), as
-// both pipelines resolve it: each arm resolved as a plain literal, and an
+// An options literal's conditional spread (`...(test ? { a } : {})`): each arm resolved as a plain literal, and an
 // option the arms resolve apart selected by the spread's test where it is
 // read.
 

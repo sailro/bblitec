@@ -27,7 +27,7 @@ export function pooledSamplerCpp(engine: string, state: string): string {
     return `bbl::GpuSampler{bbl::gpu_device_identity(${engine}), ${state}}`;
 }
 
-/** A sampler descriptor's refusals, as both pipelines read it. */
+/** A sampler descriptor's refusals. */
 export const SAMPLER_DESCRIPTOR_REFUSAL = {
     unknown: "A sampler descriptor must be known at generation.",
     member: (name: string) => `'${name}' is not a GPUSamplerDescriptor member.`,

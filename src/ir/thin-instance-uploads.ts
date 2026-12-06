@@ -1,6 +1,6 @@
 /**
  * An application's thin-instance matrix upload helper
- * (`thinInstanceUploadParameters`), as the entry compiler lowers it: each
+ * (`thinInstanceUploadParameters`): each
  * call is the pin's upload, which the engine reach spells
  * (`lowerThinInstanceUploadBody`); a helper no call reaches any more goes
  * with the uncalled declarations.
