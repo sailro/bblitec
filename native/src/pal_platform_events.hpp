@@ -1273,12 +1273,17 @@ inline void trace_pointer_motion(const Engine& engine, const SDL_MouseMotionEven
     }
 }
 
+/** A change of the window's size or pixel density, after which its page lays out again. */
+inline bool is_window_resize_event(const SDL_Event& event) {
+    return event.type == SDL_EVENT_WINDOW_RESIZED ||
+           event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+           event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+}
+
 /** The engine callbacks of a window or pointer event; the frame loops dispatch keys themselves
  * (`poll_platform_events`). */
 inline void handle_platform_event(const SDL_Event& event, Engine& engine, bool include_dom = true) {
-    if (event.type == SDL_EVENT_WINDOW_RESIZED ||
-        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+    if (is_window_resize_event(event)) {
         if (sync_engine_canvas_size(SDL_GetWindowFromID(event.window.windowID), engine)) {
             engine.window_resize_callbacks.dispatch();
         }
@@ -1394,9 +1399,7 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         static_cast<void>(dom_input(engine));
     if (!engine.dom_input)
         return {};
-    const bool resize = event.type == SDL_EVENT_WINDOW_RESIZED ||
-                        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-                        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+    const bool resize = is_window_resize_event(event);
     const auto previous_width = engine.options.width, previous_height = engine.options.height;
     if (resize)
         handle_platform_event(event, engine, false);

@@ -684,8 +684,15 @@ struct WindowDocument {
     std::shared_ptr<const LayoutSnapshot> layout;
     std::unordered_map<std::uint32_t, std::shared_ptr<CanvasElement>> canvases;
     struct InputTarget {
-        explicit InputTarget(const std::shared_ptr<Engine>& engine) : engine(engine) {}
+        InputTarget(const std::shared_ptr<Engine>& engine, bool engine_canvas)
+            : engine(engine), engine_canvas(engine_canvas) {}
         std::weak_ptr<Engine> engine;
+        /**
+         * Whether the canvas is its engine's own, whose client box sizes the
+         * engine's backing store; an additional surface's sizes its own run
+         * (`update_window_surfaces`).
+         */
+        bool engine_canvas;
 #if BBLITE_HAS_PBR_RENDERER
         /** The camera controls' gesture state, as a standalone driver keeps it per surface. */
         CameraPointerState camera;
@@ -1100,7 +1107,7 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         throw InvalidCanvasState("Engine canvas is not attached to this Window.");
     if (!doc.primary_canvas)
         doc.primary_canvas = entry->first;
-    doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine));
+    doc.input_targets.insert_or_assign(entry->first, WindowDocument::InputTarget(engine, true));
     // The engine's lowered `resizeSurface` sizes the backing store from this
     // client box, as createEngine and every frame head run it.
     const auto box = window_element_size({entry->first});
@@ -1123,8 +1130,8 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
         surfaces->push_back({element, std::move(run), std::move(disposed)});
         // Input over the surface's canvas reaches the engine's controls,
         // which route it to the scene drawing there.
-        current_document().input_targets.insert_or_assign(element.value,
-                                                          WindowDocument::InputTarget(target));
+        current_document().input_targets.insert_or_assign(
+            element.value, WindowDocument::InputTarget(target, false));
         if (!target->update_surface_layout)
             target->update_surface_layout = [surfaces](Engine& target) {
                 update_window_surfaces(target, *surfaces);
@@ -1495,9 +1502,11 @@ void publish_window_document(DocumentPublication mode) {
                 target != doc.input_targets.end() ? target->second.engine.lock() : nullptr;
             if (engine) {
                 // The engine's next frame head resizes its backing store
-                // from the client box (`resizeSurface`).
-                engine->canvas_client_width = box.width / layout->pixel_ratio;
-                engine->canvas_client_height = box.height / layout->pixel_ratio;
+                // from its own canvas's client box (`resizeSurface`).
+                if (target->second.engine_canvas) {
+                    engine->canvas_client_width = box.width / layout->pixel_ratio;
+                    engine->canvas_client_height = box.height / layout->pixel_ratio;
+                }
             } else if (box.width > 0 && box.height > 0) {
                 canvas->resize_layout(static_cast<std::uint32_t>(std::round(box.width)),
                                       static_cast<std::uint32_t>(std::round(box.height)));
@@ -2172,6 +2181,10 @@ static Iteration<int> window_application_iterations(WorkerEntry initialize, Engi
                     // source callbacks ordered in the realm mailbox without
                     // making worker presentation wait for a busy Window realm.
                     const bool move = event.type == SDL_EVENT_MOUSE_MOTION;
+                    // A resize listener reads the window's new size, as the
+                    // browser lays out before it fires `resize`.
+                    if (is_window_resize_event(event))
+                        update_layout();
                     if (auto batch = prepare_dom_platform_input(display, event)) {
                         // The script's listeners decide the native default.
                         dispatch_dom_batch(display, batch);
