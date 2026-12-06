@@ -8791,7 +8791,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /std::string l\d+_fragment = bbl::js::concat\(std::string_view\("const FOG_W = "\), bbl::ir::to_string\(l\d+_width\)/,
+        /std::string l\d+_fragment = bbl::js::concat\(std::string_view\("const FOG_W = "\), bbl::js::NumberPart\(l\d+_width\)/,
     );
 });
 

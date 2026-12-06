@@ -46,6 +46,9 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
 - [x] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
 - [x] Fix: antigravity-racer's runs crashed intermittently (access violation): a hoisted function declaration referring to itself or to one hoisted after it was copied into a closure before it existed; such a declaration lives in a cell (`capturedValue` in `src/ir/emit-cpp.ts`).
 - [ ] 8. Re-measure: dynamic-delta for all demos near the legacy output; startup against legacy; full sweep.
+    - Startup at `ec0c0193d` (best of 5, wall ms, head/legacy): playroom 1494/1332, quake 1493/1339, break-meshes 2091/1957, doom 879/820; the other ten within 1% (minecraft 2017/2094).
+    - [ ] Fix: locals storage kept dynamic as "may hold an unchecked undefined" because a native struct's field read looked unchecked before the native allocations were decided (quake's `LightmapAtlas.alloc`): decided again once they are.
+    - [ ] Fix: a `static async` method awaited directly (quake's `SbarHud.create`) keeps its result dynamic, which makes its class and the palette it takes dynamic (quake's `indicesToRgba`); a static method needs its class's method table to agree before its promise can be native.
 
 ## Measurements
 

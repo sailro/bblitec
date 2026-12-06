@@ -2116,52 +2116,64 @@ export function analyzeStorage(
                     stores.push([statement.local, statement.initializer]);
             },
         );
-    for (let changed = true; changed;) {
-        changed = false;
-        for (const [local, value] of stores) {
-            if (unchecked.has(local)) continue;
-            const held = produced(local.type, producedLocals.get(local));
-            // An unboxed local holds an unchecked value dynamic; any other but
-            // an engine handle (a Value either way) passes its absence on
-            // (`last && same(last)` with `last = data[data.length - 1]`).
-            // A handle local given another engine object, which a cast
-            // (`node as unknown as Mesh`) does not convert, or a plain
-            // object a cast names one (`{ ... } as unknown as
-            // HTMLCanvasElement`, a proxy), holds it dynamic.
-            if (
-                unboxed(held)
-                    ? representation(value).kind === "dynamic" &&
-                      unboxed(
-                          representationOf(checker, value.type, bakedVideos),
-                      )
-                    : held.kind === "handle"
-                      ? otherEngineObject(representation(local), value) ||
-                        ["object", "object-members", "array"].includes(
-                            unview(value).kind,
-                        )
-                      : // A primitive that may be undefined holds an
-                        // unchecked undefined as none.
-                        !(
-                            held.kind === "optional" &&
-                            held.absent === "undefined" &&
-                            unboxed(held.value)
-                        ) && mayBeUnchecked(value)
-            ) {
-                unchecked.add(local);
-                changed = true;
+    // Decided once before the native allocations, which read it, and
+    // again after, where a native struct's field read is no unchecked one.
+    const decideUnchecked = (): void => {
+        unchecked.clear();
+        uncheckedFields.clear();
+        resultUnchecked.clear();
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const [local, value] of stores) {
+                if (unchecked.has(local)) continue;
+                const held = produced(local.type, producedLocals.get(local));
+                // An unboxed local holds an unchecked value dynamic; any other but
+                // an engine handle (a Value either way) passes its absence on
+                // (`last && same(last)` with `last = data[data.length - 1]`).
+                // A handle local given another engine object, which a cast
+                // (`node as unknown as Mesh`) does not convert, or a plain
+                // object a cast names one (`{ ... } as unknown as
+                // HTMLCanvasElement`, a proxy), holds it dynamic.
+                if (
+                    unboxed(held)
+                        ? representation(value).kind === "dynamic" &&
+                          unboxed(
+                              representationOf(
+                                  checker,
+                                  value.type,
+                                  bakedVideos,
+                              ),
+                          )
+                        : held.kind === "handle"
+                          ? otherEngineObject(representation(local), value) ||
+                            ["object", "object-members", "array"].includes(
+                                unview(value).kind,
+                            )
+                          : // A primitive that may be undefined holds an
+                            // unchecked undefined as none.
+                            !(
+                                held.kind === "optional" &&
+                                held.absent === "undefined" &&
+                                unboxed(held.value)
+                            ) && mayBeUnchecked(value)
+                ) {
+                    unchecked.add(local);
+                    changed = true;
+                }
             }
+            for (const [name, value] of fieldStores)
+                if (
+                    !uncheckedFields.has(name) &&
+                    representationOf(checker, value.type, bakedVideos).kind ===
+                        "handle" &&
+                    representation(value).kind === "dynamic"
+                ) {
+                    uncheckedFields.add(name);
+                    changed = true;
+                }
         }
-        for (const [name, value] of fieldStores)
-            if (
-                !uncheckedFields.has(name) &&
-                representationOf(checker, value.type, bakedVideos).kind ===
-                    "handle" &&
-                representation(value).kind === "dynamic"
-            ) {
-                uncheckedFields.add(name);
-                changed = true;
-            }
-    }
+    };
+    decideUnchecked();
     // The library class whose construction is every value a variable
     // holds, absence aside (`var observer = null; ... observer = new
     // MutationObserver(check)`): a method called on it is that class's
@@ -4752,6 +4764,9 @@ export function analyzeStorage(
         element.kind === "group"
             ? groupRepresentation(element.group)
             : element.representation;
+    // The native allocations decided, a native struct's field read is no
+    // unchecked one.
+    decideUnchecked();
     return {
         libraryClass,
         lenient,
