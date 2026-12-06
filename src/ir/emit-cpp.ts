@@ -1017,6 +1017,8 @@ class ProgramEmitter {
      * receiver, the temporaries, the plain locals nothing reassigns.
      */
     private readonly unchanging = new Set<string>(["self"]);
+    /** Each native array parameter's answer (`readOnlyArray`). */
+    private readonly readOnlyArrays = new Map<IrLocal, boolean>();
     private readonly classNames = new Map<IrClass, string>();
     private readonly functionNames = new Map<IrFunction, string>();
     private readonly constructorNames = new Map<IrClass, string>();
@@ -3726,12 +3728,13 @@ class ProgramEmitter {
 
     /**
      * Whether a parameter takes its argument by reference (a dynamic value,
-     * a string, a native struct or closure; a native container's elements
-     * are written through a handle of its own): nothing reassigns or
-     * captures it, and its
-     * function returns before its caller goes on (no coroutine keeps it).
-     * A caller passes such a parameter a copy of storage the call could
-     * change (`referenceArgument`).
+     * a string, a native struct or closure, a native array or typed array
+     * its function only reads (`readOnlyArray`); another native
+     * container's elements are written through a handle of its own):
+     * nothing reassigns or captures it, and its function returns before
+     * its caller goes on (no coroutine keeps it). A caller passes such a
+     * parameter a copy of storage the call could change
+     * (`referenceArgument`).
      */
     private referenceParameter(parameter: IrParameter): boolean {
         const local = parameter.local;
@@ -3745,8 +3748,65 @@ class ProgramEmitter {
             (this.localHeld(local) === "value" ||
                 this.localHeld(local) === "string" ||
                 structOf(this.localHeld(local)) !== undefined ||
-                closureOf(this.localHeld(local)) !== undefined)
+                closureOf(this.localHeld(local)) !== undefined ||
+                this.readOnlyArray(local))
         );
+    }
+
+    /**
+     * Whether a local holds a native array or typed array of no containers
+     * that its function reads only: its elements, its length, a loop over
+     * it, or an argument of a program function's call (which copies the
+     * handle where it writes).
+     */
+    private readOnlyArray(local: IrLocal): boolean {
+        const known = this.readOnlyArrays.get(local);
+        if (known !== undefined) return known;
+        const elements = indexedElements(this.localHeld(local));
+        if (elements === undefined || containerOf(elements)) {
+            this.readOnlyArrays.set(local, false);
+            return false;
+        }
+        const reads = new Set<IrExpression>();
+        const isLocal = (value: IrExpression): boolean => {
+            const read = unview(value);
+            return read.kind === "local" && read.local === local;
+        };
+        walkFunction(
+            local.function,
+            (expression) => {
+                if (expression.kind === "element" && isLocal(expression.object))
+                    reads.add(unview(expression.object));
+                if (
+                    expression.kind === "property" &&
+                    expression.name === "length" &&
+                    isLocal(expression.object)
+                )
+                    reads.add(unview(expression.object));
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                )
+                    for (const argument of expression.arguments)
+                        if (!argument.spread && isLocal(argument.value))
+                            reads.add(unview(argument.value));
+            },
+            (statement) => {
+                if (statement.kind === "for-of" && isLocal(statement.iterable))
+                    reads.add(unview(statement.iterable));
+            },
+        );
+        let only = true;
+        walkFunction(local.function, (expression) => {
+            if (
+                expression.kind === "local" &&
+                expression.local === local &&
+                !reads.has(expression)
+            )
+                only = false;
+        });
+        this.readOnlyArrays.set(local, only);
+        return only;
     }
 
     /**

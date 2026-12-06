@@ -2144,6 +2144,45 @@ console.log(sky, total, mips.some((m) => m.indices && m.indices[0] === 1));
     );
 });
 
+test("takes a native array parameter its function only reads by reference, as Node does", (t) => {
+    const source = `
+function sum(values: number[]): number {
+    let total = 0;
+    for (let i = 0; i < values.length; i++) total += values[i]!;
+    for (const v of values) total += v;
+    return total;
+}
+function fill(values: number[]): void {
+    values[0] = 7;
+    values.push(sum(values));
+}
+const xs = [1, 2, 3];
+fill(xs);
+console.log(sum(xs), xs.join(","));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "read-only-array.ts" });
+    assert.match(
+        cpp,
+        /f\d+_sum\(\[\[maybe_unused\]\] const bbl::js::Array<double>& /,
+    );
+    assert.match(
+        cpp,
+        /f\d+_fill\(\[\[maybe_unused\]\] bbl::js::Array<double> /,
+    );
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/read-only-array", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("holds an empty literal its type keys by strings as a native dictionary, as Node does", (t) => {
     const source = `
 type Entity = Record<string, string>;
