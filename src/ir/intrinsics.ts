@@ -455,6 +455,15 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         "Array.prototype.splice",
         (call, spelling) => {
             const element = nativeElements(call, spelling);
+            // `splice(at, count, ...values)` of a native array's values.
+            const spread = call.arguments.at(-1);
+            if (call.arguments.length === 3 && spread?.spread) {
+                const [start, count] = call.arguments;
+                return {
+                    cpp: `bbl::ir::native_splice_spread(${call.receiver!.cpp}, ${spelling.convert(start!, "number")}, std::optional<double>(${spelling.convert(count!, "number")}), ${spelling.convert(spread, call.receiver!.held)})`,
+                    held: call.receiver!.held,
+                };
+            }
             const [start, count, ...items] = plainArguments(
                 call,
                 spelling,
@@ -762,6 +771,17 @@ function mathRows(): [string, Speller][] {
         `Math.${member}`,
         (call, spelling) => {
             // `Math.max(...xs)` and `Math.min(...xs)`: over the values the spread gives.
+            const [spread] = call.arguments;
+            if (
+                (member === "max" || member === "min") &&
+                call.arguments.length === 1 &&
+                spread!.spread &&
+                spread!.held === "array:number"
+            )
+                return {
+                    cpp: `bbl::ir::native_extremum(${spread!.cpp}, ${member === "max"})`,
+                    held: "number",
+                };
             if (
                 (member === "max" || member === "min") &&
                 call.arguments.some((argument) => argument.spread)

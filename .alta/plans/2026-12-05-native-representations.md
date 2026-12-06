@@ -27,7 +27,8 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
     - [ ] Arrays of engine objects (the engine takes such lists whole).
 - [ ] 2. Tuples: fixed-length arrays (`[x, y, z]`) as native tuples, their spreads into array literals and calls.
     - [x] Tuple literals read and written at constant indices as native structs; native array spreads into literals and `push`.
-    - [ ] Tuple spreads (`[...color]`, `f(...v)`), tuples holding objects.
+    - [x] Native number arrays spread into `Math.min`/`Math.max`; native arrays spread into `splice` (racer's `loopCenter`, mesh-lod's controls, playroom's ragdoll removal).
+    - [ ] Tuple spreads into engine operations (racer's `rotationQuaternion.set(...q)`, read lane by lane: `lanes` in `src/ir/emit-cpp.ts`) and program calls (`f(...v)`); tuples holding objects.
 - [ ] 3. String-keyed records: `Record<string, T>` and index signatures read and written by key as a native dictionary.
     - [x] Dictionary: an empty object literal whose type has a string index signature, read and written at names and string keys, `in`, `delete`, `for...in`, held as `bbl::js::Dictionary<std::string, V>`: enumeration orders array-index keys first; a missing key naming an `Object.prototype` member refuses at run time.
     - [ ] Dictionary `Object.keys/values/entries` (they keep it dynamic).

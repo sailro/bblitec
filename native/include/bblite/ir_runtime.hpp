@@ -2594,10 +2594,13 @@ template <typename T> T native_pop(js::Array<T>& values) {
     return last;
 }
 
-/** `values.splice(start, count?, items...)` of a native array: the elements it removed. */
-template <typename T, typename... Items>
-js::Array<T> native_splice(js::Array<T> values, double start, std::optional<double> count,
-                           Items&&... items) {
+/**
+ * `values.splice(start, count?, ...items)` of a native array, its items
+ * taken before any element moves: the elements it removed.
+ */
+template <typename T>
+js::Array<T> native_splice_items(js::Array<T> values, double start, std::optional<double> count,
+                                 std::vector<T> items) {
     const auto size = static_cast<double>(values.size());
     const double relative = std::isnan(start) ? 0.0 : std::trunc(start);
     const auto from = static_cast<std::size_t>(relative < 0 ? std::max(size + relative, 0.0)
@@ -2612,8 +2615,24 @@ js::Array<T> native_splice(js::Array<T> values, double start, std::optional<doub
     storage.erase(storage.begin() + static_cast<std::ptrdiff_t>(from),
                   storage.begin() + static_cast<std::ptrdiff_t>(from + removed));
     storage.insert(storage.begin() + static_cast<std::ptrdiff_t>(from),
-                   {T(std::forward<Items>(items))...});
+                   std::make_move_iterator(items.begin()), std::make_move_iterator(items.end()));
     return taken;
+}
+
+/** `values.splice(start, count?, items...)` of a native array: the elements it removed. */
+template <typename T, typename... Items>
+js::Array<T> native_splice(js::Array<T> values, double start, std::optional<double> count,
+                           Items&&... items) {
+    return native_splice_items(std::move(values), start, count,
+                               std::vector<T>{T(std::forward<Items>(items))...});
+}
+
+/** `values.splice(start, count?, ...spread)` of a native array: the elements it removed. */
+template <typename T>
+js::Array<T> native_splice_spread(js::Array<T> values, double start, std::optional<double> count,
+                                  const js::Array<T>& spread) {
+    return native_splice_items(std::move(values), start, count,
+                               std::vector<T>(spread.begin(), spread.end()));
 }
 
 /** `values.fill(value)` of a native array: the array. */
@@ -5376,13 +5395,14 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(array_of(array), begin, end));
 }
 
-/** `Math.max(...values)` (`Math.min` without `max`): each ToNumber, NaN for any NaN, +0 above -0. */
-[[nodiscard]] inline double math_extremum(const Array<Value>& values, bool max) {
+/** `Math.max(...values)` (`Math.min` without `max`): each `number` of a value, NaN for any NaN, +0 above -0. */
+template <typename Values, typename Number>
+[[nodiscard]] double extremum_of(const Values& values, bool max, Number number_of) {
     double result =
         max ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
     bool nan = false;
     for (const auto& value : values) {
-        const double number = to_number(value);
+        const double number = number_of(value);
         if (std::isnan(number))
             nan = true;
         else if (max ? (number > result ||
@@ -5392,6 +5412,16 @@ inline void array_for_each(const Value array, const Value callback) {
             result = number;
     }
     return nan ? std::numeric_limits<double>::quiet_NaN() : result;
+}
+
+/** `Math.max(...values)` (`Math.min` without `max`) of dynamic values: each ToNumber. */
+[[nodiscard]] inline double math_extremum(const Array<Value>& values, bool max) {
+    return extremum_of(values, max, [](const Value& value) { return to_number(value); });
+}
+
+/** `Math.max(...values)` (`Math.min` without `max`) of a native number array. */
+[[nodiscard]] inline double native_extremum(const js::Array<double>& values, bool max) {
+    return extremum_of(values, max, [](double value) { return value; });
 }
 
 /** `Array(...values)` and `new Array(...)`: one number is a length of holes (a RangeError unless an index), else the values. */

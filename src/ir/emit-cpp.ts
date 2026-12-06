@@ -9840,12 +9840,14 @@ class ProgramEmitter {
             if (callback && !receiver && index === 0 && read.kind === "object")
                 return this.operand(read.fields[0]!, scope);
             const spelled = this.operand(argument.value, scope);
-            // A native array spread into a native array's push, as it is.
+            // A native array spread into a native array's push or splice, or
+            // into Math.min or Math.max, as it is.
             if (
                 argument.spread &&
                 elementsOf(spelled.held) &&
-                receiver &&
-                elementsOf(receiver.held)
+                ((receiver && elementsOf(receiver.held)) ||
+                    name === "Math.min" ||
+                    name === "Math.max")
             )
                 return spelled;
             return argument.spread

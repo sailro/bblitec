@@ -2492,7 +2492,9 @@ export function analyzeStorage(
                         ? [sites.get(value.node)]
                         : value.kind === "call" &&
                             value.callee.kind === "intrinsic" &&
-                            value.callee.name === "Array.prototype.push" &&
+                            (value.callee.name === "Array.prototype.push" ||
+                                value.callee.name ===
+                                    "Array.prototype.splice") &&
                             value.callee.receiver
                           ? holds(value.callee.receiver)
                           : [];
@@ -3161,19 +3163,30 @@ export function analyzeStorage(
                                     value.callee.receiver &&
                                     holds(value.callee.receiver).length > 0
                                 )
-                                    value.arguments.forEach((argument) => {
-                                        if (!argument.spread)
-                                            use(argument.value);
-                                        // `push(...values)` of a native array.
-                                        else if (
-                                            value.callee.kind === "intrinsic" &&
-                                            value.callee.name ===
-                                                "Array.prototype.push"
-                                        ) {
-                                            use(argument.value, array);
-                                            breakTuple(argument.value);
-                                        }
-                                    });
+                                    value.arguments.forEach(
+                                        (argument, index) => {
+                                            if (!argument.spread)
+                                                use(argument.value);
+                                            // `push(...values)` and `splice(at,
+                                            // count, ...values)` of a native array.
+                                            else if (
+                                                value.callee.kind ===
+                                                    "intrinsic" &&
+                                                (value.callee.name ===
+                                                    "Array.prototype.push" ||
+                                                    (value.callee.name ===
+                                                        "Array.prototype.splice" &&
+                                                        index >= 2 &&
+                                                        index ===
+                                                            value.arguments
+                                                                .length -
+                                                                1))
+                                            ) {
+                                                use(argument.value, array);
+                                                breakTuple(argument.value);
+                                            }
+                                        },
+                                    );
                             } else if (
                                 value.callee.kind === "intrinsic" &&
                                 value.callee.receiver &&
@@ -3293,6 +3306,16 @@ export function analyzeStorage(
                                                 "its keys are read, which its literals do not share or stores may add to",
                                             );
                                     }
+                            } else if (
+                                value.callee.kind === "intrinsic" &&
+                                (value.callee.name === "Math.min" ||
+                                    value.callee.name === "Math.max") &&
+                                value.arguments.length === 1 &&
+                                value.arguments[0]!.spread
+                            ) {
+                                // `Math.min(...values)` of a native array.
+                                use(value.arguments[0]!.value, array);
+                                breakTuple(value.arguments[0]!.value);
                             } else if (
                                 value.callee.kind === "intrinsic" &&
                                 value.callee.name === "Object.values" &&

@@ -2225,6 +2225,37 @@ for (const info of infos) console.log(info.id, info.radius, info.height, info.fl
     );
 });
 
+test("spreads a native number array into Math.min and Math.max, and a native array into splice, as Node does", (t) => {
+    const source = `
+interface Cell { gx: number; gz: number }
+function center(loop: readonly Cell[]): number {
+    const xs = loop.map((c) => c.gx);
+    return (Math.min(...xs) + Math.max(...xs)) / 2;
+}
+const none: number[] = [];
+console.log(center([{ gx: 3, gz: 0 }, { gx: -1, gz: 0 }, { gx: 7, gz: 0 }]), Math.min(...none), Math.max(...none), Object.is(Math.max(...[-0, 0]), 0), Object.is(Math.min(...[0, -0]), -0));
+const records = [1, 2, 3, 4, 5];
+const removed = [2, 4];
+const taken = records.splice(0, records.length, ...records.filter((record) => !removed.includes(record)));
+console.log(records.join(","), taken.length);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "array-spreads.ts" });
+    assert.match(cpp, /bbl::ir::native_extremum/);
+    assert.match(cpp, /bbl::ir::native_splice_spread/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/array-spreads", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);
