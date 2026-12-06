@@ -180,6 +180,7 @@ import {
     calledFunction,
     constantIndex,
     directCallback,
+    mapIteration,
     nativeMapMethod,
     localClosure,
     engineHandleKind,
@@ -292,6 +293,8 @@ function held(representation: Representation): Held {
             return `array:${held(representation.element)}`;
         case "typed-map":
             return `map:${held(representation.key)}|${held(representation.value)}`;
+        case "map-entry":
+            return `entry:${held(representation.key)}|${held(representation.value)}`;
         case "typed-set":
             return `set:${held(representation.key)}`;
         case "typed-dictionary":
@@ -339,10 +342,25 @@ function elementsOf(kind: Held): Held | undefined {
 function entriesOf(
     kind: Held,
 ): { readonly key: Held; readonly value: Held } | undefined {
-    if (!kind.startsWith("map:")) return undefined;
+    return keyAndValue(kind, "map:");
+}
+
+/** The key and value of a native map's entry a `for...of` gives. */
+function entryOf(
+    kind: Held,
+): { readonly key: Held; readonly value: Held } | undefined {
+    return keyAndValue(kind, "entry:");
+}
+
+/** The `key|value` pair of kinds a held kind of `prefix` names. */
+function keyAndValue(
+    kind: Held,
+    prefix: string,
+): { readonly key: Held; readonly value: Held } | undefined {
+    if (!kind.startsWith(prefix)) return undefined;
     const separator = kind.indexOf("|");
     return {
-        key: kind.slice(4, separator) as Held,
+        key: kind.slice(prefix.length, separator) as Held,
         value: kind.slice(separator + 1) as Held,
     };
 }
@@ -3036,6 +3054,9 @@ class ProgramEmitter {
         const entries = entriesOf(kind);
         if (entries)
             return `bbl::js::Map<${this.heldType(entries.key)}, ${this.heldType(entries.value)}>`;
+        const entry = entryOf(kind);
+        if (entry)
+            return `std::pair<${this.heldType(entry.key)}, ${this.heldType(entry.value)}>`;
         const members = membersOf(kind);
         if (members) return `bbl::js::Set<${this.heldType(members)}>`;
         const values = dictionaryOf(kind);
@@ -4814,23 +4835,39 @@ class ProgramEmitter {
                 ...this.breakLabel(target),
             ]);
         }
-        const members = membersOf(iterable);
+        // A native map's `keys()` or `values()` (`mapIteration`): each
+        // entry's part.
+        const iteration = mapIteration(statement.iterable);
+        const map =
+            iteration &&
+            entriesOf(held(this.storage.representation(iteration.receiver)));
+        const container = map ? iteration.receiver : statement.iterable;
+        const entries = map ? undefined : entriesOf(iterable);
+        const part = map && (iteration.part === "keys" ? "first" : "second");
+        const members = map
+            ? iteration.part === "keys"
+                ? map.key
+                : map.value
+            : (membersOf(iterable) ??
+              (entries && (`entry:${entries.key}|${entries.value}` as const)));
         if (members) {
-            // A native set's members in insertion order, live: one added
-            // during the loop is visited, one deleted before its turn is not.
+            // A native set's members or a native map's entries (each a copy
+            // of its key and value), keys or values, in insertion order,
+            // live: one added during the loop is visited, one deleted before
+            // its turn is not.
             const values = this.temporary();
             const member = this.temporary();
             const local = statement.local;
             return this.withTarget(scope, "loop", statement.label, (target) => [
                 "{",
                 ...indent([
-                    `const auto ${values} = ${this.expression(statement.iterable, iterable, scope)};`,
+                    `const auto ${values} = ${this.expression(container, map ? held(this.storage.representation(container)) : iterable, scope)};`,
                     `for (const auto& ${member} : ${values}) {`,
                     ...indent([
                         this.declaration(
                             local,
                             this.convert(
-                                member,
+                                part ? `${member}.${part}` : member,
                                 members,
                                 this.localHeld(local),
                                 local.declaration,
@@ -5503,6 +5540,21 @@ class ProgramEmitter {
                 const container = held(
                     this.storage.representation(expression.object),
                 );
+                // A map entry's key or value.
+                const entry = entryOf(container);
+                if (entry) {
+                    const at = constantIndex(expression.index);
+                    if (at !== 0 && at !== 1)
+                        return refuse(
+                            node,
+                            "A native map entry is read at its index 0 or 1.",
+                        );
+                    const object = this.operand(expression.object, scope);
+                    return this.sequenced([object], ([pair]) => ({
+                        cpp: `${pair!}.${at === 0 ? "first" : "second"}`,
+                        held: at === 0 ? entry.key : entry.value,
+                    }));
+                }
                 const record = structOf(container);
                 if (record !== undefined) {
                     const object = this.operand(expression.object, scope);

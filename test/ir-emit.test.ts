@@ -2063,6 +2063,56 @@ console.log(listed.join("|"), mixed.length, typeof mixed[0]);
     );
 });
 
+test("iterates a native map's entries as key and value copies, and its keys and values, live, as Node does", (t) => {
+    const source = `
+interface Batch { readonly name: string; count: number }
+const batches = new Map<string, Batch>();
+function add(name: string): void {
+    const found = batches.get(name);
+    if (found) found.count++;
+    else batches.set(name, { name, count: 1 });
+}
+for (const name of ["wall", "floor", "wall", "sky"]) add(name);
+const lines: string[] = [];
+for (const [key, batch] of batches) {
+    batches.set(key, { name: key, count: batch.count * 10 });
+    if (key === "wall") batches.set("late", { name: "late", count: 7 });
+    lines.push(key + "=" + batch.count);
+}
+console.log(lines.join(","), batches.get("wall")!.count, batches.size);
+const counts: number[] = [];
+for (const batch of batches.values()) counts.push(batch.count);
+const names: string[] = [];
+for (const name of batches.keys()) names.push(name);
+console.log(counts.join(","), names.join(","));
+const scores = new Map<number, number>();
+scores.set(3, 30);
+scores.set(1, 10);
+let total = 0;
+for (const [id, score] of scores) {
+    if (id === 3) scores.delete(1);
+    total += id * score;
+}
+console.log(total, scores.size);
+`;
+    const { cpp } = compileIrSource(source, { fileName: "map-entries.ts" });
+    assert.match(cpp, /bbl::js::Map<std::string, bbl::js::Ref<native_\d+>>/);
+    assert.match(cpp, /std::pair<std::string, bbl::js::Ref<native_\d+>>/);
+    assert.doesNotMatch(cpp, /bbl::ir::(map_get|map_set|iterate)\(/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/map-entries", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("holds an empty literal its type keys by strings as a native dictionary, as Node does", (t) => {
     const source = `
 type Entity = Record<string, string>;

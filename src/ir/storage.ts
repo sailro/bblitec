@@ -203,6 +203,33 @@ function mapMethodCall(
         : undefined;
 }
 
+/**
+ * A `for...of` iterable that is a map's `keys()` or `values()` (`for (const
+ * v of map.values())`): the map, and which of its entries' parts each step
+ * gives.
+ */
+export function mapIteration(
+    iterable: IrExpression,
+):
+    | { readonly receiver: IrExpression; readonly part: "keys" | "values" }
+    | undefined {
+    const call = unview(iterable);
+    if (
+        call.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !call.callee.receiver ||
+        call.arguments.length > 0
+    )
+        return undefined;
+    const part =
+        call.callee.name === "Map.prototype.keys"
+            ? "keys"
+            : call.callee.name === "Map.prototype.values"
+              ? "values"
+              : undefined;
+    return part && { receiver: call.callee.receiver, part };
+}
+
 /** Whether native code spells a `Map.prototype` method of this name over a native map. */
 export function nativeMapMethod(name: string): boolean {
     return NATIVE_MAP_METHODS.has(name);
@@ -606,6 +633,9 @@ export function analyzeStorage(
     bakedVideos = false,
 ): IrStorage {
     const awaitedOnly = awaitedOnlyFunctions(program, checker);
+    const entryLoops = mapEntryLoops(program);
+    /** The values a map entry's index 1 reads, by its loop's iterable (`entryLoops`). */
+    const entryValues = new Map<IrExpression, FlowNode>();
     const nodes = new Map<object, FlowNode>();
     const fields = new Map<string, FlowNode>();
     const returns = new Map<IrFunction, FlowNode>();
@@ -991,6 +1021,14 @@ export function analyzeStorage(
             case "element": {
                 expression(value.index, fn);
                 const object = expression(value.object, fn);
+                // A map entry's value (`entryLoops`).
+                const entry = unview(value.object);
+                const loop =
+                    entry.kind === "local" && constantIndex(value.index) === 1
+                        ? entryLoops.get(entry.local)
+                        : undefined;
+                const values = loop && entryValues.get(loop);
+                if (values) flow(values, result);
                 rule(object, (allocation) => {
                     if (isArraySite(allocation) || isDictionarySite(allocation))
                         flow(allocation.element, result);
@@ -1552,10 +1590,23 @@ export function analyzeStorage(
             case "for-of": {
                 const iterable = expression(statement.iterable, fn);
                 const local = node(statement.local);
+                const entries = entryLoops.has(statement.local)
+                    ? new FlowNode()
+                    : undefined;
+                if (entries) entryValues.set(statement.iterable, entries);
                 rule(iterable, (allocation) => {
                     if (isArraySite(allocation))
                         flow(allocation.element, local);
+                    else if (entries && isMapSite(allocation))
+                        flow(allocation.element, entries);
                 });
+                // A map's values (`mapIteration`); its keys are primitives.
+                const iteration = mapIteration(statement.iterable);
+                if (iteration?.part === "values")
+                    rule(node(iteration.receiver), (allocation) => {
+                        if (isMapSite(allocation))
+                            flow(allocation.element, local);
+                    });
                 block(statement.body, fn);
                 return;
             }
@@ -1888,6 +1939,16 @@ export function analyzeStorage(
         // An allocation storage holds natively.
         const native = nativeRepresentation(storedNode(value), value.type);
         if (native) return native;
+        // A map entry a `for...of` over a native map gives (`entryLoops`).
+        const entryLocal = !("kind" in value)
+            ? value
+            : value.kind === "local"
+              ? value.local
+              : undefined;
+        const loop = entryLocal && entryLoops.get(entryLocal);
+        const map = loop && representation(loop);
+        if (map?.kind === "typed-map")
+            return { kind: "map-entry", key: map.key, value: map.value };
         if (!("kind" in value))
             return unchecked.has(value)
                 ? { kind: "dynamic" }
@@ -2032,9 +2093,11 @@ export function analyzeStorage(
             case "constant":
                 return value.value === null || value.value === undefined;
             // A native struct's field a key its type names is present, as is
-            // a tuple's at a constant index.
+            // a tuple's at a constant index and a map entry's key and value.
             case "element": {
-                if (representation(value.object).kind !== "struct") return true;
+                const object = representation(value.object).kind;
+                if (object === "map-entry") return false;
+                if (object !== "struct") return true;
                 const index = constantIndex(value.index);
                 return !(
                     stringLiteralValues(value.index.type) !== undefined ||
@@ -3553,13 +3616,20 @@ export function analyzeStorage(
                         case "for-in":
                             use(statement.object, isDictionarySite);
                             return;
-                        case "for-of":
+                        case "for-of": {
+                            const iteration = mapIteration(statement.iterable);
+                            if (iteration) use(iteration.receiver, isMapSite);
                             use(
                                 statement.iterable,
-                                (native) => array(native) || isSetSite(native),
+                                (native) =>
+                                    array(native) ||
+                                    isSetSite(native) ||
+                                    (isMapSite(native) &&
+                                        entryLoops.has(statement.local)),
                             );
                             breakTuple(statement.iterable);
                             return;
+                        }
                     }
                 },
             );
@@ -4981,6 +5051,79 @@ export function analyzeStorage(
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
+
+/**
+ * The `for...of` locals the program reads only at index 0 or 1 (`for
+ * (const [key, value] of map)`), directly or through one local its read
+ * declares (the destructuring's), each with the iterable its loop takes:
+ * over a native map, a copy of each entry's key and value.
+ */
+function mapEntryLoops(program: IrProgram): Map<IrLocal, IrExpression> {
+    const loops = new Map<IrLocal, IrExpression>();
+    const indexed = new Set<IrExpression>();
+    // Each local declared with a loop local's read, and that read.
+    const aliases = new Map<IrLocal, IrLocal>();
+    const aliasReads = new Set<IrExpression>();
+    const plain = (local: IrLocal) => !local.reassigned && !local.captured;
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind !== "element") return;
+                const object = unview(expression.object);
+                const at = constantIndex(expression.index);
+                if (object.kind === "local" && (at === 0 || at === 1))
+                    indexed.add(object);
+            },
+            (statement) => {
+                if (
+                    statement.kind === "for-of" &&
+                    !statement.await &&
+                    plain(statement.local)
+                )
+                    loops.set(statement.local, statement.iterable);
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                const read =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    read?.kind === "local" &&
+                    loops.has(read.local) &&
+                    plain(statement.local)
+                ) {
+                    aliases.set(statement.local, read.local);
+                    aliasReads.add(read);
+                }
+            },
+        );
+    const entries = new Map(loops);
+    for (const [alias, loop] of aliases) {
+        const iterable = loops.get(loop);
+        if (iterable) entries.set(alias, iterable);
+    }
+    const failed = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                entries.has(expression.local) &&
+                !indexed.has(expression) &&
+                !aliasReads.has(expression)
+            )
+                failed.add(aliases.get(expression.local) ?? expression.local);
+        });
+    for (const local of entries.keys())
+        if (failed.has(aliases.get(local) ?? local)) entries.delete(local);
+    return entries;
+}
 
 /** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
 export function constantIndex(key: IrExpression): number | undefined {

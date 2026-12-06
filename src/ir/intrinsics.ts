@@ -160,6 +160,8 @@ export type Held =
     | `array:${string}`
     /** A native map of the keys and values its suffix holds (`key|value`). */
     | `map:${string}`
+    /** A native map's entry a `for...of` gives, of the key and value its suffix holds (`key|value`). */
+    | `entry:${string}`
     /** A native set of the members its suffix holds. */
     | `set:${string}`
     /** A native dictionary (`Record<string, V>`) of the values its suffix holds. */

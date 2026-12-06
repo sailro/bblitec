@@ -797,6 +797,15 @@ export type IrRepresentation =
           readonly value: IrRepresentation;
       }
     /**
+     * An entry of a native map a `for...of` over it gives (`[key, value]`),
+     * read only at its two indices: its key's and value's kinds.
+     */
+    | {
+          readonly kind: "map-entry";
+          readonly key: IrRepresentation;
+          readonly value: IrRepresentation;
+      }
+    /**
      * An object storage holds natively as a dictionary of its own
      * properties (`Record<string, V>`): its values' kind.
      */
