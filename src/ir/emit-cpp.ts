@@ -4375,8 +4375,15 @@ class ProgramEmitter {
             }
             case "declare": {
                 const local = statement.local;
-                // A closure every read calls directly holds no value.
+                // A closure every read calls directly holds no value, nor a
+                // static method's no read takes, whose promise no value
+                // holds (`IrStorage.settled`).
                 if (this.storage.calledOnly(local)) return [];
+                if (
+                    statement.initializer?.kind === "closure" &&
+                    this.storage.settled(statement.initializer.function)
+                )
+                    return [];
                 // `await createEngine(canvas)`: the native creation completes
                 // before it returns, as the entry compiler spells it; the
                 // engine is held as its creation holds it, not as the promise
@@ -6120,7 +6127,17 @@ class ProgramEmitter {
 
     // ── places ────────────────────────────────────────────────────────
 
-    private place(target: IrPlace, scope: Scope, node: ts.Node): SpelledPlace {
+    /**
+     * A place an assignment stores to. `settled`: nothing the assignment
+     * evaluates after its object (a key, the stored value) has an effect,
+     * so a native holder is read in place (`nativeHolder`).
+     */
+    private place(
+        target: IrPlace,
+        scope: Scope,
+        node: ts.Node,
+        settled = false,
+    ): SpelledPlace {
         switch (target.kind) {
             case "local":
             case "static": {
@@ -6197,7 +6214,11 @@ class ProgramEmitter {
                     );
                 // A native array's length, set: truncated (`values.length = 0`).
                 if (target.name === "length" && elementsOf(container)) {
-                    const holder = this.nativeHolder(target.object, scope);
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
                     return {
                         prelude: holder.prelude,
                         read: `static_cast<double>(${holder.cpp}.size())`,
@@ -6209,7 +6230,11 @@ class ProgramEmitter {
                 }
                 const struct = structOf(container);
                 if (struct !== undefined) {
-                    const holder = this.nativeHolder(target.object, scope);
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
                     // A native class's accessor, called directly.
                     const accessor = this.nativeAccessor(struct, target.name);
                     if (accessor) {
@@ -6327,7 +6352,11 @@ class ProgramEmitter {
                     at !== undefined &&
                     this.nativeStruct(struct).length !== undefined
                 ) {
-                    const holder = this.nativeHolder(target.object, scope);
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
                     const field = this.nativeField(struct, String(at), node);
                     return {
                         prelude: holder.prelude,
@@ -6340,7 +6369,11 @@ class ProgramEmitter {
                 }
                 const names = stringLiteralValues(target.index.type);
                 if (struct !== undefined && names) {
-                    const holder = this.nativeHolder(target.object, scope);
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
                     const key = this.temporary();
                     const fields = [...names].map((name) =>
                         this.nativeField(struct, name, node),
@@ -6374,7 +6407,11 @@ class ProgramEmitter {
                 }
                 const elements = indexedElements(container);
                 if (elements) {
-                    const holder = this.nativeHolder(target.object, scope);
+                    const holder = this.nativeHolder(
+                        target.object,
+                        scope,
+                        settled,
+                    );
                     const key = this.temporary();
                     const typed = typedOf(container) !== undefined;
                     return {
@@ -6472,9 +6509,15 @@ class ProgramEmitter {
         };
     }
 
+    /**
+     * A native object a store writes through, evaluated once: a copy of
+     * its handle, or (`byReference`, where nothing evaluated after it can
+     * change it) the handle itself, no reference count moved.
+     */
     private nativeHolder(
         object: IrExpression,
         scope: Scope,
+        byReference = false,
     ): { readonly prelude: readonly string[]; readonly cpp: string } {
         const cpp = this.expression(
             object,
@@ -6483,7 +6526,13 @@ class ProgramEmitter {
         );
         if (/^[A-Za-z_]\w*$/.test(cpp)) return { prelude: [], cpp };
         const holder = this.temporary();
-        return { prelude: [`auto ${holder} = ${cpp};`], cpp: holder };
+        // A struct's field is an lvalue a store writes through; another
+        // read (a checked element) may be a constant reference.
+        const inPlace = byReference && unview(object).kind === "property";
+        return {
+            prelude: [`${inPlace ? "auto&&" : "auto"} ${holder} = ${cpp};`],
+            cpp: holder,
+        };
     }
 
     /** A place's operands, then `body`, as a lambda returning `kind`. */
@@ -6508,7 +6557,15 @@ class ProgramEmitter {
         const operator = expression.operator;
         const handleStore = this.engineHandleStore(expression, kind, scope);
         if (handleStore) return handleStore;
-        const place = this.place(expression.target, scope, node);
+        const target = expression.target;
+        const place = this.place(
+            target,
+            scope,
+            node,
+            !hasEffects(expression.value, this.accessorsDefined) &&
+                (target.kind !== "element" ||
+                    !hasEffects(target.index, this.accessorsDefined)),
+        );
         // A field's first value no read sees (`overwritten`), where it is
         // held natively: nothing to store.
         if (expression.overwritten && place.held !== "value")
@@ -6678,7 +6735,14 @@ class ProgramEmitter {
         scope: Scope,
     ): Spelled {
         const node = expression.node;
-        const place = this.place(expression.target, scope, node);
+        const target = expression.target;
+        const place = this.place(
+            target,
+            scope,
+            node,
+            target.kind !== "element" ||
+                !hasEffects(target.index, this.accessorsDefined),
+        );
         const old = this.temporary();
         const next = this.temporary();
         const step = expression.operator === "++" ? "+" : "-";

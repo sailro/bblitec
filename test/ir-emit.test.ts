@@ -2256,6 +2256,44 @@ console.log(records.join(","), taken.length);
     );
 });
 
+test("awaits a static async method's native result, its class read only as the receiver of its static calls, as Node does", async (t) => {
+    const source = `
+class Hud {
+    readonly palette: Uint8Array;
+    private constructor(palette: Uint8Array) { this.palette = palette; }
+    static async create(palette: Uint8Array): Promise<Hud> {
+        await Promise.resolve();
+        return new Hud(palette);
+    }
+    total(): number { let sum = 0; for (let i = 0; i < this.palette.length; i++) sum += this.palette[i]!; return sum; }
+}
+async function main(): Promise<void> {
+    const hud = await Hud.create(new Uint8Array([1, 2, 3]));
+    console.log(hud.total());
+}
+void main();
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "static-async.ts",
+    });
+    assert.match(
+        cpp,
+        /bbl::js::Promise<bbl::js::Ref<native_\d+>> f\d+_Hud_create_async\(/,
+    );
+    const expected = await nodeSettled(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/static-async", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

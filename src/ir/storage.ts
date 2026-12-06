@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { isStaticMember } from "../compiler/class-members.js";
 import { site } from "./print.js";
 import {
     arrayElementType,
@@ -306,9 +307,11 @@ function unboxed(representation: IrRepresentation): boolean {
 
 /**
  * The async functions whose promise no value holds: function declarations
- * of no class, each reference to one a call an `await` takes directly,
- * none returning a promise. Each one's coroutine settles a native promise
- * of what it returns, which each `await` of its call reads
+ * of no class and static methods, each reference to one a call an `await`
+ * takes directly, none returning a promise. A static method's class holds
+ * it in a static binding (`IrClass.statics`) no read takes, the class read
+ * only as its static calls' receiver. Each one's coroutine settles a
+ * native promise of what it returns, which each `await` of its call reads
  * (`IrStorage.settled`).
  */
 function awaitedOnlyFunctions(
@@ -323,13 +326,49 @@ function awaitedOnlyFunctions(
         (type.isUnion() ? type.types : [type]).some(
             (each) => checker.getPropertyOfType(each, "then") !== undefined,
         );
+    // Each static binding of a static method, and its class.
+    const statics = new Map<IrLocal, IrClass>(
+        program.classes.flatMap((cls) =>
+            [...cls.statics.values()].map((local): [IrLocal, IrClass] => [
+                local,
+                cls,
+            ]),
+        ),
+    );
+    const staticClosures = new Map<IrExpression, IrLocal>();
+    const read = new Set<IrLocal>();
+    const classValues = new Set<IrClass>();
+    const receivers = new Set<IrExpression>();
+    const closures: (IrExpression & { kind: "closure" })[] = [];
     for (const fn of program.functions) {
-        walkFunction(fn, (value) => {
-            if (value.kind === "await") awaited.add(unview(value.value));
-            else if (value.kind === "closure") held.add(value.function);
-            else if (value.kind === "call" && value.callee.kind === "function")
-                called.push([value, value.callee.function]);
-        });
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "await") awaited.add(unview(value.value));
+                else if (value.kind === "closure") closures.push(value);
+                else if (value.kind === "local") read.add(value.local);
+                // A static call's receiver (visited after its call) is no
+                // read of its class.
+                else if (value.kind === "class" && !receivers.has(value))
+                    classValues.add(value.class);
+                else if (
+                    value.kind === "call" &&
+                    value.callee.kind === "function"
+                ) {
+                    called.push([value, value.callee.function]);
+                    if (value.callee.receiver)
+                        receivers.add(value.callee.receiver);
+                }
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer?.kind === "closure" &&
+                    statics.has(statement.local)
+                )
+                    staticClosures.set(statement.initializer, statement.local);
+            },
+        );
         walker(
             () => undefined,
             (statement) => {
@@ -342,6 +381,13 @@ function awaitedOnlyFunctions(
             },
         ).block(fn.body);
     }
+    // A closure is its function held as a value, but a static method's in
+    // its unread binding of a class read only as static calls' receiver.
+    for (const closure of closures) {
+        const local = staticClosures.get(closure);
+        if (!local || read.has(local) || classValues.has(statics.get(local)!))
+            held.add(closure.function);
+    }
     // A call no `await` takes holds its promise as a value.
     for (const [call, fn] of called)
         if (call.optional || !awaited.has(call)) held.add(fn);
@@ -351,7 +397,9 @@ function awaitedOnlyFunctions(
                 fn.async &&
                 !fn.generator &&
                 !fn.owner &&
-                ts.isFunctionDeclaration(fn.declaration) &&
+                (ts.isFunctionDeclaration(fn.declaration) ||
+                    (ts.isMethodDeclaration(fn.declaration) &&
+                        isStaticMember(fn.declaration))) &&
                 !held.has(fn) &&
                 !returnsPromise.has(fn),
         ),
@@ -2686,10 +2734,13 @@ export function analyzeStorage(
         const dynamicFunctions = new Map<IrFunction, string>();
         for (const fn of program.functions)
             walkFunction(fn, (value) => {
+                // A static method's closure no read takes (`awaitedOnly`)
+                // is no value.
                 if (
                     value.kind === "closure" &&
                     !callbacks.has(value.function) &&
-                    !closureCandidates.has(value.function)
+                    !closureCandidates.has(value.function) &&
+                    !awaitedOnly.has(value.function)
                 ) {
                     const why = closureIneligibility(value.function)!;
                     dynamicFunctions.set(value.function, why);
