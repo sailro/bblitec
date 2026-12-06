@@ -16924,6 +16924,52 @@ test("refuses a run-time test selecting a CSM option that decides generated reso
     );
 });
 
+test("refuses a provider-backed node-particle texture assigned from a frame callback", () => {
+    assert.throws(
+        () =>
+            compileIrSource(
+                `import { buildNodeParticleSet, composeMat4, createArcRotateCamera, createEngine, createSceneContext, createTexture2DFromPixels, onBeforeRender, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine, withNodeParticleEmitterProvider } from "babylon-lite";
+import { createScene302NpeGraph } from "../shared/scene302-npe-moving-emitter.js";
+function whitePixels(): Uint8Array {
+    const pixels = new Uint8Array(16);
+    pixels.fill(255);
+    return pixels;
+}
+async function main(): Promise<void> {
+    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
+    const engine = await createEngine(canvas);
+    const scene = createSceneContext(engine);
+    scene.camera = createArcRotateCamera(1, 1, 8, { x: 0, y: 0, z: 0 });
+    const matrix = composeMat4(0, 0, 0, 0, 0, 0, 1, 1, 1, 1);
+    const set = await buildNodeParticleSet(engine, scene, parseNodeParticleSource(createScene302NpeGraph()), withNodeParticleEmitterProvider(() => matrix, { emitter: { x: 0, y: 0, z: 0 } }));
+    const system = set.systems[0]!;
+    const texture = createTexture2DFromPixels(engine, whitePixels(), 2, 2, { minFilter: "nearest", magFilter: "nearest" });
+    registerNodeParticleSet(scene, set);
+    let textured = false;
+    onBeforeRender(scene, () => {
+        if (!textured) {
+            textured = true;
+            system.texture = texture;
+        }
+    });
+    await registerScene(scene);
+    await startEngine(engine);
+    canvas.dataset.ready = "true";
+}
+main().catch(console.error);
+`,
+                {
+                    fileName: resolve(
+                        "corpus/babylon-lite/lab/lite/src/lite",
+                        "native-particles-frame-texture.ts",
+                    ),
+                    publicUrl: pinnedLabPublicUrl(),
+                },
+            ),
+        /A provider-backed particle texture must be assigned before recurring frame callbacks/,
+    );
+});
+
 test("runs a provider-backed node-particle set natively, its frozen or live registration chosen at run time", () => {
     const { cpp, nodeParticles } = compileIrSource(
         `import { animateParticleSystem, buildNodeParticleSet, composeMat4, createArcRotateCamera, createEngine, createSceneContext, parseNodeParticleSource, registerNodeParticleSet, registerScene, startEngine, startParticleSystem, withNodeParticleEmitterProvider } from "babylon-lite";

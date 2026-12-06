@@ -64,8 +64,6 @@ export interface SceneManifestContext extends Pick<
     | "refuseLoweredSite"
     | "hasFeature"
     | "hasRegisteredScene"
-    | "isInFrameCallback"
-    | "isRuntimeCallback"
     | "isInRuntimeControlFlow"
     | "sourceFile"
 > {
@@ -1399,12 +1397,8 @@ export class SceneManifestRecorder {
                 this.shadowGenerators[identity.shadowGeneratorIndex];
             if (generator) writable(generator).lightIndex = index;
         }
-        if (
-            this.context.isInFrameCallback() ||
-            this.context.engineLifecycle.engineHasStarted()
-        ) {
+        if (this.context.engineLifecycle.engineHasStarted())
             this.dynamicSceneLights = true;
-        }
     }
 
     /** A light recovered from native data has no single AOT kind/identity. */
@@ -1439,12 +1433,8 @@ export class SceneManifestRecorder {
                 if (generator) writable(generator).lightIndex = slot;
             }
         }
-        if (
-            this.context.isInFrameCallback() ||
-            this.context.engineLifecycle.engineHasStarted()
-        ) {
+        if (this.context.engineLifecycle.engineHasStarted())
             this.dynamicSceneLights = true;
-        }
     }
 
     /** A tone-mapping enable write can occur after environment loading, and
@@ -1454,26 +1444,13 @@ export class SceneManifestRecorder {
     }
 
     /**
-     * Records the exact mesh on which a thin-instance pool exists. A pool a
-     * callback attaches is "possible" unless it is attached in the segment
-     * that created the mesh, before any frame could draw it.
+     * Records the exact mesh on which a thin-instance pool exists: from the
+     * first frame (the engine reach refuses a pool attached out of run order).
      */
-    public recordThinInstanceMesh(
-        sceneMeshIndex: number | undefined,
-        withCreation = false,
-    ): void {
+    public recordThinInstanceMesh(sceneMeshIndex: number | undefined): void {
         if (sceneMeshIndex === undefined) return;
         const mesh = this.sceneMeshes[sceneMeshIndex];
-        if (!mesh) return;
-        if (
-            this.context.isRuntimeCallback() &&
-            !withCreation &&
-            mesh.thinInstances !== "always"
-        ) {
-            writable(mesh).thinInstances = "possible";
-        } else {
-            writable(mesh).thinInstances = "always";
-        }
+        if (mesh) writable(mesh).thinInstances = "always";
     }
 
     /**

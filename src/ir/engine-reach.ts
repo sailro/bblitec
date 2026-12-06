@@ -2955,13 +2955,16 @@ function reachOnce(
      */
     const sceneRegistrations: IrExpression[] = [];
     let started = false;
-    /** What the node-particle bake's records read: the IR decides run order itself. */
+    /**
+     * What the node-particle bake's records read: a construction a callback
+     * the engine calls makes (`inCallback`) may run at any frame.
+     */
     const particleBake = {
         get sceneManifest() {
             return sceneManifest;
         },
         fail: refuse,
-        isRuntimeResourceConstruction: () => false,
+        isRuntimeResourceConstruction: () => inCallback(),
     };
     /**
      * A node-particle graph: a JSON document generation knows, or a scene
@@ -3117,14 +3120,29 @@ function reachOnce(
      * material in a loop's branches), which the manifest keeps together.
      */
     let unorderedDepth = 0;
+    /** The program functions the reach walks out of run order now, innermost last (`reachUnorderedFunction`). */
+    const walkedFunctions: IrFunction[] = [];
+    /**
+     * Whether the reach walks a callback the engine calls (`callbacks`) or
+     * a function one calls, directly or through others (`callers`).
+     */
+    const inCallback = (): boolean => {
+        const seen = new Set<IrFunction>();
+        const pending = [...walkedFunctions];
+        for (let fn = pending.pop(); fn; fn = pending.pop()) {
+            if (callbacks.has(fn)) return true;
+            if (seen.has(fn)) continue;
+            seen.add(fn);
+            pending.push(...(callers.get(fn) ?? []));
+        }
+        return false;
+    };
     const sceneManifest = new SceneManifestRecorder({
         fail: refuse,
         failAtFile: (message) => refuse(sourceFile, message),
         refuseLoweredSite: refuse,
         hasFeature: (feature) => features.has(feature),
         hasRegisteredScene: () => registered,
-        isInFrameCallback: () => false,
-        isRuntimeCallback: () => false,
         isInRuntimeControlFlow: () => unorderedDepth > 0,
         sourceFile,
         admissions: { temporalRegisteredScenes: registeredTopologies },
@@ -3166,14 +3184,11 @@ function reachOnce(
         fail,
         options,
         hasFeature: (feature: Feature) => features.has(feature),
-        isInRuntimeControlFlow: () => false,
+        isInRuntimeControlFlow: () => unorderedDepth > 0,
         reachFeature: (feature: Feature, site: ts.Node | string | undefined) =>
             reachFeature(feature, typeof site === "object" ? site : sourceFile),
         sceneManifest,
-        definiteCollectionMutation: () => true,
         features,
-        frameCallbackDepth: 0,
-        runtimeControlFlowDepth: 0,
     };
     const assetRegistry = new AssetRegistry(assetContext);
     /** What the text records read of the compilation (`TextRecordContext`). */
@@ -15952,16 +15967,22 @@ function reachOnce(
     const reachUnorderedFunction = (fn: IrFunction): void => {
         if (unordered.has(fn)) return;
         unordered.add(fn);
-        const sites = bindings.get(fn) ?? [];
-        for (const [index, parameter] of fn.parameters.entries()) {
-            const joined = parameter.rest
-                ? undefined
-                : joinedArgument(sites.map((site) => site[index]));
-            if (joined) values.set(parameter.local, joined);
-            else values.delete(parameter.local);
-            if (parameter.initializer) reachUnordered(parameter.initializer);
+        walkedFunctions.push(fn);
+        try {
+            const sites = bindings.get(fn) ?? [];
+            for (const [index, parameter] of fn.parameters.entries()) {
+                const joined = parameter.rest
+                    ? undefined
+                    : joinedArgument(sites.map((site) => site[index]));
+                if (joined) values.set(parameter.local, joined);
+                else values.delete(parameter.local);
+                if (parameter.initializer)
+                    reachUnordered(parameter.initializer);
+            }
+            reachUnordered(fn.body);
+        } finally {
+            walkedFunctions.pop();
         }
-        reachUnordered(fn.body);
     };
     /**
      * What each engine operation reached, by its call: walked once in run

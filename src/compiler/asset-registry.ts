@@ -38,12 +38,7 @@ export interface AssetRegistryOwnerContext
             | "reachFeature"
             | "sceneManifest"
         > {
-    definiteCollectionMutation(): boolean;
     readonly features: ReadonlySet<Feature>;
-    /** How many frame callbacks enclose the current emission. */
-    readonly frameCallbackDepth: number;
-    /** How many runtime control-flow constructs enclose it. */
-    readonly runtimeControlFlowDepth: number;
 }
 
 /**
@@ -112,7 +107,6 @@ export class AssetRegistry {
 
     /** The decoder configuration the program set (`setAssetDecoderConfiguration`). */
     private assetDecoders: AssetDecoderConfiguration | undefined;
-    public readonly decoderBootstrapDepths: number[] = [];
     /** The source-keyed record for the most recent `loadGltf` call. */
     private lastGltfContainerAsset: CompileAsset | undefined;
 
@@ -131,9 +125,7 @@ export class AssetRegistry {
         )
             return;
         if (
-            (this.context.isInRuntimeControlFlow() &&
-                this.decoderBootstrapDepths.at(-1) !==
-                    this.context.runtimeControlFlowDepth) ||
+            this.context.isInRuntimeControlFlow() ||
             [...this.context.assets.values()].some(
                 (asset) =>
                     asset.kind === "gltf" ||
@@ -217,12 +209,6 @@ export class AssetRegistry {
     }
 
     public enableGltfCameras(node: ts.Node): void {
-        if (!this.context.definiteCollectionMutation()) {
-            this.context.fail(
-                node,
-                "glTF camera activation requires a definite setup call; runtime activation order is not represented by packaged assets.",
-            );
-        }
         this.context.reachFeature("loader:gltf-cameras", node);
         this.context.reachFeature("camera:free", node);
     }
@@ -254,10 +240,9 @@ export class AssetRegistry {
             writable(asset).gltfCameras = true;
         this.lastGltfContainerAsset = asset;
         // A load in runtime control flow can run any number of times.
-        return this.context.runtimeControlFlowDepth === 0 &&
-            this.context.definiteCollectionMutation()
-            ? asset.containerCount! - 1
-            : undefined;
+        return this.context.isInRuntimeControlFlow()
+            ? undefined
+            : asset.containerCount! - 1;
     }
 
     /**
@@ -276,14 +261,6 @@ export class AssetRegistry {
         variantName: string,
         node: ts.Node,
     ): void {
-        if (this.context.frameCallbackDepth > 0) {
-            this.context.fail(
-                node,
-                "selectVariant is folded to one selection for the whole run, " +
-                    "so it cannot be called from a frame callback; that " +
-                    "would need the pin's run-time variant table.",
-            );
-        }
         if (
             asset.selectedVariant !== undefined &&
             asset.selectedVariant !== variantName
