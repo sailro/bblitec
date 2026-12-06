@@ -2113,6 +2113,37 @@ console.log(total, scores.size);
     );
 });
 
+test("tests a logical over a native object and its typed array as a truth value, keeping both native, as Node does", (t) => {
+    const source = `
+interface Mip { readonly name: string; readonly indices: Uint8Array | null }
+const mips: Mip[] = [];
+for (const name of ["wall", "sky1", "sky2"])
+    mips.push({ name, indices: name === "sky1" ? null : new Uint8Array([1, 2, name.length]) });
+const sky = mips.findIndex((m) => m && m.name.startsWith("sky") && m.indices);
+let total = 0;
+for (const m of mips) {
+    if (m && m.indices && m.indices.length > 2) total += m.indices[2]!;
+    if (!(m.indices || m.name)) total = -1;
+}
+console.log(sky, total, mips.some((m) => m.indices && m.indices[0] === 1));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "tested-logicals.ts" });
+    assert.match(cpp, /bbl::js::TypedArray<std::uint8_t>/);
+    assert.match(cpp, /bbl::js::Ref<native_\d+>/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/tested-logicals", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+        },
+    );
+});
+
 test("holds an empty literal its type keys by strings as a native dictionary, as Node does", (t) => {
     const source = `
 type Entity = Record<string, string>;

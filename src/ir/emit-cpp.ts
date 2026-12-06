@@ -7232,12 +7232,10 @@ class ProgramEmitter {
         kind: Held,
         node: ts.Node,
     ): Spelled {
-        if (
-            operator !== "??" &&
-            [left.held, right.held, kind].every((value) => value === "boolean")
-        )
+        // A truth value (storage's for one only a test reads): each operand's.
+        if (operator !== "??" && kind === "boolean")
             return {
-                cpp: `(${left.cpp} ${operator} ${right.cpp})`,
+                cpp: `(${this.truthy(left)} ${operator} ${this.truthy(right)})`,
                 held: kind,
             };
         const name = this.temporary();

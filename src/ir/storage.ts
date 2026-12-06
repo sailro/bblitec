@@ -634,6 +634,8 @@ export function analyzeStorage(
 ): IrStorage {
     const awaitedOnly = awaitedOnlyFunctions(program, checker);
     const entryLoops = mapEntryLoops(program);
+    /** What only a test reads (`testedValues`): it holds nothing together. */
+    const tested = testedValues(program);
     /** The values a map entry's index 1 reads, by its loop's iterable (`entryLoops`). */
     const entryValues = new Map<IrExpression, FlowNode>();
     const nodes = new Map<object, FlowNode>();
@@ -1920,22 +1922,27 @@ export function analyzeStorage(
                     ),
                 ),
                 // A result that may be an unchecked undefined is never
-                // unboxed; an allocation it returns may be native.
-                result:
-                    (!value.async &&
-                        !value.generator &&
-                        nativeRepresentation(
-                            storedNode(value),
-                            value.returnType,
-                        )) ||
-                    (unboxed(result) && returnsUnchecked(value)
-                        ? { kind: "dynamic" }
-                        : result),
+                // unboxed; an allocation it returns may be native. A
+                // predicate callback's (`testedValues`) is a truth value.
+                result: tested.has(value)
+                    ? { kind: "boolean" }
+                    : (!value.async &&
+                          !value.generator &&
+                          nativeRepresentation(
+                              storedNode(value),
+                              value.returnType,
+                          )) ||
+                      (unboxed(result) && returnsUnchecked(value)
+                          ? { kind: "dynamic" }
+                          : result),
                 absent: "none",
             };
         }
         if ("layout" in value && "field" in value)
             return representationOf(checker, value.field.type, bakedVideos);
+        // A logical expression only a test reads is its truth value.
+        if ("kind" in value && value.kind === "logical" && tested.has(value))
+            return { kind: "boolean" };
         // An allocation storage holds natively.
         const native = nativeRepresentation(storedNode(value), value.type);
         if (native) return native;
@@ -2581,11 +2588,16 @@ export function analyzeStorage(
         const holds = (value: object): readonly Allocation[] => [
             ...(nodes.get(value)?.values ?? []),
         ];
-        // The places, and what each holds together.
+        // The places, and what each holds together. A value only a test
+        // reads (`if (mt && mt.indices)`) holds nothing together.
+        const untested = <Key>(places: Map<Key, FlowNode>): FlowNode[] =>
+            [...places]
+                .filter(([key]) => !tested.has(key as object))
+                .map(([, place]) => place);
         const places: FlowNode[] = [
-            ...nodes.values(),
+            ...untested(nodes),
             ...fields.values(),
-            ...returns.values(),
+            ...untested(returns),
             ...receivers.values(),
             ...[...sites.values()].map((site) => site.element),
             ...[...mapSites.values()].map((site) => site.element),
@@ -3955,7 +3967,7 @@ export function analyzeStorage(
                             nodes.get(statement.local),
                             statement.initializer,
                         );
-                    else if (statement.kind === "return")
+                    else if (statement.kind === "return" && !tested.has(fn))
                         stored(returns.get(fn), statement.value);
                 },
             );
@@ -5051,6 +5063,81 @@ export function analyzeStorage(
 }
 
 type Absent = "none" | "null" | "undefined" | "both";
+
+/** The array methods that only test what their callback returns. */
+const PREDICATE_METHODS: ReadonlySet<string> = new Set(
+    [
+        "every",
+        "filter",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "some",
+    ].map((name) => `Array.prototype.${name}`),
+);
+
+/**
+ * What only a test reads: a logical expression that is an `if`'s or a
+ * loop's test, a conditional's, a `!`'s operand, a predicate callback's
+ * returned value (`PREDICATE_METHODS`), or an operand of such; and the
+ * predicate callbacks every return of which is such, whose results are
+ * truth values only their array method tests.
+ */
+function testedValues(program: IrProgram): Set<object> {
+    const tested = new Set<object>();
+    const test = (value: IrExpression | undefined): void => {
+        if (!value) return;
+        const read = unview(value);
+        if (read.kind !== "logical") return;
+        tested.add(value);
+        tested.add(read);
+        test(read.left);
+        test(read.right);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "conditional") test(value.test);
+                else if (value.kind === "unary" && value.operator === "!")
+                    test(value.operand);
+                const callback =
+                    value.kind === "call" &&
+                    value.callee.kind === "intrinsic" &&
+                    PREDICATE_METHODS.has(value.callee.name) &&
+                    value.arguments[0] &&
+                    !value.arguments[0].spread
+                        ? unview(value.arguments[0].value)
+                        : undefined;
+                if (callback?.kind === "closure") tested.add(callback.function);
+            },
+            (statement) => {
+                if (statement.kind === "if" || statement.kind === "loop")
+                    test(statement.test);
+            },
+        );
+    // A predicate callback each of whose returns is a logical expression.
+    for (const fn of program.functions) {
+        if (!tested.has(fn)) continue;
+        const returned: (IrExpression | undefined)[] = [];
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return") returned.push(statement.value);
+            },
+        ).block(fn.body);
+        if (
+            returned.every(
+                (value) =>
+                    value !== undefined && unview(value).kind === "logical",
+            )
+        )
+            returned.forEach(test);
+        else tested.delete(fn);
+    }
+    return tested;
+}
 
 /**
  * The `for...of` locals the program reads only at index 0 or 1 (`for
