@@ -3339,12 +3339,26 @@ void ui_canvas_set_height(Engine& engine, UiElementHandle element, double height
     mark_canvas_changed(engine, canvas);
 }
 
+namespace {
+/**
+ * A GPU context's canvas (`external_gpu_canvas`) has the backing store its
+ * rendering resizes, as the browser's one `width` and `height`; another
+ * canvas its 2D state's.
+ */
+std::pair<double, double> ui_canvas_size(Engine& engine, UiElementHandle element) {
+    if (engine.ui_gpu_canvas_size && ui_element(engine, element).external_gpu_canvas)
+        return engine.ui_gpu_canvas_size(engine, element);
+    const auto& canvas = ui_canvas(engine, element);
+    return {canvas.width, canvas.height};
+}
+} // namespace
+
 double ui_canvas_width(Engine& engine, UiElementHandle element) {
-    return ui_canvas(engine, element).width;
+    return ui_canvas_size(engine, element).first;
 }
 
 double ui_canvas_height(Engine& engine, UiElementHandle element) {
-    return ui_canvas(engine, element).height;
+    return ui_canvas_size(engine, element).second;
 }
 
 void ui_canvas_set_fill_style(Engine& engine, UiElementHandle element, std::string value) {

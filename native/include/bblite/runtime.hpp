@@ -5516,6 +5516,11 @@ struct Engine {
     UiClientRect (*ui_measure_element)(Engine&, UiElementHandle) = nullptr;
     /** The same read of the element's content box. */
     UiContentBox (*ui_measure_content_box)(Engine&, UiElementHandle) = nullptr;
+    /**
+     * A realm host's backing size (`canvas.width`, `canvas.height`) of a canvas
+     * a GPU context renders into (`UiElementRecord::external_gpu_canvas`).
+     */
+    std::pair<double, double> (*ui_gpu_canvas_size)(Engine&, UiElementHandle) = nullptr;
     /** A realm host asks its display what lies at a viewport point (`DomInput::element_at`). */
     std::optional<DomEventTarget> (*ui_element_at)(Engine&, double, double) = nullptr;
     /** A realm host adopts its display's latest `pointer_states` before a selector reads them. */

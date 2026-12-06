@@ -614,6 +614,13 @@ struct WindowDocument {
                 throw std::logic_error("A Window selector state read requires its owning realm.");
             adopt_window_pointer_states();
         };
+        engine.ui_gpu_canvas_size = [](Engine& owner, UiElementHandle element) {
+            if (&owner != &window_document_engine())
+                throw std::logic_error("A Window canvas read requires its owning realm.");
+            const auto canvas = window_canvas(element);
+            return std::pair{static_cast<double>(canvas->width()),
+                             static_cast<double>(canvas->height())};
+        };
         engine.ui_element_at = [](Engine& owner, double x, double y) {
             if (&owner != &window_document_engine())
                 throw std::logic_error("A Window hit test requires its owning realm.");
