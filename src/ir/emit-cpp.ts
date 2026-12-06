@@ -347,6 +347,18 @@ function entriesOf(
     };
 }
 
+/** Own property keys as JavaScript orders them: array indices ascending, then the rest in order. */
+function ownKeyOrder(names: readonly string[]): string[] {
+    const index = (key: string) =>
+        /^(?:0|[1-9]\d{0,8})$/.test(key) ? Number(key) : undefined;
+    return [
+        ...names
+            .filter((key) => index(key) !== undefined)
+            .sort((a, b) => index(a)! - index(b)!),
+        ...names.filter((key) => index(key) === undefined),
+    ];
+}
+
 /** The members a native set holds. */
 function membersOf(kind: Held): Held | undefined {
     return kind.startsWith("set:") ? (kind.slice(4) as Held) : undefined;
@@ -7318,6 +7330,10 @@ class ProgramEmitter {
     ): Spelled {
         const object = this.temporary();
         const fields = expression.layout.fields;
+        const kind = held(this.storage.representation(expression));
+        const struct = structOf(kind);
+        if (struct !== undefined)
+            return this.spreadStructLiteral(expression, struct, scope);
         const members = expression.members.map((member) => {
             switch (member.kind) {
                 case "field":
@@ -7586,6 +7602,91 @@ class ProgramEmitter {
      * A literal storage holds natively: its struct, the values evaluated in
      * the literal's order, into temporaries where the struct's differs.
      */
+    /**
+     * A literal of fields and spreads storage holds as a native struct: its
+     * members in order, a field's value stored, a spread's native struct
+     * (none: nothing) copying each of its fields.
+     */
+    private spreadStructLiteral(
+        expression: IrExpression & { kind: "object-members" },
+        struct: number,
+        scope: Scope,
+    ): Spelled {
+        const node = expression.node;
+        const kind: Held = `struct:${struct}`;
+        const object = this.temporary();
+        // The fields a member surely sets, and those a spread may.
+        const set = new Set<string>();
+        const maybe = new Set<string>();
+        const statements = expression.members.map((member) => {
+            if (member.kind === "field") {
+                const name = expression.layout.fields[member.field]!.name;
+                const field = this.nativeField(struct, name, node);
+                set.add(name);
+                return `${object}->${field.cpp} = ${this.expression(member.value, field.held, scope)};`;
+            }
+            if (member.kind !== "spread")
+                return refuse(
+                    node,
+                    "A native literal's computed or accessor member is not spelled.",
+                );
+            const source = this.operand(member.value, scope);
+            const from = structOf(source.held);
+            if (from === undefined)
+                return refuse(
+                    member.value.node,
+                    `A spread of a ${source.held} into a native struct is not spelled.`,
+                );
+            const copied = this.temporary();
+            const copies = this.nativeStruct(from).fields.map((each) => {
+                const target = this.nativeField(struct, each.name, node);
+                const read = this.nativeField(from, each.name, node);
+                const value = `${copied}->${read.cpp}`;
+                const copy = (cpp: string, kind: Held): string =>
+                    `${object}->${target.cpp} = ${this.convert(cpp, kind, target.held, node)};`;
+                if (!each.unset) {
+                    set.add(each.name);
+                    return copy(value, read.held);
+                }
+                maybe.add(each.name);
+                // A field its literal lacks: none, which no store gives,
+                // is not set, and copies nothing.
+                const optional = optionalOf(read.held);
+                if (optional?.absent === "undefined")
+                    return `if (${value}.has_value()) ${copy(`*${value}`, optional.value)}`;
+                if (read.held === "value")
+                    return `if (!${value}.is<bbl::js::Undefined>()) ${copy(value, read.held)}`;
+                return refuse(
+                    member.value.node,
+                    `A spread of a field some literals lack, held as ${read.held}, is not spelled.`,
+                );
+            });
+            return `{ const auto ${copied} = ${source.cpp}; if (${copied}) { ${copies.join(" ")} } }`;
+        });
+        // A field a spread may leave unset reads undefined, as its type
+        // admits.
+        const unset = expression.layout.fields.find((each) => {
+            if (set.has(each.name)) return false;
+            const held = this.nativeField(struct, each.name, node).held;
+            return (
+                !maybe.has(each.name) ||
+                (held !== "value" && optionalOf(held)?.absent !== "undefined")
+            );
+        });
+        if (unset)
+            return refuse(
+                node,
+                `A native literal's field '${unset.name}' no member surely sets.`,
+            );
+        return {
+            cpp: this.immediate(
+                this.heldType(kind),
+                `auto ${object} = bbl::js::make_ref<native_${struct}>(native_${struct}{}); ${statements.join(" ")} return ${object};`,
+            ),
+            held: kind,
+        };
+    }
+
     private nativeStructLiteral(
         entries: readonly {
             readonly name: string;
@@ -9534,6 +9635,50 @@ class ProgramEmitter {
             : operand;
     }
 
+    /**
+     * `Object.values` of a native struct (its fields in key order) or a
+     * native dictionary, as the native array `result`.
+     */
+    private nativeValues(
+        args: readonly IrArgument[],
+        result: Held,
+        scope: Scope,
+        node: ts.Node,
+    ): Spelled {
+        const elements = elementsOf(result)!;
+        const object = this.operand(args[0]!.value, scope);
+        if (dictionaryOf(object.held) === elements)
+            return {
+                cpp: `bbl::ir::record_values(${object.cpp})`,
+                held: result,
+            };
+        const struct = structOf(object.held);
+        if (struct === undefined)
+            return refuse(
+                node,
+                `Object.values of a ${object.held} as a native array is not spelled.`,
+            );
+        const value = this.temporary();
+        const fields = ownKeyOrder(
+            this.nativeStruct(struct).fields.map((field) => field.name),
+        ).map((name) => {
+            const field = this.nativeField(struct, name, node);
+            return this.convert(
+                `${value}->${field.cpp}`,
+                field.held,
+                elements,
+                node,
+            );
+        });
+        return {
+            cpp: this.immediate(
+                this.heldType(result),
+                `const auto ${value} = ${object.cpp}; return ${this.heldType(result)}{${fields.join(", ")}};`,
+            ),
+            held: result,
+        };
+    }
+
     /** A library operation, spelled by `speller` (its row of `IR_INTRINSICS`). */
     private intrinsicCall(
         name: string,
@@ -9546,6 +9691,8 @@ class ProgramEmitter {
         const node = site.node;
         // A native array's construction and methods are the native array's.
         const result = held(this.storage.representation(site));
+        if (name === "Object.values" && elementsOf(result))
+            return this.nativeValues(args, result, scope, node);
         if (!receiver && containerOf(result)) {
             speller = nativeArrayConstruction(
                 name,
@@ -9603,17 +9750,9 @@ class ProgramEmitter {
                 held(this.storage.representation(keyed.value)),
             );
             if (struct !== undefined) {
-                const names = this.nativeStruct(struct).fields.map(
-                    (field) => field.name,
+                const ordered = ownKeyOrder(
+                    this.nativeStruct(struct).fields.map((field) => field.name),
                 );
-                const index = (key: string) =>
-                    /^(?:0|[1-9]\d{0,8})$/.test(key) ? Number(key) : undefined;
-                const ordered = [
-                    ...names
-                        .filter((key) => index(key) !== undefined)
-                        .sort((a, b) => index(a)! - index(b)!),
-                    ...names.filter((key) => index(key) === undefined),
-                ];
                 const object = this.operand(keyed.value, scope);
                 return {
                     cpp: `(static_cast<void>(${object.cpp}), bbl::ir::make_array({${ordered.map((key) => `bbl::ir::Value(std::string(${stringLiteral(key)}))`).join(", ")}}))`,

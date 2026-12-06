@@ -821,6 +821,11 @@ export interface IrNativeStruct {
     readonly fields: readonly {
         readonly name: string;
         readonly representation: IrRepresentation;
+        /**
+         * Whether some literal of the struct lacks the field when made: its
+         * none, which no store gives, stands for not set (a spread skips it).
+         */
+        readonly unset?: true;
     }[];
     /** A tuple's (its fields its indices): the length its literals share. */
     readonly length?: number;

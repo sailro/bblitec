@@ -2163,6 +2163,68 @@ console.log(sizes.road * 10 + sizes.curve);
     );
 });
 
+test("copies a native struct's fields into a literal spreading it, skipping the fields its literals lack, and lists a struct's or dictionary's values, as Node does", (t) => {
+    const source = `
+interface Vec3 { x: number; y: number; z: number }
+interface Frame { dir: Vec3; up: Vec3 }
+function frameAt(t: number): Frame {
+    return { dir: { x: t, y: 0, z: 1 }, up: { x: 0, y: 1, z: t } };
+}
+const frame = frameAt(2);
+const state = { velocity: 0, direction: { ...frame.dir }, up: { ...frame.up, z: 5 } };
+state.direction.x += 1;
+const merged = { x: -1, ...frame.up, y: 9 };
+console.log(frame.dir.x, state.direction.x, state.up.z, frame.up.z, merged.x, merged.y, merged.z);
+const sizes = { 2: 20, small: 1, 1: 10, large: 3 };
+let total = 0;
+for (const size of Object.values(sizes)) total = total * 10 + size;
+const named: Record<string, number> = {};
+named.b = 2;
+named["10"] = 7;
+named.a = 1;
+console.log(total, Object.values(named).join(","));
+interface Info { id: string; radius: number; height: number; flags: number; sound?: string }
+function mob(p: Partial<Info> & { id: string }): Info {
+    return { radius: 20, height: 56, flags: 0, ...p };
+}
+const infos = [mob({ id: "a", radius: 16 }), mob({ id: "b", flags: 3, sound: "s" }), mob({ id: "c" })];
+for (const info of infos) console.log(info.id, info.radius, info.height, info.flags, info.sound ?? "-");
+`;
+    const { cpp } = compileIrSource(source, { fileName: "struct-spreads.ts" });
+    assert.doesNotMatch(cpp, /bbl::ir::define_spread|bbl::ir::make_object/);
+    assert.match(cpp, /bbl::ir::record_values/);
+    // A field a spread copies holds its object's field's kind.
+    assert.match(cpp, /double f\d+_radius\{\}/);
+    const expected = nodeRun(source);
+    assert.equal(expected.uncaught, undefined);
+    // A spread source a store gives undefined: its absence is no "not set".
+    const undefinedStored = `${source}const reset = mob({ id: "d", radius: undefined });\nconsole.log(reset.radius === undefined, reset.height);\n`;
+    const dynamic = compileIrSource(undefinedStored, {
+        fileName: "struct-spreads-undefined.ts",
+    }).cpp;
+    assert.match(dynamic, /bbl::ir::define_spread/);
+    const undefinedExpected = nodeRun(undefinedStored);
+    return t.test(
+        "generated C++ prints what Node prints",
+        { skip: !native },
+        () => {
+            runGeneratedProgram(native!, "ir-emit/struct-spreads", cpp, {
+                expectedOutput: expected.stdout,
+                flags: OBSERVE_CONSOLE_FLAGS,
+            });
+            runGeneratedProgram(
+                native!,
+                "ir-emit/struct-spreads-undefined",
+                dynamic,
+                {
+                    expectedOutput: undefinedExpected.stdout,
+                    flags: OBSERVE_CONSOLE_FLAGS,
+                },
+            );
+        },
+    );
+});
+
 test("moves a typed array's run within it, overlapping either way, as Node does", (t) => {
     const source = `
 const colors = new Float32Array([1, 2, 3, 4, 5, 6, 7, 8]);

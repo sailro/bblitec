@@ -685,6 +685,8 @@ export function analyzeStorage(
             ? [...names]
             : undefined;
     };
+    /** Each literal's spreads: the layout, and the object it copies. */
+    const spreads: [IrLayout, IrExpression][] = [];
     const reshapes = (on: FlowNode, why: string): void =>
         rule(on, (allocation) => {
             if (isLayout(allocation)) reshape(allocation, why);
@@ -1012,11 +1014,15 @@ export function analyzeStorage(
                 break;
             case "object-members":
                 add(result, value.layout);
-                if (value.members.some((member) => member.kind !== "field"))
-                    reshape(
-                        value.layout,
-                        "a spread, computed or accessor member",
-                    );
+                // A spread copies its object's fields (`spreads`).
+                if (
+                    value.members.some(
+                        (member) =>
+                            member.kind === "keyed" ||
+                            member.kind === "accessor",
+                    )
+                )
+                    reshape(value.layout, "a computed or accessor member");
                 for (const member of value.members) {
                     if (member.kind === "spread") {
                         copyFields(
@@ -1024,6 +1030,7 @@ export function analyzeStorage(
                             value.layout,
                             [],
                         );
+                        spreads.push([value.layout, member.value]);
                         continue;
                     }
                     // A run-time key may set any of the layout's fields.
@@ -1383,6 +1390,20 @@ export function analyzeStorage(
             case "Map.prototype.get":
                 values((element) => flow(element, result));
                 return;
+            // An object's values: an array of its fields' or entries'.
+            case "Object.values": {
+                const site = arraySite(at.node);
+                add(result, site);
+                if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isLayout(allocation))
+                            for (const name of fieldsOf(allocation))
+                                flow(field(allocation, name), site.element);
+                        else if (isDictionarySite(allocation))
+                            flow(allocation.element, site.element);
+                    });
+                return;
+            }
             case "Map.prototype.forEach":
                 values((element) => callback(0, [element], new FlowNode()));
                 return;
@@ -2849,6 +2870,74 @@ export function analyzeStorage(
                       name === "byteLength" ||
                       name === "byteOffset"
                     : name === "length");
+        // A literal whose group's literals all hold the same fields from the
+        // start: a spread or `Object.values` reads each.
+        const fixedFields = (native: Native): boolean =>
+            isLayout(native) &&
+            native.kind === "literal" &&
+            program.layouts
+                .filter(
+                    (layout) =>
+                        isCandidate(layout) && find(layout) === find(native),
+                )
+                .every(
+                    (layout) =>
+                        lacking(layout).length === 0 &&
+                        keys(layout) === keys(native),
+                );
+        // A literal of a group some of whose literals lack a field, where
+        // every store of such a field is seen and gives no undefined: its
+        // none stands for not set, which a spread into `into` skips; a
+        // field of `into` it may so leave unset is one a member of `into`
+        // sets, or one its type admits undefined in.
+        const unsetSkipped = (
+            native: Native,
+            into: IrExpression & { kind: "object-members" },
+        ): boolean => {
+            if (!isLayout(native) || native.kind !== "literal") return false;
+            const group = program.layouts.filter(
+                (layout) =>
+                    isCandidate(layout) && find(layout) === find(native),
+            );
+            const members = new Set(
+                into.members.flatMap((member) =>
+                    member.kind === "field"
+                        ? [into.layout.fields[member.field]!.name]
+                        : [],
+                ),
+            );
+            return fieldNames(group)
+                .filter((name) => lacked(group, name))
+                .every((name) => {
+                    const target = into.layout.fields.find(
+                        (each) => each.name === name,
+                    );
+                    const readsUndefined =
+                        members.has(name) ||
+                        (target !== undefined &&
+                            ["undefined", "both"].includes(
+                                absentOf(target.type),
+                            ));
+                    return (
+                        readsUndefined &&
+                        group.every((layout) => {
+                            const slot = fields.get(`${layout.id}.${name}`);
+                            return (
+                                slot ? (slotStores.get(slot) ?? []) : []
+                            ).every(
+                                (store) =>
+                                    store !== undefined &&
+                                    (store.type.flags &
+                                        (ts.TypeFlags.Any |
+                                            ts.TypeFlags.Unknown)) ===
+                                        0 &&
+                                    absentOf(store.type) !== "undefined" &&
+                                    absentOf(store.type) !== "both",
+                            );
+                        })
+                    );
+                });
+        };
         // A dictionary at a key its type says is a string.
         const dictionary = (key: IrExpression) => (native: Native) =>
             isDictionarySite(native) &&
@@ -3206,6 +3295,18 @@ export function analyzeStorage(
                                     }
                             } else if (
                                 value.callee.kind === "intrinsic" &&
+                                value.callee.name === "Object.values" &&
+                                value.arguments.length === 1 &&
+                                !value.arguments[0]!.spread
+                            )
+                                use(
+                                    value.arguments[0]!.value,
+                                    (native) =>
+                                        fixedFields(native) ||
+                                        isDictionarySite(native),
+                                );
+                            else if (
+                                value.callee.kind === "intrinsic" &&
                                 NATIVE_SET_METHODS.has(value.callee.name)
                             )
                                 // A native set's members are primitives,
@@ -3293,6 +3394,19 @@ export function analyzeStorage(
                             return;
                         case "object":
                             value.fields.forEach((each) => use(each));
+                            return;
+                        // A spread copies a native literal's fields where
+                        // each of its literals has every one from the start.
+                        case "object-members":
+                            for (const member of value.members)
+                                if (member.kind === "field") use(member.value);
+                                else if (member.kind === "spread")
+                                    use(
+                                        member.value,
+                                        (native) =>
+                                            fixedFields(native) ||
+                                            unsetSkipped(native, value),
+                                    );
                             return;
                         case "binary":
                             if (
@@ -3450,6 +3564,16 @@ export function analyzeStorage(
         const tupleWrites: [ArraySite, number, IrExpression][] = [];
         // Every value stored into each place, for its native kind.
         const placeStores = new Map<FlowNode, IrExpression[]>();
+        // The fields a spread copies into a literal's field slot, and
+        // whether a member of the literal sets the field too.
+        const spreadCopies = new Map<
+            FlowNode,
+            {
+                readonly object: IrExpression;
+                readonly name: string;
+                readonly set: boolean;
+            }[]
+        >();
         const stored = (
             place: FlowNode | undefined,
             value: IrExpression | undefined,
@@ -3611,6 +3735,41 @@ export function analyzeStorage(
                                     value.fields[index],
                                 ),
                             );
+                            return;
+                        // A spread's fields are copies of its object's.
+                        case "object-members":
+                            for (const member of value.members)
+                                if (member.kind === "field")
+                                    stored(
+                                        field(
+                                            value.layout,
+                                            value.layout.fields[member.field]!
+                                                .name,
+                                        ),
+                                        member.value,
+                                    );
+                                else if (member.kind === "spread")
+                                    for (const each of value.layout.fields) {
+                                        const slot = field(
+                                            value.layout,
+                                            each.name,
+                                        );
+                                        spreadCopies.set(slot, [
+                                            ...(spreadCopies.get(slot) ?? []),
+                                            {
+                                                object: member.value,
+                                                name: each.name,
+                                                set: value.members.some(
+                                                    (other) =>
+                                                        other.kind ===
+                                                            "field" &&
+                                                        value.layout.fields[
+                                                            other.field
+                                                        ]!.name === each.name,
+                                                ),
+                                            },
+                                        ]);
+                                    }
                             return;
                         case "array": {
                             const site = sites.get(value.node);
@@ -3902,9 +4061,21 @@ export function analyzeStorage(
                 )
             );
         };
+        // The object `Object.values` reads, one plain argument.
+        const valuesOf = (
+            call: IrExpression & { kind: "call" },
+        ): IrExpression | undefined =>
+            call.callee.kind === "intrinsic" &&
+            call.callee.name === "Object.values" &&
+            call.arguments.length === 1 &&
+            !call.arguments[0]!.spread
+                ? call.arguments[0]!.value
+                : undefined;
         const nativeCall = (call: IrExpression & { kind: "call" }): boolean => {
             const callee = call.callee;
             if (callee.kind !== "intrinsic") return false;
+            const object = valuesOf(call);
+            if (object) return nativeReceiver(object);
             if (!callee.receiver)
                 return callee.name === "Array.from" && !!directCallback(call);
             return (
@@ -3930,17 +4101,21 @@ export function analyzeStorage(
                     );
                 // A native array's map calling its callback directly makes
                 // a dynamic array of what it returns, its receiver native.
+                const receiver =
+                    call.callee.kind === "intrinsic"
+                        ? (call.callee.receiver ?? valuesOf(call))
+                        : undefined;
                 if (
                     escaped.has(find(created_)) &&
-                    call.callee.kind === "intrinsic" &&
-                    call.callee.receiver &&
+                    receiver &&
                     !(
+                        call.callee.kind === "intrinsic" &&
                         call.callee.name === "Array.prototype.map" &&
                         directCallback(call)
                     )
                 )
                     escapeAll(
-                        holds(call.callee.receiver),
+                        holds(receiver),
                         `the receiver of an operation making a dynamic array at ${site(call.node)}`,
                     );
             }
@@ -4017,6 +4192,28 @@ export function analyzeStorage(
                 // A dynamic set copies a dynamic array.
                 else if (isSetSite(copy) && escaped.has(find(copy)))
                     escapeAll(holds(source), "copied by a dynamic set");
+            // An object spread into a literal: native together.
+            for (const [target, source] of spreads) {
+                const sources = holds(source);
+                if (
+                    isCandidate(target) &&
+                    !escaped.has(find(target)) &&
+                    (sources.length === 0 ||
+                        sources.some(
+                            (each) =>
+                                !isCandidate(each) || escaped.has(find(each)),
+                        ))
+                )
+                    escape(
+                        target,
+                        `given a spread of an object held dynamically at ${site(source.node)}`,
+                    );
+                if (!isCandidate(target) || escaped.has(find(target)))
+                    escapeAll(
+                        sources,
+                        `spread into an object held dynamically at ${site(target.site)}`,
+                    );
+            }
             // A set spread into an array: dynamic together.
             for (const [target, set] of spreadSets) {
                 if (escaped.has(find(set)))
@@ -4150,17 +4347,25 @@ export function analyzeStorage(
         // gives that field's kind, which the fields decide together, from
         // the kinds its type names down to the ones the stores agree on.
         const structFields = new Map<IrLayout, NativeField[]>();
-        const nativeRead = (store: IrExpression): string | undefined => {
-            const read = unview(store);
-            if (read.kind !== "property") return undefined;
+        /** The field key of a native struct's field `name`, `object` one native struct. */
+        const nativeFieldKey = (
+            object: IrExpression,
+            name: string,
+        ): string | undefined => {
             const roots = new Set(
-                holds(read.object).map((held) =>
+                holds(object).map((held) =>
                     isLayout(held) && groups.has(held) ? find(held) : undefined,
                 ),
             );
             const [root] = roots;
             return roots.size === 1 && root && isLayout(root)
-                ? `${root.id}.${read.name}`
+                ? `${root.id}.${name}`
+                : undefined;
+        };
+        const nativeRead = (store: IrExpression): string | undefined => {
+            const read = unview(store);
+            return read.kind === "property"
+                ? nativeFieldKey(read.object, read.name)
                 : undefined;
         };
         const slotsOf = (root: IrLayout, name: string): FlowNode[] =>
@@ -4255,6 +4460,44 @@ export function analyzeStorage(
                                     : storeKey(store);
                             }),
                     );
+                    // A spread's copy gives its object's field's kind; of a
+                    // field its literals lack, which copies only where set,
+                    // its set kind where a member sets the field anyway.
+                    for (const copy of slots.flatMap(
+                        (slot) => spreadCopies.get(slot) ?? [],
+                    )) {
+                        const source = nativeFieldKey(copy.object, copy.name);
+                        const from =
+                            source &&
+                            roots.find(
+                                (each) => source === `${each.id}.${copy.name}`,
+                            );
+                        if (
+                            !from ||
+                            !fieldNames(
+                                members(from).filter(isLayout),
+                            ).includes(copy.name)
+                        )
+                            continue;
+                        const given = fieldKinds.get(source);
+                        const held =
+                            given === undefined
+                                ? undefined
+                                : heldFields.get(given);
+                        kinds.add(
+                            given === undefined
+                                ? "dynamic"
+                                : copy.set &&
+                                    held?.kind === "optional" &&
+                                    held.absent === "undefined" &&
+                                    lacked(
+                                        members(from).filter(isLayout),
+                                        copy.name,
+                                    )
+                                  ? heldKey(held.value)
+                                  : given,
+                        );
+                    }
                     // A literal lacking the field reads it undefined.
                     const decidedKinds = withAbsent(
                         kinds,
@@ -4504,6 +4747,15 @@ export function analyzeStorage(
                     : {}),
                 fields: slots.map((slot) => ({
                     name: slot.name,
+                    ...(program.layouts.some(
+                        (layout) =>
+                            natives.groups.get(layout) === root &&
+                            !layout.fields.some(
+                                (each) => each.name === slot.name,
+                            ),
+                    )
+                        ? { unset: true as const }
+                        : {}),
                     representation:
                         slot.kind === "group"
                             ? placeRepresentation(

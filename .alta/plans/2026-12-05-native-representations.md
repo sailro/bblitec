@@ -40,8 +40,8 @@ The IR holds every value dynamically (`bbl::ir::Value`) unless the storage analy
     - [x] Async results: an async function declaration each `await` of whose call reads it settles a native promise (`IrStorage.settled`); a promise held as a value keeps its results dynamic.
 - [ ] 7. JSON: parsed JSON data as a native JSON value.
 - [ ] 9. Object spreads and `Object.values` (doom 77 rows: `mob({...})` defaults overridden by `...p`; antigravity's `{ ...frame.dir }` copies; `Object.values` of a struct).
-    - [ ] A literal made of a struct's spread and fields: each field the last member's that has it; a spread source of literals of different keys needs each field's absence to mean "not set" (no store of a value that may be undefined), else it stays dynamic.
-    - [ ] `Object.values` of a struct whose literals share keys: a native array of its fields' values in key order, one native kind.
+    - [x] A literal made of a struct's spread and fields: each field the last member's that has it; a spread source of literals of different keys copies a field they lack only where set, its absence meaning "not set" (no store of a value that may be undefined), else it stays dynamic.
+    - [x] `Object.values` of a struct whose literals share keys (a native array of its fields' values in key order) or of a native dictionary.
 - [x] Fix: a native map reached through a method call whose receiver TypeScript narrowed to `null` (`let x: Map | null = null` filled elsewhere, then `x?.get(k)`) refuses to compile; storage and emission must agree (`mapMethodCall` in `src/ir/storage.ts`, `methodCall` in `src/ir/emit-cpp.ts`), with a test against Node.
 - [x] Fix: antigravity-racer's runs crashed intermittently (access violation): a hoisted function declaration referring to itself or to one hoisted after it was copied into a closure before it existed; such a declaration lives in a cell (`capturedValue` in `src/ir/emit-cpp.ts`).
 - [ ] 8. Re-measure: dynamic-delta for all demos near the legacy output; startup against legacy; full sweep.
