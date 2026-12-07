@@ -175,6 +175,7 @@ import {
 export const TYPED_ARRAY_ELEMENTS = {
     f32: { pinned: "Float32Array" },
     u32: { pinned: "Uint32Array" },
+    i32: { pinned: "Int32Array" },
     u16: { pinned: "Uint16Array" },
     // Pixels: the `js::U8Array` the engine takes, sharing the bytes.
     u8: { pinned: "Uint8Array", engineView: "bbl::ir::u8_array" },
@@ -185,7 +186,7 @@ export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 export function typedArrayElementNamed(
     name: string | undefined,
 ): TypedArrayElement | undefined {
-    for (const element of ["f32", "u32", "u16", "u8"] as const)
+    for (const element of ["f32", "u32", "i32", "u16", "u8"] as const)
         if (TYPED_ARRAY_ELEMENTS[element].pinned === name) return element;
     return undefined;
 }

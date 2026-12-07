@@ -21,7 +21,7 @@ import {
 } from "./native-fixture.js";
 
 const transmissionModule = "src/material/pbr/pbr-transmission-ext.ts";
-const flagsModule = "src/material/pbr/pbr-flags.ts";
+const flagsModule = "src/material/pbr/pbr-scene-hooks.ts";
 interface Material {
     transmissive: boolean;
     intensity?: number;
@@ -134,7 +134,7 @@ async function registryOracle(
     )!;
     const code = transpileCommonJs(
         `let _pbrSceneHooks = null;\n${registry}
-        async function run(scene, engine, meshes) { ${loop.getText()} }
+        async function run(scene, engine, meshes) { let hasAnyUv2 = false; ${loop.getText()} }
         return {register: _registerPbrSceneHook, get: _getPbrSceneHooks, run};`,
         flagsModule,
     );

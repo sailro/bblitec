@@ -298,6 +298,15 @@ import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 
 /** Comparable key for a shadow generator's static and conditional options. */
+function sceneMaterialPreparedKey(
+    name: string,
+    slot: number,
+    atRunTime: boolean,
+    ...rest: PreparedKeyValue[]
+) {
+    return preparedKey(name, atRunTime ? null : slot, atRunTime, ...rest);
+}
+
 function shadowOptionsKey(options: ShadowGeneratorOptions): PreparedKeyValue {
     return "known" in options
         ? [
@@ -2949,7 +2958,13 @@ export function reachRenderOperation(
                 state.prepared.set(
                     options,
                     preparedSpelling(
-                        preparedKey(name, slot, id, transmissive, atRunTime),
+                        sceneMaterialPreparedKey(
+                            name,
+                            slot,
+                            atRunTime,
+                            id,
+                            transmissive,
+                        ),
                         creation,
                     ),
                 );
@@ -2959,12 +2974,12 @@ export function reachRenderOperation(
                 state.preparedCalls.set(
                     call,
                     preparedCall(
-                        preparedKey(
+                        sceneMaterialPreparedKey(
                             name,
                             slot,
+                            atRunTime,
                             id,
                             transmissive,
-                            atRunTime,
                             runtimeDefaults.map((u) => [
                                 u.index,
                                 u.name,
@@ -3806,11 +3821,11 @@ export function reachRenderOperation(
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(
+                    sceneMaterialPreparedKey(
                         name,
                         slot,
-                        grid.id,
                         atRunTime,
+                        grid.id,
                         grid.uniforms.map((u) => [u.offset, u.values]),
                     ),
                     (engine) => {
@@ -3888,7 +3903,7 @@ export function reachRenderOperation(
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, slot, variant.id, atRunTime),
+                    sceneMaterialPreparedKey(name, slot, atRunTime, variant.id),
                     (engine) =>
                         sceneMaterialCreationCpp(
                             engine,

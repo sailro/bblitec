@@ -119,9 +119,11 @@ export function lowerMaterialPublication(
                     context.assertAccessedOnlyIn("_renderableGen", [
                         ["src/material/material-rebuild.ts", "rebuildEach"],
                         [source, "processMaterialSwaps"],
+                        [source, "_isRuntimeBuildLive"],
+                        ["src/mesh/thin-instance.ts", "buildRuntimeThinMesh"],
                         ["src/scene/scene-rebuild.ts", "rebuildSceneGroups"],
                         [
-                            "src/scene/scene-runtime-mesh-build.ts",
+                            "src/scene/scene-runtime-build-hooks.ts",
                             "materializeRuntimeMesh",
                         ],
                         [
@@ -179,7 +181,7 @@ export function lowerMaterialPublication(
     );
     const shaderGuard = shaderMaterialGuard(context);
     const runtime = context.functionDeclaration(
-        "src/scene/scene-runtime-mesh-build.ts",
+        "src/scene/scene-runtime-build-hooks.ts",
         "materializeRuntimeMesh",
     );
     const runtimeRemoval = runtime.declaration.body!.statements.find(
@@ -378,7 +380,7 @@ export function lowerMaterialPublication(
         },
     });
     const install = context.functionDeclaration(
-        "src/scene/scene-runtime-mesh-build.ts",
+        "src/scene/scene-runtime-build-hooks.ts",
         "installRuntimeBuilds",
     );
     const hooks = context.variableInitializer(install.declaration, "hooks");
@@ -505,7 +507,7 @@ void append_material_outputs(Scene& scene, const SourceMaterialOutputs& outputs)
 void publish_single_material_output(Scene& scene, MeshHandle mesh, const std::shared_ptr<SourceMaterialGroupState>& group) {
 ${single}
 }
-// ${context.provenance("src/scene/scene-runtime-mesh-build.ts", "materializeRuntimeMesh")}
+// ${context.provenance("src/scene/scene-runtime-build-hooks.ts", "materializeRuntimeMesh")}
 void publish_runtime_material_outputs(Scene& scene, MeshHandle mesh, const std::shared_ptr<SourceMaterialGroupState>& group, const SourceMaterialOutputs& outputs) {
 ${runtimeOutput}
     ++scene.render_topology_version;

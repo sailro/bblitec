@@ -44,6 +44,13 @@ const gateRecords: readonly RecordSpec[] = [
                     (owner) => `${owner}.thin_instances()`,
                 ),
             ],
+            [
+                "_visVersion",
+                reads(
+                    optionalOf(recordScalars.number),
+                    (owner) => `${owner}.visibility_version()`,
+                ),
+            ],
         ]),
     },
     {
@@ -157,6 +164,11 @@ struct CsmRefitCasterView {
         const MeshRecord& record = handle_at(engine->meshes, mesh);
         if (!record.thin_instances) return {};
         return CsmRefitThinView{record.thin_instances->version};
+    }
+    [[nodiscard]] js::Nullable<double> visibility_version() const {
+        const double version = handle_at(engine->meshes, mesh).visible.version;
+        if (version == 0.0) return {};
+        return version;
     }
 };
 

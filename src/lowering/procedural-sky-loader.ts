@@ -48,7 +48,7 @@ export function lowerProceduralSkyLoader(
             "scalar",
         );
         bind("options", "options");
-        bind("options.brdfUrl", "brdf_path");
+        bind("brdfUrl", "brdf_path");
         bind("generation", "state->generation");
         bind("generation._disposed", "state->generation->disposed", "bool");
         bind(
@@ -206,7 +206,7 @@ export function lowerProceduralSkyLoader(
                 ) {
                     context.assertExpressionShape(
                         node,
-                        "options._yield ?? createYieldTask()",
+                        "_yield ?? createYieldTask()",
                         "Sky loader yield transport",
                     );
                     return "std::function<js::Promise<js::PromiseVoid>()>{pal::procedural_sky_yield}";
@@ -230,7 +230,7 @@ export function lowerProceduralSkyLoader(
                     ts.isCallExpression(node) &&
                     context.expressionMatchesShape(
                         node.expression,
-                        "loadBrdfImage(options.brdfUrl).then",
+                        "loadBrdfImage(brdfUrl).then",
                     )
                 ) {
                     const callback = node.arguments[0];
@@ -443,6 +443,15 @@ export function lowerProceduralSkyLoader(
                 ) {
                     const entry = node.declarationList.declarations[0]!;
                     if (!entry.initializer) return undefined;
+                    if (ts.isObjectBindingPattern(entry.name)) {
+                        context.assertStatementShapes(
+                            node.getSourceFile(),
+                            [node],
+                            "const { brdfUrl, _yield } = options;",
+                            "Sky load option destructuring",
+                        );
+                        return [];
+                    }
                     if (ts.isArrayBindingPattern(entry.name)) {
                         if (
                             entry.name.elements.length !== 2 ||
@@ -589,7 +598,7 @@ export function lowerProceduralSkyLoader(
                     if (id === "environment") {
                         context.assertExpressionShape(
                             entry.initializer,
-                            "{_scene:scene,_texture:texture,_parameterBuffer:parameterBuffer,_bindGroup:bindGroup,_pipeline:pipeline,_mipmaps:mipmaps,_textures:textures,_disposed:false,_revision:0,_yield:options._yield}",
+                            "{_scene:scene,_texture:texture,_parameterBuffer:parameterBuffer,_bindGroup:bindGroup,_pipeline:pipeline,_mipmaps:mipmaps,_textures:textures,_disposed:false,_revision:0,_yield}",
                             "Sky environment owned record",
                         );
                         return [
@@ -657,6 +666,12 @@ function lowerBrdfImage(context: LoweringContext): string {
         "src/loader-env/env-helpers.ts",
         "loadBrdfImage",
     );
+    const decodeOptions = context.variableInitializer(file, "RAW_RGBD_DECODE");
+    context.assertExpressionShape(
+        decodeOptions,
+        "{premultiplyAlpha:'none',colorSpaceConversion:'none'}",
+        "Sky BRDF decode options",
+    );
     const bindings = new Map<string, PinnedBinding>([
         ["url", { cpp: "url", type: "opaque" }],
         [
@@ -695,7 +710,7 @@ function lowerBrdfImage(context: LoweringContext): string {
             ) {
                 context.assertExpressionShape(
                     node.arguments[1]!,
-                    "{premultiplyAlpha:'none',colorSpaceConversion:'none'}",
+                    "RAW_RGBD_DECODE",
                     "Sky BRDF decode options",
                 );
                 return `js::Promise<std::shared_ptr<ProceduralSkyImage>>::resolved(procedural_sky_decode_image(${lowerer.expression(node.arguments[0]!)}))`;
@@ -703,6 +718,29 @@ function lowerBrdfImage(context: LoweringContext): string {
             return undefined;
         },
         statement(node, lowerer, indent) {
+            if (
+                ts.isIfStatement(node) &&
+                !node.elseStatement &&
+                context.expressionMatchesShape(
+                    node.expression,
+                    "url === undefined",
+                )
+            ) {
+                const thenStmts = ts.isBlock(node.thenStatement)
+                    ? node.thenStatement.statements
+                    : [node.thenStatement];
+                context.assertStatementShapes(
+                    node,
+                    thenStmts,
+                    'const { loadDefaultBrdfBlob } = await import("./default-brdf.js"); return createImageBitmap(await loadDefaultBrdfBlob(), RAW_RGBD_DECODE);',
+                    "Default bundled BRDF lookup texture",
+                );
+                // Native callers currently require a generation-known brdfUrl;
+                // an empty path reaches this guard if a caller ever omits it.
+                return [
+                    `${indent}if (url.empty()) { throw std::runtime_error("Procedural sky default bundled BRDF lookup texture is not packaged."); }`,
+                ];
+            }
             if (ts.isVariableStatement(node)) {
                 const entry = node.declarationList.declarations[0];
                 if (

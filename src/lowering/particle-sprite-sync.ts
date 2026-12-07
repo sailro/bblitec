@@ -52,7 +52,7 @@ export function particleBillboardSync(context: LoweringContext): string {
         ["system._spriteSheet", { cpp: "has_cells", type: "bool" }],
         [
             "system._spriteSheet.cellIndex",
-            { cpp: "cells", type: "u16", absentCpp: "!has_cells" },
+            { cpp: "cells", type: "i32", absentCpp: "!has_cells" },
         ],
     ]);
     for (const [source, native] of particleRenderColumns)
@@ -98,7 +98,7 @@ export function particleBillboardSync(context: LoweringContext): string {
             )
                 return undefined;
             const view = lowerer.binding(value.whenTrue);
-            if (view?.type !== "u16") return undefined;
+            if (view?.type !== "i32") return undefined;
             const present = `${local.name.text}_present`;
             lowerer.bindLocal(local.name, {
                 ...view,
@@ -189,7 +189,7 @@ export function particleSpriteSync(context: LoweringContext): string {
         ],
         [
             "system._spriteSheet?.cellIndex",
-            { cpp: "cells", type: "u16", absentCpp: "!has_cells" },
+            { cpp: "cells", type: "i32", absentCpp: "!has_cells" },
         ],
         ["layer.atlas", { cpp: "atlas", type: "opaque" }],
         ["layer.atlas.frames", spriteFramesBinding("atlas.frames")],

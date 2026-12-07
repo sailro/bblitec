@@ -11,7 +11,7 @@ import { sameSource } from "../compiler/syntax.js";
 const STANDARD_RENDERABLE = "src/material/standard/standard-renderable.ts";
 const STANDARD_FLAGS = "src/material/standard/standard-flags.ts";
 const PBR_RENDERABLE = "src/material/pbr/pbr-renderable.ts";
-const PBR_FEATURES = "src/material/pbr/pbr-material-features.ts";
+const PBR_FEATURES = "src/material/pbr/pbr-flags.ts";
 const PBR_FLAGS = "src/material/pbr/pbr-flag-bits.ts";
 
 /**

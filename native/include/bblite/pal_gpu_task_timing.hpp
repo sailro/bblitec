@@ -26,11 +26,21 @@ struct GpuTaskTimingSnapshot {
     bool enabled = false;
     double frame_index = 0;
     std::vector<GpuTaskTimingEntry> tasks;
+    std::vector<GpuTaskTimingEntry> scopes;
     double total_duration_ms = 0;
     double dropped_task_count = 0;
+    double dropped_scope_count = 0;
     std::optional<std::string> error;
     std::any projection;
 };
+
+inline std::shared_ptr<GpuTaskTimingSnapshot>
+with_scopes(std::shared_ptr<GpuTaskTimingSnapshot> snapshot, std::vector<GpuTaskTimingEntry> scopes,
+            double dropped_scopes) {
+    snapshot->scopes = std::move(scopes);
+    snapshot->dropped_scope_count = dropped_scopes;
+    return snapshot;
+}
 
 template <typename Result, typename Project>
 Result project_gpu_task_timing_snapshot(const std::shared_ptr<GpuTaskTimingSnapshot>& snapshot,
@@ -46,6 +56,7 @@ struct GpuTaskTimingRecord {
     std::string name;
     double begin_query_index = 0;
     double end_query_index = 0;
+    bool scope = false;
 };
 
 struct GpuTaskTimingReadback {
@@ -53,6 +64,7 @@ struct GpuTaskTimingReadback {
     double frame_index = 0;
     std::vector<GpuTaskTimingRecord> records;
     double dropped_task_count = 0;
+    double dropped_scope_count = 0;
 };
 
 /** The source task whose passes are being timed (`ActiveTaskTiming`). */
@@ -61,6 +73,15 @@ struct GpuActiveTaskTiming {
     double end_query_index = -1;
     double pass_count = 0;
     bool conflicted = false;
+    bool dropped = false;
+};
+
+/** The source nested scope whose passes are being timed (`ActiveScopeTiming`). */
+struct GpuActiveScopeTiming {
+    double index = 0;
+    std::string name;
+    double begin_query_index = -1;
+    double end_query_index = -1;
     bool dropped = false;
 };
 
@@ -81,13 +102,19 @@ struct GpuTaskTimer {
     double task_capacity;
     double max_in_flight;
     std::optional<GpuActiveTaskTiming> active_task_timing;
+    std::optional<GpuActiveScopeTiming> active_scope_timing;
     double next_query_index = 0;
     double next_task_index = 0;
-    /** `gpuTaskTimerExecute`'s task index, held from its task's begin to its end. */
+    double next_scope_index = 0;
+    double scope_query_count = 0;
+    /** `gpuTaskTimerExecute`'s task index and scope fence, held from begin to end. */
     double task_index = 0;
+    std::size_t scope_record_start = 0;
+    bool measured = false;
     double frame_index = 0;
     double last_published_frame_index = 0;
     double dropped_task_count = 0;
+    double dropped_scope_count = 0;
     double in_flight = 0;
     bool skip_frame = false;
     bool disposed = false;
@@ -96,7 +123,7 @@ struct GpuTaskTimer {
 
     GpuTaskTimer(std::shared_ptr<OffscreenDevice> owner, double capacity, double maximum)
         : device(std::move(owner)),
-          query_set(device->create_gpu_timestamp_query_set(gpu_timestamp_index(capacity * 2))),
+          query_set(device->create_gpu_timestamp_query_set(gpu_timestamp_index(capacity * 3))),
           task_capacity(capacity), max_in_flight(maximum) {}
 
     void restore_timing_encoder();
@@ -125,10 +152,11 @@ struct GpuTaskTimer {
     }
 
     void enqueue_readback(double query_count, double frame,
-                          std::vector<GpuTaskTimingRecord> frame_records, double dropped) {
+                          std::vector<GpuTaskTimingRecord> frame_records, double dropped,
+                          double dropped_scopes) {
         auto readback = device->resolve_gpu_timestamps(query_set, gpu_timestamp_index(query_count));
         pending_readbacks.push_back(
-            {std::move(readback), frame, std::move(frame_records), dropped});
+            {std::move(readback), frame, std::move(frame_records), dropped, dropped_scopes});
     }
 };
 

@@ -75,7 +75,11 @@ test("parses the Calculator's graph off the pinned parser", async () => {
         index: 22,
     });
     assert.equal(accessors[visibility]!.type, "boolean");
-    assert.deepEqual(touched(visibility), ["children.length", "visible"]);
+    assert.deepEqual(touched(visibility), [
+        "_visVersion",
+        "children.length",
+        "visible",
+    ]);
     assert.ok(
         accessors[visibility]!.touches.some(
             (touch) => touch.path === "visible" && touch.write,

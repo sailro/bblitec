@@ -589,7 +589,7 @@ function stepProgram(steps: readonly NodeParticleStep[]): string {
 }
 
 function cameraLines(set: NodeParticleSetRequest): string[] {
-    if (!set.camera) return [];
+    if (!set.camera) return ["    scene.camera = null;"];
     const { alpha, beta, radius, target } = set.camera;
     return [
         `    scene.camera = createArcRotateCamera(${alpha}, ${beta}, ` +
@@ -631,6 +631,11 @@ function buildCalls(sets: readonly NodeParticleSetRequest[]): string {
                 ...cameraLines(set),
                 ...urlArgumentLines(set.graph, index),
                 `    graphs[${index}] = ${graphArgument(set.graph, index)};`,
+                ...(set.camera
+                    ? []
+                    : [
+                          `    if ([...graphs[${index}].blocks.values()].some((b) => b.className === "UpdateFlowMapBlock")) { throw new Error("A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction."); }`,
+                      ]),
                 `    visits[${index}] = [];`,
                 `    graphs[${index}].blocks = recordVisits(graphs[${index}].blocks, visits[${index}]);`,
                 `    sets[${index}] = await ${set.builder}(engine, scene,`,

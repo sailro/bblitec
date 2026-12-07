@@ -195,7 +195,7 @@ export function emitEngineNativeParticleStore(
             spelling.width,
             spelling.height,
             value(spelling.indices).typedArray?.(
-                "u16",
+                "i32",
                 "_spriteSheet.cellIndex",
             ) ?? refuse(site.node, PARTICLE_SHEET_INDICES),
         );

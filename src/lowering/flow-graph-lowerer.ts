@@ -645,7 +645,9 @@ class GraphLowering {
                 !members.includes("visible") ||
                 !members.every(
                     (member) =>
-                        member === "visible" || member === "children.length",
+                        member === "visible" ||
+                        member === "_visVersion" ||
+                        member === "children.length",
                 )
             ) {
                 return refuse();

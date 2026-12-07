@@ -202,7 +202,7 @@ ${body}
 
 /** Module-wide Set identity, registration and build-time iteration come from the pin. */
 export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
-    const module = "src/material/pbr/pbr-flags.ts";
+    const module = "src/material/pbr/pbr-scene-hooks.ts";
     const source = context.sourceFile(module);
     context.assertExpressionShape(
         context.variableInitializer(source, "_pbrSceneHooks"),
@@ -313,7 +313,7 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
                 context.assertStatementShapes(
                     statement,
                     [statement],
-                    "for (const hook of _getPbrSceneHooks()) { await hook(scene as SceneContext, engine, meshes); }",
+                    "for (const hook of _getPbrSceneHooks()) { hasAnyUv2 ||= (await hook(scene as SceneContext, engine, meshes)) as boolean; }",
                     "PBR scene hook iteration",
                 );
                 const body = ts.isBlock(statement.statement)
@@ -328,7 +328,7 @@ export function lowerPbrSceneHookRegistry(context: LoweringContext): string {
             if (!ts.isExpressionStatement(statement)) return undefined;
             context.assertExpressionShape(
                 statement.expression,
-                "await hook(scene as SceneContext, engine, meshes)",
+                "hasAnyUv2 ||= (await hook(scene as SceneContext, engine, meshes)) as boolean",
                 "PBR hook invocation",
             );
             return [`${indent}hook(scene, *scene.engine, meshes);`];

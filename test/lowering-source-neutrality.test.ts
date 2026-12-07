@@ -12,8 +12,8 @@ test("GPU timer transport selection ignores formatting and comment lookalikes", 
     for (const [from, to] of [
         ["timer.records.slice()", "timer /* snapshot */ . records . slice ( )"],
         [
-            "const taskCount = records.length;",
-            "const taskCount = records.length; // timer.records is already copied",
+            "const droppedTaskCount = timer.droppedTaskCount;",
+            "const droppedTaskCount = timer.droppedTaskCount; // timer.records is already copied",
         ],
     ]) {
         assert.equal(
@@ -28,8 +28,8 @@ test("GPU timer transport selection ignores formatting and comment lookalikes", 
             lowerGpuTaskTimer(
                 doctoredContext(
                     "src/engine/gpu-task-timer.ts",
-                    "const taskCount = records.length;",
-                    "const taskCount = timer /* changed access */ . records.length;",
+                    "const droppedTaskCount = timer.droppedTaskCount;",
+                    "const droppedTaskCount = timer /* changed access */ . records.length;",
                 ),
             ),
         /Unrepresented GPU task timer operation/,

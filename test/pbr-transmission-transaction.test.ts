@@ -37,7 +37,7 @@ function sourceOracle(
         `
         const _lateCleanup = undefined;
         const require = () => ({X});
-        ${declaration("src/scene/scene-runtime-mesh-build.ts", "X")}
+        ${declaration("src/scene/scene-runtime-build-hooks.ts", "X")}
         function installRuntimeBuilds(scene) {
             return scene._runtimeBuilds = {exclusive: (_builder, work) => work(), wait: async () => {},
                 base: (_builder, rebuild) => rebuild, reset() {}, dropBase() {},

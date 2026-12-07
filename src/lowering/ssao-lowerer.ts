@@ -177,11 +177,6 @@ const TEMPORAL_STATE: readonly {
         initializer: "task.quality",
         binding: { cpp: "task.state.quality", type: "string" },
     },
-    {
-        name: "viewChanged",
-        initializer: "true",
-        binding: { cpp: "task.state.view_changed", type: "bool" },
-    },
 ];
 
 /**
@@ -1367,6 +1362,11 @@ ${this.tasks.map((task) => this.taskFactory(task)).join("\n\n")}
                 mutable: true,
             });
         }
+        bindings.set("viewProjection", {
+            cpp: "task.state.view_projection",
+            type: "f32",
+            mutable: true,
+        });
         return bindings;
     }
 
@@ -1386,6 +1386,19 @@ ${this.tasks.map((task) => this.taskFactory(task)).join("\n\n")}
             );
         }
         assertClosureLet(this.context, initialize, "owner", "null");
+        const viewProjection = this.context.findNodes(
+            initialize.body!,
+            (node): node is ts.VariableDeclaration =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "viewProjection",
+        );
+        if (viewProjection.length !== 1 || viewProjection[0]!.initializer) {
+            this.context.contractError(
+                initialize,
+                "Expected uninitialized temporal 'viewProjection' state.",
+            );
+        }
     }
 
     /** The `reset` arrow the filter installs and every reset site calls. */
@@ -1431,7 +1444,7 @@ ${body}
             if (
                 sameSource(
                     expression,
-                    "owner = createXegtaoTemporalGpu(gpu, velocityView, !!velocity, previousDepth)",
+                    "owner = createXegtaoTemporalGpu(gpu, velocityView, !!velocity, previousDepth, settings._temporalShader)",
                 )
             ) {
                 // The owner binds its sources at creation (`bindXegtaoTemporalGpu`).
@@ -1649,7 +1662,7 @@ ${body}
             returnValue: () => "",
         });
         return `// ${this.context.provenance(SSAO_TEMPORAL_MODULE, "initializeSsaoTemporal", "its filter's execute")}
-void ssao_temporal_execute(SsaoTaskOptions& task, const CameraRecord& camera, const SsaoFrameInputs& inputs, SsaoFrameDecision& decision) {
+void ssao_temporal_execute(SsaoTaskOptions& task, SsaoFrameDecision& decision) {
 ${body}
 }`;
     }
@@ -2405,9 +2418,7 @@ bool ssao_installs_transport(const SsaoTaskOptions& task) {
                         "task._filter?.execute(gpu, engine._currentEncoder)",
                     )
                 ) {
-                    return [
-                        `${indent}ssao_temporal_execute(task, camera, inputs, decision);`,
-                    ];
+                    return [`${indent}ssao_temporal_execute(task, decision);`];
                 }
                 if (
                     sameSource(

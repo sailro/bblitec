@@ -3,6 +3,7 @@ import test from "node:test";
 import { runInNewContext } from "node:vm";
 import ts from "typescript";
 import { LoweringContext } from "../src/lowering/context.js";
+import { pinnedErrorCodeOf } from "../src/lowering/pinned-error.js";
 import { VatLowerer } from "../src/lowering/vat-lowerer.js";
 import { lowerPreparedVatValidation } from "../src/lowering/vat-prepared.js";
 import { doctoredContext } from "./doctored-store.js";
@@ -109,7 +110,13 @@ test("VAT handle play/update and standalone helpers lower directly from pinned A
             time: true,
             instanceStorage: true,
         }).source;
-    const baseline = lowerVat(new LoweringContext());
+    const baselineContext = new LoweringContext();
+    const baseline = lowerVat(baselineContext);
+    const missingVatCode = pinnedErrorCodeOf(
+        baselineContext,
+        "setVatTime: mesh has no VAT data.",
+    );
+    const alteredVatCode = missingVatCode + 1;
     for (const [before, after, expected] of [
         [
             "ubo[1] = c.fromRow + c.frameCount - 1;",
@@ -128,9 +135,9 @@ test("VAT handle play/update and standalone helpers lower directly from pinned A
             /20\.0/,
         ],
         [
-            "if (!vat) {\n        ThrowLiteError(1091);\n    }",
-            "if (!vat) {\n        ThrowLiteError(1092);\n    }",
-            /set_vat_time[\s\S]*1092/,
+            `if (!vat) {\n        ThrowLiteError(${missingVatCode});\n    }`,
+            `if (!vat) {\n        ThrowLiteError(${alteredVatCode});\n    }`,
+            new RegExp(`set_vat_time[\\s\\S]*${alteredVatCode}`),
         ],
         [
             "if (buffer && (buffer._destroyed || buffer._engine !== engine || !engine._storageBuffers?.has(buffer))) {",

@@ -818,6 +818,12 @@ export async function composeScreenSpaceTask(
         )
             continue;
         if (
+            facts.enumerator === "global_illumination" &&
+            key === "albedoTexture" &&
+            value === null
+        )
+            continue;
+        if (
             key === facts.stableTexture ||
             key.startsWith("_") ||
             NON_SETTING_PROPERTIES.has(key)

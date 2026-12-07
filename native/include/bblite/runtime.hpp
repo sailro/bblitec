@@ -1791,7 +1791,7 @@ struct SsaoTaskState {
     double near_plane = 0.0;
     double far_plane = 0.0;
     std::string quality;
-    bool view_changed = true;
+    std::array<float, 16> view_projection = ssao_identity_mat4;
     SsaoTemporalOwner owner{};
     /** `enableSsaoHalfResolution`'s `active`. */
     bool half_active = false;
@@ -3104,12 +3104,28 @@ inline void release_geometry_storage(ModelGeometry& geometry) {
  */
 struct MeshVisibility {
     std::optional<bool> value;
+    double version = 0.0;
     MeshVisibility() = default;
     MeshVisibility(std::nullopt_t) {}
     MeshVisibility(bool visible) : value(visible) {}
     MeshVisibility(js::Nullable<bool> visible) {
         if (visible.has_value())
             value = *visible;
+    }
+    MeshVisibility& operator=(bool visible) {
+        value = visible;
+        return *this;
+    }
+    MeshVisibility& operator=(std::nullopt_t) {
+        value.reset();
+        return *this;
+    }
+    MeshVisibility& operator=(js::Nullable<bool> visible) {
+        if (visible.has_value())
+            value = *visible;
+        else
+            value.reset();
+        return *this;
     }
     operator bool() const { return value.value_or(true); }
     bool operator==(bool visible) const { return value && *value == visible; }

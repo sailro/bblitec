@@ -66,14 +66,16 @@ test("material output publication and captured draw identity follow source frame
         const _lateCleanup = undefined;
         const _vis = 0, _refreshScRT = () => {}, flushGpuResourceRetirements = () => {};
         const retireGpuResources = (_engine, callback) => callback();
-        ${declaration(swap, "processMaterialSwaps")}
+        ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}
         ${declaration("src/mesh/thin-instance.ts", "buildRuntimeThinMesh")}
         ${declaration("src/engine/engine.ts", "renderFrame")}
         ${declaration("src/engine/engine.ts", "_renderFrame")}
         ${declaration("src/camera/camera.ts", "_applyCameraViewport")}
-        ${declaration(renderTask, "executePassBody")}
+        ${declaration(renderTask, "setTaskPassState")}
+        ${declaration(renderTask, "drawTaskOpaque")}
         ${declaration(renderTask, "drawList")}
         ${sceneContextSource(context)}
         let scene, task, draws, pending;
@@ -115,7 +117,7 @@ test("material output publication and captured draw identity follow source frame
                     task._ob = [];
                     task._lastVersion = scene._renderableVersion;
                 }
-                return executePassBody(task, pass);
+                return drawTaskOpaque(task, pass) + drawList(pass, task._transparentBindings, engine, true);
             };
             // No render task: frames record the test task, and each phase sets its own update.
             scene._update = () => {}; scene._record = record;
@@ -173,7 +175,8 @@ test("material output publication and captured draw identity follow source frame
         const require = () => ({A, B, C, X, rebuildScenePbrPipelines});
         const _lateCleanup = undefined;
         const retireGpuResources = (_engine, callback) => callback();
-        ${declaration(swap, "processMaterialSwaps")}
+        ${moduleSource(swap)}
+        ${moduleSource("src/scene/scene-runtime-build-hooks.ts")}
         ${moduleSource("src/scene/scene-runtime-mesh-build.ts")}
         ${moduleSource("src/scene/scene-rebuild.ts", true)}
         ${sceneContextSource(context)}

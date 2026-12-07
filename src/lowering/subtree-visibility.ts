@@ -32,6 +32,10 @@ export function subtreeVisibilityHeader(context: LoweringContext): string {
                 ["v", { cpp: "v", type: "bool" }],
                 ["node.visible", { cpp: "graph.visible(node)", type: "bool" }],
                 [
+                    "node._visVersion",
+                    { cpp: "graph.visible(node).version", type: "scalar" },
+                ],
+                [
                     "node.children",
                     {
                         ...collectionBinding("graph.children(node)"),

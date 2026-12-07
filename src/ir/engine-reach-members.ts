@@ -1260,6 +1260,19 @@ export function cameraWrite(
     else state.cameraPrograms.set(camera, null);
 }
 
+function cameraProgramSnapshot(
+    state: ReachState,
+    scene: Reached | undefined,
+): { camera: Reached; program: NodeParticleCamera } | undefined {
+    const camera = scene?.kind === "scene" ? scene.camera : undefined;
+    const program = camera && state.cameraPrograms.get(camera);
+    if (!camera || !program) return undefined;
+    return {
+        camera,
+        program: { ...program, properties: [...program.properties] },
+    };
+}
+
 /**
  * The scene's camera a flow-map build replays (its view-projection
  * derives from it during the build), as it stands at the build; one
@@ -1270,9 +1283,8 @@ export function flowMapCamera(
     scene: Reached | undefined,
     node: ts.Node,
 ): NodeParticleCamera {
-    const camera = scene?.kind === "scene" ? scene.camera : undefined;
-    const program = camera && state.cameraPrograms.get(camera);
-    if (!camera || !program)
+    const snapshot = cameraProgramSnapshot(state, scene);
+    if (!snapshot)
         return refuse(
             node,
             "A flow-map node-particle build reads the scene's camera; this scene's camera is not a static arc-rotate construction.",
@@ -1282,9 +1294,17 @@ export function flowMapCamera(
             state.unorderedCameraWrites[0]!,
             "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
         );
-    state.replayedCameras.add(camera);
+    state.replayedCameras.add(snapshot.camera);
     state.flowMapBuilds.push(node);
-    return { ...program, properties: [...program.properties] };
+    return snapshot.program;
+}
+
+export function optionalFlowMapCamera(
+    state: ReachState,
+    scene: Reached | undefined,
+): NodeParticleCamera | undefined {
+    if (state.unorderedCameraWrites.length > 0) return undefined;
+    return cameraProgramSnapshot(state, scene)?.program;
 }
 
 /** A write in run order through `camera` it cannot replay: its program goes; after a flow-map build replayed it, it refuses. */
@@ -1426,7 +1446,7 @@ function particleSheetStore(
     const indices = field("cellIndex");
     if (
         state.checker.getNonNullableType(indices.type).symbol?.name !==
-        TYPED_ARRAY_ELEMENTS.u16.pinned
+        TYPED_ARRAY_ELEMENTS.i32.pinned
     )
         return refuse(fields.cellIndex, PARTICLE_SHEET_INDICES);
     recordFrozenParticleSheet(state.particleBake, owner, node);

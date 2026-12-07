@@ -21,7 +21,7 @@ int main() {
     using namespace bbl::upstream;
     Engine engine;
     const auto renderer = create_sprite_renderer(engine, {});
-    js::U16Array cells{0, 0, 0};
+    js::I32Array cells{0, 0, 0};
     const auto alias = cells;
     set_frozen_node_particle_sheet(0, 0, 64, 64, cells);
     cells[0] = 1;
@@ -50,7 +50,7 @@ int main() {
         assert(node_particle_frozen_column(0, 0, "age", 0).value() == 0.3673999999999999);
     });
     for (int frame = 0; frame < 5; ++frame) {
-        cells[0] = static_cast<std::uint16_t>(frame % 2);
+        cells[0] = static_cast<std::int32_t>(frame % 2);
         assert(alias[0] == cells[0]);
         for (auto& callback : record.before_update)
             callback(1000.0 / 60.0);

@@ -283,10 +283,10 @@ test("per-particle closures are lowered with their shapes folded", async () => {
     assert.match(source, /double npe_random_between\(/);
     assert.match(source, /bbl::js::random_js\(\)/);
     // A colour math block: the shape test folded to the Color4 arm, the
-    // operation a constant argument of the pin's own apply.
+    // operation a constant argument of the pin's own applyScalar.
     assert.match(
         source,
-        /state\.b32_color4\.a = npe_apply\(0\.0, a\.a, b\.a\);/,
+        /state\.b32_c4\.a = npe_apply_scalar\(0\.0, state\.b32_c4\.a, r\.a\);/,
     );
     // The box shape draws each component through randomRange and transforms
     // by the emitter matrix the executed pin composed.
@@ -360,6 +360,7 @@ test("a graph variant the lowering does not cover refuses by name", async () => 
             _emitRateGetter: true,
             _prepareFrame: false,
             _spriteSheet: false,
+            _resetParticle: false,
             _writeColorDead: false,
             _suppressInitialDirectionCapture: false,
             _seedLocalPosition: false,
@@ -371,6 +372,6 @@ test("a graph variant the lowering does not cover refuses by name", async () => 
     };
     assert.throws(
         () => lowerer.lowerSystem(graph, facts),
-        /variant evaluator 'SystemBlock'/,
+        /does not install 'system\._emitRateGetter'/,
     );
 });

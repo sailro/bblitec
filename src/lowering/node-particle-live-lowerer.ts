@@ -96,7 +96,8 @@ import {
 const buildModule = "src/particle/node/npe-build.ts";
 const systemModule = "src/particle/particle-system.ts";
 const bufferModule = "src/particle/particle-buffer.ts";
-const registryModule = "src/particle/node/npe-registry.ts";
+const manifestModule = "src/particle/node/npe-manifest.ts";
+const extraManifestModule = "src/particle/node/npe-manifest-extra.ts";
 
 /** One parsed input, as the pin's `ParsedParticleInput` serializes. */
 interface LiveGraphInput {
@@ -146,6 +147,7 @@ export const HOOK_NAMES = [
     "_emitRateGetter",
     "_prepareFrame",
     "_spriteSheet",
+    "_resetParticle",
     "_writeColorDead",
     "_suppressInitialDirectionCapture",
     "_seedLocalPosition",
@@ -159,6 +161,12 @@ type HookName = (typeof HOOK_NAMES)[number];
  * outside the system's fields and hooks refuses.
  */
 const DISCOVERY_NAMES = ["name"] as const;
+
+/**
+ * Optional mutable boolean fields carried on `ParticleSystem` outside
+ * `createParticleSystem`'s literal.
+ */
+const OPTIONAL_STATE_NAMES = ["_disposed"] as const;
 
 /**
  * What the executed pin reported about one live system, read off the
@@ -281,6 +289,8 @@ type StaticValue =
     | { k: "cell"; cell: Cell }
     | { k: "closure"; closure: Closure }
     | { k: "function"; fn: PinnedFunction }
+    | { k: "module"; module: string }
+    | { k: "evaluator"; module: string; exportName: string }
     | { k: "constant-getter"; value: number | RecordValue | null }
     | { k: "array-builtin"; name: string };
 
@@ -331,11 +341,12 @@ function fromJson(value: unknown): StaticValue {
  */
 class SystemLowering implements ValueModel<StaticValue, StaticValue> {
     private readonly outputs = new Map<string, StaticValue>();
+    private readonly intOutputs = new Set<string>();
     private readonly slots = new Map<SlotName, Closure>();
     private readonly hooks = new Map<HookName, Closure>();
     private readonly dynamicColumns = new Map<string, ColumnSpec>();
     private readonly steps: Closure[] = [];
-    private readonly systemInit = new Map<string, number>();
+    private readonly systemInit = new Map<string, number | boolean>();
     /** Struct members by C++ name, in declaration order. */
     private readonly members = new Map<string, string>();
     private readonly functions: string[] = [];
@@ -422,11 +433,29 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
     }
 
     /**
-     * Every lookup the pin's set loop makes: each root once from the loop
-     * itself (a missing root is skipped there), then its walk.
+     * Every lookup the pin's build makes: `loadReachableBlocks` first, then
+     * each root once from the set loop (a missing root is skipped there), then
+     * its `buildBlock` walk.
      */
     private visitLog(): number[] {
         const log: number[] = [];
+        const visited = new Set<number>();
+        const pending = [...this.graph.systemBlockIds];
+        for (
+            let blockId = pending.pop();
+            blockId !== undefined;
+            blockId = pending.pop()
+        ) {
+            log.push(blockId);
+            const block = this.blocks.get(blockId);
+            if (!block || visited.has(blockId)) continue;
+            visited.add(blockId);
+            for (const input of block.inputs) {
+                if (this.connected(input)) {
+                    pending.push(input.targetBlockId!);
+                }
+            }
+        }
         for (const root of this.graph.systemBlockIds) {
             log.push(root);
             if (!this.blocks.has(root)) continue;
@@ -489,10 +518,15 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
         // `loadTexture2D` onto `system.texture`, which the executed pin
         // performed and the bake packaged; nothing of it is per particle.
         if (block.className === "ParticleTextureSourceBlock") return;
-        const { module, exportName } = this.owner.evaluatorFor(
-            block,
-            this.systemBlock().serialized.isLocal === true,
-        );
+        const { module, exportName } = this.owner.evaluatorFor(block);
+        this.evaluateEvaluator(module, exportName, block);
+    }
+
+    private evaluateEvaluator(
+        module: string,
+        exportName: string,
+        block: LiveGraphBlock,
+    ): void {
         const file = this.context.sourceFile(module);
         const initializer = this.context.moduleScopeConstant(file, exportName);
         if (!initializer || !ts.isObjectLiteralExpression(initializer)) {
@@ -652,6 +686,22 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
         );
     }
 
+    /** Resolve build-time dynamic imports (`await import("./...")`) to their pinned modules. */
+    public expression(
+        node: ts.Expression,
+        at: Frame<StaticValue, StaticValue>,
+    ): StaticValue | undefined {
+        if (!ts.isAwaitExpression(node)) return undefined;
+        const specifier = this.context.dynamicImportSpecifier(node.expression);
+        if (specifier) {
+            return {
+                k: "module",
+                module: this.context.resolveImport(at.module, specifier),
+            };
+        }
+        return undefined;
+    }
+
     /** A pinned throw reached at build time is the pin's own refusal, with its message. */
     public statement(
         node: ts.Statement,
@@ -712,7 +762,20 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
             this.slots.set(name as SlotName, value.closure);
             return;
         }
-        if (this.systemFields.has(name) && value.k === "number") {
+        if (
+            this.systemFields.has(name) &&
+            (value.k === "number" || value.k === "boolean")
+        ) {
+            if (
+                name === "_startDelay" &&
+                value.k === "number" &&
+                value.value !== 0
+            ) {
+                this.context.contractError(
+                    site,
+                    "The live node-particle lowering does not support non-zero startDelay.",
+                );
+            }
             this.systemInit.set(name, value.value);
             return;
         }
@@ -839,6 +902,30 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                 }
                 break;
             }
+            case "module": {
+                const file = this.context.sourceFile(owner.module);
+                const constant = this.context.moduleScopeConstant(file, name);
+                if (constant && ts.isObjectLiteralExpression(constant)) {
+                    return {
+                        k: "evaluator",
+                        module: owner.module,
+                        exportName: name,
+                    };
+                }
+                const fn = file.statements.find(
+                    (statement): statement is ts.FunctionDeclaration =>
+                        ts.isFunctionDeclaration(statement) &&
+                        statement.name?.text === name &&
+                        statement.body !== undefined,
+                );
+                if (fn) {
+                    return {
+                        k: "function",
+                        fn: { declaration: fn, file, module: owner.module },
+                    };
+                }
+                break;
+            }
             case "array-builtin":
                 if (name === "isArray")
                     return { k: "array-builtin", name: "isArray" };
@@ -877,6 +964,17 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
         args: () => StaticValue[],
         node: ts.CallExpression,
     ): StaticValue | undefined {
+        if (owner.k === "evaluator" && method === "build") {
+            const [block, ctx, ...rest] = args();
+            if (rest.length > 0 || block?.k !== "block" || ctx?.k !== "ctx") {
+                this.context.contractError(
+                    node,
+                    "evaluator.build takes (block, ctx)",
+                );
+            }
+            this.evaluateEvaluator(owner.module, owner.exportName, block.block);
+            return { k: "undefined" };
+        }
         if (method !== "push" || owner.k !== "step-list") return undefined;
         const [step, ...rest] = args();
         if (rest.length > 0 || step?.k !== "closure") {
@@ -1076,14 +1174,38 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                 }
                 return this.constantGetter(fallback, site);
             }
+            case "isInt": {
+                const name = args[1];
+                if (!block || name?.k !== "string") break;
+                const input = block.inputs.find(
+                    (candidate) => candidate.name === name.value,
+                );
+                return {
+                    k: "boolean",
+                    value:
+                        input !== undefined &&
+                        this.connected(input) &&
+                        this.intOutputs.has(
+                            `${input.targetBlockId}:${input.targetConnectionName}`,
+                        ),
+                };
+            }
+            case "texture": {
+                const name = args[1];
+                if (!block || name?.k !== "string") break;
+                return { k: "null" };
+            }
             case "setOutput": {
-                const [id, name, getter] = args;
+                const [id, name, getter, isInt] = args;
                 if (id?.k !== "number" || name?.k !== "string" || !getter)
                     break;
                 if (getter.k === "closure") {
                     getter.closure.cpp ??= `getter_${id.value}_${snakeCase(name.value)}`;
                 }
                 this.outputs.set(`${id.value}:${name.value}`, getter);
+                if (isInt?.k === "boolean" && isInt.value) {
+                    this.intOutputs.add(`${id.value}:${name.value}`);
+                }
                 return { k: "undefined" };
             }
             default:
@@ -1314,9 +1436,19 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
         });
         if (kind !== "system") return;
         for (const [field, value] of this.systemFields) {
+            const initial = this.systemInit.get(field) ?? value;
             bindings.set(`${local}.${field}`, {
                 cpp: `state.${snakeCase(field)}`,
                 type: typeof value === "boolean" ? "bool" : "scalar",
+                ...(field === "_startDelay" && initial === 0
+                    ? { staticNumber: 0 }
+                    : {}),
+            });
+        }
+        for (const field of OPTIONAL_STATE_NAMES) {
+            bindings.set(`${local}.${field}`, {
+                cpp: `state.${snakeCase(field)}`,
+                type: "bool",
             });
         }
         bindings.set(`${local}.updateSteps`, {
@@ -1810,6 +1942,8 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                 annotation === "ParticleSystem" ? "system" : "buffer",
             );
             for (const callee of [
+                "beginParticleSystem",
+                "animateParticleSystem",
                 "updateExisting",
                 "createNew",
                 "stopParticleSystem",
@@ -1867,6 +2001,13 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
             );
         lowered.push(this.killParticleCpp());
         this.prototypes.push("void kill_particle(State& state, double i);");
+        lowerPinned(
+            systemModule,
+            "beginParticleSystem",
+            "begin_particle_system",
+            [],
+            "void",
+        );
         lowerPinned(
             systemModule,
             "startParticleSystem",
@@ -2065,6 +2206,9 @@ class SystemLowering implements ValueModel<StaticValue, StaticValue> {
                     : `    double ${snakeCase(field)} = ${doubleLiteral(initial)};`,
             );
         }
+        for (const field of OPTIONAL_STATE_NAMES) {
+            scalarMembers.push(`    bool ${snakeCase(field)} = false;`);
+        }
         const steps = this.steps.map((closure) => `&${closure.cpp!}`);
         // A scratch record or cell declared in an evaluator's build reaches
         // the state only when a residual body reads or writes it: the
@@ -2189,6 +2333,13 @@ ${
                 `    value.${snakeCase(name)} = ${typeof value === "boolean" ? value : doubleLiteral(value!)};`,
             );
         }
+        for (const field of OPTIONAL_STATE_NAMES) {
+            if (typeof snapshot.scalars[field] === "boolean") {
+                assignments.push(
+                    `    value.${snakeCase(field)} = ${snapshot.scalars[field]};`,
+                );
+            }
+        }
         const accessors = this.columns.map((column) => {
             const cast = `bbl::js::numeric_store_value<${CPP_ELEMENT[column.element]}>(value)`;
             return {
@@ -2300,117 +2451,21 @@ export class NodeParticleLiveLowerer {
     }
 
     /**
-     * Which evaluator the pin selects for a block, read off the registry's
-     * own `switch` once: a case label names the class, and its arm names
-     * the module and the export. A variant, a local shape or a class the
-     * base registry routes elsewhere refuses -- those evaluators are not
-     * lowered -- and the predicates that select them are asserted against
-     * the pin's text by `assertBuildWalk`.
+     * Which evaluator the pin selects for a block, read off the manifest
+     * tables (`NPE_BLOCKS` and `NPE_EXTRA_BLOCKS`) once. Every manifest entry
+     * loads a module exporting `npeBlock`.
      */
-    public evaluatorFor(
-        block: LiveGraphBlock,
-        isLocal: boolean,
-    ): { module: string; exportName: string } {
-        const contextual =
-            typeof block.serialized.contextualValue === "number"
-                ? block.serialized.contextualValue
-                : 0;
-        if (isLocal && block.className.endsWith("ShapeBlock")) {
-            const local = this.registryEntries(
-                "src/particle/node/npe-registry-local-shapes.ts",
-                "loadLocalShapeEvaluator",
-            ).get(block.className);
-            if (!local)
-                throw new Error(
-                    `No pinned local shape evaluator for '${block.className}'.`,
-                );
-            return local;
-        }
-        if (block.className === "ParticleInputBlock") {
-            const module = "src/particle/node/npe-registry-variants.ts";
-            const { declaration } = this.context.functionDeclaration(
-                module,
-                "loadVariantBlockEvaluator",
+    public evaluatorFor(block: LiveGraphBlock): {
+        module: string;
+        exportName: string;
+    } {
+        const evaluator =
+            this.manifestEntries(manifestModule, "NPE_BLOCKS").get(
+                block.className,
+            ) ??
+            this.manifestEntries(extraManifestModule, "NPE_EXTRA_BLOCKS").get(
+                block.className,
             );
-            const clause = this.context
-                .findNodes(declaration, ts.isCaseClause)
-                .find(
-                    (candidate) =>
-                        ts.isStringLiteral(candidate.expression) &&
-                        candidate.expression.text === block.className,
-                );
-            const guard = clause
-                ? this.context.findNodes(clause, ts.isIfStatement)[0]
-                : undefined;
-            if (
-                !guard ||
-                !ts.isBinaryExpression(guard.expression) ||
-                guard.expression.operatorToken.kind !==
-                    ts.SyntaxKind.EqualsEqualsEqualsToken
-            ) {
-                this.context.contractError(
-                    clause ?? declaration,
-                    "Expected the local particle-input variant guard.",
-                );
-            }
-            this.context.assertExpressionShape(
-                guard.expression.left,
-                "block.serialized.contextualValue",
-                "local particle-input variant source",
-            );
-            if (
-                contextual ===
-                this.context.numericValue(
-                    guard.expression.right,
-                    declaration.getSourceFile(),
-                )
-            ) {
-                const returned = this.context.findNodes(
-                    guard.thenStatement,
-                    ts.isReturnStatement,
-                )[0];
-                if (!returned)
-                    this.context.contractError(
-                        guard,
-                        "Local input variant returns no evaluator.",
-                    );
-                return this.evaluatorReturn(module, returned);
-            }
-        }
-        const input = (name: string): LiveGraphInput | undefined =>
-            block.inputs.find((candidate) => candidate.name === name);
-        const left = input("left");
-        const right = input("right");
-        const emitRate = input("emitRate");
-        const variant =
-            (block.className === "ParticleInputBlock" &&
-                contextual !== 0 &&
-                !(
-                    (contextual <= 6 && contextual !== 2) ||
-                    contextual === 0x17
-                )) ||
-            (block.className === "ParticleRandomBlock" &&
-                block.serialized.lockMode === 3) ||
-            (block.className === "ParticleMathBlock" &&
-                left?.targetBlockId === right?.targetBlockId &&
-                left?.targetConnectionName === right?.targetConnectionName) ||
-            (block.className === "SystemBlock" &&
-                emitRate !== undefined &&
-                emitRate.targetBlockId !== null &&
-                emitRate.targetConnectionName !== null) ||
-            (block.className === "SetupSpriteSheetBlock" &&
-                block.serialized.randomStartCell === true) ||
-            (isLocal && block.className.endsWith("ShapeBlock"));
-        if (variant) {
-            throw new Error(
-                `The live node-particle lowering does not cover the variant ` +
-                    `evaluator '${block.className}' (block ${block.id}) selects.`,
-            );
-        }
-        const evaluator = this.registryEntries(
-            registryModule,
-            "loadNpeBlockEvaluator",
-        ).get(block.className);
         if (!evaluator) {
             throw new Error(
                 `The live node-particle lowering does not cover the block class ` +
@@ -2420,95 +2475,97 @@ export class NodeParticleLiveLowerer {
         return evaluator;
     }
 
-    private registryEntries(
+    private manifestEntries(
         module: string,
-        symbol: string,
+        tableName: string,
     ): Map<string, { module: string; exportName: string }> {
-        const key = `${module}#${symbol}`;
+        const key = `${module}#${tableName}`;
         const cached = this.registries.get(key);
         if (cached) return cached;
-        const { declaration } = this.context.functionDeclaration(
-            module,
-            symbol,
-        );
-        const switchStatement = this.context.findNodes(
-            declaration,
-            ts.isSwitchStatement,
-        )[0];
-        if (!switchStatement) {
+        const file = this.context.sourceFile(module);
+        const table = this.context.moduleScopeConstant(file, tableName);
+        if (!table || !ts.isObjectLiteralExpression(table)) {
             this.context.contractError(
-                declaration,
-                "The registry is no longer a switch.",
+                file,
+                `Expected '${tableName}' to be an object literal table.`,
             );
         }
         const entries = new Map<
             string,
             { module: string; exportName: string }
         >();
-        for (const clause of switchStatement.caseBlock.clauses) {
-            if (
-                !ts.isCaseClause(clause) ||
-                !ts.isStringLiteral(clause.expression)
-            )
-                continue;
-            const returned = clause.statements.find(ts.isReturnStatement);
-            if (!returned)
+        for (const property of table.properties) {
+            if (!ts.isPropertyAssignment(property)) {
                 this.context.contractError(
-                    clause,
-                    "Registry arm must return an evaluator.",
+                    property,
+                    `Expected '${tableName}' property assignment.`,
                 );
-            entries.set(
-                clause.expression.text,
-                this.evaluatorReturn(module, returned),
-            );
+            }
+            const name = declaredKey(property.name);
+            if (name === "__proto__") continue;
+            const value = this.context.unwrapExpression(property.initializer);
+            const specifier =
+                ts.isArrowFunction(value) && !ts.isBlock(value.body)
+                    ? this.context.dynamicImportSpecifier(value.body)
+                    : undefined;
+            if (!specifier) {
+                this.context.contractError(
+                    property,
+                    `Manifest entry '${name}' is not a dynamic import.`,
+                );
+            }
+            entries.set(name, {
+                module: this.context.resolveImport(module, specifier),
+                exportName: "npeBlock",
+            });
         }
         this.registries.set(key, entries);
         return entries;
     }
 
-    private evaluatorReturn(
-        registry: string,
-        returned: ts.ReturnStatement,
-    ): { module: string; exportName: string } {
-        return this.context.dynamicImportExport(registry, returned);
-    }
-
     /**
-     * The pin's `buildNodeParticleSet` as this module restates it: the walk
-     * (particle inputs first, then the rest), the three predicates that
-     * select a variant evaluator, and the build context's `input`,
-     * `isConnected` and `setOutput`.
+     * The pin's `buildNodeParticleSet` and `loadNpeBlock` as this module
+     * restates them: the reachability preload, the walk (particle inputs
+     * first, then the rest), the manifest lookup, and the build context's
+     * `input`, `isConnected`, `isInt` and `setOutput`.
      */
     private assertBuildWalk(): void {
+        const { declaration: loader } = this.context.functionDeclaration(
+            manifestModule,
+            "loadNpeBlock",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(loader, "load"),
+            'NPE_BLOCKS[className] ?? (await import("./npe-manifest-extra.js")).NPE_EXTRA_BLOCKS[className]',
+            "loadNpeBlock manifest dispatch",
+        );
+        this.context.expectShapeCount(
+            loader,
+            "(await load()).npeBlock",
+            "loadNpeBlock export name",
+        );
+        const { declaration: preload } = this.context.functionDeclaration(
+            buildModule,
+            "loadReachableBlocks",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(preload, "pending"),
+            "[...graph.systemBlockIds]",
+            "loadReachableBlocks initial queue",
+        );
+        this.context.expectShapeCount(
+            preload,
+            "graph.blocks.get(blockId)",
+            "loadReachableBlocks block lookup",
+        );
+        this.context.expectShapeCount(
+            preload,
+            "pending.push(input.targetBlockId)",
+            "loadReachableBlocks input enqueue",
+        );
         const { declaration } = this.context.functionDeclaration(
             buildModule,
             "buildNodeParticleSet",
-        );
-        const shape = (name: string, expected: string): void => {
-            this.context.assertExpressionShape(
-                this.context.variableInitializer(declaration, name),
-                expected,
-                `buildNodeParticleSet ${name}`,
-            );
-        };
-        shape(
-            "scalarOnce",
-            'block.className === "ParticleRandomBlock" && ' +
-                'block.serialized.lockMode === 3 && onceValueType === "number"',
-        );
-        shape(
-            "localShape",
-            'state.isLocal && block.className.endsWith("ShapeBlock")',
-        );
-        shape(
-            "variant",
-            '(block.className === "ParticleInputBlock" && contextualSource !== 0 && ' +
-                "!((contextualSource <= 6 && contextualSource !== 2) || contextualSource === 0x17)) || " +
-                '(block.className === "ParticleRandomBlock" && block.serialized.lockMode === 3 && !scalarOnce) || ' +
-                '(block.className === "ParticleMathBlock" && left?.targetBlockId === right?.targetBlockId && ' +
-                "left?.targetConnectionName === right?.targetConnectionName) || " +
-                '(block.className === "SystemBlock" && isInputConnected(block.inputs.find((input) => input.name === "emitRate"))) || ' +
-                '(block.className === "SetupSpriteSheetBlock" && block.serialized.randomStartCell === true)',
         );
         const guards = this.context
             .findNodes(declaration, ts.isForOfStatement)
@@ -2574,9 +2631,14 @@ export class NodeParticleLiveLowerer {
             "ctx.input lookup",
         );
         this.context.assertExpressionShape(
-            this.context.variableInitializer(input, "getter"),
-            "outputs.get(`${input.targetBlockId}:${input.targetConnectionName}`)",
+            this.context.variableInitializer(input, "source"),
+            "`${input.targetBlockId}:${input.targetConnectionName}`",
             "ctx.input connection key",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(input, "getter"),
+            "outputs.get(source)",
+            "ctx.input getter lookup",
         );
         this.context.assertExpressionShape(
             this.context.variableInitializer(input, "literal"),
@@ -2600,6 +2662,11 @@ export class NodeParticleLiveLowerer {
             method("setOutput"),
             "outputs.set(`${blockId}:${name}`, getter)",
             "ctx.setOutput key",
+        );
+        this.context.expectShapeCount(
+            method("isInt"),
+            "intOutputs.has(`${input.targetBlockId}:${input.targetConnectionName}`)",
+            "ctx.isInt key",
         );
     }
 
@@ -2793,7 +2860,11 @@ export class NodeParticleLiveLowerer {
                     member.questionToken !== undefined,
             )
             .map((member) => declaredKey(member.name));
-        const known = [...DISCOVERY_NAMES, ...HOOK_NAMES];
+        const known = [
+            ...DISCOVERY_NAMES,
+            ...HOOK_NAMES,
+            ...OPTIONAL_STATE_NAMES,
+        ];
         if (optional.join(",") !== known.join(",")) {
             this.context.contractError(
                 declaration,

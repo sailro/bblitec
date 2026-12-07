@@ -1985,8 +1985,19 @@ function tileConfigFunction(generator: GeneratorConfig): PlanFunction {
         `cloneRcConfig(${config})`,
         "rasterizeTileLayers' tile config",
     );
+    let sliceStart = 1;
+    if (
+        statements[1] &&
+        ts.isExpressionStatement(statements[1]) &&
+        context.expressionMatchesShape(
+            statements[1].expression,
+            "intermediates.tileIntermediates.push(tileIntermediates)",
+        )
+    ) {
+        sliceStart = 2;
+    }
     const slice: ts.Statement[] = [];
-    for (const statement of statements.slice(1)) {
+    for (const statement of statements.slice(sliceStart)) {
         if (
             callsOutside(statement, new Set(["cloneRcConfig"])) &&
             rawStore(statement)?.owner !== "tileConfig"
@@ -1994,6 +2005,12 @@ function tileConfigFunction(generator: GeneratorConfig): PlanFunction {
             break;
         }
         slice.push(statement);
+    }
+    if (!slice.includes(statements[clone.index]!)) {
+        return contractError(
+            arrow,
+            "Expected rasterizeTileLayers' tileConfig setup before the first external call.",
+        );
     }
     const bindings = new Map<string, PinnedBinding>([
         ...rcConfigReads(config, config),

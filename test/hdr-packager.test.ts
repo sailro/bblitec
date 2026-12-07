@@ -67,7 +67,7 @@ test("packages a deterministic HDR cubemap representation", async () => {
     // detector: a pin bump that changes any of it goes red here.
     assert.equal(
         createHash("sha256").update(packaged).digest("hex"),
-        "3dda74b3d98e111a9ef0391ec917a5d4525ac354f20a016d548729dbe08d7e43",
+        "f260ba0615cab9ac2156f85a8d640f6cb13ab16c6e2cb6341bac49124bd0bddd",
     );
 });
 

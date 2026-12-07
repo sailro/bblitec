@@ -73,7 +73,9 @@ test(
             _spriteSheet?: {
                 cellWidth: number;
                 cellHeight: number;
-                cellIndex: Uint16Array;
+                startCellID?: number;
+                endCellID?: number;
+                cellIndex: Int32Array;
                 update(i: number): void;
             };
         }
@@ -126,7 +128,7 @@ test(
         buffer.colorA[0] = 0.9;
         buffer.age[0] = 0.3673999999999999;
         buffer.age[2] = 0.123456789012345;
-        const cells = new Uint16Array(3);
+        const cells = new Int32Array(3);
         system._spriteSheet = {
             cellWidth: 64,
             cellHeight: 64,

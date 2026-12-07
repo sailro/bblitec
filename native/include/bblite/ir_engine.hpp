@@ -82,6 +82,7 @@ namespace detail {
         atlas.rgba = pal::shared_texture_texels(file->data).rgba;
         atlas.sampler = file->data.sampler;
 #else
+        (void)file;
         throw std::runtime_error("This scene was built without image decoding.");
 #endif
     } else if (const auto* pixels = std::get_if<PixelsTexture>(&texture)) {

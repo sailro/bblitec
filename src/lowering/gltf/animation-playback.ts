@@ -410,7 +410,7 @@ export function lowerGltfAnimationPlayback(
         );
     context.assertExpressionShape(
         mixerAssignment[0]!.right,
-        "[clip, nodes, skeletons]",
+        "[clip, nodes, skeletons, morphBindings]",
         "Factory mixer identity",
     );
     const weightedBody = weighted

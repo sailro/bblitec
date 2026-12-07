@@ -187,6 +187,7 @@ import {
 import {
     containerWalk,
     flowMapCamera,
+    optionalFlowMapCamera,
     reparentRoot,
     sceneNodeKinds,
     subtreeVisible,
@@ -2207,14 +2208,16 @@ export function operation(
                 refuse(call.node, NATIVE_NODE_PARTICLES.buildOrder);
             requireOneParticleKind(state.particleBake, !!provider, call.node);
             const options = provider?.options ?? particleBuildOptions(passed);
+            const camera =
+                name === "buildNodeParticleSetWithFlowMaps"
+                    ? flowMapCamera(state, args[1], call.node)
+                    : optionalFlowMapCamera(state, args[1]);
             const sets = state.sceneManifest.reachedNodeParticles.sets;
             sets.push({
                 graph: graph.graph,
                 builder: name,
                 ...options,
-                ...(name === "buildNodeParticleSetWithFlowMaps"
-                    ? { camera: flowMapCamera(state, args[1], call.node) }
-                    : {}),
+                ...(camera ? { camera } : {}),
                 ...(provider ? { native: true as const } : {}),
             });
             const set = sets.length - 1;

@@ -115,8 +115,7 @@ import {
 } from "./pinned-rect-area-lights.js";
 
 /** The pinned modules the contracts below are keyed on when they refuse. */
-const STANDARD_MATERIAL_MODULE =
-    "src/material/standard/standard-material-features.ts";
+const STANDARD_MATERIAL_MODULE = "src/material/standard/standard-flags.ts";
 const SKELETON_FRAGMENT_MODULE = "src/shader/fragments/skeleton-fragment.ts";
 
 /** The material fields the pin's Standard feature derivation reads. */
@@ -394,7 +393,7 @@ export async function pinnedStandardMaterialFeatures(
         _computeStandardMaterialFeatures: (
             material: PinnedStandardMaterialInput,
         ) => number;
-    }>("material/standard/standard-material-features.js");
+    }>("material/standard/standard-flags.js");
     // The plugin bridge's index is a *bake*, not a detection: Standard's
     // feature computation is not extension-extensible, so `registerStdPlugins`
     // writes `_computeStandardMaterialFeatures(mat) | (idx << SHIFT)` into
@@ -1014,7 +1013,7 @@ function lowerStandardFeatureDerivation(
     /** `material:parallax-occlusion` reached: a setter registered its extension. */
     parallax: boolean,
 ): string {
-    const modulePath = "src/material/standard/standard-material-features.ts";
+    const modulePath = "src/material/standard/standard-flags.ts";
     const { file, declaration } = context.functionDeclaration(
         modulePath,
         "_computeStandardMaterialFeatures",
@@ -2655,7 +2654,7 @@ inline constexpr std::uint32_t standard_opacity_texture_flag =
 inline constexpr std::uint32_t standard_double_sided_flag =
     ${flag("DOUBLE_SIDED")}u;
 
-// src/material/standard/standard-material-features.ts
+// src/material/standard/standard-flags.ts
 // _computeStandardMaterialFeatures, lowered from its own AST over the
 // record fields the generated loader and compiled setters fill. The
 // generation side executes the same pinned function over the same

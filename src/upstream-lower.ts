@@ -3434,7 +3434,7 @@ ${wgsl}`,
                     },
                     {
                         modulePath: "src/loader-hdr/hdr-ibl-pipeline.ts",
-                        symbolName: "equirectToCubemapGPU,prefilterCubemapGPU",
+                        symbolName: "equirectToCubemapGPU,prefilterHdrCubemap",
                     },
                     {
                         modulePath: backgroundFactories.hdrSkybox.modulePath,

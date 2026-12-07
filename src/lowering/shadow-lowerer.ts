@@ -1158,7 +1158,8 @@ function assertShadowRenderGateContracts(context: LoweringContext): void {
     context.expectShapeCount(
         sumDeclaration,
         "sum += mesh.worldMatrixVersion + " +
-            "~~(mesh.thinInstances?._version as number)",
+            "~~(mesh.thinInstances?._version as number) + " +
+            "~~(mesh._visVersion as number)",
         "casterVersionSum per-caster term",
     );
     // `forceRefreshEveryFrame ?? false` on all four factories. ESM, CSM and
@@ -1888,7 +1889,7 @@ inline std::uint64_t shadow_caster_version_sum(
         // The caster array keeps a removed mesh, and names it, so its
         // record is still there to be moved (\`caster_names\`).
         const MeshRecord& mesh = ${recordAt("engine.meshes", "handle")};
-        sum += mesh.transform_version + static_cast<std::uint64_t>(js::to_int32(mesh.thin_instances ? mesh.thin_instances->version : 0.0));${
+        sum += mesh.transform_version + static_cast<std::uint64_t>(js::to_int32(mesh.thin_instances ? mesh.thin_instances->version : 0.0)) + static_cast<std::uint64_t>(js::to_int32(mesh.visible.version));${
             morphBounds
                 ? `
         if (generator.morph_shadow_bounds) sum += mesh.morph_weights_version;`
@@ -2216,7 +2217,7 @@ export function shadowFactorySource(
     if (shadowTasks) {
         context.assertFunctionBodyShape(
             context.functionDeclaration(
-                hooksModule,
+                "src/shadow/shadow-caster-terminal.ts",
                 "resolveShadowCasterMaterial",
             ).declaration,
             `{ let terminal = material; while (terminal._shadowCasterMaterial) {

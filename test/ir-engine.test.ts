@@ -11609,9 +11609,9 @@ async function main(): Promise<void> {
     const originPx: [number, number] = [canvas.width * 0.5, canvas.height * 0.72];
     buffer.posX[0] = originPx[0] / 220;
     buffer.size[0] = 0.25;
-    const cellIndex = new Uint16Array(buffer.capacity);
+    const cellIndex = new Int32Array(buffer.capacity);
     cellIndex[0] = 1;
-    system._spriteSheet = { cellWidth: 64, cellHeight: 64, cellIndex, update: () => undefined };
+    system._spriteSheet = { cellWidth: 64, cellHeight: 64, startCellID: 0, endCellID: 0, cellIndex, update: () => undefined };
     const renderer = createSpriteRenderer(engine, { layers: [] });
     registerNodeParticleSet2D(renderer, set, { autoStart: false, pixelsPerUnit: 220, originPx });
     renderer._beforeUpdate.push(() => {
@@ -11639,7 +11639,7 @@ main().catch(console.error);
     assert.match(cpp, /bbl::upstream::node_particle_frozen_capacity\(0, 0\)/);
     assert.match(
         cpp,
-        /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::uint16_t>\(/,
+        /bbl::upstream::set_frozen_node_particle_sheet\(0, 0, 64\.0, 64\.0, bbl::ir::typed_array<std::int32_t>\(/,
     );
     assert.match(
         cpp,

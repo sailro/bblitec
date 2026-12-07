@@ -73,6 +73,7 @@ import {
     cppVector,
 } from "./cpp-types.js";
 import {
+    ASSIGNMENT_OPERATORS,
     PINNED_ARITHMETIC_OPERATORS,
     PINNED_ASSIGNMENT_OPERATORS,
     PINNED_BITWISE_ASSIGNMENT_OPERATORS,
@@ -154,6 +155,7 @@ const TYPEOF_OBJECT_TYPES: ReadonlySet<PinnedBinding["type"]> = new Set<
 >([
     "f32",
     "u32",
+    "i32",
     "u16",
     "u8",
     "f32-view",
@@ -170,6 +172,7 @@ function isOwnedBufferType(type: PinnedBinding["type"]): boolean {
     return (
         type === "f32" ||
         type === "u32" ||
+        type === "i32" ||
         type === "u8" ||
         type === "f64-buffer"
     );
@@ -450,6 +453,7 @@ export interface PinnedBinding {
     type:
         | "f32"
         | "u32"
+        | "i32"
         | "u16"
         | "u8"
         | "f32-view"
@@ -863,6 +867,7 @@ const TYPED_ARRAY_CONVERSIONS: ReadonlyMap<
     ["Float32Array", { conversion: "f32_array_from", type: "f32" as const }],
     ["U32", { conversion: "u32_array_from", type: "u32" as const }],
     ["Uint32Array", { conversion: "u32_array_from", type: "u32" as const }],
+    ["Int32Array", { conversion: "i32_array_from", type: "i32" as const }],
 ]);
 
 export interface PinnedIteration {
@@ -1982,6 +1987,7 @@ export class PinnedNumericLowerer {
                 alias &&
                 (alias.type === "f32" ||
                     alias.type === "u32" ||
+                    alias.type === "i32" ||
                     alias.type === "u8" ||
                     alias.type === "f32-view" ||
                     alias.type === "u8-view" ||
@@ -2577,11 +2583,15 @@ export class PinnedNumericLowerer {
             if (whole) return whole;
             const logical = this.logicalAssignment(expression);
             if (logical) return logical;
-            const operator = PINNED_ASSIGNMENT_OPERATORS.get(
+            const operator = ASSIGNMENT_OPERATORS.get(
                 expression.operatorToken.kind,
             );
             if (operator) {
                 const target = unwrapExpression(expression.left);
+                const rightNode = unwrapExpression(expression.right);
+                const staticRight = ts.isNumericLiteral(rightNode)
+                    ? Number(rightNode.text)
+                    : undefined;
                 // A member the caller writes through its setter takes the
                 // whole value the pin stores, combined for a compound store.
                 const store = this.binding(target)?.store;
@@ -2597,7 +2607,7 @@ export class PinnedNumericLowerer {
                                   operator,
                                   this.expression(target),
                                   right,
-                                  undefined,
+                                  staticRight,
                               ).cpp,
                     );
                 }
@@ -2627,10 +2637,12 @@ export class PinnedNumericLowerer {
                         "compound assignment into a typed-array element",
                     );
                 }
-                return (
-                    `${this.assignmentTarget(expression.left)} ${operator} ` +
-                    `${this.storedValue(expression.left, expression.right)}`
-                );
+                return compoundAssignmentStore(
+                    expression.operatorToken.kind,
+                    this.assignmentTarget(expression.left),
+                    this.storedValue(expression.left, expression.right),
+                    staticRight,
+                )!;
             }
         }
         if (
@@ -3296,6 +3308,7 @@ export class PinnedNumericLowerer {
                     named &&
                     (named.type === "f32" ||
                         named.type === "u32" ||
+                        named.type === "i32" ||
                         named.type === "u16" ||
                         named.type === "u8")
                 ) {
@@ -3739,6 +3752,7 @@ export class PinnedNumericLowerer {
         const binding = this.elementOwner(target);
         if (binding?.type === "f32") return "float";
         if (binding?.type === "u32") return "std::uint32_t";
+        if (binding?.type === "i32") return "std::int32_t";
         if (binding?.type === "u8") return "std::uint8_t";
         // A mutable view rounds at its own element width, exactly as the
         // typed array the pin stores through does. A read-only view never
@@ -4826,6 +4840,7 @@ export class PinnedNumericLowerer {
             if (
                 binding.type === "f32" ||
                 binding.type === "u32" ||
+                binding.type === "i32" ||
                 binding.type === "u8" ||
                 binding.type === "f64-buffer" ||
                 binding.type === "function-list" ||

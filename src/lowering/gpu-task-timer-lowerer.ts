@@ -39,10 +39,18 @@ const activeSchema = pinnedRecordSchema("GpuActiveTaskTiming", {
 });
 /** The active task's timing; every read follows the pin's own presence guard. */
 const active = "bbl::js::present(active_task_timing)";
+/** The active nested scope's timing; every read follows the pin's own presence guard. */
+const activeScope = "bbl::js::present(active_scope_timing)";
 /** `bigint | null` locals of the readback envelope. */
 const envelope = new Set(["earliestBegin", "latestEnd"]);
-/** Boolean fields of the timer and its active task timing. */
-const booleans = new Set(["skipFrame", "disposed", "conflicted", "dropped"]);
+/** Boolean fields of the timer and its active task/scope timing. */
+const booleans = new Set([
+    "skipFrame",
+    "disposed",
+    "conflicted",
+    "dropped",
+    "measured",
+]);
 
 /**
  * Pinned scheduling/readback policy over native query and nonblocking-map
@@ -61,9 +69,12 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
         taskCapacity: "task_capacity",
         nextQueryIndex: "next_query_index",
         nextTaskIndex: "next_task_index",
+        nextScopeIndex: "next_scope_index",
+        scopeQueryCount: "scope_query_count",
         frameIndex: "frame_index",
         lastPublishedFrameIndex: "last_published_frame_index",
         droppedTaskCount: "dropped_task_count",
+        droppedScopeCount: "dropped_scope_count",
         inFlight: "in_flight",
         skipFrame: "skip_frame",
         disposed: "disposed",
@@ -97,6 +108,9 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                 ([source, field]) =>
                     [`timing.${source}`, `${active}.${field.cpp}`] as const,
             ),
+            ["scope.beginQueryIndex", `${activeScope}.begin_query_index`],
+            ["scope.endQueryIndex", `${activeScope}.end_query_index`],
+            ["scope.dropped", `${activeScope}.dropped`],
         ];
         for (const [path, cpp] of fields)
             bindings.set(path, {
@@ -114,7 +128,18 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             absentCpp: "!active_task_timing",
             absentValue: "null",
         });
+        bindings.set("scope", {
+            cpp: activeScope,
+            type: "opaque",
+            absentCpp: "!active_scope_timing",
+            absentValue: "null",
+        });
         bindings.set("taskIndex", { cpp: "task_index", type: "scalar" });
+        bindings.set("scopeRecordStart", {
+            cpp: "scope_record_start",
+            type: "scalar",
+        });
+        bindings.set("measured", { cpp: "measured", type: "bool" });
         bindings.set("task.name", { cpp: "name", type: "opaque" });
         bindings.set("pending.frameIndex", {
             cpp: "pending.frame_index",
@@ -124,6 +149,11 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             cpp: "pending.dropped_task_count",
             type: "scalar",
         });
+        bindings.set("pending.droppedScopeCount", {
+            cpp: "pending.dropped_scope_count",
+            type: "scalar",
+        });
+        bindings.set("record.scope", { cpp: "record.scope", type: "bool" });
         bindings.set("snapshot.frameIndex", {
             cpp: "snapshot->frame_index",
             type: "scalar",
@@ -145,6 +175,11 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             )
                 return "has_timestamp_writes";
             if (ts.isPropertyAccessExpression(node)) {
+                if (
+                    (phase === "task-begin" || phase === "task-end") &&
+                    sameSource(node, "timer.records.length")
+                )
+                    return "records.size()";
                 if (phase === "finish" && sameSource(node, "records.length"))
                     return "static_cast<double>(frame_records.size())";
                 if (
@@ -180,7 +215,10 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                     )
                 )
                     return "restore_timing_encoder()";
-                if (name === "timer.records.push") {
+                const pushRecord = (
+                    target: string,
+                    schema: PinnedRecordSchema,
+                ): string => {
                     const record = node.arguments[0];
                     if (
                         node.arguments.length !== 1 ||
@@ -188,17 +226,30 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                         !ts.isObjectLiteralExpression(record)
                     )
                         return fail(node);
-                    return `records.push_back(${object(record, recordSchema, lowerer)})`;
+                    return `${target}.push_back(${object(record, schema, lowerer)})`;
+                };
+                if (name === "timer.records.push")
+                    return pushRecord("records", recordSchema);
+                if (
+                    ts.isPropertyAccessExpression(node.expression) &&
+                    node.expression.name.text === "push" &&
+                    context.expressionMatchesShape(
+                        node.expression.expression,
+                        "(record.scope ? scopes : tasks)",
+                    )
+                ) {
+                    return pushRecord(
+                        "(record.scope ? scopes : tasks)",
+                        entrySchema,
+                    );
                 }
-                if (name === "tasks.push") {
-                    const record = node.arguments[0];
-                    if (
-                        node.arguments.length !== 1 ||
-                        !record ||
-                        !ts.isObjectLiteralExpression(record)
-                    )
-                        return fail(node);
-                    return `tasks.push_back(${object(record, entrySchema, lowerer)})`;
+                if (name === "withScopes") {
+                    if (node.arguments.length !== 3) return fail(node);
+                    const [snap, scopeList, droppedScopes] = node.arguments;
+                    const moveScopes =
+                        ts.isIdentifier(scopeList!) &&
+                        scopeList.text === "scopes";
+                    return `bbl::pal::with_scopes(std::move(${lowerer.expression(snap!)}), ${moveScopes ? "std::move(scopes)" : lowerer.expression(scopeList!)}, ${lowerer.expression(droppedScopes!)})`;
                 }
                 if (name === "makeTimingSnapshot")
                     return `bbl::make_gpu_task_timing_snapshot(${node.arguments
@@ -273,6 +324,38 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             // are one storage.
             ["timer.activeTaskTiming = timing", "", ["task-begin"]],
             ["timer.activeTaskTiming = null", "active_task_timing.reset();"],
+            ["timer.activeScopeTiming = null", "active_scope_timing.reset();"],
+            [
+                "timer.nextQueryIndex = timer.scopeQueryCount = 0",
+                "next_query_index = scope_query_count = 0.0;",
+                ["finish"],
+            ],
+            [
+                "timer.droppedTaskCount = timer.droppedScopeCount = 0",
+                "dropped_task_count = dropped_scope_count = 0.0;",
+                ["finish"],
+            ],
+            [
+                "timer.records.length = scopeRecordStart",
+                "records.resize(scope_record_start);",
+                ["task-end"],
+            ],
+            [
+                "timer.droppedScopeCount += timer.records.length - scopeRecordStart",
+                "dropped_scope_count += static_cast<double>(records.size() - scope_record_start);",
+                ["task-end"],
+            ],
+            ["measured = true", "measured = true;", ["task-end"]],
+            [
+                "beginQueryIndex = timing.beginQueryIndex = timer.nextQueryIndex++",
+                `beginQueryIndex = ${active}.begin_query_index = next_query_index++;`,
+                ["pass"],
+            ],
+            [
+                "scope.beginQueryIndex = beginQueryIndex = queryCapacity + timer.scopeQueryCount++",
+                `${activeScope}.begin_query_index = beginQueryIndex = queryCapacity + scope_query_count++;`,
+                ["pass"],
+            ],
             ["timer.records.length = 0", "records.clear();"],
             ["buffer.unmap()", "", ["complete"]],
             [
@@ -291,7 +374,8 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             ["timer.resolveBuffer.destroy()", "", ["dispose"]],
             ["timer.readbackPool.length = 0", "", ["dispose"]],
         ];
-        let laterPass = false;
+        let builtTimestampWrites = false;
+        let conditionalBeginWrite = false;
         return lowerPinnedBody(file, statements, {
             bindings,
             calls: new Map(),
@@ -302,29 +386,47 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                 if (phase !== "pass")
                     return value ? lowerer.expression(value) : "";
                 // A descriptor returned unchanged carries no timestamps; the
-                // two spreads are the first pass's pair and a later pass's end.
+                // spread attaches either the begin+end pair or the end write.
                 if (!value) return fail(statements[0]!);
                 if (context.expressionMatchesShape(value, "descriptor"))
                     return "std::nullopt";
                 const spread = unwrapExpression(value);
                 if (
-                    context.expressionMatchesShape(
-                        spread,
-                        "{ ...descriptor, timestampWrites: { querySet: timer.querySet, beginningOfPassWriteIndex: timing.beginQueryIndex, endOfPassWriteIndex: timing.endQueryIndex } }",
-                    )
-                )
-                    return `pass_writes(${active}.begin_query_index, ${active}.end_query_index)`;
-                if (
-                    laterPass &&
+                    builtTimestampWrites &&
+                    conditionalBeginWrite &&
                     context.expressionMatchesShape(
                         spread,
                         "{ ...descriptor, timestampWrites }",
                     )
                 )
-                    return `end_write(${active}.end_query_index)`;
+                    return `beginQueryIndex >= 0.0 ? pass_writes(beginQueryIndex, ${active}.end_query_index) : end_write(${active}.end_query_index)`;
                 return fail(value);
             },
             statement: (node, lowerer, indent) => {
+                if (
+                    phase === "pass" &&
+                    ts.isIfStatement(node) &&
+                    !node.elseStatement &&
+                    context.expressionMatchesShape(
+                        node.expression,
+                        "beginQueryIndex >= 0",
+                    )
+                ) {
+                    const bodyStmts = ts.isBlock(node.thenStatement)
+                        ? node.thenStatement.statements
+                        : [node.thenStatement];
+                    if (
+                        bodyStmts.length === 1 &&
+                        ts.isExpressionStatement(bodyStmts[0]!) &&
+                        context.expressionMatchesShape(
+                            bodyStmts[0].expression,
+                            "timestampWrites.beginningOfPassWriteIndex = beginQueryIndex",
+                        )
+                    ) {
+                        conditionalBeginWrite = true;
+                        return [];
+                    }
+                }
                 // The native conductor executes the task itself; skipping
                 // leaves nothing for the timer to bracket. end_task tests the
                 // rule again, which holds because only begin_frame writes it.
@@ -394,6 +496,25 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                                 );
                                 return [];
                             }
+                            if (phase === "pass" && name === "scope") {
+                                context.assertExpressionShape(
+                                    initializer,
+                                    "timer.activeScopeTiming",
+                                    "Active GPU scope timing",
+                                );
+                                return [];
+                            }
+                            if (
+                                phase === "pass" &&
+                                name === "beginQueryIndex"
+                            ) {
+                                const cpp = lowerer.expression(initializer);
+                                lowerer.bindPorts(
+                                    [[name, { cpp: name, type: "scalar" }]],
+                                    node,
+                                );
+                                return [`${indent}double ${name} = ${cpp};`];
+                            }
                             if (
                                 phase === "pass" &&
                                 name === "timestampWrites"
@@ -401,14 +522,25 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                                 context.assertExpressionShape(
                                     initializer,
                                     "{ querySet: timer.querySet, endOfPassWriteIndex: timing.endQueryIndex }",
-                                    "Later GPU task pass timestamp",
+                                    "GPU task pass timestamp writes",
                                 );
-                                laterPass = true;
+                                builtTimestampWrites = true;
                                 return [];
                             }
                             if (phase === "task-begin" && name === "taskIndex")
                                 return [
                                     `${indent}task_index = ${lowerer.expression(initializer)};`,
+                                ];
+                            if (
+                                phase === "task-begin" &&
+                                name === "scopeRecordStart"
+                            )
+                                return [
+                                    `${indent}scope_record_start = ${lowerer.expression(initializer)};`,
+                                ];
+                            if (phase === "task-begin" && name === "measured")
+                                return [
+                                    `${indent}measured = ${lowerer.expression(initializer)};`,
                                 ];
                             if (phase === "task-begin" && name === "timing")
                                 return [
@@ -456,19 +588,49 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
                             }
                             const cpp = lowerer.expression(initializer);
                             lowerer.bindPorts(
-                                [[name, { cpp: name, type: "opaque" }]],
+                                [
+                                    [
+                                        name,
+                                        {
+                                            cpp: name,
+                                            type:
+                                                name === "firstPass"
+                                                    ? "bool"
+                                                    : name ===
+                                                            "queryCapacity" ||
+                                                        name === "queryCount" ||
+                                                        name ===
+                                                            "droppedTaskCount" ||
+                                                        name ===
+                                                            "droppedScopeCount" ||
+                                                        name ===
+                                                            "totalDurationMs"
+                                                      ? "scalar"
+                                                      : "opaque",
+                                        },
+                                    ],
+                                ],
                                 node,
                             );
-                            const declaration = `${indent}${name === "tasks" ? "auto" : "const auto"} ${name} = ${cpp};`;
-                            if (phase === "complete" && name === "tasks") {
+                            const mutableLocal =
+                                name === "tasks" ||
+                                name === "scopes" ||
+                                name === "snapshot";
+                            const declaration = `${indent}${mutableLocal ? "auto" : "const auto"} ${name} = ${cpp};`;
+                            if (
+                                phase === "complete" &&
+                                (name === "tasks" || name === "scopes")
+                            ) {
                                 context.assertExpressionShape(
                                     initializer,
                                     "[]",
-                                    "GPU timing task storage",
+                                    "GPU timing entry storage",
                                 );
-                                return [
-                                    `${declaration}\n${indent}tasks.reserve(pending.records.size());`,
-                                ];
+                                return name === "tasks"
+                                    ? [
+                                          `${declaration}\n${indent}${name}.reserve(pending.records.size());`,
+                                      ]
+                                    : [declaration];
                             }
                             return [declaration];
                         },
@@ -620,7 +782,7 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
         "void GpuTaskTimer::finish_frame()",
         finish.slice(0, transportStart),
         "finish",
-        `\n    enqueue_readback(queryCount, frame_index, std::move(frame_records), droppedTaskCount);\n${body([increment], "finish")}`,
+        `\n    enqueue_readback(queryCount, frame_index, std::move(frame_records), droppedTaskCount, droppedScopeCount);\n${body([increment], "finish")}`,
     );
     const readback = definition("finishTaskTimingReadback");
     const readbackAttempt = readback.body!.statements.find(ts.isTryStatement);
@@ -638,19 +800,37 @@ export function lowerGpuTaskTimer(context: LoweringContext): string {
             return false;
         return true;
     });
-    // The final publish transfers this local vector; no source statement can
-    // observe it after the snapshot factory takes ownership.
+    // The final snapshot transfers `tasks`; no source statement can observe it
+    // after the snapshot factory takes ownership.
+    const snapshotStmt = complete.at(-2);
     const publish = complete.at(-1);
-    if (!publish || !ts.isExpressionStatement(publish)) return fail(readback);
+    if (
+        !snapshotStmt ||
+        !ts.isVariableStatement(snapshotStmt) ||
+        snapshotStmt.declarationList.declarations.length !== 1 ||
+        !publish ||
+        !ts.isExpressionStatement(publish)
+    )
+        return fail(readback);
+    const snapshotDecl = snapshotStmt.declarationList.declarations[0]!;
+    if (
+        !ts.isIdentifier(snapshotDecl.name) ||
+        snapshotDecl.name.text !== "snapshot" ||
+        !snapshotDecl.initializer ||
+        !ts.isCallExpression(snapshotDecl.initializer)
+    )
+        return fail(snapshotStmt);
+    context.assertExpressionShape(
+        snapshotDecl.initializer,
+        'makeTimingSnapshot("available", true, true, pending.frameIndex, tasks, pending.droppedTaskCount, totalDurationMs)',
+        "Final GPU task timing snapshot",
+    );
     context.assertExpressionShape(
         publish.expression,
-        'publishTaskTimingSnapshot(timer, pending.publish, makeTimingSnapshot("available", true, true, pending.frameIndex, tasks, pending.droppedTaskCount, totalDurationMs))',
+        "publishTaskTimingSnapshot(timer, pending.publish, withScopes(snapshot, scopes, pending.droppedScopeCount))",
         "Final GPU task timing publication",
     );
-    if (!ts.isCallExpression(publish.expression)) return fail(publish);
-    const snapshot = publish.expression.arguments[2];
-    if (!snapshot || !ts.isCallExpression(snapshot)) return fail(publish);
-    completedSnapshot = snapshot;
+    completedSnapshot = snapshotDecl.initializer;
     emit(
         "finishTaskTimingReadback",
         "void GpuTaskTimer::complete_readback(const GpuTaskTimingReadback& pending, const std::vector<std::uint64_t>& raw)",

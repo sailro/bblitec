@@ -1088,6 +1088,20 @@ export class LoweringContext {
      * particle blocks, flow-graph block definitions) are switches over
      * such arms; the walk is stated once.
      */
+    public resolveImport(
+        fromModule: string,
+        specifier: ts.StringLiteral,
+    ): string {
+        const module = this.store.resolveImport(fromModule, specifier.text);
+        if (!module) {
+            this.contractError(
+                specifier,
+                "The registry imports a module the pin does not ship.",
+            );
+        }
+        return module;
+    }
+
     public dynamicImportExport(
         registryModule: string,
         returned: ts.ReturnStatement | ts.Expression,
@@ -1107,33 +1121,33 @@ export class LoweringContext {
             awaited && ts.isAwaitExpression(awaited)
                 ? this.unwrapExpression(awaited.expression)
                 : undefined;
-        const specifier =
-            imported && ts.isCallExpression(imported)
-                ? imported.arguments[0]
-                : undefined;
-        if (
-            !access ||
-            !ts.isPropertyAccessExpression(access) ||
-            !imported ||
-            !ts.isCallExpression(imported) ||
-            imported.expression.kind !== ts.SyntaxKind.ImportKeyword ||
-            imported.arguments.length !== 1 ||
-            !specifier ||
-            !ts.isStringLiteral(specifier)
-        ) {
+        const specifier = imported && this.dynamicImportSpecifier(imported);
+        if (!access || !ts.isPropertyAccessExpression(access) || !specifier) {
             this.contractError(
                 returned,
                 "The registry arm is not a dynamic import.",
             );
         }
-        const module = this.store.resolveImport(registryModule, specifier.text);
-        if (!module) {
-            this.contractError(
-                specifier,
-                "The registry imports a module the pin does not ship.",
-            );
+        return {
+            module: this.resolveImport(registryModule, specifier),
+            exportName: access.name.text,
+        };
+    }
+
+    /** The string literal specifier of `import("./...")`, or undefined. */
+    public dynamicImportSpecifier(
+        node: ts.Expression,
+    ): ts.StringLiteral | undefined {
+        const expression = this.unwrapExpression(node);
+        if (
+            !ts.isCallExpression(expression) ||
+            expression.expression.kind !== ts.SyntaxKind.ImportKeyword ||
+            expression.arguments.length !== 1
+        ) {
+            return undefined;
         }
-        return { module, exportName: access.name.text };
+        const argument = expression.arguments[0];
+        return argument && ts.isStringLiteral(argument) ? argument : undefined;
     }
 
     public variableInitializer(
