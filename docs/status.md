@@ -298,6 +298,8 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 349 | <img src="images/scenes/scene349.png" alt="Scene 349 rendering" width="160"> | 0.057/0.293 | 0.057/0.293 | Parallax Occlusion Mapping; Standard and PBR, live texture, POM and depth rebuilds. UI residual; canvas-only: pixel-perfect on both backends. |
 | 353 | <img src="images/scenes/scene353.png" alt="Scene 353 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bent Normals (Right-Handed) |
 | 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
+| 359 | <img src="images/scenes/scene359.png" alt="Scene 359 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Values and Math |
+| 372 | <img src="images/scenes/scene372.png" alt="Scene 372 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Lifecycle and Core Updates |
 
 ## Upstream application gates
 

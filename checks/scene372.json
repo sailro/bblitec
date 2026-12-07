@@ -1,0 +1,16 @@
+{
+  "scene": "scene372",
+  "notes": "Frozen 4-system NPE lifecycle fixture (pre-warmed fountain, disposed manual-emit burst, doNoStart, delayed start; non-interactive): verifies only active systems draw billboards and remain identical between frames 10 and 40.",
+  "base": "fixed",
+  "env": { "BBLITE_MSAA": "1" },
+  "phases": [
+    { "id": "early", "frame": 10 },
+    { "id": "later", "frame": 40 }
+  ],
+  "expect": [
+    { "kind": "capture-path", "phase": "*", "path": "draws[pipeline=billboard].length", "min": 1 },
+    { "kind": "capture-path", "phase": "*", "path": "draws[pipeline=billboard].instanceCount", "min": 10 },
+    { "kind": "capture-same", "phase": "later", "vs": "early", "path": "draws[pipeline=billboard].instanceCount" },
+    { "kind": "image-mad", "phase": "later", "vs": "early", "maxDiff": 0 }
+  ]
+}

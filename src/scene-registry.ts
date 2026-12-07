@@ -4410,6 +4410,30 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene359",
+        name: "Scene 359 - NPE Values and Math",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene359.ts",
+        title: "Babylon Lite Native - NPE Values and Math",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene372",
+        name: "Scene 372 - NPE Lifecycle and Core Updates",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
+        title: "Babylon Lite Native - NPE Lifecycle and Core Updates",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene282",
         name: "Scene 282 - Standard UV Transform",
         source: "corpus/babylon-lite/lab/lite/src/lite/scene282.ts",

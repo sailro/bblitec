@@ -5,6 +5,7 @@ import {
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
 import ts from "typescript";
+import { parseNodeParticleSource } from "@babylonjs/lite";
 import { engineOperation, PHYSICS_PRIVATE } from "../engine-operations.js";
 import {
     locationProperty,
@@ -415,6 +416,7 @@ export function engineStage(
     };
     recordValues();
     if (unrollDocumentLoops(program, checker)) recordValues();
+    if (unrollParticleSystemLoops(program, checker)) recordValues();
     if (unrollLiteralForEach(program)) recordValues();
     if (unrollLiteralMap(program)) recordValues();
     if (inlineHelpers(program, checker)) recordValues();
@@ -4176,6 +4178,219 @@ function unrollDocumentLoops(
         );
     dropUnreadArguments(program, checker, readBefore, isDocumentPart);
     return true;
+}
+
+const PARTICLE_SET_BUILDERS = new Set([
+    "buildNodeParticleSet",
+    "buildNodeParticleSetWithBlendModes",
+    "buildNodeParticleSetWithFlowMaps",
+    "buildNodeParticleSetWithNoiseTextures",
+]);
+
+/**
+ * Number of particle systems a `buildNodeParticleSet*` initializer produces,
+ * parsed through the pinned `parseNodeParticleSource` when its graph document
+ * is known at generation.
+ */
+function particleSetSystemCount(
+    initializer: IrExpression,
+    checker: ts.TypeChecker,
+): number | undefined {
+    const unwrapAwait = (expr: IrExpression): IrExpression => {
+        const value = unview(expr);
+        return value.kind === "await" ? unview(value.value) : value;
+    };
+    const build = unwrapAwait(initializer);
+    const buildName = engineCallName(build);
+    if (
+        build.kind !== "call" ||
+        !buildName ||
+        !PARTICLE_SET_BUILDERS.has(buildName)
+    )
+        return undefined;
+    const graphArg = build.arguments[2];
+    if (!graphArg || graphArg.spread) return undefined;
+    let parsed = unwrapAwait(graphArg.value);
+    if (
+        parsed.kind === "call" &&
+        engineCallName(parsed) === "normalizeNodeParticleGraph" &&
+        parsed.arguments[0] &&
+        !parsed.arguments[0].spread
+    )
+        parsed = unwrapAwait(parsed.arguments[0].value);
+    if (
+        parsed.kind !== "call" ||
+        engineCallName(parsed) !== "parseNodeParticleSource" ||
+        !parsed.arguments[0] ||
+        parsed.arguments[0].spread
+    )
+        return undefined;
+    const source = parsed.arguments[0].value;
+    let document: unknown = generationDocument(source);
+    if (document === UNKNOWN_AT_GENERATION) {
+        const read = unview(source);
+        if (
+            read.kind !== "call" ||
+            read.callee.kind !== "function" ||
+            read.arguments.some((each) => each.spread) ||
+            !ts.isFunctionDeclaration(read.callee.function.declaration)
+        )
+            return undefined;
+        const args: (ExecutedArgument | undefined)[] = [];
+        for (const each of read.arguments) {
+            const value = generationValue(each.value);
+            if (value === UNKNOWN_AT_GENERATION) return undefined;
+            if (value === undefined) {
+                args.push(undefined);
+                continue;
+            }
+            const crossed = jsonArgument(value);
+            if (!crossed) return undefined;
+            args.push(crossed.argument);
+        }
+        document = executeApplicationFunction(
+            { ...closedRunContext(checker), readOnlyArguments: true },
+            read.callee.function.declaration,
+            args,
+            read.callee.function.declaration.name?.text ??
+                "Node particle graph",
+        );
+    } else if (typeof document === "string") {
+        document = JSON.parse(document);
+    }
+    if (typeof document !== "object" || document === null) return undefined;
+    return parseNodeParticleSource(
+        document as Parameters<typeof parseNodeParticleSource>[0],
+    ).systemBlockIds.length;
+}
+
+/**
+ * Each `for...of` over `set.systems` for a generation-known node-particle set:
+ * unrolled into one block per system (`const system_i = set.systems[i]; ...`)
+ * so generation simulation steps and per-system billboard calls reach each
+ * system individually.
+ */
+function unrollParticleSystemLoops(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    let nextId = freshLocalId(program);
+    const counts = new Map<IrLocal, number | undefined>();
+    const countOf = (local: IrLocal): number | undefined => {
+        if (counts.has(local)) return counts.get(local);
+        const init = !local.reassigned ? localInitializer(local) : undefined;
+        const count = init ? particleSetSystemCount(init, checker) : undefined;
+        counts.set(local, count);
+        return count;
+    };
+    const bodyJumpsOut = (statements: readonly IrStatement[]): boolean =>
+        statements.some((s) => {
+            if (
+                s.kind === "return" ||
+                s.kind === "break" ||
+                s.kind === "continue"
+            )
+                return true;
+            if (s.kind === "block") return bodyJumpsOut(s.body.statements);
+            if (s.kind === "if")
+                return (
+                    bodyJumpsOut(s.then.statements) ||
+                    (s.otherwise !== undefined &&
+                        bodyJumpsOut(s.otherwise.statements))
+                );
+            return false;
+        });
+    const collectDeclared = (
+        statements: readonly IrStatement[],
+        into: Set<IrLocal>,
+    ): void => {
+        for (const s of statements) {
+            if (s.kind === "declare") into.add(s.local);
+            else if (s.kind === "block")
+                collectDeclared(s.body.statements, into);
+            else if (s.kind === "if") {
+                collectDeclared(s.then.statements, into);
+                if (s.otherwise) collectDeclared(s.otherwise.statements, into);
+            } else if (s.kind === "loop" || s.kind === "for-of") {
+                if (s.kind === "for-of") into.add(s.local);
+                collectDeclared(s.body.statements, into);
+            }
+        }
+    };
+    let unrolled = false;
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "for-of" ||
+                statement.await ||
+                statement.local.reassigned ||
+                bodyJumpsOut(statement.body.statements)
+            )
+                return undefined;
+            const iterable = unview(statement.iterable);
+            if (iterable.kind !== "property" || iterable.name !== "systems")
+                return undefined;
+            const owner = unview(iterable.object);
+            if (owner.kind !== "local") return undefined;
+            const count = countOf(owner.local);
+            if (count === undefined || count > MAX_UNROLLED_ELEMENTS)
+                return undefined;
+            const declaredInside = new Set<IrLocal>();
+            collectDeclared(statement.body.statements, declaredInside);
+            const fresh: IrLocal[] = [];
+            const blocks: IrStatement[] = [];
+            for (let index = 0; index < count; index++) {
+                const iterLocal: IrLocal = {
+                    ...statement.local,
+                    id: nextId++,
+                    function: fn,
+                    captured: false,
+                };
+                fresh.push(iterLocal);
+                const init: IrStatement = {
+                    kind: "declare",
+                    local: iterLocal,
+                    initializer: {
+                        kind: "element",
+                        object: statement.iterable,
+                        index: {
+                            kind: "constant",
+                            value: index,
+                            type: checker.getNumberType(),
+                            node: statement.iterable.node,
+                        },
+                        optional: false,
+                        type: statement.local.type,
+                        node: statement.iterable.node,
+                    },
+                };
+                const moved = ownedStatements(
+                    statement.body.statements,
+                    fn,
+                    (local) => {
+                        if (local === statement.local) return iterLocal;
+                        if (!declaredInside.has(local)) return local;
+                        const own: IrLocal = {
+                            ...local,
+                            id: nextId++,
+                            function: fn,
+                            captured: false,
+                        };
+                        fresh.push(own);
+                        return own;
+                    },
+                );
+                if (!moved) return undefined;
+                blocks.push({
+                    kind: "block",
+                    body: { statements: [init, ...moved] },
+                });
+            }
+            fn.locals.push(...fresh);
+            unrolled = true;
+            return { kind: "block", body: { statements: blocks } };
+        });
+    return unrolled;
 }
 
 /**

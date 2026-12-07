@@ -1765,6 +1765,18 @@
       "upstreamPath": "lab/lite/src/lite/scene354.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene354.ts",
       "sha256": "8f7064647083f11d87c045739122cc7cbc74069c0bceca91e87828e9cc641021"
+    },
+    {
+      "id": "scene359",
+      "upstreamPath": "lab/lite/src/lite/scene359.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene359.ts",
+      "sha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0"
+    },
+    {
+      "id": "scene372",
+      "upstreamPath": "lab/lite/src/lite/scene372.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
+      "sha256": "136e0c4b9efea0865690fc25702203cec9dd5757a2e586a6054a4b23e43e5605"
     }
   ],
   "modules": [
@@ -2122,6 +2134,16 @@
       "upstreamPath": "lab/lite/src/shared/ssao-scene.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/ssao-scene.ts",
       "sha256": "ea088a515c649ef98111d5e33b2a4c669e25ad9506270542b90d45d217d92003"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene359-values-math-npe.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene359-values-math-npe.ts",
+      "sha256": "c7422151b848b9df729bc797f7177a332f6790aa642c00a4337e3c447b73c183"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene372-lifecycle-npe.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene372-lifecycle-npe.ts",
+      "sha256": "d2fddca3a910404dcca849e978b7d6aa5e32c8bf412b49aad3586b7b5abe84a2"
     }
   ],
   "staged": [
@@ -2291,11 +2313,6 @@
       "sha256": "ef2cef65f3821edf3ce53516d8594e6b0000902b0ab9b73658a3e9839b1f7e0c"
     },
     {
-      "upstreamPath": "lab/lite/src/lite/scene359.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene359.ts",
-      "sha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0"
-    },
-    {
       "upstreamPath": "lab/lite/src/lite/scene360.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene360.ts",
       "sha256": "7a1b084140451660ae47b50be27e82d49de2dd4f144579c27c1da77e1ea2df11"
@@ -2356,11 +2373,6 @@
       "sha256": "f3b982e99a1e1a06d099b9ef6660a54181e0766dd1b7c71516d3537971119002"
     },
     {
-      "upstreamPath": "lab/lite/src/lite/scene372.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",
-      "sha256": "136e0c4b9efea0865690fc25702203cec9dd5757a2e586a6054a4b23e43e5605"
-    },
-    {
       "upstreamPath": "lab/lite/src/shared/fog-noise-wgsl.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/fog-noise-wgsl.ts",
       "sha256": "129f88940ec053e96ec4d0aca4c31e39e666ad69687c6c9098ef21850b7fcddb"
@@ -2369,11 +2381,6 @@
       "upstreamPath": "lab/lite/src/shared/pine-forest-ground.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/pine-forest-ground.ts",
       "sha256": "a24f93033da1057cb61fa35de808adf9886036df9e5be4a6adc648e25c5cce3c"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene359-values-math-npe.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene359-values-math-npe.ts",
-      "sha256": "c7422151b848b9df729bc797f7177a332f6790aa642c00a4337e3c447b73c183"
     },
     {
       "upstreamPath": "lab/lite/src/shared/scene366-transparent-shadows.ts",
@@ -2454,11 +2461,6 @@
       "upstreamPath": "lab/lite/src/shared/scene371-unlit.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/scene371-unlit.ts",
       "sha256": "5167f39583d71ea8ebc6998830e6ecf301191d16178d4c763a16e66cbfa00b09"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene372-lifecycle-npe.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene372-lifecycle-npe.ts",
-      "sha256": "d2fddca3a910404dcca849e978b7d6aa5e32c8bf412b49aad3586b7b5abe84a2"
     },
     {
       "upstreamPath": "lab/lite/src/shared/sponza-arcade-preset.ts",

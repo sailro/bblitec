@@ -2149,6 +2149,22 @@
             "moduleSha256": "71ff8f1c8cbb9b14a79e2b1bf2f437a4262a73dc07d1fca0849b7778a9080065",
             "capturedAt": "2026-09-15T08:07:41.792Z",
             "referenceSearch": "?captureFrame=180"
+        },
+        {
+            "id": "scene359",
+            "sourceSha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0",
+            "reference": "reference/scene359/babylon-lite-golden.png",
+            "referenceSha256": "070f1d53349d3b42174bdcdbcba15ef3394b2e545d2c6315683547537a0f3414",
+            "moduleSha256": "4fb5d34cc145442bc2f1dd5d2daeae4d66098bb1e52ca79a3eb7604f5eb0562f",
+            "capturedAt": "2026-12-07T19:44:17.240Z"
+        },
+        {
+            "id": "scene372",
+            "sourceSha256": "136e0c4b9efea0865690fc25702203cec9dd5757a2e586a6054a4b23e43e5605",
+            "reference": "reference/scene372/babylon-lite-golden.png",
+            "referenceSha256": "e070ef0dfa70b7a03217bb7f59dbad445699f4fd25c4d5f05fdf02d73ae74516",
+            "moduleSha256": "e7cb2f8ce48606dad2a06249fff31dfdfb9713f46845077fed60498a5984845e",
+            "capturedAt": "2026-12-07T19:44:45.716Z"
         }
     ]
 }

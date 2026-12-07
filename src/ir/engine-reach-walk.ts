@@ -1194,6 +1194,17 @@ function walkPaths(
     });
 }
 
+function isGeneratedStatement(state: ReachState, inner: IrStatement): boolean {
+    if (inner.kind === "expression") return state.generated.has(inner.value);
+    if (inner.kind === "declare")
+        return state.generationLocals.has(inner.local);
+    if (inner.kind === "block")
+        return inner.body.statements.every((each) =>
+            isGeneratedStatement(state, each),
+        );
+    return false;
+}
+
 /**
  * A counted loop of generation steps, walked once per iteration
  * (`countedLoop`, `walkIterations`). Every statement of its body is
@@ -1209,9 +1220,8 @@ function unroll(state: ReachState, loop: IrStatement & { kind: "loop" }): void {
         );
     walkIterations(state, loop, counted);
     if (
-        !loop.body.statements.every(
-            (inner) =>
-                inner.kind === "expression" && state.generated.has(inner.value),
+        !loop.body.statements.every((inner) =>
+            isGeneratedStatement(state, inner),
         )
     )
         refuse(
