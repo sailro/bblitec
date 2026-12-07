@@ -177,6 +177,11 @@ export async function pinnedInstanceColorBit(): Promise<number> {
     return (await meshFeatureBits()).MSH_HAS_INSTANCE_COLOR;
 }
 
+/** The pin's own morph-targets mesh feature bit (`MSH_HAS_MORPH_TARGETS`). */
+export async function pinnedMorphTargetsBit(): Promise<number> {
+    return (await meshFeatureBits()).MSH_HAS_MORPH_TARGETS;
+}
+
 /**
  * Expands static mesh-feature words by runtime-attachable feature bits.
  *

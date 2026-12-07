@@ -18,6 +18,7 @@ import {
     PAGE_ENTRY_IMPORT_UNREACHED,
 } from "../compiler/page-loader.js";
 import { CACHE_MODES } from "../compiler/http.js";
+import { sharedUpstreamStore } from "../upstream-source.js";
 import { browserGeneratedString } from "../compiler/browser-generated-string.js";
 import {
     isImportMetaUrlSyntax,
@@ -9564,6 +9565,30 @@ function eraseBrowserHost(
     canvases: ReadonlySet<IrLocal>,
 ): ts.Node[] {
     if (canvases.size === 0) return [];
+    // Fold `<surface-canvas>.dataset.rightHanded` from the active build's
+    // coordinate-system condition (`sharedUpstreamStore().rightHanded()`).
+    const rightHandedDataset = sharedUpstreamStore().rightHanded()
+        ? "true"
+        : undefined;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                expression.name === "rightHanded" &&
+                expression.object.kind === "property" &&
+                expression.object.name === "dataset"
+            ) {
+                const target = unview(expression.object.object);
+                if (target.kind === "local" && canvases.has(target.local))
+                    return {
+                        kind: "constant",
+                        value: rightHandedDataset,
+                        node: expression.node,
+                        type: expression.type,
+                    };
+            }
+            return undefined;
+        });
     const expandoReads = globalExpandoReads(program);
     const datasetRead = readsCanvasDataset(program, canvases);
     const erased: ts.Node[] = [];

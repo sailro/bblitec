@@ -344,7 +344,7 @@ export function emitEngineCall(
     const finished = profiled(spelledCall(operation.spell(engine, spelled)));
     return {
         cpp: operation.held ? operation.held(finished) : finished,
-        ...engineCallResult(operation),
+        ...result,
     };
 }
 

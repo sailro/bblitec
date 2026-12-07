@@ -263,12 +263,15 @@ import {
     lightUniformsBlock,
     pinnedPbrVariantsHeader,
     type PbrMaterialStateRow,
+    type RuntimeGltfPbrProfile,
     pinnedSharedVariantDecls,
     lightKindsHeader,
     pinnedStandardVariantsHeader,
     sceneUniformsStruct,
     widestMeshUniformsFragment,
 } from "./pinned-pbr-variant-cpp.js";
+import { lowerExportGltf } from "./lowering/export-gltf.js";
+import { lowerGltfRuntimeLoader } from "./lowering/gltf-runtime-loader.js";
 import { composedMaterialCapabilities } from "./composed-material-capabilities.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import {
@@ -711,6 +714,8 @@ export interface UpstreamEmitOptions {
     scenePbrMaterialIndices?: readonly number[];
     /** The composed rows the program's PBR material writes select. */
     pbrMaterialStateRows?: readonly PbrMaterialStateRow[];
+    /** Composed PBR rows for runtime-loaded glTF materials (`loader:gltf-runtime`). */
+    runtimeGltfPbrProfiles?: readonly RuntimeGltfPbrProfile[];
     /** The mesh attribute bits per runtime mesh handle, creation-ordered. */
     renderableMeshFeatures?: readonly number[];
     meshProfiles?: MeshProfileTable;
@@ -2634,7 +2639,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         generated: { modulePath: string; symbolName: string }[],
         options: UpstreamEmitOptions,
     ): void {
-        if (this.reaches("upstream/src/gltf_loader.cpp")) {
+        if (this.reaches("upstream/src/gltf_glb_parser.cpp")) {
             const gltf = new GltfLowerer(context);
             this.writeSource(
                 "upstream/src/gltf_glb_parser.cpp",
@@ -2642,6 +2647,9 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                 generated,
                 "upstream/include/bblite/upstream/gltf_glb_parser.hpp",
             );
+        }
+        if (this.reaches("upstream/src/gltf_loader.cpp")) {
+            const gltf = new GltfLowerer(context);
             this.writeSource(
                 "upstream/src/gltf_loader.cpp",
                 gltf.lowerLoaderAdapter({
@@ -2801,6 +2809,20 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     modulePath: "src/loader-gltf/gltf-ext-emissive-strength.ts",
                     symbolName: "applyMaterial",
                 },
+            );
+        }
+        if (this.reaches("upstream/src/gltf_runtime_loader.cpp")) {
+            this.writeSource(
+                "upstream/src/gltf_runtime_loader.cpp",
+                lowerGltfRuntimeLoader(context),
+                generated,
+            );
+        }
+        if (this.reaches("upstream/src/export_gltf.cpp")) {
+            this.writeSource(
+                "upstream/src/export_gltf.cpp",
+                lowerExportGltf(context),
+                generated,
             );
         }
     }
@@ -4238,6 +4260,7 @@ ${wgsl}`,
                     reachedRectAreaLightings(features),
                     options.pbrMaterialStateRows,
                     sharedMeshUniformsFragment(options),
+                    options.runtimeGltfPbrProfiles,
                 ),
             );
         }

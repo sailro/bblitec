@@ -983,6 +983,13 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             held: "void",
         }),
     ],
+    [
+        "map",
+        (call, spelling) => ({
+            cpp: `bbl::ir::native_typed_map(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "value")}${call.arguments[1] ? `, ${spelling.convert(call.arguments[1], "value")}` : ""})`,
+            held: call.receiver!.held,
+        }),
+    ],
 ]);
 
 /**
@@ -3938,6 +3945,21 @@ function typedArrayRows(): [string, Speller][] {
                     );
                     return {
                         cpp: `bbl::ir::typed_copy_within(${receiver(call, spelling, "value")}, ${spelling.number(target!)}, ${start ? spelling.number(start) : "0.0"}, ${end ? parameter(spelling, end, "end") : infinity})`,
+                        held: "value",
+                    };
+                },
+            ],
+            [
+                `${name}.prototype.map`,
+                (call, spelling) => {
+                    const [callback, thisArg] = plainArguments(
+                        call,
+                        spelling,
+                        1,
+                        2,
+                    );
+                    return {
+                        cpp: `bbl::ir::typed_map(${receiver(call, spelling, "value")}, ${spelling.convert(callback!, "value")}${thisArg ? `, ${spelling.convert(thisArg, "value")}` : ""})`,
                         held: "value",
                     };
                 },

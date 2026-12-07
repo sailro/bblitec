@@ -600,6 +600,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "variant table",
         ],
     },
+    "export:gltf": {
+        provenance: "src/export-gltf/export-gltf.ts",
+        consumers: CMAKE,
+    },
     "loader:babylon": {
         provenance: "src/loader-babylon/load-babylon.ts",
         consumers: CMAKE,
@@ -608,6 +612,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance:
             "src/loader-gltf/load-gltf.ts + " +
             "src/loader-gltf/gltf-glb-parser.ts",
+        consumers: CMAKE,
+    },
+    "loader:gltf-runtime": {
+        provenance:
+            "src/loader-gltf/load-gltf.ts#loadGltf (runtime Blob/ArrayBuffer)",
         consumers: CMAKE,
     },
     "loader:gltf-variants": {

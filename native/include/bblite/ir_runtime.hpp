@@ -4171,6 +4171,22 @@ template <typename T> js::TypedArray<T> native_typed_fill(js::TypedArray<T> valu
     return values;
 }
 
+/** `values.map(callback, thisArg)` of a native typed array: a new typed array of the same element type. */
+template <typename T>
+[[nodiscard]] js::TypedArray<T> native_typed_map(const js::TypedArray<T>& values,
+                                                 const Value& callback,
+                                                 const Value& receiver = Value()) {
+    js::TypedArray<T> out(values.size());
+    const Value source = typed_value(values);
+    for (std::size_t index = 0; index < values.size(); ++index) {
+        const Value mapped = call(callback, receiver,
+                                  Array<Value>{Value(static_cast<double>(values.load(index))),
+                                               Value(static_cast<double>(index)), source});
+        js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
+    }
+    return out;
+}
+
 /** A native typed array's `values[index]` as a value: undefined out of range. */
 template <typename T>
 [[nodiscard]] std::optional<double> native_element_optional(const js::TypedArray<T>& values,
@@ -4466,6 +4482,26 @@ inline void typed_set(const Value& typed, const Value& source, double offset = 0
                                              js::typed_array_slice(values, begin, end));
         },
         typed_numbers(typed, "slice"));
+}
+
+/** `typed.map(callback, thisArg)`: a new typed array of the same class. */
+[[nodiscard]] inline Value typed_map(const Value& typed, const Value& callback,
+                                     const Value& receiver = Value()) {
+    const auto& reference = *typed.get_if<ObjectRef>();
+    return std::visit(
+        [&](const auto& values) {
+            using Element = typename std::decay_t<decltype(values)>::value_type;
+            js::TypedArray<Element> out(values.size());
+            for (std::size_t index = 0; index < values.size(); ++index) {
+                const Value mapped =
+                    call(callback, receiver,
+                         Array<Value>{Value(static_cast<double>(values.load(index))),
+                                      Value(static_cast<double>(index)), typed});
+                js::typed_array_write(out, static_cast<double>(index), to_number(mapped));
+            }
+            return detail::make_typed_object(*reference->shape->owner(), std::move(out));
+        },
+        typed_numbers(typed, "map"));
 }
 
 /** `typed.copyWithin(target, start, end)`: the typed array. */

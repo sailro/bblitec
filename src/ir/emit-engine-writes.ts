@@ -878,6 +878,12 @@ export function emitEngineWrite(
                 );
             return `${record}.${recordField.field} = ${recordField.precision === "float" ? `static_cast<float>(${number})` : number};`;
         }
+        if (recordField.value === "string") {
+            const text =
+                value.text?.() ??
+                refuse(node, `${name} expects a string value here.`);
+            return `${record}.${recordField.field} = ${text};`;
+        }
         const spelled =
             recordField.value === "color3"
                 ? spellArgument({ kind: "color3" }, value, name)

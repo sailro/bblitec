@@ -299,6 +299,12 @@ include Bullet/Havok solver differences ([contract](fidelity.md#physics-contract
 | 353 | <img src="images/scenes/scene353.png" alt="Scene 353 rendering" width="160"> | pixel‑perfect | pixel‑perfect | Bent Normals (Right-Handed) |
 | 354 | <img src="images/scenes/scene354.png" alt="Scene 354 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Mesh Opacity; Standard/PBR fades, OPAQUE/MASK policies, full shadows at zero, alpha-to-coverage |
 | 359 | <img src="images/scenes/scene359.png" alt="Scene 359 rendering" width="160"> | pixel‑perfect | pixel‑perfect | NPE Values and Math |
+| 360 | <img src="images/scenes/scene360.png" alt="Scene 360 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Shared Buffers |
+| 361 | <img src="images/scenes/scene361.png" alt="Scene 361 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Morph Targets |
+| 362 | <img src="images/scenes/scene362.png" alt="Scene 362 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Rotation Conversion |
+| 363 | <img src="images/scenes/scene363.png" alt="Scene 363 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export KHR_texture_transform |
+| 364 | <img src="images/scenes/scene364.png" alt="Scene 364 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Negative World Matrix |
+| 365 | <img src="images/scenes/scene365.png" alt="Scene 365 rendering" width="160"> | pixel‑perfect | pixel‑perfect | glTF Export Negative World Matrix (Right-Handed) |
 | 366 | <img src="images/scenes/scene366.png" alt="Scene 366 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | PBR Soft Transparent Shadows |
 | 367 | <img src="images/scenes/scene367.png" alt="Scene 367 rendering" width="160"> | 0.291/0.291 | 0.291/0.291 | SSAO + TAA; jittered geometry depth/normal, `enableSsaoTaa`, half-resolution pixelated canvas. UI residual; canvas-only: pixel-perfect on both backends. |
 | 368 | <img src="images/scenes/scene368.png" alt="Scene 368 rendering" width="160"> | 0.000/0.000 | 0.000/0.000 | Standard and Node Soft Transparent Shadows |

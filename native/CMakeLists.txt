@@ -259,7 +259,9 @@ if(
     OR "image:canvas-encode" IN_LIST BBLITE_RUNTIME_FEATURES
     OR "browser:image-bitmap" IN_LIST BBLITE_RUNTIME_FEATURES
     OR "environment:procedural-sky" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
     OR "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES
 )
     set(BBLITE_PAL_IMAGE_ACTIVE ON)
 endif()
@@ -871,7 +873,9 @@ if("audio:engine" IN_LIST BBLITE_RUNTIME_FEATURES)
 endif()
 
 if(
+    "export:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
     "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
+    "loader:gltf-runtime" IN_LIST BBLITE_RUNTIME_FEATURES OR
     "loader:babylon" IN_LIST BBLITE_RUNTIME_FEATURES OR
     "environment:env" IN_LIST BBLITE_RUNTIME_FEATURES OR
     "data:json" IN_LIST BBLITE_RUNTIME_FEATURES

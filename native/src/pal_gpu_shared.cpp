@@ -986,6 +986,38 @@ PinnedPbrMaterialRow pinned_pbr_material_row(const Engine& engine, MaterialHandl
             drawn.composed_pbr_row = row.index;
         return row;
     }
+    if (drawn.runtime_gltf_material) {
+        const bool has_base_color_factor = drawn.base_color_factor_written;
+        const bool has_uv_transform = drawn.has_uv_transform;
+        const bool has_normal = drawn.normal_texture.has_image();
+        const bool has_occlusion = drawn.has_occlusion_texture;
+        const bool has_emissive = drawn.emissive_texture.has_image();
+        const bool has_alpha_blend = upstream::pbr_material_blends(drawn);
+        const bool has_alpha_cutoff = drawn.has_alpha_cutoff;
+        const bool is_double_sided = drawn.double_sided;
+        const bool is_unlit = drawn.unlit;
+        const auto matched = std::find_if(
+            upstream::pbr_runtime_gltf_profiles.begin(), upstream::pbr_runtime_gltf_profiles.end(),
+            [&](const upstream::RuntimeGltfPbrProfile& profile) {
+                return profile.base_color_factor == has_base_color_factor &&
+                       profile.uv_transform == has_uv_transform &&
+                       profile.normal_texture == has_normal &&
+                       profile.occlusion_texture == has_occlusion &&
+                       profile.emissive_texture == has_emissive &&
+                       profile.alpha_blend == has_alpha_blend &&
+                       profile.alpha_cutoff == has_alpha_cutoff &&
+                       profile.double_sided == is_double_sided && profile.unlit == is_unlit;
+            });
+        if (matched == upstream::pbr_runtime_gltf_profiles.end()) {
+            row.refusal =
+                "runtime-loaded glTF PBR material requires a feature combination generation did "
+                "not compose";
+            return row;
+        }
+        row.index = matched->row;
+        drawn.composed_pbr_row = row.index;
+        return row;
+    }
     row.index = drawn.composition_source.value == invalid_handle ? material.value
                                                                  : drawn.composition_source.value;
     const auto profile = engine.materials[row.index].pbr_composition_profile;
@@ -1065,8 +1097,14 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
                             // publishes npos here and such a draw refuses.
                             : upstream::pbr_runtime_mesh_features;
     if (key.mesh_features == npos) {
-        key.refusal = "the scene's runtime meshes carry no single attribute set";
-        return key;
+        const bool runtime_attrs =
+            draw.item.mesh.value < engine.meshes.size() &&
+            handle_at(engine.meshes, draw.item.mesh).runtime_attribute_features;
+        if (!runtime_attrs) {
+            key.refusal = "the scene's runtime meshes carry no single attribute set";
+            return key;
+        }
+        key.mesh_features = 0;
     }
     // Scene-code pools attach after generation recorded the mesh's static
     // attribute word. Match the pin's _computeMeshFeatures result at draw
@@ -1081,9 +1119,14 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
                     geometry.has_tangents, geometry.has_vertex_colors, geometry.cpu_uv2s, false,
                     false);
                 key.mesh_features =
-                    (key.mesh_features & ~static_cast<std::size_t>(upstream::pinned_mesh_features(
-                                             true, true, true, false, false))) |
-                    static_cast<std::size_t>(attributes);
+                    (key.mesh_features &
+                     ~static_cast<std::size_t>(
+                         upstream::pinned_mesh_features(true, true, true, false, false) |
+                         upstream::pinned_msh_has_morph_targets)) |
+                    static_cast<std::size_t>(attributes) |
+                    (!geometry.morph_positions.empty()
+                         ? static_cast<std::size_t>(upstream::pinned_msh_has_morph_targets)
+                         : 0u);
             }
         }
         // `_computeMeshFeatures` writes MSH_VAT INSTEAD of

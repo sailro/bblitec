@@ -3350,6 +3350,73 @@ export function reachRenderOperation(
             );
             return undefined;
         }
+        case "cloneTexture2D": {
+            const base = args[0]?.kind === "texture" ? args[0] : undefined;
+            const transform = argument(call, 1);
+            const fields = transform ? objectFields(transform) : undefined;
+            if (!fields)
+                return refuse(
+                    call.node,
+                    "cloneTexture2D takes a transform object literal here.",
+                );
+            const fieldNames = [
+                "uScale",
+                "vScale",
+                "uOffset",
+                "vOffset",
+                "uAng",
+                "invertY",
+            ] as const;
+            for (const key of fields.keys()) {
+                if (!(fieldNames as readonly string[]).includes(key))
+                    return refuse(
+                        call.node,
+                        `cloneTexture2D's transform option '${key}' is not supported yet.`,
+                    );
+            }
+            const present = fieldNames.filter((key) => fields.has(key));
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, ...present),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const opt = (key: string): string => {
+                            const field = at(1).field?.(key);
+                            if (!field) return "std::nullopt";
+                            if (key === "invertY")
+                                return (
+                                    field.boolean?.() ??
+                                    refuse(
+                                        call.node,
+                                        "cloneTexture2D's invertY must be a boolean.",
+                                    )
+                                );
+                            return (
+                                field.number?.() ??
+                                refuse(
+                                    call.node,
+                                    `cloneTexture2D's ${key} must be a number.`,
+                                )
+                            );
+                        };
+                        return reached.spell(engine, [
+                            at(0).cpp,
+                            `${opt("uScale")}, ${opt("vScale")}, ${opt("uOffset")}, ${opt("vOffset")}, ${opt("uAng")}, ${opt("invertY")}`,
+                        ]);
+                    },
+                    base?.storage
+                        ? { textureStorage: base.storage }
+                        : undefined,
+                ),
+            );
+            return base
+                ? {
+                      kind: "texture",
+                      storage: base.storage,
+                  }
+                : undefined;
+        }
         case "loadTexture2D": {
             // An object URL's image is the bytes the URL holds, loaded
             // in the window application; its options' srgb the run may

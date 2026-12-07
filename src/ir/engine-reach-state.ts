@@ -2391,3 +2391,22 @@ export function recordEngineMsaaSamples(
         });
     }
 }
+
+/**
+ * Whether `loadGltf`'s second argument is a runtime binary source (`Blob`,
+ * `ArrayBuffer`, or typed array) rather than a URL string.
+ */
+export function isRuntimeGltfSource(
+    checker: ts.TypeChecker,
+    expression: IrExpression | undefined,
+): boolean {
+    if (!expression) return false;
+    const type = checker.getNonNullableType(expression.type);
+    const name = type.symbol?.getName();
+    return (
+        name === "Blob" ||
+        name === "ArrayBuffer" ||
+        name === "Uint8Array" ||
+        name === "ArrayBufferLike"
+    );
+}

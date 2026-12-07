@@ -841,6 +841,12 @@ export interface ScenePbrMaterialManifest {
     readonly hasOrmTexture: boolean;
     /** The pin's `normalTexture` presence, which `_computePbrMaterialFeatures` reads. */
     readonly hasNormalTexture?: true;
+    /** The pin's `occlusionTexture` presence (separate occlusion map). */
+    readonly hasOcclusionTexture?: true;
+    /** The pin's `emissiveTexture` presence. */
+    readonly hasEmissiveTexture?: true;
+    /** Stamped by `enableMaterialUvTransform(material)` (`_hasUvTx`). */
+    readonly hasUvTransform?: true;
     /** Uniform-only factors; absent when their values are runtime expressions. */
     readonly metallicFactor?: number;
     readonly roughnessFactor?: number;
@@ -2284,8 +2290,10 @@ export type Feature =
     // `processAreaLightTexture`: the processed emission images, the light's
     // `emissionTexture` and the textured area arms.
     | "light:rect-area-emission"
+    | "export:gltf"
     | "loader:babylon"
     | "loader:gltf"
+    | "loader:gltf-runtime"
     | "loader:gltf-variants"
     | "loader:gltf-cameras"
     | "loader:gltf-cpu-tangents"

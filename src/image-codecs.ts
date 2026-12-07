@@ -58,6 +58,12 @@ export function reachedImageCodecs(
         reached.add("png");
         reached.add("jpeg");
     }
+    if (
+        features.includes("export:gltf") ||
+        features.includes("loader:gltf-runtime")
+    ) {
+        reached.add("png");
+    }
     for (const asset of assets) {
         const materialized = resolve(outputPath, "assets", asset.output);
         // Only glTF and .babylon documents are read past their signature.

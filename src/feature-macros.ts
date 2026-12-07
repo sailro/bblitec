@@ -252,6 +252,8 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_GEOMETRY_VELOCITY",
         anyOf: ["renderer:geometry-velocity"],
     },
+    { macro: "BBLITE_EXPORT_GLTF", anyOf: ["export:gltf"] },
+    { macro: "BBLITE_LOADER_GLTF_RUNTIME", anyOf: ["loader:gltf-runtime"] },
 ];
 
 /** Where a macro's header is included from: `bblite/features/has_ui.hpp`. */

@@ -120,6 +120,7 @@ import {
     heldByGeneration,
     holdsScene,
     inWalk,
+    isRuntimeGltfSource,
     leavesEarly,
     LIST_READS,
     NATIVE_PARTICLE_STEPS,
@@ -2604,6 +2605,9 @@ function outOfOrderReach(
             options !== undefined &&
             objectField(options, "clearValue") === undefined) ||
         recordsNothingPerCall(operation) ||
+        // A runtime glTF load (from a Blob / ArrayBuffer) records no static asset per call.
+        (name === "loadGltf" &&
+            isRuntimeGltfSource(state.checker, argument(call, 1))) ||
         // A texture load the run selects among packaged files records
         // the same candidates at every call (`selectedUrls`).
         (name === "loadTexture2D" &&

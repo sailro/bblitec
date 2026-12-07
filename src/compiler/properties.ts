@@ -1860,6 +1860,17 @@ function buildPropertyRules(): readonly PropertyRule[] {
             optionalHandle: true,
         },
         {
+            owner: "mesh",
+            property: "morphTargets",
+            value: "morph-targets",
+            optionalHandle: true,
+            engineRead: {
+                cpp: (mesh, engine) =>
+                    `bbl::mesh_morph_targets(${engine}, ${mesh})`,
+                handle: "morph-targets",
+            },
+        },
+        {
             owner: "material",
             property: "_shadowCasterMaterial",
             value: "material",

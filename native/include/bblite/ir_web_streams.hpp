@@ -505,4 +505,32 @@ inline Value response_ok(const Value& self, Array<Value>) {
 }
 } // namespace detail
 
+/** Wraps raw bytes as a JS `Blob` (`exportSceneAsGlb`). */
+[[nodiscard]] inline Value make_blob_bytes(std::vector<std::uint8_t> bytes, std::string type) {
+    return detail::make_builtin(
+        blob_class, HostObject(js::Blob::from_bytes(std::move(bytes), std::move(type))));
+}
+
+/** Extracts raw GLB/glTF bytes from a JS `Blob`, `ArrayBuffer`, or typed array view. */
+[[nodiscard]] inline std::vector<std::uint8_t> gltf_source_bytes(const Value& source) {
+    if (const auto* host = detail::internal_of<HostObject>(source)) {
+        if (const auto* blob = host->get_if<js::Blob>())
+            return blob->bytes();
+    }
+    if (const auto* buffer = detail::internal_of<js::ArrayBuffer>(source))
+        return std::vector<std::uint8_t>(buffer->data(), buffer->data() + buffer->byte_length());
+    if (const auto* numbers = detail::typed_values(source)) {
+        std::vector<std::uint8_t> out;
+        std::visit(
+            [&](const auto& values) {
+                const js::ArrayBuffer buffer = values.buffer();
+                const auto* begin = buffer.data() + values.byte_offset();
+                out.assign(begin, begin + values.byte_length());
+            },
+            *numbers);
+        return out;
+    }
+    throw js::NamedError("TypeError", "loadGltf expects a Blob, ArrayBuffer, or typed array here.");
+}
+
 } // namespace bbl::ir

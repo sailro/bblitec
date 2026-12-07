@@ -286,11 +286,19 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
     },
     {
         source: "upstream/src/gltf_glb_parser.cpp",
-        features: ["loader:gltf"],
+        features: ["loader:gltf", "loader:gltf-runtime"],
     },
     {
         source: "upstream/src/gltf_loader.cpp",
         features: ["loader:gltf"],
+    },
+    {
+        source: "upstream/src/gltf_runtime_loader.cpp",
+        features: ["loader:gltf-runtime"],
+    },
+    {
+        source: "upstream/src/export_gltf.cpp",
+        features: ["export:gltf"],
     },
     {
         source: "upstream/src/babylon_loader.cpp",

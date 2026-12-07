@@ -1232,38 +1232,41 @@ const MORPH_TARGETS = {
         const elements =
             targets.elements?.() ??
             targets.fail("its targets are an array literal here.");
-        if (elements.length !== 1)
-            return targets.fail(
-                "a target list other than one target is not spelled yet.",
+        if (elements.length === 0)
+            return targets.fail("its targets list must not be empty.");
+        const rows = elements.map((target) => {
+            const names =
+                target.names ??
+                target.fail("a target is an object literal here.");
+            const other = names.find(
+                (name) => name !== "positions" && name !== "normals",
             );
-        const target = elements[0]!;
-        const names =
-            target.names ?? target.fail("a target is an object literal here.");
-        const other = names.find(
-            (name) => name !== "positions" && name !== "normals",
-        );
-        if (other !== undefined)
-            target.fail(
-                `a target's ${other} is not spelled: it holds positions and normals.`,
-            );
-        const stream = (name: string): string | undefined => {
-            const field = target.field?.(name);
-            return field && !field.isNull
-                ? (field.typedArray?.("f32", `createMorphTargets' ${name}`) ??
-                      field.fail(
-                          `a target's ${name} is a Float32Array held as a value here.`,
-                      ))
-                : undefined;
-        };
-        return `${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}`;
+            if (other !== undefined)
+                target.fail(
+                    `a target's ${other} is not spelled: it holds positions and normals.`,
+                );
+            const stream = (name: string): string | undefined => {
+                const field = target.field?.(name);
+                return field && !field.isNull
+                    ? (field.typedArray?.(
+                          "f32",
+                          `createMorphTargets' ${name}`,
+                      ) ??
+                          field.fail(
+                              `a target's ${name} is a Float32Array held as a value here.`,
+                          ))
+                    : undefined;
+            };
+            return `bbl::MorphTargetEntry{${stream("positions") ?? target.fail("a target has its positions.")}, ${stream("normals") ?? "std::vector<float>{}"}}`;
+        });
+        return `std::vector<bbl::MorphTargetEntry>{${rows.join(", ")}}`;
     },
     weight: (weights: SpelledField): string => {
-        if (weights.isNull) return "0.0f";
-        const first = (weights.elements?.() ??
-            weights.fail("its weights are an array literal or null here."))[0];
-        return first
-            ? `static_cast<float>(${spelledNumber(first, "a weight")})`
-            : "0.0f";
+        if (weights.isNull) return "std::vector<float>{}";
+        const elements =
+            weights.elements?.() ??
+            weights.fail("its weights are an array literal or null here.");
+        return `std::vector<float>{${elements.map((w) => `static_cast<float>(${spelledNumber(w, "a weight")})`).join(", ")}}`;
     },
     attach: (engine: string, mesh: string, morph: string): string =>
         `bbl::attach_morph_targets(${engine}, ${mesh}, ${morph});`,
@@ -9827,9 +9830,18 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
-    /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling). */
+    /** Binary glTF 2.0 scene export (`exportSceneAsGlb(scene)` -> `Blob`). */
+    exportSceneAsGlb: {
+        features: ["export:gltf", "platform:web-objects"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `bbl::ir::make_blob_bytes(bbl::export_scene_as_glb_bytes(${scene}), "model/gltf-binary")`,
+        synchronous: true,
+    },
+    /** A container load; one after `enableGltfCameras` takes the document's cameras (the engine reach's spelling), and a runtime Blob/ArrayBuffer uses `load_gltf_bytes`. */
     loadGltf: {
-        features: ["loader:gltf", "renderer:scene"],
+        features: ["renderer:scene"],
         parameters: [handle("engine"), { kind: "prepared" }],
         required: 2,
         spell: (_engine, [engine, path]) =>
@@ -12339,9 +12351,18 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    cloneTexture2D: {
+        features: [],
+        parameters: [handle("texture"), { kind: "prepared" }],
+        required: 2,
+        spell: (engine, [base, transform]) =>
+            `bbl::clone_texture_2d(${engine}, ${base}, ${transform})`,
+        result: "texture",
+        synchronous: true,
+    },
     /**
-     * One target's position deltas and optional normal deltas, over a
-     * vertex count, at its initial weight (`MORPH_TARGETS`); a mesh's
+     * One or more targets' position deltas and optional normal deltas, over a
+     * vertex count, at their initial weights (`MORPH_TARGETS`); a mesh's
      * `morphTargets` store attaches it.
      */
     createMorphTargets: {
@@ -12400,7 +12421,7 @@ export const ENGINE_OPERATIONS = operations({
         parameters: [
             handle("engine"),
             handle("morph-targets"),
-            { kind: "typed-array", element: "f32" },
+            { kind: "prepared" },
         ],
         required: 3,
         spell: (_engine, [engine, morph, weights]) =>

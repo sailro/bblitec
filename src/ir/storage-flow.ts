@@ -1249,7 +1249,9 @@ export function buildStorageFlow(
         }
         if (
             typed &&
-            (typed.method === "slice" || typed.method === "subarray")
+            (typed.method === "slice" ||
+                typed.method === "subarray" ||
+                typed.method === "map")
         ) {
             add(result, typedSite(at.node, typed.element));
             return;

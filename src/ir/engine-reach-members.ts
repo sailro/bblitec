@@ -676,7 +676,8 @@ function makesOtherTextures(state: ReachState): boolean {
             if (
                 result === "texture" &&
                 made !== "loadTexture2D" &&
-                made !== "loadKtx2Texture2D"
+                made !== "loadKtx2Texture2D" &&
+                made !== "cloneTexture2D"
             )
                 makes = true;
             if (
@@ -1165,7 +1166,7 @@ export function store(
         }
         if (materials.length === 0)
             refuse(node, "A mesh material the engine reach does not know.");
-    } else if (owner?.kind === "runtime-mesh")
+    } else if (owner?.kind === "runtime-mesh" && name !== "name")
         refuse(
             node,
             `A store to the property ${name} of a scene's mesh at run time is not reached yet.`,
@@ -3073,6 +3074,17 @@ export function containerOwners(
 
 /** What the reach knows of an element of what it reached, at a run-time index. */
 export function elementOf(owner: Reached | undefined): Reached | undefined {
+    if (owner?.kind === "tuple" && owner.values.length > 0) {
+        const first = owner.values[0];
+        if (
+            first?.kind === "texture" &&
+            owner.values.every(
+                (each) =>
+                    each?.kind === "texture" && each.storage === first.storage,
+            )
+        )
+            return { kind: "texture", storage: first.storage };
+    }
     return owner?.kind === "runtime-meshes"
         ? {
               kind: "runtime-mesh",

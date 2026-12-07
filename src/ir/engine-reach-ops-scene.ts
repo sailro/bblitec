@@ -200,6 +200,7 @@ import {
     argument,
     exclusiveArms,
     executedModule,
+    isRuntimeGltfSource,
     knownFieldsBut,
     makesOwnMeshes,
     pinnedEnumArgument,
@@ -1604,6 +1605,52 @@ export function operation(
             return { kind: "hierarchy-pool" };
         case "createMorphTargets":
             return { kind: "morph-targets" };
+        case "setMorphTargetWeights": {
+            const weights = argument(call, 2);
+            if (!weights)
+                return refuse(
+                    call.node,
+                    "setMorphTargetWeights takes its weights array.",
+                );
+            state.preparedCalls.set(
+                call,
+                preparedCall(preparedKey(name), (engine, operands) => {
+                    const at = spelledOperand(call, name, operands);
+                    const weightsOperand = at(2);
+                    let weightsCpp: string;
+                    if (weights.type.symbol?.getName() === "Float32Array") {
+                        weightsCpp =
+                            weightsOperand.typedArray?.("f32", name) ??
+                            refuse(
+                                weights.node,
+                                "setMorphTargetWeights's Float32Array is not held as a value here.",
+                            );
+                    } else if (weightsOperand.elements) {
+                        const elems = weightsOperand
+                            .elements()
+                            .map(
+                                (el) =>
+                                    `static_cast<float>(${el.number?.() ?? el.cpp})`,
+                            );
+                        weightsCpp = `std::vector<float>{${elems.join(", ")}}`;
+                    } else {
+                        const boxed =
+                            weightsOperand.boxed?.() ??
+                            refuse(
+                                weights.node,
+                                "setMorphTargetWeights's weights array is not held as a value here.",
+                            );
+                        weightsCpp = `bbl::ir::number_list(${boxed})`;
+                    }
+                    return reached.spell(engine, [
+                        at(0).cpp,
+                        at(1).asHandle?.("morph-targets") ?? at(1).cpp,
+                        weightsCpp,
+                    ]);
+                }),
+            );
+            return undefined;
+        }
         case "createSkeleton":
             return { kind: "scene-skeleton" };
         // The build arm its options' gates select (`navMeshBuildArm`):
@@ -1661,7 +1708,35 @@ export function operation(
                 refuse(call.node, GLTF_CPU_TANGENTS_ORDER_REFUSAL);
             state.generated.add(call);
             return undefined;
+        case "exportSceneAsGlb":
+            state.heldResults.set(call, "value");
+            return undefined;
         case "loadGltf": {
+            const sourceArg = argument(call, 1);
+            if (isRuntimeGltfSource(state.checker, sourceArg)) {
+                reachFeature(state, "loader:gltf-runtime", call.node);
+                reachFeature(state, "platform:web-objects", call.node);
+                reachFeature(state, "material:pbr", call.node);
+                reachFeature(state, "mesh:parenting", call.node);
+                reachFeature(state, "scene:node-transforms", call.node);
+                state.preparedCalls.set(
+                    call,
+                    preparedCall(
+                        preparedKey(name, "runtime-bytes"),
+                        (_engine, [engine, source]) =>
+                            `bbl::load_gltf_bytes(${engine?.cpp ?? ""}, bbl::ir::gltf_source_bytes(${
+                                source?.boxed?.() ??
+                                refuse(
+                                    sourceArg?.node ?? call.node,
+                                    "loadGltf's runtime source is not held as a value here.",
+                                )
+                            }))`,
+                        { features: ["loader:gltf-runtime"] },
+                    ),
+                );
+                return undefined;
+            }
+            reachFeature(state, "loader:gltf", call.node);
             const { value, url } = knownString(state, call, 1, name);
             const { asset, assetContainer } = readingAsset(call.node, () => {
                 // A document a producer built at generation, self-

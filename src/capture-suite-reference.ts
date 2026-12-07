@@ -684,9 +684,12 @@ export function createSuiteSceneServer(
         options.independentEngines !== undefined
             ? ""
             : `<script>${fixedAnimationFrameScript(options.fixedAnimationFrame)}</script>\n`;
-    let html = `<!doctype html><html><head><style>
+    const rightHandedAttribute = options.conditions?.includes("babylon-lite-rh")
+        ? ' data-right-handed="true"'
+        : "";
+    let html = `<!doctype html><html><head><meta name="referrer" content="no-referrer"><style>
 html,body,canvas{margin:0;width:${width}px;height:${height}px;overflow:hidden;display:block}
-</style></head><body><canvas id="${HOST_PRIMARY_CANVAS_ID}" width="${width}" height="${height}"></canvas>
+</style></head><body><canvas id="${HOST_PRIMARY_CANVAS_ID}" width="${width}" height="${height}"${rightHandedAttribute}></canvas>
 ${startScripts}${fixedFrameScript}<script type="module" src="${entryPath}"></script></body></html>`;
     if (options.hostPage) {
         const original = readFileSync(resolve(options.hostPage), "utf8");

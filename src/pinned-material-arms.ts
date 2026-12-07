@@ -1239,6 +1239,7 @@ interface ScenePbrSetters {
     setPbrSoftTransparentShadow: (material: Record<string, unknown>) => void;
     setPbrAlphaCutoff: PinnedLayerSetter<number>;
     setShadowOnly: PinnedLayerSetter<Record<string, unknown>>;
+    enableMaterialUvTransform: (material: PinnedMaterialInput) => boolean;
 }
 
 let scenePbrSettersPromise: Promise<ScenePbrSetters> | undefined;
@@ -1260,6 +1261,7 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             alphaCutoff,
             lightmap,
             shadowOnly,
+            uvTransform,
         ] = await Promise.all([
             importPinnedModule<Pick<ScenePbrSetters, "setPbrUnlit">>(
                 "material/pbr/set-unlit.js",
@@ -1306,6 +1308,9 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             importPinnedModule<Pick<ScenePbrSetters, "setShadowOnly">>(
                 "material/pbr/set-shadow-only.js",
             ),
+            importPinnedModule<
+                Pick<ScenePbrSetters, "enableMaterialUvTransform">
+            >("material/enable-material-uv-transform.js"),
         ]);
         return {
             setPbrUnlit: unlit.setPbrUnlit,
@@ -1323,6 +1328,7 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             setPbrAlphaCutoff: alphaCutoff.setPbrAlphaCutoff,
             setPbrLightmap: lightmap.setPbrLightmap,
             setShadowOnly: shadowOnly.setShadowOnly,
+            enableMaterialUvTransform: uvTransform.enableMaterialUvTransform,
         };
     })();
     return scenePbrSettersPromise;
@@ -1433,6 +1439,9 @@ export async function composeScenePbrVariants(
         }
         if (material.hasOrmTexture) input["ormTexture"] = {};
         if (material.hasNormalTexture) input["normalTexture"] = {};
+        if (material.hasOcclusionTexture) input["occlusionTexture"] = {};
+        if (material.hasEmissiveTexture) input["emissiveTexture"] = {};
+        if (material.hasUvTransform) setters.enableMaterialUvTransform(input);
         if (material.enableSpecularAA) input.enableSpecularAA = true;
         input.occlusionStrength = material.occlusionStrength ?? 1;
         if (reflectanceRegistered && material.metallicF0Factor !== undefined) {

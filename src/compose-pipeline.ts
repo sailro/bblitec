@@ -5,7 +5,10 @@ import type {
     ShadowGeneratorManifest,
 } from "./compiler/types.js";
 import { PbrMaterialStates } from "./pinned-pbr-material-states.js";
-import type { PbrMaterialStateRow } from "./pinned-pbr-variant-cpp.js";
+import type {
+    PbrMaterialStateRow,
+    RuntimeGltfPbrProfile,
+} from "./pinned-pbr-variant-cpp.js";
 import {
     mergePbrStateWrites,
     pbrEsmShadowView,
@@ -56,6 +59,7 @@ import {
     expandRuntimeMeshFeatureSets,
     pinnedVatMeshFeatures,
     pinnedInstanceColorBit,
+    pinnedMorphTargetsBit,
     pinnedSceneMeshFeatures,
     pinnedSceneMeshFeatureSets,
     pinnedReceiveShadowsBit,
@@ -221,6 +225,8 @@ interface ComposedScenePipeline {
     scenePbrMaterialIndices: number[];
     /** The rows the program's material writes select. */
     pbrMaterialStateRows: readonly PbrMaterialStateRow[];
+    /** Composed PBR rows for runtime-loaded glTF materials (`loader:gltf-runtime`). */
+    runtimeGltfPbrProfiles: readonly RuntimeGltfPbrProfile[];
     /**
      * Every composed PBR row: one per runtime material handle (the assets'
      * materials, the scene's creations of any family -- handles are
@@ -1082,8 +1088,172 @@ export async function composeScenePipeline({
                 .sort((left, right) => left - right),
         };
     });
-    const scenePbrMaterials = [...exactScenePbrMaterials, ...casterViews];
-    if (result.manifest.scenePbrMaterials.length > 0) {
+    const runtimeGltfPbrProfiles: RuntimeGltfPbrProfile[] = [];
+    const runtimeGltfPbrMaterials: ScenePbrMaterialManifest[] = [];
+    if (result.manifest.features.includes("loader:gltf-runtime")) {
+        const hasTexturedMaterial =
+            result.manifest.features.some(
+                (feature) =>
+                    feature.startsWith("texture:") ||
+                    feature.includes("-texture"),
+            ) ||
+            result.manifest.scenePbrMaterials.some(
+                (material) => material.hasBaseColorTexture,
+            );
+        const baseColorFactorValues = hasTexturedMaterial
+            ? [false, true]
+            : [false];
+        const uvTransformValues =
+            hasTexturedMaterial &&
+            result.manifest.features.includes("material:standard-uv-transform")
+                ? [false, true]
+                : [false];
+        const normalTextureValues =
+            result.manifest.scenePbrMaterials.some(
+                (material) => material.hasNormalTexture,
+            ) ||
+            result.manifest.features.includes("material:standard-bump-texture")
+                ? [false, true]
+                : [false];
+        const occlusionTextureValues = result.manifest.features.includes(
+            "material:standard-ambient-texture",
+        )
+            ? [false, true]
+            : [false];
+        const emissiveTextureValues = result.manifest.features.includes(
+            "material:standard-emissive-texture",
+        )
+            ? [false, true]
+            : [false];
+        const alphaBlendValues = result.manifest.scenePbrMaterials.some(
+            (material) => material.alphaBlend || material.alpha < 1,
+        )
+            ? [false, true]
+            : [false];
+        const alphaCutoffValues = result.manifest.scenePbrMaterials.some(
+            (material) => (material.alphaCutOff ?? 0) > 0,
+        )
+            ? [false, true]
+            : [false];
+        const doubleSidedValues = result.manifest.scenePbrMaterials.some(
+            (material) => material.doubleSided,
+        )
+            ? [false, true]
+            : [false];
+        const unlitValues = result.manifest.scenePbrMaterials.some(
+            (material) => material.unlit,
+        )
+            ? [false, true]
+            : [false];
+        const runtimeGltfBaseSets = [
+            ...new Set([
+                ...renderableMeshFeatures,
+                await proceduralRenderableFeatures(),
+            ]),
+        ];
+        const runtimeGltfMorphBits = result.manifest.features.includes(
+            "mesh:morph-targets",
+        )
+            ? [await pinnedMorphTargetsBit()]
+            : [];
+        const runtimeGltfMeshFeatureSets = expandRuntimeMeshFeatureSets(
+            runtimePbrAssetFeatureSets(
+                meshOpacity.decorate(
+                    runtimeGltfBaseSets,
+                    meshOpacity.reaches() ? undefined : [],
+                ),
+                runtimePbrMeshBits,
+                dynamicReceiverBits,
+            ),
+            runtimeGltfMorphBits,
+        ).sort((left, right) => left - right);
+        let nextRow = materialStates.rowCount;
+        for (const baseColorFactor of baseColorFactorValues)
+            for (const uvTransform of uvTransformValues)
+                for (const normalTexture of normalTextureValues)
+                    for (const occlusionTexture of occlusionTextureValues)
+                        for (const emissiveTexture of emissiveTextureValues)
+                            for (const alphaBlend of alphaBlendValues)
+                                for (const alphaCutoff of alphaCutoffValues)
+                                    for (const doubleSided of doubleSidedValues)
+                                        for (const unlit of unlitValues) {
+                                            const row = nextRow++;
+                                            runtimeGltfPbrProfiles.push({
+                                                baseColorFactor,
+                                                uvTransform,
+                                                normalTexture,
+                                                occlusionTexture,
+                                                emissiveTexture,
+                                                alphaBlend,
+                                                alphaCutoff,
+                                                doubleSided,
+                                                unlit,
+                                                row,
+                                            });
+                                            runtimeGltfPbrMaterials.push({
+                                                materialsBefore: row,
+                                                gltfAssetsBefore:
+                                                    gltfAssets.length,
+                                                hasBaseColorTexture: true,
+                                                hasOrmTexture: true,
+                                                enableSpecularAA: true,
+                                                occlusionStrength:
+                                                    occlusionTexture ? 1 : 0,
+                                                alpha: alphaBlend ? 0.5 : 1,
+                                                meshFeatureSets:
+                                                    runtimeGltfMeshFeatureSets,
+                                                ...(baseColorFactor
+                                                    ? {
+                                                          baseColorFactorRuntime:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(uvTransform
+                                                    ? {
+                                                          hasUvTransform:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(normalTexture
+                                                    ? {
+                                                          hasNormalTexture:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(occlusionTexture
+                                                    ? {
+                                                          hasOcclusionTexture:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(emissiveTexture
+                                                    ? {
+                                                          hasEmissiveTexture:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(alphaBlend
+                                                    ? {
+                                                          alphaBlend:
+                                                              true as const,
+                                                      }
+                                                    : {}),
+                                                ...(alphaCutoff
+                                                    ? { alphaCutOff: 0.5 }
+                                                    : {}),
+                                                doubleSided,
+                                                ...(unlit
+                                                    ? { unlit: true }
+                                                    : {}),
+                                            });
+                                        }
+    }
+    const scenePbrMaterials = [
+        ...exactScenePbrMaterials,
+        ...casterViews,
+        ...runtimeGltfPbrMaterials,
+    ];
+    if (scenePbrMaterials.length > 0) {
         composedVariants.push(
             ...(await composeScenePbrVariants(
                 scenePbrMaterials,
@@ -1447,7 +1617,9 @@ export async function composeScenePipeline({
         gltfAssets,
         scenePbrMaterialIndices,
         pbrMaterialStateRows: materialStates.stateRows,
-        pinnedMaterialCount: materialStates.rowCount,
+        runtimeGltfPbrProfiles,
+        pinnedMaterialCount:
+            materialStates.rowCount + runtimeGltfPbrProfiles.length,
         renderableMeshFeatures,
         meshProfiles:
             runtimeProfileRows.size > 0 || profiledGltfLoads

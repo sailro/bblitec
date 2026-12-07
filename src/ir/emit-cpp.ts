@@ -904,9 +904,23 @@ function webHeaders(
                 if (
                     expression.kind === "call" &&
                     expression.callee.kind === "intrinsic"
-                )
+                ) {
                     add(expression.callee.name);
-                else if (expression.kind === "new-intrinsic")
+                    const op = engineCallName(expression);
+                    if (op === "exportSceneAsGlb") {
+                        headers.add("ir_web_streams.hpp");
+                    } else if (op === "loadGltf") {
+                        const sourceType =
+                            expression.arguments[1]?.value.type.symbol?.getName();
+                        if (
+                            sourceType === "Blob" ||
+                            sourceType === "ArrayBuffer" ||
+                            sourceType === "Uint8Array" ||
+                            sourceType === "ArrayBufferLike"
+                        )
+                            headers.add("ir_web_streams.hpp");
+                    }
+                } else if (expression.kind === "new-intrinsic")
                     add(expression.name);
                 // A file input's selection (`fileInputSelection`).
                 else if (
@@ -2027,6 +2041,69 @@ class ProgramEmitter {
                               check?: (size: string) => string,
                           ) => {
                               const spelled = spelledValue();
+                              const record = structOf(spelled.held);
+                              if (
+                                  record !== undefined &&
+                                  this.nativeStruct(record).length === count
+                              ) {
+                                  const tuple = this.temporary();
+                                  bindings.push({
+                                      expression,
+                                      statements: [
+                                          this.evaluatedOnce(
+                                              this.heldType(spelled.held),
+                                              tuple,
+                                              spelled.cpp,
+                                              { isConst: true },
+                                          ),
+                                          ...(check
+                                              ? [
+                                                    check(
+                                                        `static_cast<std::size_t>(${count})`,
+                                                    ),
+                                                ]
+                                              : []),
+                                      ],
+                                  });
+                                  return Array.from(
+                                      { length: count },
+                                      (_, index) => {
+                                          const field = this.nativeField(
+                                              record,
+                                              String(index),
+                                              expression.node,
+                                          );
+                                          return this.convert(
+                                              `${tuple}->${field.cpp}`,
+                                              field.held,
+                                              "number",
+                                              expression.node,
+                                          );
+                                      },
+                                  );
+                              }
+                              if (elementsOf(spelled.held) === "number") {
+                                  const tuple = this.temporary();
+                                  bindings.push({
+                                      expression,
+                                      statements: [
+                                          this.evaluatedOnce(
+                                              this.heldType(spelled.held),
+                                              tuple,
+                                              spelled.cpp,
+                                              { isConst: true },
+                                          ),
+                                          ...(check
+                                              ? [check(`${tuple}.size()`)]
+                                              : []),
+                                      ],
+                                  });
+                                  return Array.from(
+                                      { length: count },
+                                      (_, index) =>
+                                          `(${tuple}.size() > ${index}u ? ${tuple}[${index}u] : std::numeric_limits<double>::quiet_NaN())`,
+                                  );
+                              }
                               if (spelled.held !== "value") return undefined;
                               const tuple = this.temporary();
                               bindings.push({
@@ -2520,17 +2597,55 @@ class ProgramEmitter {
         // bound beside the tuples read lane by lane.
         const spelledCall = (bindEffects: boolean) => {
             const bindings: EngineBinding[] = [];
-            const args = expression.arguments.map((argument) => {
-                if (argument.spread)
-                    refuseEngine(
-                        argument.value.node,
-                        "A spread argument of an engine operation is not spelled.",
-                    );
-                return this.engineOperand(
-                    argument.value,
-                    scope,
-                    bindings,
-                    bindEffects,
+            const args = expression.arguments.flatMap((argument) => {
+                if (!argument.spread) {
+                    return [
+                        this.engineOperand(
+                            argument.value,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        ),
+                    ];
+                }
+                const spreadType = argument.value.type;
+                if (
+                    (spreadType.flags & ts.TypeFlags.Object) !== 0 &&
+                    ((spreadType as ts.ObjectType).objectFlags &
+                        ts.ObjectFlags.Reference) !==
+                        0 &&
+                    ((spreadType as ts.TypeReference).target.objectFlags &
+                        ts.ObjectFlags.Tuple) !==
+                        0
+                ) {
+                    const elementFlags = (
+                        (spreadType as ts.TypeReference).target as ts.TupleType
+                    ).elementFlags;
+                    if (
+                        elementFlags.length > 0 &&
+                        elementFlags.every(
+                            (flag) => (flag & ts.ElementFlags.Required) !== 0,
+                        )
+                    ) {
+                        const tuple = this.engineOperand(
+                            argument.value,
+                            scope,
+                            bindings,
+                            bindEffects,
+                        );
+                        const lanes = tuple.lanes?.(elementFlags.length);
+                        if (lanes) {
+                            return lanes.map((lane) => ({
+                                cpp: lane,
+                                expression: argument.value,
+                                asNumber: () => lane,
+                            }));
+                        }
+                    }
+                }
+                refuseEngine(
+                    argument.value.node,
+                    "A spread argument of an engine operation is not spelled.",
                 );
             });
             const call = this.engine(node, scope).call(

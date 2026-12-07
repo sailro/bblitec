@@ -1443,6 +1443,10 @@ export function pinnedSharedVariantDecls(
         "src/material/mesh-features.ts",
         "MSH_HAS_SKELETON",
     );
+    const morphTargetsBit = context.pinnedNumber(
+        "src/material/mesh-features.ts",
+        "MSH_HAS_MORPH_TARGETS",
+    );
     return `// ${provenance}
 #pragma once
 
@@ -1471,6 +1475,8 @@ inline constexpr std::uint32_t pinned_msh_vat =
     ${vatBit}u;
 inline constexpr std::uint32_t pinned_msh_has_skeleton =
     ${skeletonBit}u;
+inline constexpr std::uint32_t pinned_msh_has_morph_targets =
+    ${morphTargetsBit}u;
 
 
 enum class PinnedBindingKind {
@@ -1583,6 +1589,19 @@ export function pbrMaterialBlendsCpp(context: LoweringContext): string {
 }`;
 }
 
+export interface RuntimeGltfPbrProfile {
+    readonly baseColorFactor: boolean;
+    readonly uvTransform: boolean;
+    readonly normalTexture: boolean;
+    readonly occlusionTexture: boolean;
+    readonly emissiveTexture: boolean;
+    readonly alphaBlend: boolean;
+    readonly alphaCutoff: boolean;
+    readonly doubleSided: boolean;
+    readonly unlit: boolean;
+    readonly row: number;
+}
+
 export function pinnedPbrVariantsHeader(
     context: LoweringContext,
     sceneUniformsWgsl: string,
@@ -1604,6 +1623,7 @@ export function pinnedPbrVariantsHeader(
     // The fragment declaring the shared mesh mirror
     // (`widestMeshUniformsFragment` over every composed family).
     meshFragmentWgsl: string = variants[0]!.fragmentWgsl,
+    runtimeGltfProfiles: readonly RuntimeGltfPbrProfile[] = [],
 ): CppModule {
     const cpp = new CppDefinitions();
     const blocks: string[] = [];
@@ -2261,6 +2281,21 @@ struct PbrMaterialStateRow {
     std::uint32_t row = 0;
 };
 ${cpp.table("PbrMaterialStateRow", "pbr_material_state_rows", materialStateRows.length, materialStateRows.map((state) => `    {${state.sourceRow}u, ${state.blend}, ${state.pluginSignature}u, ${state.baseColorFactorWritten}, ${state.bentNormalTexture ?? "std::nullopt"}, ${state.parallaxOcclusion ?? "std::nullopt"}, ${state.row}u},`).join("\n"))}
+
+/** Composed PBR rows for runtime-loaded glTF materials (\`loader:gltf-runtime\`). */
+struct RuntimeGltfPbrProfile {
+    bool base_color_factor = false;
+    bool uv_transform = false;
+    bool normal_texture = false;
+    bool occlusion_texture = false;
+    bool emissive_texture = false;
+    bool alpha_blend = false;
+    bool alpha_cutoff = false;
+    bool double_sided = false;
+    bool unlit = false;
+    std::uint32_t row = 0;
+};
+${cpp.table("RuntimeGltfPbrProfile", "pbr_runtime_gltf_profiles", runtimeGltfProfiles.length, runtimeGltfProfiles.map((profile) => `    {${profile.baseColorFactor}, ${profile.uvTransform}, ${profile.normalTexture}, ${profile.occlusionTexture}, ${profile.emissiveTexture}, ${profile.alphaBlend}, ${profile.alphaCutoff}, ${profile.doubleSided}, ${profile.unlit}, ${profile.row}u},`).join("\n"))}
 
 ${pbrMaterialBlendsCpp(context)}
 

@@ -3168,6 +3168,8 @@ struct TransformNodeRecord {
     AssetHandle import_owner{};
     /** Whether the program set this imported node's parent link (`set_scene_node_parent`). */
     bool import_linked = false;
+    /** Whether this node is the glTF loader's synthetic conversion root (`_gltfScaffolding === "root"`). */
+    bool gltf_scaffolding_root = false;
     /** Whether `reclaim_transform_nodes` reclaimed this record. */
     bool retired = false;
     std::string name;
@@ -3226,6 +3228,9 @@ struct ShadowBoundsCache;
  * live reader over an array scene code may still mutate.
  */
 using MeshBoundOverride = std::variant<std::monostate, Vec3, std::function<Vec3()>>;
+
+struct MorphTargetData;
+using MorphTargets = std::shared_ptr<MorphTargetData>;
 
 struct MeshRecord {
     mutable std::shared_ptr<upstream::ShadowBoundsCache> shadow_bounds_cache;
@@ -3394,6 +3399,7 @@ struct MeshRecord {
      * deformation picking keys its morph projection on the attachment.
      */
     bool scene_morph_targets = false;
+    MorphTargets morph_targets;
     bool has_vertex_alpha = false;
     /**
      * `mesh.vat`. Set by `attachVat`, which also drops the live skeleton --
@@ -3478,6 +3484,10 @@ struct MeshRecord {
     // PAL re-uploads only when the animation evaluator writes them.
     std::vector<float> morph_storage_weights;
     std::uint64_t morph_weights_version = 0;
+    /** Handedness sign the mesh's geometry was authored in (+1 native, -1 glTF-loaded). */
+    int authored_sign = 1;
+    /** Whether CPU vertex colors were retained across a glTF load (via device recovery). */
+    bool gltf_cpu_colors_retained = false;
 };
 
 /**
@@ -3758,6 +3768,8 @@ struct MaterialRecord {
     bool source_colors_registered = false;
     bool source_pbr_group_builder = false;
     std::uint32_t pbr_composition_profile = invalid_handle;
+    /** Whether this PBR material was loaded by the runtime GLB loader (`loader:gltf-runtime`). */
+    bool runtime_gltf_material = false;
     // Standard/shader singleton keys and per-node builder closure identities.
     std::uint64_t source_group_builder = 0;
     bool source_gamma_albedo = false;
@@ -8805,44 +8817,138 @@ MeshHandle create_sphere(Engine& engine, SphereOptions options);
 MeshData create_box_data(double width, double height, double depth);
 MeshData create_sphere_data(SphereOptions options);
 MeshData create_cylinder_data(CylinderOptions options);
+struct MorphTargetEntry {
+    std::vector<float> positions;
+    std::vector<float> normals;
+};
+void attach_morph_targets_data(Engine& engine, MeshHandle mesh,
+                               const std::vector<MorphTargetEntry>& targets, double vertex_count,
+                               const std::vector<float>& weights);
 void attach_morph_target(Engine& engine, MeshHandle mesh, const std::vector<float>& positions,
                          const std::vector<float>& normals, double vertex_count, float weight);
 void set_morph_target_weights(Engine& engine, MeshHandle mesh, const std::vector<float>& weights);
 
 /**
- * The pin's `MorphTargetData` (`createMorphTargets`) with one target: its
- * deltas, its weight and the meshes `mesh.morphTargets` attached it to,
- * which share its weights as the pin's meshes share its weights buffer.
+ * The pin's `MorphTargetData` (`createMorphTargets`): one or more targets,
+ * their weights and the meshes `mesh.morphTargets` attached it to, which share
+ * its weights as the pin's meshes share its weights buffer.
  */
 struct MorphTargetData {
-    std::vector<float> positions;
-    std::vector<float> normals;
+    std::vector<MorphTargetEntry> targets;
     double vertex_count = 0.0;
-    float weight = 0.0f;
+    std::vector<float> weights;
     std::vector<MeshHandle> meshes;
 };
-using MorphTargets = std::shared_ptr<MorphTargetData>;
+
+[[nodiscard]] inline MorphTargets create_morph_targets(std::vector<MorphTargetEntry> targets,
+                                                       double vertex_count,
+                                                       std::vector<float> weights) {
+    return std::make_shared<MorphTargetData>(
+        MorphTargetData{std::move(targets), vertex_count, std::move(weights), {}});
+}
 
 [[nodiscard]] inline MorphTargets create_morph_targets(std::vector<float> positions,
                                                        std::vector<float> normals,
                                                        double vertex_count, float weight) {
-    return std::make_shared<MorphTargetData>(
-        MorphTargetData{std::move(positions), std::move(normals), vertex_count, weight, {}});
+    return create_morph_targets(
+        std::vector<MorphTargetEntry>{{std::move(positions), std::move(normals)}}, vertex_count,
+        std::vector<float>{weight});
 }
 
-/** `mesh.morphTargets = morph`: the mesh deforms by the morph's deltas at its current weight. */
+/** `mesh.morphTargets = morph`: the mesh deforms by the morph's deltas at its current weights. */
 inline void attach_morph_targets(Engine& engine, MeshHandle mesh, const MorphTargets& morph) {
-    attach_morph_target(engine, mesh, morph->positions, morph->normals, morph->vertex_count,
-                        morph->weight);
+    attach_morph_targets_data(engine, mesh, morph->targets, morph->vertex_count, morph->weights);
+    handle_at(engine.meshes, mesh).morph_targets = morph;
     morph->meshes.push_back(mesh);
+}
+
+/** `mesh.morphTargets`: the attached MorphTargets (including glTF-loaded morphs), or nullptr. */
+[[nodiscard]] inline MorphTargets mesh_morph_targets(Engine& engine, MeshHandle mesh) {
+    auto& record = handle_at(engine.meshes, mesh);
+    if (record.morph_targets)
+        return record.morph_targets;
+    if (!record.morph_targets_attached && !record.scene_morph_targets)
+        return {};
+    auto created = std::make_shared<MorphTargetData>();
+    if (record.geometry < engine.geometries.size()) {
+        const auto& geometry = engine.geometries[record.geometry];
+        created->vertex_count = static_cast<double>(geometry.vertices.size());
+    }
+    created->weights = record.morph_storage_weights;
+    created->meshes.push_back(mesh);
+    record.morph_targets = created;
+    return created;
 }
 
 /** `setMorphTargetWeights(engine, morph, weights)`: a missing weight is 0, as the pin fills it. */
 inline void set_morph_target_weights(Engine& engine, const MorphTargets& morph,
                                      const std::vector<float>& weights) {
-    morph->weight = weights.empty() ? 0.0f : weights[0];
+    if (!morph)
+        return;
+    morph->weights = weights;
     for (const MeshHandle mesh : morph->meshes)
         set_morph_target_weights(engine, mesh, weights);
+}
+
+inline void set_morph_target_weights(Engine& engine, const MorphTargets& morph,
+                                     const js::F32Array& weights) {
+    std::vector<float> copied(weights.size());
+    for (std::size_t index = 0; index < weights.size(); ++index)
+        copied[index] = weights[index];
+    set_morph_target_weights(engine, morph, copied);
+}
+
+inline void set_morph_target_weights(Engine& engine, const MorphTargets& morph,
+                                     const js::Array<double>& weights) {
+    std::vector<float> copied(weights.size());
+    for (std::size_t index = 0; index < weights.size(); ++index)
+        copied[index] = static_cast<float>(weights[index]);
+    set_morph_target_weights(engine, morph, copied);
+}
+
+[[nodiscard]] inline StoredTexture
+clone_texture_2d(Engine& engine, StoredTexture base, std::optional<double> u_scale,
+                 std::optional<double> v_scale, std::optional<double> u_offset,
+                 std::optional<double> v_offset, std::optional<double> u_ang,
+                 std::optional<bool> invert_y) {
+    const auto apply = [&](TextureUvTransform& tx) {
+        if (u_scale)
+            tx.u_scale = *u_scale;
+        if (v_scale)
+            tx.v_scale = *v_scale;
+        if (u_offset)
+            tx.u_offset = *u_offset;
+        if (v_offset)
+            tx.v_offset = *v_offset;
+        if (u_ang)
+            tx.u_ang = *u_ang;
+    };
+    std::visit(
+        [&](auto& stored) {
+            using T = std::decay_t<decltype(stored)>;
+            if constexpr (std::is_same_v<T, FileTexture>) {
+                apply(stored.data.uv_transform);
+                if (invert_y)
+                    stored.data.uv_invert_y = *invert_y;
+                stored.identity = engine.next_file_texture_identity++;
+            } else if constexpr (std::is_same_v<T, PixelsTexture>) {
+                apply(stored.uv_transform);
+                if (invert_y)
+                    stored.uv_invert_y = *invert_y;
+                stored.identity = engine.next_pixels_texture_identity++;
+            } else if constexpr (std::is_same_v<T, SolidTexture>) {
+                apply(stored.uv_transform);
+                if (invert_y)
+                    stored.uv_invert_y = *invert_y;
+                stored.identity = engine.next_file_texture_identity++;
+            } else if constexpr (std::is_same_v<T, RenderTexture>) {
+                apply(stored.uv_transform);
+                if (invert_y)
+                    stored.uv_invert_y = *invert_y;
+            }
+        },
+        base);
+    return base;
 }
 
 MeshHandle create_torus(Engine& engine, TorusOptions options);
@@ -9123,6 +9229,8 @@ AssetHandle load_gltf(Engine& engine, GltfSource& file);
 AssetHandle load_gltf(Engine& engine, GltfSource& file, bool load_cameras);
 AssetHandle load_gltf(Engine& engine, const std::string& path);
 AssetHandle load_gltf(Engine& engine, const std::string& path, bool load_cameras);
+AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes);
+std::vector<std::uint8_t> export_scene_as_glb_bytes(Scene& scene);
 // The opt-in bone-control surface (`src/skeleton/bone-control.ts`), defined
 // by a generated glTF loader compiled with it. `getBoneByName` answers from
 // the skeleton's own name map -- the first joint carrying the name, in joint
