@@ -33,7 +33,10 @@ New-Item -ItemType Directory -Path $workspacePath, $output -Force |
 # The Windows D3D12 variant applies no maintained Dawn patch: the empty series.
 Sync-PatchedCheckout $source $pin.repository $pin.commit "Dawn" dawn @() $CMake | Out-Null
 
+$generatorArguments = @(Use-WindowsNinjaToolchain -BuildDirectory $build -Toolchain Msvc)
+
 & $CMake -S $source -B $build `
+    @generatorArguments `
     -DCMAKE_BUILD_TYPE=MinSizeRel `
     "-DCMAKE_INSTALL_PREFIX=$output" `
     '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>' `

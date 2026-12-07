@@ -1,6 +1,7 @@
 #pragma once
 #include "pal_gpu_frame.hpp"
 #include "pal_gpu_ui.hpp"
+#include "pal_gpu_ui_filter.hpp"
 #include "pal_ui_filter.hpp"
 #include "pal_dawn_ui_backdrop.hpp"
 #include "pal_dawn_shared.hpp"
@@ -72,28 +73,17 @@ struct UiFilterDawnResources {
     std::vector<Layer> layers;
     std::vector<Workspace> workspaces;
     UiTargetProfile profile{"dawn"};
-    void begin_frame() {
-        for (auto& layer : layers)
-            layer.used = false;
-    }
-    void reset_layer(std::uint32_t id) {
-        if (id > 0 && id <= layers.size())
-            layers[id - 1].used = false;
-    }
+    void begin_frame() { begin_ui_filter_frame(layers); }
+    void reset_layer(std::uint32_t id) { reset_ui_filter_layer(layers, id); }
     void finish_frame(std::size_t count) {
-        for (auto& layer : layers)
-            if (!layer.used)
-                layer.release();
-        for (std::size_t i = count; i < workspaces.size(); ++i)
-            workspaces[i].release();
-        if (workspaces.size() > count)
-            workspaces.resize(count);
+        finish_ui_filter_frame(
+            layers, workspaces, count, [](Layer& layer) { layer.release(); },
+            [](Workspace& workspace) { workspace.release(); });
     }
     void release() {
-        for (auto& layer : layers)
-            layer.release();
-        for (auto& workspace : workspaces)
-            workspace.release();
+        release_ui_filter_pools(
+            layers, workspaces, [](Layer& layer) { layer.release(); },
+            [](Workspace& workspace) { workspace.release(); });
         if (pipeline)
             wgpuRenderPipelineRelease(pipeline);
         if (texture_layout)
@@ -129,31 +119,24 @@ struct UiFilterDawnResources {
                          const UiRenderFrame& frame, std::uint32_t id) {
         if (id == 0)
             return root;
-        if (id > frame.layer_count)
-            throw std::runtime_error("Invalid retained UI layer.");
-        if (layers.size() < id)
-            layers.resize(id);
-        auto& layer = layers[id - 1];
-        const auto rect = ui_layer_target(frame, id).rect;
-        const auto width = static_cast<std::uint32_t>(rect.width);
-        const auto height = static_cast<std::uint32_t>(rect.height);
-        if (!layer.texture.value.texture || layer.texture.width != width ||
-            layer.texture.height != height)
-            profile.allocated("filter-layer", width, height, 1, 4);
-        layer.texture.ensure(device, layout, sampler, width, height, format);
-        if (!layer.used) {
-            WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-            attachment.view = layer.texture.value.view;
-            attachment.loadOp = WGPULoadOp_Clear;
-            attachment.storeOp = WGPUStoreOp_Store;
-            WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-            descriptor.colorAttachmentCount = 1;
-            descriptor.colorAttachments = &attachment;
-            DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
-            wgpuRenderPassEncoderEnd(pass);
-            pass.reset();
-            layer.used = true;
-        }
+        auto& layer = resolve_ui_filter_layer(
+            layers, profile, frame, id, 4u,
+            [](const Layer& candidate) { return candidate.texture.value.texture != nullptr; },
+            [&](Layer& candidate, std::uint32_t width, std::uint32_t height) {
+                candidate.texture.ensure(device, layout, sampler, width, height, format);
+            },
+            [&](Layer& candidate) {
+                WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+                attachment.view = candidate.texture.value.view;
+                attachment.loadOp = WGPULoadOp_Clear;
+                attachment.storeOp = WGPUStoreOp_Store;
+                WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+                descriptor.colorAttachmentCount = 1;
+                descriptor.colorAttachments = &attachment;
+                DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
+                wgpuRenderPassEncoderEnd(pass);
+                pass.reset();
+            });
         return layer.texture.value;
     }
 
@@ -194,123 +177,129 @@ inline void render_ui_composite_dawn(WGPUDevice device, WGPUQueue queue, WGPUCom
                                      WGPURenderPipeline composite_pipeline,
                                      UiFilterDawnResources& resources, const UiRenderFrame& frame,
                                      std::size_t index) {
-    const auto& composite = frame.composites[index];
-    if (!composite.index_count)
-        return;
-    const auto source = resources.target(device, encoder, root, format, ui_texture_layout, sampler,
-                                         frame, composite.source);
-    const auto destination = resources.target(device, encoder, root, format, ui_texture_layout,
-                                              sampler, frame, composite.destination);
-    if (resources.workspaces.size() <= index)
-        resources.workspaces.resize(index + 1);
-    auto& workspace = resources.workspaces[index];
-    auto& textures = workspace.textures;
-    textures.begin();
-    textures.get(UiFilterSurface::Snapshot)
-        .ensure(device, ui_texture_layout, sampler, composite.width, composite.height, format);
-    WGPUTexelCopyTextureInfo from{};
-    from.texture = source.texture;
-    from.aspect = WGPUTextureAspect_All;
-    const auto source_rect = ui_layer_target(frame, composite.source).rect;
-    from.origin = {static_cast<std::uint32_t>(composite.left - source_rect.x),
-                   static_cast<std::uint32_t>(composite.top - source_rect.y), 0};
-    WGPUTexelCopyTextureInfo to{};
-    to.texture = textures.get(UiFilterSurface::Snapshot).value.texture;
-    to.aspect = WGPUTextureAspect_All;
-    const WGPUExtent3D extent{composite.width, composite.height, 1};
-    wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
-    const auto plan = ui_filter_plan(composite);
-    if (!plan.draws.empty())
-        resources.ensure_pipeline(device);
-    for (std::size_t i = plan.draws.size(); i < workspace.passes.size(); ++i)
-        workspace.passes[i].release();
-    workspace.passes.resize(plan.draws.size());
-    for (std::size_t i = 0; i < plan.draws.size(); ++i) {
-        const auto& draw = plan.draws[i];
-        auto& output = textures.output(draw);
-        output.ensure(device, ui_texture_layout, sampler, draw.width, draw.height,
-                      WGPUTextureFormat_RGBA16Float);
-        auto& resources_pass = workspace.passes[i];
-        if (!resources_pass.buffer) {
-            WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
-            descriptor.size = sizeof(draw.uniforms);
-            descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-            resources_pass.buffer = require_dawn_resource(
-                wgpuDeviceCreateBuffer(device, &descriptor), "UI filter uniforms");
-            WGPUBindGroupEntry uniform_entry = WGPU_BIND_GROUP_ENTRY_INIT;
-            uniform_entry.binding = 0;
-            uniform_entry.buffer = resources_pass.buffer;
-            uniform_entry.size = sizeof(draw.uniforms);
-            WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-            group.layout = resources.uniform_layout;
-            group.entryCount = 1;
-            group.entries = &uniform_entry;
-            resources_pass.uniform_group = require_dawn_resource(
-                wgpuDeviceCreateBindGroup(device, &group), "UI filter uniform group");
-        }
-        DawnGpuDevice{queue}.write_buffer(resources_pass.buffer, 0, &draw.uniforms,
-                                          sizeof(draw.uniforms));
-        const auto source_view = textures.get(draw.input).value.view;
-        const auto shadow_view = textures.get(draw.secondary).value.view;
-        if (!resources_pass.texture_group || resources_pass.source != source_view ||
-            resources_pass.shadow != shadow_view || resources_pass.sampler != sampler) {
-            if (resources_pass.texture_group)
-                wgpuBindGroupRelease(resources_pass.texture_group);
-            std::array<WGPUBindGroupEntry, 4> entries{};
-            for (std::uint32_t binding = 0; binding < entries.size(); ++binding) {
-                entries[binding] = WGPU_BIND_GROUP_ENTRY_INIT;
-                entries[binding].binding = binding;
+    execute_ui_filter_composite(
+        resources.workspaces, frame, index,
+        [&](std::uint32_t layer_id) {
+            return resources.target(device, encoder, root, format, ui_texture_layout, sampler,
+                                    frame, layer_id);
+        },
+        [](UiFilterDawnResources::Workspace& workspace) -> auto& { return workspace.textures; },
+        [&](UiDawnTexture source, UiFilterTargets<UiFilterDawnResources::Texture>& textures,
+            const auto& composite, UiFilterCopyOrigin origin) {
+            textures.get(UiFilterSurface::Snapshot)
+                .ensure(device, ui_texture_layout, sampler, composite.width, composite.height,
+                        format);
+            WGPUTexelCopyTextureInfo from{};
+            from.texture = source.texture;
+            from.aspect = WGPUTextureAspect_All;
+            from.origin = {origin.x, origin.y, 0};
+            WGPUTexelCopyTextureInfo to{};
+            to.texture = textures.get(UiFilterSurface::Snapshot).value.texture;
+            to.aspect = WGPUTextureAspect_All;
+            const WGPUExtent3D extent{composite.width, composite.height, 1};
+            wgpuCommandEncoderCopyTextureToTexture(encoder, &from, &to, &extent);
+        },
+        [&] { resources.ensure_pipeline(device); },
+        [&](UiFilterDawnResources::Workspace& workspace,
+            UiFilterTargets<UiFilterDawnResources::Texture>& textures, const auto& plan) {
+            for (std::size_t i = plan.draws.size(); i < workspace.passes.size(); ++i)
+                workspace.passes[i].release();
+            workspace.passes.resize(plan.draws.size());
+            for (std::size_t i = 0; i < plan.draws.size(); ++i) {
+                const auto& draw = plan.draws[i];
+                auto& output = textures.output(draw);
+                output.ensure(device, ui_texture_layout, sampler, draw.width, draw.height,
+                              WGPUTextureFormat_RGBA16Float);
+                auto& resources_pass = workspace.passes[i];
+                if (!resources_pass.buffer) {
+                    WGPUBufferDescriptor descriptor = WGPU_BUFFER_DESCRIPTOR_INIT;
+                    descriptor.size = sizeof(draw.uniforms);
+                    descriptor.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+                    resources_pass.buffer = require_dawn_resource(
+                        wgpuDeviceCreateBuffer(device, &descriptor), "UI filter uniforms");
+                    WGPUBindGroupEntry uniform_entry = WGPU_BIND_GROUP_ENTRY_INIT;
+                    uniform_entry.binding = 0;
+                    uniform_entry.buffer = resources_pass.buffer;
+                    uniform_entry.size = sizeof(draw.uniforms);
+                    WGPUBindGroupDescriptor group = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                    group.layout = resources.uniform_layout;
+                    group.entryCount = 1;
+                    group.entries = &uniform_entry;
+                    resources_pass.uniform_group = require_dawn_resource(
+                        wgpuDeviceCreateBindGroup(device, &group), "UI filter uniform group");
+                }
+                DawnGpuDevice{queue}.write_buffer(resources_pass.buffer, 0, &draw.uniforms,
+                                                  sizeof(draw.uniforms));
+                const auto source_view = textures.get(draw.input).value.view;
+                const auto shadow_view = textures.get(draw.secondary).value.view;
+                if (!resources_pass.texture_group || resources_pass.source != source_view ||
+                    resources_pass.shadow != shadow_view || resources_pass.sampler != sampler) {
+                    if (resources_pass.texture_group)
+                        wgpuBindGroupRelease(resources_pass.texture_group);
+                    std::array<WGPUBindGroupEntry, 4> entries{};
+                    for (std::uint32_t binding = 0; binding < entries.size(); ++binding) {
+                        entries[binding] = WGPU_BIND_GROUP_ENTRY_INIT;
+                        entries[binding].binding = binding;
+                    }
+                    entries[0].textureView = source_view;
+                    entries[1].sampler = sampler;
+                    entries[2].textureView = shadow_view;
+                    entries[3].sampler = sampler;
+                    WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+                    descriptor.layout = resources.texture_layout;
+                    descriptor.entryCount = entries.size();
+                    descriptor.entries = entries.data();
+                    resources_pass.texture_group = require_dawn_resource(
+                        wgpuDeviceCreateBindGroup(device, &descriptor), "UI filter texture group");
+                    resources_pass.source = source_view;
+                    resources_pass.shadow = shadow_view;
+                    resources_pass.sampler = sampler;
+                }
+                WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+                attachment.view = output.value.view;
+                attachment.loadOp = WGPULoadOp_Clear;
+                attachment.storeOp = WGPUStoreOp_Store;
+                WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+                pass_descriptor.colorAttachmentCount = 1;
+                pass_descriptor.colorAttachments = &attachment;
+                DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
+                wgpuRenderPassEncoderSetPipeline(pass, resources.pipeline);
+                wgpuRenderPassEncoderSetBindGroup(pass, 2, resources_pass.texture_group, 0,
+                                                  nullptr);
+                wgpuRenderPassEncoderSetBindGroup(pass, 3, resources_pass.uniform_group, 0,
+                                                  nullptr);
+                wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+                wgpuRenderPassEncoderEnd(pass);
+                pass.reset();
             }
-            entries[0].textureView = source_view;
-            entries[1].sampler = sampler;
-            entries[2].textureView = shadow_view;
-            entries[3].sampler = sampler;
-            WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-            descriptor.layout = resources.texture_layout;
-            descriptor.entryCount = entries.size();
-            descriptor.entries = entries.data();
-            resources_pass.texture_group = require_dawn_resource(
-                wgpuDeviceCreateBindGroup(device, &descriptor), "UI filter texture group");
-            resources_pass.source = source_view;
-            resources_pass.shadow = shadow_view;
-            resources_pass.sampler = sampler;
-        }
-        WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-        attachment.view = output.value.view;
-        attachment.loadOp = WGPULoadOp_Clear;
-        attachment.storeOp = WGPUStoreOp_Store;
-        WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-        pass_descriptor.colorAttachmentCount = 1;
-        pass_descriptor.colorAttachments = &attachment;
-        DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
-        wgpuRenderPassEncoderSetPipeline(pass, resources.pipeline);
-        wgpuRenderPassEncoderSetBindGroup(pass, 2, resources_pass.texture_group, 0, nullptr);
-        wgpuRenderPassEncoderSetBindGroup(pass, 3, resources_pass.uniform_group, 0, nullptr);
-        wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
-        wgpuRenderPassEncoderEnd(pass);
-        pass.reset();
-    }
-    WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    attachment.view = destination.view;
-    attachment.loadOp = WGPULoadOp_Load;
-    attachment.storeOp = WGPUStoreOp_Store;
-    WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    descriptor.colorAttachmentCount = 1;
-    descriptor.colorAttachments = &attachment;
-    DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
-    wgpuRenderPassEncoderSetPipeline(pass, composite_pipeline);
-    wgpuRenderPassEncoderSetBindGroup(pass, 0,
-                                      resources.screen_for(device, queue, screen_layout,
-                                                           screen_group, frame,
-                                                           composite.destination),
-                                      0, nullptr);
-    wgpuRenderPassEncoderSetBindGroup(pass, 1, textures.get(plan.result).value.group, 0, nullptr);
-    wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices, 0, WGPU_WHOLE_SIZE);
-    wgpuRenderPassEncoderSetIndexBuffer(pass, indices, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-    wgpuRenderPassEncoderDrawIndexed(pass, composite.index_count, 1, composite.first_index, 0, 0);
-    wgpuRenderPassEncoderEnd(pass);
-    pass.reset();
-    textures.finish([](auto& target) { target.release(); });
+        },
+        [&](UiDawnTexture destination, UiFilterTargets<UiFilterDawnResources::Texture>& textures,
+            const auto& composite, const auto& plan) {
+            WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+            attachment.view = destination.view;
+            attachment.loadOp = WGPULoadOp_Load;
+            attachment.storeOp = WGPUStoreOp_Store;
+            WGPURenderPassDescriptor descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+            descriptor.colorAttachmentCount = 1;
+            descriptor.colorAttachments = &attachment;
+            DawnRenderPass pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
+            wgpuRenderPassEncoderSetPipeline(pass, composite_pipeline);
+            wgpuRenderPassEncoderSetBindGroup(pass, 0,
+                                              resources.screen_for(device, queue, screen_layout,
+                                                                   screen_group, frame,
+                                                                   composite.destination),
+                                              0, nullptr);
+            wgpuRenderPassEncoderSetBindGroup(pass, 1, textures.get(plan.result).value.group, 0,
+                                              nullptr);
+            wgpuRenderPassEncoderSetVertexBuffer(pass, 0, vertices, 0, WGPU_WHOLE_SIZE);
+            wgpuRenderPassEncoderSetIndexBuffer(pass, indices, WGPUIndexFormat_Uint32, 0,
+                                                WGPU_WHOLE_SIZE);
+            wgpuRenderPassEncoderDrawIndexed(pass, composite.index_count, 1, composite.first_index,
+                                             0, 0);
+            wgpuRenderPassEncoderEnd(pass);
+            pass.reset();
+        },
+        [](auto& target) { target.release(); });
 }
 
 } // namespace bbl::pal

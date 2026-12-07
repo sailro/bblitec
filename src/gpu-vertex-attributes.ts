@@ -1,8 +1,8 @@
 /**
  * The native vertex's attributes (`GpuVertex`), by the pin's attribute name:
  * the location both render backends bind each from and its WGSL type. The
- * skinning lanes (`joints`, `weights`) are the deformation stage's; joint
- * indices ride a float lane.
+ * skinning lanes (`joints`, `weights`, `joints1`, `weights1`) are carried when
+ * GPU deformation is enabled; joint indices ride integer `vec4<u32>` lanes.
  */
 export const GPU_VERTEX_ATTRIBUTES = {
     position: { location: 0, type: "vec3<f32>" },
@@ -11,12 +11,17 @@ export const GPU_VERTEX_ATTRIBUTES = {
     uv: { location: 3, type: "vec2<f32>" },
     uv2: { location: 5, type: "vec2<f32>" },
     color: { location: 6, type: "vec4<f32>" },
-    joints: { location: 8, type: "vec4<f32>" },
+    joints: { location: 8, type: "vec4<u32>" },
     weights: { location: 9, type: "vec4<f32>" },
+    joints1: { location: 10, type: "vec4<u32>" },
+    weights1: { location: 11, type: "vec4<f32>" },
 } as const satisfies Readonly<
     Record<
         string,
-        { location: number; type: "vec2<f32>" | "vec3<f32>" | "vec4<f32>" }
+        {
+            location: number;
+            type: "vec2<f32>" | "vec3<f32>" | "vec4<f32>" | "vec4<u32>";
+        }
     >
 >;
 

@@ -10,6 +10,7 @@ import type { Vector3 } from "@babylonjs/havok";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -30,6 +31,7 @@ test(
             "native/src",
             `/external:I${nativeFixtureVcpkgRoot}/include/bullet`,
             "test/fixtures/physics-pose-query-check.cpp",
+            ...physicsBulletSiblingSources,
             "/link",
             `/LIBPATH:${nativeFixtureVcpkgRoot}/lib`,
             "BulletDynamics.lib",

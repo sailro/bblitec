@@ -327,7 +327,6 @@ test("spells scene 2's engine statements", () => {
         taskTargets: new Map(),
         engineCreation: {},
         pageSurface: false,
-        engineSamples: 4,
         realm: false,
         workers: false,
         native: new NativeDefinitions(),
@@ -459,7 +458,7 @@ main().catch(console.error);
     assertLines(
         cpp,
         [
-            "bbl::StoredEngine stored_engine;",
+            "thread_local bbl::StoredEngine stored_engine;",
             // The function creating the engine owns it; the others reach it stored.
             'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine);',
             "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
@@ -1322,7 +1321,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /bbl::set_standard_lightmap_texture\(\w+, \w+, std::get<bbl::FileTexture>\(bbl::StoredTexture\{\w+\}\)\)/,
+        /bbl::set_standard_lightmap_texture\(\w+, \w+, bbl::stored_file_texture\(bbl::StoredTexture\{\w+\}\)\)/,
     );
     assert.doesNotMatch(cpp, /enable_bent_normals|enableBentNormals/);
     for (const feature of [
@@ -3536,7 +3535,6 @@ test("refuses an operand whose form holds no handle in a slot that takes one", (
         taskTargets: new Map(),
         engineCreation: {},
         pageSurface: false,
-        engineSamples: 4,
         realm: false,
         workers: false,
         native: new NativeDefinitions(),
@@ -4948,12 +4946,17 @@ test("runs the pinned Vec3 math: fresh records, numbers, and writes through out"
         { fileName: "vec3-math.ts" },
     );
     for (const pattern of [
-        /\[\]\(const bbl::Vec3d& a, const bbl::Vec3d& b\) \{ return bbl::ir::vec3_value\(bbl::Vec3d\{a\.y \* b\.z - a\.z \* b\.y, /,
-        /\[\]\(const bbl::Vec3d& v, const bbl::ir::Value& out, double epsilon\) \{ return \[&\] \{ const double length = std::hypot\(v\.x, v\.y, v\.z\);.*\}\(\); \}\(.*, 1e-10\)/,
-        /bbl::ir::set_vec3\(out, a\.x \+ \(b\.x - a\.x\) \* t, /,
-        /bbl::ir::Value\(a\.x \* b\.x \+ a\.y \* b\.y \+ a\.z \* b\.z\)/,
-        /bbl::ir::Value\(std::sqrt\(v\.x \* v\.x \+ v\.y \* v\.y \+ v\.z \* v\.z\)\)/,
-        /bbl::ir::vec3_value\(bbl::upstream::normalize_vec3_object\(v\)\)/,
+        /bbl::ir::Value bbl_cross_vec3\(\s*const bbl::Vec3d& a,\s*const bbl::Vec3d& b\);\s*/,
+        /bbl::ir::vec3_value\(bbl::Vec3d\{\(\(a\.y \* b\.z\) - \(a\.z \* b\.y\)\), /,
+        /bbl::ir::Value bbl_normalize_vec3_to_ref\(\s*const bbl::Vec3d& v,\s*const bbl::ir::Value& out,\s*double epsilon = 1e-10\);/,
+        /const double len = bbl::js::hypot_js\(\{v\.x, v\.y, v\.z\}\);/,
+        /out_vec\.x = \(a\.x \+ \(\(b\.x - a\.x\) \* t\)\);/,
+        /bbl::ir::set_vec3\(out, out_vec\.x, out_vec\.y, out_vec\.z\)/,
+        /bbl::ir::Value\(\(\(\(a\.x \* b\.x\) \+ \(a\.y \* b\.y\)\) \+ \(a\.z \* b\.z\)\)\)/,
+        /bbl::ir::Value\(std::sqrt\(\(\(\(v\.x \* v\.x\) \+ \(v\.y \* v\.y\)\) \+ \(v\.z \* v\.z\)\)\)\)/,
+        /bbl::ir::vec3_value\(bbl::upstream::normalize_vec3_object\(/,
+        /bbl_normalize_vec3_to_ref\(/,
+        /bbl_lerp_vec3_to_ref\(/,
     ])
         assert.match(cpp, pattern);
     assert.ok(manifest.features.includes("math:normalize-vec3"));
@@ -7678,9 +7681,9 @@ test("spells a light's vector component and a mesh's bound overrides", () => {
     );
     assert.match(
         cpp,
-        /\.bounds_min_override = bbl::Vec3\{0\.0f, 0\.0175f, -0\.2f\}; [^;]*\.has_bounds_min_override = true;/,
+        /\.bounds_min_override = bbl::Vec3\{0\.0f, 0\.0175f, -0\.2f\};/,
     );
-    assert.match(cpp, /\.has_bounds_max_override = true;/);
+    assert.match(cpp, /\.bounds_max_override = bbl::Vec3\{/);
     assert.ok(manifest.features.includes("light:parameters"));
     assert.throws(
         () => compile("\n        light.position.z += 0.1;"),
@@ -7699,7 +7702,7 @@ test("spells a light's vector component and a mesh's bound overrides", () => {
             ),
             { fileName: "light-bounds.ts" },
         ).cpp,
-        /\.bounds_max_source = \[array = [^\]]*\]\(\) \{ const auto lanes = bbl::ir::tuple_numbers\(array, 3\);/,
+        /\.bounds_max_override = \[array = [^\]]*\]\(\) \{ const auto lanes = bbl::ir::tuple_numbers\(array, 3\);/,
     );
 });
 
@@ -13313,7 +13316,7 @@ main().catch(console.error);
     );
     assert.match(
         cpp,
-        /bbl::set_pbr_metallic_reflectance\(\w+, \w+, true, bbl::Color3\{1\.0f, 0\.97f, 0\.97f\}, std::get<bbl::FileTexture>\(bbl::StoredTexture\{\w+\}\), bbl::FileTexture\{\}\)/,
+        /bbl::set_pbr_metallic_reflectance\(\w+, \w+, true, bbl::Color3\{1\.0f, 0\.97f, 0\.97f\}, bbl::stored_file_texture\(bbl::StoredTexture\{\w+\}\), bbl::FileTexture\{\}\)/,
     );
     assert.match(
         cpp,
@@ -15372,7 +15375,7 @@ await startEngine(engine);
     // One creation per row, selected by the row's name at run time.
     assert.ok(
         selected.includes(
-            '((l3_row->f0_name == std::string("plain")) ? bbl::create_pbr_material(',
+            '(l3_row->f0_name == std::string("plain") ? bbl::create_pbr_material(',
         ),
         selected,
     );
@@ -15448,7 +15451,7 @@ main().catch(console.error);
     assert.ok(processed, cpp);
     assert.match(
         processed,
-        /_asset == std::string\("a\.png"\)\) \? bbl::process_area_light_texture\(/,
+        /_asset == std::string\("a\.png"\) \? bbl::process_area_light_texture\(/,
     );
     assert.equal(
         processed.split("bbl::process_area_light_texture(").length - 1,
@@ -15760,7 +15763,7 @@ console.log(source !== window.parent);
     assert.doesNotMatch(cpp, /postMessage|framed/);
     assert.match(
         cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ static const bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; return value; \}/,
+        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
     );
     assert.throws(
         () =>
@@ -15792,7 +15795,7 @@ console.log(injected);
     );
     assert.match(
         cpp,
-        /inline const bbl::ir::Value& global_window\(\) \{ static const bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; return value; \}/,
+        /inline const bbl::ir::Value& global_window\(\) \{ struct Slot \{ bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; \}; return bbl::js::realm_scratch<Slot>\(\)\.value; \}/,
     );
     // A property nothing on the page sets is absent natively.
     assert.doesNotMatch(cpp, /__INJECTED_KB/);
@@ -15890,7 +15893,7 @@ console.log(picked ? boxes.get(picked) : "none", d[1], rect.width > 0);
     // The pin's Float32Array world matrix, the shared CPU positions, plain bounds.
     assert.match(
         cpp,
-        /bbl::ir::typed_copy\(std::vector<float>\(lanes\.begin\(\), lanes\.end\(\)\)\); \}\(bbl::mesh_world_matrix_array\(/,
+        /bbl::ir::typed_copy_as<float>\(bbl::mesh_world_matrix_array\(/,
     );
     assert.match(
         cpp,
@@ -16771,13 +16774,10 @@ test("selects CSM options a conditional spread decides by its run-time test", (t
     );
     // Each option the arms spell apart, selected where it is read; the
     // arms' shared options alike.
+    assert.match(cpp, /\(\w+_bias > 0\.0 \? \w+ : std::optional<double>\{\}\)/);
     assert.match(
         cpp,
-        /\(\(\w+_bias > 0\.0\) \? \w+ : std::optional<double>\{\}\)/,
-    );
-    assert.match(
-        cpp,
-        /bbl::enable_csm_static_cache\([^\n]*\(\(\w+_padding > 0\.0\) \? std::optional<double>\{\w+_padding\} : std::nullopt\)\)/,
+        /bbl::enable_csm_static_cache\([^\n]*\(\w+_padding > 0\.0 \? std::optional<double>\{\w+_padding\} : std::nullopt\)\)/,
     );
     // A realm program runs on the window application's workers.
     buildIrNative(

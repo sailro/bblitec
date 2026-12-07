@@ -11,29 +11,46 @@ import {
     type TextBindingKind,
 } from "./pinned-text-pipeline.js";
 
-/** The default pass can resize between the pin's supported sample counts. */
-export async function composeDefaultTextPipelines(): Promise<
-    ComposedTextPipeline[]
-> {
+/** Merge and deduplicate composed text pipeline sets while preserving order. */
+export function mergeTextPipelines(
+    ...sets: ReadonlyArray<readonly ComposedTextPipeline[]>
+): ComposedTextPipeline[] {
     const rows: ComposedTextPipeline[] = [];
     const seen = new Set<string>();
-    for (const sampleCount of [1, 4])
-        for (const depthWrite of [false, true])
-            for (const alphaToCoverage of [false, true]) {
-                const row = await composeTextPipeline({
-                    format: "bgra8unorm",
-                    sampleCount,
-                    depthStencilFormat: "depth24plus-stencil8",
-                    depthWrite,
-                    alphaToCoverage,
-                });
-                const key = JSON.stringify(row);
-                if (!seen.has(key)) {
-                    seen.add(key);
-                    rows.push(row);
-                }
+    for (const set of sets) {
+        for (const row of set) {
+            const key = JSON.stringify(row);
+            if (!seen.has(key)) {
+                seen.add(key);
+                rows.push(row);
             }
+        }
+    }
     return rows;
+}
+
+/** The default pass can resize between the pin's supported sample counts. */
+export async function composeDefaultTextPipelines(
+    weighted = false,
+): Promise<ComposedTextPipeline[]> {
+    const rows: ComposedTextPipeline[] = [];
+    const weights = weighted ? [false, true] : [false];
+    for (const isWeighted of weights)
+        for (const sampleCount of [1, 4])
+            for (const depthWrite of [false, true])
+                for (const alphaToCoverage of [false, true]) {
+                    rows.push(
+                        await composeTextPipeline({
+                            format: "bgra8unorm",
+                            sampleCount,
+                            depthStencilFormat: "depth24plus-stencil8",
+                            depthWrite,
+                            alphaToCoverage,
+                            ...(isWeighted ? { weighted: true } : {}),
+                        }),
+                    );
+                }
+    return mergeTextPipelines(rows);
 }
 
 export async function composeStandaloneTextPipelines(

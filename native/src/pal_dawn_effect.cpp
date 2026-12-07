@@ -111,7 +111,7 @@ public:
         }
     }
     SDL_Window* sdl_window() const { return state.window; }
-    std::string driver() const { return "D3D12"; }
+    std::string driver() const { return dawn_backend_driver_name(state.adapter); }
     FramePreparation prepare_surface() {
         if (resize_dawn_surface(state, engine.options)) {
             width = state.surface_width;
@@ -174,24 +174,9 @@ public:
                                                  width, height);
         }
 
-        DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};
-        submit_dawn_command(state.queue, command);
-        command.reset();
-        encoder.reset();
-
-        if (capture_frame) {
-            finish_dawn_surface_capture(state, capture, width, height,
-                                        frame_options.screenshot_path);
-            captures.screenshot_saved = true;
-        }
-        capture.readback.reset();
-
-        presentation.present(offscreen, state);
-        surface_view.reset();
-        surface.reset();
-        if (!state.uncaptured_error.empty()) {
-            dawn_error(state.uncaptured_error);
-        }
+        finish_and_present_dawn_frame(state, encoder, capture_frame, capture, width, height,
+                                      frame_options.screenshot_path, captures.screenshot_saved,
+                                      presentation, offscreen, surface_view, surface);
     }
 };
 } // namespace

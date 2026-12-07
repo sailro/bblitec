@@ -9,7 +9,9 @@ import { probeValue, rightHandedProbes } from "./right-handed-process.js";
 import {
     RendererLowerer,
     lowerOpaqueOrderStamp,
+    lowerTransparentOrderStamp,
 } from "../src/lowering/renderer-lowerer.js";
+import { DoctoredStore, doctoredContext } from "./doctored-store.js";
 import {
     extractPackagedTemplateLiteral,
     readPinnedLibraryModule,
@@ -300,21 +302,20 @@ test("anchors the draw-list rules to the pinned bucket fork", () => {
     assert.ok(renderTask.includes("} else if (renderable._direct) {"));
     assert.ok(renderTask.includes("opaque.sort(compareBindingOrder);"));
     const plan = new RendererLowerer(new LoweringContext()).lowerRenderPlan({});
-    // append_draw transcribes the pinned transparent predicate.
+    // append_draw lowers the pinned transparent predicate directly.
     assert.match(
         plan.source,
-        /item\.bucket == RenderBucket::alpha_blend \|\|\s*\r?\n\s*item\.transmissive\s*\r?\n\s*\? result\.transparent\s*\r?\n\s*: result\.opaque;/,
+        /\(\(item\.bucket == RenderBucket::alpha_blend\) \|\| \(item\.transmissive\)\)\s*\r?\n\s*\? result\.transparent\s*\r?\n\s*: result\.opaque;/,
     );
-    // The record rule behind item.transmissive is the pinned
-    // needsTransmission predicate (factor > 0 or a declared texture).
+    // item.transmissive lowers the pinned needsTransmission predicate directly.
     assert.match(
         plan.source,
-        /item\.transmissive = material\.transmission_factor > 0\.0f \|\|\s*\r?\n\s*!material\.transmission_texture\.bytes\.empty\(\);/,
+        /item\.transmissive = \(\(static_cast<double>\(material\.transmission_factor\) > 0\.0\) \|\| \(!\(material\.transmission_texture\.bytes\.empty\(\)\)\)\);/,
     );
-    // The transparent comparator keeps the pinned direction and tie-break.
+    // The transparent comparator delegates to the lowered transparent_order helper.
     assert.match(
         plan.source,
-        /return left\.sort_distance > right\.sort_distance \|\|\s*\r?\n\s*\(left\.sort_distance == right\.sort_distance &&\s*\r?\n\s*left\.item\.order < right\.item\.order\);/,
+        /return compare_transparent_order\(\s*SortBinding\{\s*static_cast<double>\(left\.sort_distance\),\s*left\.item\.order,\s*\},\s*SortBinding\{\s*static_cast<double>\(right\.sort_distance\),\s*right\.item\.order,\s*\}\) < 0\.0;/,
     );
     // The winding is the kind's own axis beside its arm, lowered from each
     // family's folded descriptor: a left-handed PBR pipeline spreads the
@@ -387,7 +388,7 @@ test("adopts pinned defaults and transports explicit render order", () => {
     );
     assert.match(
         plan.source,
-        /std::stable_sort\([\s\S]*left\.item\.order < right\.item\.order/,
+        /std::stable_sort\([\s\S]*compare_transparent_order\(/,
     );
 });
 
@@ -468,6 +469,45 @@ test("a merged stamp that leaves the shared opaque order refuses", () => {
     );
 });
 
+test("transparent order stamps flow out of PBR and Standard ASTs into default_render_order", () => {
+    assert.equal(
+        lowerTransparentOrderStamp(
+            sharedStore.getSourceFile("src/material/pbr/pbr-renderable.ts"),
+        ),
+        "150",
+    );
+    assert.equal(
+        lowerTransparentOrderStamp(
+            sharedStore.getSourceFile(
+                "src/material/standard/standard-renderable.ts",
+            ),
+        ),
+        "200",
+    );
+    const pbrMoved = new RendererLowerer(
+        doctoredContext(
+            "src/material/pbr/pbr-renderable.ts",
+            "needsTaskRefraction ? 150 : 100",
+            "needsTaskRefraction ? 165 : 100",
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        pbrMoved.source,
+        /RenderMaterialKind::standard\s*\?\s*200\.0\s*:\s*165\.0;/,
+    );
+    const standardMoved = new RendererLowerer(
+        doctoredContext(
+            "src/material/standard/standard-renderable.ts",
+            "isTransparent ? 200 : 100",
+            "isTransparent ? 225 : 100",
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        standardMoved.source,
+        /RenderMaterialKind::standard\s*\?\s*225\.0\s*:\s*150\.0;/,
+    );
+});
+
 test("adopts the pinned transparent sort center: the draw world's translation", () => {
     // The pinned families store sortCenter = worldMatrix[12..14], which is
     // the record's mesh_world_matrix translation. The pinned lines are
@@ -488,7 +528,8 @@ test("adopts the pinned transparent sort center: the draw world's translation", 
         );
     }
     // sortTransparentBindings sorts by that center's depth in the pinned
-    // view matrix (anchored by `assertPinnedTransparentSort`).
+    // view matrix, lowered once in `transparent_order.hpp` and called from
+    // `sort_transparent_draws`.
     assert.ok(
         sharedStore
             .getSource("src/frame-graph/render-task-base.ts")
@@ -501,12 +542,17 @@ test("adopts the pinned transparent sort center: the draw world's translation", 
     assert.match(plan.source, /pin-adopted\(sort-center\)/);
     assert.match(
         plan.source,
+        /#include <bblite\/upstream\/transparent_order\.hpp>/,
+    );
+    assert.match(
+        plan.source,
         /const std::array<float, 16> view = build_camera_view_matrix\(\*camera\);/,
     );
     assert.match(
         plan.source,
-        /const std::array<float, 16> world = mesh_world_matrix\(engine, mesh\);[\s\S]*?command\.sort_distance = static_cast<float>\(\s*static_cast<double>\(world\[12\]\) \* view\[2\] \+\s*static_cast<double>\(world\[13\]\) \* view\[6\] \+\s*static_cast<double>\(world\[14\]\) \* view\[10\] \+ view\[14\]\);/,
+        /const std::array<float, 16> world = mesh_world_matrix\(engine, mesh\);[\s\S]*?command\.sort_distance = static_cast<float>\(\s*transparent_sort_distance\(&center, view\)\);/,
     );
+    assert.match(plan.source, /compare_transparent_order\([\s\S]*?\) < 0\.0;/);
     assert.match(
         plan.source,
         /#include <bblite\/upstream\/pinned_world_transform\.hpp>/,
@@ -587,4 +633,144 @@ test("reads the linear pass's tone-mapping flag off the pin", () => {
         plan.header,
         /inline constexpr float pinned_linear_tone_mapping = -[0-9.]+f;/,
     );
+});
+
+test("draw-list predicates, cull modes, sortCenter indices, and shader defaults flow from pinned ASTs", () => {
+    // 1. Transmissive predicate flows from gltf-ext-dielectric.ts
+    const transmissivePlan = new RendererLowerer(
+        doctoredContext(
+            "src/loader-gltf/gltf-ext-dielectric.ts",
+            "intensity > 0 || !!eTx.transmissionTexture",
+            "intensity >= 0.25 || !!eTx.transmissionTexture",
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        transmissivePlan.source,
+        /item\.transmissive = \(\(static_cast<double>\(material\.transmission_factor\) >= 0\.25\) \|\| \(!\(material\.transmission_texture\.bytes\.empty\(\)\)\)\);/,
+    );
+
+    // 2. Transparent bucket predicate flows from render-task-base.ts
+    const bucketPlan = new RendererLowerer(
+        doctoredContext(
+            "src/frame-graph/render-task-base.ts",
+            "if (renderable.isTransparent || renderable._transmissive) {",
+            "if (renderable._transmissive || renderable.isTransparent) {",
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        bucketPlan.source,
+        /\(\(item\.transmissive\) \|\| \(item\.bucket == RenderBucket::alpha_blend\)\)\s*\r?\n\s*\? result\.transparent\s*\r?\n\s*: result\.opaque;/,
+    );
+
+    // 3. Cull modes flow when all three families agree and refuse on divergence
+    const flippedCullPlan = new RendererLowerer(
+        new LoweringContext(
+            new DoctoredStore().withEdits(
+                new Map([
+                    [
+                        "src/material/pbr/pbr-pipeline.ts",
+                        [
+                            'cullMode: hasDoubleSided ? ("none" as GPUCullMode) : "back",',
+                            'cullMode: hasDoubleSided ? ("back" as GPUCullMode) : "none",',
+                        ],
+                    ],
+                    [
+                        "src/material/standard/standard-pipeline.ts",
+                        [
+                            'cullMode: features & DOUBLE_SIDED ? "none" : "back",',
+                            'cullMode: features & DOUBLE_SIDED ? "back" : "none",',
+                        ],
+                    ],
+                    [
+                        "src/material/shader/shader-pipeline.ts",
+                        [
+                            'cullMode: material.backFaceCulling ? "back" : "none"',
+                            'cullMode: material.backFaceCulling ? "none" : "back"',
+                        ],
+                    ],
+                ]),
+            ),
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        flippedCullPlan.header,
+        /RenderCullMode cull_mode = RenderCullMode::none;/,
+    );
+    assert.match(
+        flippedCullPlan.source,
+        /item\.cull_mode = material\.double_sided\s*\r?\n\s*\? RenderCullMode::back\s*\r?\n\s*: RenderCullMode::none;/,
+    );
+    assert.throws(
+        () =>
+            new RendererLowerer(
+                doctoredContext(
+                    "src/material/pbr/pbr-pipeline.ts",
+                    'cullMode: hasDoubleSided ? ("none" as GPUCullMode) : "back",',
+                    'cullMode: hasDoubleSided ? ("back" as GPUCullMode) : "none",',
+                ),
+            ).lowerRenderPlan({}),
+        /diverged/,
+    );
+
+    // 4. sortCenter indices flow when PBR and Standard agree and refuse on divergence
+    const swappedCenterPlan = new RendererLowerer(
+        new LoweringContext(
+            new DoctoredStore().withEdits(
+                new Map([
+                    [
+                        "src/material/pbr/pbr-renderable.ts",
+                        [
+                            "[mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!]",
+                            "[mesh.worldMatrix[12]!, mesh.worldMatrix[14]!, mesh.worldMatrix[13]!]",
+                        ],
+                    ],
+                    [
+                        "src/material/standard/standard-renderable.ts",
+                        [
+                            "[mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!]",
+                            "[mesh.worldMatrix[12]!, mesh.worldMatrix[14]!, mesh.worldMatrix[13]!]",
+                        ],
+                    ],
+                ]),
+            ),
+        ),
+    ).lowerRenderPlan({});
+    assert.match(
+        swappedCenterPlan.source,
+        /static_cast<double>\(world\[12\]\),\s*\r?\n\s*static_cast<double>\(world\[14\]\),\s*\r?\n\s*static_cast<double>\(world\[13\]\),/,
+    );
+    assert.throws(
+        () =>
+            new RendererLowerer(
+                doctoredContext(
+                    "src/material/standard/standard-renderable.ts",
+                    "[mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!]",
+                    "[mesh.worldMatrix[12]!, mesh.worldMatrix[14]!, mesh.worldMatrix[13]!]",
+                ),
+            ).lowerRenderPlan({}),
+        /diverged/,
+    );
+
+    // 5. ShaderMaterial defaults flow from shader-material.ts
+    const shaderDefaultsPlan = new RendererLowerer(
+        new LoweringContext(
+            new DoctoredStore().withEdits(
+                new Map([
+                    [
+                        "src/material/shader/shader-material.ts",
+                        [
+                            "depthOnlyFragment: options.depthOnlyFragment ?? false,\n        depthBias: options.depthBias ?? 0,\n        depthBiasSlopeScale: options.depthBiasSlopeScale ?? 0,",
+                            "depthOnlyFragment: options.depthOnlyFragment ?? true,\n        depthBias: options.depthBias ?? 3,\n        depthBiasSlopeScale: options.depthBiasSlopeScale ?? 1.5,",
+                        ],
+                    ],
+                ]),
+            ),
+        ),
+    ).lowerRenderPlan({});
+    assert.match(shaderDefaultsPlan.header, /std::int32_t depth_bias = 3;/);
+    assert.match(
+        shaderDefaultsPlan.header,
+        /float depth_bias_slope_scale = 1\.5f;/,
+    );
+    assert.match(shaderDefaultsPlan.header, /bool depth_only_fragment = true;/);
 });

@@ -1,7 +1,22 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import { parseParityArguments } from "../src/parity-scene.js";
-import { flagNumber, parseFlags } from "../src/tooling/flags.js";
+import {
+    isOwnedBuildTree,
+    strayDistDirectories,
+    supersededVcpkgInstalls,
+} from "../src/scene-command.js";
+import {
+    flagNumber,
+    flagsOutsideSpec,
+    hasHelpFlag,
+    mergeFlagSpecs,
+    parseFlags,
+    usageFromSpec,
+} from "../src/tooling/flags.js";
 import {
     backendFileToken,
     canonicalBackend,
@@ -309,4 +324,168 @@ test("refuses parity flag combinations that would measure something else", () =>
             .actual,
         "native.png",
     );
+});
+
+test("parseFlags supports repeatable multiple flags, single-dash aliases and usageFromSpec rendering", () => {
+    const spec = {
+        value: ["--out"],
+        multiple: ["--module"],
+        boolean: ["--verbose"],
+        alias: { "-o": "--out", "-m": "--module", "-v": "--verbose" },
+    };
+    const parsed = parseFlags(
+        ["-m", "alpha", "--module", "beta", "-o", "out.json", "-v"],
+        spec,
+        "bake",
+    );
+    assert.deepEqual(parsed.multiValues.get("--module"), ["alpha", "beta"]);
+    assert.equal(parsed.values.get("--out"), "out.json");
+    assert.ok(parsed.flags.has("--verbose"));
+    assert.equal(
+        usageFromSpec(spec),
+        "[--out|-o <value>] [--module|-m <value>...] [--verbose|-v]",
+    );
+    assert.throws(
+        () => parseFlags(["--module"], spec, "bake"),
+        /--module requires a value/,
+    );
+});
+
+test("hasHelpFlag recognizes --help/-h outside value slots and skips value arguments", () => {
+    const spec = {
+        value: ["--term", "--wgsl"],
+        multiple: ["--module"],
+        alias: { "-m": "--module" },
+    };
+    assert.equal(hasHelpFlag(["--help"], spec), true);
+    assert.equal(hasHelpFlag(["-h"], spec), true);
+    assert.equal(hasHelpFlag(["scene1", "--help"], spec), true);
+    assert.equal(hasHelpFlag(["scene1", "--term", "foo", "-h"], spec), true);
+    assert.equal(hasHelpFlag(["scene1", "--term", "-h"], spec), false);
+    assert.equal(hasHelpFlag(["scene1", "--term", "--help"], spec), false);
+    assert.equal(hasHelpFlag(["-m", "-h"], spec), false);
+    assert.equal(hasHelpFlag(["-m", "alpha", "-h"], spec), true);
+});
+
+test("mergeFlagSpecs and flagsOutsideSpec drive multi-mode flag grammars from one table", () => {
+    const modeA = {
+        value: ["--backend", "--seek"],
+        boolean: ["--keep"],
+        alias: { "--out": "--seek" },
+        positionals: 1,
+    };
+    const modeB = {
+        value: ["--seek", "--size"],
+        multiple: ["--module"],
+        boolean: ["--uniforms"],
+        positionals: 2,
+    };
+    const merged = mergeFlagSpecs([modeA, modeB]);
+    assert.deepEqual(merged, {
+        value: ["--backend", "--seek", "--size"],
+        multiple: ["--module"],
+        boolean: ["--keep", "--uniforms"],
+        alias: { "--out": "--seek" },
+        positionals: 2,
+    });
+    const parsed = parseFlags(
+        ["scene1", "--backend", "dawn", "--uniforms", "--module", "m"],
+        merged,
+        "diff",
+    );
+    assert.deepEqual(flagsOutsideSpec(parsed, modeB), ["--backend"]);
+    assert.deepEqual(flagsOutsideSpec(parsed, modeA), [
+        "--module",
+        "--uniforms",
+    ]);
+});
+
+test("isOwnedBuildTree recognizes active Android and iOS build trees for registered scenes", () => {
+    const nativeRoot = resolve("native");
+    const ownedBuilds = new Set([resolve(nativeRoot, "build-scene1-release")]);
+    const sceneIds = ["scene1"];
+    assert.equal(
+        isOwnedBuildTree(
+            resolve(nativeRoot, "build-scene1-release"),
+            nativeRoot,
+            ownedBuilds,
+            sceneIds,
+        ),
+        true,
+    );
+    assert.equal(
+        isOwnedBuildTree(
+            resolve(nativeRoot, "build-scene1-android-arm64-v8a"),
+            nativeRoot,
+            ownedBuilds,
+            sceneIds,
+        ),
+        true,
+    );
+    assert.equal(
+        isOwnedBuildTree(
+            resolve(nativeRoot, "build-scene1-ios-iphonesimulator-arm64-dawn"),
+            nativeRoot,
+            ownedBuilds,
+            sceneIds,
+        ),
+        true,
+    );
+    for (const orphan of [
+        resolve(nativeRoot, "build-scene1-android-"),
+        resolve(nativeRoot, "build-scene1-ios-"),
+        resolve(nativeRoot, "build-scene10-android-arm64-v8a"),
+        resolve(nativeRoot, "build-unknown-ios-iphoneos-arm64-dawn"),
+        resolve("other", "build-scene1-android-arm64-v8a"),
+    ]) {
+        assert.equal(
+            isOwnedBuildTree(orphan, nativeRoot, ownedBuilds, sceneIds),
+            false,
+            orphan,
+        );
+    }
+});
+
+test("strayDistDirectories finds stray dist-* directories while skipping dist, links and the active script tree", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-stray-dist-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const kept = join(root, "dist");
+    const staleA = join(root, "dist-old");
+    const staleB = join(root, "dist-running");
+    const target = join(root, "link-target");
+    for (const directory of [kept, staleA, staleB, target]) {
+        mkdirSync(directory, { recursive: true });
+    }
+    symlinkSync(
+        target,
+        join(root, "dist-linked"),
+        process.platform === "win32" ? "junction" : "dir",
+    );
+    const activeScript = join(staleB, "src", "scene-command.js");
+    assert.deepEqual(strayDistDirectories(root, activeScript), [
+        resolve(staleA),
+    ]);
+});
+
+test("supersededVcpkgInstalls selects only non-link hashed installs whose hash differs from active", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-vcpkg-clean-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const activeHash = "fedcba987654";
+    const active = join(root, `dev-${activeHash}`);
+    const staleA = join(root, "dev-0123456789ab");
+    const staleB = join(root, "release-abcdef012345");
+    const nonHashed = join(root, "manual-install");
+    const target = join(root, "external-target");
+    for (const directory of [active, staleA, staleB, nonHashed, target]) {
+        mkdirSync(directory, { recursive: true });
+    }
+    symlinkSync(
+        target,
+        join(root, "dev-999999999999"),
+        process.platform === "win32" ? "junction" : "dir",
+    );
+    assert.deepEqual(supersededVcpkgInstalls(root, activeHash), [
+        resolve(staleA),
+        resolve(staleB),
+    ]);
 });

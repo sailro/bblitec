@@ -1,5 +1,3 @@
-#!/usr/bin/env node
-
 import {
     existsSync,
     mkdirSync,
@@ -33,14 +31,17 @@ import {
 import {
     type FlagSpec,
     type ParsedFlags,
+    AD_HOC_SOURCE_FLAGS,
     MEASURE_FLAGS,
     flagNumber,
+    flagsOutsideSpec,
+    mergeFlagSpecs,
     parseFlags,
 } from "./tooling/flags.js";
 import {
+    NATIVE_BACKENDS,
     artifactDirectory,
     backendFileToken,
-    optionalBackend,
     parityCanvasReportPath,
     parityNativeImagePath,
     parityReportPath,
@@ -173,18 +174,50 @@ export function withoutVariable(
     return without === "ground" ? "BBLITE_GROUND" : "BBLITE_BACKGROUND";
 }
 
+/**
+ * Per-mode flag tables for `scene -- parity`. The union `PARITY_FLAGS`
+ * parses the command line and the dispatcher prints each mode beside it;
+ * cross-mode rejections derive from `flagsOutsideSpec` against these tables.
+ */
+export const PARITY_MODE_SPECS = {
+    gate: {
+        value: [...MEASURE_FLAGS.value, "--without", "--actual"],
+        boolean: [
+            ...MEASURE_FLAGS.boolean,
+            "--recapture-reference",
+            "--no-fail",
+        ],
+    },
+    runs: {
+        value: [...MEASURE_FLAGS.value, "--runs"],
+        boolean: [...MEASURE_FLAGS.boolean, "--single-sample"],
+    },
+    geometry: {
+        value: [...MEASURE_FLAGS.value],
+        boolean: [
+            ...MEASURE_FLAGS.boolean,
+            "--geometry",
+            "--recapture-reference",
+        ],
+    },
+    attribute: {
+        value: [...MEASURE_FLAGS.value],
+        boolean: [
+            ...MEASURE_FLAGS.boolean,
+            "--attribute",
+            "--recapture-reference",
+            "--no-fail",
+        ],
+    },
+} as const satisfies Record<string, FlagSpec>;
+
 /** The parity flags, shared with the dispatcher's usage text. */
-export const PARITY_FLAGS: FlagSpec = {
-    value: [...MEASURE_FLAGS.value, "--without", "--actual", "--runs"],
-    boolean: [
-        ...MEASURE_FLAGS.boolean,
-        "--attribute",
-        "--geometry",
-        "--single-sample",
-        "--recapture-reference",
-        "--no-fail",
-    ],
-};
+export const PARITY_FLAGS: FlagSpec = mergeFlagSpecs([
+    PARITY_MODE_SPECS.gate,
+    PARITY_MODE_SPECS.runs,
+    PARITY_MODE_SPECS.geometry,
+    PARITY_MODE_SPECS.attribute,
+]);
 
 /** Refuse `present` flags beside `mode`, naming why they cannot compose. */
 function refuseBeside(
@@ -193,6 +226,20 @@ function refuseBeside(
     reason: string,
 ): void {
     const dropped = present.filter(([, set]) => set).map(([flag]) => flag);
+    if (dropped.length > 0) {
+        throw new Error(
+            `parity: ${mode} does not compose with ${dropped.join(", ")}: ${reason}`,
+        );
+    }
+}
+
+function refuseOutsideMode(
+    mode: string,
+    parsed: ParsedFlags,
+    spec: FlagSpec,
+    reason: string,
+): void {
+    const dropped = flagsOutsideSpec(parsed, spec);
     if (dropped.length > 0) {
         throw new Error(
             `parity: ${mode} does not compose with ${dropped.join(", ")}: ${reason}`,
@@ -258,35 +305,26 @@ export function parityArgumentsFrom(parsed: ParsedFlags): ParityArguments {
         );
     }
     if (result.runs !== undefined) {
-        refuseBeside(
+        refuseOutsideMode(
             "--runs",
-            [
-                ["--without", result.without !== undefined],
-                ["--actual", result.actual !== undefined],
-                ["--recapture-reference", result.recaptureReference],
-                ["--no-fail", result.noFail],
-            ],
+            parsed,
+            PARITY_MODE_SPECS.runs,
             "the runs re-render the native side against the golden as it stands and gate nothing.",
         );
     }
     if (result.geometry) {
-        refuseBeside(
+        refuseOutsideMode(
             "--geometry",
-            [
-                ["--without", result.without !== undefined],
-                ["--actual", result.actual !== undefined],
-                ["--no-fail", result.noFail],
-            ],
+            parsed,
+            PARITY_MODE_SPECS.geometry,
             "the copy tasks are rendered and measured alone and gate nothing.",
         );
     }
     if (result.attribute) {
-        refuseBeside(
+        refuseOutsideMode(
             "--attribute",
-            [
-                ["--without", result.without !== undefined],
-                ["--actual", result.actual !== undefined],
-            ],
+            parsed,
+            PARITY_MODE_SPECS.attribute,
             "the instrumented twin must render the attribution buffers itself.",
         );
     }
@@ -335,7 +373,9 @@ export const MEMORY_FLAGS: FlagSpec = {
         "--replay",
         "--replay-file",
         "--max-slope-mb",
+        ...AD_HOC_SOURCE_FLAGS,
     ],
+    boolean: ["--gpu-debug"],
 };
 
 interface MemoryArguments {
@@ -344,7 +384,7 @@ interface MemoryArguments {
     /** Working-set trend after warm-up that fails the run, in MB per
      *  1,000 frames. */
     maxSlopeMb: number;
-    backend?: string;
+    backend?: BackendSelection;
     /** An explicit BBLITE_INPUT_REPLAY tape; absent, the scene's default
      *  gameplay tape (`checks/memory/<id>.json`) when it declares one. */
     replay?: string;
@@ -378,7 +418,11 @@ export function memoryArgumentsFrom(parsed: ParsedFlags): MemoryArguments {
     if (maxSlopeMb < 0) {
         throw new Error("memory: --max-slope-mb must be nonnegative.");
     }
-    const backend = optionalBackend(parsed, "memory");
+    const backendValue = parsed.values.get("--backend");
+    const backend =
+        backendValue === undefined
+            ? undefined
+            : parseBackendName(backendValue, "memory: --backend", true);
     const replayFile = parsed.values.get("--replay-file");
     if (replayFile !== undefined && parsed.values.has("--replay")) {
         throw new Error("memory: use only one of --replay and --replay-file.");
@@ -729,7 +773,10 @@ export function runMemoryReport(
     memoryArguments: MemoryArguments,
     outputDirectory = artifactDirectory("memory"),
 ): void {
-    const backend = resolveBackend(memoryArguments.backend, "memory");
+    const backends: readonly NativeBackend[] =
+        memoryArguments.backend === "both"
+            ? [...NATIVE_BACKENDS]
+            : [resolveBackend(memoryArguments.backend, "memory")];
     let failures = 0;
     let unmeasured = 0;
     for (const scene of selected) {
@@ -739,12 +786,6 @@ export function runMemoryReport(
         );
         const generatedDirectory = resolve(scene.output);
         verifyDeployedPayload(executable, generatedDirectory);
-        const stampPath = resolve(
-            outputDirectory,
-            `${scene.id}-${backendFileToken(backend)}.build-stamp`,
-        );
-        mkdirSync(resolve(stampPath, ".."), { recursive: true });
-        rmSync(stampPath, { force: true });
         const defaultTape =
             memoryArguments.replay === undefined
                 ? readMemoryTape(scene.id)
@@ -762,92 +803,104 @@ export function runMemoryReport(
             (defaultTape
                 ? memoryTapeEntries(defaultTape, frames).join(",")
                 : undefined);
-        const stderr = spawnNativeMeasured(
-            executable,
-            {
-                ...fixedCaptureEnvironment(),
-                ...(backend === "dawn" ? { BBLITE_GPU_BACKEND: "dawn" } : {}),
-                BBLITE_BENCHMARK_FRAMES: String(frames),
-                BBLITE_MEM_PROFILE: "1",
-                BBLITE_BUILD_STAMP_OUT: stampPath,
-                ...(replay !== undefined
-                    ? { BBLITE_INPUT_REPLAY: replay }
-                    : {}),
-            },
-            {
-                dropVariables: ["BBLITE_GPU_BACKEND"],
-                captureStderr: true,
-                timeoutMs: 600_000,
-            },
-        );
-        verifyBuildIdentity(executable, generatedDirectory, stampPath);
-        const samples = parseMemoryProfile(stderr);
-        // Each engine is judged on its own stream; a run is measured when
-        // it printed a stream and every stream is complete.
-        const engines = memoryStreams(samples).map((stream) => ({
-            engine: stream.engine,
-            summary: summarizeMemoryProfile(
-                stream.samples,
-                memoryArguments.maxSlopeMb,
-                frames,
-            ),
-        }));
-        const status =
-            engines.length === 0 ||
-            engines.some(({ summary }) => summary === undefined)
-                ? "unmeasured"
-                : engines.every(({ summary }) => summary?.passed)
-                  ? "passed"
-                  : "failed";
-        const reportStem = stampPath.slice(0, -".build-stamp".length);
-        writeFileSync(`${reportStem}.log`, stderr);
-        writeReport(
-            `${reportStem}.json`,
-            {
-                tool: "memory",
-                backend,
-                generatedDirectory,
-            },
-            {
-                scene: scene.id,
-                requestedFrames: frames,
-                maxSlopeMb: memoryArguments.maxSlopeMb,
-                ...(memoryArguments.replay !== undefined
-                    ? { replay: memoryArguments.replay }
-                    : {}),
-                ...(defaultTape !== undefined
-                    ? { tape: defaultTape.path }
-                    : {}),
-                status,
-                samples,
-                engines: engines.map(({ engine, summary }) => ({
-                    engine,
-                    ...(summary !== undefined ? { summary } : {}),
-                })),
-            },
-        );
-        if (status === "unmeasured") unmeasured += 1;
-        if (status === "failed") failures += 1;
-        const verdicts =
-            engines.length === 0
-                ? [formatMemorySummary(scene.id, undefined)]
-                : engines.map(({ engine, summary }) =>
-                      formatMemorySummary(
-                          engines.length > 1
-                              ? `${scene.id} engine ${engine}`
-                              : scene.id,
-                          summary,
-                      ),
-                  );
-        console.log(
-            `${verdicts.join("\n")}${
-                defaultTape !== undefined
-                    ? `\n  tape: ${defaultTape.path}`
-                    : replay === undefined
-                      ? "\n  tape: none (idle)"
-                      : ""
-            }`,
-        );
+        for (const backend of backends) {
+            const stampPath = resolve(
+                outputDirectory,
+                `${scene.id}-${backendFileToken(backend)}.build-stamp`,
+            );
+            mkdirSync(resolve(stampPath, ".."), { recursive: true });
+            rmSync(stampPath, { force: true });
+            const stderr = spawnNativeMeasured(
+                executable,
+                {
+                    ...fixedCaptureEnvironment(),
+                    ...(backend === "dawn"
+                        ? { BBLITE_GPU_BACKEND: "dawn" }
+                        : {}),
+                    BBLITE_BENCHMARK_FRAMES: String(frames),
+                    BBLITE_MEM_PROFILE: "1",
+                    BBLITE_BUILD_STAMP_OUT: stampPath,
+                    ...(replay !== undefined
+                        ? { BBLITE_INPUT_REPLAY: replay }
+                        : {}),
+                },
+                {
+                    dropVariables: ["BBLITE_GPU_BACKEND"],
+                    captureStderr: true,
+                    timeoutMs: 600_000,
+                },
+            );
+            verifyBuildIdentity(executable, generatedDirectory, stampPath);
+            const samples = parseMemoryProfile(stderr);
+            // Each engine is judged on its own stream; a run is measured when
+            // it printed a stream and every stream is complete.
+            const engines = memoryStreams(samples).map((stream) => ({
+                engine: stream.engine,
+                summary: summarizeMemoryProfile(
+                    stream.samples,
+                    memoryArguments.maxSlopeMb,
+                    frames,
+                ),
+            }));
+            const status =
+                engines.length === 0 ||
+                engines.some(({ summary }) => summary === undefined)
+                    ? "unmeasured"
+                    : engines.every(({ summary }) => summary?.passed)
+                      ? "passed"
+                      : "failed";
+            const reportStem = stampPath.slice(0, -".build-stamp".length);
+            writeFileSync(`${reportStem}.log`, stderr);
+            writeReport(
+                `${reportStem}.json`,
+                {
+                    tool: "memory",
+                    backend,
+                    generatedDirectory,
+                },
+                {
+                    scene: scene.id,
+                    requestedFrames: frames,
+                    maxSlopeMb: memoryArguments.maxSlopeMb,
+                    ...(memoryArguments.replay !== undefined
+                        ? { replay: memoryArguments.replay }
+                        : {}),
+                    ...(defaultTape !== undefined
+                        ? { tape: defaultTape.path }
+                        : {}),
+                    status,
+                    samples,
+                    engines: engines.map(({ engine, summary }) => ({
+                        engine,
+                        ...(summary !== undefined ? { summary } : {}),
+                    })),
+                },
+            );
+            if (status === "unmeasured") unmeasured += 1;
+            if (status === "failed") failures += 1;
+            const label =
+                backends.length > 1 ? `${scene.id} [${backend}]` : scene.id;
+            const verdicts =
+                engines.length === 0
+                    ? [formatMemorySummary(label, undefined)]
+                    : engines.map(({ engine, summary }) =>
+                          formatMemorySummary(
+                              engines.length > 1
+                                  ? `${label} engine ${engine}`
+                                  : label,
+                              summary,
+                          ),
+                      );
+            console.log(
+                `${verdicts.join("\n")}${
+                    defaultTape !== undefined
+                        ? `\n  tape: ${defaultTape.path}`
+                        : replay === undefined
+                          ? "\n  tape: none (idle)"
+                          : ""
+                }`,
+            );
+        }
     }
     if (failures > 0 || unmeasured > 0) {
         throw new Error(

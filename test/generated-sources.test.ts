@@ -14,16 +14,22 @@ test("reaches only the sources a feature set implies", () => {
         "upstream/src/variant_data.cpp",
     ]);
 
-    // A free camera reaches the shared arc-rotate math and controls too,
-    // which is why the rule lists three camera features.
+    // A free camera reaches shared camera math and controls without the
+    // ArcRotate factory unit.
     assert.deepEqual(reachedGeneratedSources(["camera:free"]), [
         "upstream/src/engine.cpp",
         "upstream/src/scene_core.cpp",
         "upstream/src/variant_data.cpp",
-        "upstream/src/camera_arc_rotate.cpp",
+        "upstream/src/camera_math.cpp",
         "upstream/src/camera_controls.cpp",
         "upstream/src/camera_free.cpp",
     ]);
+
+    // camera:default pulls both shared math and the ArcRotate factory.
+    const defaultCamera = reachedGeneratedSources(["camera:default"]);
+    assert.ok(defaultCamera.includes("upstream/src/camera_math.cpp"));
+    assert.ok(defaultCamera.includes("upstream/src/camera_arc_rotate.cpp"));
+    assert.ok(defaultCamera.includes("upstream/src/camera_default.cpp"));
 
     // Several mesh features share one factory source; it appears once.
     const meshes = reachedGeneratedSources([
@@ -67,6 +73,7 @@ test("keeps the manifest order stable regardless of feature order", () => {
         "upstream/src/engine.cpp",
         "upstream/src/scene_core.cpp",
         "upstream/src/variant_data.cpp",
+        "upstream/src/camera_math.cpp",
         "upstream/src/camera_arc_rotate.cpp",
         "upstream/src/camera_controls.cpp",
         "upstream/src/renderer_plan.cpp",

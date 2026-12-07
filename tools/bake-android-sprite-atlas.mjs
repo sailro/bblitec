@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import { chromium } from "playwright-core";
 import { gotoScenePage } from "../dist/src/browser-harness.js";
 import { createSuiteSceneServer } from "../dist/src/capture-suite-reference.js";
 import { parseDataUrl } from "../dist/src/data-url.js";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import { executedModuleScript } from "../dist/src/executed-module-script.js";
 import {
     isRecord,
@@ -18,46 +18,56 @@ import {
     spriteAtlasRequestPaths,
     spriteAtlasProducerIdentity,
 } from "../dist/src/sprite-atlas-bundle.js";
+import {
+    hasHelpFlag,
+    parseFlags,
+    usageFromSpec,
+} from "../dist/src/tooling/flags.js";
 
-const { values } = parseArgs({
-    options: {
-        adb: { type: "string" },
-        device: { type: "string" },
-        socket: { type: "string" },
-        "browser-package": { type: "string" },
-        output: { type: "string" },
-        module: { type: "string", multiple: true },
-    },
-});
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = {
+    value: ["--adb", "--device", "--socket", "--browser-package", "--output"],
+    multiple: ["--module"],
+};
+const USAGE = `Usage: node tools/bake-android-sprite-atlas.mjs ${usageFromSpec(FLAGS)}`;
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "bake-android-sprite-atlas");
+const adbPath = parsed.values.get("--adb");
+const serial = parsed.values.get("--device");
+const socket = parsed.values.get("--socket");
+const browserPackage = parsed.values.get("--browser-package");
+const outputPath = parsed.values.get("--output");
+const moduleSpecs = parsed.multiValues.get("--module");
 if (
-    !values.adb ||
-    !values.device ||
-    !values.socket ||
-    !values["browser-package"] ||
-    !values.output ||
-    !values.module?.length
+    !adbPath ||
+    !serial ||
+    !socket ||
+    !browserPackage ||
+    !outputPath ||
+    !moduleSpecs?.length
 )
     throw new Error(
         "Use --adb, --device, --socket, --browser-package, --output and --module path.ts#factory (repeatable). Connects to an already running browser; owns only its pages and forwarding rules.",
     );
-const adbPath = values.adb;
-const serial = values.device;
-const socket = values.socket;
-const browserPackage = values["browser-package"];
 if (
     !/^[\w.]+$/.test(socket) ||
     !/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(browserPackage)
 )
     throw new Error("Invalid browser socket or package.");
+holdDistLock("bake-android-sprite-atlas");
 /** @param {string[]} args */
-function adb(...args) {
-    return execFileSync(adbPath, ["-s", serial, ...args], {
+const adb = (...args) =>
+    execFileSync(adbPath, ["-s", serial, ...args], {
         encoding: "utf8",
         timeout: 60000,
         windowsHide: true,
     }).trim();
-}
-const sources = values.module.map((entry) => {
+const sources = moduleSpecs.map((entry) => {
     const separator = entry.lastIndexOf("#");
     if (separator <= 0) throw new Error("--module requires path.ts#factory.");
     return spriteAtlasSourceIdentity(
@@ -65,7 +75,7 @@ const sources = values.module.map((entry) => {
         entry.slice(separator + 1),
     );
 });
-const output = resolve(values.output);
+const output = resolve(outputPath);
 const producerIdentity = spriteAtlasProducerIdentity();
 const port = adb("forward", "tcp:0", `localabstract:${socket}`);
 if (!/^\d+$/.test(port))

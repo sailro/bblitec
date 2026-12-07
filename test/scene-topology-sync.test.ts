@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readdirSync } from "node:fs";
+import { mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { emitUpstreamGenerated } from "../src/upstream-lower.js";
@@ -16,6 +16,7 @@ test("both renderers synchronize a scene in one order, keep surviving uploads, a
         return;
     }
     const output = resolve("artifacts/scene-topology-sync");
+    rmSync(join(output, "upstream"), { recursive: true, force: true });
     mkdirSync(output, { recursive: true });
     // The shared units link against the upstream units a scene generates,
     // not against stubs of them; the engine factory's unit needs the

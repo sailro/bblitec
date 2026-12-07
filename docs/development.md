@@ -16,8 +16,8 @@ npm run scene -- process scene1
 npm run scene -- parity scene1
 ```
 
-- `scene` finds CMake through vswhere. Dependency scripts and Android need PATH, `CMAKE_COMMAND` or `-CMake`; on this
-  Windows host: `$env:CMAKE_COMMAND = 'C:/Program Files/Microsoft Visual Studio/18/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'`.
+- `scene` finds CMake through vswhere. Dependency scripts and Android need PATH, `CMAKE_COMMAND` or `-CMake` (Visual
+  Studio bundled CMake example: `$env:CMAKE_COMMAND = 'C:/Program Files/Microsoft Visual Studio/<version>/<edition>/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe'`).
 - Patches: [native/patches/manifest.json](../native/patches/manifest.json) lists each patch series, its builds, purpose and
   upstream state. `native/patch-identity.cmake` selects build series; `npm run patches:check` verifies the inventory and its consumers.
 - Built Dawn, LabSound, RmlUi and trimmed-SDL artifacts record source, patches and variants: configure refuses a mismatch,
@@ -122,15 +122,18 @@ Commands follow `npm run scene --`. Targets are registry IDs, local TypeScript o
 | `check <id> [--observe]` | Interaction check / its browser observation |
 | `validate <scene\|all> [--cold]` | Process, parity, status checks; `npm run sweep` = `validate all` |
 | `survey <entry.ts\|page.html>` | API readiness of an external entry |
-| `clean --report\|--orphans\|--all\|--pch\|--dlls\|--artifacts` | Clean outputs; orphan/all/artifact prune cache inputs unused for `--cache-days` (30); `process <id> --cold` recreates pruned inputs |
+| `clean --report\|--orphans\|--all\|--pch\|--dlls\|--artifacts` | Clean outputs; `--orphans` removes unowned builds, stray `dist-*` directories, and superseded `artifacts/vcpkg-installed/*` installs; orphan/all/artifact prune cache inputs unused for `--cache-days` (30); `process <id> --cold` recreates pruned inputs |
 
 - Build dist once with `npm run build`, then `node dist/src/scene-command.js` is faster. Rebuilds refuse while a
   consumer runs.
 - After restoring source files with preserved size/timestamps, use `npm run build -- --force`; it bypasses the
   metadata reuse check, not the consumer lock.
 - Finish generation before native builds and shared-header edits before concurrent builds. Logs go in `artifacts/`.
-- Ad-hoc sources use folders by stem and diagnostic-only comparisons. `--site-root <dir>` and `--public-dir <dir>` place
-  `/` URLs of sources outside the repository.
+- Ad-hoc sources use folders by stem and diagnostic-only comparisons. `bblitec` URL/page flags: `--public-dir <dir>`
+  maps deployment-relative assets (registry scenes use pinned `lab/public`), `--public-url <url>` serves unmapped
+  root-relative ones, `--site-url <url>` sets the base (default `http://localhost/`), `--site-root <dir>` and
+  `--site-public-dir <dir>` (falling back to `--public-dir`, then `--site-root`, default page directory) serve `/` for
+  HTML host pages as Vite does, and `--condition <name>` selects bundler conditions.
 
 ## Integrating a curated parity scene
 
@@ -194,6 +197,7 @@ Run focused checks per unit. Run the full set only for final validation of a com
 | `npm run test:fast` | Tests whose local test helpers do not launch subprocesses; includes compiler assertions |
 | `npm run test:native` | Tests with subprocess/native helpers, excluding the shader integration suite |
 | `npm run test:shaders` | Refresh all registered scene outputs, then run tool-backed shader integration tests |
+| `npm run test:upstream` | API snapshot check (`api check`) plus 10 corpus, pinned-condition/loader, and IR compiler tests |
 | `npm run test:scenes` | Scene sweep; interaction checks remain separate (`scene check <id>`) |
 
 Focused suites accept `-- --list`, `-- --test-concurrency N`, and `-- --test-name-pattern pattern`.
@@ -231,6 +235,9 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 - `--backend sdl_gpu|dawn|both` (default both; `BBLITE_BACKEND`), `--compiler auto|clangcl|msvc` (`BBLITE_DEV_COMPILER`),
   `BBLITE_CMAKE_GENERATOR`.
+- CMake presets live in [`native/CMakePresets.json`](../native/CMakePresets.json): `dev`/`dev-sdl`/`dev-dawn`,
+  minimal-size `min-sdl`/`min-sdl-audio-gamepad`/`min-dawn`, and sanitizer presets `dev-asan-win`,
+  `dev-asan-ubsan-posix`, and `dev-tsan-posix` (memory diagnosis: [debugging](debugging.md#memory)).
 - Build dirs: `native/build-<id>-release`, suffixed `-sdl_gpu`/`-dawn` for one backend. `parity`/`check` measure every
   compiled backend unless `--backend` (or an ambient `BBLITE_GPU_BACKEND`) selects one. Single-backend measurements
   default to the first compiled backend (SDL_GPU in a dual build).
@@ -265,7 +272,10 @@ node dist/src/scene-command.js neutrality <saved-baseline-directory>
 
 - Defaults use CPU affinity, RAM and Ninja history (`tools/model-build-scheduling.mjs`).
 - ccache keys are checkout-relative, so worktrees share hits. Units read content-addressed generated-header folders
-  (`native/native-header-cache.cmake`). The clang-cl PCH holds C headers only and keys on absolute paths.
+  (`native/native-header-cache.cmake`). The clang-cl PCH precompiles C++20 STL, `<bblite/runtime.hpp>`,
+  `<bblite/pal_image.hpp>` (when image codecs are active), and backend C headers via a forced-include exception record
+  (`bblite_pch_exceptions.hpp`) for Microsoft-ABI CatchableType copy constructors, sharing cache keys across trees under
+  ccache.
 - Other caches: `.cache/assets`, `artifacts/shader-cache` (Tint/DXC).
 
 ## Shader compilation
@@ -310,7 +320,7 @@ npm run package:demo -- --platform ios --scene tetris --jobs 3
 
 ## Updating Babylon Lite
 
-Update pin, package lock, corpus catalog and reference provenance together; then `npm run test:upstream`, full
+Update pin, package lock, corpus catalog and reference provenance together; then run `npm run test:upstream`, full
 generation, `npm run corpus:verify` and validation. Preview with
 `npm run corpus:manifest -- --previous-version <version> --previous-commit <sha>` before `--write`.
 
@@ -345,7 +355,7 @@ npm run api -- snapshot --write
 - `report --run` collects evidence from all tests and registered scenes, then runs semantic cases; failed tests or
   missing receipts block publication. `report` alone reuses receipts. Output: `artifacts/api-coverage` (`--output`).
 - Only successful lowering, generated pinned bodies, entry adapters and semantic cases earn credit; there is no PAL
-  completion percentage. `test:upstream` rejects snapshot drift from the pin.
+  completion percentage. Snapshot drift from the pin is checked by `api check` inside `npm run test:upstream`.
 
 ## Windows troubleshooting
 

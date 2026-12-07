@@ -7,6 +7,7 @@
 #include <bblite/js_error.hpp>
 #include <bblite/js_accessor.hpp>
 #include <bblite/js_case.hpp>
+#include <bblite/js_realm_state.hpp>
 #include <bblite/dom_event_state.hpp>
 
 // A function kept out of line (a cold path, or one its inlined callers only
@@ -3530,29 +3531,24 @@ private:
     Callback<void()> close_;
 };
 
-template <typename T> struct GeneratorPromise {
+/** Shared suspend/yield/close protocol for sync and async generator promises. */
+struct GeneratorPromiseBase {
     // Not an aggregate: a coroutine's promise is then default-constructed,
     // never initialized from the coroutine's parameters.
-    GeneratorPromise() = default;
-    Nullable<T> value;
+    GeneratorPromiseBase() = default;
     std::exception_ptr error;
     bool closing = false;
-    Iterator<T> get_return_object();
     std::suspend_always initial_suspend() const noexcept { return {}; }
-    std::suspend_always final_suspend() const noexcept { return {}; }
     struct Yield {
-        GeneratorPromise* promise;
+        const bool* closing;
         bool await_ready() const noexcept { return false; }
         void await_suspend(std::coroutine_handle<>) const noexcept {}
         void await_resume() const {
-            if (promise->closing)
+            if (*closing)
                 throw GeneratorClose{};
         }
     };
-    Yield yield_value(T result) {
-        value = std::move(result);
-        return {this};
-    }
+    [[nodiscard]] Yield suspend_yield() const noexcept { return {&closing}; }
     void return_void() const noexcept {}
     void unhandled_exception() noexcept {
         try {
@@ -3566,17 +3562,98 @@ template <typename T> struct GeneratorPromise {
     }
 };
 
+template <typename T> struct GeneratorPromise : GeneratorPromiseBase {
+    GeneratorPromise() = default;
+    Nullable<T> value;
+    Iterator<T> get_return_object();
+    std::suspend_always final_suspend() const noexcept { return {}; }
+    Yield yield_value(T result) {
+        value = std::move(result);
+        return suspend_yield();
+    }
+};
+
+namespace detail {
+
+/**
+ * Intrusive registration for suspended generator and async-generator frames so
+ * RealmScope teardown destroys abandoned frames whose opaque C++ coroutine
+ * locals hold GC references before CollectOnExit sweeps cycles.
+ */
+struct CoroutineFrameNode {
+    CoroutineFrameNode* prev = nullptr;
+    CoroutineFrameNode* next = nullptr;
+    void* owner = nullptr;
+    void (*dispose)(void*) noexcept = nullptr;
+};
+
+struct CoroutineFrameList {
+    CoroutineFrameNode head{};
+    CoroutineFrameList() noexcept {
+        head.prev = &head;
+        head.next = &head;
+    }
+    CoroutineFrameList(const CoroutineFrameList&) = delete;
+    CoroutineFrameList& operator=(const CoroutineFrameList&) = delete;
+    void link(CoroutineFrameNode& node) noexcept {
+        if (node.next)
+            return;
+        node.prev = head.prev;
+        node.next = &head;
+        head.prev->next = &node;
+        head.prev = &node;
+    }
+    static void unlink(CoroutineFrameNode& node) noexcept {
+        if (!node.next)
+            return;
+        node.prev->next = node.next;
+        node.next->prev = node.prev;
+        node.prev = nullptr;
+        node.next = nullptr;
+    }
+    ~CoroutineFrameList() noexcept {
+        while (head.next != &head) {
+            CoroutineFrameNode* node = head.next;
+            unlink(*node);
+            if (node->dispose)
+                node->dispose(node->owner);
+        }
+    }
+};
+
+[[nodiscard]] inline CoroutineFrameList& coroutine_frames() {
+    return realm_scratch<CoroutineFrameList>();
+}
+
+} // namespace detail
+
 /** A generator call owns suspended source locals; aliases share its position. */
 template <typename T> struct GeneratorFrame {
     std::coroutine_handle<GeneratorPromise<T>> handle;
+    detail::CoroutineFrameNode frame_node{};
     bool started = false;
     bool executing = false;
-    explicit GeneratorFrame(std::coroutine_handle<GeneratorPromise<T>> frame) : handle(frame) {}
+    explicit GeneratorFrame(std::coroutine_handle<GeneratorPromise<T>> frame) : handle(frame) {
+        frame_node.owner = this;
+        frame_node.dispose = &dispose_node;
+        detail::coroutine_frames().link(frame_node);
+    }
     ~GeneratorFrame() {
+        detail::CoroutineFrameList::unlink(frame_node);
+        destroy_handle();
+    }
+    void destroy_handle() noexcept {
         if (handle) {
             const GeneratorDisposal disposing;
-            handle.destroy();
+            std::exchange(handle, {}).destroy();
         }
+    }
+    static void dispose_node(void* owner) noexcept {
+        static_cast<GeneratorFrame*>(owner)->destroy_handle();
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        if (handle)
+            visitor(handle.promise().value);
     }
     Nullable<T> resume(bool close) {
         if (executing)
@@ -3604,7 +3681,7 @@ template <typename T> struct GeneratorFrame {
 };
 
 template <typename T> Iterator<T> GeneratorPromise<T>::get_return_object() {
-    auto frame = std::make_shared<GeneratorFrame<T>>(
+    auto frame = make_gc_shared<GeneratorFrame<T>>(
         std::coroutine_handle<GeneratorPromise<T>>::from_promise(*this));
     const auto pull = make_closure(frame, [](auto& owner) { return owner->resume(false); });
     return Iterator<T>(pull,

@@ -8,9 +8,9 @@ import {
     writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { PNG } from "pngjs";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import {
     iosCaptureEnvironment,
     iosRenderedFrames,
@@ -24,59 +24,96 @@ import {
     verifyBuildIdentity,
     verifyDeployedPayload,
 } from "../dist/src/tooling/native-run.js";
-import {
-    contentFingerprint,
-    writeJsonRecord,
-} from "../dist/src/tooling/records.js";
+import { contentFingerprint } from "../dist/src/tooling/records.js";
+import { writeReport } from "../dist/src/tooling/reports.js";
 import { parseBackendName } from "../dist/src/tooling/backends.js";
 import { expandTape } from "../dist/src/tooling/check-spec.js";
+import {
+    flagNumber,
+    hasHelpFlag,
+    parseFlags,
+    usageFromSpec,
+} from "../dist/src/tooling/flags.js";
 
 /** @import { IosSimulator } from "../dist/src/ios-simulator.js" */
 
-const { values } = parseArgs({
-    options: {
-        scene: { type: "string" },
-        device: { type: "string" },
-        bundle: { type: "string" },
-        "build-directory": { type: "string" },
-        output: { type: "string" },
-        app: { type: "string", default: "org.bblite.prototype" },
-        backend: { type: "string", default: "dawn" },
-        frame: { type: "string" },
-        "max-frames": { type: "string" },
-        "runtime-trace": { type: "boolean", default: false },
-        replay: { type: "string" },
-        lifecycle: { type: "boolean", default: false },
-        "render-state": { type: "boolean", default: false },
-        "canvas-only": { type: "boolean", default: false },
-    },
-});
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = {
+    value: [
+        "--scene",
+        "--device",
+        "--bundle",
+        "--build-directory",
+        "--output",
+        "--app",
+        "--backend",
+        "--frame",
+        "--max-frames",
+        "--replay",
+    ],
+    boolean: [
+        "--runtime-trace",
+        "--lifecycle",
+        "--render-state",
+        "--canvas-only",
+    ],
+};
+const USAGE = `Usage: node tools/ios-smoke.mjs ${usageFromSpec(FLAGS)}`;
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "ios-smoke");
 if (process.platform !== "darwin")
     throw new Error("iOS Simulator smoke requires macOS and Xcode.");
-if (!values.scene || !values.device || !values.bundle || !values.output) {
+const sceneId = parsed.values.get("--scene");
+const deviceName = parsed.values.get("--device");
+const bundlePath = parsed.values.get("--bundle");
+const outputDir = parsed.values.get("--output");
+if (!sceneId || !deviceName || !bundlePath || !outputDir) {
     throw new Error("Use --scene, --device, --bundle and --output.");
 }
-if (!/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/.test(values.app))
+const app = parsed.values.get("--app") ?? "org.bblite.prototype";
+if (!/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/.test(app))
     throw new Error("Invalid application ID.");
-const backend = parseBackendName(values.backend, "--backend", false);
-const frame = values.frame === undefined ? undefined : Number(values.frame);
+const backend = parseBackendName(
+    parsed.values.get("--backend") ?? "dawn",
+    "--backend",
+    false,
+);
+const frame = flagNumber(parsed, "--frame", "ios-smoke");
 if (
     frame !== undefined &&
     (!Number.isSafeInteger(frame) || frame < 0 || frame > 1000000)
 ) {
     throw new Error("--frame must be an integer in [0, 1000000].");
 }
-if (values.lifecycle && (frame === undefined || frame < 60))
-    throw new Error("--lifecycle requires an explicit --frame of at least 60.");
+const maxFrames = flagNumber(parsed, "--max-frames", "ios-smoke");
 if (
-    values.replay !== undefined &&
-    (frame === undefined || !values.replay.trim())
+    maxFrames !== undefined &&
+    (!Number.isSafeInteger(maxFrames) || maxFrames < 1)
 ) {
+    throw new Error(
+        `ios-smoke: --max-frames must be a positive safe integer (got '${parsed.values.get("--max-frames")}').`,
+    );
+}
+const lifecycle = parsed.flags.has("--lifecycle");
+const replay = parsed.values.get("--replay");
+const buildDirectory = parsed.values.get("--build-directory");
+const runtimeTrace = parsed.flags.has("--runtime-trace");
+const renderStateFlag = parsed.flags.has("--render-state");
+const canvasOnly = parsed.flags.has("--canvas-only");
+if (lifecycle && (frame === undefined || frame < 60))
+    throw new Error("--lifecycle requires an explicit --frame of at least 60.");
+if (replay !== undefined && (frame === undefined || !replay.trim())) {
     throw new Error(
         "--replay requires a nonempty input tape and an explicit --frame.",
     );
 }
-const output = resolve(values.output);
+holdDistLock("ios-smoke");
+const output = resolve(outputDir);
 mkdirSync(output, { recursive: true });
 let log = "";
 /**
@@ -205,46 +242,39 @@ async function lifecycleLaunch(
  */
 const receipt = {
     platform: "ios-simulator",
-    scene: values.scene,
+    scene: sceneId,
     backend,
     runId: randomUUID(),
-    bundle: resolve(values.bundle),
-    bundleSha256: contentFingerprint([values.bundle]),
+    bundle: resolve(bundlePath),
+    bundleSha256: contentFingerprint([bundlePath]),
     passed: false,
 };
 /** @type {string | undefined} */
 let launchedDevice;
 try {
-    const scene = resolveScene(values.scene);
+    const scene = resolveScene(sceneId);
     const captureEnvironment = iosCaptureEnvironment(scene, backend, {
         ...(frame === undefined ? {} : { frame }),
-        ...(values["max-frames"] === undefined
-            ? {}
-            : { maxFrames: Number(values["max-frames"]) }),
-        canvasOnly: values["canvas-only"],
-        runtimeTrace: values["runtime-trace"],
-        ...(values.replay === undefined
+        ...(maxFrames === undefined ? {} : { maxFrames }),
+        canvasOnly,
+        runtimeTrace,
+        ...(replay === undefined
             ? {}
             : {
-                  tape: expandTape(values.replay.split(",")),
+                  tape: expandTape(replay.split(",")),
                   testPass: false,
               }),
     });
     const executable = join(receipt.bundle, "bblite_native");
-    verifyDeployedPayload(executable, scene.output, values["build-directory"]);
+    verifyDeployedPayload(executable, scene.output, buildDirectory);
     const device = selectIosSimulator(
         simctl(["list", "devices", "available", "--json"]),
-        values.device,
+        deviceName,
     );
     receipt.device = device;
     simctl(["bootstatus", device.udid, "-b"], process.env, 180000);
     simctl(["install", device.udid, receipt.bundle]);
-    const container = simctl([
-        "get_app_container",
-        device.udid,
-        values.app,
-        "data",
-    ]);
+    const container = simctl(["get_app_container", device.udid, app, "data"]);
     const screenshot = join(container, "Documents", `${receipt.runId}.png`);
     const stamp = join(container, "Documents", `${receipt.runId}.stamp`);
     const renderState = join(container, "Documents", `${receipt.runId}.json`);
@@ -253,12 +283,10 @@ try {
         BBLITE_RUN_ID: receipt.runId,
         BBLITE_SCREENSHOT: screenshot,
         BBLITE_BUILD_STAMP_OUT: stamp,
-        ...(values.lifecycle
+        ...(lifecycle
             ? { BBLITE_MEM_PROFILE: "1", BBLITE_TEST_PASS: "0" }
             : {}),
-        ...(values["render-state"]
-            ? { BBLITE_RENDER_CAPTURE: renderState }
-            : {}),
+        ...(renderStateFlag ? { BBLITE_RENDER_CAPTURE: renderState } : {}),
         SDL_ASSERT: "abort",
     };
     receipt.environment = environment;
@@ -276,14 +304,14 @@ try {
         "--console",
         "--terminate-running-process",
         device.udid,
-        values.app,
+        app,
     ];
-    if (values.lifecycle)
+    if (lifecycle)
         receipt.lifecycle = await lifecycleLaunch(
             launchArguments,
             launchEnvironment,
             device.udid,
-            values.app,
+            app,
             screenshot,
         );
     else simctl(launchArguments, launchEnvironment, 120000);
@@ -293,15 +321,14 @@ try {
     const png = PNG.sync.read(readFileSync(screenshot));
     copyFileSync(screenshot, join(output, "capture.png"));
     copyFileSync(stamp, join(output, "build-stamp.txt"));
-    if (values["render-state"])
-        copyFileSync(renderState, join(output, "render.json"));
+    if (renderStateFlag) copyFileSync(renderState, join(output, "render.json"));
     Object.assign(receipt, {
         passed: true,
         width: png.width,
         height: png.height,
     });
     console.log(
-        `iOS Simulator smoke passed: ${values.scene}, ${backend}, ${device.name}, ${png.width}x${png.height}. ${output}`,
+        `iOS Simulator smoke passed: ${sceneId}, ${backend}, ${device.name}, ${png.width}x${png.height}. ${output}`,
     );
 } catch (error) {
     receipt.error = error instanceof Error ? error.message : String(error);
@@ -309,7 +336,7 @@ try {
 } finally {
     if (launchedDevice) {
         try {
-            simctl(["terminate", launchedDevice, values.app]);
+            simctl(["terminate", launchedDevice, app]);
         } catch (error) {
             console.error(
                 `Simulator cleanup: ${error instanceof Error ? error.message : String(error)}`,
@@ -317,5 +344,9 @@ try {
         }
     }
     writeFileSync(join(output, "simulator.log"), log);
-    writeJsonRecord(join(output, "report.json"), receipt);
+    writeReport(
+        join(output, "report.json"),
+        { tool: "ios-smoke", backend },
+        receipt,
+    );
 }

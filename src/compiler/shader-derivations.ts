@@ -14,48 +14,9 @@ import {
 import { isPinnedType } from "./data-types.js";
 import type { ShaderStage } from "../shader-ir.js";
 
-/**
- * One own key of a record: plain data generation knows, plain data some of
- * whose leaves only the run time holds (`RuntimeLeaf`), `undefined`, or a
- * value only the run time holds.
- */
-export type RecordFact =
-    | { readonly json: unknown }
-    | { readonly partial: unknown }
-    | "undefined"
-    | "runtime";
-
-/** A record's own keys in order, with what each holds. */
-export type RecordFacts = ReadonlyMap<string, RecordFact>;
-
-/** What `createShaderMaterial` read its options as, carried by the material. */
-export interface ShaderCreation {
-    readonly options: RecordFacts;
-    /** The binding that named the options object, in the scope that read it. */
-    readonly binding?: { readonly symbol: ts.Symbol; readonly scope: object };
-    /** The creation expression, and its per-material immutable side-table facts. */
-    readonly site?: ts.CallExpression;
-}
-
-/** A `get` of a recipe map: the map, and the material key as spelled there. */
-export interface ShaderRecipeLookup {
-    readonly map: ts.Symbol;
-    readonly engineCpp: string;
-}
-
-export type ShaderDerivationContext = Pick<
+type ShaderDerivationContext = Pick<
     LoweringServices,
-    | "checker"
-    | "compileValue"
-    | "cppString"
-    | "evaluationOrder"
-    | "fail"
-    | "objectProperty"
-    | "program"
-    | "propertyName"
-    | "sceneManifest"
-    | "symbols"
-    | "unwrap"
+    "checker" | "program" | "symbols"
 >;
 
 /** `createShaderMaterial` calls whose options spread a member chain. */

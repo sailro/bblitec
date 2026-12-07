@@ -189,8 +189,7 @@ void attach_scene_skeleton(
     // draw binds the skeleton's palette texture, and its vertex stage
     // reads the joint and weight streams above. These three marks are
     // this port's spelling of that: deformation on, the palette carried
-    // by the pin's own per-bone texture rather than the transcribed
-    // 64-matrix block, and the mesh skinned.
+    // by the pin's own per-bone texture, and the mesh skinned.
     mesh_record.gpu_deformation = true;
     mesh_record.pinned_bone_palette = true;
     mesh_record.skinned = true;

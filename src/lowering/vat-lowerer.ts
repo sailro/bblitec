@@ -1,10 +1,10 @@
 import ts from "typescript";
-import { pinnedErrorCode, pinnedErrorCodeOf } from "./pinned-error.js";
+import { pinnedErrorCode } from "./pinned-error.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 import { lowerGltfVatBinding } from "./gltf/vat-binding.js";
 import { lowerPinnedBody } from "./pinned-body-lowerer.js";
 import { lowerPinnedFunction } from "./pinned-function-lowerer.js";
-import { absentBinding } from "./pinned-numeric-lowerer.js";
+import { absentBinding, type PinnedBinding } from "./pinned-numeric-lowerer.js";
 import { lowerPreparedVatValidation } from "./vat-prepared.js";
 
 import { recordAt } from "../compiler/record-access.js";
@@ -37,35 +37,6 @@ export class VatLowerer {
     }): LoweredSource {
         const file = this.context.sourceFile(VAT_MODULE);
         const defaultFrameRate = this.pinnedDefaultFrameRate(file);
-        // `attachVat`'s own initial write and `play`'s: params = (fromRow,
-        // fromRow + frameCount - 1, offset ?? 0, fps ?? clip.fps).
-        this.assertInventory(
-            this.context.functionDeclaration(VAT_MODULE, "attachVat")
-                .declaration,
-            "attachVat",
-            [
-                "variable statement",
-                "if statement",
-                "expression statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "expression statement",
-                "expression statement",
-                "variable statement",
-                "expression statement",
-                "if statement",
-                "expression statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "variable statement",
-                "expression statement",
-                "return statement",
-            ],
-        );
         // The per-clip bake loop `bake_vat` restates: the empty-clip refusal,
         // the palette read, the row block per clip, and the rows themselves.
         this.assertInventory(
@@ -187,44 +158,8 @@ ${options.baked ? this.lowerBake() : ""}VatHandle attach_vat(
     return handle;
 }
 
-void vat_play(
-    Engine& engine,
-    VatHandle handle,
-    const std::string& clip,
-    std::optional<double> offset,
-    std::optional<double> fps) {
-    VatData& vat = vat_data(engine, handle);
-    if (vat.bake >= engine.vat_bakes.size()) return;
-    const VatBakeRecord& bake = engine.vat_bakes[vat.bake];
-    const VatClipRow* row = vat_clip(bake, clip);
-    // The pin returns without writing for a clip the bake does not carry.
-    if (!row) return;
-    vat.settings[0] = static_cast<float>(row->from_row);
-    vat.settings[1] =
-        static_cast<float>(row->from_row + row->frame_count - 1.0);
-    vat.settings[2] = static_cast<float>(offset.value_or(0.0));
-    vat.settings[3] = static_cast<float>(fps ? *fps : row->fps);
-${
-    options.time
-        ? `    // writeUbo uploads the whole block, whose clock lane is the handle's
-    // own clock: a setVatTime write does not survive it.
-    vat.settings[4] = vat.time;
-`
-        : ""
-}\
-    vat.settings_version += 1;
-}
-
-void vat_update(
-    Engine& engine,
-    VatHandle handle,
-    double delta_seconds) {
-    VatData& vat = vat_data(engine, handle);
-    vat.time += static_cast<float>(delta_seconds);
-    vat.settings[4] = vat.time;
-    vat.settings_version += 1;
-}
-${options.instances ? this.lowerSetInstances() : ""}${options.time ? this.lowerSetTime() : ""}${options.instanceStorage ? this.lowerSetInstanceStorage() : ""}${options.prepared ? this.lowerPrepared() : ""}
+${this.lowerHandlePlay(options.time ?? false)}
+${this.lowerHandleUpdate()}${options.instances ? this.lowerSetInstances() : ""}${options.time ? this.lowerSetTime() : ""}${options.instanceStorage ? this.lowerSetInstanceStorage() : ""}${options.prepared ? this.lowerPrepared() : ""}
 VatClipRow vat_clip_row(
     Engine& engine,
     VatBake baked,
@@ -291,11 +226,6 @@ void seek_vat(Engine& engine, double seconds) {
      * Sibling payloads with byte-identical data share one GPU texture, as
      * upstream.
      */
-    /** The pinned error code whose message the table spells so. */
-    private errorCode(message: string): number {
-        return pinnedErrorCodeOf(this.context, message);
-    }
-
     private lowerPrepared(): string {
         // The result keeps every validated field but the data, which only
         // the texture holds; the sharing is the GPU's alone.
@@ -528,92 +458,443 @@ VatBake bake_vat(
 `;
     }
 
-    /**
-     * `setVatTime`: one Float32 write at byte 16 of the settings block, the
-     * lane the handle's update fills from its own clock, which stays as it
-     * was. The handle's whole-block writes put that clock back.
-     */
-    private lowerSetTime(): string {
-        const declaration = this.context.functionDeclaration(
-            VAT_MODULE,
-            "setVatTime",
-        ).declaration;
-        this.context.assertStatementShapes(
-            declaration.body!,
-            declaration.body!.statements,
-            `
-            const vat = mesh.vat;
-            if (!vat) {
-                ThrowLiteError(${this.errorCode("setVatTime: mesh has no VAT data.")});
-            }
-            const time = (_vatTime ??= new Float32Array(1));
-            time[0] = seconds;
-            engine._device.queue.writeBuffer(vat.settingsBuffer, 16, time);
-        `,
-            "VAT clock write",
-        );
-        const attach = this.context.functionDeclaration(
+    /** Look up one method on `attachVat`'s `handle` literal. */
+    private attachHandleMethod(name: string): {
+        file: ts.SourceFile;
+        attach: ts.FunctionDeclaration;
+        method: ts.MethodDeclaration & { body: ts.Block };
+    } {
+        const { file, declaration: attach } = this.context.functionDeclaration(
             VAT_MODULE,
             "attachVat",
-        ).declaration;
-        for (const shape of [
-            "device.queue.writeBuffer(settingsBuffer, 0, ubo.buffer, ubo.byteOffset, 32)",
-            "ubo[4] = time",
-        ])
-            this.context.expectShapeCount(
-                attach,
-                shape,
-                "VAT settings block write",
+        );
+        const handle = this.context.unwrapExpression(
+            this.context.variableInitializer(attach, "handle"),
+        );
+        const method = ts.isObjectLiteralExpression(handle)
+            ? handle.properties.find(
+                  (property): property is ts.MethodDeclaration =>
+                      ts.isMethodDeclaration(property) &&
+                      this.context.propertyName(property.name) === name,
+              )
+            : undefined;
+        if (!method?.body) {
+            return this.context.contractError(
+                handle,
+                `Expected the VatHandle literal to carry ${name}.`,
             );
-        const code = pinnedErrorCode(this.context, declaration);
-        return `
-// ${this.context.provenance(VAT_MODULE, "setVatTime")}
-void set_vat_time(Engine& engine, MeshHandle mesh, double seconds) {
-    MeshRecord& record = vat_mesh(engine, mesh);
-    if (!record.has_vat) throw std::runtime_error("#${code}");
-    record.vat.settings[4] = static_cast<float>(seconds);
-    record.vat.settings_version += 1;
+        }
+        return {
+            file,
+            attach,
+            method: method as ts.MethodDeclaration & { body: ts.Block },
+        };
+    }
+
+    /**
+     * `VatHandle.play`, lowered directly from `attachVat`'s handle literal.
+     * The clip lookup binds `c`, the four settings lanes lower from the pin's
+     * own expressions, and `writeUbo()` flushes the whole settings block.
+     */
+    private lowerHandlePlay(hasTime: boolean): string {
+        const { file, method } = this.attachHandleMethod("play");
+        const body = lowerPinnedBody(file, method.body.statements, {
+            bindings: new Map<string, PinnedBinding>([
+                ["ubo", { cpp: "vat.settings", type: "f32" }],
+                [
+                    "opts?.offset",
+                    {
+                        cpp: "*offset",
+                        type: "scalar",
+                        nullish: "!offset.has_value()",
+                    },
+                ],
+                [
+                    "opts.offset",
+                    {
+                        cpp: "*offset",
+                        type: "scalar",
+                        nullish: "!offset.has_value()",
+                    },
+                ],
+                [
+                    "opts?.fps",
+                    {
+                        cpp: "*fps",
+                        type: "scalar",
+                        nullish: "!fps.has_value()",
+                    },
+                ],
+                [
+                    "opts.fps",
+                    {
+                        cpp: "*fps",
+                        type: "scalar",
+                        nullish: "!fps.has_value()",
+                    },
+                ],
+            ]),
+            calls: new Map(),
+            statement: (statement, lowerer, indent) => {
+                if (
+                    ts.isVariableStatement(statement) &&
+                    statement.declarationList.declarations.length === 1
+                ) {
+                    const decl = statement.declarationList.declarations[0]!;
+                    if (
+                        ts.isIdentifier(decl.name) &&
+                        decl.initializer &&
+                        sameSource(decl.initializer, "baked.clips[name]")
+                    ) {
+                        const local = decl.name.text;
+                        lowerer.bindPorts(
+                            [
+                                [
+                                    local,
+                                    {
+                                        cpp: "row",
+                                        type: "opaque",
+                                        absentCpp: "row == nullptr",
+                                    },
+                                ],
+                                [
+                                    `${local}.fromRow`,
+                                    { cpp: "row->from_row", type: "scalar" },
+                                ],
+                                [
+                                    `${local}.frameCount`,
+                                    { cpp: "row->frame_count", type: "scalar" },
+                                ],
+                                [
+                                    `${local}.fps`,
+                                    { cpp: "row->fps", type: "scalar" },
+                                ],
+                            ],
+                            decl,
+                        );
+                        return [
+                            `${indent}const VatClipRow* row = vat_clip(bake, clip);`,
+                        ];
+                    }
+                }
+                if (
+                    ts.isExpressionStatement(statement) &&
+                    sameSource(statement.expression, "writeUbo()")
+                ) {
+                    return hasTime
+                        ? [
+                              `${indent}// writeUbo uploads the whole block, whose clock lane is the handle's`,
+                              `${indent}// own clock: a setVatTime write does not survive it.`,
+                              `${indent}vat.settings[4] = vat.time;`,
+                              `${indent}vat.settings_version += 1;`,
+                          ]
+                        : [`${indent}vat.settings_version += 1;`];
+                }
+                return undefined;
+            },
+        });
+        return `// ${this.context.provenance(VAT_MODULE, "attachVat.play")}
+void vat_play(
+    Engine& engine,
+    VatHandle handle,
+    const std::string& clip,
+    std::optional<double> offset,
+    std::optional<double> fps) {
+    VatData& vat = vat_data(engine, handle);
+    if (vat.bake >= engine.vat_bakes.size()) return;
+    const VatBakeRecord& bake = engine.vat_bakes[vat.bake];
+${body}
+}`;
+    }
+
+    /**
+     * `VatHandle.update`, lowered directly from `attachVat`'s handle literal.
+     */
+    private lowerHandleUpdate(): string {
+        const { file, method } = this.attachHandleMethod("update");
+        const body = lowerPinnedBody(file, method.body.statements, {
+            bindings: new Map<string, PinnedBinding>([
+                ["time", { cpp: "time", type: "scalar" }],
+                ["dt", { cpp: "delta_seconds", type: "scalar" }],
+                ["ubo", { cpp: "vat.settings", type: "f32" }],
+            ]),
+            calls: new Map(),
+            statement: (statement, _lowerer, indent) => {
+                if (
+                    ts.isExpressionStatement(statement) &&
+                    sameSource(statement.expression, "writeUbo()")
+                ) {
+                    return [`${indent}vat.settings_version += 1;`];
+                }
+                return undefined;
+            },
+        });
+        return `// ${this.context.provenance(VAT_MODULE, "attachVat.update")}
+void vat_update(
+    Engine& engine,
+    VatHandle handle,
+    double delta_seconds) {
+    VatData& vat = vat_data(engine, handle);
+    double time = static_cast<double>(vat.time);
+${body}
+    vat.time = static_cast<float>(time);
 }
 `;
     }
 
     /**
-     * \`setVatInstanceStorage\`: the pin's checks, then the buffer the VAT
-     * picking projection binds for thin instances.
+     * `setVatTime`, lowered directly from `src/vat/vat-baker.ts#setVatTime`:
+     * the guard, the lane assignment, and the byte offset written to the
+     * settings buffer all flow from the pinned AST.
+     */
+    private lowerSetTime(): string {
+        const { file, declaration } = this.context.functionDeclaration(
+            VAT_MODULE,
+            "setVatTime",
+        );
+        const body = lowerPinnedBody(file, declaration.body!.statements, {
+            bindings: new Map<string, PinnedBinding>([
+                ["seconds", { cpp: "seconds", type: "scalar" }],
+                [
+                    "mesh.vat",
+                    {
+                        cpp: "record.vat",
+                        type: "opaque",
+                        absentCpp: "!record.has_vat",
+                    },
+                ],
+            ]),
+            calls: new Map(),
+            statement: (statement, lowerer, indent) => {
+                if (
+                    ts.isVariableStatement(statement) &&
+                    statement.declarationList.declarations.length === 1
+                ) {
+                    const decl = statement.declarationList.declarations[0]!;
+                    if (ts.isIdentifier(decl.name) && decl.initializer) {
+                        if (sameSource(decl.initializer, "mesh.vat")) {
+                            lowerer.bindPorts(
+                                [
+                                    [
+                                        decl.name.text,
+                                        {
+                                            cpp: "record.vat",
+                                            type: "opaque",
+                                            absentCpp: "!record.has_vat",
+                                        },
+                                    ],
+                                ],
+                                decl,
+                            );
+                            return [];
+                        }
+                        const init = this.context.unwrapExpression(
+                            decl.initializer,
+                        );
+                        if (
+                            ts.isBinaryExpression(init) &&
+                            init.operatorToken.kind ===
+                                ts.SyntaxKind.QuestionQuestionEqualsToken &&
+                            ts.isNewExpression(init.right) &&
+                            ts.isIdentifier(init.right.expression) &&
+                            init.right.expression.text === "Float32Array" &&
+                            init.right.arguments?.length === 1
+                        ) {
+                            const count = this.context.numericValue(
+                                init.right.arguments[0]!,
+                                file,
+                            );
+                            lowerer.bindLocal(decl.name, {
+                                cpp: "time_lane",
+                                type: "f32",
+                            });
+                            return [
+                                `${indent}std::array<float, ${count}> time_lane{};`,
+                            ];
+                        }
+                    }
+                }
+                if (ts.isExpressionStatement(statement)) {
+                    const expr = this.context.unwrapExpression(
+                        statement.expression,
+                    );
+                    const thrown = this.throwLiteErrorStatement(
+                        expr,
+                        statement,
+                        indent,
+                    );
+                    if (thrown) return thrown;
+                    if (
+                        ts.isCallExpression(expr) &&
+                        ts.isPropertyAccessExpression(expr.expression) &&
+                        this.context
+                            .propertyPath(expr.expression)
+                            ?.join(".") ===
+                            "engine._device.queue.writeBuffer" &&
+                        expr.arguments.length === 3
+                    ) {
+                        const offsetCpp = lowerer.expression(
+                            expr.arguments[1]!,
+                        );
+                        const sourceCpp = lowerer.binding(
+                            this.context.unwrapExpression(expr.arguments[2]!),
+                        )?.cpp;
+                        if (!sourceCpp) {
+                            this.context.contractError(
+                                expr.arguments[2]!,
+                                "Expected writeBuffer source in setVatTime.",
+                            );
+                        }
+                        return [
+                            `${indent}const std::size_t lane = static_cast<std::size_t>(${offsetCpp}) / sizeof(float);`,
+                            `${indent}record.vat.settings.at(lane) = ${sourceCpp}[0];`,
+                            `${indent}record.vat.settings_version += 1;`,
+                        ];
+                    }
+                }
+                return undefined;
+            },
+        });
+        return `
+// ${this.context.provenance(VAT_MODULE, "setVatTime")}
+void set_vat_time(Engine& engine, MeshHandle mesh, double seconds) {
+    MeshRecord& record = vat_mesh(engine, mesh);
+${body}
+}
+`;
+    }
+
+    private throwLiteErrorStatement(
+        expression: ts.Expression,
+        statement: ts.Statement,
+        indent: string,
+    ): string[] | undefined {
+        if (
+            ts.isCallExpression(expression) &&
+            ts.isIdentifier(expression.expression) &&
+            expression.expression.text === "ThrowLiteError"
+        ) {
+            return [
+                `${indent}throw std::runtime_error("#${pinnedErrorCode(this.context, statement)}");`,
+            ];
+        }
+        return undefined;
+    }
+
+    /**
+     * `setVatInstanceStorage`, lowered directly from
+     * `src/vat/vat-baker.ts#setVatInstanceStorage`: every validation guard and
+     * error code flows from the pinned AST.
      */
     private lowerSetInstanceStorage(): string {
-        const declaration = this.context.functionDeclaration(
+        const { file, declaration } = this.context.functionDeclaration(
             VAT_MODULE,
             "setVatInstanceStorage",
-        ).declaration;
-        this.context.assertStatementShapes(
-            declaration.body!,
-            declaration.body!.statements,
-            `
-            const vat = mesh.vat;
-            if (!vat) {
-                ThrowLiteError(${this.errorCode("setVatInstanceStorage: mesh has no VAT data.")});
-            }
-            if (buffer && (buffer._destroyed || buffer._engine !== engine || !engine._storageBuffers?.has(buffer))) {
-                ThrowLiteError(${this.errorCode("setVatInstanceStorage requires a live StorageBuffer from the same engine.")});
-            }
-            vat._instanceStorage = buffer;
-        `,
-            "VAT instance storage",
         );
-        const [, missing, invalid] = declaration.body!.statements;
+        const body = lowerPinnedBody(file, declaration.body!.statements, {
+            bindings: new Map<string, PinnedBinding>([
+                [
+                    "mesh.vat",
+                    {
+                        cpp: "record.vat",
+                        type: "opaque",
+                        absentCpp: "!record.has_vat",
+                    },
+                ],
+                [
+                    "buffer",
+                    {
+                        cpp: "buffer",
+                        type: "opaque",
+                        absentCpp: "!buffer.has_value()",
+                    },
+                ],
+                [
+                    "buffer._destroyed",
+                    {
+                        cpp: "(buffer->value >= engine.storage_buffers.size() || engine.storage_buffers[buffer->value].disposed)",
+                        type: "bool",
+                    },
+                ],
+            ]),
+            calls: new Map(),
+            expression: (expression) => {
+                const unwrapped = this.context.unwrapExpression(expression);
+                if (
+                    ts.isBinaryExpression(unwrapped) &&
+                    unwrapped.operatorToken.kind ===
+                        ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+                    sameSource(unwrapped.left, "buffer._engine") &&
+                    sameSource(unwrapped.right, "engine")
+                ) {
+                    // Single-engine native binding settles cross-engine identity at generation.
+                    return "false";
+                }
+                if (
+                    ts.isCallExpression(unwrapped) &&
+                    sameSource(unwrapped, "engine._storageBuffers?.has(buffer)")
+                ) {
+                    return "(buffer->value < engine.storage_buffers.size() && engine.storage_buffers[buffer->value].registered)";
+                }
+                return undefined;
+            },
+            statement: (statement, lowerer, indent) => {
+                if (
+                    ts.isVariableStatement(statement) &&
+                    statement.declarationList.declarations.length === 1
+                ) {
+                    const decl = statement.declarationList.declarations[0]!;
+                    if (
+                        ts.isIdentifier(decl.name) &&
+                        decl.initializer &&
+                        sameSource(decl.initializer, "mesh.vat")
+                    ) {
+                        lowerer.bindPorts(
+                            [
+                                [
+                                    decl.name.text,
+                                    {
+                                        cpp: "record.vat",
+                                        type: "opaque",
+                                        absentCpp: "!record.has_vat",
+                                    },
+                                ],
+                            ],
+                            decl,
+                        );
+                        return [];
+                    }
+                }
+                if (ts.isExpressionStatement(statement)) {
+                    const expr = this.context.unwrapExpression(
+                        statement.expression,
+                    );
+                    const thrown = this.throwLiteErrorStatement(
+                        expr,
+                        statement,
+                        indent,
+                    );
+                    if (thrown) return thrown;
+                    if (
+                        ts.isBinaryExpression(expr) &&
+                        expr.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+                        sameSource(expr.left, "vat._instanceStorage") &&
+                        sameSource(expr.right, "buffer")
+                    ) {
+                        return [
+                            `${indent}record.vat.instance_storage = buffer;`,
+                        ];
+                    }
+                }
+                return undefined;
+            },
+        });
         return `
 // ${this.context.provenance(VAT_MODULE, "setVatInstanceStorage")}
 void set_vat_instance_storage(Engine& engine, MeshHandle mesh,
                               std::optional<StorageBufferHandle> buffer) {
     MeshRecord& record = vat_mesh(engine, mesh);
-    if (!record.has_vat) throw std::runtime_error("#${pinnedErrorCode(this.context, missing!)}");
-    // \`buffer._engine !== engine\` is settled at generation.
-    if (buffer && (buffer->value >= engine.storage_buffers.size() ||
-                   engine.storage_buffers[buffer->value].disposed ||
-                   !engine.storage_buffers[buffer->value].registered))
-        throw std::runtime_error("#${pinnedErrorCode(this.context, invalid!)}");
-    record.vat.instance_storage = buffer;
+${body}
 }
 `;
     }
@@ -626,27 +907,11 @@ void set_vat_instance_storage(Engine& engine, MeshHandle mesh,
      * on.
      */
     private lowerSetInstances(): string {
-        const { file, declaration } = this.context.functionDeclaration(
-            VAT_MODULE,
-            "attachVat",
-        );
-        const handle = this.context.unwrapExpression(
-            this.context.variableInitializer(declaration, "handle"),
-        );
-        const setInstances = ts.isObjectLiteralExpression(handle)
-            ? handle.properties.find(
-                  (property): property is ts.MethodDeclaration =>
-                      ts.isMethodDeclaration(property) &&
-                      this.context.propertyName(property.name) ===
-                          "setInstances",
-              )
-            : undefined;
-        if (!setInstances?.body) {
-            return this.context.contractError(
-                handle,
-                "Expected the VatHandle literal to carry setInstances.",
-            );
-        }
+        const {
+            file,
+            attach: declaration,
+            method: setInstances,
+        } = this.attachHandleMethod("setInstances");
         const upload = this.context.unwrapExpression(
             this.context.variableInitializer(declaration, "uploadInstances"),
         );

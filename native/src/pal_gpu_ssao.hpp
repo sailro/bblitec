@@ -585,9 +585,9 @@ SsaoPbrSampling ssao_pbr_sampling(const Engine& engine, const MaterialRecord& ma
     std::optional<TaskHandle> handle;
     for (std::uint32_t index = 0; index < engine.frame_tasks.size() && !handle; ++index) {
         const FrameTaskRecord& record = engine.frame_tasks[index];
-        if (record.kind == FrameTaskKind::ssao &&
+        if (!record.slot_retired && record.kind == FrameTaskKind::ssao &&
             &handle_at(engine.cameras, record.ssao.camera) == pass->camera && lists(record.ssao))
-            handle = TaskHandle{index};
+            handle = TaskHandle{index, record.generation};
     }
     if (!handle || handle->value >= tasks.size())
         return {};

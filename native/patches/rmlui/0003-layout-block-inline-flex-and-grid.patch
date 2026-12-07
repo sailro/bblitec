@@ -1,0 +1,2731 @@
+Block, inline, replaced, flex and grid layout formatting: shrink-to-fit
+sizing (with cyclic percentage limits and replaced intrinsic contributions),
+descendant bottom-margin collapse, collapsible CSS white space, font-derived
+line leading, legacy -webkit-line-clamp, aspect-ratio, layout/paint
+containment, flex defaults/order/first-baseline/intrinsic sizing/automatic
+minimums, and native CSS grid formatting (explicit and auto-flow placement,
+named template areas, intrinsic/relative/auto-repeat tracks and percentage
+row heights). See also closed upstream issue
+https://github.com/mikke89/RmlUi/issues/1005.
+
+diff --git a/Source/Core/Layout/BlockContainer.cpp b/Source/Core/Layout/BlockContainer.cpp
+index 03233d0..0c638b5 100644
+--- a/Source/Core/Layout/BlockContainer.cpp
++++ b/Source/Core/Layout/BlockContainer.cpp
+@@ -2,6 +2,7 @@
+ #include "../../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../../Include/RmlUi/Core/Element.h"
+ #include "../../../Include/RmlUi/Core/ElementScroll.h"
++#include "../../../Include/RmlUi/Core/ElementText.h"
+ #include "../../../Include/RmlUi/Core/Profiling.h"
+ #include "FloatedBoxSpace.h"
+ #include "InlineContainer.h"
+@@ -16,12 +17,24 @@ BlockContainer::BlockContainer(ContainerBox* _parent_container, FloatedBoxSpace*
+ {
+ 	RMLUI_ASSERT(element);
+ 	RMLUI_ASSERT(box.GetSize().x >= 0.f);
++	bottom_margin = MarginStrut(box.GetEdge(BoxArea::Margin, BoxEdge::Bottom));
+ 
+ 	if (!space)
+ 	{
+ 		// We are the root of the formatting context, establish a new space for floated boxes.
+ 		root_space = MakeUnique<FloatedBoxSpace>();
+ 		space = root_space.get();
++
++		if (const int lines = element->GetComputedValues().line_clamp())
++		{
++			own_line_clamp = MakeUnique<LineClamp>();
++			own_line_clamp->lines = lines;
++			line_clamp = own_line_clamp.get();
++		}
++	}
++	else if (_parent_container && _parent_container->GetType() == Type::BlockContainer)
++	{
++		line_clamp = rmlui_static_cast<BlockContainer*>(_parent_container)->line_clamp;
+ 	}
+ }
+ 
+@@ -33,10 +46,34 @@ bool BlockContainer::Close(BlockContainer* parent_block_container)
+ 	if (!CloseOpenInlineContainer())
+ 		return false;
+ 
++	// The clamp line ends in an ellipsis when a line follows it.
++	const bool clamped = (own_line_clamp && own_line_clamp->clamped);
++	if (clamped && own_line_clamp->text)
++		own_line_clamp->text->EllipsizeLine(own_line_clamp->text_line, own_line_clamp->available_width);
++
+ 	// Set this box's height, if necessary.
+ 	if (box.GetSize().y < 0)
+ 	{
+-		float content_height = box_cursor;
++		// CSS 2.2 8.3.1: an auto-height in-flow block with no bottom
++		// border/padding shares its last block child's adjoining bottom margin.
++		// Export the margin to the parent flow instead of including it in height.
++		if (parent_block_container && min_height == 0.f &&
++			box.GetEdge(BoxArea::Padding, BoxEdge::Bottom) == 0.f &&
++			box.GetEdge(BoxArea::Border, BoxEdge::Bottom) == 0.f)
++		{
++			if (const LayoutBox* child = GetOpenLayoutBox())
++			{
++				if (const Box* child_box = child->GetIfBox())
++				{
++					const Vector2f child_margin = GetBottomMarginStrut(*child);
++					bottom_margin = {Math::Max(bottom_margin.x, child_margin.x), Math::Min(bottom_margin.y, child_margin.y)};
++					box_cursor -= child_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom);
++					box.SetEdge(BoxArea::Margin, BoxEdge::Bottom, bottom_margin.x + bottom_margin.y);
++				}
++			}
++		}
++		// A clamped container ends at its clamp line; the lines after it overflow.
++		float content_height = (clamped ? own_line_clamp->bottom - (position.y + box.GetPosition().y) : box_cursor);
+ 
+ 		if (!parent_block_container)
+ 		{
+@@ -298,29 +335,30 @@ Vector2f BlockContainer::NextBoxPosition(const Box& child_box, Style::Clear clea
+ 			const float open_bottom_margin = open_box->GetEdge(BoxArea::Margin, BoxEdge::Bottom);
+ 			const float margin_sum = open_bottom_margin + child_top_margin;
+ 
+-			// The collapsed margin size depends on the sign of each margin, according to CSS behavior. The margins have
+-			// already been added to the 'box_position', so subtract their sum as needed.
+-			const int num_negative_margins = int(child_top_margin < 0.f) + int(open_bottom_margin < 0.f);
+-			switch (num_negative_margins)
+-			{
+-			case 0:
+-				// Use the largest margin.
+-				box_position.y += Math::Max(child_top_margin, open_bottom_margin) - margin_sum;
+-				break;
+-			case 1:
+-				// Use the sum of the positive and negative margin. These are already added to the position, so do nothing.
+-				break;
+-			case 2:
+-				// Use the most negative margin.
+-				box_position.y += Math::Min(child_top_margin, open_bottom_margin) - margin_sum;
+-				break;
+-			}
++			// Keep the positive maximum and negative minimum separately when
++			// the preceding block exported margins from nested descendants.
++			const Vector2f previous = GetBottomMarginStrut(*block_box);
++			const Vector2f next = MarginStrut(child_top_margin);
++			const float collapsed = Math::Max(previous.x, next.x) + Math::Min(previous.y, next.y);
++			box_position.y += collapsed - margin_sum;
+ 		}
+ 	}
+ 
+ 	return box_position;
+ }
+ 
++Vector2f BlockContainer::MarginStrut(float margin)
++{
++	return {Math::Max(0.f, margin), Math::Min(0.f, margin)};
++}
++
++Vector2f BlockContainer::GetBottomMarginStrut(const LayoutBox& child)
++{
++	if (child.GetType() == Type::BlockContainer)
++		return static_cast<const BlockContainer&>(child).bottom_margin;
++	return MarginStrut(child.GetIfBox()->GetEdge(BoxArea::Margin, BoxEdge::Bottom));
++}
++
+ void BlockContainer::PlaceQueuedFloats(float vertical_position)
+ {
+ 	if (!queued_float_elements.empty())
+@@ -332,8 +370,16 @@ void BlockContainer::PlaceQueuedFloats(float vertical_position)
+ 	}
+ }
+ 
++// The box's own percentage min/max widths are cyclic here and behave as zero and none (CSS Sizing 3 5.2.1). Callers
++// clamp the result by them against the box's containing block.
+ float BlockContainer::GetShrinkToFitWidth() const
+ {
++    if (element->IsInlineSizeContainer()) {
++        const auto& computed = element->GetComputedValues();
++        float minimum, maximum;
++        LayoutDetails::GetMinMaxWidth(minimum, maximum, LayoutDetails::BuildIntrinsicHorizontalSize(computed), box, 0.f);
++        return Math::Clamp(computed.width().type == Style::Width::Length ? box.GetSize().x : 0.f, minimum, maximum);
++    }
+ 	auto& computed = element->GetComputedValues();
+ 
+ 	float content_width = 0.0f;
+@@ -368,7 +414,7 @@ float BlockContainer::GetShrinkToFitWidth() const
+ 	}
+ 
+ 	float min_width, max_width;
+-	LayoutDetails::GetMinMaxWidth(min_width, max_width, computed, box, 0.f);
++	LayoutDetails::GetMinMaxWidth(min_width, max_width, LayoutDetails::BuildIntrinsicHorizontalSize(computed), box, 0.f);
+ 	content_width = Math::Clamp(content_width, min_width, max_width);
+ 
+ 	return content_width;
+@@ -417,6 +463,9 @@ void BlockContainer::ResetContents()
+ 	box_cursor = 0;
+ 	interrupted_line_box.reset();
+ 
++	if (own_line_clamp)
++		*own_line_clamp = LineClamp{own_line_clamp->lines};
++
+ 	inner_content_size = {};
+ 	inner_content_margin_size = {};
+ }
+@@ -470,8 +519,13 @@ InlineContainer* BlockContainer::EnsureOpenInlineContainer()
+ 
+ const LayoutBox* BlockContainer::GetOpenLayoutBox() const
+ {
+-	if (!child_boxes.empty())
+-		return child_boxes.back().get();
++	// Margins collapse through an inline container whose lines all collapsed away.
++	for (auto it = child_boxes.rbegin(); it != child_boxes.rend(); ++it)
++	{
++		if ((*it)->GetType() == Type::InlineContainer && rmlui_static_cast<const InlineContainer*>(it->get())->IsCollapsed())
++			continue;
++		return it->get();
++	}
+ 	return nullptr;
+ }
+ 
+@@ -527,6 +581,12 @@ void BlockContainer::PlaceFloat(Element* element, float vertical_position, Vecto
+ 	element->SetOffset(border_position - position, GetElement());
+ }
+ 
++bool BlockContainer::GetBaselineOfFirstLine(float& out_baseline) const
++{
++	for (const auto& child : child_boxes) if (child->GetBaselineOfFirstLine(out_baseline)) return true;
++	return false;
++}
++
+ bool BlockContainer::GetBaselineOfLastLine(float& out_baseline) const
+ {
+ 	// Return the baseline of our last child that itself has a baseline.
+diff --git a/Source/Core/Layout/BlockContainer.h b/Source/Core/Layout/BlockContainer.h
+index 5fa38c3..3232d8a 100644
+--- a/Source/Core/Layout/BlockContainer.h
++++ b/Source/Core/Layout/BlockContainer.h
+@@ -5,6 +5,7 @@
+ 
+ namespace Rml {
+ 
++class ElementText;
+ class FloatedBoxSpace;
+ class LineBox;
+ class InlineBox;
+@@ -96,11 +97,25 @@ public:
+ 	Box& GetBox();
+ 	const Box& GetBox() const;
+ 
++	// A line clamp container's lines count down to its clamp line (CSS Overflow 4 legacy line clamping), across the
++	// block containers of its formatting context.
++	struct LineClamp {
++		int lines = 0;
++		int counted = 0;
++		ElementText* text = nullptr; // The text run ending the clamp line, if one does.
++		int text_line = -1;
++		float available_width = 0.f;
++		float bottom = 0.f;   // The clamp line's bottom, in the formatting context's space.
++		bool clamped = false; // A line follows the clamp line.
++	};
++	LineClamp* GetLineClamp() const { return line_clamp; }
++
+ 	// -- Inherited from LayoutBox --
+ 
+ 	const Box* GetIfBox() const override;
+ 	float GetShrinkToFitWidth() const override;
+ 	bool GetBaselineOfLastLine(float& out_baseline) const override;
++	bool GetBaselineOfFirstLine(float& out_baseline) const override;
+ 
+ private:
+ 	InlineContainer* EnsureOpenInlineContainer();
+@@ -108,6 +123,8 @@ private:
+ 	const InlineContainer* GetOpenInlineContainer() const;
+ 
+ 	const LayoutBox* GetOpenLayoutBox() const;
++	static Vector2f MarginStrut(float margin);
++	static Vector2f GetBottomMarginStrut(const LayoutBox& child);
+ 
+ 	/// Increment our cursor and content size, to enclose a sized block-level child box.
+ 	/// @param[in] child The child box.
+@@ -145,6 +162,8 @@ private:
+ 
+ 	// The vertical position of the next block box to be added to this box, relative to our box's top content edge.
+ 	float box_cursor = 0.f;
++	// Positive maximum and negative minimum of adjoining bottom margins.
++	Vector2f bottom_margin;
+ 
+ 	// Stores the floated boxes in the current block formatting context, if we are the root of the formatting context.
+ 	UniquePtr<FloatedBoxSpace> root_space;
+@@ -157,6 +176,10 @@ private:
+ 	// Stores the unplaced part of a line box that was split by a block-level box.
+ 	UniquePtr<LineBox> interrupted_line_box;
+ 
++	// The line clamp this container's lines count toward: its own, or its formatting context's.
++	UniquePtr<LineClamp> own_line_clamp;
++	LineClamp* line_clamp = nullptr;
++
+ 	// The inner content size (excluding any padding/border/margins).
+ 	// This is extended as child block boxes are closed, or from external formatting contexts.
+ 	Vector2f inner_content_size;
+diff --git a/Source/Core/Layout/BlockFormattingContext.cpp b/Source/Core/Layout/BlockFormattingContext.cpp
+index 526da4b..561e620 100644
+--- a/Source/Core/Layout/BlockFormattingContext.cpp
++++ b/Source/Core/Layout/BlockFormattingContext.cpp
+@@ -66,10 +66,12 @@ static OuterDisplayType GetOuterDisplayType(Style::Display display)
+ 	case Style::Display::Block:
+ 	case Style::Display::FlowRoot:
+ 	case Style::Display::Flex:
++	case Style::Display::Grid:
+ 	case Style::Display::Table: return OuterDisplayType::BlockLevel;
+ 
+ 	case Style::Display::Inline:
+ 	case Style::Display::InlineBlock:
++	case Style::Display::InlineGrid:
+ 	case Style::Display::InlineFlex:
+ 	case Style::Display::InlineTable: return OuterDisplayType::InlineLevel;
+ 
+@@ -104,6 +106,7 @@ UniquePtr<LayoutBox> BlockFormattingContext::Format(ContainerBox* parent_contain
+ 
+ 	float min_height, max_height;
+ 	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
++	LayoutDetails::ApplyAspectRatioHeight(min_height, max_height, element, box);
+ 
+ 	UniquePtr<BlockContainer> container = MakeUnique<BlockContainer>(parent_container, nullptr, element, box, min_height, max_height);
+ 
+@@ -142,6 +145,7 @@ bool BlockFormattingContext::FormatBlockBox(BlockContainer* parent_container, El
+ 	LayoutDetails::BuildBox(box, containing_block, element);
+ 	float min_height, max_height;
+ 	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
++	LayoutDetails::ApplyAspectRatioHeight(min_height, max_height, element, box);
+ 
+ 	BlockContainer* container = parent_container->OpenBlockBox(element, box, min_height, max_height);
+ 	if (!container)
+diff --git a/Source/Core/Layout/ContainerBox.cpp b/Source/Core/Layout/ContainerBox.cpp
+index db670ef..8a223c3 100644
+--- a/Source/Core/Layout/ContainerBox.cpp
++++ b/Source/Core/Layout/ContainerBox.cpp
+@@ -21,6 +21,8 @@ void ContainerBox::ResetScrollbars(const Box& box)
+ 
+ 	if (overflow_y == Style::Overflow::Scroll)
+ 		element->GetElementScroll()->EnableScrollbar(ElementScroll::VERTICAL, box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Padding));
++	else if ((overflow_y == Style::Overflow::Auto || overflow_y == Style::Overflow::Hidden) && element->GetProperty<int>("scrollbar-gutter") == 1)
++		element->GetElementScroll()->ReserveScrollbar(ElementScroll::VERTICAL, box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Padding));
+ 	else
+ 		element->GetElementScroll()->DisableScrollbar(ElementScroll::VERTICAL);
+ }
+@@ -110,7 +112,8 @@ ContainerBox::ContainerBox(Type type, Element* element, ContainerBox* parent_con
+ 		overflow_x = computed.overflow_x();
+ 		overflow_y = computed.overflow_y();
+ 		is_absolute_positioning_containing_block = (computed.position() != Style::Position::Static || computed.has_local_transform() ||
+-			computed.has_local_perspective() || computed.has_filter() || computed.has_backdrop_filter() || computed.has_mask_image());
++			computed.has_local_perspective() || computed.has_filter() || computed.has_backdrop_filter() || computed.has_mask_image() ||
++			computed.contain() != Style::Contain::None);
+ 	}
+ }
+ 
+@@ -260,6 +263,12 @@ bool FlexContainer::Close(const Vector2f visible_overflow_size, const Vector2f s
+ 	return true;
+ }
+ 
++bool FlexContainer::GetBaselineOfFirstLine(float& out_baseline) const
++{
++	out_baseline = box.GetSizeAcross(BoxDirection::Vertical, BoxArea::Border) + box.GetEdge(BoxArea::Margin, BoxEdge::Bottom) - element->GetBaseline();
++	return true;
++}
++
+ float FlexContainer::GetShrinkToFitWidth() const
+ {
+ 	// For the trivial case of a fixed width, we simply return that.
+@@ -267,7 +276,7 @@ float FlexContainer::GetShrinkToFitWidth() const
+ 		return box.GetSize().x;
+ 
+ 	// Infer shrink-to-fit width from the intrinsic width of the element.
+-	return FlexFormattingContext::GetMaxContentSize(element).x;
++	return element->IsInlineSizeContainer() ? 0.f : FlexFormattingContext::GetMaxContentSize(element).x;
+ }
+ 
+ String FlexContainer::DebugDumpTree(int depth) const
+@@ -296,12 +305,9 @@ void TableWrapper::Close(const Vector2f visible_overflow_size, const Box& box, f
+ 
+ float TableWrapper::GetShrinkToFitWidth() const
+ {
+-	// We don't currently support shrink-to-fit layout of tables. However, for the trivial case of a fixed width, we
+-	// simply return that.
+-	if (element->GetComputedValues().width().type == Style::Width::Type::Length)
+-		return box.GetSize().x;
+-
+-	return 0.0f;
++	// An automatic table width fits the table's content into the available width, so a table formatted under a max-content
++	// constraint has its max-content width.
++	return box.GetSize().x;
+ }
+ 
+ String TableWrapper::DebugDumpTree(int depth) const
+diff --git a/Source/Core/Layout/ContainerBox.h b/Source/Core/Layout/ContainerBox.h
+index f508cf4..6cb0a42 100644
+--- a/Source/Core/Layout/ContainerBox.h
++++ b/Source/Core/Layout/ContainerBox.h
+@@ -87,14 +87,19 @@ private:
+ */
+ class RootBox final : public ContainerBox {
+ public:
+-	RootBox(Vector2f containing_block) : ContainerBox(Type::Root, nullptr, nullptr), box(containing_block) {}
++	RootBox(Vector2f containing_block, bool max_content_constraint = false) :
++		ContainerBox(Type::Root, nullptr, nullptr), box(containing_block), max_content_constraint(max_content_constraint)
++	{}
+ 	RootBox(const Box& box) : ContainerBox(Type::Root, nullptr, nullptr), box(box) {}
+ 
+ 	const Box* GetIfBox() const override { return &box; }
++	// Its element is formatted at a large stand-in width for a max-content constraint (LayoutDetails::GetShrinkToFitWidth).
++	bool IsMaxContentConstraint() const { return max_content_constraint; }
+ 	String DebugDumpTree(int depth) const override;
+ 
+ private:
+ 	Box box;
++	bool max_content_constraint = false;
+ };
+ 
+ /**
+@@ -108,6 +113,7 @@ public:
+ 	// @returns True if it succeeds, otherwise false if it needs to be formatted again because scrollbars were enabled.
+ 	bool Close(const Vector2f visible_overflow_size, Vector2f scrollable_content_size, const Box& box, float element_baseline);
+ 
++	bool GetBaselineOfFirstLine(float& out_baseline) const override;
+ 	float GetShrinkToFitWidth() const override;
+ 
+ 	const Box* GetIfBox() const override { return &box; }
+diff --git a/Source/Core/Layout/FlexFormattingContext.cpp b/Source/Core/Layout/FlexFormattingContext.cpp
+index 68ec692..9e7d4a1 100644
+--- a/Source/Core/Layout/FlexFormattingContext.cpp
++++ b/Source/Core/Layout/FlexFormattingContext.cpp
+@@ -1,14 +1,19 @@
+ #include "FlexFormattingContext.h"
+ #include "../../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../../Include/RmlUi/Core/Element.h"
++#include "../../../Include/RmlUi/Core/Elements/ElementFormControl.h"
+ #include "../../../Include/RmlUi/Core/ElementScroll.h"
+ #include "../../../Include/RmlUi/Core/Profiling.h"
+ #include "../../../Include/RmlUi/Core/Types.h"
+ #include "ContainerBox.h"
+ #include "LayoutDetails.h"
++#include "GridTrackSizing.h"
++#include "GridPlacement.h"
++#include "../../../Include/RmlUi/Core/Context.h"
+ #include <algorithm>
+ #include <float.h>
+ #include <numeric>
++#include <stdexcept>
+ 
+ namespace Rml {
+ 
+@@ -39,6 +44,7 @@ UniquePtr<LayoutBox> FlexFormattingContext::Format(ContainerBox* parent_containe
+ 
+ 	LayoutDetails::GetMinMaxWidth(context.flex_min_size.x, context.flex_max_size.x, computed, box, containing_block.x);
+ 	LayoutDetails::GetMinMaxHeight(context.flex_min_size.y, context.flex_max_size.y, computed, box, containing_block.y);
++	LayoutDetails::ApplyAspectRatioHeight(context.flex_min_size.y, context.flex_max_size.y, element, box);
+ 
+ 	const Vector2f box_content_size = box.GetSize();
+ 	const bool auto_height = (box_content_size.y < 0.0f);
+@@ -126,17 +132,20 @@ struct FlexItem {
+ 
+ 	Element* element;
+ 	Box box;
++	size_t grid_column = 0, grid_row = 0, grid_span = 1, grid_row_span = 1;
+ 
+ 	// Filled during the build step.
+ 	Size main;
+ 	Size cross;
+ 	float flex_shrink_factor;
+ 	float flex_grow_factor;
++	Style::AlignSelf justify_self; // Grid inline alignment, independent of flex properties.
+ 	Style::AlignSelf align_self;  // 'Auto' is replaced by container's 'align-items' value
+ 
+ 	float inner_flex_base_size;   // Inner size
+ 	float flex_base_size;         // Outer size
+ 	float hypothetical_main_size; // Outer size
++	bool automatic_minimum_pending = false; // A row item's automatic minimum width, measured once shrinking needs it.
+ 
+ 	// Used for resolving flexible length
+ 	enum class Violation : uint8_t { None = 0, Min, Max };
+@@ -149,6 +158,7 @@ struct FlexItem {
+ 
+ 	// Used for resolving cross size
+ 	float hypothetical_cross_size; // Outer size
++	float hypothetical_baseline_top = 0.f; // First baseline measured from the top margin edge.
+ 	float used_cross_size;         // Outer size
+ 	float cross_offset;            // Offset within line
+ 	float cross_baseline_top;      // Only used for baseline cross alignment
+@@ -167,10 +177,10 @@ struct FlexLineContainer {
+ 	Vector<FlexLine> lines;
+ };
+ 
+-static void GetItemSizing(FlexItem::Size& destination, const ComputedAxisSize& computed_size, const float base_value, const bool direction_reverse)
++static void GetItemSizing(FlexItem::Size& destination, const ComputedAxisSize& computed_size, const float base_value, const bool direction_reverse, const float edge_base_value = -1.f)
+ {
+ 	float margin_a, margin_b, padding_border_a, padding_border_b;
+-	LayoutDetails::GetEdgeSizes(margin_a, margin_b, padding_border_a, padding_border_b, computed_size, base_value);
++	LayoutDetails::GetEdgeSizes(margin_a, margin_b, padding_border_a, padding_border_b, computed_size, edge_base_value < 0.f ? base_value : edge_base_value);
+ 
+ 	const float padding_border = padding_border_a + padding_border_b;
+ 	const float margin = margin_a + margin_b;
+@@ -202,6 +212,20 @@ static void GetItemSizing(FlexItem::Size& destination, const ComputedAxisSize& c
+ 	}
+ }
+ 
++// A grid whose auto inline size, and every ancestor's up to a max-content constraint root, stretches from the
++// constraint's stand-in width: that size is indefinite (CSS Grid 7.2.3.2), so automatic repetitions count
++// from the grid's min and max widths alone.
++static bool StretchesFromMaxContentConstraint(ContainerBox* box)
++{
++	for (; box; box = box->GetParent()) {
++		if (box->GetType() == LayoutBox::Type::Root)
++			return static_cast<RootBox*>(box)->IsMaxContentConstraint();
++		if (box->GetElement() && box->GetElement()->GetComputedValues().width().type == Style::Width::Type::Length)
++			return false;
++	}
++	return false;
++}
++
+ static float GetInnerUsedMainSize(const FlexItem& item)
+ {
+ 	// Due to floating-point precision the outer size may be smaller than `sum_edges`, so clamp the result to zero.
+@@ -220,14 +244,27 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	// For details, see https://drafts.csswg.org/css-flexbox/#layout-algorithm
+ 
+ 	const ComputedValues& computed_flex = element_flex->GetComputedValues();
+-	const Style::FlexDirection direction = computed_flex.flex_direction();
++	const bool is_grid = computed_flex.display() == Style::Display::Grid || computed_flex.display() == Style::Display::InlineGrid;
++	// Grid items, and flex items measured under an indefinite inline size (GetMaxContentSize), resolve cyclic
++	// inline percentages as auto, zero or none (CSS Sizing 3 5.2.1).
++	const bool intrinsic_inline = is_grid || flex_available_content_size.x < 0.f;
++	// A row item's automatic minimum width (CSS Flexbox 4.5): its min-content width, capped by a definite width
++	// (a replaced item's is its box width) and by its maximum.
++	auto AutomaticMinimumWidth = [&](const FlexItem& item) {
++		const float width = item.box.GetSize().x;
++		const float content = item.element->IsReplaced() && width >= 0.f
++			? width
++			: LayoutDetails::GetMinContentWidth(item.element, item.box, item.box.GetSize().y, flex_content_containing_block);
++		return Math::Min(width >= 0.f ? Math::Min(content, width) : content, item.main.max_size);
++	};
++	const Style::FlexDirection direction = is_grid ? Style::FlexDirection::Row : computed_flex.flex_direction();
+ 	const Style::LengthPercentage row_gap = computed_flex.row_gap();
+ 	const Style::LengthPercentage column_gap = computed_flex.column_gap();
+ 
+ 	const bool main_axis_horizontal = (direction == Style::FlexDirection::Row || direction == Style::FlexDirection::RowReverse);
+ 	const bool direction_reverse = (direction == Style::FlexDirection::RowReverse || direction == Style::FlexDirection::ColumnReverse);
+-	const bool flex_single_line = (computed_flex.flex_wrap() == Style::FlexWrap::Nowrap);
+-	const bool wrap_reverse = (computed_flex.flex_wrap() == Style::FlexWrap::WrapReverse);
++	const bool flex_single_line = !is_grid && (computed_flex.flex_wrap() == Style::FlexWrap::Nowrap);
++	const bool wrap_reverse = !is_grid && (computed_flex.flex_wrap() == Style::FlexWrap::WrapReverse);
+ 
+ 	const float main_available_size = (main_axis_horizontal ? flex_available_content_size.x : flex_available_content_size.y);
+ 	const float cross_available_size = (!main_axis_horizontal ? flex_available_content_size.x : flex_available_content_size.y);
+@@ -247,10 +284,61 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	const float main_gap_size = ResolveValue(main_axis_horizontal ? column_gap : row_gap, main_size_base_value);
+ 	const float cross_gap_size = ResolveValue(main_axis_horizontal ? row_gap : column_gap, cross_size_base_value);
+ 
++
++	Vector<GridTrack> grid_columns, grid_rows;
++	Vector<GridPlacement> grid_placements;
++	Vector<GridContribution> grid_column_contributions;
++	if (is_grid) {
++		auto parse_tracks = [&](const char* name, float available, float minimum, float maximum, float gap) {
++			const float size = available >= 0.f ? Math::Clamp(available, minimum, maximum) : maximum < FLT_MAX ? maximum : minimum > 0.f ? minimum : -1.f;
++			return GridTrackParser::Parse(element_flex->GetProperty<String>(name), *element_flex, size, gap, available < 0.f && maximum == FLT_MAX && minimum > 0.f);
++		};
++		grid_columns = parse_tracks("grid-template-columns",
++			StretchesFromMaxContentConstraint(flex_container_box) ? -1.f : main_available_size, main_min_size, main_max_size, main_gap_size);
++		grid_rows = parse_tracks("grid-template-rows", cross_available_size, cross_min_size, cross_max_size, cross_gap_size);
++		// CSS Grid 7.1: the explicit grid spans the larger of the sized tracks and the area grid.
++		const auto areas = ParseGridTemplateAreas(element_flex->GetProperty<String>("grid-template-areas"));
++		const int explicit_columns = std::max(int(grid_columns.size()), areas.columns);
++		const int explicit_rows = std::max(int(grid_rows.size()), areas.rows);
++        for (int index = 0; index < element_flex->GetNumChildren(); ++index) {
++            auto* child = element_flex->GetChild(index);
++            const auto& style = child->GetComputedValues();
++            if (style.display() == Style::Display::None || style.position() == Style::Position::Absolute || style.position() == Style::Position::Fixed) continue;
++			grid_placements.push_back({ParseGridPlacement(child->GetProperty<String>("grid-column"), explicit_columns, areas.column_lines),
++				ParseGridPlacement(child->GetProperty<String>("grid-row"), explicit_rows, areas.row_lines)});
++        }
++		const String flow = StringUtilities::StripWhitespace(element_flex->GetProperty<String>("grid-auto-flow"));
++		if (flow != "row" && flow != "column")
++			throw std::runtime_error("UI grid-auto-flow requires row or column.");
++		const auto bounds = PlaceGridItems(grid_placements, explicit_columns, explicit_rows, flow == "column");
++		auto implicit_tracks = [&](Vector<GridTrack>& tracks, int origin, int count, const char* property) {
++			const auto pattern = GridTrackParser::Parse(element_flex->GetProperty<String>(property), *element_flex, -1.f, 0.f, false, false);
++			if (pattern.empty()) throw std::runtime_error("UI implicit grid tracks cannot be none.");
++			const int explicit_count = int(tracks.size());
++			tracks.insert(tracks.begin(), size_t(-origin), GridTrack{});
++			tracks.resize(size_t(count));
++			for (int i = 0; i < count; ++i) {
++				const int position = i + origin;
++				if (position < 0 || position >= explicit_count) {
++					const int phase = position < 0 ? position : position - explicit_count;
++					tracks[size_t(i)] = pattern[size_t((phase % int(pattern.size()) + int(pattern.size())) % int(pattern.size()))];
++				}
++			}
++			for (auto& track : tracks) track.collapsed = track.auto_fit;
++		};
++		implicit_tracks(grid_columns, bounds.column_origin, bounds.columns, "grid-auto-columns");
++		implicit_tracks(grid_rows, bounds.row_origin, bounds.rows, "grid-auto-rows");
++		for (const auto& item : grid_placements) {
++			for (int i = item.column.begin; i < item.column.begin + item.column.span; ++i) grid_columns[size_t(i)].collapsed = false;
++			for (int i = item.row.begin; i < item.row.begin + item.row.span; ++i) grid_rows[size_t(i)].collapsed = false;
++		}
++	}
++
+ 	// -- Build a list of all flex items with base size information --
+ 	const int num_flex_children = element_flex->GetNumChildren();
+ 	Vector<FlexItem> items;
+ 	items.reserve(num_flex_children);
++	size_t grid_item_index = 0;
+ 
+ 	for (int i = 0; i < num_flex_children; i++)
+ 	{
+@@ -263,6 +351,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		}
+ 		else if (computed.position() == Style::Position::Absolute || computed.position() == Style::Position::Fixed)
+ 		{
++			if (is_grid && (element->GetProperty<String>("grid-column") != "auto" || element->GetProperty<String>("grid-row") != "auto"))
++				throw std::runtime_error("UI grid placement on absolutely positioned children is not represented.");
+ 			ContainerBox* absolute_containing_block = LayoutDetails::GetContainingBlock(flex_container_box, computed.position()).container;
+ 			absolute_containing_block->AddAbsoluteElement(element, {}, element_flex);
+ 			continue;
+@@ -272,26 +362,52 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 			flex_container_box->AddRelativeElement(element);
+ 		}
+ 
++		if (is_grid) {
++			using namespace Style;
++			// Grid auto-placement walks document order; order-modified placement is not represented.
++			if (element->GetProperty(PropertyId::Order)->Get<float>() != 0.f)
++				throw std::runtime_error("UI grid item order is not represented.");
++			// A percentage height resolves against the grid area once the rows are sized. A percentage min or max
++			// height would also clamp the measured content height, which block formatting resolves against the grid.
++			if (computed.min_height().type == LengthPercentage::Percentage || computed.max_height().type == LengthPercentage::Percentage)
++				throw std::runtime_error("UI grid percentage-dependent item sizing is not represented.");
++			if (computed.align_self() == AlignSelf::Baseline || computed.justify_self() == AlignSelf::Baseline ||
++				computed_flex.align_items() == AlignItems::Baseline || computed_flex.justify_items() == AlignItems::Baseline)
++				throw std::runtime_error("UI grid baseline alignment is not represented.");
++			if (LayoutDetails::GetPreferredAspectRatio(element) > 0.f)
++				throw std::runtime_error("UI aspect-ratio on grid items is not represented.");
++		}
+ 		FlexItem item = {};
+ 		item.element = element;
+-		LayoutDetails::BuildBox(item.box, flex_content_containing_block, element, BuildBoxMode::UnalignedBlock);
++        if (is_grid) {
++			const auto& placement = grid_placements[grid_item_index++];
++			item.grid_column = size_t(placement.column.begin); item.grid_span = size_t(placement.column.span);
++			item.grid_row = size_t(placement.row.begin); item.grid_row_span = size_t(placement.row.span);
++        }
++		// A grid area's block size is indefinite until the rows are sized.
++		LayoutDetails::BuildBox(item.box, is_grid ? Vector2f(flex_content_containing_block.x, -1.f) : flex_content_containing_block, element,
++			intrinsic_inline ? BuildBoxMode::IntrinsicWidth : BuildBoxMode::UnalignedBlock);
+ 
+ 		Style::LengthPercentageAuto item_main_size;
+ 
+ 		{
++			const auto BuildHorizontalSize = intrinsic_inline ? LayoutDetails::BuildIntrinsicHorizontalSize : LayoutDetails::BuildComputedHorizontalSize;
+ 			const ComputedAxisSize computed_main_size =
+-				main_axis_horizontal ? LayoutDetails::BuildComputedHorizontalSize(computed) : LayoutDetails::BuildComputedVerticalSize(computed);
++				main_axis_horizontal ? BuildHorizontalSize(computed) : LayoutDetails::BuildComputedVerticalSize(computed);
+ 			const ComputedAxisSize computed_cross_size =
+-				!main_axis_horizontal ? LayoutDetails::BuildComputedHorizontalSize(computed) : LayoutDetails::BuildComputedVerticalSize(computed);
++				!main_axis_horizontal ? BuildHorizontalSize(computed) : LayoutDetails::BuildComputedVerticalSize(computed);
+ 
+-			GetItemSizing(item.main, computed_main_size, main_size_base_value, direction_reverse);
+-			GetItemSizing(item.cross, computed_cross_size, cross_size_base_value, wrap_reverse);
++			GetItemSizing(item.main, computed_main_size, is_grid ? 0.f : main_size_base_value, direction_reverse);
++			GetItemSizing(item.cross, computed_cross_size, cross_size_base_value, wrap_reverse, is_grid ? 0.f : -1.f);
+ 
+ 			item_main_size = computed_main_size.size;
+ 		}
+ 
+-		item.flex_shrink_factor = computed.flex_shrink();
+-		item.flex_grow_factor = computed.flex_grow();
++		item.flex_shrink_factor = is_grid ? 0.f : computed.flex_shrink();
++		item.flex_grow_factor = is_grid ? 0.f : computed.flex_grow();
++		item.justify_self = computed.justify_self();
++		if (item.justify_self == Style::AlignSelf::Auto)
++			item.justify_self = static_cast<Style::AlignSelf>(static_cast<int>(computed_flex.justify_items()) + 1);
+ 		item.align_self = computed.align_self();
+ 
+ 		static_assert(int(Style::AlignSelf::FlexStart) == int(Style::AlignItems::FlexStart) + 1 &&
+@@ -302,12 +418,35 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		if (item.align_self == Style::AlignSelf::Auto)
+ 			item.align_self = static_cast<Style::AlignSelf>(static_cast<int>(computed_flex.align_items()) + 1);
+ 
++		// Form controls report intrinsic sizes but are not replaced elements:
++		// normal self-alignment stretches them, as it does in Chromium.
++		if (is_grid && element->IsReplaced() && !rmlui_dynamic_cast<ElementFormControl*>(element)) {
++			if (computed.justify_self() == Style::AlignSelf::Auto && !element_flex->GetLocalProperty(PropertyId::JustifyItems))
++				item.justify_self = Style::AlignSelf::Start;
++			if (computed.align_self() == Style::AlignSelf::Auto && !element_flex->GetLocalProperty(PropertyId::AlignItems))
++				item.align_self = Style::AlignSelf::Start;
++		}
++		// A preferred aspect ratio with both sizes auto transfers the line's stretched cross size when that is
++		// definite (CSS Flexbox 9.2.3 B, 9.8): a column formats a stretched width; a single-line row of definite
++		// height would size the base from it, which is not represented.
++		if (!is_grid && item.box.GetSize().x < 0.f && item.box.GetSize().y < 0.f && LayoutDetails::GetPreferredAspectRatio(element) > 0.f)
++		{
++			using Style::Margin;
++			const bool stretched = item.align_self == Style::AlignSelf::Stretch &&
++				(main_axis_horizontal ? computed.margin_top().type != Margin::Auto && computed.margin_bottom().type != Margin::Auto
++									  : computed.margin_left().type != Margin::Auto && computed.margin_right().type != Margin::Auto);
++			if (main_axis_horizontal ? (stretched && flex_single_line && flex_available_content_size.y >= 0.f)
++									 : (!stretched || flex_available_content_size.x < 0.f))
++				throw std::runtime_error("UI aspect-ratio on a flex item with auto sizes needs a stretched column width or an indefinite row height.");
++		}
+ 		auto GetMainSize = [&](const Box& box) { return box.GetSize()[main_axis_horizontal ? 0 : 1]; };
+ 
+ 		const float sum_padding_border = item.main.sum_edges - (item.main.margin_a + item.main.margin_b);
++		// The item's max-content width, once measured.
++		float max_content_width = -1.f;
+ 
+ 		// Find the flex base size (possibly negative when using border box sizing)
+-		if (computed.flex_basis().type != Style::FlexBasis::Auto)
++		if (!is_grid && computed.flex_basis().type != Style::FlexBasis::Auto)
+ 		{
+ 			item.inner_flex_base_size = ResolveValue(computed.flex_basis(), main_size_base_value);
+ 			if (computed.box_sizing() == Style::BoxSizing::BorderBox)
+@@ -326,7 +465,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		}
+ 		else if (main_axis_horizontal)
+ 		{
+-			item.inner_flex_base_size = LayoutDetails::GetShrinkToFitWidth(element, flex_content_containing_block);
++			item.inner_flex_base_size = max_content_width =
++				LayoutDetails::GetShrinkToFitWidth(element, flex_content_containing_block, intrinsic_inline);
+ 		}
+ 		else
+ 		{
+@@ -348,14 +488,84 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 				item.main.min_size = Math::Min(item.inner_flex_base_size, item.main.max_size);
+ 		}
+ 
++		// A row item whose min-width is auto and whose overflow is visible has an automatic minimum width (CSS Flexbox
++		// 4.5). An auto basis never falls below it, so only shrinking needs it, measured then; another basis needs it
++		// now, for the hypothetical size. A non-replaced item with a length width is left without one: its shrink-to-fit
++		// width is that length, so the min-content measure cannot see its content.
++		if (!is_grid && main_axis_horizontal && !element->GetLocalProperty(PropertyId::MinWidth) &&
++			!LayoutDetails::IsScrollContainer(computed.overflow_x(), computed.overflow_y()) &&
++			(computed.width().type != Style::Width::Type::Length || element->IsReplaced()))
++		{
++			if (computed.flex_basis().type == Style::FlexBasis::Auto)
++				item.automatic_minimum_pending = true;
++			else
++				item.main.min_size = AutomaticMinimumWidth(item);
++		}
++
+ 		// Calculate the hypothetical main size (clamped flex base size).
+ 		item.hypothetical_main_size = Math::Clamp(item.inner_flex_base_size, item.main.min_size, item.main.max_size) + item.main.sum_edges;
+ 		item.flex_base_size = item.inner_flex_base_size + item.main.sum_edges;
++		// A row measured for its max-content size sums its items' max-content contributions (CSS Flexbox 9.9.1, 9.9.3):
++		// each max-content width, bounded by a length flex basis where the item cannot grow or cannot shrink. A
++		// percentage basis is indefinite here and bounds nothing, as in Chromium.
++		if (!is_grid && main_axis_horizontal && intrinsic_inline)
++		{
++			if (max_content_width < 0.f)
++				max_content_width = LayoutDetails::GetShrinkToFitWidth(element, flex_content_containing_block, true);
++			const bool length_basis = computed.flex_basis().type == Style::FlexBasis::Length;
++			if (length_basis && item.flex_grow_factor == 0.f)
++				max_content_width = Math::Min(max_content_width, item.inner_flex_base_size);
++			if (length_basis && item.flex_shrink_factor == 0.f)
++				max_content_width = Math::Max(max_content_width, item.inner_flex_base_size);
++			item.hypothetical_main_size = Math::Clamp(max_content_width, item.main.min_size, item.main.max_size) + item.main.sum_edges;
++		}
++
+ 
++		if (is_grid) {
++			const auto first = grid_columns.begin() + item.grid_column, end = first + item.grid_span;
++			const bool automatic_minimum = std::any_of(first, end, [](const auto& track) { return track.automatic_minimum; });
++			const bool flexible_span = item.grid_span > 1 && std::any_of(first, end, [](const auto& track) { return track.kind == GridTrack::Kind::Flexible; });
++			float minimum = item.hypothetical_main_size;
++			if (automatic_minimum && item.main.auto_size) {
++				minimum = item.main.min_size + item.main.sum_edges;
++				if (!flexible_span && (!element->GetLocalProperty(PropertyId::MinWidth) || computed.min_width().type == Style::LengthPercentage::Percentage) && !LayoutDetails::IsScrollContainer(computed.overflow_x(), computed.overflow_y())) {
++					if (element->IsReplaced()) minimum = item.hypothetical_main_size;
++					else {
++					const float content = LayoutDetails::GetMinContentWidth(element, item.box, item.box.GetSize().y, flex_content_containing_block);
++					minimum = Math::Clamp(content, item.main.min_size, item.main.max_size) + item.main.sum_edges;
++					}
++				}
++			}
++			// Cyclic percentages on replaced boxes compress the min-content
++			// contribution, including the automatic minimum, but not max-content.
++			// https://www.w3.org/TR/css-sizing-3/#min-percentage-contribution
++			if (element->IsReplaced() && (computed.width().type == Style::LengthPercentageAuto::Percentage ||
++				computed.max_width().type == Style::LengthPercentage::Percentage)) {
++				float compressed_minimum = item.main.min_size;
++				Vector2f intrinsic_dimensions;
++				float intrinsic_ratio = -1.f;
++				if (element->GetIntrinsicDimensions(intrinsic_dimensions, intrinsic_ratio) && intrinsic_ratio > 0.f)
++					compressed_minimum = Math::Max(compressed_minimum, ResolveValue(computed.min_height(), 0.f) * intrinsic_ratio);
++				minimum = compressed_minimum + item.main.sum_edges;
++			}
++			// An automatic minimum is capped by a definite maximum grid area.
++			if (item.main.min_size == 0.f && std::all_of(first, end, [](const auto& track) { return track.kind == GridTrack::Kind::Fixed || track.fixed_maximum; })) {
++				float limit = main_gap_size * float(item.grid_span - 1);
++				for (auto track = first; track != end; ++track) limit += std::max(track->minimum, track->maximum);
++				minimum = std::min(minimum, limit);
++			}
++			grid_column_contributions.push_back({item.grid_column, item.grid_span, minimum, item.hypothetical_main_size});
++		}
+ 		items.push_back(std::move(item));
+ 	}
+ 
+-	if (items.empty())
++	// Flex items are laid out in order-modified document order (CSS Flexbox 5.4).
++	if (!is_grid)
++		std::stable_sort(items.begin(), items.end(), [](const FlexItem& a, const FlexItem& b) {
++			return a.element->GetProperty(PropertyId::Order)->Get<float>() < b.element->GetProperty(PropertyId::Order)->Get<float>();
++		});
++
++	if (items.empty() && !is_grid)
+ 	{
+ 		return;
+ 	}
+@@ -363,7 +573,12 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	// -- Collect the items into lines --
+ 	FlexLineContainer container;
+ 
+-	if (flex_single_line)
++	if (is_grid) {
++		for (size_t i = 0; i < grid_rows.size(); ++i) container.lines.emplace_back(Vector<FlexItem>{});
++		for (auto& item : items) container.lines[item.grid_row].items.push_back(std::move(item));
++		GrowGridIntrinsicTracks(grid_columns, grid_column_contributions, main_gap_size);
++	}
++	else if (flex_single_line)
+ 	{
+ 		container.lines.emplace_back(std::move(items));
+ 	}
+@@ -400,10 +615,11 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		items.shrink_to_fit();
+ 	}
+ 
++
+ 	for (FlexLine& line : container.lines)
+ 	{
+ 		// now that items are in lines, we can add the main gap size to all but the last item
+-		if (main_gap_size > 0.f)
++		if (!is_grid && main_gap_size > 0.f)
+ 		{
+ 			for (size_t i = 0; i < line.items.size() - 1; i++)
+ 			{
+@@ -425,12 +641,35 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 			  return a.accumulated_hypothetical_main_size < b.accumulated_hypothetical_main_size;
+ 		  })->accumulated_hypothetical_main_size;
+ 
+-	const float used_main_size = Math::Clamp(used_main_size_unconstrained, main_min_size, main_max_size);
++	float used_main_size = Math::Clamp(used_main_size_unconstrained, main_min_size, main_max_size);
++	// A line that shrinks bounds its shrinkable items by their deferred automatic minimum widths.
++	if (!is_grid)
++		for (FlexLine& line : container.lines)
++			if (line.accumulated_hypothetical_main_size > used_main_size)
++				for (FlexItem& item : line.items)
++					if (item.automatic_minimum_pending && item.flex_shrink_factor > 0.f)
++						item.main.min_size = AutomaticMinimumWidth(item);
++	Vector<float> grid_column_offsets;
++	if (is_grid) {
++		const bool stretch_auto = !element_flex->GetLocalProperty(PropertyId::JustifyContent) || computed_flex.justify_content() == Style::JustifyContent::Normal || computed_flex.justify_content() == Style::JustifyContent::Stretch;
++		ResolveGridTracks(grid_columns, main_available_size < 0.f ? -1.f : used_main_size, main_gap_size, stretch_auto);
++		if (main_available_size < 0.f) {
++			ResolveGridFlexibleSpans(grid_columns, grid_column_contributions, main_gap_size);
++            used_main_size = Math::Clamp(GridTracksExtent(grid_columns, main_gap_size), main_min_size, main_max_size);
++        }
++		const auto alignment = computed_flex.justify_content() == Style::JustifyContent::Right ? Style::JustifyContent::End : computed_flex.justify_content();
++		grid_column_offsets = GridTrackOffsets(grid_columns, used_main_size, main_gap_size, alignment);
++	}
+ 
+ 	// -- Determine main size --
+ 	// Resolve flexible lengths to find the used main size of all items.
+ 	for (FlexLine& line : container.lines)
+ 	{
++
++		if (is_grid) {
++			for (auto& item : line.items) item.used_main_size = item.hypothetical_main_size;
++			continue;
++		}
+ 		const float available_flex_space = used_main_size - line.accumulated_hypothetical_main_size; // Possibly negative
+ 
+ 		const bool flex_mode_grow = (available_flex_space > 0.f);
+@@ -553,7 +792,36 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		const float remaining_free_space = used_main_size -
+ 			std::accumulate(line.items.begin(), line.items.end(), 0.f, [](float value, const FlexItem& item) { return value + item.used_main_size; });
+ 
+-		if (remaining_free_space > 0.0f)
++		if (is_grid) {
++			for (auto& item : line.items) {
++                const size_t column = item.grid_column;
++                const float cell_width = GridAreaExtent(grid_column_offsets, grid_columns, column, item.grid_span);
++
++				const auto& values = item.element->GetComputedValues();
++				// Once the cell is definite, all inline percentages and both axes' percentage edges resolve
++				// against its inline size, not the grid box. Row sizing measures a percentage height as auto.
++				LayoutDetails::BuildBox(item.box, {cell_width, -1.f}, item.element, BuildBoxMode::UnalignedBlock);
++				GetItemSizing(item.main, LayoutDetails::BuildComputedHorizontalSize(values), cell_width, false);
++				ComputedAxisSize vertical = LayoutDetails::BuildComputedVerticalSize(values);
++				if (vertical.size.type == Style::LengthPercentageAuto::Percentage) vertical.size = {Style::LengthPercentageAuto::Auto, 0.f};
++				GetItemSizing(item.cross, vertical, cross_size_base_value, false, cell_width);
++				const float resolved_width = item.box.GetSize().x;
++				item.used_main_size = Math::Clamp(resolved_width >= 0.f ? resolved_width : item.inner_flex_base_size, item.main.min_size, item.main.max_size) + item.main.sum_edges;
++				const float free = cell_width - item.used_main_size;
++				const int margins = int(item.main.auto_margin_a) + int(item.main.auto_margin_b);
++				if (margins) {
++					item.main_auto_margin_size_a = item.main.auto_margin_a ? Math::Max(0.f, free) / float(margins) : 0.f;
++				} else if (item.justify_self == Style::AlignSelf::Center) {
++					item.main_auto_margin_size_a = free * .5f;
++				} else if (item.justify_self == Style::AlignSelf::End || item.justify_self == Style::AlignSelf::FlexEnd) {
++					item.main_auto_margin_size_a = free;
++				} else if (item.justify_self == Style::AlignSelf::Stretch && item.main.auto_size) {
++					item.used_main_size = Math::Clamp(cell_width - item.main.sum_edges, item.main.min_size, item.main.max_size) + item.main.sum_edges;
++				}
++				item.main_offset = grid_column_offsets[column] + item.main.margin_a + item.main_auto_margin_size_a;
++			}
++			continue;
++		} else if (remaining_free_space > 0.0f)
+ 		{
+ 			const int num_auto_margins = std::accumulate(line.items.begin(), line.items.end(), 0,
+ 				[](int value, const FlexItem& item) { return value + int(item.main.auto_margin_a) + int(item.main.auto_margin_b); });
+@@ -593,8 +861,19 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 						break;
+ 					}
+ 					//-fallthrough
++				case JustifyContent::Normal:
++				case JustifyContent::Stretch:
+ 				case JustifyContent::FlexStart: line.items.back().main_auto_margin_size_b = remaining_free_space; break;
+ 				case JustifyContent::FlexEnd: line.items.front().main_auto_margin_size_a = remaining_free_space; break;
++				case JustifyContent::Left:
++				case JustifyContent::Right:
++				case JustifyContent::Start:
++				case JustifyContent::End:
++					if ((computed_flex.justify_content() == JustifyContent::Start || computed_flex.justify_content() == JustifyContent::Left) == direction_reverse)
++						line.items.front().main_auto_margin_size_a = remaining_free_space;
++					else
++						line.items.back().main_auto_margin_size_b = remaining_free_space;
++					break;
+ 				case JustifyContent::Center:
+ 					line.items.front().main_auto_margin_size_a = 0.5f * remaining_free_space;
+ 					line.items.back().main_auto_margin_size_b = 0.5f * remaining_free_space;
+@@ -642,7 +921,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	}
+ 
+ 	// Apply cross axis gaps to every item in every line except the last line.
+-	if (cross_gap_size > 0.f)
++	if (!is_grid && cross_gap_size > 0.f)
+ 	{
+ 		for (size_t i = 0; i < container.lines.size() - 1; i++)
+ 		{
+@@ -663,6 +942,10 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		const bool single_line_definite_cross_size = (cross_available_size >= 0.f && flex_single_line);
+ 		return stretched && single_line_definite_cross_size;
+ 	};
++	auto SharesRowBaseline = [=](const FlexItem& item) {
++		return !is_grid && main_axis_horizontal && item.align_self == Style::AlignSelf::Baseline &&
++			!item.cross.auto_margin_a && !item.cross.auto_margin_b;
++	};
+ 
+ 	// -- Determine cross size (§9.4) --
+ 	// First, determine the cross size of each item, format it if necessary.
+@@ -677,11 +960,19 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 
+ 			if (main_axis_horizontal)
+ 			{
+-				if (content_size.y < 0.0f)
++				if (content_size.y < 0.0f || SharesRowBaseline(item))
+ 				{
+ 					item.box.SetContent(Vector2f(GetInnerUsedMainSize(item), content_size.y));
+-					FormattingContext::FormatIndependent(flex_container_box, item.element, &item.box, FormattingContextType::Block);
++					auto layout = FormattingContext::FormatIndependent(flex_container_box, item.element, &item.box, FormattingContextType::Block);
+ 					item.hypothetical_cross_size = item.element->GetBox().GetSize().y + item.cross.sum_edges;
++					if (SharesRowBaseline(item))
++					{
++						float baseline = 0.f;
++						const Box& formatted_box = item.element->GetBox();
++						if (!layout->GetBaselineOfFirstLine(baseline))
++							baseline = formatted_box.GetSize(BoxArea::Border).y;
++						item.hypothetical_baseline_top = formatted_box.GetEdge(BoxArea::Margin, BoxEdge::Top) + baseline;
++					}
+ 				}
+ 				else
+ 				{
+@@ -693,8 +984,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 				if (content_size.x < 0.0f)
+ 				{
+ 					item.box.SetContent(Vector2f(content_size.x, GetInnerUsedMainSize(item)));
+-					item.hypothetical_cross_size =
+-						LayoutDetails::GetShrinkToFitWidth(item.element, flex_content_containing_block) + item.cross.sum_edges;
++					const float fit_width = LayoutDetails::GetShrinkToFitWidth(item.element, flex_content_containing_block, intrinsic_inline);
++					item.hypothetical_cross_size = Math::Clamp(fit_width, item.cross.min_size, item.cross.max_size) + item.cross.sum_edges;
+ 				}
+ 				else
+ 				{
+@@ -716,33 +1007,64 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		{
+ 			RMLUI_ASSERT(std::none_of(line.items.begin(), line.items.end(), [&](const auto& item) { return CanSkipHypotheticalCrossSize(item); }));
+ 
+-			const float largest_hypothetical_cross_size =
+-				std::max_element(line.items.begin(), line.items.end(), [](const FlexItem& a, const FlexItem& b) {
+-					return a.hypothetical_cross_size < b.hypothetical_cross_size;
+-				})->hypothetical_cross_size;
++			float largest_hypothetical_cross_size = 0.f;
++			for (const auto& item : line.items) if (!is_grid || item.grid_row_span == 1)
++				largest_hypothetical_cross_size = Math::Max(largest_hypothetical_cross_size, item.hypothetical_cross_size);
+ 
+-			// Currently, we don't handle the case where baseline alignment could extend the line's cross size, see CSS specs 9.4.8.
+-			line.cross_size = Math::Max(0.0f, largest_hypothetical_cross_size);
++			float baseline_ascent = 0.f, baseline_descent = 0.f;
++			for (const auto& item : line.items) if (SharesRowBaseline(item))
++			{
++				baseline_ascent = Math::Max(baseline_ascent, item.hypothetical_baseline_top);
++				baseline_descent = Math::Max(baseline_descent, item.hypothetical_cross_size - item.hypothetical_baseline_top);
++			}
++			// CSS Flexbox 9.4: a baseline-sharing group contributes its largest ascent plus descent.
++			line.cross_size = Math::Max(largest_hypothetical_cross_size, baseline_ascent + baseline_descent);
+ 
+ 			if (flex_single_line)
+ 				line.cross_size = Math::Clamp(line.cross_size, cross_min_size, cross_max_size);
+ 		}
+ 	}
+ 
++	float grid_gap_total = 0.f;
++	float row_stretch_size = cross_available_size;
++	if (is_grid) {
++		Vector<GridContribution> contributions;
++		for (const auto& line : container.lines) for (const auto& item : line.items) {
++			const auto first = grid_rows.begin() + item.grid_row, end = first + item.grid_row_span;
++			const bool flexible_span = item.grid_row_span > 1 && std::any_of(first, end, [](const auto& track) { return track.kind == GridTrack::Kind::Flexible; });
++			float minimum = flexible_span && item.cross.auto_size ? item.cross.min_size + item.cross.sum_edges : item.hypothetical_cross_size;
++			if (item.cross.min_size == 0.f && std::all_of(first, end, [](const auto& track) { return track.kind == GridTrack::Kind::Fixed || track.fixed_maximum; })) {
++				float limit = cross_gap_size * float(item.grid_row_span - 1);
++				for (auto track = first; track != end; ++track) limit += std::max(track->minimum, track->maximum);
++				minimum = std::min(minimum, limit);
++			}
++			contributions.push_back({item.grid_row, item.grid_row_span, minimum, item.hypothetical_cross_size});
++		}
++		GrowGridIntrinsicTracks(grid_rows, contributions, cross_gap_size);
++		ResolveGridTracks(grid_rows, cross_available_size, cross_gap_size, false);
++		if (cross_available_size < 0.f) ResolveGridFlexibleSpans(grid_rows, contributions, cross_gap_size);
++		const float intrinsic = GridTracksExtent(grid_rows, cross_gap_size);
++		row_stretch_size = Math::Clamp(cross_available_size >= 0.f ? cross_available_size : intrinsic, cross_min_size, cross_max_size);
++		if (cross_available_size >= 0.f || row_stretch_size != intrinsic)
++			ResolveGridTracks(grid_rows, row_stretch_size, cross_gap_size, computed_flex.align_content() == Style::AlignContent::Stretch);
++		grid_gap_total = GridTracksExtent(grid_rows, cross_gap_size) - GridTracksExtent(grid_rows, 0.f);
++		for (size_t i = 0; i < grid_rows.size(); ++i) container.lines[i].cross_size = grid_rows[i].size;
++	}
+ 	// Stretch out the lines if we have extra space.
+-	if (cross_available_size >= 0.f && computed_flex.align_content() == Style::AlignContent::Stretch)
++	if (!is_grid && row_stretch_size >= 0.f && computed_flex.align_content() == Style::AlignContent::Stretch)
+ 	{
+-		int remaining_space = static_cast<int>(cross_available_size -
++		float remaining_space = row_stretch_size - grid_gap_total -
+ 			std::accumulate(container.lines.begin(), container.lines.end(), 0.f,
+-				[](float value, const FlexLine& line) { return value + line.cross_size; }));
++				[](float value, const FlexLine& line) { return value + line.cross_size; });
+ 
++		remaining_space = float(int(remaining_space));
+ 		if (remaining_space > 0)
+ 		{
+ 			// Here we use integer math to ensure all space is distributed to pixel boundaries.
+ 			const int num_lines = (int)container.lines.size();
+ 			for (int i = 0; i < num_lines; i++)
+ 			{
+-				const int add_space_to_line = remaining_space / (num_lines - i);
++				const float add_space_to_line = float(int(remaining_space) / (num_lines - i));
+ 				remaining_space -= add_space_to_line;
+ 				container.lines[i].cross_size += static_cast<float>(add_space_to_line);
+ 			}
+@@ -750,7 +1072,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	}
+ 
+ 	// Determine the used cross size of items.
+-	for (FlexLine& line : container.lines)
++	if (!is_grid) for (FlexLine& line : container.lines)
+ 	{
+ 		for (FlexItem& item : line.items)
+ 		{
+@@ -805,6 +1127,8 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 					// Do nothing, cross offset set above with this behavior.
+ 					break;
+ 				case AlignSelf::FlexEnd: item.cross_offset = item.cross.margin_a + remaining_space; break;
++				case AlignSelf::Start: item.cross_offset = item.cross.margin_a + (wrap_reverse ? remaining_space : 0.f); break;
++				case AlignSelf::End: item.cross_offset = item.cross.margin_a + (wrap_reverse ? 0.f : remaining_space); break;
+ 				case AlignSelf::Center: item.cross_offset = item.cross.margin_a + 0.5f * remaining_space; break;
+ 				case AlignSelf::Baseline:
+ 				{
+@@ -812,7 +1136,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 					const float baseline_heuristic = 0.5f * item.element->GetLineHeight();
+ 					const float sum_edges_top = (wrap_reverse ? item.cross.sum_edges - item.cross.sum_edges_a : item.cross.sum_edges_a);
+ 
+-					item.cross_baseline_top = sum_edges_top + baseline_heuristic;
++					item.cross_baseline_top = SharesRowBaseline(item) ? item.hypothetical_baseline_top : sum_edges_top + baseline_heuristic;
+ 
+ 					const float baseline_edge_distance = (wrap_reverse ? item.used_cross_size - item.cross_baseline_top : item.cross_baseline_top);
+ 					if (baseline_edge_distance > max_baseline_edge_distance)
+@@ -854,7 +1178,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		}
+ 	}
+ 
+-	const float accumulated_lines_cross_size = std::accumulate(container.lines.begin(), container.lines.end(), 0.f,
++	const float accumulated_lines_cross_size = grid_gap_total + std::accumulate(container.lines.begin(), container.lines.end(), 0.f,
+ 		[](float value, const FlexLine& line) { return value + line.cross_size; });
+ 
+ 	// If the available cross size is infinite, the used cross size becomes the accumulated line cross size.
+@@ -862,7 +1186,7 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 	const float used_cross_size = Math::Clamp(used_cross_size_unconstrained, cross_min_size, cross_max_size);
+ 
+ 	// Align the lines along the cross-axis.
+-	{
++	if (!is_grid) {
+ 		const float remaining_free_space = used_cross_size - accumulated_lines_cross_size;
+ 		const int num_lines = int(container.lines.size());
+ 
+@@ -888,6 +1212,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 				//-fallthrough
+ 			case AlignContent::FlexStart: container.lines.back().cross_spacing_b = remaining_free_space; break;
+ 			case AlignContent::FlexEnd: container.lines.front().cross_spacing_a = remaining_free_space; break;
++			case AlignContent::Start:
++			case AlignContent::End:
++				if ((computed_flex.align_content() == AlignContent::Start) == wrap_reverse)
++					container.lines.front().cross_spacing_a = remaining_free_space;
++				else
++					container.lines.back().cross_spacing_b = remaining_free_space;
++				break;
+ 			case AlignContent::Center:
+ 				container.lines.front().cross_spacing_a = 0.5f * remaining_free_space;
+ 				container.lines.back().cross_spacing_b = 0.5f * remaining_free_space;
+@@ -932,7 +1263,33 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 			else
+ 				line.cross_offset = cursor + line.cross_spacing_a;
+ 
+-			cursor += line.cross_spacing_a + line.cross_size + line.cross_spacing_b;
++			cursor += line.cross_spacing_a + line.cross_size + line.cross_spacing_b + (is_grid ? cross_gap_size : 0.f);
++		}
++	}
++
++	if (is_grid) {
++		const auto offsets = GridTrackOffsets(grid_rows, used_cross_size, cross_gap_size, computed_flex.align_content());
++		for (size_t i = 0; i < container.lines.size(); ++i) {
++			auto& line = container.lines[i]; line.cross_offset = offsets[i];
++			for (auto& item : line.items) {
++				const float cell_size = GridAreaExtent(offsets, grid_rows, i, item.grid_row_span);
++				const int auto_margins = int(item.cross.auto_margin_a) + int(item.cross.auto_margin_b);
++				item.used_cross_size = item.align_self == Style::AlignSelf::Stretch && item.cross.auto_size && !auto_margins
++					? Math::Clamp(cell_size - item.cross.sum_edges, item.cross.min_size, item.cross.max_size) + item.cross.sum_edges
++					: item.hypothetical_cross_size;
++				if (item.element->GetComputedValues().height().type == Style::LengthPercentageAuto::Percentage) {
++					// The grid area is the item's containing block, definite now that the rows are sized.
++					Box area;
++					const float cell_width = GridAreaExtent(grid_column_offsets, grid_columns, item.grid_column, item.grid_span);
++					LayoutDetails::BuildBox(area, {cell_width, cell_size}, item.element, BuildBoxMode::UnalignedBlock);
++					item.used_cross_size = area.GetSize().y + item.cross.sum_edges;
++				}
++				const float remaining = cell_size - item.used_cross_size;
++				item.cross_offset = item.cross.margin_a;
++				if (auto_margins) item.cross_offset += item.cross.auto_margin_a ? std::max(0.f, remaining) / float(auto_margins) : 0.f;
++				else if (item.align_self == Style::AlignSelf::Center) item.cross_offset += remaining * .5f;
++				else if (item.align_self == Style::AlignSelf::End || item.align_self == Style::AlignSelf::FlexEnd) item.cross_offset += remaining;
++			}
+ 		}
+ 	}
+ 
+@@ -958,11 +1315,15 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 			// Set the position of the element within the flex container
+ 			item.element->SetOffset(flex_content_offset + item_offset, element_flex);
+ 
+-			// The flex container baseline is simply set to the first flex item that has a baseline.
+-			if (!baseline_set && item_layout_box->GetBaselineOfLastLine(flex_baseline))
+-			{
+-				flex_baseline += flex_content_offset.y + item_offset.y;
+-				baseline_set = true;
++			if (!baseline_set) {
++				const bool found = is_grid ? item_layout_box->GetBaselineOfFirstLine(flex_baseline) : item_layout_box->GetBaselineOfLastLine(flex_baseline);
++				// Grid exports its first item's first baseline, synthesizing it at
++				// that item's border-box bottom when it has no line box.
++				if (!found && is_grid) flex_baseline = item.box.GetSize(BoxArea::Border).y;
++				if (found || is_grid) {
++					flex_baseline += flex_content_offset.y + item_offset.y;
++					baseline_set = true;
++				}
+ 			}
+ 
+ 			// The item and its contents may overflow, propagate their border-box overflow to the flex container.
+@@ -977,6 +1338,13 @@ void FlexFormattingContext::Format(Vector2f& flex_resulting_content_size, Vector
+ 		}
+ 	}
+ 
++
++	if (is_grid) {
++		if (!baseline_set) flex_baseline = flex_content_offset.y + used_cross_size;
++		// Empty tracks and their gaps belong to the grid's scrollable extent too.
++		flex_scrollable_content_size = Math::Max(flex_scrollable_content_size,
++			Vector2f(GridTracksExtent(grid_columns, main_gap_size), GridTracksExtent(grid_rows, cross_gap_size)));
++	}
+ 	flex_resulting_content_size = MainCrossToVec2(used_main_size, used_cross_size);
+ }
+ 
+diff --git a/Source/Core/Layout/FormattingContext.cpp b/Source/Core/Layout/FormattingContext.cpp
+index bc80967..a4b39e6 100644
+--- a/Source/Core/Layout/FormattingContext.cpp
++++ b/Source/Core/Layout/FormattingContext.cpp
+@@ -23,7 +23,7 @@ UniquePtr<LayoutBox> FormattingContext::FormatIndependent(ContainerBox* parent_c
+ 
+ 	auto& computed = element->GetComputedValues();
+ 	const Display display = computed.display();
+-	if (display == Display::Flex || display == Display::InlineFlex)
++	if (display == Display::Flex || display == Display::InlineFlex || display == Display::Grid || display == Display::InlineGrid)
+ 	{
+ 		type = FormattingContextType::Flex;
+ 	}
+@@ -31,7 +31,7 @@ UniquePtr<LayoutBox> FormattingContext::FormatIndependent(ContainerBox* parent_c
+ 	{
+ 		type = FormattingContextType::Table;
+ 	}
+-	else if (display == Display::InlineBlock || display == Display::FlowRoot || display == Display::TableCell || computed.float_() != Float::None ||
++	else if (element->IsInlineSizeContainer() || display == Display::InlineBlock || display == Display::FlowRoot || display == Display::TableCell || computed.float_() != Float::None ||
+ 		computed.position() == Position::Absolute || computed.position() == Position::Fixed || computed.overflow_x() != Overflow::Visible ||
+ 		computed.overflow_y() != Overflow::Visible || !element->GetParentNode() || element->GetParentNode()->GetDisplay() == Display::Flex)
+ 	{
+diff --git a/Source/Core/Layout/GridPlacement.h b/Source/Core/Layout/GridPlacement.h
+new file mode 100644
+index 0000000..94b2015
+--- /dev/null
++++ b/Source/Core/Layout/GridPlacement.h
+@@ -0,0 +1,265 @@
++#pragma once
++
++#include "../../../Include/RmlUi/Core/Types.h"
++#include "../NumberParsing.h"
++#include <algorithm>
++#include <cctype>
++#include <stdexcept>
++#include <string_view>
++
++namespace Rml {
++
++struct GridAxisPlacement {
++	int begin = 0, span = 1;
++	bool definite = false;
++};
++
++// The line names one axis of an explicit grid carries: each named area of
++// grid-template-areas names its edges `<area>-start` and `<area>-end` (CSS Grid 7.3.2).
++struct GridLineNames {
++	UnorderedMap<String, int> lines;
++	int Find(const String& name) const
++	{
++		const auto found = lines.find(name);
++		return found == lines.end() ? -1 : found->second;
++	}
++};
++
++inline bool IsGridNameCharacter(char c)
++{
++	const auto code = static_cast<unsigned char>(c);
++	return std::isalnum(code) || c == '-' || c == '_' || code >= 0x80;
++}
++
++// A <custom-ident> grid line name: an identifier that is no CSS-wide or grid keyword.
++inline bool IsGridCustomIdent(std::string_view token)
++{
++	if (token.empty() || !std::all_of(token.begin(), token.end(), IsGridNameCharacter)) return false;
++	const auto first = static_cast<unsigned char>(token[0] == '-' && token.size() > 1 ? token[1] : token[0]);
++	if (!(std::isalpha(first) || first == '_' || first >= 0x80)) return false;
++	String lower(token);
++	std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++	return lower != "auto" && lower != "span" && lower != "inherit" && lower != "initial" && lower != "unset" && lower != "default";
++}
++
++inline GridAxisPlacement ParseGridPlacement(std::string_view source, int explicit_tracks, const GridLineNames& names)
++{
++	struct Line { int number = 0; bool span = false; String name; };
++	std::string_view input(source);
++	auto fail = [] { throw std::runtime_error("UI grid placement requires auto, area names, nonzero integer lines, or positive spans within 256 tracks."); };
++	auto space = [&] { while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front()))) input.remove_prefix(1); };
++	auto keyword = [&](std::string_view word) {
++		if (input.size() < word.size() || (input.size() > word.size() && IsGridNameCharacter(input[word.size()]))) return false;
++		for (size_t i = 0; i < word.size(); ++i)
++			if (std::tolower(static_cast<unsigned char>(input[i])) != word[i]) return false;
++		input.remove_prefix(word.size());
++		return true;
++	};
++	auto line = [&] {
++		space(); Line result;
++		if (keyword("auto")) return result;
++		size_t length = 0;
++		while (length < input.size() && IsGridNameCharacter(input[length])) ++length;
++		if (IsGridCustomIdent(input.substr(0, length))) {
++			result.name = String(input.substr(0, length));
++			input.remove_prefix(length);
++			return result;
++		}
++		if (keyword("span")) {
++			if (input.empty() || !std::isspace(static_cast<unsigned char>(input.front()))) fail();
++			space(); result.span = true;
++		}
++		if (!input.empty() && input.front() == '+') {
++			input.remove_prefix(1);
++			if (input.empty() || !std::isdigit(static_cast<unsigned char>(input.front()))) fail();
++		}
++		const auto parsed = number_parsing::from_chars(input.data(), input.data() + input.size(), result.number);
++		if (parsed.ec != std::errc{} || result.number == 0 || result.number < -257 || result.number > 257 ||
++			(result.span && (result.number < 1 || result.number > 256))) fail();
++		input.remove_prefix(size_t(parsed.ptr - input.data()));
++		return result;
++	};
++	Line first = line(), last;
++	space();
++	if (!input.empty() && input.front() == '/') { input.remove_prefix(1); last = line(); space(); }
++	// CSS Grid 8.4: a lone <custom-ident> also names the end edge.
++	else if (!first.name.empty()) last = first;
++	if (!input.empty()) fail();
++	// CSS Grid 8.3.1: discard the end span when both sides specify spans.
++	if (first.span && last.span) last = {};
++	auto position = [&](const Line& edge, bool end_edge) {
++		if (edge.name.empty()) return edge.number > 0 ? edge.number - 1 : explicit_tracks + edge.number + 1;
++		// CSS Grid 8.3: the area edge `<name>-start`/`<name>-end`, else a line called
++		// <name>; with neither, every implicit line has the name, so the first after the grid.
++		int found = names.Find(edge.name + (end_edge ? "-end" : "-start"));
++		if (found < 0) found = names.Find(edge.name);
++		return found < 0 ? explicit_tracks : found;
++	};
++	const bool start = !first.name.empty() || (first.number != 0 && !first.span);
++	const bool end = !last.name.empty() || (last.number != 0 && !last.span);
++	if (start && end) {
++		int a = position(first, false), b = position(last, true);
++		if (a > b) std::swap(a, b);
++		return {a, std::max(1, b - a), true};
++	}
++	const int span = first.span ? first.number : last.span ? last.number : 1;
++	if (start) return {position(first, false), span, true};
++	if (end) return {position(last, true) - span, span, true};
++	return {0, span, false};
++}
++
++// The explicit grid grid-template-areas describes, and the line names of its areas.
++struct GridTemplateAreas {
++	int columns = 0, rows = 0;
++	GridLineNames column_lines, row_lines;
++};
++
++inline GridTemplateAreas ParseGridTemplateAreas(std::string_view source)
++{
++	auto fail = [] { throw std::runtime_error("UI grid-template-areas requires none or equal rows of strings whose named cells form rectangles, within 256 tracks."); };
++	auto whitespace = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; };
++	while (!source.empty() && whitespace(source.front())) source.remove_prefix(1);
++	while (!source.empty() && whitespace(source.back())) source.remove_suffix(1);
++	GridTemplateAreas result;
++	String keyword(source);
++	std::transform(keyword.begin(), keyword.end(), keyword.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++	if (keyword == "none") return result;
++	Vector<Vector<String>> grid;
++	while (!source.empty()) {
++		const char quote = source.front();
++		if (quote != '"' && quote != '\'') fail();
++		const size_t close = source.find(quote, 1);
++		if (close == std::string_view::npos) fail();
++		const std::string_view row = source.substr(1, close - 1);
++		source.remove_prefix(close + 1);
++		Vector<String> cells;
++		for (size_t i = 0; i < row.size();) {
++			const size_t begin = i;
++			if (whitespace(row[i])) { ++i; continue; }
++			if (row[i] == '.') {
++				while (i < row.size() && row[i] == '.') ++i;
++				cells.emplace_back();
++			} else if (IsGridNameCharacter(row[i])) {
++				while (i < row.size() && IsGridNameCharacter(row[i])) ++i;
++				cells.emplace_back(row.substr(begin, i - begin));
++			} else fail();
++		}
++		if (cells.empty() || (!grid.empty() && cells.size() != grid.front().size()) || cells.size() > 256) fail();
++		grid.push_back(std::move(cells));
++		while (!source.empty() && whitespace(source.front())) source.remove_prefix(1);
++	}
++	if (grid.empty() || grid.size() > 256) fail();
++	result.rows = int(grid.size());
++	result.columns = int(grid.front().size());
++	struct Bounds { int left, right, top, bottom, count; };
++	UnorderedMap<String, Bounds> areas;
++	for (int row = 0; row < result.rows; ++row)
++		for (int column = 0; column < result.columns; ++column) {
++			const String& name = grid[size_t(row)][size_t(column)];
++			if (name.empty()) continue;
++			auto& area = areas.try_emplace(name, Bounds{column, column + 1, row, row + 1, 0}).first->second;
++			area.left = std::min(area.left, column);
++			area.right = std::max(area.right, column + 1);
++			area.bottom = row + 1;
++			++area.count;
++		}
++	for (const auto& [name, area] : areas) {
++		// CSS Grid 7.3: the cells of one name form a single filled-in rectangle.
++		if ((area.right - area.left) * (area.bottom - area.top) != area.count) fail();
++		result.column_lines.lines.emplace(name + "-start", area.left);
++		result.column_lines.lines.emplace(name + "-end", area.right);
++		result.row_lines.lines.emplace(name + "-start", area.top);
++		result.row_lines.lines.emplace(name + "-end", area.bottom);
++	}
++	return result;
++}
++
++struct GridPlacement { GridAxisPlacement column, row; };
++struct GridBounds { int columns = 1, rows = 1, column_origin = 0, row_origin = 0; };
++
++inline GridBounds PlaceGridItems(Vector<GridPlacement>& items, int explicit_columns, int explicit_rows, bool column_flow = false)
++{
++	// CSS Grid 8.5: column flow is row flow with the axes swapped.
++	if (column_flow)
++	{
++		for (auto& item : items)
++			std::swap(item.column, item.row);
++		GridBounds bounds = PlaceGridItems(items, explicit_rows, explicit_columns);
++		for (auto& item : items)
++			std::swap(item.column, item.row);
++		std::swap(bounds.columns, bounds.rows);
++		std::swap(bounds.column_origin, bounds.row_origin);
++		return bounds;
++	}
++	// CSS Grid 8.5, sparse row flow. Definite areas reserve cells before any
++	// auto-placement, including areas appearing later in document order.
++	GridBounds bounds;
++	bounds.columns = std::max(1, explicit_columns);
++	bounds.rows = std::max(1, explicit_rows);
++	for (const auto& item : items) {
++		if (item.column.definite) {
++			bounds.column_origin = std::min(bounds.column_origin, item.column.begin);
++			bounds.columns = std::max(bounds.columns, item.column.begin + item.column.span);
++		}
++		if (item.row.definite) {
++			bounds.row_origin = std::min(bounds.row_origin, item.row.begin);
++			bounds.rows = std::max(bounds.rows, item.row.begin + item.row.span);
++		}
++	}
++	bounds.columns -= bounds.column_origin;
++	bounds.rows -= bounds.row_origin;
++	auto check = [](int columns, int rows) {
++		if (columns > 256 || rows > 256) throw std::runtime_error("UI grid implicit placement exceeds 256 tracks per axis.");
++	};
++	check(bounds.columns, bounds.rows);
++	for (auto& item : items) {
++		if (item.column.definite) item.column.begin -= bounds.column_origin;
++		if (item.row.definite) item.row.begin -= bounds.row_origin;
++		bounds.columns = std::max(bounds.columns, item.column.span);
++	}
++	Vector<bool> occupied(256 * 256, false);
++	auto overlaps = [&](const GridPlacement& item) {
++		check(item.column.begin + item.column.span, item.row.begin + item.row.span);
++		for (int row = item.row.begin; row < item.row.begin + item.row.span; ++row)
++			for (int column = item.column.begin; column < item.column.begin + item.column.span; ++column)
++				if (occupied[size_t(row * 256 + column)]) return true;
++		return false;
++	};
++	auto occupy = [&](const GridPlacement& item) {
++		check(item.column.begin + item.column.span, item.row.begin + item.row.span);
++		bounds.columns = std::max(bounds.columns, item.column.begin + item.column.span);
++		bounds.rows = std::max(bounds.rows, item.row.begin + item.row.span);
++		for (int row = item.row.begin; row < item.row.begin + item.row.span; ++row)
++			for (int column = item.column.begin; column < item.column.begin + item.column.span; ++column)
++				occupied[size_t(row * 256 + column)] = true;
++	};
++	for (const auto& item : items) if (item.column.definite && item.row.definite) occupy(item);
++	Vector<int> locked_row_cursor(256, 0);
++	for (auto& item : items) if (!item.column.definite && item.row.definite) {
++		item.column.begin = locked_row_cursor[size_t(item.row.begin)];
++		while (overlaps(item)) ++item.column.begin;
++		occupy(item);
++		for (int occupied_row = item.row.begin; occupied_row < item.row.begin + item.row.span; ++occupied_row)
++			locked_row_cursor[size_t(occupied_row)] = std::max(locked_row_cursor[size_t(occupied_row)], item.column.begin + item.column.span);
++	}
++	int column = 0, row = 0;
++	for (auto& item : items) if (!item.row.definite) {
++		if (item.column.definite) {
++			if (item.column.begin < column) ++row;
++			column = item.column.begin;
++			item.row.begin = row;
++			while (overlaps(item)) item.row.begin = ++row;
++		} else {
++			for (;;) {
++				if (column + item.column.span > bounds.columns) { column = 0; ++row; }
++				item.column.begin = column; item.row.begin = row;
++				if (!overlaps(item)) break;
++				++column;
++			}
++		}
++		occupy(item);
++	}
++	return bounds;
++}
++
++} // namespace Rml
+diff --git a/Source/Core/Layout/GridTrackSizing.h b/Source/Core/Layout/GridTrackSizing.h
+new file mode 100644
+index 0000000..b3da72c
+--- /dev/null
++++ b/Source/Core/Layout/GridTrackSizing.h
+@@ -0,0 +1,345 @@
++#pragma once
++
++#include "../../../Include/RmlUi/Core/Types.h"
++#include "../../../Include/RmlUi/Core/Element.h"
++#include "../../../Include/RmlUi/Core/Property.h"
++#include "../PropertyParserNumber.h"
++#include <algorithm>
++#include "../NumberParsing.h"
++#include <cctype>
++#include <cmath>
++#include <numeric>
++#include <limits>
++#include <stdexcept>
++#include <string_view>
++
++namespace Rml {
++
++// Keep sizing separate from item formatting so columns and rows share track
++// parsing, intrinsic contributions, flexible sizing and collapsed gutters.
++struct GridTrack {
++	enum class Kind { Fixed, Auto, Flexible };
++	Kind kind = Kind::Auto;
++	bool automatic_minimum = true;
++	float minimum = 0.f, maximum = 0.f;
++	bool fixed_maximum = false;
++	bool auto_fit = false, collapsed = false;
++	float fraction = 0.f;
++	float min_content = 0.f, max_content = 0.f;
++	float size = 0.f;
++};
++
++class GridTrackParser {
++public:
++	static Vector<GridTrack> Parse(std::string_view value, Element& element, float available = -1.f, float gap = 0.f, bool minimum_size = false, bool allow_repeat = true)
++	{
++		String lower(value);
++		std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return char(std::tolower(c)); });
++		GridTrackParser parser(lower, element, allow_repeat);
++		parser.Space();
++		if (parser.Take("none")) {
++			parser.Space();
++			if (!parser.input.empty()) Fail();
++			return {};
++		}
++		auto result = parser.List(false);
++		if (!parser.input.empty() || result.empty()) Fail();
++		if (parser.automatic_count) {
++			float outside = 0.f, pattern = 0.f;
++			for (size_t i = 0; i < result.size(); ++i) {
++				const auto& track = result[i];
++				if (track.automatic_minimum && !track.fixed_maximum && track.kind != GridTrack::Kind::Fixed) Fail();
++				const float size = track.fixed_maximum ? std::max(track.minimum, track.maximum) : track.minimum;
++				if (i >= parser.automatic_start && i < parser.automatic_start + parser.automatic_count) pattern += std::max(1.f, size);
++				else outside += size;
++			}
++			const size_t others = result.size() - parser.automatic_count;
++			const float fitting = available < 0.f ? 1.f :
++				(available - outside - gap * float(others) + gap) / (pattern + gap * float(parser.automatic_count));
++			const float repetitions = std::max(1.f, minimum_size ? std::ceil(fitting) : std::floor(fitting));
++			if (!std::isfinite(repetitions) || repetitions * float(parser.automatic_count) + float(others) > 256.f) Fail();
++			const auto begin = result.begin() + parser.automatic_start;
++			const Vector<GridTrack> repeated(begin, begin + parser.automatic_count);
++			result.insert(result.begin() + parser.automatic_start, (size_t(repetitions) - 1) * parser.automatic_count, GridTrack{});
++			for (size_t i = 0; i < size_t(repetitions); ++i)
++				std::copy(repeated.begin(), repeated.end(), result.begin() + parser.automatic_start + i * parser.automatic_count);
++		}
++		return result;
++	}
++
++private:
++	std::string_view input;
++	Element& element;
++	bool allow_repeat;
++	size_t automatic_start = 0, automatic_count = 0;
++	GridTrackParser(std::string_view input, Element& element, bool allow_repeat) : input(input), element(element), allow_repeat(allow_repeat) {}
++	[[noreturn]] static void Fail() { throw std::runtime_error("UI grid tracks require finite auto/length/fr, minmax(auto or length, auto/length/fr), or bounded repeat tracks, at most 256 tracks."); }
++	void Space() { while (!input.empty() && (input.front() == ' ' || input.front() == '\t' || input.front() == '\n' || input.front() == '\r')) input.remove_prefix(1); }
++	bool Take(std::string_view prefix) {
++		if (input.substr(0, prefix.size()) != prefix) return false;
++		input.remove_prefix(prefix.size()); return true;
++	}
++	float Number() {
++		float value = 0.f;
++		const auto parsed = number_parsing::from_chars(input.data(), input.data() + input.size(), value);
++		if (parsed.ec != std::errc{} || !std::isfinite(value) || value < 0.f) Fail();
++		input.remove_prefix(size_t(parsed.ptr - input.data()));
++		return value;
++	}
++	float Length(std::string_view beginning) {
++		while (!input.empty() && input.front() >= 'a' && input.front() <= 'z') input.remove_prefix(1);
++		const String token(beginning.substr(0, beginning.size() - input.size()));
++		Property property;
++		const PropertyParserNumber parser(Unit::PX | Unit::DP | Unit::EM | Unit::REM | Unit::VW | Unit::VH, Unit::PX);
++		if (!parser.ParseValue(property, token, {})) Fail();
++		const float result = element.ResolveLength(property.GetNumericValue());
++		if (!std::isfinite(result) || result < 0.f) Fail();
++		return result;
++	}
++	GridTrack Track() {
++		GridTrack track;
++		if (Take("auto")) return track;
++		if (Take("minmax(")) {
++			Space(); track.automatic_minimum = Take("auto");
++			if (!track.automatic_minimum) { const auto beginning = input; Number(); track.minimum = Length(beginning); }
++			Space(); if (!Take(",")) Fail(); Space();
++			if (!Take("auto")) {
++				const auto beginning = input;
++				const float value = Number();
++				if (Take("fr")) { track.kind = GridTrack::Kind::Flexible; track.fraction = value; }
++				else {
++					track.fixed_maximum = true;
++					track.maximum = Length(beginning);
++				}
++			}
++			Space(); if (!Take(")")) Fail();
++			return track;
++		}
++		const auto beginning = input;
++		const float value = Number();
++		if (Take("fr")) { track.kind = GridTrack::Kind::Flexible; track.fraction = value; return track; }
++		track.kind = GridTrack::Kind::Fixed; track.automatic_minimum = false;
++		track.minimum = Length(beginning);
++		return track;
++	}
++	Vector<GridTrack> List(bool repeated) {
++		Vector<GridTrack> result;
++		Space();
++		while (!input.empty() && input.front() != ')') {
++			if (Take("repeat(")) {
++				if (repeated || !allow_repeat) Fail();
++				Space(); unsigned count_value = 1;
++				const bool fit = Take("auto-fit"), automatic = fit || Take("auto-fill");
++				if (!automatic) {
++					const auto parsed = number_parsing::from_chars(input.data(), input.data() + input.size(), count_value);
++					if (parsed.ec != std::errc{} || count_value < 1 || count_value > 256) Fail();
++					input.remove_prefix(size_t(parsed.ptr - input.data()));
++				} else if (automatic_count) Fail();
++				Space(); if (!Take(",")) Fail();
++				auto pattern = List(true);
++				if (pattern.empty() || !Take(")") || pattern.size() * size_t(count_value) + result.size() > 256) Fail();
++				if (automatic) {
++					automatic_start = result.size(); automatic_count = pattern.size();
++					for (auto& track : pattern) track.auto_fit = fit;
++				}
++				for (int i = 0; i < int(count_value); ++i) result.insert(result.end(), pattern.begin(), pattern.end());
++			} else {
++				result.push_back(Track());
++				if (result.size() > 256) Fail();
++			}
++			const size_t untrimmed = input.size();
++			Space();
++			if (!input.empty() && input.front() != ')' && input.size() == untrimmed) Fail();
++		}
++		return result;
++	}
++};
++
++inline float GridTracksExtent(const Vector<GridTrack>& tracks, float gap)
++{
++	const auto count = std::count_if(tracks.begin(), tracks.end(), [](const auto& track) { return !track.collapsed; });
++	return std::accumulate(tracks.begin(), tracks.end(), count > 0 ? gap * float(count - 1) : 0.f,
++		[](float sum, const GridTrack& track) { return sum + track.size; });
++}
++
++template <typename Alignment>
++inline Vector<float> GridTrackOffsets(const Vector<GridTrack>& tracks, float available, float gap, Alignment alignment)
++{
++	const auto count = std::count_if(tracks.begin(), tracks.end(), [](const auto& track) { return !track.collapsed; });
++	const float remaining = available - GridTracksExtent(tracks, gap);
++	float offset = 0.f, spacing = gap;
++	switch (alignment) {
++	case Alignment::Center: offset = remaining * .5f; break;
++	case Alignment::End: case Alignment::FlexEnd: offset = remaining; break;
++	case Alignment::SpaceBetween: if (remaining > 0.f && count > 1) spacing += remaining / float(count - 1); break;
++	case Alignment::SpaceAround:
++		if (remaining > 0.f && count > 0) { spacing += remaining / float(count); offset = remaining / float(2 * count); }
++		else offset = remaining * .5f;
++		break;
++	case Alignment::SpaceEvenly:
++		if (remaining > 0.f) { offset = remaining / float(count + 1); spacing += offset; }
++		else offset = remaining * .5f;
++		break;
++	default: break;
++	}
++	Vector<float> offsets;
++	bool preceding = false;
++	for (const auto& track : tracks) {
++		if (!track.collapsed && preceding) offset += spacing;
++		offsets.push_back(offset);
++		if (!track.collapsed) { offset += track.size; preceding = true; }
++	}
++	return offsets;
++}
++
++// The extent of the grid area spanning `span` tracks from `first`, inner gaps included.
++inline float GridAreaExtent(const Vector<float>& offsets, const Vector<GridTrack>& tracks, size_t first, size_t span)
++{
++	const size_t last = first + span - 1;
++	return offsets[last] + tracks[last].size - offsets[first];
++}
++
++struct GridContribution {
++	size_t begin, span;
++	float minimum, maximum;
++};
++
++inline void GrowGridIntrinsicTracks(Vector<GridTrack>& tracks, Vector<GridContribution>& contributions, float gap)
++{
++	// Apply equal-span contributions together so document order cannot change
++	// track bases or growth limits. Flexible spans contribute their maximum
++	// later, when resolving an indefinite fr size.
++	std::stable_sort(contributions.begin(), contributions.end(), [](const auto& a, const auto& b) { return a.span < b.span; });
++	Vector<float> planned(tracks.size()), increases(tracks.size());
++	for (size_t first = 0; first < contributions.size();) {
++		size_t end = first + 1;
++		while (end < contributions.size() && contributions[end].span == contributions[first].span) ++end;
++		for (bool maximum : {false, true}) {
++			std::fill(planned.begin(), planned.end(), 0.f);
++			for (size_t index = first; index < end; ++index) {
++				const auto& item = contributions[index];
++				bool flexible = false;
++				float current = gap * float(item.span - 1), factors = 0.f;
++				for (size_t i = item.begin; i < item.begin + item.span; ++i) flexible |= tracks[i].kind == GridTrack::Kind::Flexible;
++				if (maximum && flexible && item.span > 1) continue;
++				auto eligible = [&](const GridTrack& track) {
++					return !track.collapsed && (maximum ? track.kind != GridTrack::Kind::Fixed && !track.fixed_maximum : track.automatic_minimum);
++				};
++				for (size_t i = item.begin; i < item.begin + item.span; ++i) {
++					const auto& track = tracks[i];
++					const float base = track.automatic_minimum ? track.min_content : track.minimum;
++					current += maximum ? std::max(base, track.fixed_maximum ? track.maximum : track.kind == GridTrack::Kind::Fixed ? track.minimum : track.max_content) : base;
++					if (eligible(track)) factors += flexible && item.span > 1 ? track.fraction : 1.f;
++				}
++				float extra = std::max(0.f, (maximum ? item.maximum : item.minimum) - current);
++				if (extra == 0.f || factors == 0.f) continue;
++				std::fill_n(increases.begin(), item.span, 0.f);
++				// Freeze finite growth limits before redistributing the remainder.
++				// If every affected track reaches its limit, the item's required
++				// minimum can still grow their bases beyond those limits.
++				for (bool beyond_limits : {false, true}) {
++					while (extra > 0.f) {
++						auto room = [&](size_t i) {
++							return !maximum && !beyond_limits && tracks[i].fixed_maximum
++								? std::max(0.f, tracks[i].maximum - tracks[i].min_content - increases[i - item.begin]) : std::numeric_limits<float>::max();
++						};
++						float growing = 0.f;
++						for (size_t i = item.begin; i < item.begin + item.span; ++i)
++							if (eligible(tracks[i]) && room(i) > 0.f) growing += flexible && item.span > 1 ? tracks[i].fraction : 1.f;
++						if (growing == 0.f) break;
++						float distributed = 0.f;
++						for (size_t i = item.begin; i < item.begin + item.span; ++i) if (eligible(tracks[i])) {
++							const float weight = flexible && item.span > 1 ? tracks[i].fraction : 1.f;
++							const float share = std::min(room(i), extra * weight / growing);
++							increases[i - item.begin] += share; distributed += share;
++						}
++						if (distributed == 0.f) break;
++						extra = std::max(0.f, extra - distributed);
++					}
++				}
++				for (size_t i = item.begin; i < item.begin + item.span; ++i) {
++					planned[i] = std::max(planned[i], increases[i - item.begin]);
++				}
++			}
++			for (size_t i = 0; i < tracks.size(); ++i) {
++				if (maximum) tracks[i].max_content = std::max(tracks[i].max_content, tracks[i].automatic_minimum ? tracks[i].min_content : tracks[i].minimum) + planned[i];
++				else tracks[i].min_content += planned[i];
++			}
++		}
++		first = end;
++	}
++}
++
++inline float ResolveGridTracks(Vector<GridTrack>& tracks, float available, float gap, bool stretch_auto)
++{
++	// CSS Grid 11.4-11.8 for non-spanning fixed/auto/flexible tracks.
++	// https://www.w3.org/TR/css-grid-1/#algo-track-sizing
++	for (auto& track : tracks)
++		track.size = track.collapsed ? 0.f : track.automatic_minimum ? track.min_content : track.minimum;
++
++	// Maximize auto tracks to their growth limits before distributing fr space.
++	for (;;) {
++		const float free = available < 0.f ? std::numeric_limits<float>::max() : available - GridTracksExtent(tracks, gap);
++		const size_t growing = size_t(std::count_if(tracks.begin(), tracks.end(), [](const auto& track) {
++			return !track.collapsed && track.kind == GridTrack::Kind::Auto && track.size < (track.fixed_maximum ? track.maximum : track.max_content);
++		}));
++		if (free <= 0.f || growing == 0) break;
++		bool changed = false;
++		for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Auto && track.size < (track.fixed_maximum ? track.maximum : track.max_content)) {
++			const float next = std::min(track.fixed_maximum ? track.maximum : track.max_content, track.size + free / float(growing));
++			changed |= next > track.size; track.size = next;
++		}
++		if (!changed) break;
++	}
++
++	float fraction_size = 0.f;
++	if (available < 0.f) {
++		for (const auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible)
++			fraction_size = std::max(fraction_size, std::max(track.size, track.max_content) / std::max(1.f, track.fraction));
++	} else {
++		Vector<bool> frozen(tracks.size(), false);
++		for (;;) {
++			const auto count = std::count_if(tracks.begin(), tracks.end(), [](const auto& track) { return !track.collapsed; });
++			float free = available - (count > 0 ? gap * float(count - 1) : 0.f);
++			float factors = 0.f;
++			for (size_t i = 0; i < tracks.size(); ++i) {
++				if (tracks[i].collapsed || tracks[i].kind != GridTrack::Kind::Flexible || frozen[i]) free -= tracks[i].size;
++				else factors += tracks[i].fraction;
++			}
++			fraction_size = std::max(0.f, free) / std::max(1.f, factors);
++			bool changed = false;
++			for (size_t i = 0; i < tracks.size(); ++i) if (!tracks[i].collapsed && tracks[i].kind == GridTrack::Kind::Flexible && !frozen[i] &&
++				tracks[i].size > fraction_size * tracks[i].fraction) { frozen[i] = true; changed = true; }
++			if (!changed) break;
++		}
++	}
++	for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible)
++		track.size = std::max(track.size, track.fraction * fraction_size);
++
++	if (stretch_auto && available >= 0.f) {
++		const size_t count = size_t(std::count_if(tracks.begin(), tracks.end(), [](const auto& track) { return !track.collapsed && track.kind == GridTrack::Kind::Auto && !track.fixed_maximum; }));
++		const float share = count ? std::max(0.f, available - GridTracksExtent(tracks, gap)) / float(count) : 0.f;
++		for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Auto && !track.fixed_maximum) track.size += share;
++	}
++	return fraction_size;
++}
++
++inline void ResolveGridFlexibleSpans(Vector<GridTrack>& tracks, const Vector<GridContribution>& contributions, float gap)
++{
++	float fraction = 0.f;
++	for (const auto& item : contributions) if (item.span > 1) {
++		const auto first = tracks.begin() + item.begin;
++		if (std::none_of(first, first + item.span, [](const auto& track) { return track.kind == GridTrack::Kind::Flexible; })) continue;
++		Vector<GridTrack> spanned(first, first + item.span);
++		for (auto& track : spanned) if (track.kind != GridTrack::Kind::Flexible) {
++			track.kind = GridTrack::Kind::Fixed;
++			track.automatic_minimum = false;
++			track.minimum = track.size;
++		}
++		fraction = std::max(fraction, ResolveGridTracks(spanned, item.maximum, gap, false));
++	}
++	for (auto& track : tracks) if (!track.collapsed && track.kind == GridTrack::Kind::Flexible)
++		track.size = std::max(track.size, track.fraction * fraction);
++}
++
++} // namespace Rml
+diff --git a/Source/Core/Layout/InlineBox.cpp b/Source/Core/Layout/InlineBox.cpp
+index 557e674..98db290 100644
+--- a/Source/Core/Layout/InlineBox.cpp
++++ b/Source/Core/Layout/InlineBox.cpp
+@@ -2,6 +2,7 @@
+ #include "../../../Include/RmlUi/Core/Box.h"
+ #include "../../../Include/RmlUi/Core/Element.h"
+ #include "../../../Include/RmlUi/Core/FontMetrics.h"
++#include <cmath>
+ 
+ namespace Rml {
+ 
+@@ -24,7 +25,7 @@ void InlineBoxBase::GetStrut(float& out_total_height_above, float& out_total_dep
+ 	const FontMetrics& font_metrics = GetFontMetrics();
+ 	const float line_height = GetElement()->GetLineHeight();
+ 
+-	const float half_leading = 0.5f * (line_height - (font_metrics.ascent + font_metrics.descent));
++	const float half_leading = std::floor(0.5f * (line_height - (font_metrics.ascent + font_metrics.descent)));
+ 	out_total_height_above = font_metrics.ascent + half_leading;
+ 	out_total_depth_below = line_height - out_total_height_above;
+ }
+diff --git a/Source/Core/Layout/InlineContainer.cpp b/Source/Core/Layout/InlineContainer.cpp
+index 2af53e5..3039589 100644
+--- a/Source/Core/Layout/InlineContainer.cpp
++++ b/Source/Core/Layout/InlineContainer.cpp
+@@ -158,6 +158,19 @@ void InlineContainer::CloseOpenLineBox(bool split_all_open_boxes, UniquePtr<Line
+ 		// Our parent block container acts as the containing block for our inline boxes.
+ 		line_box->Close(parent->GetElement(), parent->GetPosition(), text_align);
+ 
++		if (BlockContainer::LineClamp* clamp = parent->GetLineClamp(); clamp && !line_box->CanCollapseLine())
++		{
++			clamp->counted += 1;
++			if (clamp->counted == clamp->lines)
++			{
++				if (!line_box->GetEndingTextRun(clamp->text, clamp->text_line, clamp->available_width))
++					clamp->text = nullptr;
++				clamp->bottom = line_box->GetPosition().y + height_of_line;
++			}
++			else if (clamp->counted == clamp->lines + 1)
++				clamp->clamped = true;
++		}
++
+ 		// Move the cursor down, unless we should collapse the line.
+ 		if (!line_box->CanCollapseLine())
+ 			box_cursor = (line_box->GetPosition().y - position.y) + height_of_line;
+@@ -211,6 +224,12 @@ void InlineContainer::UpdateLineBoxPlacement(LineBox* line_box, float minimum_wi
+ 	line_box->SetLineBox(line_position, available_width, minimum_dimensions.y);
+ }
+ 
++bool InlineContainer::IsCollapsed() const
++{
++	return box_size.y <= 0.f &&
++		std::all_of(line_boxes.begin(), line_boxes.end(), [](const UniquePtr<LineBox>& line_box) { return line_box->CanCollapseLine(); });
++}
++
+ float InlineContainer::GetShrinkToFitWidth() const
+ {
+ 	float content_width = 0.0f;
+@@ -237,6 +256,13 @@ Vector2f InlineContainer::GetStaticPositionEstimate(bool inline_level_box) const
+ 	return result;
+ }
+ 
++bool InlineContainer::GetBaselineOfFirstLine(float& out_baseline) const
++{
++	if (line_boxes.empty()) return false;
++	out_baseline = line_boxes.front()->GetPosition().y + line_boxes.front()->GetBaseline();
++	return true;
++}
++
+ bool InlineContainer::GetBaselineOfLastLine(float& out_baseline) const
+ {
+ 	if (!line_boxes.empty())
+diff --git a/Source/Core/Layout/InlineContainer.h b/Source/Core/Layout/InlineContainer.h
+index 931f61d..9c6c33e 100644
+--- a/Source/Core/Layout/InlineContainer.h
++++ b/Source/Core/Layout/InlineContainer.h
+@@ -52,6 +52,9 @@ public:
+ 
+ 	/// Returns the position and tentative size of the currently open line box, if any.
+ 	bool GetOpenLineBoxDimensions(float& out_vertical_position, Vector2f& out_tentative_size) const;
++	/// Whether the closed container's lines all collapsed away (collapsible white space alone): CSS 2.2 9.4.2 treats
++	/// such lines as not existing for margin collapsing.
++	bool IsCollapsed() const;
+ 	/// Returns an estimate for the position of a hypothetical next box to be placed, relative to the content box of this container.
+ 	Vector2f GetStaticPositionEstimate(bool inline_level_box) const;
+ 
+@@ -59,6 +62,7 @@ public:
+ 
+ 	float GetShrinkToFitWidth() const override;
+ 	bool GetBaselineOfLastLine(float& out_baseline) const override;
++	bool GetBaselineOfFirstLine(float& out_baseline) const override;
+ 	String DebugDumpTree(int depth) const override;
+ 
+ private:
+diff --git a/Source/Core/Layout/InlineLevelBox.cpp b/Source/Core/Layout/InlineLevelBox.cpp
+index 8e18d66..add92df 100644
+--- a/Source/Core/Layout/InlineLevelBox.cpp
++++ b/Source/Core/Layout/InlineLevelBox.cpp
+@@ -2,6 +2,8 @@
+ #include "../../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../../Include/RmlUi/Core/Core.h"
+ #include "../../../Include/RmlUi/Core/ElementText.h"
++#include "../../../Include/RmlUi/Core/ElementUtilities.h"
++#include "../../../Include/RmlUi/Core/StringUtilities.h"
+ #include "../../../Include/RmlUi/Core/FontEngineInterface.h"
+ #include "LayoutDetails.h"
+ #include "LayoutPools.h"
+@@ -162,10 +164,44 @@ FragmentConstructor InlineLevelBox_Text::CreateFragment(InlineLayoutMode mode, f
+ 	if (overflow)
+ 		out_overflow_handle = line_begin + line_length;
+ 
++	const bool ends_in_collapsible_space = IsCollapsible(text_element->GetComputedValues().white_space()) && !line_contents.empty() &&
++		line_contents.back() == ' ';
++
+ 	LayoutFragmentHandle fragment_handle = (LayoutFragmentHandle)fragments.size();
+ 	fragments.push_back(std::move(line_contents));
+ 
+-	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle};
++	return FragmentConstructor{FragmentType::TextRun, line_width, fragment_handle, out_overflow_handle, ends_in_collapsible_space};
++}
++
++bool InlineLevelBox_Text::IsCollapsible(Style::WhiteSpace white_space)
++{
++	return white_space == Style::WhiteSpace::Normal || white_space == Style::WhiteSpace::Nowrap || white_space == Style::WhiteSpace::Preline;
++}
++
++float InlineLevelBox_Text::TrimTrailingWhiteSpace(LayoutFragmentHandle handle)
++{
++	// CSS Text 3 4.1.3: collapsible spaces ending a line are removed; preserved ones (pre-wrap) hang.
++	ElementText* text_element = GetTextElement();
++	const Style::WhiteSpace white_space = text_element->GetComputedValues().white_space();
++	const bool removed = IsCollapsible(white_space);
++	if (!removed && white_space != Style::WhiteSpace::Prewrap)
++		return 0.f;
++
++	String& contents = fragments[(size_t)handle];
++	const size_t content_end = contents.find_last_not_of(' ');
++	const size_t spaces_begin = (content_end == String::npos ? 0 : content_end + 1);
++	if (spaces_begin == contents.size())
++		return 0.f;
++
++	const Character prior = (content_end == String::npos
++			? Character::Null
++			: StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(contents.data() + content_end, contents.data()),
++				  contents.data() + spaces_begin));
++	const float width =
++		ElementUtilities::GetStringWidth(text_element, StringView(contents.data() + spaces_begin, contents.data() + contents.size()), prior);
++	if (removed)
++		contents.erase(spaces_begin);
++	return width;
+ }
+ 
+ void InlineLevelBox_Text::Submit(const PlacedFragment& placed_fragment)
+diff --git a/Source/Core/Layout/InlineLevelBox.h b/Source/Core/Layout/InlineLevelBox.h
+index af1220d..82b1bb9 100644
+--- a/Source/Core/Layout/InlineLevelBox.h
++++ b/Source/Core/Layout/InlineLevelBox.h
+@@ -25,6 +25,9 @@ public:
+ 	// Submit a fragment's position and size to be displayed on the underlying element.
+ 	virtual void Submit(const PlacedFragment& placed_fragment) = 0;
+ 
++	// At a line end: removes the spaces ending the fragment, or lets them hang, returning their width.
++	virtual float TrimTrailingWhiteSpace(LayoutFragmentHandle /*handle*/) { return 0.f; }
++
+ 	float GetHeightAboveBaseline() const { return height_above_baseline; }
+ 	float GetDepthBelowBaseline() const { return depth_below_baseline; }
+ 	Style::VerticalAlign::Type GetVerticalAlign() const { return vertical_align_type; }
+@@ -103,11 +106,15 @@ public:
+ 
+ 	void Submit(const PlacedFragment& placed_fragment) override;
+ 
++	float TrimTrailingWhiteSpace(LayoutFragmentHandle handle) override;
++
+ 	String DebugDumpNameValue() const override;
+ 
+-private:
+ 	ElementText* GetTextElement();
+ 
++private:
++	static bool IsCollapsible(Style::WhiteSpace white_space);
++
+ 	Vector2f element_offset;
+ 	StringList fragments;
+ };
+diff --git a/Source/Core/Layout/InlineTypes.h b/Source/Core/Layout/InlineTypes.h
+index bbf262c..4307c8a 100644
+--- a/Source/Core/Layout/InlineTypes.h
++++ b/Source/Core/Layout/InlineTypes.h
+@@ -25,6 +25,7 @@ struct FragmentConstructor {
+ 	float layout_width = 0.f;
+ 	LayoutFragmentHandle fragment_handle = {}; // Handle to enable the inline-level box to reference any fragment-specific data.
+ 	LayoutOverflowHandle overflow_handle = {}; // Overflow handle is non-zero when there is another fragment to be layed out.
++	bool ends_in_collapsible_space = false;    // A text run ending with collapsible white space, after which white space collapses.
+ };
+ 
+ struct PlacedFragment {
+diff --git a/Source/Core/Layout/LayoutBox.cpp b/Source/Core/Layout/LayoutBox.cpp
+index 641c728..fd07bac 100644
+--- a/Source/Core/Layout/LayoutBox.cpp
++++ b/Source/Core/Layout/LayoutBox.cpp
+@@ -13,6 +13,11 @@ bool LayoutBox::GetBaselineOfLastLine(float& /*out_baseline*/) const
+ 	return false;
+ }
+ 
++bool LayoutBox::GetBaselineOfFirstLine(float& out_baseline) const
++{
++	return GetBaselineOfLastLine(out_baseline);
++}
++
+ float LayoutBox::GetShrinkToFitWidth() const
+ {
+ 	return 0.f;
+diff --git a/Source/Core/Layout/LayoutBox.h b/Source/Core/Layout/LayoutBox.h
+index a98cf01..95430fc 100644
+--- a/Source/Core/Layout/LayoutBox.h
++++ b/Source/Core/Layout/LayoutBox.h
+@@ -21,6 +21,8 @@ public:
+ 	virtual const Box* GetIfBox() const;
+ 	// Returns the baseline of the last line of this box, if any. Returns true if a baseline was found, otherwise false.
+ 	virtual bool GetBaselineOfLastLine(float& out_baseline) const;
++	// First-line baseline for inline grids and their first grid item.
++	virtual bool GetBaselineOfFirstLine(float& out_baseline) const;
+ 	// Calculates the box's inner content width, i.e. the size used to calculate the shrink-to-fit width.
+ 	virtual float GetShrinkToFitWidth() const;
+ 
+diff --git a/Source/Core/Layout/LayoutDetails.cpp b/Source/Core/Layout/LayoutDetails.cpp
+index c39dbbf..be1883a 100644
+--- a/Source/Core/Layout/LayoutDetails.cpp
++++ b/Source/Core/Layout/LayoutDetails.cpp
+@@ -5,13 +5,62 @@
+ #include "../../../Include/RmlUi/Core/ElementText.h"
+ #include "../../../Include/RmlUi/Core/Math.h"
+ #include "../../../Include/RmlUi/Core/Profiling.h"
++#include "../../../Include/RmlUi/Core/Property.h"
++#include "../../../Include/RmlUi/Core/StringUtilities.h"
++#include "../NumberParsing.h"
+ #include "ContainerBox.h"
+ #include "FormattingContext.h"
+ #include "LayoutEngine.h"
++#include <cmath>
+ #include <float.h>
++#include <stdexcept>
++#include <string_view>
+ 
+ namespace Rml {
+ 
++// The intrinsic widths measured in the open layout pass, by element and the inputs each was measured under.
++struct LayoutMeasures {
++	// What a measure depends on besides its element.
++	struct Inputs {
++		Vector2f containing_block;
++		bool min_content = false; // Otherwise a max-content width.
++		Box box;                  // The box a min-content width is formatted in.
++		bool operator==(const Inputs& other) const
++		{
++			return containing_block == other.containing_block && min_content == other.min_content && box == other.box;
++		}
++	};
++	UnorderedMap<Element*, Vector<Pair<Inputs, float>>> widths;
++};
++
++static LayoutMeasures* layout_measures = nullptr;
++
++LayoutDetails::MeasurePass::MeasurePass() : measures(MakeUnique<LayoutMeasures>()), enclosing(layout_measures)
++{
++	if (enclosing)
++		*enclosing = {};
++	layout_measures = measures.get();
++}
++
++LayoutDetails::MeasurePass::~MeasurePass()
++{
++	layout_measures = enclosing;
++}
++
++// The width `measure` takes for `element` under `inputs`, measured once in the open layout pass.
++template <typename Measure>
++static float MeasureOnce(Element* element, const LayoutMeasures::Inputs& inputs, Measure measure)
++{
++	if (!layout_measures)
++		return measure();
++	for (const auto& measured : layout_measures->widths[element])
++		if (measured.first == inputs)
++			return measured.second;
++	const float width = measure();
++	layout_measures->widths[element].push_back({inputs, width});
++	return width;
++}
++
+ // Convert width or height of a border box to the width or height of its corresponding content box.
+ static inline float BorderSizeToContentSize(float border_size, float border_padding_edges_size)
+ {
+@@ -21,6 +70,148 @@ static inline float BorderSizeToContentSize(float border_size, float border_padd
+ 	return Math::Max(0.0f, border_size - border_padding_edges_size);
+ }
+ 
++// CSS Box Sizing 4 §5.1 aspect-ratio: `auto || <ratio>`, a <ratio> being `<number [0,∞]> [ / <number [0,∞]> ]?`.
++// Returns width / height, or 0 for auto and degenerate ratios; `automatic` reports the auto keyword.
++static float ParseAspectRatio(const String& source, bool& automatic)
++{
++	auto fail = [] { throw std::runtime_error("UI aspect-ratio requires auto and/or a ratio of finite nonnegative numbers."); };
++	std::string_view input(source);
++	auto space = [&] {
++		while (!input.empty() && StringUtilities::IsWhitespace(input.front()))
++			input.remove_prefix(1);
++	};
++	auto number = [&] {
++		space();
++		float value = 0.f;
++		const auto parsed = number_parsing::from_chars(input.data(), input.data() + input.size(), value);
++		if (parsed.ec != std::errc{} || !std::isfinite(value) || value < 0.f)
++			fail();
++		input.remove_prefix(size_t(parsed.ptr - input.data()));
++		return value;
++	};
++	automatic = false;
++	float ratio = -1.f;
++	for (space(); !input.empty(); space())
++	{
++		if (input.size() >= 4 && StringUtilities::ToLower(String(input.substr(0, 4))) == "auto" &&
++			(input.size() == 4 || StringUtilities::IsWhitespace(input[4])))
++		{
++			if (automatic)
++				fail();
++			automatic = true;
++			input.remove_prefix(4);
++			continue;
++		}
++		if (ratio >= 0.f)
++			fail();
++		const float width = number();
++		float height = 1.f;
++		space();
++		if (!input.empty() && input.front() == '/')
++		{
++			input.remove_prefix(1);
++			height = number();
++		}
++		// A zero or infinite term is a degenerate ratio, which behaves as auto.
++		ratio = (width > 0.f && height > 0.f && std::isfinite(width / height)) ? width / height : 0.f;
++	}
++	if (!automatic && ratio < 0.f)
++		fail();
++	return Math::Max(ratio, 0.f);
++}
++
++float LayoutDetails::GetPreferredAspectRatio(Element* element)
++{
++	// Not inherited and initially auto: only an authored value can set a ratio.
++	if (!element->GetLocalProperty(PropertyId::AspectRatio))
++		return 0.f;
++	const Property* property = element->GetProperty(PropertyId::AspectRatio);
++	bool automatic = false;
++	const float ratio = property ? ParseAspectRatio(property->Get<String>(), automatic) : 0.f;
++	if (ratio > 0.f && element->IsReplaced())
++	{
++		Vector2f natural_size;
++		float natural_ratio = -1.f;
++		if (!automatic || !element->GetIntrinsicDimensions(natural_size, natural_ratio) || natural_ratio <= 0.f)
++			throw std::runtime_error("UI aspect-ratio on replaced elements is not represented.");
++		return 0.f;
++	}
++	return ratio;
++}
++
++// The content size the ratio transfers to one axis from the other axis's content size; the ratio relates the boxes
++// box-sizing names.
++static float TransferAspectRatio(float ratio, const Box& box, const ComputedValues& computed, bool to_height, float from_content_size)
++{
++	float edges_from = 0.f, edges_to = 0.f;
++	if (computed.box_sizing() == Style::BoxSizing::BorderBox)
++	{
++		const float horizontal = box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Border, BoxArea::Padding);
++		const float vertical = box.GetSizeAcross(BoxDirection::Vertical, BoxArea::Border, BoxArea::Padding);
++		edges_from = to_height ? horizontal : vertical;
++		edges_to = to_height ? vertical : horizontal;
++	}
++	const float from = from_content_size + edges_from;
++	return Math::Max(0.f, (to_height ? from / ratio : from * ratio) - edges_to);
++}
++
++// A ratio-derived size is definite for a scroll container or under an authored minimum; otherwise the automatic
++// minimum lets content grow it (CSS Box Sizing 4 §5.2).
++static bool IsDefiniteAspectRatioSize(Element* element, bool height)
++{
++	const ComputedValues& computed = element->GetComputedValues();
++	return LayoutDetails::IsScrollContainer(computed.overflow_x(), computed.overflow_y()) ||
++		element->GetLocalProperty(height ? PropertyId::MinHeight : PropertyId::MinWidth);
++}
++
++// Sizes the auto axis of a box with a preferred aspect ratio from its definite axis (CSS Box Sizing 4 §5.1).
++static void ApplyAspectRatio(Box& box, Vector2f& content_area, Vector2f min_size, Vector2f max_size, Vector2f containing_block,
++	Element* element)
++{
++	const float ratio = LayoutDetails::GetPreferredAspectRatio(element);
++	if (ratio <= 0.f)
++		return;
++	const ComputedValues& computed = element->GetComputedValues();
++	if (content_area.x >= 0.f && content_area.y < 0.f)
++	{
++		if (IsDefiniteAspectRatioSize(element, true))
++			content_area.y = Math::Clamp(TransferAspectRatio(ratio, box, computed, true, content_area.x), min_size.y, max_size.y);
++	}
++	else if (content_area.y >= 0.f && content_area.x < 0.f)
++	{
++		float width = TransferAspectRatio(ratio, box, computed, false, content_area.y);
++		// The automatic minimum is the min-content width.
++		if (!IsDefiniteAspectRatioSize(element, false))
++			width = Math::Max(width, LayoutDetails::GetMinContentWidth(element, box, content_area.y, containing_block));
++		content_area.x = Math::Clamp(width, min_size.x, max_size.x);
++	}
++}
++
++// The auto block size a preferred aspect ratio transfers from the box's resolved inline size, clamped, or -1.
++// `definite` reports whether it is the used size or a minimum the content can exceed.
++static float AspectRatioHeight(Element* element, const Box& box, float min_height, float max_height, bool& definite)
++{
++	const Vector2f size = box.GetSize();
++	if (size.y >= 0.f || size.x < 0.f)
++		return -1.f;
++	const float ratio = LayoutDetails::GetPreferredAspectRatio(element);
++	if (ratio <= 0.f)
++		return -1.f;
++	definite = IsDefiniteAspectRatioSize(element, true);
++	return Math::Clamp(TransferAspectRatio(ratio, box, element->GetComputedValues(), true, size.x), min_height, max_height);
++}
++
++void LayoutDetails::ApplyAspectRatioHeight(float& min_height, float& max_height, Element* element, const Box& box)
++{
++	bool definite = false;
++	const float height = AspectRatioHeight(element, box, min_height, max_height, definite);
++	if (height < 0.f)
++		return;
++	min_height = height;
++	if (definite)
++		max_height = height;
++}
++
+ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* element, BuildBoxMode box_context)
+ {
+ 	if (!element)
+@@ -30,6 +221,8 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+ 	}
+ 
+ 	const ComputedValues& computed = element->GetComputedValues();
++	const bool intrinsic_width = box_context == BuildBoxMode::IntrinsicWidth;
++	if (intrinsic_width) containing_block.x = 0.f;
+ 
+ 	// Calculate the padding area.
+ 	box.SetEdge(BoxArea::Padding, BoxEdge::Top, Math::Max(0.0f, ResolveValue(computed.padding_top(), containing_block.x)));
+@@ -56,7 +249,7 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+ 
+ 	// Calculate the content area and constraints. 'auto' width and height are handled later.
+ 	// For inline non-replaced elements, width and height are ignored, so we can skip the calculations.
+-	if (box_context == BuildBoxMode::Block || box_context == BuildBoxMode::UnalignedBlock || replaced_element)
++	if (box_context != BuildBoxMode::Inline || replaced_element)
+ 	{
+ 		content_area.x = ResolveValueOr(computed.width(), containing_block.x, -1.f);
+ 		content_area.y = ResolveValueOr(computed.height(), containing_block.y, -1.f);
+@@ -70,6 +263,12 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+ 			ResolveValueOr(computed.max_height(), containing_block.y, FLT_MAX),
+ 		};
+ 
++		if (intrinsic_width) {
++			const ComputedAxisSize horizontal = BuildIntrinsicHorizontalSize(computed);
++			content_area.x = ResolveValueOr(horizontal.size, containing_block.x, -1.f);
++			min_size.x = ResolveValueOr(horizontal.min_size, containing_block.x, 0.f);
++			max_size.x = ResolveValueOr(horizontal.max_size, containing_block.x, FLT_MAX);
++		}
+ 		// Adjust sizes for the given box sizing model.
+ 		if (computed.box_sizing() == Style::BoxSizing::BorderBox)
+ 		{
+@@ -94,6 +293,9 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+ 
+ 		if (replaced_element)
+ 			content_area = CalculateSizeForReplacedElement(content_area, min_size, max_size, intrinsic_size, intrinsic_ratio);
++
++		if (box_context != BuildBoxMode::Inline)
++			ApplyAspectRatio(box, content_area, min_size, max_size, containing_block, element);
+ 	}
+ 
+ 	box.SetContent(content_area);
+@@ -104,10 +306,16 @@ void LayoutDetails::BuildBox(Box& box, Vector2f containing_block, Element* eleme
+ 
+ void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const ComputedValues& computed, const Box& box, float containing_block_width)
+ {
+-	min_width = ResolveValueOr(computed.min_width(), containing_block_width, 0.f);
+-	max_width = ResolveValueOr(computed.max_width(), containing_block_width, FLT_MAX);
++	GetMinMaxWidth(min_width, max_width, BuildComputedHorizontalSize(computed), box, containing_block_width);
++}
+ 
+-	if (computed.box_sizing() == Style::BoxSizing::BorderBox)
++void LayoutDetails::GetMinMaxWidth(float& min_width, float& max_width, const ComputedAxisSize& horizontal, const Box& box,
++	float containing_block_width)
++{
++	min_width = ResolveValueOr(horizontal.min_size, containing_block_width, 0.f);
++	max_width = ResolveValueOr(horizontal.max_size, containing_block_width, FLT_MAX);
++
++	if (horizontal.box_sizing == Style::BoxSizing::BorderBox)
+ 	{
+ 		const float border_padding_width = box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Border, BoxArea::Padding);
+ 		min_width = BorderSizeToContentSize(min_width, border_padding_width);
+@@ -197,7 +405,7 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+ {
+ 	const ComputedValues& computed = element->GetComputedValues();
+ 
+-	if (box_context == BuildBoxMode::Inline || box_context == BuildBoxMode::UnalignedBlock)
++	if (box_context != BuildBoxMode::Block)
+ 	{
+ 		// For inline elements, their calculations are straightforward. No worrying about auto margins and dimensions, etc.
+ 		// Evaluate the margins. Any declared as 'auto' will resolve to 0.
+@@ -210,11 +418,17 @@ void LayoutDetails::BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f
+ 	{
+ 		// The element is block, so we need to run the box through the ringer to potentially evaluate auto margins and dimensions.
+ 		BuildBoxWidth(box, computed, min_size.x, max_size.x, containing_block, element, replaced_element);
++		// The resolved inline size transfers through a preferred aspect ratio to an auto block size; one the
++		// content may still grow stays auto (ApplyAspectRatioHeight raises its minimum).
++		bool definite = false;
++		const float ratio_height = replaced_element ? -1.f : AspectRatioHeight(element, box, min_size.y, max_size.y, definite);
++		if (ratio_height >= 0.f && definite)
++			box.SetContent({box.GetSize().x, ratio_height});
+ 		BuildBoxHeight(box, computed, min_size.y, max_size.y, containing_block.y);
+ 	}
+ }
+ 
+-float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_block)
++static float MeasureShrinkToFitWidth(Element* element, Vector2f containing_block, bool intrinsic_width)
+ {
+ 	RMLUI_ASSERT(element);
+ 
+@@ -223,7 +437,7 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+ 	// maximum constraint.
+ 	Box box;
+ 	float min_height, max_height;
+-	LayoutDetails::BuildBox(box, containing_block, element, BuildBoxMode::UnalignedBlock);
++	LayoutDetails::BuildBox(box, containing_block, element, intrinsic_width ? BuildBoxMode::IntrinsicWidth : BuildBoxMode::UnalignedBlock);
+ 	LayoutDetails::GetDefiniteMinMaxHeight(min_height, max_height, element->GetComputedValues(), box, containing_block.y);
+ 
+ 	if (box.GetSize().x >= 0.f)
+@@ -231,12 +445,11 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+ 		return box.GetSize().x;
+ 	}
+ 
+-	// Currently we don't support shrink-to-fit width for tables. Just return a zero-sized width.
+-	const Style::Display display = element->GetDisplay();
+-	if (display == Style::Display::Table || display == Style::Display::InlineTable)
+-	{
+-		return 0.f;
+-	}
++    if (element->IsInlineSizeContainer()) {
++        float minimum, maximum;
++        LayoutDetails::GetMinMaxWidth(minimum, maximum, element->GetComputedValues(), box, intrinsic_width ? 0.f : containing_block.x);
++        return Math::Clamp(0.f, minimum, maximum);
++    }
+ 
+ 	// Use a large size for the box content width, so that it is practically unconstrained. This makes the formatting
+ 	// procedure act as if under a maximum content constraint. Children with percentage sizing values may be scaled
+@@ -248,25 +461,61 @@ float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_b
+ 	// width. For block containers, this is essentially its largest line or child box.
+ 	// @performance. Some formatting can be simplified, e.g. absolute elements do not contribute to the shrink-to-fit
+ 	// width. Also, children of elements with a fixed width and height don't need to be formatted further.
+-	RootBox root(Math::Max(containing_block, Vector2f(0.f)));
++	RootBox root(Math::Max(containing_block, Vector2f(0.f)), true);
+ 	UniquePtr<LayoutBox> layout_box = FormattingContext::FormatIndependent(&root, element, &box, FormattingContextType::Block);
+ 
+ 	float shrink_to_fit_width = layout_box->GetShrinkToFitWidth();
+-	if (containing_block.x >= 0)
++	if (!intrinsic_width && containing_block.x >= 0)
+ 	{
+-		const float available_width =
+-			Math::Max(0.f, containing_block.x - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
++		// CSS 2.1 section 10.3.7: for an absolutely positioned element the 'left' and 'right' values take part in the
++		// available width, so a box with one offset shrinks to fit the space beside that offset.
++		const auto& computed = element->GetComputedValues();
++		float inset_width = 0.f;
++		if (computed.position() == Style::Position::Absolute || computed.position() == Style::Position::Fixed)
++			inset_width = ResolveValue(computed.left(), containing_block.x) + ResolveValue(computed.right(), containing_block.x);
++		const float available_width = Math::Max(0.f,
++			containing_block.x - inset_width - box.GetSizeAcross(BoxDirection::Horizontal, BoxArea::Margin, BoxArea::Padding));
+ 		shrink_to_fit_width = Math::Min(shrink_to_fit_width, available_width);
+ 	}
+ 	return shrink_to_fit_width;
+ }
+ 
++float LayoutDetails::GetShrinkToFitWidth(Element* element, Vector2f containing_block, bool intrinsic_width)
++{
++	if (!intrinsic_width)
++		return MeasureShrinkToFitWidth(element, containing_block, false);
++	return MeasureOnce(element, {containing_block}, [&] { return MeasureShrinkToFitWidth(element, containing_block, true); });
++}
++
++float LayoutDetails::GetMinContentWidth(Element* element, const Box& box, float height, Vector2f containing_block)
++{
++	Box measure = box;
++	measure.SetContent({0.f, height});
++	containing_block = Math::Max(containing_block, Vector2f(0.f));
++	return MeasureOnce(element, {containing_block, true, measure}, [&] {
++		RootBox root(containing_block);
++		return FormattingContext::FormatIndependent(&root, element, &measure, FormattingContextType::Block)->GetShrinkToFitWidth();
++	});
++}
++
+ ComputedAxisSize LayoutDetails::BuildComputedHorizontalSize(const ComputedValues& computed)
+ {
+ 	return ComputedAxisSize{computed.width(), computed.min_width(), computed.max_width(), computed.padding_left(), computed.padding_right(),
+ 		computed.margin_left(), computed.margin_right(), computed.border_left_width(), computed.border_right_width(), computed.box_sizing()};
+ }
+ 
++ComputedAxisSize LayoutDetails::BuildIntrinsicHorizontalSize(const ComputedValues& computed)
++{
++	ComputedAxisSize size = BuildComputedHorizontalSize(computed);
++	if (size.size.type == Style::LengthPercentageAuto::Percentage)
++		size.size = {Style::LengthPercentageAuto::Auto, 0.f};
++	if (size.min_size.type == Style::LengthPercentage::Percentage)
++		size.min_size = {Style::LengthPercentage::Length, 0.f};
++	if (size.max_size.type == Style::LengthPercentage::Percentage)
++		size.max_size = {Style::LengthPercentage::Length, FLT_MAX};
++	return size;
++}
++
+ ComputedAxisSize LayoutDetails::BuildComputedVerticalSize(const ComputedValues& computed)
+ {
+ 	return ComputedAxisSize{computed.height(), computed.min_height(), computed.max_height(), computed.padding_top(), computed.padding_bottom(),
+@@ -427,7 +676,7 @@ void LayoutDetails::BuildBoxWidth(Box& box, const ComputedValues& computed, floa
+ 		// See CSS 2.1 section 10.3.7 for when this should be applied.
+ 		const bool shrink_to_fit = !replaced_element &&
+ 			((computed.float_() != Style::Float::None) || (absolutely_positioned && inset_auto) ||
+-				(computed.display() == Style::Display::InlineBlock || computed.display() == Style::Display::InlineFlex));
++				(computed.display() == Style::Display::InlineBlock || computed.display() == Style::Display::InlineFlex || computed.display() == Style::Display::InlineGrid));
+ 
+ 		if (!shrink_to_fit)
+ 		{
+diff --git a/Source/Core/Layout/LayoutDetails.h b/Source/Core/Layout/LayoutDetails.h
+index 18a9ccc..e704688 100644
+--- a/Source/Core/Layout/LayoutDetails.h
++++ b/Source/Core/Layout/LayoutDetails.h
+@@ -8,6 +8,7 @@ namespace Rml {
+ class Box;
+ class BlockContainer;
+ class ContainerBox;
++struct LayoutMeasures;
+ 
+ /**
+     ComputedAxisSize is an abstraction of an element's computed size properties along a single axis, either horizontally or vertically,
+@@ -31,6 +32,7 @@ enum class BuildBoxMode {
+ 	Block,          // Sets edges and size if available, auto width can result in shrink-to-fit width, auto margins are used for alignment.
+ 	Inline,         // Sets edges, ignores width, height, and auto margins.
+ 	UnalignedBlock, // Like block, but auto width returns -1, and auto margins are resolved to zero.
++	IntrinsicWidth, // Unaligned block with cyclic inline percentages treated as auto/zero/none for intrinsic contributions.
+ };
+ 
+ /**
+@@ -40,6 +42,21 @@ enum class BuildBoxMode {
+  */
+ class LayoutDetails {
+ public:
++	/// Memoizes the intrinsic widths measured during one layout pass (LayoutEngine::FormatElement), in which a measure
++	/// depends only on its element and the inputs it is measured under. A nested pass, which a layout callback may open
++	/// after changing styles, discards the enclosing pass's measures.
++	class MeasurePass {
++	public:
++		MeasurePass();
++		~MeasurePass();
++		MeasurePass(const MeasurePass&) = delete;
++		MeasurePass& operator=(const MeasurePass&) = delete;
++
++	private:
++		UniquePtr<LayoutMeasures> measures;
++		LayoutMeasures* enclosing;
++	};
++
+ 	/// Generates the box dimensions for an element.
+ 	/// @param[out] box The box to be built.
+ 	/// @param[in] containing_block The dimensions of the content area of the block containing the element.
+@@ -49,6 +66,8 @@ public:
+ 
+ 	// Retrieves the minimum and maximum width from an element's computed values.
+ 	static void GetMinMaxWidth(float& min_width, float& max_width, const ComputedValues& computed, const Box& box, float containing_block_width);
++	// Retrieves the minimum and maximum width from a computed horizontal axis size.
++	static void GetMinMaxWidth(float& min_width, float& max_width, const ComputedAxisSize& horizontal, const Box& box, float containing_block_width);
+ 
+ 	// Retrieves the minimum and maximum height from an element's computed values.
+ 	static void GetMinMaxHeight(float& min_height, float& max_height, const ComputedValues& computed, const Box& box, float containing_block_height);
+@@ -62,6 +81,12 @@ public:
+ 	/// @param[in] parent_container The parent container of the current box.
+ 	/// @param[in] position The position property of the current box.
+ 	/// @return The containing block box and size, possibly indefinite (represented by negative size) along one or both axes.
++	// The width / height preferred aspect ratio of a non-replaced box (CSS Box Sizing 4 §5.1), or 0 for none.
++	static float GetPreferredAspectRatio(Element* element);
++	// Bounds an auto block size by the size the box's preferred aspect ratio transfers from its inline size: exactly
++	// for a scroll container or an authored min-height, otherwise as a minimum the content can exceed.
++	static void ApplyAspectRatioHeight(float& min_height, float& max_height, Element* element, const Box& box);
++
+ 	static ContainingBlock GetContainingBlock(ContainerBox* parent_container, Style::Position position);
+ 
+ 	/// Builds margins of a Box, and resolves any auto width or height for non-inline elements. The height may be left unresolved if it depends on the
+@@ -77,11 +102,17 @@ public:
+ 	static void BuildBoxSizeAndMargins(Box& box, Vector2f min_size, Vector2f max_size, Vector2f containing_block, Element* element,
+ 		BuildBoxMode box_context, bool replaced_element);
+ 
+-	/// Formats the element and returns the width of its contents.
+-	static float GetShrinkToFitWidth(Element* element, Vector2f containing_block);
++	/// Formats the element and returns the width of its contents. An intrinsic width is measured once per layout pass.
++	static float GetShrinkToFitWidth(Element* element, Vector2f containing_block, bool intrinsic_width = false);
++	/// Formats the element with zero inline space at the given content height and returns the width of its contents: its
++	/// min-content width, the largest unbreakable contribution as final layout formats it. Measured once per layout pass.
++	static float GetMinContentWidth(Element* element, const Box& box, float height, Vector2f containing_block);
+ 
+ 	/// Build computed axis size along the horizontal direction (width and friends).
+ 	static ComputedAxisSize BuildComputedHorizontalSize(const ComputedValues& computed);
++	/// Build computed axis size along the horizontal direction of an intrinsic size contribution: cyclic percentage
++	/// widths behave as auto, zero and none (CSS Sizing 3 §5.2.1) instead of resolving against a stand-in width.
++	static ComputedAxisSize BuildIntrinsicHorizontalSize(const ComputedValues& computed);
+ 	/// Build computed axis size along the vertical direction (height and friends).
+ 	static ComputedAxisSize BuildComputedVerticalSize(const ComputedValues& computed);
+ 	/// Resolve edge sizes from a computed axis size.
+diff --git a/Source/Core/Layout/LayoutEngine.cpp b/Source/Core/Layout/LayoutEngine.cpp
+index ebed838..bde1b77 100644
+--- a/Source/Core/Layout/LayoutEngine.cpp
++++ b/Source/Core/Layout/LayoutEngine.cpp
+@@ -4,6 +4,7 @@
+ #include "../../../Include/RmlUi/Core/Profiling.h"
+ #include "ContainerBox.h"
+ #include "FormattingContext.h"
++#include "LayoutDetails.h"
+ 
+ namespace Rml {
+ 
+@@ -11,6 +12,7 @@ void LayoutEngine::FormatElement(Element* element, Vector2f containing_block)
+ {
+ 	RMLUI_ASSERT(element && containing_block.x >= 0 && containing_block.y >= 0);
+ 
++	LayoutDetails::MeasurePass measure_pass;
+ 	RootBox root(containing_block);
+ 
+ 	auto layout_box = FormattingContext::FormatIndependent(&root, element, nullptr, FormattingContextType::Block);
+diff --git a/Source/Core/Layout/LineBox.cpp b/Source/Core/Layout/LineBox.cpp
+index 722575a..4c734bb 100644
+--- a/Source/Core/Layout/LineBox.cpp
++++ b/Source/Core/Layout/LineBox.cpp
+@@ -1,5 +1,6 @@
+ #include "LineBox.h"
+ #include "../../../Include/RmlUi/Core/Element.h"
++#include "../../../Include/RmlUi/Core/ElementText.h"
+ #include "../../../Include/RmlUi/Core/StyleTypes.h"
+ #include "InlineBox.h"
+ #include "InlineLevelBox.h"
+@@ -21,7 +22,8 @@ void LineBox::SetLineBox(Vector2f _line_position, float _line_width, float _line
+ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOverflowHandle& inout_overflow_handle)
+ {
+ 	RMLUI_ASSERT(!is_closed);
+-	const bool first_box = !HasContent();
++	// White space at the start of a line, or after collapsible white space, collapses away (CSS Text 3 4.1.1).
++	const bool first_box = collapses_leading_space;
+ 
+ 	// Find the spacing this element must leave on its right side, to account for its parent inline boxes to be closed later.
+ 	float open_spacing_right = 0.f;
+@@ -77,6 +79,8 @@ bool LineBox::AddBox(InlineLevelBox* box, InlineLayoutMode layout_mode, LayoutOv
+ 
+ 		box_cursor = box_placement_cursor + constructor.layout_width;
+ 		open_spacing_left = 0.f;
++		if (constructor.type == FragmentType::SizedBox || constructor.layout_width > 0.f)
++			collapses_leading_space = constructor.ends_in_collapsible_space;
+ 
+ 		if (constructor.overflow_handle)
+ 		{
+@@ -194,10 +198,37 @@ UniquePtr<LineBox> LineBox::SplitLine(bool split_all_open_boxes)
+ 	return new_line;
+ }
+ 
++void LineBox::HangTrailingWhiteSpace()
++{
++	for (int i = (int)fragments.size() - 1; i >= 0; i--)
++	{
++		Fragment& fragment = fragments[i];
++		if (fragment.type == FragmentType::InlineBox)
++			continue;
++		const float hanging =
++			(fragment.type == FragmentType::TextRun ? Math::Min(fragment.box->TrimTrailingWhiteSpace(fragment.fragment_handle), fragment.layout_width)
++													: 0.f);
++		if (hanging <= 0.f)
++			return;
++
++		// The run's closed ancestors end, and the empty boxes after it start, that much earlier.
++		fragment.layout_width -= hanging;
++		box_cursor -= hanging;
++		for (FragmentIndex parent = fragment.parent; parent != RootFragmentIndex; parent = fragments[parent].parent)
++			if (fragments[parent].children_end_index > 0)
++				fragments[parent].layout_width = Math::Max(fragments[parent].layout_width - hanging, 0.f);
++		for (int j = i + 1; j < (int)fragments.size(); j++)
++			fragments[j].position.x -= hanging;
++		return;
++	}
++}
++
+ UniquePtr<LineBox> LineBox::DetermineVerticalPositioning(const InlineBoxRoot* root_inline_box, bool split_all_open_boxes, float& out_height_of_line)
+ {
+ 	RMLUI_ASSERT(!is_closed && !is_vertically_positioned);
+ 
++	HangTrailingWhiteSpace();
++
+ 	UniquePtr<LineBox> new_line_box = SplitLine(split_all_open_boxes);
+ 
+ 	RMLUI_ASSERT(open_fragments_leaf == RootFragmentIndex); // Ensure all open fragments are either closed or split.
+@@ -332,6 +363,24 @@ void LineBox::Close(Element* offset_parent, Vector2f offset_parent_position, Sty
+ 	is_closed = true;
+ }
+ 
++bool LineBox::GetEndingTextRun(ElementText*& out_text, int& out_line, float& out_available_width) const
++{
++	RMLUI_ASSERT(is_closed);
++	for (auto it = fragments.rbegin(); it != fragments.rend(); ++it)
++	{
++		// Inline boxes only open and close around the runs they hold.
++		if (it->type == FragmentType::InlineBox)
++			continue;
++		if (it->type != FragmentType::TextRun)
++			return false;
++		out_text = rmlui_static_cast<InlineLevelBox_Text*>(it->box)->GetTextElement();
++		out_line = (int)out_text->GetLines().size() - 1;
++		out_available_width = line_width - offset_horizontal_alignment - it->position.x;
++		return true;
++	}
++	return false;
++}
++
+ void LineBox::VerticallyAlignSubtree(const int subtree_root_index, const int children_end_index, float& max_ascent, float& max_descent)
+ {
+ 	const int children_begin_index = subtree_root_index + 1;
+diff --git a/Source/Core/Layout/LineBox.h b/Source/Core/Layout/LineBox.h
+index 7eed0cd..91863e8 100644
+--- a/Source/Core/Layout/LineBox.h
++++ b/Source/Core/Layout/LineBox.h
+@@ -5,6 +5,7 @@
+ 
+ namespace Rml {
+ 
++class ElementText;
+ class InlineBox;
+ class InlineBoxRoot;
+ class InlineLevelBox;
+@@ -66,6 +67,10 @@ public:
+ 	// @note Only available after line has been closed.
+ 	float GetExtentRight() const;
+ 
++	// The text run ending this closed line: the text element it was submitted to, its line there, and the width it may
++	// fill up to the line's end. False when the line ends in another box.
++	bool GetEndingTextRun(ElementText*& out_text, int& out_line, float& out_available_width) const;
++
+ 	// Returns the baseline position, relative to the top of the line box.
+ 	// @note Only available after line has been closed.
+ 	float GetBaseline() const;
+@@ -117,6 +122,9 @@ private:
+ 	// Place an open fragment.
+ 	void CloseFragment(Fragment& open_fragment, float right_inner_edge_position);
+ 
++	// Removes the white space ending the line's last text run from its text (or lets it hang) and from the line's width.
++	void HangTrailingWhiteSpace();
++
+ 	// Splits the line, returning a new line if there are any open fragments.
+ 	UniquePtr<LineBox> SplitLine(bool split_all_open_boxes);
+ 
+@@ -173,6 +181,9 @@ private:
+ 	FragmentIndex open_fragments_leaf = RootFragmentIndex;
+ 
+ 	bool has_content = false;
++	// Whether white space a following text run begins with collapses away: at the start of the line, until a
++	// box places content, and after collapsible white space.
++	bool collapses_leading_space = true;
+ 	bool is_vertically_positioned = false;
+ 	bool is_closed = false;
+ 
+diff --git a/Source/Core/Layout/ReplacedFormattingContext.cpp b/Source/Core/Layout/ReplacedFormattingContext.cpp
+index ca958e0..72056f5 100644
+--- a/Source/Core/Layout/ReplacedFormattingContext.cpp
++++ b/Source/Core/Layout/ReplacedFormattingContext.cpp
+@@ -12,13 +12,13 @@ UniquePtr<LayoutBox> ReplacedFormattingContext::Format(ContainerBox* parent_cont
+ 	RMLUI_ASSERT(element->IsReplaced());
+ 
+ 	// Replaced elements provide their own rendering, we just set their box here and notify them that the element has been sized.
+-	auto replaced_box = MakeUnique<ReplacedBox>(element);
++	const Vector2f containing_block = LayoutDetails::GetContainingBlock(parent_container, element->GetPosition()).size;
++	auto replaced_box = MakeUnique<ReplacedBox>(element, containing_block);
+ 	Box& box = replaced_box->GetBox();
+ 	if (override_initial_box)
+ 		box = *override_initial_box;
+ 	else
+ 	{
+-		const Vector2f containing_block = LayoutDetails::GetContainingBlock(parent_container, element->GetPosition()).size;
+ 		LayoutDetails::BuildBox(box, containing_block, element);
+ 	}
+ 
+@@ -43,6 +43,11 @@ void ReplacedBox::Close()
+ 	element->OnLayout();
+ }
+ 
++float ReplacedBox::GetShrinkToFitWidth() const
++{
++	return LayoutDetails::GetShrinkToFitWidth(element, containing_block, true);
++}
++
+ String ReplacedBox::DebugDumpTree(int depth) const
+ {
+ 	return String(depth * 2, ' ') + "ReplacedBox";
+diff --git a/Source/Core/Layout/ReplacedFormattingContext.h b/Source/Core/Layout/ReplacedFormattingContext.h
+index 66d9715..6a7d28b 100644
+--- a/Source/Core/Layout/ReplacedFormattingContext.h
++++ b/Source/Core/Layout/ReplacedFormattingContext.h
+@@ -19,16 +19,18 @@ public:
+ 
+ class ReplacedBox : public LayoutBox {
+ public:
+-	ReplacedBox(Element* element) : LayoutBox(Type::Replaced), element(element) {}
++	ReplacedBox(Element* element, Vector2f containing_block) : LayoutBox(Type::Replaced), element(element), containing_block(containing_block) {}
+ 
+ 	void Close();
+ 	Box& GetBox() { return box; }
+ 
+ 	const Box* GetIfBox() const override { return &box; }
++	float GetShrinkToFitWidth() const override;
+ 	String DebugDumpTree(int depth) const override;
+ 
+ private:
+ 	Element* element;
++	Vector2f containing_block;
+ 	Box box;
+ };
+ 

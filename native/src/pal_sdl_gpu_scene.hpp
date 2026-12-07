@@ -1,7 +1,7 @@
 // The SDL_GPU scene renderer's state and the declarations its sources
 // share: the scene driver (pal_sdl_gpu.cpp) and one file per feature family,
 // each paired with its Dawn twin (pal_dawn_scene_<family>.cpp), compiled as
-// one translation unit (pal_sdl_gpu_scene_all.cpp).
+// separate translation units selected by backend-sources.cmake.
 #pragma once
 #include <bblite/features/geometry_velocity.hpp>
 #include <bblite/features/gpu_retirement.hpp>
@@ -35,6 +35,10 @@
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
 #include <bblite/pal_ui.hpp>
 #endif
+// The scene renderer needs a scene: its camera math and render plan are
+// generated only for a scene that registers one.
+#if BBLITE_HAS_PBR_RENDERER
+
 #include <bblite/upstream/camera_controls.hpp>
 #include <bblite/upstream/camera_math.hpp>
 // The pin's own inverse image processing, for the linear-frame clear color.
@@ -46,12 +50,10 @@
 #include <bblite/upstream/frame_graph_post_process.hpp>
 #include <bblite/upstream/post_process_shaders.hpp>
 #endif
-#if BBLITE_HAS_PBR_RENDERER
 #include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/renderer_plan.hpp>
 #if BBLITE_MESH_OPACITY
 #include <bblite/upstream/mesh_opacity.hpp>
-#endif
 #endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
 #include <bblite/upstream/clustered_light.hpp>
@@ -116,7 +118,6 @@
 #include "pal_node_capture_state.hpp"
 #endif
 
-#if BBLITE_HAS_PBR_RENDERER
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_gpu.h>
 #include "pal_sdl_gpu_shared.hpp"
@@ -137,13 +138,11 @@
 #if BBLITE_HAS_CLUSTERED_LIGHTS
 #include "pal_sdl_gpu_clustered.hpp"
 #endif
-#endif
 
 namespace bbl::pal {
 
 struct ShaderPassMatrices;
 
-#if BBLITE_HAS_PBR_RENDERER
 inline namespace sdl_scene {
 
 /** The shared cull enum in this API's; the pipeline-kind facts come from
@@ -658,6 +657,7 @@ struct GpuRenderTarget {
      * textures by (`ScreenSpaceFrameInputs`). Zero until first created.
      */
     std::uint32_t allocation = 0;
+    std::uint32_t record_generation = 0;
     std::shared_ptr<GpuRenderTarget> retained;
 };
 [[maybe_unused]] std::shared_ptr<GpuRenderTarget> retain_render_target(SDL_GPUDevice* device,
@@ -2494,7 +2494,6 @@ struct SdlTaskOutputOwner {
 using SdlTaskOutputOwners = TaskOutputOwners<SdlTaskOutputOwner>;
 
 } // namespace sdl_scene
-#endif
 
 #if BBLITE_HAS_PICKING
 /**
@@ -2522,7 +2521,6 @@ void record_cloud_pick_draw(SDL_GPUCommandBuffer* command, SDL_GPURenderPass* pa
 #endif
 #endif
 
-#if BBLITE_HAS_PBR_RENDERER
 GpuMesh upload_sdl_gpu_scene_mesh(GpuState& state, Engine& engine, const upstream::RenderItem& item,
                                   GpuBufferUploadBatch* buffer_uploads = nullptr);
 
@@ -2532,9 +2530,8 @@ void sync_sdl_gpu_scene_sprites(GpuState& state, Engine& engine,
                                 std::vector<SDL_GPUTexture*>& sprite_render_textures,
                                 SDL_GPUTextureFormat swapchain_format);
 #endif
-#endif
 
-#if BBLITE_HAS_PBR_RENDERER && BBLITE_HAS_PICKING
+#if BBLITE_HAS_PICKING
 PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
                                const upstream::RenderPlan& root_plan,
                                const std::vector<upstream::RenderPlan>& overlay_plans,
@@ -2549,3 +2546,4 @@ PickingInfo pick_sdl_gpu_scene(GpuState& state, Engine& engine,
 #endif
 
 } // namespace bbl::pal
+#endif

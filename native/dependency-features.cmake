@@ -91,3 +91,16 @@ endif()
 if("storage:indexeddb" IN_LIST BBLITE_RUNTIME_FEATURES AND NOT "indexeddb" IN_LIST VCPKG_MANIFEST_FEATURES)
     list(APPEND VCPKG_MANIFEST_FEATURES "indexeddb")
 endif()
+
+if(
+    (
+        "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES OR
+        "loader:babylon" IN_LIST BBLITE_RUNTIME_FEATURES OR
+        "environment:env" IN_LIST BBLITE_RUNTIME_FEATURES OR
+        "data:json" IN_LIST BBLITE_RUNTIME_FEATURES
+    )
+    AND NOT "json" IN_LIST VCPKG_MANIFEST_FEATURES
+)
+    list(APPEND VCPKG_MANIFEST_FEATURES "json")
+endif()
+

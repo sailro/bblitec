@@ -15,6 +15,44 @@ if(NOT BBLITE_NATIVE_CACHE_DIR)
     message(FATAL_ERROR "native-header-cache.cmake requires the cache root compiler-cache.cmake sets (BBLITE_NATIVE_CACHE_DIR).")
 endif()
 set(BBLITE_GENERATED_INCLUDE_DIR "${BBLITE_GENERATED_DIR}/upstream/include")
+get_filename_component(BBLITE_CACHED_SOURCE_DIR "${BBLITE_NATIVE_CACHE_DIR}/sources" ABSOLUTE)
+
+# Remove orphaned content-addressed object/dep files left behind in this build
+# tree by earlier configurations whose hashed source or PCH filenames are no
+# longer referenced. Scheduled once per directory via cmake_language(DEFER).
+function(bblite_prune_stale_cached_objects)
+    if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles")
+        return()
+    endif()
+    get_property(active GLOBAL PROPERTY BBLITE_ACTIVE_CACHED_SOURCES)
+    file(
+        GLOB_RECURSE candidates
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/*.obj"
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/*.o"
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/*.d"
+    )
+    foreach(candidate IN LISTS candidates)
+        get_filename_component(name "${candidate}" NAME)
+        if(name MATCHES "^(.+-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]\\.(cpp|cxx|cc|c))\\.(obj\\.d|o\\.d|obj|o|d)$")
+            set(source_name "${CMAKE_MATCH_1}")
+            if(NOT source_name IN_LIST active)
+                file(REMOVE "${candidate}")
+            endif()
+        endif()
+    endforeach()
+endfunction()
+
+function(_bblite_register_active_cached_source copy_path)
+    get_filename_component(copy_name "${copy_path}" NAME)
+    set_property(GLOBAL APPEND PROPERTY BBLITE_ACTIVE_CACHED_SOURCES "${copy_name}")
+    if(NOT CMAKE_SCRIPT_MODE_FILE)
+        get_property(deferred DIRECTORY PROPERTY BBLITE_PRUNE_DEFERRED)
+        if(NOT deferred)
+            set_property(DIRECTORY PROPERTY BBLITE_PRUNE_DEFERRED TRUE)
+            cmake_language(DEFER CALL bblite_prune_stale_cached_objects)
+        endif()
+    endif()
+endfunction()
 
 # The files one file includes: repository files (beside it or under
 # native/include) and generated headers, the latter by include name.
@@ -22,7 +60,10 @@ function(_bblite_file_includes file out_repository out_generated)
     string(MD5 key "${file}")
     get_property(scanned GLOBAL PROPERTY "BBLITE_SCANNED_${key}" SET)
     if(NOT scanned)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+        string(FIND "${file}" "${BBLITE_CACHED_SOURCE_DIR}/" cached_source_at)
+        if(NOT cached_source_at EQUAL 0)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${file}")
+        endif()
         get_filename_component(directory "${file}" DIRECTORY)
         file(STRINGS "${file}" lines REGEX "^[ \t]*#[ \t]*include[ \t]*[<\"][^>\"]+[>\"]")
         set(repository "")
@@ -143,16 +184,16 @@ function(bblite_cached_headers output)
     set(${output} "${directory}" PARENT_SCOPE)
 endfunction()
 
-get_filename_component(BBLITE_CACHED_SOURCE_DIR "${BBLITE_NATIVE_CACHE_DIR}/sources" ABSOLUTE)
-
 # Each generated unit as a copy named by its bytes: two trees generating the
 # same unit compile the same path. A diagnostic names the copy,
 # `<unit>-<digest>.cpp`, whose lines are the generated unit's.
+# Generated .cpp files are intentionally NOT appended to CMAKE_CONFIGURE_DEPENDS
+# (generatorWouldReconfigure tracks generated source freshness directly when the
+# native cache is active, avoiding mid-build Ninja RERUN_CMAKE churn).
 function(bblite_content_addressed_sources output)
     set(copies "")
     file(MAKE_DIRECTORY "${BBLITE_CACHED_SOURCE_DIR}")
     foreach(source IN LISTS ARGN)
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${source}")
         file(SHA256 "${source}" digest)
         string(SUBSTRING "${digest}" 0 16 digest)
         get_filename_component(stem "${source}" NAME_WE)
@@ -167,9 +208,67 @@ function(bblite_content_addressed_sources output)
             file(RENAME "${copy}.partial" "${copy}")
         endif()
         file(LOCK "${copy}.lock" RELEASE)
+        _bblite_register_active_cached_source("${copy}")
         list(APPEND copies "${copy}")
     endforeach()
     set(${output} "${copies}" PARENT_SCOPE)
+endfunction()
+
+# Content-address non-entry lowered application/library units. Units whose only
+# quoted include is `(..|sources/)*application.hpp` normalize that include to
+# `"application.hpp"` and receive `${BBLITE_GENERATED_DIR}/sources` in their
+# include directories; units with other relative includes stay in place.
+function(bblite_content_addressed_application_sources output out_with_app_header)
+    set(copies "")
+    set(with_app_header "")
+    file(MAKE_DIRECTORY "${BBLITE_CACHED_SOURCE_DIR}")
+    foreach(source IN LISTS ARGN)
+        file(STRINGS "${source}" quoted_includes REGEX "^[ \t]*#[ \t]*include[ \t]*\"[^\"]+\"")
+        set(can_cache TRUE)
+        set(needs_app_header FALSE)
+        foreach(line IN LISTS quoted_includes)
+            if(line MATCHES "^[ \t]*#[ \t]*include[ \t]*\"(\\.\\./|sources/)*application\\.hpp\"")
+                set(needs_app_header TRUE)
+            else()
+                set(can_cache FALSE)
+            endif()
+        endforeach()
+        if(NOT can_cache)
+            list(APPEND copies "${source}")
+            list(APPEND with_app_header "${source}")
+            continue()
+        endif()
+        if(needs_app_header)
+            file(READ "${source}" content)
+            string(
+                REGEX REPLACE
+                "([ \t]*#[ \t]*include[ \t]*\")(\\.\\./|sources/)*application\\.hpp(\")"
+                "\\1application.hpp\\3"
+                normalized
+                "${content}"
+            )
+            string(SHA256 digest "${normalized}")
+            string(SUBSTRING "${digest}" 0 16 digest)
+            get_filename_component(stem "${source}" NAME_WE)
+            get_filename_component(extension "${source}" LAST_EXT)
+            set(copy "${BBLITE_CACHED_SOURCE_DIR}/${stem}-${digest}${extension}")
+            file(LOCK "${copy}.lock" TIMEOUT 60)
+            file(TOUCH "${copy}.lock")
+            if(NOT EXISTS "${copy}")
+                file(WRITE "${copy}.partial" "${normalized}")
+                file(RENAME "${copy}.partial" "${copy}")
+            endif()
+            file(LOCK "${copy}.lock" RELEASE)
+            _bblite_register_active_cached_source("${copy}")
+            list(APPEND copies "${copy}")
+            list(APPEND with_app_header "${copy}")
+        else()
+            bblite_content_addressed_sources(single_copy "${source}")
+            list(APPEND copies ${single_copy})
+        endif()
+    endforeach()
+    set(${output} "${copies}" PARENT_SCOPE)
+    set(${out_with_app_header} "${with_app_header}" PARENT_SCOPE)
 endfunction()
 
 # Give every repository and copied generated unit of the targets its own
@@ -218,9 +317,11 @@ endfunction()
 # trees of this checkout share one PCH and its users' entries, and a PCH
 # naming another worktree's files is never handed out. Where ccache
 # preprocesses a user, the PCH's source is included as text. NAME is the PCH's own
-# object library; HEADERS are `<system>` spellings or absolute paths.
+# object library; HEADERS are `<system>` spellings or absolute paths; optional
+# EXCEPTION_TYPES emits a content-addressed forced-include header so clang-cl
+# preserves Microsoft-ABI CatchableType copy constructors for PCH-declared types.
 function(bblite_shared_pch)
-    cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME" "TARGETS;HEADERS")
+    cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME" "TARGETS;HEADERS;EXCEPTION_TYPES")
     set(text "// A precompiled header of native/CMakeLists.txt.\n")
     foreach(header IN LISTS arg_HEADERS)
         if(header MATCHES "^<")
@@ -241,6 +342,31 @@ function(bblite_shared_pch)
         file(RENAME "${source}.partial" "${source}")
     endif()
     file(LOCK "${source}.lock" RELEASE)
+    _bblite_register_active_cached_source("${source}")
+    set(exception_record "")
+    if(arg_EXCEPTION_TYPES)
+        set(exception_text "// Forced-include exception copy-constructor record for clang-cl PCH.\n")
+        set(exception_index 0)
+        foreach(exception_type IN LISTS arg_EXCEPTION_TYPES)
+            string(APPEND exception_text
+                "inline void bblite_pch_thrown_${exception_index}(const ${exception_type}& value) { throw value; }\n")
+            math(EXPR exception_index "${exception_index} + 1")
+        endforeach()
+        string(SHA256 exception_key "${exception_text}")
+        string(SUBSTRING "${exception_key}" 0 16 exception_key)
+        get_filename_component(
+            exception_record
+            "${BBLITE_NATIVE_CACHE_DIR}/pch/bblite_pch_exceptions-${exception_key}.hpp"
+            ABSOLUTE
+        )
+        file(LOCK "${exception_record}.lock" TIMEOUT 60)
+        file(TOUCH "${exception_record}.lock")
+        if(NOT EXISTS "${exception_record}")
+            file(WRITE "${exception_record}.partial" "${exception_text}")
+            file(RENAME "${exception_record}.partial" "${exception_record}")
+        endif()
+        file(LOCK "${exception_record}.lock" RELEASE)
+    endif()
     add_library(${arg_NAME} OBJECT "${source}")
     target_link_libraries(${arg_NAME} PRIVATE bblite_core)
     # As clang-cl's /Yc does, the PCH instantiates the templates its headers
@@ -266,6 +392,9 @@ function(bblite_shared_pch)
     foreach(target IN LISTS arg_TARGETS)
         add_dependencies(${target} ${arg_NAME}_stamp)
         target_compile_options(${target} PRIVATE "SHELL:-Xclang -include-pch -Xclang ${pch}")
+        if(exception_record)
+            target_compile_options(${target} PRIVATE "/FI${exception_record}")
+        endif()
         get_target_property(sources ${target} SOURCES)
         set_property(SOURCE ${sources} APPEND PROPERTY OBJECT_DEPENDS "${stamp}")
     endforeach()

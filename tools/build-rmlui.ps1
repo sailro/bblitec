@@ -145,34 +145,13 @@ if ($StaticRuntime) {
 # scene builds select (Get-DevToolchain, tools/bblite-tools.psm1); the
 # -StaticRuntime shipping artifact stays on MSVC, the shipping compiler,
 # whose consumers are MSVC-built too.
-$devToolchain = if ($StaticRuntime -or $AndroidAbi) { $null } else { Get-DevToolchain }
-$intendedGenerator = if ($devToolchain -or $AndroidAbi -or $IosSdk) { "Ninja" } else { $env:CMAKE_GENERATOR }
-if ($devToolchain) {
-    $env:PATH = "$($devToolchain.Path);$env:PATH"
-    $env:INCLUDE = $devToolchain.Include
-    $env:LIB = $devToolchain.Lib
-    $configureArguments += @(
-        "-G", "Ninja",
-        "-DCMAKE_MAKE_PROGRAM=$($devToolchain.Ninja)",
-        "-DCMAKE_C_COMPILER=$($devToolchain.Clang)",
-        "-DCMAKE_CXX_COMPILER=$($devToolchain.Clang)"
-    )
-}
-# CMake refuses a generator change over an existing cache; a build tree
-# configured before this selection existed (or after a toolchain change)
-# is disposable, so replace it rather than failing the configure.
-$cachePath = Join-Path $build "CMakeCache.txt"
-if (Test-Path $cachePath) {
-    $cachedGenerator = (Read-CMakeCache $cachePath)["CMAKE_GENERATOR"]
-    $generatorMatches = if ($intendedGenerator) {
-        $cachedGenerator -eq $intendedGenerator
-    } else {
-        $cachedGenerator -ne "Ninja"
-    }
-    if (-not $generatorMatches) {
-        Assert-ContainedPath $workspacePath $build
-        Remove-Item -LiteralPath $build -Recurse -Force
-    }
+if (-not $StaticRuntime -and -not $AndroidAbi) {
+    $configureArguments += @(Use-WindowsNinjaToolchain -BuildDirectory $build -Toolchain ClangCl `
+        -SourceDirectory $source -WorkspacePath $workspacePath `
+        -FallbackGenerator $(if ($IosSdk) { "Ninja" } else { $env:CMAKE_GENERATOR }) -ResetOnFallback)
+} else {
+    $intendedGenerator = if ($AndroidAbi -or $IosSdk) { "Ninja" } else { $env:CMAKE_GENERATOR }
+    Reset-MismatchedCMakeGenerator $build $intendedGenerator $source $workspacePath
 }
 if ($MinSize -and -not $IsWindows) {
     $configureArguments += @(
@@ -208,8 +187,8 @@ foreach ($platformFile in @(
 )) {
     Copy-ArtifactItem (Join-Path $source "Backends\$platformFile") (Join-Path $backendsOut $platformFile)
 }
-# Both PALs include the SDL_GPU renderer backend's precompiled shader
-# header from the Backends tree; carry that directory with the pair.
+# The SDL_GPU UI PAL includes RmlUi's precompiled SPIR-V shader header
+# from the Backends tree; carry that directory with the platform files.
 Copy-ArtifactItem (Join-Path $source "Backends\RmlUi_SDL_GPU") (Join-Path $backendsOut "RmlUi_SDL_GPU")
 Copy-ArtifactItem (Join-Path $source "LICENSE.txt") (Join-Path $output "RmlUi-LICENSE.txt")
 

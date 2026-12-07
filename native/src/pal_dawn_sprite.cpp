@@ -32,6 +32,7 @@
 
 #include "pal_platform_events.hpp"
 #include "pal_gpu_frame.hpp"
+#include "pal_gpu_sprite.hpp"
 #include "pal_gpu_sprites.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_render_capture.hpp"
@@ -84,59 +85,49 @@ class DawnSpriteRun : public RendererRun<DawnSpriteRun> {
     bool canvas_only = false, capture_ui = false;
 #if BBLITE_HAS_SPRITE_RENDERER
     void sync_render_textures() {
-        render_textures.resize(engine.sprite_render_textures.size(), nullptr);
-        render_texture_views.resize(engine.sprite_render_textures.size(), nullptr);
-        // The one refusal walk covers every disposed record, so it
-        // runs once per sync -- at the first disposed record, before
-        // any release -- rather than once per record per frame.
-        bool disposed_refused = false;
-        for (std::size_t index = 0; index < engine.sprite_render_textures.size(); ++index) {
-            const SpriteRenderTextureRecord& record = engine.sprite_render_textures[index];
-            WGPUTexture& texture = render_textures[index];
-            WGPUTextureView& view = render_texture_views[index];
-            if (record.disposed) {
-                if (!disposed_refused) {
-                    refuse_disposed_sprite_render_texture_in_use(engine);
-                    disposed_refused = true;
+        sync_standalone_sprite_render_textures(
+            engine,
+            [&](std::size_t count) {
+                render_textures.resize(count, nullptr);
+                render_texture_views.resize(count, nullptr);
+            },
+            [&](std::size_t index) { return render_textures[index] != nullptr; },
+            [&](std::size_t index) {
+                if (render_texture_views[index])
+                    wgpuTextureViewRelease(render_texture_views[index]);
+                if (render_textures[index])
+                    wgpuTextureRelease(render_textures[index]);
+                render_texture_views[index] = nullptr;
+                render_textures[index] = nullptr;
+            },
+            [&](std::size_t index, const SpriteRenderTextureRecord& record) {
+                WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
+                descriptor.dimension = WGPUTextureDimension_2D;
+                descriptor.format = state.surface_format;
+                descriptor.usage =
+                    WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+                descriptor.size = {record.width, record.height, 1};
+                WGPUTexture texture = wgpuDeviceCreateTexture(state.device, &descriptor);
+                if (!texture) {
+                    dawn_error("sprite render texture creation failed.");
                 }
-                if (view)
-                    wgpuTextureViewRelease(view);
-                if (texture)
-                    wgpuTextureRelease(texture);
-                view = nullptr;
-                texture = nullptr;
-                continue;
-            }
-            if (texture)
-                continue;
-            WGPUTextureDescriptor descriptor = WGPU_TEXTURE_DESCRIPTOR_INIT;
-            descriptor.dimension = WGPUTextureDimension_2D;
-            descriptor.format = state.surface_format;
-            descriptor.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
-            descriptor.size = {record.width, record.height, 1};
-            texture = wgpuDeviceCreateTexture(state.device, &descriptor);
-            if (!texture) {
-                dawn_error("sprite render texture creation failed.");
-            }
-            view = create_dawn_texture_view(texture, nullptr);
-            if (!view) {
-                wgpuTextureRelease(std::exchange(texture, nullptr));
-                dawn_error("sprite render texture view creation failed.");
-            }
-        }
+                WGPUTextureView view = create_dawn_texture_view(texture, nullptr);
+                if (!view) {
+                    wgpuTextureRelease(std::exchange(texture, nullptr));
+                    dawn_error("sprite render texture view creation failed.");
+                }
+                render_textures[index] = texture;
+                render_texture_views[index] = view;
+            });
     }
     void sync_renderer_passes() {
-        if (sprite_passes_match_registered(engine, passes))
-            return;
-        for (DawnSpritePass& pass : passes) {
-            release_dawn_sprite_pass(pass);
-        }
-        passes.clear();
-        for (const SpriteRendererHandle& handle : engine.sprite_renderer_contexts()) {
-            passes.push_back(create_dawn_sprite_pass(state.device, state.queue, mips, engine,
-                                                     handle, render_textures, render_texture_views,
-                                                     state.surface_format));
-        }
+        sync_standalone_sprite_renderer_passes(
+            engine, passes, [](DawnSpritePass& pass) { release_dawn_sprite_pass(pass); },
+            [&](SpriteRendererHandle handle) {
+                return create_dawn_sprite_pass(state.device, state.queue, mips, engine, handle,
+                                               render_textures, render_texture_views,
+                                               state.surface_format);
+            });
     }
 #endif
 
@@ -176,15 +167,7 @@ public:
     }
     void setup() {
         reject_unsupported_frame_options(frame_options, "Dawn sprites", true, false);
-        canvas_only = !bbl::has_sprite_renderers(engine) && !bbl::has_text_renderers(engine);
-        if (canvas_only
-#if BBLITE_HAS_UI
-            && engine.primary_canvas.value >= engine.ui_elements.size()
-#endif
-        ) {
-            throw std::runtime_error(
-                "The 2D frame host requires a sprite renderer or primary Canvas2D surface.");
-        }
+        canvas_only = validate_standalone_sprite_host(engine);
         const DeviceOptions device_options = frame_device_options(frame_options);
         presentation.open(offscreen, engine, frame_options.screenshot_path, device_options, state);
 #if BBLITE_HAS_TEXT_RENDERER
@@ -212,7 +195,7 @@ public:
         capture_ui = frame_options.capture_ui || canvas_only;
     }
     SDL_Window* sdl_window() const { return state.window; }
-    std::string driver() const { return "D3D12"; }
+    std::string driver() const { return dawn_backend_driver_name(state.adapter); }
     void poll_events() {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         poll_platform_events(engine, running, frame_options.test_pass, [&](SDL_Event& event) {
@@ -269,12 +252,7 @@ public:
         // pinned loop's order.
 #if BBLITE_HAS_SPRITE_RENDERER
         const PageCanvas canvas = page_canvas(engine.ui_page_viewport, width, height);
-        for (DawnSpritePass& pass : passes) {
-            // `spriteRendererUpdate` runs the renderer's own hooks
-            // first, so one that moves a sprite or a layer is seen by
-            // this frame's mirror rebuild and upload rather than the
-            // next one's.
-            begin_sprite_renderer_update(engine, pass.renderer, delta_ms);
+        synchronize_standalone_sprite_passes(engine, passes, delta_ms, [&](DawnSpritePass& pass) {
             // A scene callback may have added, removed or disposed a
             // layer since the last frame; the GPU mirror is addressed
             // by position, so it is rebuilt before anything reads it.
@@ -282,7 +260,7 @@ public:
                                          render_textures, render_texture_views);
             upload_dawn_sprite_pass(state.device, state.queue, engine, pass, canvas.width(),
                                     canvas.height(), delta_ms);
-        }
+        });
 #endif
     }
     void encode() {
@@ -304,36 +282,34 @@ public:
             pass.reset();
         }
 #if BBLITE_HAS_SPRITE_RENDERER
-        for (std::size_t first_index = 0; first_index < passes.size();) {
-            const SpriteRendererRecord& first_renderer =
-                engine.sprite_renderers[passes[first_index].renderer.value];
-            WGPUTextureView target_view = surface_view;
-            if (first_renderer.has_target) {
-                target_view = render_texture_views[first_renderer.target.value];
-            }
-            const std::size_t end_index = sprite_pass_target_run_end(engine, passes, first_index);
-
-            WGPURenderPassColorAttachment color_attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-            color_attachment.view = target_view;
-            color_attachment.loadOp = first_renderer.clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
-            color_attachment.storeOp = WGPUStoreOp_Store;
-            const Color4 clear_value = sprite_renderer_clear_value(first_renderer);
-            color_attachment.clearValue =
-                WGPUColor{clear_value.r, clear_value.g, clear_value.b, clear_value.a};
-            WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-            pass_descriptor.colorAttachmentCount = 1;
-            pass_descriptor.colorAttachments = &color_attachment;
-            DawnRenderPass render_pass{
-                wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
-            set_page_canvas_viewport(render_pass, engine, width, height,
-                                     !first_renderer.has_target);
-            for (std::size_t index = first_index; index < end_index; ++index) {
-                record_dawn_sprite_pass(render_pass, engine, passes[index]);
-            }
-            wgpuRenderPassEncoderEnd(render_pass);
-            render_pass.reset();
-            first_index = end_index;
-        }
+        for_each_standalone_sprite_target_run(
+            engine, passes,
+            [&](const SpriteRendererRecord& first_renderer, const Color4& clear_value,
+                std::size_t first_index, std::size_t end_index) {
+                WGPUTextureView target_view = surface_view;
+                if (first_renderer.has_target) {
+                    target_view = render_texture_views[first_renderer.target.value];
+                }
+                WGPURenderPassColorAttachment color_attachment =
+                    WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+                color_attachment.view = target_view;
+                color_attachment.loadOp = first_renderer.clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
+                color_attachment.storeOp = WGPUStoreOp_Store;
+                color_attachment.clearValue =
+                    WGPUColor{clear_value.r, clear_value.g, clear_value.b, clear_value.a};
+                WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+                pass_descriptor.colorAttachmentCount = 1;
+                pass_descriptor.colorAttachments = &color_attachment;
+                DawnRenderPass render_pass{
+                    wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor)};
+                set_page_canvas_viewport(render_pass, engine, width, height,
+                                         !first_renderer.has_target);
+                for (std::size_t index = first_index; index < end_index; ++index) {
+                    record_dawn_sprite_pass(render_pass, engine, passes[index]);
+                }
+                wgpuRenderPassEncoderEnd(render_pass);
+                render_pass.reset();
+            });
 #endif
     }
     void present() {
@@ -361,24 +337,9 @@ public:
                                                  width, height);
         }
 
-        DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};
-        submit_dawn_command(state.queue, command);
-        command.reset();
-        encoder.reset();
-
-        if (capture_frame) {
-            finish_dawn_surface_capture(state, capture, width, height,
-                                        frame_options.screenshot_path);
-            captures.screenshot_saved = true;
-        }
-        capture.readback.reset();
-
-        presentation.present(offscreen, state);
-        surface_view.reset();
-        surface.reset();
-        if (!state.uncaptured_error.empty()) {
-            dawn_error(state.uncaptured_error);
-        }
+        finish_and_present_dawn_frame(state, encoder, capture_frame, capture, width, height,
+                                      frame_options.screenshot_path, captures.screenshot_saved,
+                                      presentation, offscreen, surface_view, surface);
     }
 };
 } // namespace

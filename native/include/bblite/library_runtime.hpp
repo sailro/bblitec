@@ -16,6 +16,7 @@
 #include <bblite/js_callback.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_gc.hpp>
+#include <bblite/js_realm_state.hpp>
 #include <bblite/pal_frame_post_submit.hpp>
 #include <bblite/pal_gpu_retirement.hpp>
 #include <bblite/pal_source_gpu.hpp>
@@ -558,22 +559,23 @@ namespace bbl::library {
  * library-runtime.ts); a feature flag reads true or absent.
  */
 struct PbrMaterial {
-    Engine* engine = nullptr;
+    WeakEngine engine{};
     MaterialHandle handle{};
     [[nodiscard]] MaterialRecord& record() const {
-        if (!engine)
-            throw std::runtime_error("A lowered library's material has no engine.");
-        return handle_at(engine->materials, handle);
+        Engine* live = engine.try_get();
+        if (!live)
+            throw std::runtime_error("A lowered library's material has no live engine.");
+        return handle_at(live->materials, handle);
     }
     [[nodiscard]] std::size_t key_hash() const noexcept {
-        return std::hash<const void*>{}(engine) ^ handle.value;
+        return std::hash<const void*>{}(engine.identity()) ^ engine_object_identity(handle);
     }
     friend bool operator==(const PbrMaterial&, const PbrMaterial&) = default;
 };
 
 /** A program's material as a library's `PbrMaterialProps`: a PBR record only. */
 [[nodiscard]] inline PbrMaterial pbr_material(const StoredEngine& engine, MaterialHandle handle) {
-    PbrMaterial material{&*engine, handle};
+    PbrMaterial material{WeakEngine{engine}, handle};
     if (material_family_bit(material.record()) != material_family_pbr)
         throw std::runtime_error("A lowered library's PbrMaterialProps is a PBR material.");
     return material;
@@ -600,13 +602,16 @@ pbr_absent_plugins(const PbrMaterial&) {
 }
 
 /**
- * texture-reference-store.ts `getTextureReferenceStore()`: one store, in
- * which `pal::library_texture` counts the material's own reference to each
- * GPU texture it borrows, so the library's release never destroys it.
+ * texture-reference-store.ts `getTextureReferenceStore()`: one store per
+ * realm, in which `pal::library_texture` counts the material's own
+ * reference to each GPU texture it borrows, so the library's release never
+ * destroys it.
  */
 [[nodiscard]] inline js::WeakMap<double> texture_references() {
-    static const js::WeakMap<double> references;
-    return references;
+    struct Store {
+        js::WeakMap<double> references;
+    };
+    return js::realm_scratch<Store>().references;
 }
 
 /**

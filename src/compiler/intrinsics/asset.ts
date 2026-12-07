@@ -139,8 +139,8 @@ export const NO_ENVIRONMENT_OPTIONS: EnvironmentLoadOptions = {
 
 /**
  * Why `loadHdrEnvironment`'s options are not lowered, and what the refusal
- * names (the face size, the options, the call), in the order both
- * pipelines check; undefined for options they lower.
+ * names (the face size, the options, the call), in check order; undefined for
+ * options that lower.
  */
 export function hdrEnvironmentRefusal(options: HdrEnvironmentLoadOptions):
     | {

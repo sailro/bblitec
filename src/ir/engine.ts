@@ -5,11 +5,7 @@ import {
     WINDOW_HOOK,
 } from "./synthetic-intrinsics.js";
 import ts from "typescript";
-import {
-    engineOperation,
-    PHYSICS_PRIVATE,
-    PINNED_SUBPATH_OPERATIONS,
-} from "../engine-operations.js";
+import { engineOperation, PHYSICS_PRIVATE } from "../engine-operations.js";
 import {
     locationProperty,
     moduleRelativeUrl,
@@ -100,18 +96,23 @@ import {
     pinnedOperationCallee,
 } from "./frontend.js";
 import { knownEngineSampleCount } from "../compiler/engine-samples.js";
-import type {
-    IrArgument,
-    IrBlock,
-    IrClass,
-    IrExpression,
-    IrFunction,
-    IrLocal,
-    IrObjectMember,
-    IrPlace,
-    IrProgram,
-    IrStatement,
+import {
+    engineCallName,
+    type IrArgument,
+    type IrBlock,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrLocal,
+    type IrObjectMember,
+    type IrPlace,
+    type IrProgram,
+    type IrStatement,
+    localInitializer,
+    recordLocalInitializer,
+    unview,
 } from "./model.js";
+export { engineCallName, localInitializer, unview };
 import {
     rewriteFunction,
     rewriter,
@@ -120,7 +121,12 @@ import {
     walker,
 } from "./walk.js";
 import { engineHandleKind } from "./storage.js";
-import { pinnedResourceValueKind } from "../compiler/data-types/pinned-handles.js";
+import {
+    pinnedHandleKind,
+    pinnedResourceValueKind,
+} from "../compiler/data-types/pinned-handles.js";
+import { thinInstanceUploadParameters } from "../compiler/thin-instance-upload.js";
+import { recordThinInstanceUpload } from "./thin-instance-uploads.js";
 import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import {
     foldedSearchParamGet,
@@ -364,8 +370,7 @@ export function engineStage(
         };
     }
     foldPinnedConstants(program, checker);
-    spriteRendererHookPushes(program, checker);
-    characterTriggerSubscriptions(program, checker);
+    applyPinnedHandleMemberRules(program, checker, "statement");
     hoistEngineArguments(program);
     // Before the awaits settle: a fetch it folds awaits nothing any more,
     // nor does a branch generation does not take (a debug import).
@@ -377,13 +382,8 @@ export function engineStage(
     foldTopLevelWindowIdentity(program);
     foldGlobalDefinitions(program);
     wrapPinnedOperationValues(program, checker);
-    foldPhysicsPrivateMembers(program);
-    foldNodeContainerMeshes(program);
-    foldCsmReceiverTextures(program);
     foldEventHandlerStores(program);
-    foldSpriteRenderTargets(program);
-    lookUpFormItemsOnTheForm(program);
-    dispatchCustomEventsWhole(program);
+    applyPinnedHandleMemberRules(program, checker, "expression");
     pruneSettledBranches(program);
     const helpers = pageRealm
         ? []
@@ -1022,16 +1022,6 @@ export type GenerationValue =
 export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
 
 /**
- * The initializers of the locals an engine program never reassigns after
- * their declaration (`const MODEL_URL = "..."`): a read of one holding a
- * primitive has its initializer's value at generation.
- */
-const localInitializers = new WeakMap<IrLocal, IrExpression>();
-/** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
-export function localInitializer(local: IrLocal): IrExpression | undefined {
-    return localInitializers.get(local);
-}
-/**
  * The locals never reassigned whose every read leaves their value as it is:
  * an element read's object, a `length` read's, an engine operation's
  * argument. What run order bound to one (an array literal's elements) is
@@ -1201,7 +1191,7 @@ const pathValues = new Map<IrLocal, PathValue>();
 function pathHeld(local: IrLocal): PathValue | undefined {
     const held = pathValues.get(local);
     if (held || local.reassigned) return held;
-    const initializer = localInitializers.get(local);
+    const initializer = localInitializer(local);
     const alias = initializer && unview(initializer);
     return alias?.kind === "local" ? pathHeld(alias.local) : undefined;
 }
@@ -2359,7 +2349,7 @@ function recordLocalInitializers(program: IrProgram): void {
                     statement.initializer &&
                     !statement.local.reassigned
                 )
-                    localInitializers.set(
+                    recordLocalInitializer(
                         statement.local,
                         statement.initializer,
                     );
@@ -2446,7 +2436,7 @@ function recordLocalInitializers(program: IrProgram): void {
     // are: an object literal of primitives, of which the target aliases
     // nothing, is read so.
     for (const local of assignedSources) {
-        const initializer = localInitializers.get(local);
+        const initializer = localInitializer(local);
         const literal = initializer && unview(initializer);
         if (
             literal?.kind === "object" &&
@@ -2507,7 +2497,7 @@ function recordLocalInitializers(program: IrProgram): void {
 function recordInitializer(local: IrLocal): IrExpression | undefined {
     const passed = parameterArguments.get(local);
     return (
-        localInitializers.get(local) ??
+        localInitializer(local) ??
         (passed?.length === 1 ? passed[0] : undefined)
     );
 }
@@ -2526,7 +2516,7 @@ export function generationDocument(
     if (read.kind === "local" && changedLiterals.has(read.local))
         return UNKNOWN_AT_GENERATION;
     const initializer =
-        read.kind === "local" ? localInitializers.get(read.local) : undefined;
+        read.kind === "local" ? localInitializer(read.local) : undefined;
     return generationValue(initializer ?? expression);
 }
 
@@ -2561,7 +2551,7 @@ export function generationValue(
                 const known = knownArgument(expression.local);
                 return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
             }
-            const initializer = localInitializers.get(expression.local);
+            const initializer = localInitializer(expression.local);
             return initializer
                 ? readOnlyValue(expression.local, initializer)
                 : UNKNOWN_AT_GENERATION;
@@ -2873,6 +2863,13 @@ export function recordLanes(
     return numbers.length === lanes.length ? numbers : undefined;
 }
 
+/** A three-lane value's lanes: `[x, y, z]` or `{ x, y, z }`. */
+export function vectorLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): readonly number[] | undefined {
+    return numberLanes(value, 3) ?? recordLanes(value, ["x", "y", "z"]);
+}
+
 /** Whether a value generation knows is an array of them. */
 export function isGenerationList(
     value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
@@ -2917,7 +2914,7 @@ function engineDevice(expression: IrExpression): boolean {
     const value = unview(expression);
     const initializer =
         value.kind === "local" && !value.local.reassigned
-            ? localInitializers.get(value.local)
+            ? localInitializer(value.local)
             : undefined;
     const read = initializer ? unview(initializer) : value;
     return (
@@ -2971,9 +2968,7 @@ function returnedRecordMember(
         if (readingLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
         const source =
             literalBound(read.local) ??
-            (read.local.reassigned
-                ? undefined
-                : localInitializers.get(read.local));
+            (read.local.reassigned ? undefined : localInitializer(read.local));
         if (!source) return UNKNOWN_AT_GENERATION;
         readingLocals.add(read.local);
         try {
@@ -2999,7 +2994,7 @@ function returnedRecordMember(
     const returned = last && unview(last.returned);
     const record =
         returned?.kind === "local" && !returned.local.reassigned
-            ? localInitializers.get(returned.local)
+            ? localInitializer(returned.local)
             : returned;
     const field = record && objectField(record, name);
     if (!field) return UNKNOWN_AT_GENERATION;
@@ -3363,8 +3358,7 @@ function regExpOf(
  */
 function generationQuery(expression: IrExpression): string | undefined {
     const read = unview(expression);
-    const query =
-        read.kind === "local" ? localInitializers.get(read.local) : read;
+    const query = read.kind === "local" ? localInitializer(read.local) : read;
     const built = query && unview(query);
     if (
         built?.kind !== "new-intrinsic" ||
@@ -5849,7 +5843,7 @@ function isModuleUrl(expression: IrExpression): boolean {
         // A parameter every call site passes a module URL (`passedArguments`).
         const passed = passedArguments(read.local);
         if (passed) return passed.every(isModuleUrl);
-        const initializer = localInitializers.get(read.local);
+        const initializer = localInitializer(read.local);
         return initializer !== undefined && isModuleUrl(initializer);
     }
     return (
@@ -5887,109 +5881,799 @@ function foldPinnedConstants(
         });
 }
 
+type PinnedHandleMemberPhase = "pre-engine" | "statement" | "expression";
+
+type PinnedCallExpression = Extract<IrExpression, { kind: "call" }>;
+
 /**
- * A statement pushing a hook onto a sprite renderer's own per-frame list
- * (`renderer._beforeUpdate.push(hook)`): the engine operation that
- * installs it (`spriteRendererBeforeUpdate`). A push whose length is
- * read stays a push of the list, which the engine does not hold.
+ * One declarative rule for pinned-handle member accesses, handle-member calls,
+ * and engine-operation / helper folds that lower to pinned engine operations
+ * (or rewritten intrinsics / constants):
+ *
+ * - `"member-call"`: `owner.<property>.<method|intrinsic>(...args)` (or
+ *   optional chain `owner.<property>?.<method>(...args)`). Covers light pushes,
+ *   sprite hooks, physics character-controller observables, physics private
+ *   member calls, texture disposal, and `form.elements.namedItem`.
+ * - `"member-read"`: property chain `owner.<path...>[.<member>]` lowering to a
+ *   pinned operation (`body._world`, `body._hkBody`, `world._bodies.length`) or
+ *   constant (`world._hknp.ActivationState.<member>`).
+ * - `"call-fold"`: call-level folds to pinned operations or intrinsics
+ *   (thin-instance upload helpers, `getContainerMeshes({ entities })`,
+ *   `setShaderTexture(..., getCsmReceiverTexture(...))`,
+ *   `setSpriteRendererTarget(..., null)`, `dispatchEvent(new CustomEvent(...))`).
+ *
+ * Omitted `phase` defaults to `"expression"`; omitted `optional` defaults to `"none"`.
  */
-function spriteRendererHookPushes(
-    program: IrProgram,
-    checker: ts.TypeChecker,
-): void {
-    for (const fn of program.functions)
-        rewriteBlocks(fn.body, (statement) => {
-            const push =
-                statement.kind === "expression" ? statement.value : undefined;
-            // The list's `push`, a method of the pin's field.
-            const hooks =
-                push?.kind === "call" &&
-                push.callee.kind === "method" &&
-                push.callee.name === "push" &&
-                !push.callee.optional
-                    ? unview(push.callee.receiver)
-                    : undefined;
-            const [hook, ...others] =
-                push?.kind === "call" ? push.arguments : [];
-            if (
-                push?.kind !== "call" ||
-                hooks?.kind !== "property" ||
-                hooks.name !== "_beforeUpdate" ||
-                pinnedResourceValueKind(hooks.object.type) !==
-                    "sprite-renderer" ||
-                !hook ||
-                hook.spread ||
-                others.length > 0
-            )
-                return undefined;
-            return {
-                kind: "expression",
-                value: {
-                    kind: "call",
-                    node: push.node,
-                    type: checker.getVoidType(),
-                    callee: pinnedOperationCallee("spriteRendererBeforeUpdate"),
-                    arguments: [{ value: hooks.object, spread: false }, hook],
-                    optional: false,
-                },
+type PinnedHandleMemberRule =
+    | {
+          readonly kind: "member-call";
+          readonly phase?: "statement" | "expression";
+          readonly property: string;
+          readonly method?: string;
+          readonly intrinsic?: string;
+          readonly matchesOwner: (
+              owner: IrExpression,
+              checker: ts.TypeChecker,
+          ) => boolean;
+          readonly optional?:
+              "none" | "allow-property" | "any" | "optional-method" | "refuse";
+          readonly receiverKind?: "property" | "view";
+          readonly arity?: number;
+          readonly passArguments?: false;
+          readonly operation?:
+              | string
+              | ((method: string, argCount: number) => string | undefined);
+          readonly rewriteReceiver?: true;
+          readonly refuseOptional?: string;
+          readonly refuseArity?: string;
+          readonly refuseNonStatement?: string;
+      }
+    | {
+          readonly kind: "member-read";
+          readonly phase?: "expression";
+          readonly path: readonly string[];
+          readonly members?: readonly string[];
+          readonly constantMembers?: Readonly<Record<string, number>>;
+          readonly matchesOwner: (
+              owner: IrExpression,
+              checker: ts.TypeChecker,
+          ) => boolean;
+          readonly operation?: string | ((member: string) => string);
+      }
+    | {
+          readonly kind: "call-fold";
+          readonly phase?: "pre-engine" | "expression";
+          readonly unviewCall?: true;
+          readonly operation?: string;
+          readonly arity?: number;
+          readonly match: (
+              call: PinnedCallExpression,
+              checker: ts.TypeChecker,
+          ) => IrExpression | undefined;
+      };
+
+const isPhysicsWorld = (owner: IrExpression): boolean =>
+    engineHandleKind(unview(owner).type) === "physics-world";
+
+const PINNED_HANDLE_MEMBER_RULES: readonly PinnedHandleMemberRule[] = [
+    // ---- pre-engine: thin-instance upload helper ----------------------------
+    {
+        kind: "call-fold",
+        phase: "pre-engine",
+        unviewCall: true,
+        arity: 3,
+        match: (call, checker) => {
+            if (call.callee.kind !== "function") return undefined;
+            const declaration = call.callee.function.declaration;
+            if (!ts.isFunctionDeclaration(declaration)) return undefined;
+            const parameters = thinInstanceUploadParameters(
+                checker,
+                declaration,
+            );
+            if (!parameters) return undefined;
+            const upload: IrExpression = {
+                ...call,
+                callee: pinnedOperationCallee("uploadThinInstanceMatrices"),
             };
-        });
+            recordThinInstanceUpload(upload, { declaration, parameters });
+            return upload;
+        },
+    },
+
+    // ---- statement phase (before argument hoisting) -------------------------
+    // `scene.lights.push(light)` -> `addToScene(scene, light)`
+    {
+        kind: "member-call",
+        phase: "statement",
+        property: "lights",
+        method: "push",
+        intrinsic: "Array.prototype.push",
+        matchesOwner: (owner, checker) =>
+            pinnedHandleKind(checker.getNonNullableType(owner.type)) ===
+            "scene",
+        optional: "refuse",
+        arity: 1,
+        operation: "addToScene",
+        refuseOptional: "an optional push to a scene's lights",
+        refuseArity: "a push to a scene's lights of other than one light",
+        refuseNonStatement: "a push to a scene's lights whose length is read",
+    },
+    // `renderer._beforeUpdate.push(hook)` -> `spriteRendererBeforeUpdate(renderer, hook)`
+    {
+        kind: "member-call",
+        phase: "statement",
+        property: "_beforeUpdate",
+        method: "push",
+        intrinsic: "Array.prototype.push",
+        matchesOwner: (owner) =>
+            pinnedResourceValueKind(owner.type) === "sprite-renderer",
+        optional: "allow-property",
+        arity: 1,
+        operation: "spriteRendererBeforeUpdate",
+    },
+    // `controller.onTriggerCollisionObservable.add(handler)` -> `characterControllerTriggerCollision`
+    {
+        kind: "member-call",
+        phase: "statement",
+        property: "onTriggerCollisionObservable",
+        method: "add",
+        matchesOwner: (owner, checker) =>
+            engineHandleKind(checker.getNonNullableType(owner.type)) ===
+            "physics-character-controller",
+        arity: 1,
+        operation: "characterControllerTriggerCollision",
+    },
+
+    // ---- expression phase (after event handler store folding) ---------------
+    // Private Lite physics records: `body._world`, `body._hkBody`,
+    // `world._bodies.{length,includes}`, `world._hknp.{ActivationState,<op>}`,
+    // `world._thin?.count`, `world._thin!.instance`.
+    {
+        kind: "member-read",
+        path: [],
+        members: ["_world", "_hkBody"],
+        matchesOwner: (owner) =>
+            engineHandleKind(unview(owner).type) === "physics-body",
+        operation: (member) => `PhysicsBody.${member}`,
+    },
+    {
+        kind: "member-read",
+        path: ["_bodies", "length"],
+        matchesOwner: isPhysicsWorld,
+        operation: "PhysicsWorld._bodies.length",
+    },
+    {
+        kind: "member-read",
+        path: ["_hknp", "ActivationState"],
+        constantMembers: PHYSICS_PRIVATE.activationStates,
+        matchesOwner: isPhysicsWorld,
+    },
+    {
+        kind: "member-call",
+        property: "_bodies",
+        method: "includes",
+        intrinsic: "Array.prototype.includes",
+        matchesOwner: isPhysicsWorld,
+        arity: 1,
+        operation: "PhysicsWorld._bodies.includes",
+    },
+    {
+        kind: "member-call",
+        property: "_thin",
+        method: "count",
+        matchesOwner: isPhysicsWorld,
+        optional: "optional-method",
+        receiverKind: "property",
+        arity: 1,
+        operation: "PhysicsWorld._thin?.count",
+    },
+    {
+        kind: "member-call",
+        property: "_thin",
+        method: "instance",
+        matchesOwner: isPhysicsWorld,
+        receiverKind: "view",
+        arity: 2,
+        operation: "PhysicsWorld._thin!.instance",
+    },
+    {
+        kind: "member-call",
+        property: "_hknp",
+        matchesOwner: isPhysicsWorld,
+        operation: (method, argCount) => {
+            const name = `PhysicsWorld._hknp.${method}`;
+            return engineOperation(name)?.required === argCount + 1
+                ? name
+                : undefined;
+        },
+    },
+    // `texture.texture.destroy()` -> `destroyTexture2D(texture)`
+    {
+        kind: "member-call",
+        property: "texture",
+        method: "destroy",
+        intrinsic: "GPUTexture.prototype.destroy",
+        matchesOwner: (owner) =>
+            engineHandleKind(unview(owner).type) === "texture",
+        optional: "any",
+        passArguments: false,
+        operation: "destroyTexture2D",
+    },
+    // `form.elements.namedItem(name)` -> `form.<FORM_NAMED_ITEM>(name)`
+    {
+        kind: "member-call",
+        property: "elements",
+        intrinsic: FORM_NAMED_ITEM,
+        matchesOwner: (owner) =>
+            libraryName(owner.type.getNonNullableType()) === "HTMLFormElement",
+        optional: "any",
+        rewriteReceiver: true,
+    },
+    // `getContainerMeshes({ entities: [...] })` (single clone stays for `containerLiteralEntity`)
+    {
+        kind: "call-fold",
+        operation: "getContainerMeshes",
+        arity: 1,
+        match: (call) => {
+            const literal = unview(call.arguments[0]!.value);
+            const entities =
+                literal.kind === "object" &&
+                literal.layout.fields.length === 1 &&
+                literal.layout.fields[0]!.name === "entities"
+                    ? literal.fields[0]
+                    : undefined;
+            const list = entities && unview(entities);
+            return list?.kind === "array" &&
+                !(
+                    list.elements.length === 1 &&
+                    engineCallName(unview(list.elements[0]!.value)) ===
+                        "cloneTransformNode"
+                )
+                ? {
+                      ...call,
+                      callee: pinnedOperationCallee(
+                          "getContainerMeshes({ entities })",
+                      ),
+                      arguments: [{ value: entities!, spread: false }],
+                  }
+                : undefined;
+        },
+    },
+    // `setShaderTexture(material, name, getCsmReceiverTexture(generator))`
+    {
+        kind: "call-fold",
+        operation: "setShaderTexture",
+        arity: 3,
+        match: (call) => {
+            const nested = unview(call.arguments[2]!.value);
+            return nested.kind === "call" &&
+                engineCallName(nested) === "getCsmReceiverTexture" &&
+                nested.arguments.length === 1 &&
+                !nested.arguments[0]!.spread
+                ? {
+                      ...call,
+                      callee: pinnedOperationCallee(
+                          "setShaderTexture(getCsmReceiverTexture)",
+                      ),
+                      arguments: [
+                          call.arguments[0]!,
+                          call.arguments[1]!,
+                          nested.arguments[0]!,
+                      ],
+                  }
+                : undefined;
+        },
+    },
+    // `setSpriteRendererTarget(renderer, null)` -> `clearSpriteRendererTarget(renderer)`
+    {
+        kind: "call-fold",
+        operation: "setSpriteRendererTarget",
+        arity: 2,
+        match: (call) =>
+            generationValue(call.arguments[1]!.value) === null
+                ? pinnedOperationCall(
+                      call.node,
+                      call.type,
+                      "clearSpriteRendererTarget",
+                      [call.arguments[0]!.value],
+                  )
+                : undefined,
+    },
+    // `dispatchEvent(new CustomEvent(type, init))` -> `<dispatch>(type, init)`
+    {
+        kind: "call-fold",
+        arity: 1,
+        match: (call) => {
+            const target =
+                call.callee.kind === "intrinsic"
+                    ? DISPATCH_CUSTOM_EVENTS.get(call.callee.name)
+                    : undefined;
+            const constructed = target
+                ? unview(call.arguments[0]!.value)
+                : undefined;
+            return target &&
+                constructed?.kind === "new-intrinsic" &&
+                constructed.name === "CustomEvent"
+                ? {
+                      ...call,
+                      callee: {
+                          kind: "intrinsic",
+                          name: target.name,
+                          optional: false,
+                      },
+                      arguments: constructed.arguments,
+                  }
+                : undefined;
+        },
+    },
+];
+
+function matchMemberReadRule(
+    expression: IrExpression,
+    rule: Extract<PinnedHandleMemberRule, { kind: "member-read" }>,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (expression.kind !== "property") return undefined;
+    let current: IrExpression = expression;
+    let leafName: string | undefined;
+    if (rule.constantMembers) {
+        if (!Object.hasOwn(rule.constantMembers, expression.name))
+            return undefined;
+        leafName = expression.name;
+        current = unview(expression.object);
+    } else if (rule.members) {
+        if (!rule.members.includes(expression.name)) return undefined;
+        leafName = expression.name;
+        current =
+            rule.path.length > 0
+                ? unview(expression.object)
+                : expression.object;
+    }
+    for (let index = rule.path.length - 1; index >= 0; index--) {
+        if (current.kind !== "property" || current.name !== rule.path[index])
+            return undefined;
+        current = index > 0 ? unview(current.object) : current.object;
+    }
+    if (!rule.matchesOwner(current, checker)) return undefined;
+    if (rule.constantMembers && leafName !== undefined)
+        return {
+            node: expression.node,
+            type: expression.type,
+            kind: "constant",
+            value: rule.constantMembers[leafName],
+        };
+    const operation =
+        typeof rule.operation === "function"
+            ? rule.operation(leafName ?? expression.name)
+            : rule.operation;
+    return operation
+        ? pinnedOperationCall(expression.node, expression.type, operation, [
+              current,
+          ])
+        : undefined;
+}
+
+function matchMemberCallRule(
+    expression: IrExpression,
+    rule: Extract<PinnedHandleMemberRule, { kind: "member-call" }>,
+    checker: ts.TypeChecker,
+    inStatementPosition: boolean,
+): IrExpression | undefined {
+    const chain =
+        expression.kind === "optional-chain"
+            ? unview(expression.value)
+            : undefined;
+    const call = chain ?? expression;
+    if (call.kind !== "call") return undefined;
+    const callee = call.callee;
+    let rawReceiver: IrExpression;
+    let calleeOptional: boolean;
+    let matchedMethod: string | undefined;
+    if (callee.kind === "method") {
+        if (
+            rule.method !== undefined
+                ? callee.name !== rule.method
+                : typeof rule.operation !== "function"
+        )
+            return undefined;
+        rawReceiver = callee.receiver;
+        calleeOptional = callee.optional;
+        matchedMethod = callee.name;
+    } else if (
+        callee.kind === "intrinsic" &&
+        callee.receiver &&
+        rule.intrinsic !== undefined &&
+        callee.name === rule.intrinsic
+    ) {
+        rawReceiver = callee.receiver;
+        calleeOptional = callee.optional;
+    } else {
+        return undefined;
+    }
+    if (rule.receiverKind && rawReceiver.kind !== rule.receiverKind)
+        return undefined;
+    const receiverChain =
+        rawReceiver.kind === "optional-chain"
+            ? unview(rawReceiver.value)
+            : undefined;
+    const member = receiverChain ?? unview(rawReceiver);
+    if (
+        member.kind !== "property" ||
+        member.name !== rule.property ||
+        !rule.matchesOwner(member.object, checker)
+    )
+        return undefined;
+    const anyOptional = Boolean(
+        chain ||
+        receiverChain ||
+        member.optional ||
+        calleeOptional ||
+        call.optional,
+    );
+    switch (rule.optional ?? "none") {
+        case "refuse":
+            if (anyOptional)
+                refuse(
+                    call.node,
+                    rule.refuseOptional ??
+                        `an optional call to ${rule.property}.${matchedMethod ?? rule.intrinsic ?? ""}`,
+                );
+            break;
+        case "none":
+            if (anyOptional) return undefined;
+            break;
+        case "allow-property":
+            if (chain || receiverChain || calleeOptional || call.optional)
+                return undefined;
+            break;
+        case "any":
+            if (chain || receiverChain) return undefined;
+            break;
+        case "optional-method":
+            if (!chain || !calleeOptional) return undefined;
+            break;
+    }
+    if (rule.arity !== undefined) {
+        if (
+            call.arguments.length !== rule.arity ||
+            call.arguments.some((argument) => argument.spread)
+        ) {
+            if (rule.refuseArity) refuse(call.node, rule.refuseArity);
+            return undefined;
+        }
+    } else if (
+        typeof rule.operation === "function" &&
+        call.arguments.some((argument) => argument.spread)
+    ) {
+        return undefined;
+    }
+    if (!inStatementPosition && rule.refuseNonStatement)
+        refuse(call.node, rule.refuseNonStatement);
+    if (rule.rewriteReceiver)
+        return callee.kind === "intrinsic"
+            ? { ...call, callee: { ...callee, receiver: member.object } }
+            : undefined;
+    const operation =
+        typeof rule.operation === "function"
+            ? matchedMethod !== undefined
+                ? rule.operation(matchedMethod, call.arguments.length)
+                : undefined
+            : rule.operation;
+    if (!operation) return undefined;
+    const args =
+        rule.passArguments === false
+            ? [member.object]
+            : [
+                  member.object,
+                  ...call.arguments.map((argument) => argument.value),
+              ];
+    return pinnedOperationCall(
+        expression.node,
+        inStatementPosition ? checker.getVoidType() : expression.type,
+        operation,
+        args,
+    );
+}
+
+type PinnedMemberCallRule = Extract<
+    PinnedHandleMemberRule,
+    { kind: "member-call" }
+>;
+type PinnedMemberReadRule = Extract<
+    PinnedHandleMemberRule,
+    { kind: "member-read" }
+>;
+type PinnedCallFoldRule = Extract<
+    PinnedHandleMemberRule,
+    { kind: "call-fold" }
+>;
+
+interface PinnedRuleIndex {
+    readonly empty: boolean;
+    readonly memberReadByName: ReadonlyMap<
+        string,
+        readonly PinnedMemberReadRule[]
+    >;
+    readonly memberCallByProperty: ReadonlyMap<
+        string,
+        readonly PinnedMemberCallRule[]
+    >;
+    readonly callFoldByOperation: ReadonlyMap<
+        string,
+        readonly PinnedCallFoldRule[]
+    >;
+    readonly callFoldGeneric: readonly PinnedCallFoldRule[];
+    readonly callFoldUnview: readonly PinnedCallFoldRule[];
+}
+
+function buildPinnedRuleIndex(
+    rules: readonly PinnedHandleMemberRule[],
+): PinnedRuleIndex {
+    const memberReadByName = new Map<string, PinnedMemberReadRule[]>();
+    const memberCallByProperty = new Map<string, PinnedMemberCallRule[]>();
+    const callFoldByOperation = new Map<string, PinnedCallFoldRule[]>();
+    const callFoldGeneric: PinnedCallFoldRule[] = [];
+    const callFoldUnview: PinnedCallFoldRule[] = [];
+    const push = <V>(map: Map<string, V[]>, key: string, value: V): void => {
+        const list = map.get(key);
+        if (list) list.push(value);
+        else map.set(key, [value]);
+    };
+    for (const rule of rules) {
+        if (rule.kind === "member-read") {
+            const names = rule.constantMembers
+                ? Object.keys(rule.constantMembers)
+                : (rule.members ??
+                  (rule.path.length > 0
+                      ? [rule.path[rule.path.length - 1]!]
+                      : []));
+            for (const name of names) push(memberReadByName, name, rule);
+        } else if (rule.kind === "member-call") {
+            push(memberCallByProperty, rule.property, rule);
+        } else if (rule.unviewCall) {
+            callFoldUnview.push(rule);
+        } else if (rule.operation !== undefined) {
+            push(callFoldByOperation, rule.operation, rule);
+        } else {
+            callFoldGeneric.push(rule);
+        }
+    }
+    return {
+        empty: rules.length === 0,
+        memberReadByName,
+        memberCallByProperty,
+        callFoldByOperation,
+        callFoldGeneric,
+        callFoldUnview,
+    };
+}
+
+const PINNED_RULE_INDEXES: Readonly<
+    Record<PinnedHandleMemberPhase, PinnedRuleIndex>
+> = {
+    "pre-engine": buildPinnedRuleIndex(
+        PINNED_HANDLE_MEMBER_RULES.filter(
+            (rule) => rule.phase === "pre-engine",
+        ),
+    ),
+    statement: buildPinnedRuleIndex(
+        PINNED_HANDLE_MEMBER_RULES.filter((rule) => rule.phase === "statement"),
+    ),
+    expression: buildPinnedRuleIndex(
+        PINNED_HANDLE_MEMBER_RULES.filter(
+            (rule) => (rule.phase ?? "expression") === "expression",
+        ),
+    ),
+};
+
+const STATEMENT_NON_STATEMENT_RULE_INDEX = buildPinnedRuleIndex(
+    PINNED_HANDLE_MEMBER_RULES.filter(
+        (rule): rule is PinnedMemberCallRule =>
+            rule.phase === "statement" &&
+            rule.kind === "member-call" &&
+            rule.refuseNonStatement !== undefined,
+    ),
+);
+
+function matchCallFoldRule(
+    candidate: PinnedCallExpression,
+    rule: PinnedCallFoldRule,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (
+        (rule.operation === undefined ||
+            engineCallName(candidate) === rule.operation) &&
+        (rule.arity === undefined ||
+            (candidate.arguments.length === rule.arity &&
+                !candidate.arguments.some((arg) => arg.spread)))
+    )
+        return rule.match(candidate, checker);
+    return undefined;
+}
+
+function memberCallPropertyName(expression: IrExpression): string | undefined {
+    const call =
+        expression.kind === "optional-chain"
+            ? unview(expression.value)
+            : expression;
+    if (call.kind !== "call") return undefined;
+    const callee = call.callee;
+    const rawReceiver =
+        callee.kind === "method"
+            ? callee.receiver
+            : callee.kind === "intrinsic" && callee.receiver
+              ? callee.receiver
+              : undefined;
+    if (!rawReceiver) return undefined;
+    const member =
+        rawReceiver.kind === "optional-chain"
+            ? unview(rawReceiver.value)
+            : unview(rawReceiver);
+    return member.kind === "property" ? member.name : undefined;
+}
+
+function matchPinnedHandleMemberRule(
+    expression: IrExpression,
+    index: PinnedRuleIndex,
+    checker: ts.TypeChecker,
+    inStatementPosition: boolean,
+): IrExpression | undefined {
+    switch (expression.kind) {
+        case "property": {
+            const rules = index.memberReadByName.get(expression.name);
+            if (!rules) return undefined;
+            for (const rule of rules) {
+                const matched = matchMemberReadRule(expression, rule, checker);
+                if (matched) return matched;
+            }
+            return undefined;
+        }
+        case "optional-chain": {
+            if (index.memberCallByProperty.size === 0) return undefined;
+            const property = memberCallPropertyName(expression);
+            const rules = property
+                ? index.memberCallByProperty.get(property)
+                : undefined;
+            if (!rules) return undefined;
+            for (const rule of rules) {
+                const matched = matchMemberCallRule(
+                    expression,
+                    rule,
+                    checker,
+                    inStatementPosition,
+                );
+                if (matched) return matched;
+            }
+            return undefined;
+        }
+        case "call": {
+            if (index.memberCallByProperty.size > 0) {
+                const property = memberCallPropertyName(expression);
+                const rules = property
+                    ? index.memberCallByProperty.get(property)
+                    : undefined;
+                if (rules)
+                    for (const rule of rules) {
+                        const matched = matchMemberCallRule(
+                            expression,
+                            rule,
+                            checker,
+                            inStatementPosition,
+                        );
+                        if (matched) return matched;
+                    }
+            }
+            if (index.callFoldByOperation.size > 0) {
+                const operation = engineCallName(expression);
+                const rules =
+                    operation !== undefined
+                        ? index.callFoldByOperation.get(operation)
+                        : undefined;
+                if (rules)
+                    for (const rule of rules) {
+                        const matched = matchCallFoldRule(
+                            expression,
+                            rule,
+                            checker,
+                        );
+                        if (matched) return matched;
+                    }
+            }
+            for (const rule of index.callFoldGeneric) {
+                const matched = matchCallFoldRule(expression, rule, checker);
+                if (matched) return matched;
+            }
+            for (const rule of index.callFoldUnview) {
+                const matched = matchCallFoldRule(expression, rule, checker);
+                if (matched) return matched;
+            }
+            return undefined;
+        }
+        case "view": {
+            if (index.callFoldUnview.length === 0) return undefined;
+            const candidate = unview(expression);
+            if (candidate.kind !== "call") return undefined;
+            for (const rule of index.callFoldUnview) {
+                const matched = matchCallFoldRule(candidate, rule, checker);
+                if (matched) return matched;
+            }
+            return undefined;
+        }
+        default:
+            return undefined;
+    }
 }
 
 /**
- * A statement subscribing a handler to a character controller's trigger
- * collisions (`controller.onTriggerCollisionObservable.add(handler)`): the
- * engine operation that does (`characterControllerTriggerCollision`). A
- * subscription whose
- * remover is kept stays a call, which emission refuses.
+ * Applies the unified pinned-handle member rule table for the requested phase:
+ * `"pre-engine"` (thin-instance upload helpers before engine analysis),
+ * `"statement"` (statement-only member calls before argument hoisting, with
+ * explicit refusals for unread-result rules used in expression position), or
+ * `"expression"` (physics private members, container folds, and handle-member
+ * expression folds after event handler store folding).
  */
-function characterTriggerSubscriptions(
+export function applyPinnedHandleMemberRules(
     program: IrProgram,
     checker: ts.TypeChecker,
+    phase: PinnedHandleMemberPhase,
 ): void {
-    for (const fn of program.functions)
-        rewriteBlocks(fn.body, (statement) => {
-            const add =
-                statement.kind === "expression" ? statement.value : undefined;
-            const observable =
-                add?.kind === "call" &&
-                add.callee.kind === "method" &&
-                add.callee.name === "add" &&
-                !add.callee.optional
-                    ? unview(add.callee.receiver)
+    const index = PINNED_RULE_INDEXES[phase];
+    if (index.empty) return;
+    if (phase === "statement") {
+        for (const fn of program.functions) {
+            rewriteBlocks(fn.body, (statement) => {
+                if (statement.kind !== "expression") return undefined;
+                const folded = matchPinnedHandleMemberRule(
+                    unview(statement.value),
+                    index,
+                    checker,
+                    true,
+                );
+                return folded
+                    ? { kind: "expression", value: folded }
                     : undefined;
-            const [handler, ...others] =
-                add?.kind === "call" ? add.arguments : [];
-            if (
-                add?.kind !== "call" ||
-                observable?.kind !== "property" ||
-                observable.optional ||
-                observable.name !== "onTriggerCollisionObservable" ||
-                engineHandleKind(
-                    checker.getNonNullableType(observable.object.type),
-                ) !== "physics-character-controller" ||
-                !handler ||
-                handler.spread ||
-                others.length > 0
-            )
-                return undefined;
-            return {
-                kind: "expression",
-                value: {
-                    kind: "call",
-                    node: add.node,
-                    type: checker.getVoidType(),
-                    callee: pinnedOperationCallee(
-                        "characterControllerTriggerCollision",
-                    ),
-                    arguments: [
-                        { value: observable.object, spread: false },
-                        handler,
-                    ],
-                    optional: false,
-                },
-            };
+            });
+            if (!STATEMENT_NON_STATEMENT_RULE_INDEX.empty)
+                walkFunction(fn, (expression) => {
+                    matchPinnedHandleMemberRule(
+                        expression,
+                        STATEMENT_NON_STATEMENT_RULE_INDEX,
+                        checker,
+                        false,
+                    );
+                });
+        }
+        return;
+    }
+    if (phase === "pre-engine") {
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) =>
+                matchPinnedHandleMemberRule(expression, index, checker, false),
+            );
+        return;
+    }
+    const rewrite = rewriter((expression) => {
+        const folded = matchPinnedHandleMemberRule(
+            expression,
+            index,
+            checker,
+            false,
+        );
+        return folded ? rewrite.expression(folded) : undefined;
+    });
+    for (const fn of program.functions) {
+        fn.parameters.forEach((parameter, index) => {
+            const initializer =
+                parameter.initializer &&
+                rewrite.expression(parameter.initializer);
+            if (initializer !== parameter.initializer)
+                fn.parameters[index] = {
+                    ...parameter,
+                    ...(initializer && { initializer }),
+                };
         });
+        rewrite.block(fn.body);
+    }
 }
 
 /**
@@ -6183,7 +6867,7 @@ function settledTruthiness(
         case "local": {
             const answered = known?.(read.local);
             if (answered !== undefined) return answered;
-            const initializer = localInitializers.get(read.local);
+            const initializer = localInitializer(read.local);
             if (read.local.reassigned || seen.has(read.local) || !initializer)
                 return undefined;
             return settle(initializer, new Set([...seen, read.local]));
@@ -6257,7 +6941,7 @@ function madeEngineObject(
     if (read.kind === "local") {
         if (read.local.reassigned || seen.has(read.local)) return false;
         seen.add(read.local);
-        const initializer = localInitializers.get(read.local);
+        const initializer = localInitializer(read.local);
         return initializer !== undefined && madeEngineObject(initializer, seen);
     }
     return (
@@ -6751,7 +7435,7 @@ function partialRecords(
  * The engine's sample count from the count `createEngine` names
  * (`knownEngineSampleCount`).
  */
-export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
+function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
     return knownEngineSampleCount(
         named === undefined ? {} : { msaaSamples: named },
     );
@@ -6779,7 +7463,7 @@ function engineSampleCount(value: IrExpression): 1 | 4 | undefined {
             const [first, ...rest] = passed.map(engineSampleCount);
             return rest.every((count) => count === first) ? first : undefined;
         }
-        const initializer = localInitializers.get(read.local);
+        const initializer = localInitializer(read.local);
         const awaited = initializer && unview(initializer);
         const made =
             awaited?.kind === "await" ? unview(awaited.value) : awaited;
@@ -6800,21 +7484,6 @@ function engineSampleCount(value: IrExpression): 1 | 4 | undefined {
     } finally {
         readingLocals.delete(read.local);
     }
-}
-
-/**
- * The pinned export an engine call calls (`createSphere`): the package
- * entry's, or a subpath module's the operations table names
- * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
- */
-export function engineCallName(expression: IrExpression): string | undefined {
-    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
-        return undefined;
-    const [module, name] = expression.callee.name.split("#");
-    return module === PINNED_PACKAGE ||
-        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
-        ? name
-        : undefined;
 }
 
 /** Whether a value is the call of an engine operation returning its detach function (`EngineOperation.detach`). */
@@ -9190,68 +9859,6 @@ function isGlobalObject(expression: IrExpression): boolean {
 }
 
 /**
- * `dispatchEvent(new CustomEvent(type, init))` on the window or the
- * document: the event the call constructs is the dispatch's own, so the
- * dispatch takes its type and init (an owned payload).
- */
-function dispatchCustomEventsWhole(program: IrProgram): void {
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                expression.arguments.length !== 1 ||
-                expression.arguments[0]!.spread
-            )
-                return undefined;
-            const dispatch = DISPATCH_CUSTOM_EVENTS.get(expression.callee.name);
-            if (!dispatch) return undefined;
-            const event = unview(expression.arguments[0]!.value);
-            if (event.kind !== "new-intrinsic" || event.name !== "CustomEvent")
-                return undefined;
-            return {
-                ...expression,
-                callee: {
-                    kind: "intrinsic",
-                    name: dispatch.name,
-                    optional: false,
-                },
-                arguments: event.arguments,
-            };
-        });
-}
-
-/**
- * `form.elements.namedItem(name)` as the form's own lookup: the
- * collection, live over the form's controls, is read for that call only,
- * so the call takes the form; another read of `elements` stays.
- */
-function lookUpFormItemsOnTheForm(program: IrProgram): void {
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (
-                expression.kind !== "call" ||
-                expression.callee.kind !== "intrinsic" ||
-                expression.callee.name !== FORM_NAMED_ITEM ||
-                !expression.callee.receiver
-            )
-                return undefined;
-            const collection = unview(expression.callee.receiver);
-            if (
-                collection.kind !== "property" ||
-                collection.name !== "elements" ||
-                libraryName(collection.object.type.getNonNullableType()) !==
-                    "HTMLFormElement"
-            )
-                return undefined;
-            return {
-                ...expression,
-                callee: { ...expression.callee, receiver: collection.object },
-            };
-        });
-}
-
-/**
  * `element.on<type> = listener` on an element held by a local never
  * reassigned, the handler stored once and never read or cleared: the
  * element's one listener for `type`, as `addEventListener` adds it.
@@ -9331,49 +9938,6 @@ function foldEventHandlerStores(program: IrProgram): void {
                 ],
                 optional: false,
             };
-        });
-}
-
-/**
- * A sprite renderer's target and a texture's GPU texture as the engine
- * holds them: `setSpriteRendererTarget(renderer, null)` its target
- * cleared (`clearSpriteRendererTarget`), and `texture.texture.destroy()`
- * the texture's disposal (`destroyTexture2D`).
- */
-function foldSpriteRenderTargets(program: IrProgram): void {
-    const engineCall = (
-        expression: IrExpression,
-        name: string,
-        args: readonly IrExpression[],
-    ): IrExpression =>
-        pinnedOperationCall(expression.node, expression.type, name, args);
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (expression.kind !== "call") return undefined;
-            if (
-                engineCallName(expression) === "setSpriteRendererTarget" &&
-                expression.arguments.length === 2 &&
-                !expression.arguments.some((argument) => argument.spread) &&
-                generationValue(expression.arguments[1]!.value) === null
-            )
-                return engineCall(expression, "clearSpriteRendererTarget", [
-                    expression.arguments[0]!.value,
-                ]);
-            const callee = expression.callee;
-            const gpu =
-                (callee.kind === "intrinsic" &&
-                    callee.name === "GPUTexture.prototype.destroy" &&
-                    callee.receiver) ||
-                (callee.kind === "method" && callee.name === "destroy")
-                    ? unview(callee.receiver!)
-                    : undefined;
-            if (
-                gpu?.kind === "property" &&
-                gpu.name === "texture" &&
-                engineHandleKind(unview(gpu.object).type) === "texture"
-            )
-                return engineCall(expression, "destroyTexture2D", [gpu.object]);
-            return undefined;
         });
 }
 
@@ -9522,229 +10086,6 @@ function wrapPinnedOperationValues(
 }
 
 /**
- * The private Lite physics records a program reads past the public API:
- * `body._world` and `body._hkBody`,
- * `world._bodies.includes(body)` and its `length`,
- * `world._thin?.count(body)`, `world._thin!.instance(body, index)` and
- * `world._hknp`'s body calls, each the engine operation of its member
- * chain (`PHYSICS_PRIVATE_OPERATIONS`), `_hknp.ActivationState`'s members
- * their numbers. Any other use of a private member stays, which emission
- * refuses.
- */
-function foldPhysicsPrivateMembers(program: IrProgram): void {
-    const kind = (value: IrExpression) => engineHandleKind(unview(value).type);
-    // The world a read of its member `name` reads it of.
-    const worldOf = (
-        value: IrExpression,
-        name: string,
-    ): IrExpression | undefined => {
-        const read = unview(value);
-        return read.kind === "property" &&
-            read.name === name &&
-            kind(read.object) === "physics-world"
-            ? read.object
-            : undefined;
-    };
-    // A fold's operands may hold another: to a fixpoint.
-    let folded = true;
-    const operation = (
-        site: IrExpression,
-        name: string,
-        args: readonly IrExpression[],
-    ): IrExpression => {
-        folded = true;
-        return pinnedOperationCall(site.node, site.type, name, args);
-    };
-    const states: Readonly<Record<string, number>> =
-        PHYSICS_PRIVATE.activationStates;
-    while (folded) {
-        folded = false;
-        for (const fn of program.functions)
-            rewriteFunction(fn, (expression) => {
-                if (expression.kind === "property") {
-                    if (
-                        kind(expression.object) === "physics-body" &&
-                        (expression.name === "_world" ||
-                            expression.name === "_hkBody")
-                    )
-                        return operation(
-                            expression,
-                            `PhysicsBody.${expression.name}`,
-                            [expression.object],
-                        );
-                    const bodies = worldOf(expression.object, "_bodies");
-                    if (bodies && expression.name === "length")
-                        return operation(
-                            expression,
-                            "PhysicsWorld._bodies.length",
-                            [bodies],
-                        );
-                    const enumeration = unview(expression.object);
-                    return enumeration.kind === "property" &&
-                        enumeration.name === "ActivationState" &&
-                        worldOf(enumeration.object, "_hknp") &&
-                        Object.hasOwn(states, expression.name)
-                        ? {
-                              node: expression.node,
-                              type: expression.type,
-                              kind: "constant",
-                              value: states[expression.name],
-                          }
-                        : undefined;
-                }
-                // `world._thin?.count(body)`, the whole chain.
-                const chain =
-                    expression.kind === "optional-chain"
-                        ? unview(expression.value)
-                        : undefined;
-                const call = chain ?? expression;
-                if (
-                    call.kind !== "call" ||
-                    call.arguments.some((each) => each.spread)
-                )
-                    return undefined;
-                const args = call.arguments.map((each) => each.value);
-                const callee = call.callee;
-                // `includes` of the list, as the array's method or a member call.
-                if (
-                    !chain &&
-                    ((callee.kind === "intrinsic" &&
-                        callee.name === "Array.prototype.includes") ||
-                        (callee.kind === "method" &&
-                            !callee.optional &&
-                            callee.name === "includes")) &&
-                    callee.receiver &&
-                    args.length === 1
-                ) {
-                    const world = worldOf(callee.receiver, "_bodies");
-                    return world
-                        ? operation(
-                              expression,
-                              "PhysicsWorld._bodies.includes",
-                              [world, args[0]!],
-                          )
-                        : undefined;
-                }
-                if (callee.kind !== "method") return undefined;
-                const thin = worldOf(callee.receiver, "_thin");
-                if (thin) {
-                    if (
-                        chain &&
-                        callee.optional &&
-                        callee.receiver.kind === "property" &&
-                        callee.name === "count" &&
-                        args.length === 1
-                    )
-                        return operation(
-                            expression,
-                            "PhysicsWorld._thin?.count",
-                            [thin, ...args],
-                        );
-                    return !chain &&
-                        !callee.optional &&
-                        callee.receiver.kind === "view" &&
-                        callee.name === "instance" &&
-                        args.length === 2
-                        ? operation(
-                              expression,
-                              "PhysicsWorld._thin!.instance",
-                              [thin, ...args],
-                          )
-                        : undefined;
-                }
-                const module = worldOf(callee.receiver, "_hknp");
-                const name = `PhysicsWorld._hknp.${callee.name}`;
-                return module &&
-                    !chain &&
-                    !callee.optional &&
-                    engineOperation(name)?.required === args.length + 1
-                    ? operation(expression, name, [module, ...args])
-                    : undefined;
-            });
-    }
-}
-
-/**
- * `getContainerMeshes({ entities: [...] })` over scene nodes the program
- * holds: the walk of
- * its operation of its own. One cloned entity alone stays: emission holds
- * that container as the clone's asset (`containerLiteralEntity`).
- */
-function foldNodeContainerMeshes(program: IrProgram): void {
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            const [container] =
-                engineCallName(expression) === "getContainerMeshes" &&
-                expression.kind === "call" &&
-                expression.arguments.length === 1
-                    ? expression.arguments
-                    : [];
-            const literal =
-                container && !container.spread
-                    ? unview(container.value)
-                    : undefined;
-            const entities =
-                literal?.kind === "object" &&
-                literal.layout.fields.length === 1 &&
-                literal.layout.fields[0]!.name === "entities"
-                    ? literal.fields[0]
-                    : undefined;
-            const list = entities && unview(entities);
-            if (
-                expression.kind !== "call" ||
-                list?.kind !== "array" ||
-                (list.elements.length === 1 &&
-                    engineCallName(unview(list.elements[0]!.value)) ===
-                        "cloneTransformNode")
-            )
-                return undefined;
-            return {
-                ...expression,
-                callee: pinnedOperationCallee(
-                    "getContainerMeshes({ entities })",
-                ),
-                arguments: [{ value: entities!, spread: false }],
-            };
-        });
-}
-
-/**
- * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`:
- * the receiver texture's native value is the generator, which the shader
- * binds at the sampler's slot (`setShaderTexture(getCsmReceiverTexture)`),
- * as `csmReceiverTexture` sets it. Another use of a
- * receiver texture stays, which the engine reach refuses.
- */
-function foldCsmReceiverTextures(program: IrProgram): void {
-    for (const fn of program.functions)
-        rewriteFunction(fn, (expression) => {
-            if (
-                engineCallName(expression) !== "setShaderTexture" ||
-                expression.kind !== "call" ||
-                expression.arguments.length !== 3 ||
-                expression.arguments.some((each) => each.spread)
-            )
-                return undefined;
-            const [material, name, texture] = expression.arguments;
-            const receiver = unview(texture!.value);
-            const [generator] =
-                engineCallName(receiver) === "getCsmReceiverTexture" &&
-                receiver.kind === "call" &&
-                receiver.arguments.length === 1
-                    ? receiver.arguments
-                    : [];
-            if (!generator || generator.spread) return undefined;
-            return {
-                ...expression,
-                callee: pinnedOperationCallee(
-                    "setShaderTexture(getCsmReceiverTexture)",
-                ),
-                arguments: [material!, name!, generator],
-            };
-        });
-}
-
-/**
  * `Object.defineProperty(globalThis, key, descriptor)`, the global object
  * read by one of its names: a definition on the global object
  * (`GLOBAL_DEFINE_PROPERTY`) of the key and the descriptor, the global
@@ -9820,7 +10161,7 @@ function foldUnwrittenGlobalExpandos(program: IrProgram): boolean {
     const memberReads = new Map<IrLocal, number>();
     for (const fn of program.functions)
         for (const local of fn.locals) {
-            const initializer = localInitializers.get(local);
+            const initializer = localInitializer(local);
             if (initializer && isGlobalObject(initializer))
                 memberReads.set(local, 0);
         }
@@ -9881,7 +10222,7 @@ function foldUnwrittenGlobalExpandos(program: IrProgram): boolean {
         });
     if (handedOn) return false;
     const declarations = new Set(
-        [...aliases].map((local) => localInitializers.get(local)!),
+        [...aliases].map((local) => localInitializer(local)!),
     );
     let folded = false;
     for (const fn of program.functions)
@@ -10049,7 +10390,7 @@ function isCanvasDataset(
     const dataset = unview(expression);
     // Through a local never reassigned that holds it (`const data = canvas.dataset`).
     if (dataset.kind === "local") {
-        const initializer = localInitializers.get(dataset.local);
+        const initializer = localInitializer(dataset.local);
         return (
             initializer !== undefined && isCanvasDataset(initializer, canvases)
         );
@@ -10227,7 +10568,7 @@ export function callbackFunction(
     }
     const initializer =
         value.kind === "local"
-            ? (literalBound(value.local) ?? localInitializers.get(value.local))
+            ? (literalBound(value.local) ?? localInitializer(value.local))
             : undefined;
     // A local declared with a closure, or with a helper's call making one.
     const closure = initializer && unview(initializer);
@@ -10272,14 +10613,14 @@ export function callbackFunctions(
         }
         return functions;
     }
-    const initializer = localInitializers.get(value.local);
+    const initializer = localInitializer(value.local);
     const lane = initializer && unview(initializer);
     const index =
         lane?.kind === "element" ? generationValue(lane.index) : undefined;
     let element = lane?.kind === "element" ? unview(lane.object) : value;
     // Through the aliases a destructuring binds (`const tmp = item`).
     while (element.kind === "local" && !loopIterables.has(element.local)) {
-        const alias = localInitializers.get(element.local);
+        const alias = localInitializer(element.local);
         const aliased = alias && unview(alias);
         if (aliased?.kind !== "local") break;
         element = aliased;
@@ -10514,11 +10855,6 @@ export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
     });
     for (const block of blocks) visit.block(block);
     return stored;
-}
-
-/** `expression` through its views. */
-export function unview(expression: IrExpression): IrExpression {
-    return expression.kind === "view" ? unview(expression.value) : expression;
 }
 
 /** Every local some expression of the program reads. */

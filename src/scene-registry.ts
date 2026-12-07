@@ -166,6 +166,14 @@ export function sceneReferencePage(scene: SceneDefinition): {
     };
 }
 
+/** Whether a scene enables draw-id or triangle-cluster attribution diagnostics. */
+export function sceneIdDiagnostics(scene: SceneDefinition): boolean {
+    return Boolean(
+        scene.parity?.attribution?.drawIds ||
+        scene.parity?.attribution?.triangleClusters,
+    );
+}
+
 /**
  * Registry generation options: what a scene's build compiles with, its
  * host page with the runtime Window's live startup included, its assets on
@@ -175,7 +183,15 @@ export function sceneReferencePage(scene: SceneDefinition): {
 export function registrySceneCompileOptions(
     scene: SceneDefinition,
 ): CompileOptions {
-    const page = scene.page && readHostPage(scene.page);
+    const page =
+        scene.page &&
+        readHostPage({
+            ...scene.page,
+            ...(scene.page.publicDir === undefined &&
+            scene.publicDir !== undefined
+                ? { publicDir: scene.publicDir }
+                : {}),
+        });
     if (page && page.entry !== resolve(scene.source))
         throw new Error(
             `Scene '${scene.id}' page '${scene.page?.path}' loads '${page.entry}', not its source.`,

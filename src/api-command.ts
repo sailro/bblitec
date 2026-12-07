@@ -4,6 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { createCompilerProgram } from "./compiler/program.js";
 import { repositoryRelativePath } from "./upstream-source.js";
 import {
+    hasHelpFlag,
     isMainModule,
     parseFlags,
     usageFromSpec,
@@ -40,6 +41,21 @@ const commands: Readonly<Record<string, FlagSpec>> = {
         value: ["--filter", "--output"],
     },
 };
+
+function apiCommandUsage(name: string, spec: FlagSpec): string {
+    return [name, usageFromSpec(spec)].filter((part) => part !== "").join(" ");
+}
+
+function apiUsage(topic?: string): string {
+    if (topic !== undefined) {
+        const spec = commands[topic];
+        if (!spec) throw new Error(`Unknown API command: ${topic}`);
+        return `npm run api -- ${apiCommandUsage(topic, spec)}`;
+    }
+    return `npm run api -- ${Object.entries(commands)
+        .map(([name, spec]) => apiCommandUsage(name, spec))
+        .join(" | ")}`;
+}
 
 function typescriptFiles(directory: string): string[] {
     return listFiles(directory).filter(
@@ -107,20 +123,20 @@ function referencedFunctionOwners(
 async function apiCommand(args: readonly string[]): Promise<void> {
     const root = compilerRepositoryRoot();
     const [command = "help", ...rest] = args;
-    if (command === "help") {
-        console.log(
-            `npm run api -- ${Object.entries(commands)
-                .map(([name, spec]) =>
-                    [name, usageFromSpec(spec)]
-                        .filter((part) => part !== "")
-                        .join(" "),
-                )
-                .join(" | ")}`,
-        );
+    if (command === "help" || command === "--help" || command === "-h") {
+        const topic =
+            command === "help" && rest[0] !== "--help" && rest[0] !== "-h"
+                ? rest[0]
+                : undefined;
+        console.log(apiUsage(topic));
         return;
     }
     const spec = commands[command];
     if (!spec) throw new Error(`Unknown API command: ${command}`);
+    if (hasHelpFlag(rest, spec)) {
+        console.log(apiUsage(command));
+        return;
+    }
     const flags = parseFlags(rest, spec, `api ${command}`);
     const surface = loadApiSurface();
     const { snapshot } = surface;

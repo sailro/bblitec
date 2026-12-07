@@ -23,6 +23,7 @@ test("standalone renderers synchronize live contexts, batch uploads and capture 
     const directory = resolve("artifacts/test-standalone-capture");
     mkdirSync(directory, { recursive: true });
     const shared = sharedGpuSource();
+    const sharedSprite = readFileSync("native/src/pal_gpu_sprite.hpp", "utf8");
     writeFileSync(
         join(directory, "capture-options.hpp"),
         [
@@ -40,6 +41,30 @@ test("standalone renderers synchronize live contexts, batch uploads and capture 
                 (signature) =>
                     "template <typename SpritePassList>\n" +
                     cppFunction(shared, signature),
+            ),
+            "void begin_sprite_renderer_update(Engine&, SpriteRendererHandle, double);",
+            ...(
+                [
+                    [
+                        "template <class Resize, class HasTexture, class ReleaseTexture, class CreateTexture>",
+                        "inline void sync_standalone_sprite_render_textures(",
+                    ],
+                    [
+                        "template <class Passes, class ReleasePass, class CreatePass>",
+                        "inline void sync_standalone_sprite_renderer_passes(",
+                    ],
+                    [
+                        "template <class Passes, class SyncAndUpload>",
+                        "inline void synchronize_standalone_sprite_passes(",
+                    ],
+                    [
+                        "template <class Passes, class RecordRun>",
+                        "inline void for_each_standalone_sprite_target_run(",
+                    ],
+                ] as const
+            ).map(
+                ([header, signature]) =>
+                    `${header}\n${cppFunction(sharedSprite, signature)}`,
             ),
         ].join("\n"),
     );
@@ -86,12 +111,19 @@ test("standalone renderers synchronize live contexts, batch uploads and capture 
             ),
         ].join("\n"),
     );
+    const dawnShared = readFileSync("native/src/pal_dawn_shared.hpp", "utf8");
     writeFileSync(
         join(directory, "dawn-acquire.hpp"),
-        cppFunction(
-            readFileSync("native/src/pal_dawn_shared.hpp", "utf8"),
-            "inline bool acquire_dawn_surface_texture",
-        ),
+        cppFunction(dawnShared, "inline bool acquire_dawn_surface_texture"),
+    );
+    const presentStart = dawnShared.indexOf(
+        "template <class Presentation, class Offscreen, class AfterSubmit>",
+    );
+    const presentEnd = dawnShared.lastIndexOf("} // namespace bbl::pal");
+    assert.ok(presentStart >= 0 && presentEnd > presentStart);
+    writeFileSync(
+        join(directory, "dawn-present.hpp"),
+        dawnShared.slice(presentStart, presentEnd),
     );
     // The window arms of the presentation every standalone renderer shares.
     const presentation = (

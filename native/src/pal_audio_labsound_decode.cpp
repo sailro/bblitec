@@ -1,0 +1,337 @@
+/**
+ * AudioBuffer allocation, container decoding, and AudioBufferSourceNode
+ * properties for the LabSound audio PAL.
+ */
+
+#include <bblite/features/has_audio_buffer_source.hpp>
+#include <bblite/features/has_audio_decode_file.hpp>
+#include "pal_audio_labsound_internal.hpp"
+#include "pal_runtime_trace.hpp"
+
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+#include "LabSound/core/SampledAudioNode.h"
+#endif
+#if BBLITE_HAS_AUDIO_DECODE_FILE
+#include "pal_audio_decode.hpp"
+#endif
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+namespace bbl::pal {
+
+namespace {
+
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+using audio_handles::context_of;
+using audio_handles::pack;
+
+AudioNodeRecord& require_buffer_source(AudioNodeHandle source) {
+    ContextRecord& record = require_context(context_of(source.value));
+    if (!std::dynamic_pointer_cast<lab::SampledAudioNode>(require_node(record, source)))
+        throw std::runtime_error("Audio node is not a buffer source.");
+    return *source.ownership;
+}
+#else
+[[noreturn]] void buffer_sources_absent() {
+    throw std::runtime_error("Audio buffer source support was not compiled.");
+}
+#endif
+
+} // namespace
+
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+std::shared_ptr<AudioBufferRecord> require_buffer(AudioBufferHandle buffer) {
+    // Buffer data outlives its creating context. Validate its owned record,
+    // which retains the packed identity even after the context registry dies.
+    if (!buffer.value || !buffer.ownership || buffer.ownership->handle != buffer.value) {
+        throw std::runtime_error("Invalid audio buffer handle.");
+    }
+    return buffer.ownership;
+}
+
+AudioBufferHandle allocate_audio_buffer(AudioContextHandle context, std::uint32_t channels,
+                                        std::uint32_t frames, double sample_rate) {
+    if (channels == 0 || frames == 0 || !(sample_rate > 0.0)) {
+        throw std::runtime_error("Invalid AudioBuffer dimensions or sample rate.");
+    }
+    ContextRecord& context_record = require_context(context.value);
+    auto buffer = std::make_shared<AudioBufferRecord>(channels, frames);
+    buffer->channels.reserve(channels);
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        buffer->channels.emplace_back(frames, 0.0f);
+    }
+    buffer->bus.setSampleRate(static_cast<float>(sample_rate));
+    for (std::uint32_t channel = 0; channel < channels; ++channel) {
+        buffer->bus.setChannelMemory(static_cast<int>(channel), buffer->channels[channel].data(),
+                                     static_cast<int>(frames));
+    }
+    auto entry = context_record.buffers.insert(std::move(buffer));
+    entry.ownership->handle = pack(context.value, entry.index);
+    return AudioBufferHandle{entry.ownership->handle, std::move(entry.ownership)};
+}
+#endif
+
+AudioBufferHandle audio_create_buffer(AudioContextHandle context, std::uint32_t channels,
+                                      std::uint32_t frames, double sample_rate) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    const AudioBufferHandle handle = allocate_audio_buffer(context, channels, frames, sample_rate);
+    if (runtime_trace_enabled()) {
+        std::fprintf(stderr, "[bblite trace] audio buffer=%u channels=%u frames=%u rate=%.0f\n",
+                     handle.value, channels, frames, sample_rate);
+    }
+    return handle;
+#else
+    (void)context;
+    (void)channels;
+    (void)frames;
+    (void)sample_rate;
+    buffer_sources_absent();
+#endif
+}
+
+std::shared_ptr<const DecodedAudio>
+audio_decode_samples([[maybe_unused]] const std::vector<std::uint8_t>& bytes,
+                     [[maybe_unused]] double sample_rate) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+    try {
+        const auto extension = audio_container_extension(bytes);
+        if (extension.empty())
+            return nullptr;
+        const auto source = decode_audio_bus(bytes, extension);
+        auto decoded = std::make_shared<DecodedAudio>();
+        if (source)
+            decoded->bus = lab::AudioBus::createBySampleRateConverting(
+                source.get(), false, static_cast<float>(sample_rate));
+        if (!decoded->bus || decoded->bus->numberOfChannels() <= 0 || decoded->bus->length() <= 0)
+            return nullptr;
+        return decoded;
+    } catch (...) {
+        return nullptr;
+    }
+#else
+    return nullptr;
+#endif
+}
+
+AudioBufferHandle
+audio_buffer_from_decoded([[maybe_unused]] AudioContextHandle context,
+                          [[maybe_unused]] const std::shared_ptr<const DecodedAudio>& decoded) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE && BBLITE_HAS_AUDIO_DECODE_FILE
+    if (!decoded)
+        return {};
+    try {
+        const lab::AudioBus& bus = *decoded->bus;
+        const auto channel_count = static_cast<std::uint32_t>(bus.numberOfChannels());
+        const auto frame_count = static_cast<std::uint32_t>(bus.length());
+        const AudioBufferHandle handle = allocate_audio_buffer(
+            context, channel_count, frame_count, require_context(context.value).sample_rate);
+        auto buffer = require_buffer(handle);
+        for (std::uint32_t channel = 0; channel < channel_count; ++channel) {
+            const float* samples = bus.channel(static_cast<int>(channel))->data();
+            std::copy_n(samples, frame_count, buffer->channels[channel].begin());
+        }
+        return handle;
+    } catch (...) {
+        // Decode failure uses the optional-buffer sentinel.
+        return {};
+    }
+#else
+    return {};
+#endif
+}
+
+AudioBufferHandle audio_decode_buffer(AudioContextHandle context,
+                                      const bbl::js::ArrayBuffer& encoded) {
+    try {
+        const std::vector<std::uint8_t> bytes(encoded.data(),
+                                              encoded.data() + encoded.byte_length());
+        return audio_buffer_from_decoded(
+            context, audio_decode_samples(bytes, require_context(context.value).sample_rate));
+    } catch (...) {
+        // Decode failure uses the optional-buffer sentinel.
+        return {};
+    }
+}
+
+bbl::js::F32Array audio_buffer_channel(AudioBufferHandle buffer, std::uint32_t channel) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    auto record = require_buffer(buffer);
+    if (channel >= record->channels.size()) {
+        throw std::runtime_error("AudioBuffer channel index is out of range.");
+    }
+    return record->channels[channel];
+#else
+    (void)buffer;
+    (void)channel;
+    buffer_sources_absent();
+#endif
+}
+
+AudioNodeHandle audio_create_buffer_source(AudioContextHandle context) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    return create_node<lab::SampledAudioNode>(context);
+#else
+    (void)context;
+    buffer_sources_absent();
+#endif
+}
+
+AudioNodeHandle audio_create_buffer_source(AudioContextHandle context,
+                                           const AudioBufferSourceInit& options) {
+    auto source = audio_create_buffer_source(context);
+    if (options.buffer)
+        audio_set_buffer(source, *options.buffer);
+    return source;
+}
+
+double audio_buffer_property(AudioBufferHandle buffer, AudioBufferProperty property) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    const auto record = require_buffer(buffer);
+    switch (property) {
+    case AudioBufferProperty::Duration:
+        return static_cast<double>(record->bus.length()) / record->bus.sampleRate();
+    case AudioBufferProperty::Length:
+        return static_cast<double>(record->bus.length());
+    case AudioBufferProperty::SampleRate:
+        return record->bus.sampleRate();
+    case AudioBufferProperty::NumberOfChannels:
+        return static_cast<double>(record->channels.size());
+    }
+    throw std::logic_error("Unknown AudioBuffer property.");
+#else
+    (void)buffer;
+    (void)property;
+    buffer_sources_absent();
+#endif
+}
+
+void audio_buffer_copy(AudioBufferHandle buffer, bbl::js::F32Array samples, std::uint32_t channel,
+                       std::uint32_t offset, AudioBufferCopy direction) {
+    auto channel_data = audio_buffer_channel(buffer, channel);
+    if (offset >= channel_data.size())
+        return;
+    const auto count = std::min(samples.size(), channel_data.size() - offset);
+    // A source view can overlap its destination. Snapshot only the copied
+    // samples and use typed-array loads/stores for ArrayBuffer-backed views.
+    auto source = direction == AudioBufferCopy::ToChannel
+                      ? samples.copy_range(0, count)
+                      : channel_data.copy_range(offset, offset + count);
+    auto destination = direction == AudioBufferCopy::ToChannel ? channel_data : samples;
+    const auto start = direction == AudioBufferCopy::ToChannel ? offset : 0u;
+    for (std::size_t index = 0; index < count; ++index)
+        destination.store(start + index, source.load(index));
+}
+
+bbl::js::Nullable<AudioBufferHandle> audio_source_buffer(AudioNodeHandle source) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    const auto& buffer = require_buffer_source(source).buffer;
+    if (!buffer.value)
+        return std::nullopt;
+    return buffer;
+#else
+    (void)source;
+    buffer_sources_absent();
+#endif
+}
+
+void audio_set_buffer(AudioNodeHandle source, AudioBufferHandle buffer) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    auto& context = require_context(context_of(source.value));
+    lab::ContextRenderLock render(context.context.get(), "bblite audio buffer assignment");
+    const auto sampled =
+        std::static_pointer_cast<lab::SampledAudioNode>(require_buffer_source(source).node);
+    const auto& buffer_record = require_buffer(buffer);
+    // Alias the bus to the buffer owner: LabSound can keep playing after JS
+    // releases its AudioBuffer handle, without dangling channel memory.
+    sampled->setBus(std::shared_ptr<lab::AudioBus>(buffer_record, &buffer_record->bus));
+    // Configure channels before the first pull can select an in-place bus.
+    // LabSound applies its queued buffer inside process(), after that selection.
+    sampled->output(0)->setNumberOfChannels(render, buffer_record->bus.numberOfChannels());
+    sampled->output(0)->updateRenderingState(render);
+    source.ownership->buffer = buffer;
+    if (runtime_trace_enabled()) {
+        float peak = 0.0f;
+        for (const auto& channel : buffer_record->channels) {
+            for (const float sample : channel) {
+                peak = std::max(peak, std::fabs(sample));
+            }
+        }
+        std::fprintf(stderr, "[bblite trace] audio source=%u set-buffer=%u peak=%.6f\n",
+                     source.value, buffer.value, peak);
+    }
+#else
+    (void)source;
+    (void)buffer;
+    buffer_sources_absent();
+#endif
+}
+
+bool audio_loop(AudioNodeHandle source) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    return require_buffer_source(source).source_loop;
+#else
+    (void)source;
+    buffer_sources_absent();
+#endif
+}
+
+double audio_loop_start(AudioNodeHandle source) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    return require_buffer_source(source).source_loop_start;
+#else
+    (void)source;
+    buffer_sources_absent();
+#endif
+}
+
+double audio_loop_end(AudioNodeHandle source) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    return require_buffer_source(source).source_loop_end;
+#else
+    (void)source;
+    buffer_sources_absent();
+#endif
+}
+
+void audio_set_loop_start(AudioNodeHandle source, double seconds) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    if (!std::isfinite(seconds))
+        throw js::NamedError("TypeError", "loopStart must be a finite number.");
+    require_buffer_source(source).source_loop_start = seconds;
+#else
+    (void)source;
+    (void)seconds;
+    buffer_sources_absent();
+#endif
+}
+
+void audio_set_loop_end(AudioNodeHandle source, double seconds) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    if (!std::isfinite(seconds))
+        throw js::NamedError("TypeError", "loopEnd must be a finite number.");
+    require_buffer_source(source).source_loop_end = seconds;
+#else
+    (void)source;
+    (void)seconds;
+    buffer_sources_absent();
+#endif
+}
+
+void audio_set_loop(AudioNodeHandle source, bool enabled) {
+#if BBLITE_HAS_AUDIO_BUFFER_SOURCE
+    require_buffer_source(source).source_loop = enabled;
+#else
+    (void)source;
+    (void)enabled;
+    buffer_sources_absent();
+#endif
+}
+
+} // namespace bbl::pal

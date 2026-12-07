@@ -35,7 +35,6 @@ function specialization(
         animationPointer: false,
         animationPointerMaterials: false,
         assetTransmission: false,
-        textureTransform: false,
         gpuInstancing: false,
         eightInfluenceSkinning: false,
         gaussianSplats: false,
@@ -91,7 +90,6 @@ function emitOptions(
         transmission: false,
         selectedMaterialVariant: "",
         standardLightLists: false,
-        textureTransform: false,
         imageBasedLighting: false,
         gpuInstancing: false,
         gpuInstanceColors: false,
@@ -296,7 +294,6 @@ function everythingOnInputs(): FeatureActivationInputs {
             animationPointer: true,
             animationPointerMaterials: true,
             assetTransmission: true,
-            textureTransform: true,
             gpuInstancing: true,
             eightInfluenceSkinning: true,
         }),
@@ -327,7 +324,6 @@ function everythingOnInputs(): FeatureActivationInputs {
 
             transmission: true,
             standardLightLists: true,
-            textureTransform: true,
             imageBasedLighting: true,
             gpuInstancing: true,
             // Derived the way cli.ts derives it: the feature list above
@@ -1221,4 +1217,103 @@ test("every claimed reader of a runtime feature reads it", () => {
         [],
         "name the reader that tests each feature, or label it inventory",
     );
+});
+
+test("scene-arms:tone-mapping accepts combined scene environment:ibl and asset EXT_lights_image_based", () => {
+    // Scene code already reached `environment:ibl`, so asset-feature-join
+    // does not record `"environment:ibl"` in `assetJoinedFeatures`, while
+    // `emit.imageBasedLighting` is true from the asset's EXT_lights_image_based
+    // and compose-pipeline includes tone mapping `[true]`.
+    const rows = featureActivationRows({
+        features: [
+            "core",
+            "backend:sdl",
+            "renderer:scene",
+            "environment:ibl",
+            "loader:gltf",
+        ],
+        assetJoinedFeatures: new Map(),
+        specialization: specialization(),
+        activation: activationPlan(),
+        emit: emitOptions({
+            imageBasedLighting: true,
+            pinnedVariants: variants(1, { fragmentKey: "ibl" }),
+        }),
+        imageCodecs: [],
+        gltfAssetNames: ["ibl.glb"],
+        composition: {
+            lightKinds: [],
+            toneMappingStates: [true],
+            mutableToneMappingEnabled: false,
+        },
+    });
+    const toneMapping = rows.find(
+        (row) => row.name === "scene-arms:tone-mapping",
+    );
+    assert.ok(toneMapping);
+    assert.equal(toneMapping.active, true);
+    assert.match(toneMapping.activatedBy, /EXT_lights_image_based/);
+});
+
+test("checked emit-option rows refuse drift against specialization and asset lights", () => {
+    const base = (): FeatureActivationInputs => ({
+        features: ["core", "backend:sdl", "renderer:scene", "loader:gltf"],
+        assetJoinedFeatures: new Map(),
+        specialization: specialization(),
+        activation: activationPlan(),
+        emit: emitOptions(),
+        imageCodecs: [],
+        gltfAssetNames: ["scene.glb"],
+        composition: {
+            lightKinds: [],
+            toneMappingStates: [false],
+            mutableToneMappingEnabled: false,
+        },
+    });
+    for (const [label, mutate] of [
+        [
+            "nonTrianglePrimitives",
+            (inputs: FeatureActivationInputs) => {
+                inputs.emit.nonTrianglePrimitives = true;
+            },
+        ],
+        [
+            "animationPointer",
+            (inputs: FeatureActivationInputs) => {
+                inputs.emit.animationPointer = true;
+            },
+        ],
+        [
+            "gltfInteractivity",
+            (inputs: FeatureActivationInputs) => {
+                inputs.emit.gltfInteractivity = true;
+            },
+        ],
+        [
+            "animationPointerMaterials",
+            (inputs: FeatureActivationInputs) => {
+                inputs.specialization.animationPointerMaterials = true;
+                inputs.emit.animationPointerMaterials = true;
+            },
+        ],
+        [
+            "gaussianSplats",
+            (inputs: FeatureActivationInputs) => {
+                inputs.emit.gaussianSplats = true;
+            },
+        ],
+        [
+            "punctualLights",
+            (inputs: FeatureActivationInputs) => {
+                inputs.emit.punctualLights = true;
+            },
+        ],
+    ] as const) {
+        const inputs = base();
+        mutate(inputs);
+        assert.throws(
+            () => featureActivationRows(inputs),
+            new RegExp(`feature-activation: row '${label}'`),
+        );
+    }
 });

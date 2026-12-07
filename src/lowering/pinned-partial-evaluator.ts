@@ -22,11 +22,12 @@
 import ts from "typescript";
 import { moduleScopeVariable } from "../pinned-program.js";
 import type { LoweringContext } from "./context.js";
+import { foldNumericUnary } from "./pinned-operators.js";
 import {
-    foldNumericBinary,
-    foldNumericComparison,
-    foldNumericUnary,
-} from "./pinned-operators.js";
+    classifyEqualityOperator,
+    foldConstantBinary,
+    jsTypeofValue,
+} from "./pinned-constant-eval.js";
 import { bindingElementKey, variableKind } from "../compiler/syntax.js";
 
 /** A lexical environment: bindings by name, resolved through the parents. */
@@ -230,11 +231,6 @@ export interface ValueModel<V, B> {
     };
 }
 
-/** JavaScript's `typeof` of a value generation holds. */
-function jsTypeof(raw: unknown): string {
-    return raw === null ? "object" : typeof raw;
-}
-
 export class PartialEvaluator<V, B> {
     /** The pinned functions called by name from outside a body, resolved once each. */
     private readonly pinnedFunctions = new Map<string, FunctionCallable<V>>();
@@ -290,7 +286,7 @@ export class PartialEvaluator<V, B> {
         const classified = this.model.classify(value);
         switch (classified.k) {
             case "value":
-                return jsTypeof(classified.raw);
+                return jsTypeofValue(classified.raw);
             case "residual":
                 return classified.typeofName;
             default:
@@ -702,51 +698,29 @@ export class PartialEvaluator<V, B> {
         }
         const left = this.expression(node.left, frame);
         const right = this.expression(node.right, frame);
-        const equality =
-            kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-            kind === ts.SyntaxKind.EqualsEqualsToken
-                ? true
-                : kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-                    kind === ts.SyntaxKind.ExclamationEqualsToken
-                  ? false
-                  : undefined;
+        const equality = classifyEqualityOperator(kind);
         if (equality !== undefined) {
             const l = this.model.classify(left);
             const r = this.model.classify(right);
             if (l.k !== "residual" && r.k !== "residual") {
-                const loose =
-                    kind === ts.SyntaxKind.EqualsEqualsToken ||
-                    kind === ts.SyntaxKind.ExclamationEqualsToken;
                 // The one loose comparison a pinned body makes is `!= null`,
                 // under which both nullish values agree.
                 const equal =
-                    loose && (this.isNullish(left) || this.isNullish(right))
+                    equality.loose &&
+                    (this.isNullish(left) || this.isNullish(right))
                         ? this.isNullish(left) && this.isNullish(right)
                         : this.strictEquals(left, right, node);
-                return this.model.raw(equal === equality);
+                return this.model.raw(equal === equality.equal);
             }
             return (
-                this.model.equality?.(left, right, equality, node) ??
+                this.model.equality?.(left, right, equality.equal, node) ??
                 this.fail(node, "equality over a run-time value")
             );
         }
         const l = this.model.classify(left);
         const r = this.model.classify(right);
         if (l.k === "value" && r.k === "value") {
-            const a = l.raw;
-            const b = r.raw;
-            if (
-                kind === ts.SyntaxKind.PlusToken &&
-                (typeof a === "string" || typeof b === "string")
-            ) {
-                return this.model.raw(String(a) + String(b));
-            }
-            if (typeof a !== "number" || typeof b !== "number") {
-                this.fail(node, "operator over non-numbers");
-            }
-            const folded =
-                foldNumericBinary(kind, a, b) ??
-                foldNumericComparison(kind, a, b);
+            const folded = foldConstantBinary(kind, l.raw, r.raw);
             return folded === undefined
                 ? this.fail(node, "operator")
                 : this.model.raw(folded);

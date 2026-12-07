@@ -32,7 +32,7 @@ Both backends consume the same generated plans, layouts and uniform writers.
 | `pal_gpu_frame.*`, `pal_gpu_images.*` | Scene-invariant run options, clocks, capture gates, texel packing, readback |
 | `pal_gpu_*.hpp` + `pal_gpu_shared.cpp` | Scene-shaped shared concerns, compiled once per build |
 | `pal_<backend>.cpp`, `pal_<backend>_scene.hpp` | Scene driver and state, `<backend>` = `sdl_gpu` or `dawn` |
-| `pal_<backend>_scene_<family>.cpp` | meshes, variants, shadows, textures, targets, post_process, picking; built as one unit via `pal_<backend>_scene_all.cpp` |
+| `pal_<backend>_scene_<family>.cpp` | Core units (`meshes`, `variants`, `textures`, `targets`) and feature-gated optional units (`shadows`, `post_process`, `ssao`, `picking`), selected in `native/backend-sources.cmake` |
 | `pal_scene_synchronize.hpp` | Scene frame synchronization order, instantiated per backend |
 | `pal_pass_camera.hpp` | Pass camera and clear colour (`cfg.cam ?? scene.camera`); camera-less passes keep the last scene block |
 | `pal_window.hpp` | OS window; survives renderer rebuilds |

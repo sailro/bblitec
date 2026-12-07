@@ -65,6 +65,8 @@ public:
             state->capture_remaining = engine.offscreen_run->capture_frame_count();
             context = std::make_shared<OffscreenContinuation>(engine.offscreen_run);
         }
+        template <typename... Rest>
+        explicit promise_type(Engine& engine, const Rest&...) : promise_type(engine) {}
         FrameDriver get_return_object() {
             state->continuation = state->loop->own_continuation(
                 std::coroutine_handle<promise_type>::from_promise(*this), context);

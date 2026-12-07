@@ -314,10 +314,11 @@ export function pinnedPbrVertexOutputs(
 }
 
 /**
- * Project the pinned material computations onto the specialized PAL stage.
- * Only transport is native: the mesh world as its own uniform, uniform bone
- * columns, two-target attributes, and the shared varying locations. The builders own every sum,
- * normalization, cross product, matrix application and storage-morph index.
+ * Project the pinned material computations onto the specialized diagnostic PAL stage.
+ * Only transport is native: the mesh world as its own uniform, storage bone
+ * matrices (unbounded), storage morph deltas/weights, and the shared varying
+ * locations. The builders own every sum, normalization, cross product, matrix
+ * application and storage-morph index.
  */
 export function pinnedMaterialVertex(
     context: LoweringContext,
@@ -328,7 +329,8 @@ export function pinnedMaterialVertex(
     },
 ): { body: string; helpers: string; morphStructs: string; provenance: string } {
     const builders = new PinnedShaderBuilders(context);
-    const pinnedTemplate = pinnedPbrVertexOutputs(context, options.deformation);
+    const hasMorph = options.deformation && options.morphStorage;
+    const pinnedTemplate = pinnedPbrVertexOutputs(context, hasMorph);
     const { declaration, outputs } = pinnedTemplate;
     const requireShape: RequireShape = (condition, what) => {
         if (!condition)
@@ -350,7 +352,7 @@ export function pinnedMaterialVertex(
             context.functionDeclaration(module, factory).declaration,
             factory,
         );
-    const morph = options.deformation
+    const morph = hasMorph
         ? parseWgslStatements(
               fragmentText(
                   morphModule,
@@ -495,36 +497,36 @@ export function pinnedMaterialVertex(
         );
     }
     if (options.deformation) {
-        requireShape(morph && projectedMorph, "morph projection");
-        const structs = fragmentText(
-            morphModule,
-            "createMorphFragment",
-            [],
-            "_vertexHelperFunctions",
-        );
-        const declarations = parseWgslStructDeclarations(structs);
-        requireShape(
-            JSON.stringify(declarations) ===
-                JSON.stringify([
-                    {
-                        name: "morphUniforms",
-                        members: [
-                            { name: "count", type: "u32" },
-                            { name: "vertexCount", type: "u32" },
-                            { name: "_p0", type: "u32" },
-                            { name: "_p1", type: "u32" },
-                            { name: "weights", type: "array<f32>" },
-                        ],
-                    },
-                    {
-                        name: "morphDeltasUniforms",
-                        members: [{ name: "d", type: "array<f32>" }],
-                    },
-                ]),
-            "morph storage ABI",
-        );
         const deformation: ShaderStatement[] = [];
-        if (options.morphStorage) {
+        if (hasMorph) {
+            requireShape(morph && projectedMorph, "morph projection");
+            const structs = fragmentText(
+                morphModule,
+                "createMorphFragment",
+                [],
+                "_vertexHelperFunctions",
+            );
+            const declarations = parseWgslStructDeclarations(structs);
+            requireShape(
+                JSON.stringify(declarations) ===
+                    JSON.stringify([
+                        {
+                            name: "morphUniforms",
+                            members: [
+                                { name: "count", type: "u32" },
+                                { name: "vertexCount", type: "u32" },
+                                { name: "_p0", type: "u32" },
+                                { name: "_p1", type: "u32" },
+                                { name: "weights", type: "array<f32>" },
+                            ],
+                        },
+                        {
+                            name: "morphDeltasUniforms",
+                            members: [{ name: "d", type: "array<f32>" }],
+                        },
+                    ]),
+                "morph storage ABI",
+            );
             morphStructs = structs;
             const bindings = new Map([
                 ["position", path("worldPosition")],
@@ -538,10 +540,8 @@ export function pinnedMaterialVertex(
                 assign("worldPosition", path(projectedMorph.position)),
                 assign("worldNormal", path(projectedMorph.normal)),
             );
-        } else {
-            deformation.push(...attributeMorph(projectedMorph));
         }
-        // The pin's skinning body, its closing
+        // The pin's eight-influence skinning body, its closing
         // `finalWorld=mesh.world*influence` included: the palette and the
         // world multiply before any vertex does. Its world is the one the
         // instance arm chose, which is `mesh.world` itself for a draw
@@ -550,7 +550,7 @@ export function pinnedMaterialVertex(
             builders.evaluate(
                 skeletonModule,
                 "makeSkinningCode",
-                new Map([["has8Bones", false]]),
+                new Map([["has8Bones", true]]),
             ),
         );
         const last = skin.at(-1);
@@ -565,6 +565,8 @@ export function pinnedMaterialVertex(
         const skinInputs = new Map([
             ["joints", path("input", "joints")],
             ["weights", path("input", "weights")],
+            ["joints1", path("input", "joints1")],
+            ["weights1", path("input", "weights1")],
             ["mesh.world", path("finalWorld")],
         ]);
         deformation.push(
@@ -572,13 +574,15 @@ export function pinnedMaterialVertex(
                 if (
                     expression.kind === "index" &&
                     (isPath(expression.expression, "input", "joints") ||
-                        isPath(expression.expression, "input", "weights"))
+                        isPath(expression.expression, "input", "weights") ||
+                        isPath(expression.expression, "input", "joints1") ||
+                        isPath(expression.expression, "input", "weights1"))
                 ) {
                     requireShape(
                         [0, 1, 2, 3].some((index) =>
                             isNumber(expression.index, index),
                         ),
-                        "four-influence vertex stream",
+                        "eight-influence vertex stream",
                     );
                 }
                 if (
@@ -615,8 +619,12 @@ export function pinnedMaterialVertex(
                 skeletonModule,
                 "makeSkinningCode + SKELETON_HELPERS",
             ),
-            context.provenance(morphModule, "createMorphFragment"),
         );
+        if (hasMorph) {
+            origins.push(
+                context.provenance(morphModule, "createMorphFragment"),
+            );
+        }
     }
     // The clip position and the bitangent read the local position, normal
     // and tangent, so they are written before those are. The clip position
@@ -664,7 +672,8 @@ export function pinnedMaterialVertex(
             ...(options.deformation
                 ? [
                       "deformation",
-                      ...(options.morphStorage ? ["morph", "morphDeltas"] : []),
+                      "boneMatrices",
+                      ...(hasMorph ? ["morph", "morphDeltas"] : []),
                   ]
                 : []),
             // The mesh block carries the world alone.
@@ -734,7 +743,7 @@ function paletteReader(source: string, requireShape: RequireShape): string {
                 kind: "index",
                 expression: {
                     kind: "index",
-                    expression: path("deformation", "boneMatrices"),
+                    expression: path("boneMatrices"),
                     index: call("u32", path(index.name)),
                 },
                 index: column.right,
@@ -744,7 +753,7 @@ function paletteReader(source: string, requireShape: RequireShape): string {
     requireShape(loads === 4, "bone reader projection");
     checkReferences(
         statements,
-        new Set([index.name, "deformation"]),
+        new Set([index.name, "boneMatrices"]),
         requireShape,
     );
     return emitWgslFunction({
@@ -758,7 +767,6 @@ function paletteReader(source: string, requireShape: RequireShape): string {
 interface MorphProjection {
     position: string;
     normal: string;
-    updates: [ShaderExpression, ShaderExpression];
 }
 
 function projectMorph(
@@ -812,7 +820,7 @@ function projectMorph(
             isPath(writes[1]!.target, normal.name),
         "bounded morph destinations",
     );
-    const updates = [writes[0]!, writes[1]!].map((write, channel) => {
+    for (const [channel, write] of [writes[0]!, writes[1]!].entries()) {
         const destination = channel === 0 ? position.name : normal.name;
         let deltas = 0;
         const project = (value: ShaderExpression): ShaderExpression =>
@@ -908,51 +916,11 @@ function projectMorph(
                 ),
             "bounded morph projection",
         );
-        return value;
-    });
+    }
     return {
         position: position.name,
         normal: normal.name,
-        updates: [updates[0]!, updates[1]!],
     };
-}
-
-function attributeMorph(projection: MorphProjection): ShaderStatement[] {
-    const result: ShaderStatement[] = [];
-    for (let target = 0; target < 2; ++target) {
-        for (const [update, destination, lane] of [
-            [projection.updates[0], "worldPosition", "morphPosition"],
-            [projection.updates[1], "worldNormal", "morphNormal"],
-            // Retain the PAL's tangent delta stream using the same pinned
-            // accumulation; the upstream storage payload has no tangent lane.
-            [projection.updates[1], "worldTangent", "morphTangent"],
-        ] as const) {
-            result.push(
-                assign(
-                    destination,
-                    substitute(
-                        update,
-                        new Map([
-                            ["bblMorphAccumulator", path(destination)],
-                            [
-                                "bblMorphDelta",
-                                path("input", `${lane}${target}`),
-                            ],
-                            [
-                                "bblMorphWeight",
-                                path(
-                                    "deformation",
-                                    "morphWeights",
-                                    target === 0 ? "x" : "y",
-                                ),
-                            ],
-                        ]),
-                    ),
-                ),
-            );
-        }
-    }
-    return result;
 }
 
 /**

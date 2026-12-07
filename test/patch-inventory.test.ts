@@ -312,6 +312,29 @@ test("patches:check reports orphans, missing files, headers, numbering and port 
             /extra\.patch: a patch in the port directory must apply to the port/,
         ],
         [
+            "patch outside overlay port",
+            (root) => {
+                const path = join(root, "native/patches/manifest.json");
+                const moved = join(
+                    root,
+                    "native/patches/port/0001-extra.patch",
+                );
+                mkdirSync(dirname(moved), { recursive: true });
+                renameSync(
+                    join(root, "native/vcpkg-overlay-ports/port/extra.patch"),
+                    moved,
+                );
+                write(
+                    path,
+                    readFileSync(path, "utf8").replace(
+                        "native/vcpkg-overlay-ports/port/extra.patch",
+                        "native/patches/port/0001-extra.patch",
+                    ),
+                );
+            },
+            /0001-extra\.patch: a library with an overlay port keeps its patches in native\/vcpkg-overlay-ports\/port\//,
+        ],
+        [
             "numbering",
             (root) => {
                 const path = join(root, "native/patches/manifest.json");
@@ -469,6 +492,7 @@ test(
                 "cmake_minimum_required(VERSION 3.24)",
                 "project(patch_identity NONE)",
                 "set(BBLITE_BACKEND_DAWN ON)",
+                'set(BBLITE_DAWN_SOURCES "pal_dawn.cpp" CACHE STRING "")',
                 `set(BBLITE_DAWN_DIR "${dawn.replaceAll("\\", "/")}")`,
                 `set(BBLITE_SDL_DIR "${sdl.replaceAll("\\", "/")}")`,
                 `set(BBLITE_RMLUI_DIR "${rmlui.replaceAll("\\", "/")}")`,
@@ -496,10 +520,19 @@ test(
         };
         // CMake wraps a message where the checkout path's length puts the
         // line break, so the expectations read the message unwrapped.
-        const configure = (): { status: number | null; output: string } => {
+        const configure = (
+            extraArgs: string[] = [],
+        ): { status: number | null; output: string } => {
             const result = spawnSync(
                 tools.cmake!,
-                ["--fresh", "-S", project, "-B", join(project, "build")],
+                [
+                    "--fresh",
+                    "-S",
+                    project,
+                    "-B",
+                    join(project, "build"),
+                    ...extraArgs,
+                ],
                 { encoding: "utf8" },
             );
             return {
@@ -578,6 +611,12 @@ test(
             ),
             result.output,
         );
+        // When no Dawn sources are compiled, Dawn verification is skipped even
+        // if BBLITE_BACKEND_DAWN is ON and the Dawn install is stale.
+        result = configure(["-DBBLITE_DAWN_SOURCES="]);
+        assert.equal(result.status, 0, result.output);
+        assert.equal(result.output.includes("The dawn install"), false);
+
         write(join(dawn, "bblite-dawn-features.cmake"), dawnRecord);
         assert.equal(configure().status, 0);
     },

@@ -1,0 +1,1552 @@
+import ts from "typescript";
+import { isStaticMember } from "../compiler/class-members.js";
+import { site } from "./print.js";
+import { stringLiteralValues } from "../compiler/type-facts.js";
+import {
+    classMethod,
+    type IrArgument,
+    type IrBlock,
+    type IrCallee,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrLocal,
+    type IrPlace,
+    type IrProgram,
+    type IrStatement,
+    type IrStored,
+    unview,
+} from "./model.js";
+import { walker, walkFunction } from "./walk.js";
+// Read at call time only: intrinsics.ts reaches storage.ts through its imports.
+import { typedArrayMethod } from "./intrinsics.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import {
+    DATA_VIEW,
+    FlowNode,
+    classAccessor,
+    constantIndex,
+    dictionaryValueType,
+    isArraySite,
+    isDictionarySite,
+    isFunction,
+    isLayout,
+    isMapSite,
+    mapIteration,
+    representationOf,
+    type Allocation,
+    type ArraySite,
+    type DictionarySite,
+    type MapSite,
+    type SetSite,
+    type TypedSite,
+} from "./storage-types.js";
+
+/** The library calls that define or delete properties of their first argument. */
+const PROPERTY_DEFINING_INTRINSICS: ReadonlySet<string> = new Set([
+    "Object.assign",
+    "Object.defineProperty",
+    "Object.defineProperties",
+    "Object.setPrototypeOf",
+    "Object.freeze",
+    "Object.seal",
+    "Object.preventExtensions",
+    "Reflect.set",
+    "Reflect.defineProperty",
+    "Reflect.deleteProperty",
+    "Reflect.setPrototypeOf",
+]);
+
+/** The array methods that only test what their callback returns. */
+const PREDICATE_METHODS: ReadonlySet<string> = new Set(
+    [
+        "every",
+        "filter",
+        "find",
+        "findIndex",
+        "findLast",
+        "findLastIndex",
+        "some",
+    ].map((name) => `Array.prototype.${name}`),
+);
+
+/** The binary operators that take each operand as ToNumber (or ToNumeric) takes it. */
+const NUMERIC_OPERATORS: ReadonlySet<string> = new Set([
+    "-",
+    "*",
+    "/",
+    "%",
+    "**",
+    "<<",
+    ">>",
+    ">>>",
+    "&",
+    "|",
+    "^",
+    "<",
+    "<=",
+    ">",
+    ">=",
+]);
+
+/** The value `map` holds for `key`, made by `make` and kept the first time. */
+function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
+    let found = map.get(key);
+    if (found === undefined) map.set(key, (found = make()));
+    return found;
+}
+
+/**
+ * The async functions whose promise no value holds: function declarations
+ * of no class and static methods, each reference to one a call an `await`
+ * takes directly, none returning a promise. A static method's class holds
+ * it in a static binding (`IrClass.statics`) no read takes, the class read
+ * only as its static calls' receiver. Each one's coroutine settles a
+ * native promise of what it returns, which each `await` of its call reads
+ * (`IrStorage.settled`).
+ */
+function awaitedOnlyFunctions(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ReadonlySet<IrFunction> {
+    const awaited = new Set<IrExpression>();
+    const called: [IrExpression & { kind: "call" }, IrFunction][] = [];
+    const held = new Set<IrFunction>();
+    const returnsPromise = new Set<IrFunction>();
+    const thenable = (type: ts.Type): boolean =>
+        (type.isUnion() ? type.types : [type]).some(
+            (each) => checker.getPropertyOfType(each, "then") !== undefined,
+        );
+    // Each static binding of a static method, and its class.
+    const statics = new Map<IrLocal, IrClass>(
+        program.classes.flatMap((cls) =>
+            [...cls.statics.values()].map((local): [IrLocal, IrClass] => [
+                local,
+                cls,
+            ]),
+        ),
+    );
+    const staticClosures = new Map<IrExpression, IrLocal>();
+    const read = new Set<IrLocal>();
+    const classValues = new Set<IrClass>();
+    const receivers = new Set<IrExpression>();
+    const closures: (IrExpression & { kind: "closure" })[] = [];
+    for (const fn of program.functions) {
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "await") awaited.add(unview(value.value));
+                else if (value.kind === "closure") closures.push(value);
+                else if (value.kind === "local") read.add(value.local);
+                // A static call's receiver (visited after its call) is no
+                // read of its class.
+                else if (value.kind === "class" && !receivers.has(value))
+                    classValues.add(value.class);
+                else if (
+                    value.kind === "call" &&
+                    value.callee.kind === "function"
+                ) {
+                    called.push([value, value.callee.function]);
+                    if (value.callee.receiver)
+                        receivers.add(value.callee.receiver);
+                }
+            },
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer?.kind === "closure" &&
+                    statics.has(statement.local)
+                )
+                    staticClosures.set(statement.initializer, statement.local);
+            },
+        );
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "return" &&
+                    statement.value &&
+                    thenable(statement.value.type)
+                )
+                    returnsPromise.add(fn);
+            },
+        ).block(fn.body);
+    }
+    // A closure is its function held as a value, but a static method's in
+    // its unread binding of a class read only as static calls' receiver.
+    for (const closure of closures) {
+        const local = staticClosures.get(closure);
+        if (!local || read.has(local) || classValues.has(statics.get(local)!))
+            held.add(closure.function);
+    }
+    // A call no `await` takes holds its promise as a value.
+    for (const [call, fn] of called)
+        if (call.optional || !awaited.has(call)) held.add(fn);
+    return new Set(
+        program.functions.filter(
+            (fn) =>
+                fn.async &&
+                !fn.generator &&
+                !fn.owner &&
+                (ts.isFunctionDeclaration(fn.declaration) ||
+                    (ts.isMethodDeclaration(fn.declaration) &&
+                        isStaticMember(fn.declaration))) &&
+                !held.has(fn) &&
+                !returnsPromise.has(fn),
+        ),
+    );
+}
+
+/**
+ * What only a test reads: a logical expression that is an `if`'s or a
+ * loop's test, a conditional's, a `!`'s operand, a predicate callback's
+ * returned value (`PREDICATE_METHODS`), or an operand of such; and the
+ * predicate callbacks every return of which is such, whose results are
+ * truth values only their array method tests.
+ */
+function testedValues(program: IrProgram): Set<object> {
+    const tested = new Set<object>();
+    const test = (value: IrExpression | undefined): void => {
+        if (!value) return;
+        const read = unview(value);
+        if (read.kind !== "logical") return;
+        tested.add(value);
+        tested.add(read);
+        test(read.left);
+        test(read.right);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                if (value.kind === "conditional") test(value.test);
+                else if (value.kind === "unary" && value.operator === "!")
+                    test(value.operand);
+                const callback =
+                    value.kind === "call" &&
+                    value.callee.kind === "intrinsic" &&
+                    PREDICATE_METHODS.has(value.callee.name) &&
+                    value.arguments[0] &&
+                    !value.arguments[0].spread
+                        ? unview(value.arguments[0].value)
+                        : undefined;
+                if (callback?.kind === "closure") tested.add(callback.function);
+            },
+            (statement) => {
+                if (statement.kind === "if" || statement.kind === "loop")
+                    test(statement.test);
+            },
+        );
+    // A predicate callback each of whose returns is a logical expression.
+    for (const fn of program.functions) {
+        if (!tested.has(fn)) continue;
+        const returned: (IrExpression | undefined)[] = [];
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return") returned.push(statement.value);
+            },
+        ).block(fn.body);
+        if (
+            returned.every(
+                (value) =>
+                    value !== undefined && unview(value).kind === "logical",
+            )
+        )
+            returned.forEach(test);
+        else tested.delete(fn);
+    }
+    return tested;
+}
+
+/**
+ * The `for...of` locals the program reads only at index 0 or 1 (`for
+ * (const [key, value] of map)`), directly or through one local its read
+ * declares (the destructuring's), each with the iterable its loop takes:
+ * over a native map, a copy of each entry's key and value.
+ */
+function mapEntryLoops(program: IrProgram): Map<IrLocal, IrExpression> {
+    const loops = new Map<IrLocal, IrExpression>();
+    const indexed = new Set<IrExpression>();
+    // Each local declared with a loop local's read, and that read.
+    const aliases = new Map<IrLocal, IrLocal>();
+    const aliasReads = new Set<IrExpression>();
+    const plain = (local: IrLocal) => !local.reassigned && !local.captured;
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind !== "element") return;
+                const object = unview(expression.object);
+                const at = constantIndex(expression.index);
+                if (object.kind === "local" && (at === 0 || at === 1))
+                    indexed.add(object);
+            },
+            (statement) => {
+                if (
+                    statement.kind === "for-of" &&
+                    !statement.await &&
+                    plain(statement.local)
+                )
+                    loops.set(statement.local, statement.iterable);
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                const read =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    read?.kind === "local" &&
+                    loops.has(read.local) &&
+                    plain(statement.local)
+                ) {
+                    aliases.set(statement.local, read.local);
+                    aliasReads.add(read);
+                }
+            },
+        );
+    const entries = new Map(loops);
+    for (const [alias, loop] of aliases) {
+        const iterable = loops.get(loop);
+        if (iterable) entries.set(alias, iterable);
+    }
+    const failed = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                entries.has(expression.local) &&
+                !indexed.has(expression) &&
+                !aliasReads.has(expression)
+            )
+                failed.add(aliases.get(expression.local) ?? expression.local);
+        });
+    for (const local of entries.keys())
+        if (failed.has(aliases.get(local) ?? local)) entries.delete(local);
+    return entries;
+}
+
+/**
+ * The expressions whose consumer cannot tell undefined from NaN, so a
+ * number read that may be undefined (an element past the end, a property
+ * an object lacks) can be held as a number, its undefined NaN: an operand
+ * of an arithmetic, bitwise or relational operator, of `+` or an equality
+ * whose other operand is a number, of unary `-`, `+`, `~` or `!`, a
+ * condition, the left of `||`, the value of a compound numeric store, and
+ * a store into a number local every read of which is one of these. A view
+ * or a conditional in such a place passes it on to its value or its arms.
+ */
+function lenientNumberReads(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): ReadonlySet<IrExpression> {
+    const operands = new Set<IrExpression>();
+    const reads = new Map<IrLocal, IrExpression[]>();
+    const stores = new Map<IrLocal, IrExpression[]>();
+    const isNumber = (value: IrExpression): boolean =>
+        representationOf(checker, value.type).kind === "number";
+    // An object read by number keys only (an array, a typed array, a
+    // `Record<number, T>`): undefined and NaN both name a key it lacks.
+    const numberKeyed = (value: IrExpression): boolean => {
+        const type = checker.getNonNullableType(value.type);
+        return (
+            checker.getIndexInfoOfType(type, ts.IndexKind.Number) !==
+                undefined &&
+            checker.getIndexInfoOfType(type, ts.IndexKind.String) === undefined
+        );
+    };
+    const absent = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "constant" &&
+            (read.value === null || read.value === undefined)
+        );
+    };
+    const store = (local: IrLocal, value: IrExpression): void => {
+        const known = stores.get(local);
+        if (known) known.push(value);
+        else stores.set(local, [value]);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                switch (value.kind) {
+                    case "local": {
+                        const known = reads.get(value.local);
+                        if (known) known.push(value);
+                        else reads.set(value.local, [value]);
+                        break;
+                    }
+                    case "binary":
+                        if (NUMERIC_OPERATORS.has(value.operator)) {
+                            operands.add(value.left);
+                            operands.add(value.right);
+                        } else if (
+                            value.operator === "+" ||
+                            value.operator === "===" ||
+                            value.operator === "!==" ||
+                            value.operator === "==" ||
+                            value.operator === "!="
+                        ) {
+                            if (isNumber(value.right) && !absent(value.right))
+                                operands.add(value.left);
+                            if (isNumber(value.left) && !absent(value.left))
+                                operands.add(value.right);
+                        }
+                        break;
+                    case "unary":
+                        if (
+                            value.operator !== "typeof" &&
+                            value.operator !== "void"
+                        )
+                            operands.add(value.operand);
+                        break;
+                    case "conditional":
+                        operands.add(value.test);
+                        break;
+                    case "element":
+                        if (numberKeyed(value.object))
+                            operands.add(value.index);
+                        break;
+                    case "logical":
+                        if (value.operator === "||") operands.add(value.left);
+                        break;
+                    case "update":
+                        if (
+                            value.target.kind === "element" &&
+                            numberKeyed(value.target.object)
+                        )
+                            operands.add(value.target.index);
+                        break;
+                    case "assign":
+                        if (
+                            value.target.kind === "element" &&
+                            numberKeyed(value.target.object)
+                        )
+                            operands.add(value.target.index);
+                        if (
+                            value.operator !== undefined &&
+                            (NUMERIC_OPERATORS.has(value.operator) ||
+                                value.operator === "+") &&
+                            isNumber(value.value) &&
+                            isNumber(value)
+                        )
+                            operands.add(value.value);
+                        else if (
+                            value.operator === undefined &&
+                            value.target.kind === "local"
+                        )
+                            store(value.target.local, value.value);
+                        break;
+                }
+            },
+            (statement) => {
+                if (statement.kind === "if") operands.add(statement.test);
+                else if (statement.kind === "loop" && statement.test)
+                    operands.add(statement.test);
+                else if (statement.kind === "declare" && statement.initializer)
+                    store(statement.local, statement.initializer);
+            },
+        );
+    // A number local every read of which takes undefined as NaN takes its
+    // stores so; a view or a conditional passes its place on.
+    for (let changed = true; changed;) {
+        changed = false;
+        const add = (value: IrExpression): void => {
+            if (operands.has(value)) return;
+            operands.add(value);
+            changed = true;
+        };
+        for (const value of [...operands])
+            if (value.kind === "view") add(value.value);
+            else if (value.kind === "conditional") {
+                add(value.then);
+                add(value.otherwise);
+            }
+        for (const [local, values] of stores)
+            if (
+                representationOf(checker, local.type).kind === "number" &&
+                (reads.get(local) ?? []).every((read) => operands.has(read))
+            )
+                values.forEach(add);
+    }
+    return operands;
+}
+
+/** The solved inclusion-based flow graph and whole-program pre-scans. */
+export interface StorageFlowResult {
+    readonly awaitedOnly: ReadonlySet<IrFunction>;
+    readonly entryLoops: ReadonlyMap<IrLocal, IrExpression>;
+    readonly tested: ReadonlySet<object>;
+    readonly numericOperands: ReadonlySet<IrExpression>;
+    readonly nodes: ReadonlyMap<object, FlowNode>;
+    readonly fields: ReadonlyMap<string, FlowNode>;
+    readonly returns: ReadonlyMap<IrFunction, FlowNode>;
+    readonly receivers: ReadonlyMap<IrFunction, FlowNode>;
+    readonly sites: ReadonlyMap<ts.Node, ArraySite>;
+    readonly typedSites: ReadonlyMap<ts.Node, TypedSite>;
+    readonly dictionarySites: ReadonlyMap<ts.Node, DictionarySite>;
+    readonly setSites: ReadonlyMap<ts.Node, SetSite>;
+    readonly mapSites: ReadonlyMap<ts.Node, MapSite>;
+    readonly slotStores: ReadonlyMap<
+        FlowNode,
+        readonly (IrExpression | undefined)[]
+    >;
+    readonly reshaped: ReadonlyMap<IrLayout, string>;
+    readonly spreads: readonly [IrLayout, IrExpression][];
+    readonly field: (layout: IrLayout, name: string) => FlowNode;
+    readonly lacking: (layout: IrLayout) => readonly string[];
+    readonly fieldsOf: (layout: IrLayout) => readonly string[];
+    readonly fieldType: (layout: IrLayout, name: string) => ts.Type | undefined;
+    readonly keyedFields: (
+        key: IrExpression,
+        layout: IrLayout,
+    ) => readonly string[] | undefined;
+    readonly storedNode: (value: IrStored) => FlowNode | undefined;
+}
+
+/**
+ * Builds and solves the whole-program inclusion-based flow graph to a fixed
+ * point, recording reshaped layouts, field slot stores, spreads, and site
+ * maps for downstream representation and native-allocation analysis.
+ */
+export function buildStorageFlow(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): StorageFlowResult {
+    const awaitedOnly = awaitedOnlyFunctions(program, checker);
+    const entryLoops = mapEntryLoops(program);
+    /** What only a test reads (`testedValues`): it holds nothing together. */
+    const tested = testedValues(program);
+    const numericOperands = lenientNumberReads(program, checker);
+    /** The values a map entry's index 1 reads, by its loop's iterable (`entryLoops`). */
+    const entryValues = new Map<IrExpression, FlowNode>();
+    const nodes = new Map<object, FlowNode>();
+    const fields = new Map<string, FlowNode>();
+    const returns = new Map<IrFunction, FlowNode>();
+    const receivers = new Map<IrFunction, FlowNode>();
+    const sites = new Map<ts.Node, ArraySite>();
+    const pending: [FlowNode, Allocation][] = [];
+
+    const node = (key: object): FlowNode => {
+        return memo(nodes, key, () => new FlowNode());
+    };
+    const field = (layout: IrLayout, name: string): FlowNode => {
+        const key = `${layout.id}.${name}`;
+        return memo(fields, key, () => new FlowNode());
+    };
+    const returned = (fn: IrFunction): FlowNode => {
+        return memo(returns, fn, () => new FlowNode());
+    };
+    const receiver = (fn: IrFunction): FlowNode => {
+        return memo(receivers, fn, () => new FlowNode());
+    };
+    const arraySite = (at: ts.Node): ArraySite => {
+        return memo(sites, at, () => ({
+            kind: "array-site",
+            node: at,
+            element: new FlowNode(),
+        }));
+    };
+    /**
+     * What each field slot is stored from: a value, or undefined for a
+     * store the analysis does not see whole (a compound store, a copy, an
+     * accessor), read by `producedSlot`.
+     */
+    const slotStores = new Map<FlowNode, (IrExpression | undefined)[]>();
+    const storeInto = (slot: FlowNode, value: IrExpression | undefined) => {
+        const stores = slotStores.get(slot);
+        if (stores) stores.push(value);
+        else slotStores.set(slot, [value]);
+    };
+    /**
+     * The layouts whose objects may hold other properties than their
+     * fields, or not in their order: a store of another name, a run-time
+     * key, a delete, a spread, a computed member or an accessor, or a
+     * library call that defines properties. Their reads go through the
+     * object's shape (`IrStorage.field`).
+     */
+    // Each reshaped layout, and what first reshaped it (`IrStorage.report`).
+    const reshaped = new Map<IrLayout, string>();
+    const reshape = (layout: IrLayout, why: string): void => {
+        if (!reshaped.has(layout)) reshaped.set(layout, why);
+    };
+    /**
+     * The properties a literal's type declares that the literal lacks
+     * (`preparedKey?: string`, `{} as Record<"a" | "b", V>`): fields its
+     * struct holds, absent until stored, as where a literal held with others
+     * lacks one.
+     */
+    const declaredFields = new Map<IrLayout, readonly string[]>();
+    /** The type a literal's context declares it, absence aside; undefined for another layout. */
+    const declaredType = (layout: IrLayout): ts.Type | undefined => {
+        const type =
+            layout.kind === "literal" && ts.isExpression(layout.site)
+                ? checker.getContextualType(layout.site)
+                : undefined;
+        return type && checker.getNonNullableType(type);
+    };
+    const lacking = (layout: IrLayout): readonly string[] => {
+        let found = declaredFields.get(layout);
+        if (found) return found;
+        const type = declaredType(layout);
+        found = type
+            ? checker
+                  .getPropertiesOfType(type)
+                  .map((property) => property.getName())
+                  .filter(
+                      (name) =>
+                          !layout.fields.some((each) => each.name === name),
+                  )
+            : [];
+        declaredFields.set(layout, found);
+        return found;
+    };
+    /** A layout's fields: those it is made with, then those its type declares (`lacking`). */
+    const fieldsOf = (layout: IrLayout): readonly string[] => [
+        ...layout.fields.map((each) => each.name),
+        ...lacking(layout),
+    ];
+    /** The type of field `name` of a layout: its own, or the property its type declares. */
+    const fieldType = (layout: IrLayout, name: string): ts.Type | undefined => {
+        const own = layout.fields.find((each) => each.name === name);
+        if (own) return own.type;
+        const type = declaredType(layout);
+        const property = type && checker.getPropertyOfType(type, name);
+        return property && checker.getTypeOfSymbol(property);
+    };
+    const hasSlot = (layout: IrLayout, name: string): boolean =>
+        fieldsOf(layout).includes(name);
+    /**
+     * The fields of `layout` a key reads or writes where its type names them
+     * all (`"upper" | "lower"`); undefined for another key.
+     */
+    const keyedFields = (
+        key: IrExpression,
+        layout: IrLayout,
+    ): readonly string[] | undefined => {
+        const names = stringLiteralValues(key.type);
+        return names &&
+            names.size > 0 &&
+            [...names].every(
+                (name) => hasSlot(layout, name) && !classAccessor(layout, name),
+            )
+            ? [...names]
+            : undefined;
+    };
+    /** Each literal's spreads: the layout, and the object it copies. */
+    const spreads: [IrLayout, IrExpression][] = [];
+    const reshapes = (on: FlowNode, why: string): void =>
+        rule(on, (allocation) => {
+            if (isLayout(allocation)) reshape(allocation, why);
+        });
+    const add = (into: FlowNode, value: Allocation): void => {
+        if (into.values.has(value)) return;
+        into.values.add(value);
+        pending.push([into, value]);
+    };
+    const flow = (from: FlowNode, into: FlowNode): void => {
+        if (from === into || from.targets.has(into)) return;
+        from.targets.add(into);
+        for (const value of from.values) add(into, value);
+    };
+    const rule = (on: FlowNode, fire: (value: Allocation) => void): void => {
+        on.rules.push(fire);
+        for (const value of [...on.values]) fire(value);
+    };
+    const typedSites = new Map<ts.Node, TypedSite>();
+    const typedSite = (at: ts.Node, type: string): TypedSite => {
+        return memo(typedSites, at, () => ({
+            kind: "typed-site",
+            node: at,
+            type,
+            element: new FlowNode(),
+        }));
+    };
+    const dictionarySites = new Map<ts.Node, DictionarySite>();
+    const dictionarySite = (at: ts.Node): DictionarySite => {
+        return memo(dictionarySites, at, () => ({
+            kind: "dictionary-site",
+            node: at,
+            element: new FlowNode(),
+        }));
+    };
+    const setSites = new Map<ts.Node, SetSite>();
+    const setSite = (at: ts.Node): SetSite => {
+        let found = setSites.get(at);
+        if (!found) setSites.set(at, (found = { kind: "set-site", node: at }));
+        return found;
+    };
+    const mapSites = new Map<ts.Node, MapSite>();
+    const mapSite = (at: ts.Node): MapSite => {
+        return memo(mapSites, at, () => ({
+            kind: "map-site",
+            node: at,
+            element: new FlowNode(),
+        }));
+    };
+
+    /**
+     * Binds a call's arguments to `fn`'s parameters and its result to
+     * `result`; an async function's result is its promise, which holds
+     * what it returns only for the `await` of its call (`expression`).
+     */
+    const call = (
+        fn: IrFunction,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        self?: FlowNode,
+    ): void => {
+        fn.parameters.forEach((parameter, index) => {
+            const into = node(parameter.local);
+            if (parameter.rest) {
+                const rest = arraySite(parameter.local.declaration);
+                add(into, rest);
+                for (const arg of args.slice(index)) flow(arg, rest.element);
+            } else if (args[index]) flow(args[index], into);
+        });
+        if (!fn.async) flow(returned(fn), result);
+        if (self) flow(self, receiver(fn));
+    };
+
+    const argumentNodes = (args: readonly IrArgument[]): FlowNode[] =>
+        args.map((arg) => {
+            const value = expression(arg.value);
+            if (!arg.spread) return value;
+            // A spread hands on its array's elements.
+            const elements = new FlowNode();
+            rule(value, (allocation) => {
+                if (isArraySite(allocation)) flow(allocation.element, elements);
+            });
+            return elements;
+        });
+
+    /**
+     * The node of a place's current value, and how to store into it;
+     * `stored` the value a plain store gives it (`slotStores`).
+     */
+    const place = (
+        target: IrPlace,
+        fn: IrFunction,
+        stored: IrExpression | undefined,
+    ): FlowNode => {
+        switch (target.kind) {
+            case "local":
+            case "static":
+                return node(target.local);
+            case "property": {
+                const into = new FlowNode();
+                const object = expression(target.object, fn);
+                rule(object, (allocation) => {
+                    if (isDictionarySite(allocation)) {
+                        flow(into, allocation.element);
+                        flow(allocation.element, into);
+                    }
+                    if (isLayout(allocation)) {
+                        const slot = field(allocation, target.name);
+                        flow(into, slot);
+                        flow(slot, into);
+                        storeInto(slot, stored);
+                        // A store of another name adds a property, but where a
+                        // class accessor of that name takes it.
+                        if (
+                            !hasSlot(allocation, target.name) &&
+                            !classAccessor(allocation, target.name)
+                        )
+                            reshape(
+                                allocation,
+                                `a store of its absent property ${target.name} at ${site(target.object.node)}`,
+                            );
+                    }
+                });
+                return into;
+            }
+            case "private": {
+                const object = expression(target.object, fn);
+                const member = target.name.member;
+                if (member.kind === "accessor" && member.set)
+                    call(
+                        member.set,
+                        [node(target.name)],
+                        new FlowNode(),
+                        object,
+                    );
+                return node(target.name);
+            }
+            case "element": {
+                const into = new FlowNode();
+                expression(target.index, fn);
+                const object = expression(target.object, fn);
+                rule(object, (allocation) => {
+                    if (
+                        isArraySite(allocation) ||
+                        isDictionarySite(allocation)
+                    ) {
+                        flow(into, allocation.element);
+                        flow(allocation.element, into);
+                    }
+                    if (!isLayout(allocation)) return;
+                    // A key its type names fields of stores into them.
+                    const names = keyedFields(target.index, allocation);
+                    if (names)
+                        for (const name of names) {
+                            const slot = field(allocation, name);
+                            flow(into, slot);
+                            flow(slot, into);
+                        }
+                    else
+                        reshape(
+                            allocation,
+                            `a store at a run-time key at ${site(target.object.node)}`,
+                        );
+                });
+                return into;
+            }
+        }
+    };
+
+    /** The fields of the objects `source` holds flow into `layout`'s of the same names, `excluded` aside. */
+    const copyFields = (
+        source: FlowNode,
+        layout: IrLayout,
+        excluded: readonly string[],
+    ): void =>
+        rule(source, (allocation) => {
+            if (isLayout(allocation))
+                for (const copied of fieldsOf(allocation))
+                    if (!excluded.includes(copied)) {
+                        const slot = field(layout, copied);
+                        flow(field(allocation, copied), slot);
+                        storeInto(slot, undefined);
+                    }
+        });
+
+    let current: IrFunction = program.entry;
+
+    function expression(
+        value: IrExpression,
+        fn: IrFunction = current,
+    ): FlowNode {
+        const result = node(value);
+        switch (value.kind) {
+            case "constant":
+                break;
+            case "local":
+                flow(node(value.local), result);
+                break;
+            case "this":
+                flow(receiver(fn), result);
+                break;
+            case "property": {
+                const object = expression(value.object, fn);
+                rule(object, (allocation) => {
+                    if (isLayout(allocation))
+                        flow(field(allocation, value.name), result);
+                    else if (isDictionarySite(allocation))
+                        flow(allocation.element, result);
+                });
+                break;
+            }
+            case "element": {
+                expression(value.index, fn);
+                const object = expression(value.object, fn);
+                // A map entry's value (`entryLoops`).
+                const entry = unview(value.object);
+                const loop =
+                    entry.kind === "local" && constantIndex(value.index) === 1
+                        ? entryLoops.get(entry.local)
+                        : undefined;
+                const values = loop && entryValues.get(loop);
+                if (values) flow(values, result);
+                rule(object, (allocation) => {
+                    if (isArraySite(allocation) || isDictionarySite(allocation))
+                        flow(allocation.element, result);
+                    // A computed key reads any of an object's fields.
+                    else if (isLayout(allocation))
+                        for (const name of fieldsOf(allocation))
+                            flow(field(allocation, name), result);
+                });
+                break;
+            }
+            case "call":
+                callee(
+                    value.callee,
+                    argumentNodes(value.arguments),
+                    result,
+                    value,
+                    fn,
+                );
+                break;
+            case "new": {
+                add(result, value.class.layout);
+                const construct = value.class.construct;
+                if (construct)
+                    call(
+                        construct,
+                        argumentNodes(value.arguments),
+                        new FlowNode(),
+                        result,
+                    );
+                break;
+            }
+            case "new-intrinsic": {
+                const args = argumentNodes(value.arguments);
+                // An array (`new Array(n)` or of its arguments), a Map
+                // created empty, whose stores the analysis sees, and a Set
+                // (of primitives, `SetSite`); another library object holds
+                // no program allocation it follows.
+                if (value.name === "Array") {
+                    const site = arraySite(value.node);
+                    add(result, site);
+                    for (const arg of args) flow(arg, site.element);
+                } else if (value.name === "Set" && args.length <= 1)
+                    add(result, setSite(value.node));
+                else if (value.name === "Map" && args.length === 0)
+                    add(result, mapSite(value.node));
+                else if (typedArrayClassElementCpp(value.name))
+                    add(
+                        result,
+                        typedSite(
+                            value.node,
+                            typedArrayClassElementCpp(value.name)!,
+                        ),
+                    );
+                else if (value.name === DATA_VIEW)
+                    add(result, typedSite(value.node, DATA_VIEW));
+                break;
+            }
+            case "object":
+                if (
+                    value.layout.fields.length === 0 &&
+                    dictionaryValueType(checker, value.node)
+                ) {
+                    add(result, dictionarySite(value.node));
+                    break;
+                }
+                add(result, value.layout);
+                value.layout.fields.forEach((slot, index) => {
+                    const into = field(value.layout, slot.name);
+                    flow(expression(value.fields[index]!, fn), into);
+                    storeInto(into, value.fields[index]);
+                });
+                break;
+            case "object-members":
+                add(result, value.layout);
+                // A spread copies its object's fields (`spreads`).
+                if (
+                    value.members.some(
+                        (member) =>
+                            member.kind === "keyed" ||
+                            member.kind === "accessor",
+                    )
+                )
+                    reshape(value.layout, "a computed or accessor member");
+                for (const member of value.members) {
+                    if (member.kind === "spread") {
+                        copyFields(
+                            expression(member.value, fn),
+                            value.layout,
+                            [],
+                        );
+                        spreads.push([value.layout, member.value]);
+                        continue;
+                    }
+                    // A run-time key may set any of the layout's fields.
+                    if (member.kind === "keyed") {
+                        expression(member.key, fn);
+                        const stored = expression(member.value, fn);
+                        for (const slot of value.layout.fields) {
+                            const into = field(value.layout, slot.name);
+                            flow(stored, into);
+                            storeInto(into, member.value);
+                        }
+                        continue;
+                    }
+                    const slot = field(
+                        value.layout,
+                        value.layout.fields[member.field]!.name,
+                    );
+                    if (member.kind === "field") {
+                        flow(expression(member.value, fn), slot);
+                        storeInto(slot, member.value);
+                        continue;
+                    }
+                    storeInto(slot, undefined);
+                    // An accessor runs on the object: its getter's result is
+                    // the field's value, its setter's parameter what is stored.
+                    if (member.get) call(member.get, [], slot, result);
+                    if (member.set)
+                        call(member.set, [slot], new FlowNode(), result);
+                }
+                break;
+            case "delete":
+                place(value.target, fn, undefined);
+                reshapes(
+                    node(value.target.object),
+                    `a delete at ${site(value.node)}`,
+                );
+                break;
+            case "optional-chain":
+                flow(expression(value.value, fn), result);
+                break;
+            case "regexp":
+                break;
+            case "construct":
+                expression(value.target, fn);
+                argumentNodes(value.arguments);
+                break;
+            case "tagged-template":
+                callee(
+                    value.callee,
+                    [
+                        new FlowNode(),
+                        ...value.values.map((part) => expression(part, fn)),
+                    ],
+                    result,
+                    value,
+                    fn,
+                );
+                break;
+            case "yield":
+                if (value.value) expression(value.value, fn);
+                break;
+            case "super-property":
+                expression(value.receiver, fn);
+                break;
+            case "has-private":
+                expression(value.object, fn);
+                break;
+            // A private name's values are one node for every object holding it.
+            case "private": {
+                const object = expression(value.object, fn);
+                const member = value.name.member;
+                if (member.kind === "method") add(result, member.function);
+                else if (member.kind === "accessor") {
+                    if (member.get) call(member.get, [], result, object);
+                } else flow(node(value.name), result);
+                break;
+            }
+            case "iterated":
+                expression(value.value, fn);
+                break;
+            case "dynamic-import":
+                expression(value.specifier, fn);
+                break;
+            case "object-rest":
+                add(result, value.layout);
+                reshape(value.layout, "an object rest");
+                copyFields(
+                    expression(value.value, fn),
+                    value.layout,
+                    value.excluded,
+                );
+                break;
+            case "array": {
+                const site = arraySite(value.node);
+                add(result, site);
+                for (const element of argumentNodes(value.elements))
+                    flow(element, site.element);
+                break;
+            }
+            case "closure":
+                add(result, value.function);
+                break;
+            case "unary":
+                expression(value.operand, fn);
+                break;
+            case "binary":
+                expression(value.left, fn);
+                expression(value.right, fn);
+                break;
+            case "logical":
+                flow(expression(value.left, fn), result);
+                flow(expression(value.right, fn), result);
+                break;
+            case "conditional":
+                expression(value.test, fn);
+                flow(expression(value.then, fn), result);
+                flow(expression(value.otherwise, fn), result);
+                break;
+            case "assign": {
+                const into = place(
+                    value.target,
+                    fn,
+                    value.operator === undefined ? value.value : undefined,
+                );
+                const stored = expression(value.value, fn);
+                flow(stored, into);
+                flow(into, result);
+                break;
+            }
+            case "update":
+                place(value.target, fn, undefined);
+                break;
+            case "template":
+                for (const part of value.values) expression(part, fn);
+                break;
+            case "await": {
+                flow(expression(value.value, fn), result);
+                const awaited = unview(value.value);
+                if (
+                    awaited.kind === "call" &&
+                    awaited.callee.kind === "function" &&
+                    awaited.callee.function.async
+                )
+                    flow(returned(awaited.callee.function), result);
+                break;
+            }
+            case "view":
+                flow(expression(value.value, fn), result);
+                break;
+            case "sequence": {
+                let last: FlowNode | undefined;
+                for (const part of value.expressions)
+                    last = expression(part, fn);
+                if (last) flow(last, result);
+                break;
+            }
+        }
+        return result;
+    }
+
+    function callee(
+        target: IrCallee,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        at: IrExpression,
+        fn: IrFunction,
+    ): void {
+        switch (target.kind) {
+            case "function":
+                call(
+                    target.function,
+                    args,
+                    result,
+                    target.receiver && expression(target.receiver, fn),
+                );
+                return;
+            case "keyed-method":
+                expression(target.receiver, fn);
+                expression(target.key, fn);
+                return;
+            case "private": {
+                const self = expression(target.receiver, fn);
+                const member = target.name.member;
+                if (member.kind === "method") {
+                    call(member.function, args, result, self);
+                    return;
+                }
+                const held = new FlowNode();
+                if (member.kind === "accessor") {
+                    if (member.get) call(member.get, [], held, self);
+                } else flow(node(target.name), held);
+                rule(held, (allocation) => {
+                    if (isFunction(allocation))
+                        call(allocation, args, result, self);
+                });
+                return;
+            }
+            case "super-library":
+                return;
+            case "super":
+                if (target.class.construct)
+                    call(
+                        target.class.construct,
+                        args,
+                        new FlowNode(),
+                        receiver(fn),
+                    );
+                return;
+            case "super-method": {
+                const self = expression(target.receiver, fn);
+                const found = classMethod(target.class, target.name);
+                if (found) call(found, args, result, self);
+                return;
+            }
+            case "value": {
+                const value = expression(target.value, fn);
+                rule(value, (allocation) => {
+                    if (isFunction(allocation)) call(allocation, args, result);
+                });
+                return;
+            }
+            case "method": {
+                const object = expression(target.receiver, fn);
+                rule(object, (allocation) => {
+                    if (!isLayout(allocation)) return;
+                    const found = classMethod(allocation.class, target.name);
+                    if (found) {
+                        call(found, args, result, object);
+                        return;
+                    }
+                    // A field holding a function, called as a method.
+                    rule(field(allocation, target.name), (held) => {
+                        if (isFunction(held)) call(held, args, result, object);
+                    });
+                });
+                return;
+            }
+            case "intrinsic":
+                intrinsic(target.name, target.receiver, args, result, at, fn);
+                if (PROPERTY_DEFINING_INTRINSICS.has(target.name) && args[0])
+                    reshapes(args[0], `${target.name} at ${site(at.node)}`);
+                return;
+        }
+    }
+
+    /**
+     * The flows of the library operations the frontend names: an array's
+     * elements through its methods and their callbacks. Every other
+     * intrinsic's result holds no program allocation.
+     */
+    function intrinsic(
+        name: string,
+        receiverValue: IrExpression | undefined,
+        args: readonly FlowNode[],
+        result: FlowNode,
+        at: IrExpression,
+        fn: IrFunction,
+    ): void {
+        const self = receiverValue && expression(receiverValue, fn);
+        const elements = (each: (element: FlowNode) => void): void => {
+            if (self)
+                rule(self, (allocation) => {
+                    if (isArraySite(allocation)) each(allocation.element);
+                });
+        };
+        const callback = (
+            index: number,
+            parameters: readonly FlowNode[],
+            callbackResult: FlowNode,
+        ): void => {
+            const value = args[index];
+            if (value)
+                rule(value, (allocation) => {
+                    if (isFunction(allocation))
+                        call(allocation, parameters, callbackResult);
+                });
+        };
+        const values = (each: (element: FlowNode) => void): void => {
+            if (self)
+                rule(self, (allocation) => {
+                    if (isMapSite(allocation)) each(allocation.element);
+                });
+        };
+        // A typed array's fill returns the typed array; its slice (a copy)
+        // and subarray (a view) are typed arrays of its elements.
+        const typed = self && typedArrayMethod(name);
+        if (self && typed?.method === "fill") {
+            flow(self, result);
+            return;
+        }
+        if (
+            typed &&
+            (typed.method === "slice" || typed.method === "subarray")
+        ) {
+            add(result, typedSite(at.node, typed.element));
+            return;
+        }
+        switch (name) {
+            case "Array.prototype.push":
+            case "Array.prototype.unshift":
+                elements((element) => {
+                    for (const arg of args) flow(arg, element);
+                });
+                return;
+            // `set.add(v)` returns the set.
+            case "Set.prototype.add":
+                if (self) flow(self, result);
+                return;
+            case "Array.prototype.fill":
+                elements((element) => {
+                    if (args[0]) flow(args[0], element);
+                });
+                // `array.fill(v)` returns the array.
+                if (self) flow(self, result);
+                return;
+            case "Array.prototype.splice": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => {
+                    flow(element, site.element);
+                    for (const arg of args.slice(2)) flow(arg, element);
+                });
+                return;
+            }
+            case "Array.from":
+            case "Array.of": {
+                const site = arraySite(at.node);
+                add(result, site);
+                if (name === "Array.of")
+                    for (const arg of args) flow(arg, site.element);
+                else if (args[1]) {
+                    // The mapping function's result for each element.
+                    const element = new FlowNode();
+                    if (args[0])
+                        rule(args[0], (allocation) => {
+                            if (isArraySite(allocation))
+                                flow(allocation.element, element);
+                        });
+                    callback(1, [element, new FlowNode()], site.element);
+                } else if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isArraySite(allocation))
+                            flow(allocation.element, site.element);
+                    });
+                return;
+            }
+            case "Map.prototype.set":
+                values((element) => {
+                    if (args[1]) flow(args[1], element);
+                });
+                // `map.set(k, v)` returns the map.
+                if (self) flow(self, result);
+                return;
+            case "Map.prototype.get":
+                values((element) => flow(element, result));
+                return;
+            // An object's values: an array of its fields' or entries'.
+            case "Object.values": {
+                const site = arraySite(at.node);
+                add(result, site);
+                if (args[0])
+                    rule(args[0], (allocation) => {
+                        if (isLayout(allocation))
+                            for (const name of fieldsOf(allocation))
+                                flow(field(allocation, name), site.element);
+                        else if (isDictionarySite(allocation))
+                            flow(allocation.element, site.element);
+                    });
+                return;
+            }
+            case "Map.prototype.forEach":
+                values((element) => callback(0, [element], new FlowNode()));
+                return;
+            case "Array.prototype.pop":
+            case "Array.prototype.shift":
+            case "Array.prototype.at":
+            case "Array.prototype.find":
+            case "Array.prototype.findLast":
+                elements((element) => flow(element, result));
+                if (name.startsWith("Array.prototype.find"))
+                    elements((element) =>
+                        callback(0, [element], new FlowNode()),
+                    );
+                return;
+            case "Array.prototype.forEach":
+            case "Array.prototype.some":
+            case "Array.prototype.every":
+            case "Array.prototype.findIndex":
+                elements((element) => callback(0, [element], new FlowNode()));
+                return;
+            // `array.sort(compare)` sorts in place and returns the array.
+            case "Array.prototype.sort":
+                elements((element) =>
+                    callback(0, [element, element], new FlowNode()),
+                );
+                if (self) flow(self, result);
+                return;
+            case "Array.prototype.filter":
+            case "Array.prototype.slice":
+            case "Array.prototype.concat":
+            case "Array.prototype.reverse": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => {
+                    flow(element, site.element);
+                    if (name === "Array.prototype.filter")
+                        callback(0, [element, element], new FlowNode());
+                });
+                if (name === "Array.prototype.concat")
+                    for (const arg of args)
+                        rule(arg, (allocation) => {
+                            if (isArraySite(allocation))
+                                flow(allocation.element, site.element);
+                        });
+                return;
+            }
+            case "Array.prototype.map": {
+                const site = arraySite(at.node);
+                add(result, site);
+                elements((element) => callback(0, [element], site.element));
+                return;
+            }
+            case "Array.prototype.reduce": {
+                const accumulator = new FlowNode();
+                if (args[1]) flow(args[1], accumulator);
+                elements((element) => {
+                    flow(element, accumulator);
+                    callback(0, [accumulator, element], accumulator);
+                });
+                flow(accumulator, result);
+                return;
+            }
+            default:
+                return;
+        }
+    }
+
+    function block(body: IrBlock, fn: IrFunction): void {
+        for (const statement of body.statements) statementFlows(statement, fn);
+    }
+
+    function statementFlows(statement: IrStatement, fn: IrFunction): void {
+        switch (statement.kind) {
+            case "expression":
+                expression(statement.value, fn);
+                return;
+            case "declare":
+                if (statement.initializer)
+                    flow(
+                        expression(statement.initializer, fn),
+                        node(statement.local),
+                    );
+                return;
+            case "block":
+            case "labeled":
+                block(statement.body, fn);
+                return;
+            case "if":
+                expression(statement.test, fn);
+                block(statement.then, fn);
+                if (statement.otherwise) block(statement.otherwise, fn);
+                return;
+            case "loop":
+                if (statement.test) expression(statement.test, fn);
+                if (statement.update) expression(statement.update, fn);
+                block(statement.body, fn);
+                return;
+            case "for-of": {
+                const iterable = expression(statement.iterable, fn);
+                const local = node(statement.local);
+                const entries = entryLoops.has(statement.local)
+                    ? new FlowNode()
+                    : undefined;
+                if (entries) entryValues.set(statement.iterable, entries);
+                rule(iterable, (allocation) => {
+                    if (isArraySite(allocation))
+                        flow(allocation.element, local);
+                    else if (entries && isMapSite(allocation))
+                        flow(allocation.element, entries);
+                });
+                // A map's values (`mapIteration`); its keys are primitives.
+                const iteration = mapIteration(statement.iterable);
+                if (iteration?.part === "values")
+                    rule(node(iteration.receiver), (allocation) => {
+                        if (isMapSite(allocation))
+                            flow(allocation.element, local);
+                    });
+                block(statement.body, fn);
+                return;
+            }
+            case "for-in":
+                expression(statement.object, fn);
+                block(statement.body, fn);
+                return;
+            case "switch":
+                expression(statement.discriminant, fn);
+                for (const each of statement.cases) {
+                    if (each.test) expression(each.test, fn);
+                    block(each.body, fn);
+                }
+                return;
+            case "break":
+            case "continue":
+                return;
+            case "return":
+                if (statement.value)
+                    flow(expression(statement.value, fn), returned(fn));
+                return;
+            case "throw":
+                expression(statement.value, fn);
+                return;
+            case "try":
+                block(statement.body, fn);
+                if (statement.handler) block(statement.handler, fn);
+                if (statement.finalizer) block(statement.finalizer, fn);
+                return;
+        }
+    }
+
+    // A method or a constructor runs on the instances of its class and of
+    // the classes extending it, called or not.
+    for (const layout of program.layouts)
+        for (let owner = layout.class; owner; owner = owner.base)
+            for (const fn of [
+                ...owner.methods.values(),
+                ...(owner.construct ? [owner.construct] : []),
+            ])
+                add(receiver(fn), layout);
+    // An accessor runs on the instances of its class and of the classes
+    // extending it: its getter's result is the property's value, its
+    // setter's parameter what is stored.
+    for (const layout of program.layouts)
+        for (let owner = layout.class; owner; owner = owner.base)
+            for (const [name, accessor] of owner.accessors) {
+                const slot = field(layout, name);
+                storeInto(slot, undefined);
+                const self = new FlowNode();
+                add(self, layout);
+                if (accessor.get) call(accessor.get, [], slot, self);
+                if (accessor.set)
+                    call(accessor.set, [slot], new FlowNode(), self);
+            }
+    for (const fn of program.functions) {
+        current = fn;
+        for (const parameter of fn.parameters)
+            if (parameter.initializer)
+                flow(
+                    expression(parameter.initializer, fn),
+                    node(parameter.local),
+                );
+        block(fn.body, fn);
+    }
+    // To the fixed point: each allocation a node gains fires its rules and
+    // reaches its targets once.
+    for (let next = pending.pop(); next; next = pending.pop()) {
+        const [at, value] = next;
+        for (const target of at.targets) add(target, value);
+        for (const fire of at.rules) fire(value);
+    }
+
+    // A function's layouts are those its calls return.
+    const storedNode = (value: IrStored): FlowNode | undefined =>
+        "body" in value
+            ? returns.get(value)
+            : "layout" in value && "field" in value
+              ? fields.get(`${value.layout.id}.${value.field.name}`)
+              : nodes.get(value);
+
+    return {
+        awaitedOnly,
+        entryLoops,
+        tested,
+        numericOperands,
+        nodes,
+        fields,
+        returns,
+        receivers,
+        sites,
+        typedSites,
+        dictionarySites,
+        setSites,
+        mapSites,
+        slotStores,
+        reshaped,
+        spreads,
+        field,
+        lacking,
+        fieldsOf,
+        fieldType,
+        keyedFields,
+        storedNode,
+    };
+}

@@ -743,44 +743,6 @@ export function directPropertyPrecision(
     return direct.scalarPrecision ?? "float";
 }
 
-export interface AssignmentContext
-    extends
-        DeterministicRandomContext,
-        Pick<
-            LoweringServices,
-            | "options"
-            | "evaluationOrder"
-            | "libraryGlobal"
-            | "isRuntimeResourceConstruction"
-            | "isRuntimeCallback"
-            | "symbols"
-            | "isInRuntimeControlFlow"
-            | "checker"
-            | "program"
-            | "expectStaticArrayElements"
-            | "sceneManifest"
-            | "hasRegisteredScene"
-            | "hasFeature"
-            | "resolveStaticExpression"
-            | "compileValue"
-            | "objectProperty"
-            | "unwrap"
-            | "importedName"
-            | "assetRegistry"
-            | "emit"
-            | "allocateTemporaryCppName"
-            | "reachFeature"
-            | "propertyName"
-            | "probeStaticArrayLiteral"
-            | "compileStaticString"
-            | "withRecordScopes"
-            | "compileStoredDataFunction"
-            | "cppString"
-            | "dataValue"
-            | "runGenerationFunction"
-            | "fail"
-        > {}
-
 /** Why a scene light list length store other than `= 0` refuses. */
 export const SCENE_LIGHT_LIST_CLEAR_ONLY =
     "Reached scene light list assignment supports clearing to zero.";
@@ -821,7 +783,6 @@ export function lightVectorComponentCpp(
 
 import ts from "typescript";
 
-import { type DeterministicRandomContext } from "./deterministic-random.js";
 import { lightKindFacts } from "./types.js";
 import type { AssetMeshWalk, Feature, LightKind, Value } from "./types.js";
 import { type PbrTextureSlot } from "./pbr-texture-slots.js";
@@ -919,10 +880,7 @@ export function lightShadowGeneratorStoreCpp(
  */
 export function recordMeshMaterialStore(
     context: Pick<LoweringServices, "sceneManifest">,
-    target: Pick<
-        Value,
-        "sceneMeshIndex" | "sceneMeshProfileIndex" | "possibleSceneMeshProfiles"
-    >,
+    target: Pick<Value, "sceneMeshIndex" | "possibleSceneMeshProfiles">,
     material: Value,
     fail: (reason: string) => never,
 ): void {
@@ -931,7 +889,7 @@ export function recordMeshMaterialStore(
     // name its casters before assigning their materials -- which is
     // why the mesh's own Value does not carry the graph: this map is
     // the one producer of the pair.
-    const meshProfile = target.sceneMeshIndex ?? target.sceneMeshProfileIndex;
+    const meshProfile = target.sceneMeshIndex;
     if (
         meshProfile === undefined &&
         !target.possibleSceneMeshProfiles?.length &&
@@ -1002,37 +960,17 @@ export function meshBoundSide(property: string): "min" | "max" | undefined {
 
 /**
  * A mesh's `boundMin` or `boundMax` store (`meshBoundSide`): the record's
- * override of that side, the value as a `bbl::Vec3`, and its flag.
+ * override of that side, as either a `bbl::Vec3` value or a live source
+ * callable returning one.
  */
 export function meshBoundOverrideCpp(
     engine: string,
     mesh: string,
     side: "min" | "max",
     value: string,
-): readonly [string, string] {
+): string {
     const record = recordAt(`${engine}.meshes`, mesh);
-    return [
-        `${record}.bounds_${side}_override = ${value};`,
-        `${record}.has_bounds_${side}_override = true;`,
-    ];
-}
-
-/**
- * A mesh's `boundMin` or `boundMax` store of an array scene code may
- * still write (`meshBoundSide`): the record's live source of that side,
- * `source` a callable returning the array's lanes as a `bbl::Vec3`.
- */
-export function meshBoundSourceCpp(
-    engine: string,
-    mesh: string,
-    side: "min" | "max",
-    source: string,
-): readonly [string, string] {
-    const record = recordAt(`${engine}.meshes`, mesh);
-    return [
-        `${record}.bounds_${side}_source = ${source};`,
-        `${record}.has_bounds_${side}_override = true;`,
-    ];
+    return `${record}.bounds_${side}_override = ${value};`;
 }
 
 /** The family a material's record proves (`standardMaterial`, `isPbrMaterialValue`); undefined for none. */
@@ -1250,14 +1188,15 @@ export function storedDiffuseOperand(
 ): string {
     return storage === "stored"
         ? stored
-        : `std::get<bbl::${storage === "file" ? "FileTexture" : "PixelsTexture"}>(${stored})`;
+        : storage === "file"
+          ? `bbl::stored_file_texture(${stored})`
+          : `std::get<bbl::PixelsTexture>(${stored})`;
 }
 
 /**
  * The setter a Standard material's diffuse slot takes a texture of
- * `storage` through, and the features it reaches: a stored texture (a file
- * or pixels one a collection holds, or a render target's texture as the
- * file facade `retainedRenderTextureCpp` makes) dispatches at run time.
+ * `storage` through, and the features it reaches: a stored texture (a file,
+ * pixels, solid or render-target alternative) dispatches at run time.
  */
 export function standardDiffuseTexture(
     storage: "stored" | "pixels" | "file" | "solid",

@@ -2,52 +2,73 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { parseArgs } from "node:util";
 import { PNG } from "pngjs";
-import { writeJsonRecord } from "../dist/src/tooling/records.js";
 import {
     androidCaptureSettings,
     verifyAndroidNativeRun,
 } from "../dist/src/android-capture.js";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import { resolveScene } from "../dist/src/scene-registry.js";
 import { parseBackendName } from "../dist/src/tooling/backends.js";
+import {
+    hasHelpFlag,
+    parseFlags,
+    usageFromSpec,
+} from "../dist/src/tooling/flags.js";
+import { writeReport } from "../dist/src/tooling/reports.js";
 
-const { values } = parseArgs({
-    options: {
-        adb: { type: "string" },
-        device: { type: "string" },
-        output: { type: "string" },
-        apk: { type: "string" },
-        scene: { type: "string" },
-        backend: { type: "string", default: "sdl_gpu" },
-        "canvas-only": { type: "boolean", default: false },
-        "render-state": { type: "boolean", default: false },
-        app: { type: "string", default: "org.bblite.prototype" },
-    },
-});
-if (!values.adb || !values.output || !values.apk)
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = {
+    value: [
+        "--adb",
+        "--device",
+        "--output",
+        "--apk",
+        "--scene",
+        "--backend",
+        "--app",
+    ],
+    boolean: ["--canvas-only", "--render-state"],
+};
+const USAGE = `Usage: node tools/android-smoke.mjs ${usageFromSpec(FLAGS)}`;
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "android-smoke");
+const adbPath = parsed.values.get("--adb");
+const outputDir = parsed.values.get("--output");
+const apk = parsed.values.get("--apk");
+if (!adbPath || !outputDir || !apk)
     throw new Error("Use --adb, --output, --apk and optionally --device.");
-const adbPath = values.adb;
-const apk = values.apk;
-const backend = parseBackendName(values.backend, "--backend", false);
-const output = resolve(values.output);
+holdDistLock("android-smoke");
+const deviceSerial = parsed.values.get("--device");
+const sceneId = parsed.values.get("--scene");
+const renderState = parsed.flags.has("--render-state");
+const backend = parseBackendName(
+    parsed.values.get("--backend") ?? "sdl_gpu",
+    "--backend",
+    false,
+);
+const output = resolve(outputDir);
 mkdirSync(output, { recursive: true });
-const selector = values.device ? ["-s", values.device] : [];
+const selector = deviceSerial ? ["-s", deviceSerial] : [];
 /** @param {string[]} args */
-function adb(...args) {
-    return execFileSync(adbPath, [...selector, ...args], {
+const adb = (...args) =>
+    execFileSync(adbPath, [...selector, ...args], {
         timeout: 15000,
         maxBuffer: 16 * 1024 * 1024,
         windowsHide: true,
     });
-}
 const runId = randomUUID();
-const app = values.app;
+const app = parsed.values.get("--app") ?? "org.bblite.prototype";
 if (!/^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$/.test(app))
     throw new Error("Invalid application ID.");
 const { captureEnvironment, captureFrame } = androidCaptureSettings(
-    values.scene ? resolveScene(values.scene) : undefined,
-    { canvasOnly: values["canvas-only"], backend },
+    sceneId ? resolveScene(sceneId) : undefined,
+    { canvasOnly: parsed.flags.has("--canvas-only"), backend },
 );
 /**
  * @type {{
@@ -75,9 +96,7 @@ const receipt = {
     api: adb("shell", "getprop", "ro.build.version.sdk").toString().trim(),
     backend,
     passed: false,
-    ...(values.scene
-        ? { scene: values.scene, captureFrame, captureEnvironment }
-        : {}),
+    ...(sceneId ? { scene: sceneId, captureFrame, captureEnvironment } : {}),
 };
 try {
     adb("shell", "am", "force-stop", app);
@@ -149,7 +168,7 @@ try {
             "--ez",
             "capture",
             "true",
-            ...(values["render-state"] ? ["--ez", "renderState", "true"] : []),
+            ...(renderState ? ["--ez", "renderState", "true"] : []),
         );
         await finished;
     } finally {
@@ -162,7 +181,7 @@ try {
     const bytes = adb("exec-out", "run-as", app, "cat", "files/capture.png");
     const png = PNG.sync.read(bytes);
     writeFileSync(join(output, "capture.png"), bytes);
-    if (values["render-state"]) {
+    if (renderState) {
         const capture = adb(
             "exec-out",
             "run-as",
@@ -203,6 +222,10 @@ try {
     receipt.error = error instanceof Error ? error.message : String(error);
     throw error;
 } finally {
-    writeJsonRecord(join(output, "report.json"), receipt);
+    writeReport(
+        join(output, "report.json"),
+        { tool: "android-smoke", backend },
+        receipt,
+    );
     adb("shell", "am", "force-stop", app);
 }

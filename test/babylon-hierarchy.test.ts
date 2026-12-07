@@ -137,7 +137,7 @@ test("the complete Babylon loader preserves parent chains, split meshes and root
                 "nested",
             ],
         );
-        assert.equal(babylonRenderableCount(document), expected.length);
+        assert.equal(await babylonRenderableCount(document), expected.length);
     } finally {
         imported.release();
     }

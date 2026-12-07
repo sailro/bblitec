@@ -1,0 +1,846 @@
+import ts from "typescript";
+import { keyIndex } from "../compiler/syntax.js";
+import { site } from "./print.js";
+import { unionMembers } from "../compiler/type-facts.js";
+import {
+    engineCallName,
+    type IrCallee,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrProgram,
+    type IrRepresentation,
+    type IrStored,
+} from "./model.js";
+import { walkFunction } from "./walk.js";
+// Read at call time only: intrinsics.ts reaches storage.ts through its imports.
+import {
+    NATIVE_ARRAY_INTRINSICS,
+    NATIVE_SET_INTRINSICS,
+    NATIVE_SPREAD_INTRINSICS,
+    nativeArrayCallbackIndex,
+    nativeContainerProperty,
+    typedArrayMethod,
+} from "./intrinsics.js";
+import { engineOperation, typedArrayElementCpp } from "../engine-operations.js";
+import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
+import type { StorageFlowResult } from "./storage-flow.js";
+import {
+    DATA_VIEW,
+    absentOf,
+    calledFunction,
+    constantIndex,
+    directCallback,
+    isArraySite,
+    isDictionarySite,
+    isFunction,
+    isLayout,
+    isMapSite,
+    isSetSite,
+    isTypedSite,
+    mapIteration,
+    mapMethodCall,
+    nativeMapMethod,
+    representationOf,
+    storesValue,
+    type Allocation,
+    type ArraySite,
+} from "./storage-types.js";
+
+/** Whether native code spells an intrinsic over a native array receiver. */
+function nativeArrayMethod(name: string): boolean {
+    return NATIVE_ARRAY_INTRINSICS.has(name);
+}
+
+/** The syntax a use is in (`IrStorage.report`): its parent's kind, a call's callee. */
+function useContext(node: ts.Node): string {
+    let parent = node.parent;
+    while (
+        parent &&
+        (ts.isParenthesizedExpression(parent) ||
+            ts.isAsExpression(parent) ||
+            ts.isNonNullExpression(parent))
+    )
+        parent = parent.parent;
+    if (!parent) return "no syntax";
+    const kind = ts.SyntaxKind[parent.kind];
+    return ts.isCallExpression(parent) || ts.isNewExpression(parent)
+        ? `${kind} ${parent.expression.getText().slice(0, 60)}`
+        : ts.isPropertyAccessExpression(parent)
+          ? `${kind} .${parent.name.text}`
+          : kind;
+}
+
+export interface NativeUsesContext {
+    readonly program: IrProgram;
+    readonly checker: ts.TypeChecker;
+    readonly flow: StorageFlowResult;
+    readonly bakedVideos: boolean;
+    readonly representation: (value: IrStored) => IrRepresentation;
+    readonly nativeClasses: ReadonlySet<IrClass>;
+    readonly dynamicFunctions: ReadonlyMap<IrFunction, string>;
+    readonly directLocal: (value: IrExpression & { kind: "call" }) => boolean;
+    readonly readsThis: (fn: IrFunction) => boolean;
+    readonly isCandidate: (value: Allocation) => boolean;
+    readonly find: (value: Allocation) => Allocation;
+    readonly escape: (value: Allocation, reason: string) => void;
+    readonly holds: (value: object) => readonly Allocation[];
+    readonly fieldNames: (layouts: readonly IrLayout[]) => string[];
+    readonly lacked: (layouts: readonly IrLayout[], name: string) => boolean;
+    readonly keys: (layout: IrLayout) => string;
+    readonly viewedBuffers: ReadonlySet<IrExpression>;
+}
+
+export interface NativeUsesResult {
+    readonly typedCopies: readonly [IrExpression, IrExpression][];
+    readonly indexedRecords: ReadonlySet<IrLayout>;
+    readonly notTuples: Set<ArraySite>;
+    readonly lengthReads: ReadonlySet<ArraySite>;
+}
+
+/**
+ * Walks every expression and statement in the program to verify that every
+ * use of a candidate allocation is one native code spells, escaping any
+ * candidate encountered in an unsupported use and collecting typed-array
+ * copy pairs, indexed records, and tuple eligibility metadata.
+ */
+export function checkNativeUses(context: NativeUsesContext): NativeUsesResult {
+    const {
+        program,
+        checker,
+        flow,
+        bakedVideos,
+        representation,
+        nativeClasses,
+        dynamicFunctions,
+        directLocal,
+        readsThis,
+        isCandidate,
+        find,
+        escape,
+        holds,
+        fieldNames,
+        lacked,
+        keys,
+        viewedBuffers,
+    } = context;
+    const { entryLoops, fields, slotStores, lacking, fieldsOf, keyedFields } =
+        flow;
+
+    // The typed arrays copied one into the other (`target.set(source)`):
+    // native together, or dynamic together.
+    const typedCopies: [IrExpression, IrExpression][] = [];
+    // The uses native code spells, by the expression used.
+    const uses = new Map<IrExpression, (value: Allocation) => boolean>();
+    const use = (
+        value: IrExpression | undefined,
+        allowed: (native: Allocation) => boolean = () => true,
+    ): void => {
+        if (value) uses.set(value, allowed);
+    };
+
+    // An engine operation takes a typed array of its parameter's
+    // elements (`EngineArgument` "typed-array", "pixels") as it is.
+    const engineTypedArguments = (
+        call: IrExpression & { kind: "call" },
+    ): void => {
+        const name = engineCallName(call);
+        const operation =
+            name === undefined ? undefined : engineOperation(name);
+        if (!operation) return;
+        // An absorbed parameter (the engine reach spells it) takes the
+        // typed array its pinned signature names (an optional one too),
+        // given one that is present.
+        const signature = ts.isCallExpression(call.node)
+            ? checker.getResolvedSignature(call.node)
+            : undefined;
+        const absent = (type: ts.Type) =>
+            (type.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null)) !== 0;
+        const signed = (
+            index: number,
+            argument: IrExpression,
+        ): string | undefined => {
+            const symbol = signature?.parameters[index];
+            const type =
+                symbol && checker.getTypeOfSymbolAtLocation(symbol, call.node);
+            const named = type
+                ? unionMembers(type).filter((member) => !absent(member))
+                : [];
+            return named.length === 1 &&
+                !unionMembers(argument.type).some(absent)
+                ? typedArrayClassElementCpp(
+                      named[0]!.getSymbol()?.getName() ?? "",
+                  )
+                : undefined;
+        };
+        call.arguments.forEach((argument, index) => {
+            const parameter = operation.parameters[index];
+            const element =
+                parameter?.kind === "typed-array"
+                    ? typedArrayElementCpp(parameter.element)
+                    : parameter?.kind === "pixels"
+                      ? "std::uint8_t"
+                      : parameter?.kind === "absorbed"
+                        ? signed(index, argument.value)
+                        : undefined;
+            if (element && !argument.spread)
+                use(
+                    argument.value,
+                    (native) => isTypedSite(native) && native.type === element,
+                );
+        });
+    };
+
+    const hasField = (name: string) => (native: Allocation) =>
+        isDictionarySite(native) ||
+        (isLayout(native)
+            ? native.class
+                ? native.fields.some((each) => each.name === name) ||
+                  native.class.accessors.has(name)
+                : // A literal's struct has every field of the literals
+                  // held with it.
+                  program.layouts.some(
+                      (layout) =>
+                          isCandidate(layout) &&
+                          find(layout) === find(native) &&
+                          fieldsOf(layout).includes(name),
+                  )
+            : nativeContainerProperty(
+                  isMapSite(native) || isSetSite(native)
+                      ? "collection"
+                      : isTypedSite(native)
+                        ? native.type === DATA_VIEW
+                            ? "dataview"
+                            : "typed"
+                        : "array",
+                  name,
+              ) !== undefined);
+
+    // A literal whose group's literals all hold the same fields from the
+    // start: a spread or `Object.values` reads each.
+    const fixedFields = (native: Allocation): boolean =>
+        isLayout(native) &&
+        native.kind === "literal" &&
+        program.layouts
+            .filter(
+                (layout) =>
+                    isCandidate(layout) && find(layout) === find(native),
+            )
+            .every(
+                (layout) =>
+                    lacking(layout).length === 0 &&
+                    keys(layout) === keys(native),
+            );
+
+    // A literal of a group some of whose literals lack a field, where
+    // every store of such a field is seen and gives no undefined: its
+    // none stands for not set, which a spread into `into` skips; a
+    // field of `into` it may so leave unset is one a member of `into`
+    // sets, or one its type admits undefined in.
+    const unsetSkipped = (
+        native: Allocation,
+        into: IrExpression & { kind: "object-members" },
+    ): boolean => {
+        if (!isLayout(native) || native.kind !== "literal") return false;
+        const group = program.layouts.filter(
+            (layout) => isCandidate(layout) && find(layout) === find(native),
+        );
+        const members = new Set(
+            into.members.flatMap((member) =>
+                member.kind === "field"
+                    ? [into.layout.fields[member.field]!.name]
+                    : [],
+            ),
+        );
+        return fieldNames(group)
+            .filter((name) => lacked(group, name))
+            .every((name) => {
+                const target = into.layout.fields.find(
+                    (each) => each.name === name,
+                );
+                const readsUndefined =
+                    members.has(name) ||
+                    (target !== undefined &&
+                        ["undefined", "both"].includes(absentOf(target.type)));
+                return (
+                    readsUndefined &&
+                    group.every((layout) => {
+                        const slot = fields.get(`${layout.id}.${name}`);
+                        return (slot ? (slotStores.get(slot) ?? []) : []).every(
+                            (store) =>
+                                store !== undefined &&
+                                (store.type.flags &
+                                    (ts.TypeFlags.Any |
+                                        ts.TypeFlags.Unknown)) ===
+                                    0 &&
+                                absentOf(store.type) !== "undefined" &&
+                                absentOf(store.type) !== "both",
+                        );
+                    })
+                );
+            });
+    };
+
+    // A dictionary at a key its type says is a string.
+    const dictionary = (key: IrExpression) => (native: Allocation) =>
+        isDictionarySite(native) &&
+        representationOf(checker, key.type, bakedVideos).kind === "string";
+
+    // The C++ elements of a typed array whose `method` an intrinsic
+    // callee calls on it.
+    const typedMethod = (
+        callee: IrCallee,
+        method: string,
+    ): string | undefined => {
+        const typed =
+            callee.kind === "intrinsic" &&
+            callee.receiver &&
+            typedArrayMethod(callee.name);
+        return typed && typed.method === method ? typed.element : undefined;
+    };
+
+    // An array's or a typed array's elements, read and stored by index.
+    const indexed = (native: Allocation) =>
+        isArraySite(native) || isTypedSite(native);
+
+    // A literal whose keys are all array indices (`{ [Block.STONE]: ... }`),
+    // read at a computed number: a record of native values by index.
+    const indexedRecords = new Set<IrLayout>();
+    // The arrays a use reads or writes other than at a constant index
+    // (an array method, a loop over it, a computed index, a length
+    // set), which are no tuples; the ones whose length a use reads.
+    const notTuples = new Set<ArraySite>();
+    const lengthReads = new Set<ArraySite>();
+    const breakTuple = (value: IrExpression | undefined): void => {
+        for (const held of value ? holds(value) : [])
+            if (isArraySite(held)) notTuples.add(held);
+    };
+
+    // A struct at a key its type names its fields of.
+    const keyed = (key: IrExpression) => (native: Allocation) =>
+        isLayout(native) && keyedFields(key, native) !== undefined;
+    const record = (native: Allocation): native is IrLayout =>
+        isLayout(native) &&
+        native.kind === "literal" &&
+        native.fields.length > 0 &&
+        native.fields.every((each) => keyIndex(each.name) !== undefined);
+    const array = (native: Allocation) => isArraySite(native);
+    // A function taking each argument as given (a default where absent).
+    const plain = (fn: IrFunction): boolean =>
+        fn.parameters.every((parameter) => !parameter.rest);
+    // A method of a native class, called on its instance; or a field
+    // of it holding functions that read no `this`, called as values.
+    const nativeMethod = (name: string) => (native: Allocation) =>
+        isLayout(native) &&
+        native.kind === "class" &&
+        native.class !== undefined &&
+        (native.class.methods.has(name) ||
+            (native.fields.some((each) => each.name === name) &&
+                [...(fields.get(`${native.id}.${name}`)?.values ?? [])].every(
+                    (held) => isFunction(held) && !readsThis(held),
+                )));
+    const direct = (value: IrExpression & { kind: "call" }) => {
+        if (value.optional) return false;
+        const callee = value.callee;
+        const fn =
+            callee.kind === "function" && !callee.receiver
+                ? callee.function
+                : directLocal(value) && callee.kind === "value"
+                  ? (calledFunction(callee.value) ?? undefined)
+                  : undefined;
+        return fn !== undefined && !dynamicFunctions.has(fn) && plain(fn);
+    };
+
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (value) => {
+                switch (value.kind) {
+                    case "property":
+                        // A typed array's buffer a native DataView views.
+                        if (value.name === "buffer" && viewedBuffers.has(value))
+                            use(
+                                value.object,
+                                (native) =>
+                                    isTypedSite(native) &&
+                                    native.type !== DATA_VIEW,
+                            );
+                        else use(value.object, hasField(value.name));
+                        if (value.name === "length")
+                            for (const held of holds(value.object))
+                                if (isArraySite(held)) lengthReads.add(held);
+                        return;
+                    case "element": {
+                        if (constantIndex(value.index) === undefined)
+                            breakTuple(value.object);
+                        const numbered =
+                            representation(value.index).kind === "number";
+                        use(
+                            value.object,
+                            (native) =>
+                                indexed(native) ||
+                                (numbered && record(native)) ||
+                                keyed(value.index)(native) ||
+                                dictionary(value.index)(native),
+                        );
+                        if (numbered)
+                            for (const held of holds(value.object))
+                                if (isCandidate(held) && record(held))
+                                    indexedRecords.add(held);
+                        return;
+                    }
+                    case "assign": {
+                        const target = value.target;
+                        // A field stored; a native array's length set.
+                        if (target.kind === "property")
+                            use(
+                                target.object,
+                                (native) =>
+                                    ((isLayout(native) ||
+                                        isDictionarySite(native)) &&
+                                        hasField(target.name)(native)) ||
+                                    (target.name === "length" &&
+                                        isArraySite(native)),
+                            );
+                        else if (target.kind === "element")
+                            use(
+                                target.object,
+                                (native) =>
+                                    indexed(native) ||
+                                    keyed(target.index)(native) ||
+                                    dictionary(target.index)(native),
+                            );
+                        if (
+                            (target.kind === "element" &&
+                                constantIndex(target.index) === undefined) ||
+                            (target.kind === "property" &&
+                                target.name === "length")
+                        )
+                            breakTuple(target.object);
+                        // A store into an object the analysis does not
+                        // follow (an engine object's property) is dynamic.
+                        const into =
+                            target.kind === "property" ||
+                            target.kind === "element"
+                                ? holds(target.object)
+                                : [];
+                        if (
+                            storesValue(value) &&
+                            (target.kind === "local" ||
+                                target.kind === "static" ||
+                                (target.kind === "property" &&
+                                    into.length > 0 &&
+                                    into.every(
+                                        (each) =>
+                                            isLayout(each) ||
+                                            isDictionarySite(each),
+                                    )) ||
+                                (target.kind === "element" &&
+                                    into.length > 0 &&
+                                    into.every(
+                                        (each) =>
+                                            isArraySite(each) ||
+                                            isTypedSite(each) ||
+                                            isDictionarySite(each) ||
+                                            (isLayout(each) &&
+                                                keyedFields(
+                                                    target.index,
+                                                    each,
+                                                ) !== undefined),
+                                    )))
+                        )
+                            use(value.value);
+                        return;
+                    }
+                    case "update": {
+                        const target = value.target;
+                        if (target.kind === "property")
+                            use(
+                                target.object,
+                                (native) =>
+                                    isLayout(native) &&
+                                    hasField(target.name)(native),
+                            );
+                        else if (target.kind === "element") {
+                            use(target.object, indexed);
+                            if (constantIndex(target.index) === undefined)
+                                breakTuple(target.object);
+                        }
+                        return;
+                    }
+                    case "call":
+                        if (direct(value))
+                            value.arguments.forEach((argument) => {
+                                if (!argument.spread) use(argument.value);
+                            });
+                        else if (
+                            value.callee.kind === "value" &&
+                            !value.optional &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            )
+                        ) {
+                            // A native closure is called directly with
+                            // what it takes.
+                            use(value.callee.value, isFunction);
+                            if (holds(value.callee.value).length > 0)
+                                value.arguments.forEach((argument) =>
+                                    use(argument.value),
+                                );
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            nativeArrayMethod(value.callee.name) &&
+                            (nativeArrayCallbackIndex(value.callee.name) ===
+                                undefined ||
+                                directCallback(value))
+                        ) {
+                            use(value.callee.receiver, array);
+                            breakTuple(value.callee.receiver);
+                            // What a dynamic array takes is dynamic.
+                            if (
+                                value.callee.receiver &&
+                                holds(value.callee.receiver).length > 0
+                            )
+                                value.arguments.forEach((argument, index) => {
+                                    if (!argument.spread) use(argument.value);
+                                    // `push(...values)` and `splice(at,
+                                    // count, ...values)` of a native array.
+                                    else if (
+                                        value.callee.kind === "intrinsic" &&
+                                        (value.callee.name ===
+                                            "Array.prototype.push" ||
+                                            (value.callee.name ===
+                                                "Array.prototype.splice" &&
+                                                index >= 2 &&
+                                                index ===
+                                                    value.arguments.length - 1))
+                                    ) {
+                                        use(argument.value, array);
+                                        breakTuple(argument.value);
+                                    }
+                                });
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.receiver &&
+                            value.callee.name.startsWith(
+                                `${DATA_VIEW}.prototype.get`,
+                            )
+                        ) {
+                            // A native DataView's getters.
+                            use(
+                                value.callee.receiver,
+                                (native) =>
+                                    isTypedSite(native) &&
+                                    native.type === DATA_VIEW,
+                            );
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            typedMethod(value.callee, "fill") &&
+                            value.arguments.length === 1
+                        ) {
+                            use(value.callee.receiver, isTypedSite);
+                            use(value.arguments[0]!.value);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            typedMethod(value.callee, "set") &&
+                            (value.arguments.length === 1 ||
+                                value.arguments.length === 2) &&
+                            value.arguments.every(
+                                (argument) => !argument.spread,
+                            )
+                        ) {
+                            // A typed array's copy of another of its
+                            // elements, at an offset.
+                            const element = typedMethod(value.callee, "set");
+                            use(value.callee.receiver, isTypedSite);
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    isTypedSite(native) &&
+                                    native.type === element,
+                            );
+                            use(value.arguments[1]?.value);
+                            typedCopies.push([
+                                value.callee.receiver!,
+                                value.arguments[0]!.value,
+                            ]);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            (typedMethod(value.callee, "slice") ||
+                                typedMethod(value.callee, "subarray"))
+                        ) {
+                            // A typed array's range, of number bounds:
+                            // native with its typed array, or dynamic.
+                            if (
+                                value.arguments.length <= 2 &&
+                                value.arguments.every(
+                                    (argument) =>
+                                        !argument.spread &&
+                                        representationOf(
+                                            checker,
+                                            argument.value.type,
+                                            bakedVideos,
+                                        ).kind === "number",
+                                )
+                            )
+                                use(value.callee.receiver, isTypedSite);
+                            typedCopies.push([value.callee.receiver!, value]);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            mapMethodCall(value) &&
+                            nativeMapMethod(mapMethodCall(value)!.name)
+                        ) {
+                            const receiver = mapMethodCall(value)!.receiver;
+                            use(receiver, isMapSite);
+                            if (holds(receiver).length > 0)
+                                value.arguments.forEach((argument) => {
+                                    if (!argument.spread) use(argument.value);
+                                });
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Object.keys" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        ) {
+                            // A struct's keys are its fields' names,
+                            // where its literals share them.
+                            const keyedValue = value.arguments[0]!.value;
+                            use(keyedValue, isLayout);
+                            for (const held of holds(keyedValue))
+                                if (isCandidate(held) && isLayout(held)) {
+                                    const root = find(held);
+                                    const layouts = program.layouts.filter(
+                                        (layout) =>
+                                            isCandidate(layout) &&
+                                            find(layout) === root,
+                                    );
+                                    const lists = new Set(layouts.map(keys));
+                                    if (
+                                        lists.size > 1 ||
+                                        layouts.some(
+                                            (layout) =>
+                                                lacking(layout).length > 0,
+                                        )
+                                    )
+                                        escape(
+                                            held,
+                                            "its keys are read, which its literals do not share or stores may add to",
+                                        );
+                                }
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            NATIVE_SPREAD_INTRINSICS.has(value.callee.name) &&
+                            value.arguments.length === 1 &&
+                            value.arguments[0]!.spread
+                        ) {
+                            // `Math.min(...values)` of a native array.
+                            use(value.arguments[0]!.value, array);
+                            breakTuple(value.arguments[0]!.value);
+                        } else if (
+                            value.callee.kind === "intrinsic" &&
+                            value.callee.name === "Object.values" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        )
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    fixedFields(native) ||
+                                    isDictionarySite(native),
+                            );
+                        else if (
+                            value.callee.kind === "intrinsic" &&
+                            NATIVE_SET_INTRINSICS.has(value.callee.name)
+                        )
+                            // A native set's members are primitives,
+                            // taken as its kind.
+                            use(value.callee.receiver, isSetSite);
+                        else if (value.callee.kind === "method") {
+                            const name = value.callee.name;
+                            use(
+                                value.callee.receiver,
+                                (native) =>
+                                    nativeMethod(name)(native) ||
+                                    (isMapSite(native) &&
+                                        nativeMapMethod(name)),
+                            );
+                            // What a native class's method or a native
+                            // map takes stays native while they do.
+                            const receivers = holds(value.callee.receiver);
+                            if (
+                                receivers.length > 0 &&
+                                (receivers.every(isMapSite) ||
+                                    receivers.every(
+                                        (each) =>
+                                            isLayout(each) &&
+                                            each.class?.methods.get(name) !==
+                                                undefined &&
+                                            plain(
+                                                each.class.methods.get(name)!,
+                                            ),
+                                    ))
+                            )
+                                value.arguments.forEach((argument) => {
+                                    if (!argument.spread) use(argument.value);
+                                });
+                        }
+                        engineTypedArguments(value);
+                        return;
+                    // A typed array copies a native number array's or
+                    // typed array's elements; a set, a native array's.
+                    case "new-intrinsic":
+                        if (
+                            value.name === "Set" &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        )
+                            use(value.arguments[0]!.value, isArraySite);
+                        else if (
+                            typedArrayClassElementCpp(value.name) &&
+                            value.arguments.length === 1 &&
+                            !value.arguments[0]!.spread
+                        )
+                            use(
+                                value.arguments[0]!.value,
+                                (native) =>
+                                    isArraySite(native) || isTypedSite(native),
+                            );
+                        return;
+                    case "new":
+                        if (
+                            nativeClasses.has(value.class) &&
+                            (!value.class.construct ||
+                                plain(value.class.construct))
+                        )
+                            value.arguments.forEach((argument) => {
+                                if (!argument.spread) use(argument.value);
+                            });
+                        return;
+                    // A native array or set spreads its elements into one.
+                    case "array":
+                        value.elements.forEach((element) => {
+                            if (!element.spread) use(element.value);
+                            else {
+                                use(
+                                    element.value,
+                                    (native) =>
+                                        array(native) || isSetSite(native),
+                                );
+                                breakTuple(element.value);
+                            }
+                        });
+                        return;
+                    case "object":
+                        value.fields.forEach((each) => use(each));
+                        return;
+                    // A spread copies a native literal's fields where
+                    // each of its literals has every one from the start.
+                    case "object-members":
+                        for (const member of value.members)
+                            if (member.kind === "field") use(member.value);
+                            else if (member.kind === "spread")
+                                use(
+                                    member.value,
+                                    (native) =>
+                                        fixedFields(native) ||
+                                        unsetSkipped(native, value),
+                                );
+                        return;
+                    case "binary":
+                        if (
+                            ["===", "!==", "==", "!="].includes(value.operator)
+                        ) {
+                            use(value.left);
+                            use(value.right);
+                        }
+                        // A dictionary's own keys and inherited members.
+                        else if (value.operator === "in")
+                            use(value.right, dictionary(value.left));
+                        return;
+                    case "delete":
+                        if (value.target.kind === "property")
+                            use(value.target.object, isDictionarySite);
+                        else if (value.target.kind === "element")
+                            use(
+                                value.target.object,
+                                dictionary(value.target.index),
+                            );
+                        return;
+                    case "unary":
+                        if (
+                            value.operator === "!" ||
+                            value.operator === "typeof"
+                        )
+                            use(value.operand);
+                        return;
+                    case "conditional":
+                        use(value.test);
+                        use(value.then);
+                        use(value.otherwise);
+                        return;
+                    case "logical":
+                        use(value.left);
+                        use(value.right);
+                        return;
+                    case "view":
+                        use(value.value);
+                        return;
+                }
+            },
+            (statement) => {
+                switch (statement.kind) {
+                    case "declare":
+                        use(statement.initializer);
+                        return;
+                    case "return":
+                    case "expression":
+                        use(statement.value);
+                        return;
+                    case "if":
+                    case "loop":
+                        use(statement.test);
+                        return;
+                    case "for-in":
+                        use(statement.object, isDictionarySite);
+                        return;
+                    case "for-of": {
+                        const iteration = mapIteration(statement.iterable);
+                        if (iteration) use(iteration.receiver, isMapSite);
+                        use(
+                            statement.iterable,
+                            (native) =>
+                                array(native) ||
+                                isSetSite(native) ||
+                                (isMapSite(native) &&
+                                    entryLoops.has(statement.local)),
+                        );
+                        breakTuple(statement.iterable);
+                        return;
+                    }
+                }
+            },
+        );
+    // A parameter's default is its value where none is given.
+    for (const fn of program.functions)
+        for (const parameter of fn.parameters) use(parameter.initializer);
+    for (const fn of program.functions)
+        walkFunction(fn, (value) => {
+            const allowed = uses.get(value);
+            const held = holds(value).filter(isCandidate);
+            if (held.length === 0) return;
+            for (const each of held)
+                if (!(allowed?.(each) ?? false))
+                    escape(
+                        each,
+                        `a use native code does not spell: ${value.kind} in ${useContext(value.node)} at ${site(value.node)}`,
+                    );
+        });
+
+    return {
+        typedCopies,
+        indexedRecords,
+        notTuples,
+        lengthReads,
+    };
+}

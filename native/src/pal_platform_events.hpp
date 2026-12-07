@@ -23,6 +23,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "pal_input_capabilities.hpp"
@@ -369,19 +370,24 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
 class PlatformInputReplay {
 public:
     PlatformInputReplay() {
+#if BBLITE_WORKERS
+        if (OffscreenRun::current())
+            return; // The Window owns the input tape.
+#endif
         const std::string source = environment_variable("BBLITE_INPUT_REPLAY");
+        if (source.empty())
+            return;
+        const std::string_view tape = source;
         std::size_t begin = 0;
-        while (begin <= source.size()) {
-            const std::size_t end = source.find(',', begin);
+        while (begin <= tape.size()) {
+            const std::size_t end = tape.find(',', begin);
             const std::size_t length =
-                end == std::string::npos ? source.size() - begin : end - begin;
-            codes_.push_back(source.substr(begin, length));
-            if (end == std::string::npos)
+                end == std::string_view::npos ? tape.size() - begin : end - begin;
+            entries_.push_back(parse_entry(tape.substr(begin, length)));
+            if (end == std::string_view::npos)
                 break;
             begin = end + 1;
         }
-        if (source.empty())
-            codes_.clear();
     }
 
     /**
@@ -408,99 +414,108 @@ public:
         if (OffscreenRun::current())
             return; // The Window owns the input tape.
 #endif
-        if (codes_.empty() || frame < 0 || frame == last_frame_)
+        if (entries_.empty() || frame < 0 || frame == last_frame_)
             return;
         last_frame_ = frame;
         const std::size_t index = engine.input_replay_next_frame;
-        if (index >= codes_.size())
+        if (index >= entries_.size())
             return;
         ++engine.input_replay_next_frame;
-        const std::string& code = codes_[index];
+        std::visit([&](const auto& entry) { dispatch_entry(entry, window, engine); },
+                   entries_[index]);
+    }
+
+private:
+    struct Noop {};
+    struct DocumentEntry {
+        std::string code;
+    };
+    struct UiWheel {
+        float y;
+    };
+    struct UiText {
+        std::string text;
+    };
+    struct WindowResize {
+        int width;
+        int height;
+    };
+    struct WindowClose {};
+    struct MouseMoveRight {};
+    struct UiPointer {
+        double x;
+        double y;
+        Uint8 button;
+        bool press;
+        bool release;
+    };
+    struct MouseButton {
+        Uint8 button;
+        bool press;
+        bool release;
+    };
+    struct KeyAction {
+        SDL_Scancode scancode;
+        bool control;
+        bool press;
+        bool release;
+    };
+    using Entry = std::variant<Noop, DocumentEntry, UiWheel, UiText, WindowResize, WindowClose,
+                               MouseMoveRight, UiPointer, MouseButton, KeyAction>;
+
+    static Entry parse_entry(std::string_view code) {
         if (code.empty() || code == "-" || code.starts_with("UiIdle@"))
-            return;
-        if (is_document_entry(code)) {
-            if (!document_entries_)
-                throw std::runtime_error("The input replay entry " + code +
-                                         " needs a Window realm's document.");
-            document_entries_(code);
-            return;
-        }
-        if (code == "UiWheelUp" || code == "UiWheelDown") {
-            const auto [x, y] = canvas_center(engine);
-            SDL_Event wheel{};
-            wheel.type = SDL_EVENT_MOUSE_WHEEL;
-            wheel.wheel.windowID = window_id(window);
-            wheel.wheel.which = replay_ui_mouse_id;
-            wheel.wheel.y = code == "UiWheelUp" ? 1.f : -1.f;
-            wheel.wheel.mouse_x = x;
-            wheel.wheel.mouse_y = y;
-            queue(wheel);
-            return;
-        }
+            return Noop{};
+        if (is_document_entry(code))
+            return DocumentEntry{std::string(code)};
+        if (code == "UiWheelUp" || code == "UiWheelDown")
+            return UiWheel{code == "UiWheelUp" ? 1.f : -1.f};
         if (code.starts_with("UiText@")) {
-            const auto hex = std::string_view(code).substr(7);
-            if (hex.size() % 2)
+            const std::string_view hex = code.substr(7);
+            if (hex.size() % 2 != 0)
                 throw std::runtime_error("Text input replay requires pairs of hexadecimal digits.");
-            replay_text_.clear();
+            std::string text;
+            text.reserve(hex.size() / 2);
             for (std::size_t i = 0; i < hex.size(); i += 2) {
                 unsigned int byte = 0;
                 const auto parsed = std::from_chars(hex.data() + i, hex.data() + i + 2, byte, 16);
                 if (parsed.ec != std::errc{} || parsed.ptr != hex.data() + i + 2 || byte == 0)
                     throw std::runtime_error(
                         "Text input replay contains invalid UTF-8 byte encoding.");
-                replay_text_.push_back(static_cast<char>(byte));
+                text.push_back(static_cast<char>(byte));
             }
-            SDL_Event input{};
-            input.type = SDL_EVENT_TEXT_INPUT;
-            input.text.reserved = ~0u;
-            input.text.windowID = window_id(window);
-            input.text.text = replay_text_.c_str();
-            queue(input);
-            return;
+            return UiText{std::move(text)};
         }
-        if (const auto size = pointer_position(code, "WindowResize@")) {
-            if (!window || size->first <= 0 || size->second <= 0 || size->first > 16384 ||
-                size->second > 16384 ||
-                !SDL_SetWindowSize(window, static_cast<int>(size->first),
-                                   static_cast<int>(size->second))) {
-                throw std::runtime_error("Unable to apply deterministic window resize.");
+        if (const auto size = pointer_position(code, "WindowResize@"))
+            return WindowResize{size->first, size->second};
+        if (code == "WindowClose")
+            return WindowClose{};
+        if (code == "MouseMoveRight")
+            return MouseMoveRight{};
+        struct PointerPrefix {
+            std::string_view prefix;
+            Uint8 button;
+            bool press;
+            bool release;
+        };
+        static constexpr std::array<PointerPrefix, 6> pointer_prefixes{{
+            {"UiClick@", SDL_BUTTON_LEFT, true, true},
+            {"UiMove@", SDL_BUTTON_LEFT, false, false},
+            {"+UiMouseLeft@", SDL_BUTTON_LEFT, true, false},
+            {"-UiMouseLeft@", SDL_BUTTON_LEFT, false, true},
+            {"+UiMouseRight@", SDL_BUTTON_RIGHT, true, false},
+            {"-UiMouseRight@", SDL_BUTTON_RIGHT, false, true},
+        }};
+        for (const auto& spec : pointer_prefixes) {
+            if (const auto point = pointer_position(code, spec.prefix)) {
+                return UiPointer{
+                    static_cast<double>(point->first),
+                    static_cast<double>(point->second),
+                    spec.button,
+                    spec.press,
+                    spec.release,
+                };
             }
-            return;
-        }
-        if (code == "WindowClose") {
-            SDL_Event close_event{};
-            close_event.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
-            close_event.window.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
-            close_event.window.windowID = window_id(window);
-            queue(close_event);
-            return;
-        }
-        if (code == "MouseMoveRight") {
-            const auto [x, y] = canvas_center(engine);
-            queue_motion(window, engine, x, y, 100.f, 0.f);
-            return;
-        }
-        const auto ui_click = pointer_position(code, "UiClick@");
-        const auto ui_move = pointer_position(code, "UiMove@");
-        const bool right = code.starts_with("+UiMouseRight@") || code.starts_with("-UiMouseRight@");
-        const auto ui_down = pointer_position(code, right ? "+UiMouseRight@" : "+UiMouseLeft@");
-        const auto ui_up = pointer_position(code, right ? "-UiMouseRight@" : "-UiMouseLeft@");
-        if (const auto point = ui_click  ? ui_click
-                               : ui_move ? ui_move
-                               : ui_down ? ui_down
-                                         : ui_up) {
-            const auto x = static_cast<float>(point->first), y = static_cast<float>(point->second);
-            queue_motion(window, engine, x, y,
-                         static_cast<float>(point->first - engine.input_replay_pointer_x),
-                         static_cast<float>(point->second - engine.input_replay_pointer_y));
-            engine.input_replay_pointer_x = point->first;
-            engine.input_replay_pointer_y = point->second;
-            const Uint8 button = right ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
-            if (ui_click || ui_down)
-                queue_button(window, engine, button, true, x, y);
-            if (ui_click || ui_up)
-                queue_button(window, engine, button, false, x, y);
-            return;
         }
         const bool press_only = code.size() > 1 && code.front() == '+';
         const bool release_only = code.size() > 1 && code.front() == '-';
@@ -511,12 +526,7 @@ public:
                                  : name == "MouseMiddle" ? SDL_BUTTON_MIDDLE
                                  : name == "MouseRight"  ? SDL_BUTTON_RIGHT
                                                          : 0) {
-            const auto [x, y] = canvas_center(engine);
-            if (!release_only)
-                queue_button(window, engine, button, true, x, y);
-            if (!press_only)
-                queue_button(window, engine, button, false, x, y);
-            return;
+            return MouseButton{button, !release_only, !press_only};
         }
         const bool sdl_name = name.starts_with("UiKey@");
         if (sdl_name)
@@ -527,15 +537,91 @@ public:
         const SDL_Scancode scancode =
             sdl_name ? SDL_GetScancodeFromName(std::string(name).c_str()) : keyboard_scancode(name);
         if (scancode == SDL_SCANCODE_UNKNOWN)
-            throw std::runtime_error("Unknown input replay entry: " + code);
+            throw std::runtime_error("Unknown input replay entry: " + std::string(code));
+        return KeyAction{scancode, control, !release_only, !press_only};
+    }
+
+    void dispatch_entry(const Noop&, SDL_Window*, Engine&) const {}
+
+    void dispatch_entry(const DocumentEntry& entry, SDL_Window*, Engine&) const {
+        if (!document_entries_)
+            throw std::runtime_error("The input replay entry " + entry.code +
+                                     " needs a Window realm's document.");
+        document_entries_(entry.code);
+    }
+
+    void dispatch_entry(const UiWheel& entry, SDL_Window* window, Engine& engine) const {
+        const auto [x, y] = canvas_center(engine);
+        SDL_Event wheel{};
+        wheel.type = SDL_EVENT_MOUSE_WHEEL;
+        wheel.wheel.windowID = window_id(window);
+        wheel.wheel.which = replay_ui_mouse_id;
+        wheel.wheel.y = entry.y;
+        wheel.wheel.mouse_x = x;
+        wheel.wheel.mouse_y = y;
+        queue(wheel);
+    }
+
+    void dispatch_entry(const UiText& entry, SDL_Window* window, Engine&) const {
+        SDL_Event input{};
+        input.type = SDL_EVENT_TEXT_INPUT;
+        input.text.reserved = ~0u;
+        input.text.windowID = window_id(window);
+        // `entries_` is immutable after construction, so `entry.text` outlives queued events.
+        input.text.text = entry.text.c_str();
+        queue(input);
+    }
+
+    void dispatch_entry(const WindowResize& entry, SDL_Window* window, Engine&) const {
+        if (!window || entry.width <= 0 || entry.height <= 0 || entry.width > 16384 ||
+            entry.height > 16384 || !SDL_SetWindowSize(window, entry.width, entry.height)) {
+            throw std::runtime_error("Unable to apply deterministic window resize.");
+        }
+    }
+
+    void dispatch_entry(const WindowClose&, SDL_Window* window, Engine&) const {
+        SDL_Event close_event{};
+        close_event.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+        close_event.window.type = SDL_EVENT_WINDOW_CLOSE_REQUESTED;
+        close_event.window.windowID = window_id(window);
+        queue(close_event);
+    }
+
+    void dispatch_entry(const MouseMoveRight&, SDL_Window* window, Engine& engine) const {
+        const auto [x, y] = canvas_center(engine);
+        queue_motion(window, engine, x, y, 100.f, 0.f);
+    }
+
+    void dispatch_entry(const UiPointer& entry, SDL_Window* window, Engine& engine) const {
+        const auto x = static_cast<float>(entry.x), y = static_cast<float>(entry.y);
+        queue_motion(window, engine, x, y,
+                     static_cast<float>(entry.x - engine.input_replay_pointer_x),
+                     static_cast<float>(entry.y - engine.input_replay_pointer_y));
+        engine.input_replay_pointer_x = entry.x;
+        engine.input_replay_pointer_y = entry.y;
+        if (entry.press)
+            queue_button(window, engine, entry.button, true, x, y);
+        if (entry.release)
+            queue_button(window, engine, entry.button, false, x, y);
+    }
+
+    void dispatch_entry(const MouseButton& entry, SDL_Window* window, Engine& engine) const {
+        const auto [x, y] = canvas_center(engine);
+        if (entry.press)
+            queue_button(window, engine, entry.button, true, x, y);
+        if (entry.release)
+            queue_button(window, engine, entry.button, false, x, y);
+    }
+
+    void dispatch_entry(const KeyAction& entry, SDL_Window* window, Engine&) const {
         SDL_Event key{};
         key.key.windowID = window_id(window);
         key.key.which = ~0u;
-        key.key.scancode = scancode;
-        key.key.mod = control ? SDL_KMOD_CTRL : SDL_KMOD_NONE;
-        key.key.key = SDL_GetKeyFromScancode(scancode, key.key.mod, false);
+        key.key.scancode = entry.scancode;
+        key.key.mod = static_cast<SDL_Keymod>(entry.control ? SDL_KMOD_CTRL : SDL_KMOD_NONE);
+        key.key.key = SDL_GetKeyFromScancode(entry.scancode, key.key.mod, false);
         for (const bool down : {true, false}) {
-            if (down ? release_only : press_only)
+            if (!(down ? entry.press : entry.release))
                 continue;
             key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
             key.key.down = down;
@@ -543,7 +629,6 @@ public:
         }
     }
 
-private:
     static SDL_WindowID window_id(SDL_Window* window) {
         return window ? SDL_GetWindowID(window) : 0;
     }
@@ -595,8 +680,8 @@ private:
         queue(event);
     }
 
-    static std::optional<std::pair<double, double>> pointer_position(std::string_view value,
-                                                                     std::string_view prefix) {
+    static std::optional<std::pair<int, int>> pointer_position(std::string_view value,
+                                                               std::string_view prefix) {
         if (!value.starts_with(prefix))
             return std::nullopt;
         value.remove_prefix(prefix.size());
@@ -613,13 +698,12 @@ private:
                 throw std::runtime_error(
                     "A coordinate input replay action requires integer x:y values.");
             }
-            return static_cast<double>(result);
+            return result;
         };
         return std::pair{parse(value.substr(0, separator)), parse(value.substr(separator + 1))};
     }
 
-    std::vector<std::string> codes_;
-    std::string replay_text_;
+    std::vector<Entry> entries_;
     long last_frame_ = -1;
     std::function<void(const std::string&)> document_entries_;
 };

@@ -10,6 +10,16 @@ import { runInNewContext } from "node:vm";
 import { CompileError } from "../src/compiler/compile-error.js";
 import { compileIrSource } from "../src/ir/compile.js";
 import {
+    entriesOf,
+    entryOf,
+    formatHeld,
+    heldEntry,
+    heldEquals,
+    heldMap,
+    heldOptional,
+    optionalOf,
+} from "../src/ir/intrinsics.js";
+import {
     OBSERVE_CONSOLE_FLAGS,
     optionalNativeFixtureTools,
     runGeneratedProgram,
@@ -285,7 +295,7 @@ main().catch(console.error);
     });
     assert.match(
         cpp,
-        /\[&\]\(auto (\w+)\) -> [^{]*\{ if \(!\(bbl::ir::is_nullish\(\1\)\)\) return [^;]*; return [^;]*; \}\([^;]*co_await /,
+        /\[&\]\(auto (\w+)\) -> [^{]*\{ if \(!bbl::ir::is_nullish\(\1\)\) return [^;]*; return [^;]*; \}\([^;]*co_await /,
     );
     // An await past the first operand would suspend inside the lambda.
     assert.throws(
@@ -1851,4 +1861,158 @@ console.log(lines.join(" "));
 `;
     const { cpp } = compileIrSource(source, { fileName: "to-precision.ts" });
     return expectNodeOutput(t, "to-precision", cpp, source);
+});
+
+test("holds nested maps and nested optionals structurally without delimiter corruption", () => {
+    const inner = heldMap("string", "number");
+    const outer = heldMap("string", inner);
+    const extracted = entriesOf(outer);
+    assert.ok(extracted);
+    assert.equal(extracted.key, "string");
+    assert.ok(heldEquals(extracted.value, inner));
+
+    // A map whose key is itself a map used to split at the first `|`.
+    const keyedByMap = heldMap(inner, heldMap("number", "boolean"));
+    const keyedEntries = entriesOf(keyedByMap);
+    assert.ok(keyedEntries);
+    assert.ok(heldEquals(keyedEntries.key, inner));
+    assert.ok(heldEquals(keyedEntries.value, heldMap("number", "boolean")));
+
+    const nestedEntry = entryOf(heldEntry(inner, heldOptional("null", inner)));
+    assert.ok(nestedEntry);
+    assert.ok(heldEquals(nestedEntry.key, inner));
+    const optionalInner = optionalOf(nestedEntry.value);
+    assert.ok(optionalInner);
+    assert.equal(optionalInner.absent, "null");
+    assert.ok(heldEquals(optionalInner.value, inner));
+
+    const doubleOptional = heldOptional(
+        "undefined",
+        heldOptional("null", "number"),
+    );
+    const outerOptional = optionalOf(doubleOptional);
+    assert.ok(outerOptional);
+    assert.equal(outerOptional.absent, "undefined");
+    const innerOptional = optionalOf(outerOptional.value);
+    assert.ok(innerOptional);
+    assert.equal(innerOptional.absent, "null");
+    assert.equal(innerOptional.value, "number");
+    assert.equal(formatHeld(outer), "map:string|map:string|number");
+});
+
+test("compiles nested native Map<string, Map<string, number>> without corrupting types", (t) => {
+    const source = `
+const grid = new Map<string, Map<string, number>>();
+const row = new Map<string, number>();
+row.set("x", 42);
+grid.set("a", row);
+const found = grid.get("a");
+console.log(found ? found.get("x") : -1);
+for (const [k, inner] of grid) {
+    console.log(k, inner.get("x"));
+}
+`;
+    const { cpp } = compileIrSource(source, { fileName: "nested-map.ts" });
+    assert.match(
+        cpp,
+        /bbl::js::Map<std::string, bbl::js::Map<std::string, double>>/,
+    );
+    return expectNodeOutput(t, "nested-map", cpp, source);
+});
+
+test("does not mistake string literals containing 'co_await ' for IR awaits", () => {
+    const source = `
+function syncCheck(flag: boolean, box?: { label?: string }): string {
+    const base = { a: "co_await base" };
+    const literal = { ...base, b: "co_await member" };
+    const chained = box?.label ?? "co_await fallback";
+    const logical = ("co_await left" || "co_await right") + (chained ?? "co_await nullish");
+    const branch = flag ? "co_await then" : "co_await else";
+    return literal.a + literal.b + logical + branch;
+}
+async function asyncCheck(flag: boolean, p: Promise<string | undefined>): Promise<string> {
+    const base = { a: "co_await async-base" };
+    const literal = { ...base, b: "co_await async-member" };
+    const settled = (await p) ?? "co_await after-await";
+    const branch = flag ? await p : "co_await branch";
+    return literal.a + literal.b + settled + (branch ?? "");
+}
+console.log(syncCheck(true));
+void asyncCheck(false, Promise.resolve("ok"));
+`;
+    const { cpp } = compileIrSource(source, {
+        fileName: "co-await-literal.ts",
+    });
+    assert.match(cpp, /"co_await member"/);
+    assert.match(cpp, /"co_await fallback"/);
+    assert.match(cpp, /"co_await async-member"/);
+
+    // A real `await` inside an immediate lambda body still refuses at the await's line.
+    assert.throws(
+        () =>
+            compileIrSource(
+                `async function bad(p: Promise<number>): Promise<unknown> {
+    const base = { x: 1 };
+    return { ...base, y: await p };
+}
+void bad(Promise.resolve(1));
+`,
+                { fileName: "await-in-spread.ts" },
+            ),
+        (error: unknown) =>
+            error instanceof CompileError &&
+            error.detail.includes(
+                "An await inside an expression spelled as a lambda",
+            ) &&
+            error.line === 3,
+    );
+});
+
+test("carries expression precedence cleanly into conditions, logical ops, and comparisons", (t) => {
+    const source = `
+function check(a: number, b: number, c: boolean, d: boolean): string {
+    const out: string[] = [];
+    if (a === b) out.push("eq");
+    if (a < b && c || d) out.push("and-or");
+    if (d || a < b && c) out.push("or-and");
+    if (!(a === b && c)) out.push("not-and");
+    if (!c === d) out.push("not-eq");
+    if ((a < b) === c) out.push("lt-eq");
+    let k = 0;
+    while (k < 2 && c || k === 0) {
+        out.push("w" + k);
+        k++;
+    }
+    switch (a) {
+        case 1:
+            out.push("s1");
+            break;
+        default:
+            out.push("sd");
+    }
+    const items = [10, 20, 30];
+    let slot: number | undefined = items[1];
+    out.push(String(items[k - 1]), String(slot ?? -1));
+    slot = undefined;
+    out.push(String(slot ?? -2));
+    return out.join(",");
+}
+console.log(check(1, 2, true, false));
+console.log(check(2, 2, false, true));
+`;
+    const { cpp } = compileIrSource(source, { fileName: "precedence.ts" });
+    // Top-level conditions omit redundant outer parentheses while keeping
+    // required grouping for && inside ||, ! over compound tests, and comparisons.
+    assert.match(cpp, /if \(l0_a == l1_b\) \{/);
+    assert.match(cpp, /if \(\(l0_a < l1_b && l2_c\) \|\| l3_d\) \{/);
+    assert.match(cpp, /if \(l3_d \|\| \(l0_a < l1_b && l2_c\)\) \{/);
+    assert.match(cpp, /if \(!\(l0_a == l1_b && l2_c\)\) \{/);
+    assert.match(cpp, /if \(\(!l2_c\) == l3_d\) \{/);
+    assert.match(cpp, /if \(\(l0_a < l1_b\) == l2_c\) \{/);
+    assert.match(
+        cpp,
+        /for \(; \(l5_k < 2\.0 && l2_c\) \|\| l5_k == 0\.0; \) \{/,
+    );
+    assert.match(cpp, /if \(t3 == 1\.0\) t4 = 0;/);
+    return expectNodeOutput(t, "precedence", cpp, source);
 });

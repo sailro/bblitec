@@ -459,6 +459,111 @@ export function incompatibleCacheEntries(
     return mismatches;
 }
 
+function splitNinjaTokens(text: string): string[] {
+    const tokens: string[] = [];
+    let current = "";
+    let index = 0;
+    while (index < text.length) {
+        const ch = text[index]!;
+        if (ch === "$" && index + 1 < text.length) {
+            const next = text[index + 1]!;
+            if (next === " " || next === ":" || next === "$") {
+                current += next;
+                index += 2;
+                continue;
+            }
+        }
+        if (ch === " " || ch === "\t") {
+            if (current !== "") {
+                tokens.push(current);
+                current = "";
+            }
+            index += 1;
+            continue;
+        }
+        current += ch;
+        index += 1;
+    }
+    if (current !== "") {
+        tokens.push(current);
+    }
+    return tokens;
+}
+
+/**
+ * Dependency paths listed on Ninja's `RERUN_CMAKE` build edge in `build.ninja`.
+ * Handles Ninja `$\n` line continuations and `$:` / `$ ` / `$$` escapes.
+ */
+export function parseNinjaRerunDependencies(contents: string): string[] {
+    const unfolded = contents.replace(/\$\r?\n[ \t]*/g, "");
+    const dependencies: string[] = [];
+    for (const line of unfolded.split(/\r?\n/)) {
+        const match = /^build\s+[^:]*:\s*RERUN_CMAKE\s+(.*)$/.exec(line);
+        if (!match) continue;
+        for (const token of splitNinjaTokens(match[1]!)) {
+            if (token === "|" || token === "||") break;
+            dependencies.push(token);
+        }
+    }
+    return dependencies;
+}
+
+function isCmakeTruthy(value: string | undefined): boolean {
+    if (!value) return false;
+    const upper = value.toUpperCase();
+    return (
+        upper === "ON" || upper === "TRUE" || upper === "1" || upper === "YES"
+    );
+}
+
+function isCmakeNotFound(value: string | undefined): boolean {
+    return !value || value.toUpperCase().endsWith("-NOTFOUND");
+}
+
+function extractReferencedNativeCacheEntries(
+    buildNinjaContents: string,
+    cacheDirectory: string,
+): string[] {
+    const normalizedRoot = resolve(cacheDirectory).replaceAll("\\", "/");
+    const escapedRoot = normalizedRoot.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const ninjaRoot = escapedRoot.replace(/:/g, "\\$?:");
+    const pattern = new RegExp(
+        `${ninjaRoot}/(headers/[^\\s"';|]+|sources/[^\\s"';|]+|pch/[^\\s"';|]+)`,
+        "gi",
+    );
+    const entries = new Set<string>();
+    const unfolded = buildNinjaContents.replace(/\$\r?\n[ \t]*/g, "");
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(unfolded)) !== null) {
+        const raw = match[1]!.replace(/\$([: $])/g, "$1");
+        if (raw.startsWith("headers/")) {
+            const slash = raw.indexOf("/", "headers/".length);
+            const headerDir = slash >= 0 ? raw.slice(0, slash) : raw;
+            entries.add(resolve(cacheDirectory, headerDir));
+        } else {
+            entries.add(resolve(cacheDirectory, raw));
+        }
+    }
+    return [...entries];
+}
+
+function hasNewerGeneratedSources(
+    generatedDirectory: string,
+    generationTime: number,
+): boolean {
+    for (const sub of ["upstream/src", "sources"]) {
+        const directory = resolve(generatedDirectory, sub);
+        if (!existsSync(directory)) continue;
+        for (const file of relativeFiles(directory)) {
+            if (!/\.(?:cpp|cxx|cc|c)$/i.test(file)) continue;
+            if (statSync(resolve(directory, file)).mtimeMs > generationTime) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /**
  * Whether CMake would regenerate a build tree before compiling it.
  *
@@ -466,7 +571,10 @@ export function incompatibleCacheEntries(
  * CMake leaves its mtime unchanged when a successful configure does not
  * change any cached value. `cmake.check_cache` is the generator-owned marker
  * refreshed by that configure, so it records that newer configure inputs were
- * already consumed.
+ * already consumed. When `build.ninja` is present, its `RERUN_CMAKE` edges,
+ * cached tool/native-cache paths, and (under the native cache) generated C++
+ * timestamps are checked too so stale cached paths or updated generated units
+ * trigger reconfigure before Ninja compiles.
  */
 export function generatorWouldReconfigure(
     buildDirectory: string,
@@ -485,10 +593,55 @@ export function generatorWouldReconfigure(
             resolve(repositoryRoot, "native", path),
         ),
         resolve(repositoryRoot, "native", "vcpkg.json"),
+        resolve(repositoryRoot, "native", "patches", "manifest.json"),
         resolve(generatedDirectory, "features.cmake"),
     ];
-    return configureInputs.some(
-        (input) =>
-            existsSync(input) && statSync(input).mtimeMs > generationTime,
-    );
+    if (
+        configureInputs.some(
+            (input) =>
+                existsSync(input) && statSync(input).mtimeMs > generationTime,
+        )
+    ) {
+        return true;
+    }
+
+    const cache = readCacheConfiguration(buildDirectory);
+    if (
+        cache?.BBLITE_CCACHE &&
+        !isCmakeNotFound(cache.BBLITE_CCACHE) &&
+        !existsSync(cache.BBLITE_CCACHE)
+    ) {
+        return true;
+    }
+    const nativeCacheActive =
+        isCmakeTruthy(cache?.BBLITE_NATIVE_CACHE) &&
+        Boolean(cache?.BBLITE_NATIVE_CACHE_DIR);
+    if (nativeCacheActive) {
+        const cacheDir = cache!.BBLITE_NATIVE_CACHE_DIR!;
+        if (!existsSync(cacheDir)) return true;
+        if (hasNewerGeneratedSources(generatedDirectory, generationTime)) {
+            return true;
+        }
+    }
+
+    const buildNinjaPath = resolve(buildDirectory, "build.ninja");
+    if (existsSync(buildNinjaPath)) {
+        const buildNinja = readFileSync(buildNinjaPath, "utf8");
+        for (const dependency of parseNinjaRerunDependencies(buildNinja)) {
+            const resolved = resolve(buildDirectory, dependency);
+            if (!existsSync(resolved)) return true;
+            if (statSync(resolved).mtimeMs > generationTime) return true;
+        }
+        if (nativeCacheActive) {
+            const cacheDir = cache!.BBLITE_NATIVE_CACHE_DIR!;
+            for (const entry of extractReferencedNativeCacheEntries(
+                buildNinja,
+                cacheDir,
+            )) {
+                if (!existsSync(entry)) return true;
+            }
+        }
+    }
+
+    return false;
 }

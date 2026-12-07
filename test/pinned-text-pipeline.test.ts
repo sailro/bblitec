@@ -3,7 +3,9 @@ import test from "node:test";
 import { importPinnedModule } from "../src/pinned-shader-composer.js";
 import { composeTextPipeline } from "../src/pinned-text-pipeline.js";
 import {
+    composeDefaultTextPipelines,
     composeStandaloneTextPipelines,
+    mergeTextPipelines,
     textPipelineHeader,
 } from "../src/pinned-text-pipeline-cpp.js";
 
@@ -171,5 +173,46 @@ test("standalone text weights compose the pinned incremental shader and preserve
         await composeStandaloneTextPipelines(false),
         plain,
         "opt-in composition restores the previous resolver",
+    );
+});
+
+test("default text pipelines thread text:weight and merge cleanly with standalone pipelines", async () => {
+    const unweighted = await composeDefaultTextPipelines(false);
+    const weighted = await composeDefaultTextPipelines(true);
+    const standalone = await composeStandaloneTextPipelines(true);
+    assert.equal(unweighted.length, 5);
+    assert.equal(weighted.length, 10);
+    assert.deepEqual(weighted.slice(0, 5), unweighted);
+    assert.equal(weighted.filter((entry) => entry.weighted === true).length, 5);
+    assert.match(textPipelineHeader(weighted), /4u, true, true, true, true/);
+
+    const merged = mergeTextPipelines(weighted, standalone, standalone);
+    assert.equal(merged.length, 12);
+    // Every (sampleCount, hasDepth, depthWrite, alphaToCoverage, weighted) key is unique.
+    const keys = new Set(
+        merged.map((entry) =>
+            JSON.stringify([
+                entry.descriptor.multisample.count,
+                entry.descriptor.depthStencil !== undefined,
+                entry.descriptor.depthStencil?.depthWriteEnabled ?? false,
+                entry.descriptor.multisample.alphaToCoverageEnabled ?? false,
+                entry.weighted ?? false,
+            ]),
+        ),
+    );
+    assert.equal(keys.size, 12);
+    assert.ok(
+        merged.some(
+            (entry) =>
+                entry.descriptor.depthStencil !== undefined &&
+                entry.weighted === true,
+        ),
+    );
+    assert.ok(
+        merged.some(
+            (entry) =>
+                entry.descriptor.depthStencil === undefined &&
+                entry.weighted === true,
+        ),
     );
 });

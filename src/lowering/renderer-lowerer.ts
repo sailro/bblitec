@@ -57,20 +57,23 @@ import {
     diagnosticClusterFragmentWgsl,
     diagnosticIdFragmentWgsl,
 } from "../shader-builtins-utility.js";
-import { materialVertexWgsl } from "../shader-builtins-standard.js";
+import { diagnosticVertexWgsl } from "../shader-builtins-standard.js";
 import {
     extractPackagedStringLiteral,
     extractPackagedTemplateLiteral,
     readPinnedLibraryModule,
 } from "../pinned-shader-composer.js";
-import { LoweredSource, LoweringContext } from "./context.js";
+import { LoweredSource, LoweringContext, nullishDefault } from "./context.js";
 import { pinnedInstanceAttributesCpp } from "./thin-instance-attributes.js";
 import {
     lowerObjectComponents,
     lowerPinnedFunction,
 } from "./pinned-function-lowerer.js";
 
-import type { PinnedBinding } from "./pinned-numeric-lowerer.js";
+import {
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "./pinned-numeric-lowerer.js";
 import { packagedWgsl } from "../pinned-wgsl-build.js";
 import {
     meshProfileBeginCpp,
@@ -174,9 +177,13 @@ interface LoweredShader {
     positionFirst?: boolean;
 }
 
-/** The non-transparent `mesh.renderOrder ?? …` arms of one module. */
-function opaqueOrderArmsOf(file: ts.SourceFile): number[] {
-    const arms: number[] = [];
+/** The `mesh.renderOrder ?? …` opaque and transparent arms of one module. */
+function orderArmsOf(file: ts.SourceFile): {
+    opaque: number[];
+    transparent: number[];
+} {
+    const opaque: number[] = [];
+    const transparent: number[] = [];
     const numeric = (expression: ts.Expression): number => {
         const node = unwrapExpression(expression);
         if (!ts.isNumericLiteral(node)) {
@@ -212,16 +219,16 @@ function opaqueOrderArmsOf(file: ts.SourceFile): number[] {
             }
             const fallback = unwrapExpression(node.right);
             if (ts.isConditionalExpression(fallback)) {
-                // `transparent ? a : b` — the opaque arm is whenFalse;
-                // both arms must be constants.
-                numeric(fallback.whenTrue);
-                arms.push(numeric(fallback.whenFalse));
+                // `transparent ? a : b` — the transparent arm is whenTrue and
+                // the opaque arm is whenFalse; both arms must be constants.
+                transparent.push(numeric(fallback.whenTrue));
+                opaque.push(numeric(fallback.whenFalse));
                 return;
             }
             // A plain fallback is an opaque arm: the pin merges only
             // opaque shader packets (`order = Math.min(order, ...)`), so a
             // plain transparent stamp would split the arms and refuse.
-            arms.push(numeric(fallback));
+            opaque.push(numeric(fallback));
         };
         visit(root);
     };
@@ -245,7 +252,7 @@ function opaqueOrderArmsOf(file: ts.SourceFile): number[] {
         if (value) collectFallbacks(value);
     };
     visit(file);
-    return arms;
+    return { opaque, transparent };
 }
 
 /**
@@ -260,14 +267,14 @@ function opaqueOrderArmsOf(file: ts.SourceFile): number[] {
 export function lowerOpaqueOrderStamp(files: readonly ts.SourceFile[]): string {
     const opaqueArms: number[] = [];
     for (const file of files) {
-        const arms = opaqueOrderArmsOf(file);
-        if (arms.length === 0) {
+        const { opaque } = orderArmsOf(file);
+        if (opaque.length === 0) {
             throw new Error(
                 `Pinned ${file.fileName} no longer stamps an opaque ` +
                     "renderable order.",
             );
         }
-        opaqueArms.push(...arms);
+        opaqueArms.push(...opaque);
     }
     const first = opaqueArms[0]!;
     if (opaqueArms.some((arm) => arm !== first)) {
@@ -278,6 +285,358 @@ export function lowerOpaqueOrderStamp(files: readonly ts.SourceFile[]): string {
         );
     }
     return String(first);
+}
+
+/**
+ * The pinned transparent `mesh.renderOrder ?? (transparent ? <arm> : ...)`
+ * stamp of one renderable module. Refuses if the module stops stamping a
+ * numeric transparent order or splits it across different constants.
+ */
+export function lowerTransparentOrderStamp(file: ts.SourceFile): string {
+    const { transparent } = orderArmsOf(file);
+    if (transparent.length === 0) {
+        throw new Error(
+            `Pinned ${file.fileName} no longer stamps a transparent ` +
+                "renderable order.",
+        );
+    }
+    const first = transparent[0]!;
+    if (transparent.some((arm) => arm !== first)) {
+        throw new Error(
+            `Pinned ${file.fileName} no longer stamps one shared ` +
+                "transparent renderable order.",
+        );
+    }
+    return String(first);
+}
+
+interface PinnedShaderMaterialDefaults {
+    readonly depthBias: number;
+    readonly depthBiasSlopeScale: number;
+    readonly depthOnlyFragment: boolean;
+}
+
+interface PinnedCullModes {
+    readonly doubleSided: string;
+    readonly singleSided: string;
+}
+
+interface PinnedDrawListRules {
+    readonly transparentBucketPredicate: string;
+    readonly transmissivePredicate: string;
+    readonly cullModes: PinnedCullModes;
+    readonly sortCenterIndices: readonly [number, number, number];
+}
+
+function pinnedBooleanLiteral(
+    context: LoweringContext,
+    expression: ts.Expression,
+    file: ts.SourceFile,
+): boolean {
+    const unwrapped = unwrapExpression(expression);
+    if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) return true;
+    if (unwrapped.kind === ts.SyntaxKind.FalseKeyword) return false;
+    return context.contractError(
+        unwrapped,
+        `Expected boolean literal, found '${unwrapped.getText(file)}'.`,
+    );
+}
+
+/**
+ * ShaderMaterial's depth-bias and depth-only-fragment defaults, read directly
+ * from `createShaderMaterial`'s `options.<field> ?? <default>` assignments.
+ */
+function extractShaderMaterialDefaults(
+    context: LoweringContext,
+): PinnedShaderMaterialDefaults {
+    const modulePath = "src/material/shader/shader-material.ts";
+    const file = context.sourceFile(modulePath);
+    const optionDefault = (name: string): ts.Expression => {
+        const matches = context.findNodes(
+            file,
+            (node): node is ts.PropertyAssignment =>
+                ts.isPropertyAssignment(node) &&
+                context.propertyName(node.name) === name,
+        );
+        if (matches.length !== 1) {
+            return context.contractError(
+                file,
+                `Expected ${modulePath} to assign '${name}' once, found ${matches.length}.`,
+            );
+        }
+        const assignment = matches[0]!;
+        const fallback = nullishDefault(assignment.initializer);
+        if (
+            !fallback ||
+            !context.expressionMatchesShape(fallback.left, `options.${name}`)
+        ) {
+            return context.contractError(
+                assignment,
+                `Expected ${modulePath} '${name}' to default via 'options.${name} ?? <default>'.`,
+            );
+        }
+        return fallback.right;
+    };
+    const depthBias = context.numericValue(optionDefault("depthBias"), file);
+    if (!Number.isInteger(depthBias)) {
+        context.contractError(
+            file,
+            `Expected integer depthBias default in ${modulePath}, found ${depthBias}.`,
+        );
+    }
+    const depthBiasSlopeScale = context.numericValue(
+        optionDefault("depthBiasSlopeScale"),
+        file,
+    );
+    const depthOnlyFragment = pinnedBooleanLiteral(
+        context,
+        optionDefault("depthOnlyFragment"),
+        file,
+    );
+    return { depthBias, depthBiasSlopeScale, depthOnlyFragment };
+}
+
+/**
+ * `item.transmissive` lowered directly from glTF dielectric's
+ * `const needsTransmission = !!eTx && (...)` expression.
+ */
+function lowerTransmissivePredicate(context: LoweringContext): string {
+    const file = context.sourceFile(dielectricLoaderModule);
+    const initializer = unwrapExpression(
+        context.variableInitializer(file, "needsTransmission"),
+    );
+    if (
+        !ts.isBinaryExpression(initializer) ||
+        initializer.operatorToken.kind !==
+            ts.SyntaxKind.AmpersandAmpersandToken ||
+        !context.expressionMatchesShape(initializer.left, "!!eTx")
+    ) {
+        return context.contractError(
+            initializer,
+            "Expected pinned needsTransmission to guard on '!!eTx && (...)'.",
+        );
+    }
+    return new PinnedNumericLowerer(file, {
+        bindings: new Map<string, PinnedBinding>([
+            [
+                "intensity",
+                {
+                    cpp: "static_cast<double>(material.transmission_factor)",
+                    type: "scalar",
+                },
+            ],
+            [
+                "eTx.transmissionTexture",
+                {
+                    cpp: "material.transmission_texture",
+                    type: "opaque",
+                    absentCpp: "material.transmission_texture.bytes.empty()",
+                },
+            ],
+        ]),
+        calls: new Map(),
+    }).expression(initializer.right);
+}
+
+function nativeCullMode(
+    context: LoweringContext,
+    expression: ts.Expression,
+    file: ts.SourceFile,
+): string {
+    const mode = context.stringValue(expression, file);
+    if (mode === "none") return "RenderCullMode::none";
+    if (mode === "back") return "RenderCullMode::back";
+    return context.contractError(
+        expression,
+        `Unsupported pinned GPUCullMode '${mode}'.`,
+    );
+}
+
+/**
+ * Lower the double-sided / single-sided cull mode mapping from all three
+ * pinned pipeline builders and verify they agree.
+ */
+function lowerCullModes(context: LoweringContext): PinnedCullModes {
+    const families = [
+        {
+            modulePath: "src/material/pbr/pbr-pipeline.ts",
+            condition: "hasDoubleSided",
+            trueIsDoubleSided: true,
+        },
+        {
+            modulePath: "src/material/standard/standard-pipeline.ts",
+            condition: "features & DOUBLE_SIDED",
+            trueIsDoubleSided: true,
+        },
+        {
+            modulePath: shaderPipelineModule,
+            condition: "material.backFaceCulling",
+            trueIsDoubleSided: false,
+        },
+    ] as const;
+    let agreed: PinnedCullModes | undefined;
+    for (const family of families) {
+        const file = context.sourceFile(family.modulePath);
+        const matches = context.findNodes(
+            file,
+            (node): node is ts.PropertyAssignment =>
+                ts.isPropertyAssignment(node) &&
+                context.propertyName(node.name) === "cullMode",
+        );
+        if (matches.length !== 1) {
+            return context.contractError(
+                file,
+                `Expected ${family.modulePath} to state one cullMode fork, found ${matches.length}.`,
+            );
+        }
+        const initializer = unwrapExpression(matches[0]!.initializer);
+        if (!ts.isConditionalExpression(initializer)) {
+            return context.contractError(
+                initializer,
+                `Expected ${family.modulePath} cullMode to be a conditional fork.`,
+            );
+        }
+        context.assertExpressionShape(
+            initializer.condition,
+            family.condition,
+            `${family.modulePath} cullMode condition`,
+        );
+        const whenTrue = nativeCullMode(context, initializer.whenTrue, file);
+        const whenFalse = nativeCullMode(context, initializer.whenFalse, file);
+        const current: PinnedCullModes = family.trueIsDoubleSided
+            ? { doubleSided: whenTrue, singleSided: whenFalse }
+            : { doubleSided: whenFalse, singleSided: whenTrue };
+        if (
+            agreed &&
+            (agreed.doubleSided !== current.doubleSided ||
+                agreed.singleSided !== current.singleSided)
+        ) {
+            return context.contractError(
+                initializer,
+                `Pinned ${family.modulePath} cullMode (${current.doubleSided} / ${current.singleSided}) ` +
+                    `diverged from the other families (${agreed.doubleSided} / ${agreed.singleSided}).`,
+            );
+        }
+        agreed = current;
+    }
+    return agreed!;
+}
+
+function worldMatrixTupleIndices(
+    context: LoweringContext,
+    file: ts.SourceFile,
+    expression: ts.Expression,
+): [number, number, number] {
+    const array = unwrapExpression(expression);
+    if (!ts.isArrayLiteralExpression(array) || array.elements.length !== 3) {
+        return context.contractError(
+            array,
+            `Expected 3-element sortCenter tuple in ${file.fileName}.`,
+        );
+    }
+    const indices = array.elements.map((element) => {
+        const access = unwrapExpression(element);
+        if (
+            !ts.isElementAccessExpression(access) ||
+            !context.expressionMatchesShape(
+                access.expression,
+                "mesh.worldMatrix",
+            )
+        ) {
+            return context.contractError(
+                access,
+                `Expected mesh.worldMatrix[i] in ${file.fileName} sortCenter, found '${access.getText(file)}'.`,
+            );
+        }
+        const index = context.numericValue(access.argumentExpression, file);
+        if (!Number.isInteger(index) || index < 0 || index >= 16) {
+            return context.contractError(
+                access,
+                `Expected worldMatrix index in 0..15 in ${file.fileName}, found ${index}.`,
+            );
+        }
+        return index;
+    });
+    return [indices[0]!, indices[1]!, indices[2]!];
+}
+
+/**
+ * Extract the three `mesh.worldMatrix[...]` indices stamped as `sortCenter`
+ * in both PBR and Standard renderables and verify both families agree.
+ */
+function lowerSortCenterIndices(
+    context: LoweringContext,
+): readonly [number, number, number] {
+    const pbrFile = context.sourceFile("src/material/pbr/pbr-renderable.ts");
+    const pbrInit = unwrapExpression(
+        context.variableInitializer(pbrFile, "sortCenter"),
+    );
+    if (
+        !ts.isConditionalExpression(pbrInit) ||
+        unwrapExpression(pbrInit.whenFalse).kind !== ts.SyntaxKind.NullKeyword
+    ) {
+        return context.contractError(
+            pbrInit,
+            "Expected PBR sortCenter to be '<cond> ? [mesh.worldMatrix[...]] : null'.",
+        );
+    }
+    context.assertExpressionShape(
+        pbrInit.condition,
+        "isTransparent || needsTaskRefraction",
+        "PBR sortCenter predicate",
+    );
+    const pbrIndices = worldMatrixTupleIndices(
+        context,
+        pbrFile,
+        pbrInit.whenTrue,
+    );
+
+    const stdFile = context.sourceFile(
+        "src/material/standard/standard-renderable.ts",
+    );
+    const stdInit = context.variableInitializer(stdFile, "sortCenter");
+    const stdIndices = worldMatrixTupleIndices(context, stdFile, stdInit);
+
+    if (
+        pbrIndices[0] !== stdIndices[0] ||
+        pbrIndices[1] !== stdIndices[1] ||
+        pbrIndices[2] !== stdIndices[2]
+    ) {
+        return context.contractError(
+            stdInit,
+            `Standard sortCenter indices [${stdIndices.join(", ")}] diverged from PBR [${pbrIndices.join(", ")}].`,
+        );
+    }
+    return pbrIndices;
+}
+
+/**
+ * Lower `_buildBindings`'s transparent bucket fork predicate directly from
+ * `render-task-base.ts`.
+ */
+function lowerTransparentBucketPredicate(
+    context: LoweringContext,
+    bucketFork: ts.IfStatement,
+): string {
+    return new PinnedNumericLowerer(context.sourceFile(renderTaskModule), {
+        bindings: new Map<string, PinnedBinding>([
+            [
+                "renderable.isTransparent",
+                {
+                    cpp: "item.bucket == RenderBucket::alpha_blend",
+                    type: "bool",
+                },
+            ],
+            [
+                "renderable._transmissive",
+                {
+                    cpp: "item.transmissive",
+                    type: "bool",
+                },
+            ],
+        ]),
+        calls: new Map(),
+    }).expression(bucketFork.expression);
 }
 
 /**
@@ -337,12 +696,13 @@ export class RendererLowerer {
         } = {},
     ): LoweredSource {
         this.assertRenderPlanPins();
-        this.assertPinnedTransparentSort();
         const reachedShaderPrograms = options.shaderPrograms ?? [];
+        const shaderDefaults = extractShaderMaterialDefaults(this.context);
         const { shaderVariantTable, shaderVariantEntries } =
             this.loweredShaderVariants(
                 reachedShaderPrograms,
                 options.shaderDeclarationLists === true,
+                shaderDefaults,
             );
         // The camera matrix chain the source below emits comes from the
         // pinned writers themselves: the multiply and both projection
@@ -350,10 +710,10 @@ export class RendererLowerer {
         // transpose's emission is derived from the pinned store map. The
         // reverse-Z convention the projection rows carry is anchored
         // beside its clear-value half in `pinned-depth-state.ts`.
-        this.assertPinnedDrawListRules();
+        const drawListRules = this.lowerPinnedDrawListRules();
         this.assertPinnedLightSlotPacking();
         this.assertPinnedAffectsMesh();
-        const opaqueOrderStamp = this.provedOpaqueOrderStamp();
+        const renderOrderStamps = this.provedRenderOrderStamps();
         // Emitted from the compiler's own table so the generated enum's
         // order and the enumerators the variant rows name cannot disagree.
         const systemMatrixEnumerators = shaderSystemMatrixTable
@@ -433,10 +793,13 @@ export class RendererLowerer {
                 systemMatrixEnumerators,
                 linearToneMapping,
                 shaderVariantTable.length,
+                drawListRules.cullModes,
+                shaderDefaults,
             ),
             source: this.renderPlanSourceCpp(options, {
                 viewMatrixBody,
-                opaqueOrderStamp,
+                renderOrderStamps,
+                drawListRules,
                 shaderVariantTable,
                 shaderVariantEntries,
                 secondAnalyticLightFill,
@@ -656,56 +1019,6 @@ export class RendererLowerer {
     }
 
     /**
-     * The adopted `sortTransparentBindings` contract: the view-space
-     * depth stamp and the draw-order comparator, shape-asserted term for
-     * term so the emitted sort stays the pin's.
-     */
-    private assertPinnedTransparentSort(): void {
-        const { declaration: sortTransparentBindings } =
-            this.context.functionDeclaration(
-                renderTaskModule,
-                "sortTransparentBindings",
-            );
-        const sortDistance = this.context.findNodes(
-            sortTransparentBindings,
-            (node): node is ts.BinaryExpression =>
-                ts.isBinaryExpression(node) &&
-                node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-                this.context.propertyPath(node.left)?.join(".") ===
-                    "b._sortDistance",
-        )[0];
-        if (!sortDistance) {
-            this.context.contractError(
-                sortTransparentBindings,
-                "Expected transparent depth assignment.",
-            );
-        }
-        this.context.assertExpressionShape(
-            sortDistance.right,
-            "wc ? wc[0] * v[2] + wc[1] * v[6] + wc[2] * v[10] + v[14] : 0",
-            "Transparent view-space depth",
-        );
-        const sortCall = this.context.findNodes(
-            sortTransparentBindings,
-            (node): node is ts.CallExpression =>
-                ts.isCallExpression(node) &&
-                ts.isPropertyAccessExpression(node.expression) &&
-                node.expression.name.text === "sort",
-        )[0];
-        if (!sortCall) {
-            this.context.contractError(
-                sortTransparentBindings,
-                "Expected the transparent sort.",
-            );
-        }
-        this.context.assertExpressionShape(
-            this.pinnedComparatorBody(sortCall),
-            "b._sortDistance - a._sortDistance || a.renderable.order - b.renderable.order",
-            "Transparent draw ordering",
-        );
-    }
-
-    /**
      * The expression a pinned `.sort(...)` orders by. The pin names its
      * comparators (`compareTransparentBindings`, `compareBindingOrder`):
      * module-level functions of the render-task module whose whole body is
@@ -745,6 +1058,7 @@ export class RendererLowerer {
         reachedShaderPrograms: readonly CompiledShaderProgram[],
         /** The table carries what a declaration-list read needs. */
         shaderDeclarationLists: boolean,
+        shaderDefaults: PinnedShaderMaterialDefaults,
     ) {
         const systemLayout = shaderSystemLayouts(this.context);
         const shaderVariantTable = reachedShaderPrograms.map((program) => {
@@ -934,7 +1248,7 @@ ${
     info.depthBiasSlopeScale === undefined &&
     info.depthOnlyFragment === undefined
         ? ""
-        : `        ${info.depthBias ?? 0}, ${floatLiteral(info.depthBiasSlopeScale ?? 0)}, ${info.depthOnlyFragment ?? false},\n`
+        : `        ${info.depthBias ?? shaderDefaults.depthBias}, ${floatLiteral(info.depthBiasSlopeScale ?? shaderDefaults.depthBiasSlopeScale)}, ${info.depthOnlyFragment ?? shaderDefaults.depthOnlyFragment},\n`
 }\
     },`,
             )
@@ -942,21 +1256,40 @@ ${
         return { shaderVariantTable, shaderVariantEntries };
     }
 
-    // The adopted buildBindings opaque sort: prove every reachable
-    // family still stamps one shared non-transparent order, so the
-    // emitted lists can stay in append order (see order_draw_lists).
-    private provedOpaqueOrderStamp(): string {
-        const opaqueOrderStamp = lowerOpaqueOrderStamp(
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "src/material/pbr/pbr-geometry-renderable.ts",
-                "src/material/standard/standard-renderable.ts",
-                "src/material/standard/standard-geometry-renderable.ts",
-                "src/material/shader/shader-renderable.ts",
-                "src/material/shader/shader-thin-instance.ts",
-            ].map((modulePath) => this.context.sourceFile(modulePath)),
+    // The adopted buildBindings order stamps: prove every reachable
+    // family still stamps one shared non-transparent order (so the
+    // emitted opaque lists can stay in append order; see order_draw_lists)
+    // and lower PBR and Standard's transparent stamps directly from AST.
+    private provedRenderOrderStamps(): {
+        opaque: string;
+        pbrTransparent: string;
+        standardTransparent: string;
+    } {
+        const pbrRenderable = this.context.sourceFile(
+            "src/material/pbr/pbr-renderable.ts",
         );
-        return opaqueOrderStamp;
+        const standardRenderable = this.context.sourceFile(
+            "src/material/standard/standard-renderable.ts",
+        );
+        const opaque = lowerOpaqueOrderStamp([
+            pbrRenderable,
+            this.context.sourceFile(
+                "src/material/pbr/pbr-geometry-renderable.ts",
+            ),
+            standardRenderable,
+            this.context.sourceFile(
+                "src/material/standard/standard-geometry-renderable.ts",
+            ),
+            this.context.sourceFile("src/material/shader/shader-renderable.ts"),
+            this.context.sourceFile(
+                "src/material/shader/shader-thin-instance.ts",
+            ),
+        ]);
+        return {
+            opaque,
+            pbrTransparent: lowerTransparentOrderStamp(pbrRenderable),
+            standardTransparent: lowerTransparentOrderStamp(standardRenderable),
+        };
     }
 
     /** The emitted renderer_plan.hpp, verbatim from the adopted plan. */
@@ -984,6 +1317,8 @@ ${
         systemMatrixEnumerators: string,
         linearToneMapping: number,
         shaderVariantCount: number,
+        cullModes: PinnedCullModes,
+        shaderDefaults: PinnedShaderMaterialDefaults,
     ): string {
         const frontFaces = lowerPipelineFrontFaces(
             this.context,
@@ -1121,7 +1456,7 @@ ${options.gpuInstancing ? "    ThinMaterialBindingOwner thin_binding{};\n" : ""}
     bool material_override = false;
     RenderMaterialKind material_kind = RenderMaterialKind::pbr;
     RenderBucket bucket = RenderBucket::opaque;
-    RenderCullMode cull_mode = RenderCullMode::back;
+    RenderCullMode cull_mode = ${cullModes.singleSided};
     // The geometry's own primitive mode, carried per draw because that is
     // where the pin carries it: gltf-feature-primitive.ts stamps a
     // GPUPrimitiveState on the mesh and the PBR pipeline path spreads it
@@ -1311,9 +1646,9 @@ ${
     // The declared system uniforms' dependency bits, in their layout's order
     // (shader-system-dependencies.ts).
     std::vector<std::uint32_t> system_dependencies;
-    std::int32_t depth_bias = 0;
-    float depth_bias_slope_scale = 0.0f;
-    bool depth_only_fragment = false;
+    std::int32_t depth_bias = ${shaderDefaults.depthBias};
+    float depth_bias_slope_scale = ${this.context.floatLiteral(shaderDefaults.depthBiasSlopeScale)};
+    bool depth_only_fragment = ${shaderDefaults.depthOnlyFragment};
 };
 
 constexpr std::uint32_t shader_variant_count() {
@@ -1568,7 +1903,12 @@ PbrUniforms build_pbr_uniforms(
         },
         inputs: {
             viewMatrixBody: string;
-            opaqueOrderStamp: string;
+            renderOrderStamps: {
+                opaque: string;
+                pbrTransparent: string;
+                standardTransparent: string;
+            };
+            drawListRules: PinnedDrawListRules;
             shaderVariantTable: { readonly length: number };
             shaderVariantEntries: string;
             secondAnalyticLightFill: string;
@@ -1579,7 +1919,8 @@ PbrUniforms build_pbr_uniforms(
     ): string {
         const {
             viewMatrixBody,
-            opaqueOrderStamp,
+            renderOrderStamps,
+            drawListRules,
             shaderVariantTable,
             shaderVariantEntries,
             secondAnalyticLightFill,
@@ -1600,6 +1941,7 @@ PbrUniforms build_pbr_uniforms(
 #include <bblite/upstream/camera_math.hpp>
 #include <bblite/upstream/render_capabilities.hpp>
 #include <bblite/upstream/light_kinds.hpp>
+#include <bblite/upstream/transparent_order.hpp>
 // The Standard bucket reads the lowered feature word; the PBR header goes
 // first because the Standard one hoists the shared mirrors only without it.
 #if BBLITE_PBR_VARIANTS > 0
@@ -1665,14 +2007,13 @@ RenderItem bind_render_item(
             : RenderMaterialKind::pbr;
 ${lowerRenderBucket(this.context, options)}
     item.cull_mode = material.double_sided
-        ? RenderCullMode::none
-        : RenderCullMode::back;
+        ? ${drawListRules.cullModes.doubleSided}
+        : ${drawListRules.cullModes.singleSided};
     item.shader_variant = material.shader_variant;
     item.direct = material.shader_material &&
         shader_variant_info(material.shader_variant).external_textures > 0;
     item.alpha_to_coverage = material.alpha_to_coverage;
-    item.transmissive = material.transmission_factor > 0.0f ||
-        !material.transmission_texture.bytes.empty();
+    item.transmissive = ${drawListRules.transmissivePredicate};
     item.skybox_mode = material.skybox_mode;
     return item;
 }
@@ -1770,8 +2111,7 @@ ${options.shaderPrograms?.some((program) => program.runtimeInstanceLayoutCheck) 
     command.item = item;
     command.pipeline = render_pipeline_kind(item);
     RenderDrawList& list =
-        item.bucket == RenderBucket::alpha_blend ||
-        item.transmissive
+        ${drawListRules.transparentBucketPredicate}
             ? result.transparent
             : result.opaque;
     if (&list == &result.transparent) {
@@ -1805,13 +2145,11 @@ double default_render_order(const RenderItem& item) {
     if (
         item.bucket != RenderBucket::alpha_blend &&
         !item.transmissive) {
-        return ${opaqueOrderStamp}.0;
+        return ${renderOrderStamps.opaque}.0;
     }
-    // standard-renderable.ts uses 200 for transparent draws; the PBR
-    // renderable (including transmission) uses 150.
     return item.material_kind == RenderMaterialKind::standard
-        ? 200.0
-        : 150.0;
+        ? ${renderOrderStamps.standardTransparent}.0
+        : ${renderOrderStamps.pbrTransparent}.0;
 }
 
 } // namespace
@@ -2024,7 +2362,8 @@ void sort_transparent_draws(
         const std::array<float, 16> view = build_camera_view_matrix(*camera);
         for (RenderDrawCommand& command : commands) {
             if (command.item.mesh.value >= engine.meshes.size()) {
-                command.sort_distance = 0.0f;
+                command.sort_distance = static_cast<float>(
+                    transparent_sort_distance(nullptr, view));
                 continue;
             }
             const MeshRecord& mesh = ${recordAt("engine.meshes", "command.item.mesh")};
@@ -2032,19 +2371,32 @@ void sort_transparent_draws(
             // worldMatrix[12..14] (pbr-renderable.ts / standard-renderable.ts),
             // the draw world's translation -- never the bounds center.
             const std::array<float, 16> world = mesh_world_matrix(engine, mesh);
+            const std::array<double, 3> center{
+                static_cast<double>(world[${drawListRules.sortCenterIndices[0]}]),
+                static_cast<double>(world[${drawListRules.sortCenterIndices[1]}]),
+                static_cast<double>(world[${drawListRules.sortCenterIndices[2]}]),
+            };
             // The pinned view-space depth of that center.
             command.sort_distance = static_cast<float>(
-                static_cast<double>(world[12]) * view[2] +
-                static_cast<double>(world[13]) * view[6] +
-                static_cast<double>(world[14]) * view[10] + view[14]);
+                transparent_sort_distance(&center, view));
         }
+        struct SortBinding {
+            double distance;
+            double order;
+        };
         std::stable_sort(
             commands.begin(),
             commands.end(),
             [](const RenderDrawCommand& left, const RenderDrawCommand& right) {
-                return left.sort_distance > right.sort_distance ||
-                    (left.sort_distance == right.sort_distance &&
-                     left.item.order < right.item.order);
+                return compare_transparent_order(
+                           SortBinding{
+                               static_cast<double>(left.sort_distance),
+                               left.item.order,
+                           },
+                           SortBinding{
+                               static_cast<double>(right.sort_distance),
+                               right.item.order,
+                           }) < 0.0;
             });
     }
     // The pin's drawList skips a hidden mesh at the draw; this list is this
@@ -2642,15 +2994,6 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
     ): LoweredShader[] {
         this.assertPinnedRestatedContracts(options);
         const result: LoweredShader[] = [];
-        result.push({
-            output: "upstream/shaders/pbr.vert.native.wgsl",
-            data: materialVertexWgsl(
-                options.gpuDeformation,
-                options.gpuInstancing,
-                options.morphStorage,
-                this.context,
-            ),
-        });
         if (options.fog) {
             const unportedFogSurfaces: readonly (readonly [
                 boolean | undefined,
@@ -2669,6 +3012,15 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
         }
         if (options.idDiagnostics) {
             result.push(
+                {
+                    output: "upstream/shaders/diagnostic.vert.native.wgsl",
+                    data: diagnosticVertexWgsl(
+                        options.gpuDeformation,
+                        options.gpuInstancing,
+                        options.morphStorage,
+                        this.context,
+                    ),
+                },
                 {
                     output: "upstream/shaders/diagnostic-id.frag.native.wgsl",
                     data: diagnosticIdFragmentWgsl(),
@@ -2898,28 +3250,35 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
             );
         }
         if (options.shaderPrograms.length === 0) return;
-        const shaderPipeline =
-            this.context.store.getSource(shaderPipelineModule);
+        const { declaration: preludeDecl } = this.context.functionDeclaration(
+            shaderPipelineModule,
+            "buildShaderPrelude",
+        );
+        const preludeText = preludeDecl.getText(preludeDecl.getSourceFile());
         for (const marker of [
-            "function buildShaderPrelude",
             packagedWgsl`@group(1) @binding(0) var<uniform> shaderSystem`,
             packagedWgsl`@group(1) @binding(1) var<uniform> shaderUniforms`,
             // The template's own placeholders, kept as above.
             packagedWgsl`@location(\${i}) \${attr}: \${vbSupport?._wgslType(material, attr) ?? _attributeInfo(attr)._type}`,
         ]) {
-            if (!shaderPipeline.includes(marker)) {
+            if (!preludeText.includes(marker)) {
                 throw new Error(
                     `Pinned custom shader composition changed: ${marker}.`,
                 );
             }
         }
-        if (
-            !this.context.store
-                .getSource(sceneUniformsSourceModule)
-                .includes(
-                    'import sceneUniformsWgsl from "../../shaders/scene-uniforms.wgsl?raw"',
-                )
-        ) {
+        const sceneUniformsFile = this.context.sourceFile(
+            sceneUniformsSourceModule,
+        );
+        const hasSceneUniformsImport = sceneUniformsFile.statements.some(
+            (statement) =>
+                ts.isImportDeclaration(statement) &&
+                statement.importClause?.name?.text === "sceneUniformsWgsl" &&
+                ts.isStringLiteral(statement.moduleSpecifier) &&
+                statement.moduleSpecifier.text ===
+                    "../../shaders/scene-uniforms.wgsl?raw",
+        );
+        if (!hasSceneUniformsImport) {
             throw new Error("Pinned scene uniform WGSL import changed.");
         }
     }
@@ -3389,11 +3748,12 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
      * read off `mesh_world_matrix` — the retired scaled-rotated bounds
      * center was an invention of this port.
      */
-    private assertPinnedDrawListRules(): void {
-        const { declaration: buildBindings } = this.context.functionDeclaration(
-            renderTaskModule,
-            "_buildBindings",
-        );
+    private lowerPinnedDrawListRules(): PinnedDrawListRules {
+        const { file: renderTaskFile, declaration: buildBindings } =
+            this.context.functionDeclaration(
+                renderTaskModule,
+                "_buildBindings",
+            );
         const bucketFork = this.context.findNodes(
             buildBindings,
             (node): node is ts.IfStatement =>
@@ -3405,10 +3765,9 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 "Expected the pinned bucket fork.",
             );
         }
-        this.context.assertExpressionShape(
-            bucketFork.expression,
-            "renderable.isTransparent || renderable._transmissive",
-            "Pinned transparent bucket predicate",
+        const transparentBucketPredicate = lowerTransparentBucketPredicate(
+            this.context,
+            bucketFork,
         );
         const bucketStore = (
             statement: ts.Statement | undefined,
@@ -3451,8 +3810,11 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
         // `RenderItem::direct` is the shader material's declared external
         // textures: the resolver's `active` and the thin-instance slot count
         // both read that.
+        const shaderRenderableFile = this.context.sourceFile(
+            "src/material/shader/shader-renderable.ts",
+        );
         this.context.expectShapeCount(
-            this.context.sourceFile("src/material/shader/shader-renderable.ts"),
+            shaderRenderableFile,
             "_externalTextureResolver?.active(material) ?? false",
             "Pinned shader renderable direct flag",
         );
@@ -3496,179 +3858,215 @@ ${options.publicCameraMatrices ? lowerShaderPacketCameraInitialization(this.cont
                 "Pinned bucket order comparator",
             );
         });
-        // The pinned stamps the emitted record rules transcribe: which
-        // renderables are transparent or transmissive, the order constants
-        // behind the fixed skybox/opaque/transparent/ground stage sequence
-        // (0 and 200 are asserted with the background renderables above in
-        // `lowerShaders`; 100/150/200 live in these rows), and the cull
-        // forks `render_pipeline_arm` enumerates. The winding is lowered
-        // from each family's own descriptor (`render_pipeline_clockwise`).
-        const drifted: string[] = [];
-        for (const [modulePath, marker, label] of [
+
+        // Directly lowered draw-list and pipeline contracts.
+        const transmissivePredicate = lowerTransmissivePredicate(this.context);
+        const cullModes = lowerCullModes(this.context);
+        const sortCenterIndices = lowerSortCenterIndices(this.context);
+
+        // Structured AST anchors for the remaining fixed-function / stamp
+        // contracts across the render task, material families, and glTF
+        // primitive topology loader.
+        this.context.expectShapeCount(
+            renderTaskFile,
+            "drawList(pass, task._transparentBindings, eng, true)",
+            "Pinned transparent draws execute each frame",
+        );
+        const { declaration: drawListDecl } = this.context.functionDeclaration(
+            renderTaskModule,
+            "drawList",
+        );
+        // `_skipColorDraw` is mesh opacity's zero-opacity flag: a build
+        // reaching `setMeshOpacity` lowers the whole predicate into the
+        // transparent refresh (`transparentDrawSkipCpp`), and in any other
+        // build nothing writes the flag.
+        if (
+            !this.context.hasNode(
+                drawListDecl,
+                (node) =>
+                    ts.isIfStatement(node) &&
+                    this.context.expressionMatchesShape(
+                        node.expression,
+                        "mesh && (mesh.visible === false || (transparent && mesh._skipColorDraw))",
+                    ),
+            )
+        ) {
+            this.context.contractError(
+                drawListDecl,
+                "Expected the pinned draw-time visibility predicate in drawList.",
+            );
+        }
+
+        const pbrRenderableFile = this.context.sourceFile(
+            "src/material/pbr/pbr-renderable.ts",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(
+                pbrRenderableFile,
+                "isTransparent",
+            ),
+            "(features2 & (PBR2_NO_COLOR_OUTPUT | PBR2_ESM_SHADOW_OUTPUT)) === 0 && (features & PBR_HAS_ALPHA_BLEND) !== 0",
+            "Pinned PBR transparency stamp",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(
+                pbrRenderableFile,
+                "needsTaskRefraction",
+            ),
+            "!!mat._transmissive && (features2 & PBR2_HAS_REFRACTION) !== 0",
+            "Pinned PBR transmissive-draw predicate",
+        );
+        if (
+            !this.context.hasNode(
+                pbrRenderableFile,
+                (node) =>
+                    ts.isPropertyAssignment(node) &&
+                    this.context.propertyName(node.name) === "_transmissive" &&
+                    this.context.expressionMatchesShape(
+                        node.initializer,
+                        "needsTaskRefraction",
+                    ),
+            )
+        ) {
+            this.context.contractError(
+                pbrRenderableFile,
+                "Expected the pinned PBR _transmissive renderable stamp.",
+            );
+        }
+        this.context.expectShapeCount(
+            this.context.sourceFile("src/material/pbr/set-transmission.ts"),
+            "mat._transmissive = true",
+            "Pinned transmission material stamp",
+        );
+
+        // `colorAlphaBlend` reaches the stamp as the word's
+        // `MATERIAL_ALPHA_BLEND`. Its thin-instance RGBA arm is unreachable
+        // here -- `pinned-standard-variants.ts` refuses
+        // `MSH_HAS_INSTANCE_COLOR` outright.
+        const standardRenderableFile = this.context.sourceFile(
+            "src/material/standard/standard-renderable.ts",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(
+                standardRenderableFile,
+                "isTransparent",
+            ),
+            "!shadowOutput && ((features & (HAS_OPACITY_TEXTURE | MATERIAL_ALPHA_BLEND)) !== 0 || mat.alpha < 1)",
+            "Pinned Standard transparency stamp",
+        );
+        if (
+            !this.context.hasNode(
+                shaderRenderableFile,
+                (node) =>
+                    ts.isIfStatement(node) &&
+                    this.context.expressionMatchesShape(
+                        node.expression,
+                        "material.needAlphaBlending",
+                    ),
+            )
+        ) {
+            this.context.contractError(
+                shaderRenderableFile,
+                "Expected the pinned shader-material transparency stamp.",
+            );
+        }
+
+        const shaderPipelineFile =
+            this.context.sourceFile(shaderPipelineModule);
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(
+                shaderPipelineFile,
+                "wantsFragment",
+            ),
+            "!!sig._colorFormat || material.depthOnlyFragment",
+            "Pinned shader-material depth-only fragment selection",
+        );
+        for (const [shape, label] of [
             [
-                "src/frame-graph/render-task-base.ts",
-                "draws += drawList(pass, task._transparentBindings, eng, true);",
-                "transparent draws execute each frame",
-            ],
-            [
-                // `_skipColorDraw` is mesh opacity's zero-opacity flag: a
-                // build reaching `setMeshOpacity` lowers the whole predicate
-                // into the transparent refresh (`transparentDrawSkipCpp`),
-                // and in any other build nothing writes the flag.
-                "src/frame-graph/render-task-base.ts",
-                "if (mesh && (mesh.visible === false || (transparent && mesh._skipColorDraw))) {",
-                "draw-time visibility predicate",
-            ],
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "const isTransparent = (features2 & (PBR2_NO_COLOR_OUTPUT | PBR2_ESM_SHADOW_OUTPUT)) === 0 && (features & PBR_HAS_ALPHA_BLEND) !== 0;",
-                "PBR transparency stamp",
-            ],
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "const order = mesh.renderOrder ?? (isTransparent || needsTaskRefraction ? 150 : 100);",
-                "PBR order stamp",
-            ],
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "const needsTaskRefraction = !!mat._transmissive && (features2 & PBR2_HAS_REFRACTION) !== 0;",
-                "PBR transmissive-draw predicate",
-            ],
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "_transmissive: needsTaskRefraction,",
-                "PBR transmissive stamp",
-            ],
-            [
-                "src/material/pbr/set-transmission.ts",
-                "mat._transmissive = true;",
-                "transmission material stamp",
-            ],
-            [
-                dielectricLoaderModule,
-                "const needsTransmission = !!eTx && (intensity > 0 || !!eTx.transmissionTexture);",
-                "glTF transmission activation",
-            ],
-            [
-                // `colorAlphaBlend` reaches the stamp as the word's
-                // `MATERIAL_ALPHA_BLEND`. Its thin-instance RGBA arm is
-                // unreachable here -- `pinned-standard-variants.ts` refuses
-                // `MSH_HAS_INSTANCE_COLOR` outright.
-                "src/material/standard/standard-renderable.ts",
-                "const isTransparent = !shadowOutput && ((features & (HAS_OPACITY_TEXTURE | MATERIAL_ALPHA_BLEND)) !== 0 || mat.alpha < 1);",
-                "Standard transparency stamp",
-            ],
-            [
-                "src/material/standard/standard-renderable.ts",
-                "order: mesh.renderOrder ?? (isTransparent ? 200 : 100),",
-                "Standard order stamp",
-            ],
-            [
-                "src/material/pbr/pbr-renderable.ts",
-                "const sortCenter = isTransparent || needsTaskRefraction ? ([mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!] as [number, number, number]) : null;",
-                "PBR sort center",
-            ],
-            [
-                "src/material/standard/standard-renderable.ts",
-                "const sortCenter = [mesh.worldMatrix[12]!, mesh.worldMatrix[13]!, mesh.worldMatrix[14]!] as [number, number, number];",
-                "Standard sort center",
-            ],
-            [
-                "src/material/shader/shader-renderable.ts",
-                "if (material.needAlphaBlending) {",
-                "shader-material transparency stamp",
-            ],
-            [
-                "src/material/pbr/pbr-pipeline.ts",
-                'cullMode: hasDoubleSided ? ("none" as GPUCullMode) : "back",',
-                "PBR cull fork",
-            ],
-            [
-                "src/material/standard/standard-pipeline.ts",
-                'cullMode: features & DOUBLE_SIDED ? "none" : "back",',
-                "Standard cull fork",
-            ],
-            [
-                shaderPipelineModule,
-                'cullMode: material.backFaceCulling ? "back" : "none"',
-                "shader-material cull fork",
-            ],
-            [
-                "src/material/shader/shader-material.ts",
-                "depthOnlyFragment: options.depthOnlyFragment ?? false,",
-                "shader-material depth-only fragment default",
-            ],
-            [
-                shaderPipelineModule,
-                "const wantsFragment = !!sig._colorFormat || material.depthOnlyFragment;",
-                "shader-material depth-only fragment selection",
-            ],
-            [
-                shaderPipelineModule,
-                '...(fragModule ? { fragment: { module: fragModule, entryPoint: "mainFragment", targets: colorTarget ? [colorTarget] : [] } } : {}),',
+                'fragModule ? { fragment: { module: fragModule, entryPoint: "mainFragment", targets: colorTarget ? [colorTarget] : [] } } : {}',
                 "shader-material colourless fragment targets",
             ],
             [
-                "src/material/shader/shader-material.ts",
-                "depthBias: options.depthBias ?? 0,",
-                "shader-material depth bias default",
-            ],
-            [
-                "src/material/shader/shader-material.ts",
-                "depthBiasSlopeScale: options.depthBiasSlopeScale ?? 0,",
-                "shader-material slope bias default",
-            ],
-            [
-                shaderPipelineModule,
-                "...(material.depthBias ? { depthBias: material.depthBias } : {}),",
+                "material.depthBias ? { depthBias: material.depthBias } : {}",
                 "shader-material depth bias forwarding",
             ],
             [
-                shaderPipelineModule,
-                "...(material.depthBiasSlopeScale ? { depthBiasSlopeScale: material.depthBiasSlopeScale } : {}),",
+                "material.depthBiasSlopeScale ? { depthBiasSlopeScale: material.depthBiasSlopeScale } : {}",
                 "shader-material slope bias forwarding",
             ],
-            [
-                "src/loader-gltf/gltf-feature-primitive.ts",
-                "const mirrored = mat4Determinant3(meshData._worldMatrix as unknown as ArrayLike<number>) > 0;",
-                "mirrored-winding predicate",
-            ],
-            [
-                "src/loader-gltf/gltf-feature-primitive.ts",
-                'prim.frontFace = "cw";',
-                "clockwise front face",
-            ],
-            // The topology half of the same feature. `buildPrimitiveState`
-            // is the one place upstream states what a non-triangle primitive
-            // draws as, and this port restates that table in four: the
-            // loader's mode gate, the pipeline-kind switch, and each
-            // backend's enum translation. These three markers are what makes
-            // an upstream change refuse generation rather than leave the four
-            // silently disagreeing.
-            [
-                "src/loader-gltf/gltf-feature-primitive.ts",
-                "const topo = mode === 0 ? 1 : (mode as number) & 1 ? " +
-                    "((mode as number) + 3) >> 1 : undefined;",
-                "glTF primitive mode to topology index",
-            ],
-            [
-                "src/material/pbr/pbr-primitive-topology.ts",
-                'topology: topo === 1 ? "point-list" : topo === 2 ? ' +
-                    '"line-list" : topo === 3 ? "line-strip" : ' +
-                    '"triangle-strip",',
-                "topology index to WebGPU topology",
-            ],
-            [
-                "src/material/pbr/pbr-primitive-topology.ts",
-                'prim.stripIndexFormat = indexU32 ? "uint32" : "uint16";',
-                "strip index format",
-            ],
         ] as const) {
-            if (!this.context.store.getSource(modulePath).includes(marker))
-                drifted.push(`Pinned Babylon Lite ${label} changed: ${marker}`);
+            if (
+                !this.context.hasNode(
+                    shaderPipelineFile,
+                    (node) =>
+                        ts.isSpreadAssignment(node) &&
+                        this.context.expressionMatchesShape(
+                            node.expression,
+                            shape,
+                        ),
+                )
+            ) {
+                this.context.contractError(
+                    shaderPipelineFile,
+                    `Pinned Babylon Lite ${label} changed.`,
+                );
+            }
         }
-        // Every drifted stamp at once: a bump reads them in one run.
-        if (drifted.length > 0) throw new Error(drifted.join("\n"));
+
+        const gltfPrimitiveFile = this.context.sourceFile(
+            "src/loader-gltf/gltf-feature-primitive.ts",
+        );
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(gltfPrimitiveFile, "mirrored"),
+            "mat4Determinant3(meshData._worldMatrix) > 0",
+            "Pinned mirrored-winding predicate",
+        );
+        this.context.expectShapeCount(
+            gltfPrimitiveFile,
+            'prim.frontFace = "cw"',
+            "Pinned clockwise front face",
+        );
+        // The topology half of the same feature. `buildPrimitiveState` is the
+        // one place upstream states what a non-triangle primitive draws as,
+        // and this port restates that table in four: the loader's mode gate,
+        // the pipeline-kind switch, and each backend's enum translation.
+        this.context.assertExpressionShape(
+            this.context.variableInitializer(gltfPrimitiveFile, "topo"),
+            "mode === 0 ? 1 : mode & 1 ? (mode + 3) >> 1 : undefined",
+            "Pinned glTF primitive mode to topology index",
+        );
+        const pbrTopologyFile = this.context.sourceFile(
+            "src/material/pbr/pbr-primitive-topology.ts",
+        );
+        if (
+            !this.context.hasNode(
+                pbrTopologyFile,
+                (node) =>
+                    ts.isPropertyAssignment(node) &&
+                    this.context.propertyName(node.name) === "topology" &&
+                    this.context.expressionMatchesShape(
+                        node.initializer,
+                        'topo === 1 ? "point-list" : topo === 2 ? "line-list" : topo === 3 ? "line-strip" : "triangle-strip"',
+                    ),
+            )
+        ) {
+            this.context.contractError(
+                pbrTopologyFile,
+                "Pinned topology index to WebGPU topology changed.",
+            );
+        }
+        this.context.expectShapeCount(
+            pbrTopologyFile,
+            'prim.stripIndexFormat = indexU32 ? "uint32" : "uint16"',
+            "Pinned strip index format",
+        );
+
+        return {
+            transparentBucketPredicate,
+            transmissivePredicate,
+            cullModes,
+            sortCenterIndices,
+        };
     }
 
     /**

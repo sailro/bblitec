@@ -273,7 +273,13 @@ export const featureSources: Record<Feature, string[]> = {
     // carries is the `HP_*` surface the pin calls on the `hknp` module it
     // is handed -- a third-party library behind a fixed entry-point list,
     // which is the same role SDL plays and so the same boundary.
-    "physics:world": ["src/pal_physics_bullet.cpp"],
+    "physics:world": [
+        "src/pal_physics_bullet.cpp",
+        "src/pal_physics_bullet_constraints.cpp",
+        "src/pal_physics_bullet_queries.cpp",
+        "src/pal_physics_bullet_shapes.cpp",
+        "src/pal_physics_bullet_bodies.cpp",
+    ],
     "physics:aggregate": [],
     "physics:queries": [],
     "physics:character-controller": [],
@@ -311,7 +317,12 @@ export const featureSources: Record<Feature, string[]> = {
     // (LabSound, itself a fork of WebKit's WebAudio) behind a fixed
     // entry-point list, with SDL3 as its platform stream. Everything
     // Babylon does with those nodes stays generated.
-    "audio:engine": ["src/pal_audio_labsound.cpp"],
+    "audio:engine": [
+        "src/pal_audio_labsound.cpp",
+        "src/pal_audio_labsound_nodes.cpp",
+        "src/pal_audio_labsound_decode.cpp",
+        "src/pal_audio_labsound_media.cpp",
+    ],
     "audio:buffer-source": [],
     "audio:decoded-buffer": [],
     "audio:decode-wav": [],
@@ -390,7 +401,16 @@ export const featureSources: Record<Feature, string[]> = {
     "browser:file": ["src/pal_file.cpp"],
     // The generated scene talks only to bblite's retained UI IR. RmlUi and
     // its SDL_GPU adapter remain an optional PAL implementation detail.
-    "ui:rml": ["src/pal_ui_rml.cpp", "src/pal_image.cpp"],
+    "ui:rml": [
+        "src/pal_ui_rml.cpp",
+        "src/pal_ui_rml_dom.cpp",
+        "src/pal_ui_rml_media.cpp",
+        "src/pal_ui_rml_style.cpp",
+        "src/pal_ui_rml_projection.cpp",
+        "src/pal_ui_rml_events.cpp",
+        "src/pal_ui_rml_render.cpp",
+        "src/pal_image.cpp",
+    ],
     // Selects the SVG-enabled pinned RmlUi artifact; rendering remains in the
     // same UI PAL translation unit.
     "ui:inline-svg": [],

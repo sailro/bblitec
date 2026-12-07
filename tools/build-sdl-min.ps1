@@ -103,6 +103,7 @@ Sync-PatchedCheckout $source $repository $tagCommit "SDL $tag" sdl3 @("trimmed")
 # SDL's targets drop /D flags given through CMAKE_C_FLAGS*, so the defines
 # reach them as compile definitions from a project include.
 $surfaceDefines = @("SDL_LEAN_AND_MEAN", "SDL_HAVE_BLIT_0", "SDL_HAVE_BLIT_1", "SDL_HAVE_BLIT_N", "SDL_DISABLE_STB")
+$generatorArguments = @(Use-WindowsNinjaToolchain -BuildDirectory $build -Toolchain Msvc)
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 $surfaceInclude = Join-Path $build "bblite-surface-definitions.cmake"
 Set-ArtifactContent $surfaceInclude "add_compile_definitions($($surfaceDefines -join ' '))`n"
@@ -145,10 +146,11 @@ $configureArguments = @(
     "-DCMAKE_PROJECT_SDL3_INCLUDE=$($surfaceInclude.Replace('\', '/'))"
 )
 if ($IsWindows) {
+    $configureArguments += $generatorArguments
     $configureArguments += @(
         '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded$<$<CONFIG:Debug>:Debug>',
-        '-DCMAKE_CXX_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw /Zc:inline',
-        '-DCMAKE_C_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw'
+        '-DCMAKE_CXX_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw /GL /Zc:inline',
+        '-DCMAKE_C_FLAGS_MINSIZEREL=/O1 /Ob1 /DNDEBUG /Gw /GL'
     )
 } else {
     $configureArguments += if ($IosSdk) { $iosArguments } else { @(Get-PosixCompilerArguments $MacArchitecture) }

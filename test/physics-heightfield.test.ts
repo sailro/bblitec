@@ -17,6 +17,7 @@ import { UpstreamSourceStore } from "../src/upstream-source.js";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -185,6 +186,7 @@ test(
             join(output, "upstream/src"),
             `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
             "test/fixtures/physics-heightfield-check.cpp",
+            ...physicsBulletSiblingSources,
             join(output, "upstream/src/scene_core.cpp"),
             "/link",
             `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,

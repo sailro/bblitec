@@ -6,10 +6,12 @@
 #include <bblite/library_runtime.hpp>
 #include "pal_gpu_backend.hpp"
 
+#if BBLITE_HAS_PBR_RENDERER
 #include "pal_sdl_gpu_scene.hpp"
 #include "pal_sdl_gpu_webgpu.hpp"
 
 #include <stdexcept>
+#endif
 
 namespace bbl::pal {
 #if BBLITE_HAS_PBR_RENDERER

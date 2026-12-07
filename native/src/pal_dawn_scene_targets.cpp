@@ -69,8 +69,9 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
         auto& current = state.render_targets[index];
         std::shared_ptr<DawnRenderTarget> replacement;
         if (record.lifecycle) {
-            if (current.allocation && current.width == planned.width &&
-                current.height == planned.height && current.color_format == planned.color_format) {
+            if (current.allocation && current.record_generation == record.generation &&
+                current.width == planned.width && current.height == planned.height &&
+                current.color_format == planned.color_format) {
                 record.lifecycle->synchronize();
                 continue;
             }
@@ -78,6 +79,7 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
             replacement = std::make_shared<DawnRenderTarget>();
         }
         DawnRenderTarget& target = replacement ? *replacement : current;
+        target.record_generation = record.generation;
         target.width = planned.width;
         target.height = planned.height;
         target.color_format = planned.color_format;
@@ -770,8 +772,50 @@ void save_dawn_geometry_id_buffer(DawnState& state, std::uint32_t width, std::ui
             wgpuRenderPassEncoderSetBindGroup(pass, 3, uniform_group, 0, nullptr);
             transient_buffers.push_back(std::move(uniform_buffer));
             transient_groups.push_back(std::move(uniform_group));
+#if BBLITE_GPU_DEFORMATION
+            const MeshRecord& record = handle_at(engine.meshes, item.mesh);
+            const std::array<float, 16> identity_bone{
+                1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+                0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+            };
+            const void* bone_data = record.bone_matrices.empty()
+                                        ? static_cast<const void*>(identity_bone.data())
+                                        : static_cast<const void*>(record.bone_matrices.data());
+            const std::size_t bone_bytes =
+                record.bone_matrices.empty()
+                    ? sizeof(identity_bone)
+                    : record.bone_matrices.size() * sizeof(record.bone_matrices[0]);
+            DawnBuffer bone_buffer{
+                create_buffer(state, WGPUBufferUsage_Storage, bone_data, bone_bytes)};
 #if BBLITE_GPU_MORPH_STORAGE
-            wgpuRenderPassEncoderSetBindGroup(pass, 0, bindings.morph, 0, nullptr);
+            std::array<WGPUBindGroupEntry, 3> deform_entries{};
+#else
+            std::array<WGPUBindGroupEntry, 1> deform_entries{};
+#endif
+            deform_entries[0] = WGPU_BIND_GROUP_ENTRY_INIT;
+            deform_entries[0].binding = 0;
+            deform_entries[0].buffer = bone_buffer;
+            deform_entries[0].size = WGPU_WHOLE_SIZE;
+#if BBLITE_GPU_MORPH_STORAGE
+            deform_entries[1] = WGPU_BIND_GROUP_ENTRY_INIT;
+            deform_entries[1].binding = 1;
+            deform_entries[1].buffer = mesh.morph_deltas;
+            deform_entries[1].size = WGPU_WHOLE_SIZE;
+            deform_entries[2] = WGPU_BIND_GROUP_ENTRY_INIT;
+            deform_entries[2].binding = 2;
+            deform_entries[2].buffer = mesh.morph_weights;
+            deform_entries[2].size = WGPU_WHOLE_SIZE;
+#endif
+            WGPUBindGroupDescriptor deform_descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+            deform_descriptor.layout = diagnostic_group_layout(state, 0);
+            deform_descriptor.entryCount = deform_entries.size();
+            deform_descriptor.entries = deform_entries.data();
+            DawnBindGroup deform_group{
+                require_dawn_resource(wgpuDeviceCreateBindGroup(state.device, &deform_descriptor),
+                                      "diagnostic deformation bind group")};
+            wgpuRenderPassEncoderSetBindGroup(pass, 0, deform_group, 0, nullptr);
+            transient_buffers.push_back(std::move(bone_buffer));
+            transient_groups.push_back(std::move(deform_group));
 #endif
             wgpuRenderPassEncoderSetVertexBuffer(pass, 0, mesh.vertices, 0, WGPU_WHOLE_SIZE);
 #if BBLITE_GPU_INSTANCING

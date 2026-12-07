@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][string]$Scene,
     [ValidateSet('iphonesimulator', 'iphoneos')][string]$Sdk = 'iphonesimulator',
     [ValidateSet('', 'x86_64', 'arm64')][string]$Architecture = '',
-    [ValidateSet('', 'SDL_GPU', 'DAWN', 'BOTH')][string]$Backend = '',
+    [string]$Backend = '',
     [string]$Device,
     [string]$DawnDirectory,
     [ValidatePattern('^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$')][string]$ApplicationId = 'org.bblite.prototype',
@@ -17,7 +17,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'bblite-tools.psm1') -Force
 if (-not $IsMacOS) { throw 'iOS builds require macOS and a full Xcode installation.' }
-if (-not $Backend) { $Backend = if ($Sdk -eq 'iphonesimulator') { 'DAWN' } else { 'SDL_GPU' } }
+if (-not $Backend) {
+    $Backend = if ($Sdk -eq 'iphonesimulator') { 'DAWN' } else { 'SDL_GPU' }
+} else {
+    $Backend = Resolve-BackendName $Backend -AllowBoth
+}
 if ($Sdk -eq 'iphonesimulator' -and $Backend -ne 'DAWN') {
     throw 'The pinned SDL_GPU Metal backend does not support iOS Simulator. Use -Backend DAWN; SDL still provides UIKit windows and input.'
 }
@@ -119,6 +123,7 @@ try {
             Build-DependencyArtifact 'SDL iOS trimmed' $sdl $dependencyIdentity ($dependencyInputs + $inputs) @('lib/libSDL3.a', 'lib/cmake/SDL3/SDL3Config.cmake', 'bblite-sdl-features.cmake', 'provenance.json', 'LICENSE.txt') {
                 & "$PSScriptRoot/build-sdl-min.ps1" -IosSdk $Sdk -EnableAudio:$audioReached -EnableGamepad:$gamepadReached -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity sdl3 $sdl @('trimmed') $cmake
         }
         if ('ui:rml' -in $features) {
             $inputs = @(Get-DependencyInputs rmlui) +
@@ -127,9 +132,11 @@ try {
             Build-DependencyArtifact 'RmlUi iOS' $rmlui $dependencyIdentity ($dependencyInputs + $inputs) @('lib/librmlui.a', 'lib/cmake/RmlUi/RmlUiConfig.cmake', 'bblite-rmlui-features.cmake', 'include/RmlUi/Core.h', 'Backends/RmlUi_Platform_SDL.cpp', 'RmlUi-LICENSE.txt') {
                 & "$PSScriptRoot/build-rmlui.ps1" -IosSdk $Sdk -IosArchitecture $Architecture -FreetypeRoot "$installed/$triplet" -MinSize:$MinSize -EnableSvg:$svgReached -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity rmlui $rmlui @() $cmake
         }
         if ('audio:engine' -in $features) {
-            $inputs = Get-DependencyInputs labsound @('core-only')
+            $labsoundVariants = @(if ($MinSize -and -not $audioDecoded) { 'core-only' })
+            $inputs = Get-DependencyInputs labsound $labsoundVariants
             $required = @('lib/libLabSound.a', 'include/LabSound/LabSound.h', 'bblite-labsound-features.cmake', 'LabSound-LICENSE.txt', 'LabSound-COPYING.txt')
             if (-not $MinSize -or $audioDecoded) {
                 $required += @('lib/liblibnyquist.a', 'include/libnyquist/Decoders.h', 'libnyquist-LICENSE.txt', 'libnyquist-COPYING.txt')
@@ -137,12 +144,14 @@ try {
             Build-DependencyArtifact 'LabSound iOS' $labsound $dependencyIdentity ($dependencyInputs + $inputs) $required {
                 & "$PSScriptRoot/build-labsound.ps1" -IosSdk $Sdk -IosArchitecture $Architecture -MinSize:$MinSize -EnableCodecs:$audioDecoded -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity labsound $labsound $labsoundVariants $cmake
         }
         if ($Backend -ne 'SDL_GPU') {
             $inputs = Get-DependencyInputs dawn @('metal', 'ios')
             Build-DependencyArtifact 'Dawn iOS' $dawn $dependencyIdentity ($dependencyInputs + $inputs) @('lib/libwebgpu_dawn.a', 'lib/cmake/Dawn/DawnConfig.cmake', 'include/webgpu/webgpu.h', 'bblite-dawn-features.cmake', 'provenance.json', 'LICENSE.txt') {
                 & "$PSScriptRoot/build-dawn.ps1" -IosSdk $Sdk -IosArchitecture $Architecture -OutputDirectory $dawn -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity dawn $dawn @('metal', 'ios') $cmake
         }
     }
     if ($SweepGeneratedDirectoriesFile) { return }

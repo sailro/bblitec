@@ -642,7 +642,7 @@ export function validateDesktopBuilds(
 }
 
 /** Packages, qualifies and publishes the desktop demo; returns its receipt. */
-export function packageDesktopDemo(
+function packageDesktopDemo(
     options: DesktopPackageOptions,
 ): DesktopPackageReceipt {
     const root = options.root ?? compilerRepositoryRoot();
@@ -889,6 +889,7 @@ async function main(): Promise<void> {
                 "--arm64-build-directory",
                 "--backend",
                 "--output",
+                "--receipt",
                 "--platform",
                 "--sdk",
                 "--device",
@@ -901,12 +902,14 @@ async function main(): Promise<void> {
     const scene = parsed.values.get("--scene");
     if (!scene)
         throw new Error(
-            "package:demo --scene <id> [--build-directory <dir>] [--arm64-build-directory <dir>] [--backend sdl_gpu|dawn] [--output <dir>]\n" +
+            "package:demo --scene <id> [--build-directory <dir>] [--arm64-build-directory <dir>] [--backend sdl_gpu|dawn] [--output <dir>] [--receipt <file>]\n" +
                 "Android: --platform android --sdk <sdk> --device <serial> [--abi arm64-v8a|x86_64] [--backend sdl_gpu|dawn] [--jobs N]\n" +
                 "iOS: --platform ios [--jobs N]",
         );
     const platform = parsed.values.get("--platform") ?? "host";
     if (platform === "android" || platform === "ios") {
+        if (parsed.values.has("--receipt"))
+            throw new Error("--receipt applies to desktop packages.");
         const [{ runMobilePackages }, { selectShippingScenes }] =
             await Promise.all([
                 import("./shipping-mobile.js"),
@@ -950,6 +953,9 @@ async function main(): Promise<void> {
         outputRoot: parsed.values.get("--output") ?? "artifacts/releases",
         cmake,
     });
+    const receiptPath = parsed.values.get("--receipt");
+    if (receiptPath !== undefined)
+        writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`);
     console.log(
         `Created ${join(resolve(parsed.values.get("--output") ?? "artifacts/releases"), `${desktopPackageName(scene, receipt.backend, target)}.zip`)} (${receipt.backend} payload)`,
     );

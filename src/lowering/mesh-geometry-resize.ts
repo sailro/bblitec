@@ -115,8 +115,8 @@ ${ownInvalidation}// CPU attributes/bounds are retained by upload_mesh_geometry_
 static void retain_replacement_geometry_bounds(Engine& engine, MeshHandle mesh, bool has_bounds) {
     auto& record=${recordAt("engine.meshes", "mesh")};
     record.has_bounds=has_bounds;
-    record.has_bounds_min_override=false;
-    record.has_bounds_max_override=false;
+    record.bounds_min_override={};
+    record.bounds_max_override={};
     record.cpu_streams.reset();
 }
 // ${context.provenance(module, "resizeMeshGeometry")}

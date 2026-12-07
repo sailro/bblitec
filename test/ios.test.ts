@@ -509,6 +509,101 @@ try {
     },
 );
 
+test(
+    "mobile tooling normalizes backend names and verifies mobile patch identity",
+    { skip: !tools.powershell },
+    (t) => {
+        mkdirSync("artifacts", { recursive: true });
+        const directory = mkdtempSync(resolve("artifacts/mobile-backends-"));
+        t.after(() => rmSync(directory, { recursive: true, force: true }));
+        const script = join(directory, "verify.ps1");
+        const cmakeLine = tools.cmake
+            ? `
+$cmake = '${tools.cmake.replaceAll("'", "''")}'
+$artifact = Join-Path $PSScriptRoot 'labsound-artifact'
+New-Item -ItemType Directory $artifact | Out-Null
+try {
+    Assert-PatchIdentity labsound $artifact @() $cmake
+    throw 'Expected unrecorded artifact refusal'
+} catch {
+    if ($_.Exception.Message -notmatch 'unrecorded') { throw }
+}
+Set-Content -LiteralPath (Join-Path $artifact 'bblite-labsound-features.cmake') -Value ((@(Get-PatchRecord labsound @() $cmake) -join "\`n") + "\`n") -NoNewline
+Assert-PatchIdentity labsound $artifact @() $cmake
+try {
+    Assert-PatchIdentity labsound $artifact @('core-only') $cmake
+    throw 'Expected variant mismatch refusal'
+} catch {
+    if ($_.Exception.Message -notmatch 'stale') { throw }
+}
+`
+            : "";
+        writeFileSync(
+            script,
+            `
+$ErrorActionPreference = 'Stop'
+Import-Module '${resolve("tools/bblite-tools.psm1").replaceAll("'", "''")}' -Force
+foreach ($case in @(
+    @('gpu', 'SDL_GPU'),
+    @('sdl-gpu', 'SDL_GPU'),
+    @('sdl_gpu', 'SDL_GPU'),
+    @('SDL_GPU', 'SDL_GPU'),
+    @('dawn', 'DAWN'),
+    @('DAWN', 'DAWN')
+)) {
+    if ((Resolve-BackendName $case[0]) -ne $case[1]) {
+        throw "Unexpected backend resolution for $($case[0])"
+    }
+}
+if ((Resolve-BackendName 'both' -AllowBoth) -ne 'BOTH') {
+    throw 'Expected BOTH with -AllowBoth'
+}
+if ((Resolve-BackendName 'BOTH' -AllowBoth) -ne 'BOTH') {
+    throw 'Expected uppercase BOTH with -AllowBoth'
+}
+try {
+    Resolve-BackendName 'both'
+    throw 'Expected both refusal without -AllowBoth'
+} catch {
+    if ($_.Exception.Message -notmatch 'sdl_gpu\\|dawn') { throw }
+}
+try {
+    Resolve-BackendName 'vulkan' -AllowBoth
+    throw 'Expected unknown backend refusal'
+} catch {
+    if ($_.Exception.Message -notmatch "got 'vulkan'") { throw }
+}
+${cmakeLine}
+`,
+        );
+        const result = spawnSync(
+            tools.powershell!,
+            ["-NoProfile", "-File", script],
+            { encoding: "utf8", windowsHide: true },
+        );
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+
+        const iosScript = readFileSync("tools/ios.ps1", "utf8");
+        assert.match(
+            iosScript,
+            /\$labsoundVariants = @\(if \(\$MinSize -and -not \$audioDecoded\) \{ 'core-only' \}\)/,
+        );
+        assert.match(
+            iosScript,
+            /Assert-PatchIdentity labsound \$labsound \$labsoundVariants \$cmake/,
+        );
+        assert.equal(
+            (iosScript.match(/Assert-PatchIdentity /g) ?? []).length,
+            4,
+        );
+        const androidScript = readFileSync("tools/android.ps1", "utf8");
+        assert.equal(
+            (androidScript.match(/Assert-PatchIdentity /g) ?? []).length,
+            3,
+        );
+    },
+);
+
 test("iOS SDL entry accepts both generated main signatures and preserves a failing exit status", (t) => {
     const native = optionalNativeFixtureTools();
     if (!native) {

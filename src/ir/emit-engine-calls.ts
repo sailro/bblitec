@@ -1,0 +1,512 @@
+/**
+ * Engine operation calls and handle-object method emission
+ * (`call`, `valueMethod`, `partsTexture`, `method`).
+ */
+import type ts from "typescript";
+import {
+    gpuTextureViewCpp,
+    TEXTURE2D_PARTS,
+    texture2DFromPartsCpp,
+} from "../compiler/data-sinks/resources.js";
+import { CHARACTER_CONTROLLER } from "../compiler/intrinsics/character-controller.js";
+import {
+    deviceSamplerCpp,
+    SAMPLER_DESCRIPTOR_REFUSAL,
+    samplerDescriptorMember,
+} from "../compiler/intrinsics/sampler.js";
+import { runtimeMeshCreationCpp } from "../compiler/runtime-construction.js";
+import {
+    lowerResizeSurface,
+    surfaceResizeInstallCpp,
+} from "../compiler/surface-pixel-ratio.js";
+import { stringLiteral } from "../cpp-literals.js";
+import {
+    DEFAULT_TASK_SCENE_REGISTRATION,
+    deviceRecoveryDisableCpp,
+    engineCreationCpp,
+    engineOperation,
+    engineOptionsCpp,
+    postProcessUniformsUpdateCpp,
+    realmEngineCreationCpp,
+    realmEngineStartCpp,
+    requiredLimitsCpp,
+    SPLAT_DATA_UPDATE,
+    type EngineCreationOptions,
+} from "../engine-operations.js";
+import { editGizmoDisposePointerCpp } from "../gizmo-shapes.js";
+import {
+    bagCallbackCpp,
+    engineCallResult,
+    gpuErrorListenerCpp,
+    nativeCallbackCall,
+    spellArgument,
+    spelledField,
+    vatHandleMethodCpp,
+    type EngineEmissionOptions,
+    type EngineOperand,
+    type EngineSpelled,
+} from "./emit-engine-args.js";
+import {
+    ENGINE_CALL_DISPATCH,
+    ENGINE_METHOD_DISPATCH,
+    STORE_SPELLING_KIND,
+} from "./engine-dispatch.js";
+import { spellPrepared } from "./engine-reach.js";
+import {
+    callbackFunction,
+    detachCall,
+    generationValue,
+    isGenerationRecord,
+} from "./engine.js";
+import {
+    eventParameterUse,
+    eventReaderRefusal,
+    eventRecordCpp,
+    recordEventCpp,
+} from "./event-records.js";
+import type { IrExpression, IrFunction } from "./model.js";
+import { refuse } from "./refusal.js";
+
+/** Spells an engine operation call (`EngineEmission.call`). */
+export function emitEngineCall(
+    options: EngineEmissionOptions,
+    name: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+    expression: IrExpression,
+): EngineSpelled | undefined {
+    const operation = engineOperation(name);
+    if (!operation) return undefined;
+    if (args.length < operation.required)
+        refuse(
+            node,
+            `${name} takes at least ${operation.required} argument(s).`,
+        );
+    if (args.length > operation.parameters.length)
+        refuse(
+            node,
+            `${name} takes at most ${operation.parameters.length} argument(s).`,
+        );
+    // The creation's limits the run reads off the record the
+    // options hold (`IrEngineCreation.limitsAtRunTime`).
+    const engineCreation = (): EngineCreationOptions => {
+        const { limitsAtRunTime, ...known } = options.engineCreation;
+        if (!limitsAtRunTime) return known;
+        const limits = args[1]?.field?.("requiredLimits");
+        const read =
+            (limits && spelledField(limits, name).readOnce) ??
+            refuse(node, "createEngine's requiredLimits are not read here.");
+        return {
+            ...known,
+            requiredLimits: read((property) =>
+                requiredLimitsCpp(
+                    limitsAtRunTime.map((limit) => [
+                        stringLiteral(limit),
+                        `bbl::ir::to_number(${property(limit).cpp})`,
+                    ]),
+                ),
+            ),
+        };
+    };
+    if (options.realm && name === ENGINE_CALL_DISPATCH.createEngine) {
+        const canvas = args[0];
+        // In a worker application, the canvas as a value: an element
+        // or an OffscreenCanvas, which `bbl::ir::create_realm_engine`
+        // tells apart at run time. Otherwise the element; one held as
+        // a value (a `RenderCanvas` parameter) checked at run time.
+        const held =
+            options.workers && canvas
+                ? canvas.handle === undefined
+                    ? canvas.cpp
+                    : `bbl::ir::box_engine(${canvas.cpp})`
+                : undefined;
+        const element =
+            held === undefined && canvas?.handle === "ui-element"
+                ? canvas.cpp
+                : held === undefined && canvas?.handle === undefined
+                  ? canvas &&
+                    spelledField(canvas, name).asHandle?.("ui-element")
+                  : undefined;
+        const created = held
+            ? `bbl::ir::create_realm_engine(${engineOptionsCpp(
+                  options.title,
+                  options.width,
+                  options.height,
+                  engineCreation(),
+              )}, canvas)`
+            : element &&
+              realmEngineCreationCpp(
+                  options.title,
+                  options.width,
+                  options.height,
+                  "canvas",
+                  engineCreation(),
+              );
+        if (!created)
+            return refuse(
+                node,
+                "A realm engine is created on a canvas element of the window or, in a worker, on an OffscreenCanvas.",
+            );
+        const resize = options.native.define(
+            "native_resize_surface",
+            lowerResizeSurface,
+        );
+        // Its canvas element kept for `engine.canvas`.
+        return {
+            cpp: `[&]() { const auto& canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+            handle: "engine",
+        };
+    }
+    // A scene presenting into its page's canvas or an additional
+    // surface, or a timed one, registers through its default render
+    // task.
+    if (
+        (options.pageSurface ||
+            options.storeSpellings.get(expression)?.kind ===
+                STORE_SPELLING_KIND.defaultTaskSceneRegistration) &&
+        name === ENGINE_CALL_DISPATCH.registerScene &&
+        args[0]
+    ) {
+        options.native.define(
+            DEFAULT_TASK_SCENE_REGISTRATION.native.name,
+            DEFAULT_TASK_SCENE_REGISTRATION.native.lower,
+        );
+        return {
+            cpp: DEFAULT_TASK_SCENE_REGISTRATION.cpp(args[0].cpp),
+        };
+    }
+    // A realm engine's start is a promise of its first frame, awaited.
+    if (options.realm && name === ENGINE_CALL_DISPATCH.startEngine && args[0])
+        return {
+            cpp: `bbl::ir::promise_void(${realmEngineStartCpp(args[0].cpp)})`,
+            value: true,
+        };
+    const engine =
+        name === ENGINE_CALL_DISPATCH.createEngine
+            ? engineCreationCpp(
+                  options.title,
+                  options.width,
+                  options.height,
+                  engineCreation(),
+              )
+            : options.engine;
+    // An operation spelling nothing is generation's, whose call the
+    // engine reach erases: one left here would emit no expression.
+    const spelledCall = (cpp: string): string =>
+        cpp === ""
+            ? refuse(
+                  expression.node,
+                  `The engine operation ${name} spells nothing: generation consumes it, and the engine reach did not erase this call.`,
+              )
+            : cpp;
+    const held = options.heldResults.get(expression);
+    const result =
+        held === "value"
+            ? { value: true as const }
+            : held
+              ? { handle: held }
+              : engineCallResult(operation);
+    // A mesh a creation site makes at run time begins the profile it
+    // draws through (`runtimeMeshCreationCpp`).
+    const profile = options.runtimeMeshes.get(expression);
+    const profiled = (cpp: string): string =>
+        profile === undefined
+            ? cpp
+            : runtimeMeshCreationCpp(engine, profile, cpp);
+    const spell =
+        options.preparedCalls.get(expression)?.spell ?? operation.spellOperands;
+    if (spell)
+        return {
+            cpp: profiled(
+                spelledCall(
+                    spell(
+                        engine,
+                        args.map((operand) => spelledField(operand, name)),
+                    ),
+                ),
+            ),
+            ...result,
+        };
+    // The native function its own spelling calls; a prepared call
+    // spells another (`FRAME_GRAPH_CONTEXT_TASK_OPERATIONS`).
+    if (operation.native)
+        options.native.define(operation.native.name, operation.native.lower);
+    // A bag member's function, which the reach walked (`reachBag`).
+    const walkedMember = (value: EngineOperand, member: string): IrFunction => {
+        const callback = callbackFunction(value.expression);
+        return callback && options.callbacks.has(callback)
+            ? callback
+            : refuse(
+                  value.expression.node,
+                  `${name}'s ${member} is not a callback the engine reach walked.`,
+              );
+    };
+    const spelled = operation.parameters.map((parameter, index) => {
+        const operand = args[index];
+        if (!operand || parameter.kind === "absorbed") return undefined;
+        // Each member's function value, a callback the runtime
+        // calls later.
+        if (parameter.kind === "callback-bag")
+            return parameter.spell(
+                parameter.members.map((member) => {
+                    const value = operand.field?.(member.name);
+                    return value
+                        ? bagCallbackCpp(
+                              member,
+                              value.cpp,
+                              walkedMember(value, member.name).parameters
+                                  .length > 0,
+                          )
+                        : undefined;
+                }),
+            );
+        // Each member's function value, a predicate the runtime
+        // calls later.
+        if (parameter.kind === "predicate-bag")
+            return parameter.spell(
+                parameter.members.map((member) => {
+                    const value = operand.field?.(member);
+                    if (!value) return undefined;
+                    const callback = walkedMember(value, member);
+                    if (callback.parameters.length === 0)
+                        return {
+                            cpp: `bbl::ir::predicate_callback(${value.cpp})`,
+                            event: false,
+                        };
+                    // The pointer event its member is called with,
+                    // which it reads (the reach checked it).
+                    const use =
+                        eventParameterUse(callback, options.program) ??
+                        refuse(
+                            value.expression.node,
+                            eventReaderRefusal(`${name}'s ${member}`),
+                        );
+                    return {
+                        cpp: `bbl::ir::event_predicate<${recordEventCpp("pointer")}>(${value.cpp}, ${eventRecordCpp("pointer", use, `${name}'s ${member}`, (message) => refuse(value.expression.node, message))})`,
+                        event: true,
+                    };
+                }),
+            );
+        if (
+            parameter.kind === "frame-callback" ||
+            parameter.kind === "callback" ||
+            parameter.kind === "event-callback"
+        ) {
+            if (parameter.kind === "callback" && detachCall(operand.expression))
+                return `bbl::ir::void_callback(${operand.cpp})`;
+            const callback = callbackFunction(operand.expression);
+            if (!callback || !options.callbacks.has(callback))
+                refuse(
+                    operand.expression.node,
+                    `${name}'s callback is not one the engine reach walked.`,
+                );
+            // The function value the runtime calls later with no argument.
+            if (parameter.kind === "callback")
+                return `bbl::ir::void_callback(${operand.cpp})`;
+            // The function value the runtime calls with each event
+            // record, as the program's value.
+            if (parameter.kind === "event-callback")
+                return `bbl::ir::event_callback<${parameter.event}>(${operand.cpp}, [](const ${parameter.event}& record) { return ${parameter.value("record")}; })`;
+            // The function value the runtime calls each frame with its delta.
+            return `bbl::ir::frame_callback(${operand.cpp})`;
+        }
+        const prepared = options.prepared.get(operand.expression);
+        // A baked buffer's path, else the run's Uint8Array.
+        if (parameter.kind === "pixels")
+            return prepared === undefined
+                ? (operand.typedArray?.("u8", name) ??
+                      refuse(
+                          operand.expression.node,
+                          `${name}'s pixels are not held as a value here.`,
+                      ))
+                : spellPrepared(prepared, engine);
+        // An options bag, its callback members walked callbacks.
+        if (parameter.kind === "bag")
+            return parameter.spell(
+                spelledField(operand, name, (value, member) =>
+                    bagCallbackCpp(
+                        member,
+                        value.cpp,
+                        walkedMember(value, member.name).parameters.length > 0,
+                    ),
+                ),
+                engine,
+            );
+        if (parameter.kind !== "prepared")
+            return spellArgument(parameter, operand, name);
+        if (prepared === undefined)
+            refuse(
+                operand.expression.node,
+                `${name}'s argument has no spelling the engine reach prepared.`,
+            );
+        return spellPrepared(prepared, engine);
+    });
+    const finished = profiled(spelledCall(operation.spell(engine, spelled)));
+    return {
+        cpp: operation.held ? operation.held(finished) : finished,
+        ...engineCallResult(operation),
+    };
+}
+
+/** Spells a value-returning method on an engine handle (`EngineEmission.valueMethod`). */
+export function emitEngineValueMethod(
+    options: EngineEmissionOptions,
+    object: EngineOperand,
+    method: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+): EngineSpelled | undefined {
+    // A character controller's vector, the pin's fresh `{ x, y, z }`.
+    if (
+        object.handle === "physics-character-controller" &&
+        (CHARACTER_CONTROLLER.vectorGetters as readonly string[]).includes(
+            method,
+        ) &&
+        args.length === 0
+    )
+        return {
+            cpp: `bbl::ir::vec3_value(*${CHARACTER_CONTROLLER.getterCpp(object.cpp, method)})`,
+            value: true,
+        };
+    if (
+        object.handle === "gpu-texture" &&
+        method === ENGINE_METHOD_DISPATCH.createView
+    ) {
+        if (args.length > 0)
+            return refuse(
+                node,
+                "A GPU texture's view of a descriptor is not spelled yet.",
+            );
+        return {
+            cpp: gpuTextureViewCpp(options.engine, object.cpp),
+            handle: "gpu-texture-view",
+        };
+    }
+    if (
+        object.handle === "gpu-device" &&
+        method === ENGINE_METHOD_DISPATCH.createSampler
+    ) {
+        const descriptor = args[0];
+        const known = descriptor && generationValue(descriptor.expression);
+        if (descriptor && !isGenerationRecord(known))
+            return refuse(node, SAMPLER_DESCRIPTOR_REFUSAL.unknown);
+        const given = new Map<string, string | number>();
+        for (const [name, value] of Object.entries(known ?? {}))
+            if (value !== undefined)
+                given.set(
+                    name,
+                    samplerDescriptorMember(name, value, (message) =>
+                        refuse(node, message),
+                    ),
+                );
+        return {
+            cpp: deviceSamplerCpp(object.cpp, given),
+            handle: "gpu-sampler",
+        };
+    }
+    return undefined;
+}
+
+/** Spells a `Texture2D` assembled from GPU parts (`EngineEmission.partsTexture`). */
+export function emitEnginePartsTexture(
+    options: EngineEmissionOptions,
+    part: (name: string) => EngineOperand,
+    node: ts.Node,
+): EngineSpelled {
+    const [texture, view, sampler, width, height] = TEXTURE2D_PARTS.map(part);
+    if (
+        texture?.handle !== "gpu-texture" ||
+        view?.handle !== "gpu-texture-view" ||
+        sampler?.handle !== "gpu-sampler"
+    )
+        return refuse(
+            node,
+            "A Texture2D of GPU parts takes a GPU texture, a view of it and a sampler here.",
+        );
+    return {
+        cpp: texture2DFromPartsCpp(options.engine, [
+            texture.cpp,
+            view.cpp,
+            sampler.cpp,
+            ...[width!, height!].map((lane) => lane.asNumber?.() ?? lane.cpp),
+        ]),
+        handle: "texture",
+    };
+}
+
+/** Spells a statement method call on an engine handle (`EngineEmission.method`). */
+export function emitEngineMethod(
+    options: EngineEmissionOptions,
+    object: EngineOperand,
+    method: string,
+    args: readonly EngineOperand[],
+    node: ts.Node,
+): string {
+    // A character controller's vector setter.
+    if (
+        object.handle === "physics-character-controller" &&
+        (CHARACTER_CONTROLLER.vectorSetters as readonly string[]).includes(
+            method,
+        ) &&
+        args.length === 1
+    )
+        return `${CHARACTER_CONTROLLER.setterCpp(
+            object.cpp,
+            method,
+            spellArgument(
+                { kind: "vec3", precision: "double" },
+                args[0]!,
+                method,
+            ),
+        )};`;
+    if (
+        object.handle === "gpu-device" &&
+        method === ENGINE_METHOD_DISPATCH.addEventListener
+    )
+        return gpuErrorListenerCpp(object, args, node);
+    if (
+        object.handle === "device-recovery" &&
+        method === ENGINE_METHOD_DISPATCH.disable &&
+        args.length === 0
+    )
+        return `${deviceRecoveryDisableCpp(object.cpp)};`;
+    if (
+        object.handle === "task" &&
+        method === ENGINE_METHOD_DISPATCH.updateUniforms &&
+        args.length === 0
+    )
+        return postProcessUniformsUpdateCpp(options.engine, object.cpp);
+    // A splat cloud's rows, replaced by a buffer's (the reach
+    // reached its feature).
+    if (
+        object.handle === "splat-mesh" &&
+        method === ENGINE_METHOD_DISPATCH.updateData &&
+        args.length === 1
+    )
+        return `${SPLAT_DATA_UPDATE.spell(
+            options.engine,
+            object.cpp,
+            args[0]!.arrayBuffer?.("updateData") ??
+                refuse(
+                    node,
+                    "A splat cloud's updateData of a buffer not held as a value is not spelled.",
+                ),
+        )};`;
+    if (object.handle === "vat-handle")
+        return vatHandleMethodCpp(options.engine, object, method, args, node);
+    // An edit gizmo part's pointer disposal.
+    if (
+        (object.handle === "axis-drag-gizmo" ||
+            object.handle === "plane-drag-gizmo") &&
+        method === "_disposePointer" &&
+        args.length === 0
+    )
+        return `${editGizmoDisposePointerCpp(options.engine, object.cpp)}();`;
+    return (
+        nativeCallbackCall(object, method, args) ??
+        refuse(
+            node,
+            `The method ${method} of a ${object.handle ?? "value"} is not spelled yet.`,
+        )
+    );
+}

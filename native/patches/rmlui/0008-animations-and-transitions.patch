@@ -1,0 +1,1043 @@
+CSS animations, transitions and easing: exact CSS easing functions and
+keywords, millisecond times, negative delays, animation shorthand grammar
+(directions and fill modes), duration and delay longhands, author inline
+transitions, transform key ownership, visibility transitions, clip-path
+transitions, percentage math and CSS zoom in animated properties,
+box-shadow list interpolation, and premultiplied sRGB colour interpolation.
+
+diff --git a/Include/RmlUi/Core/Animation.h b/Include/RmlUi/Core/Animation.h
+index bda2d26..e933b1c 100644
+--- a/Include/RmlUi/Core/Animation.h
++++ b/Include/RmlUi/Core/Animation.h
+@@ -15,6 +15,10 @@ struct Animation {
+ 	bool paused = false;
+ 	int num_iterations = 1;
+ 	String name;
++	// CSS animation-direction reverse/alternate-reverse, and animation-fill-mode.
++	bool reverse = false;
++	bool fill_backwards = false;
++	bool fill_forwards = false;
+ };
+ 
+ /* Data parsed from the 'transition' property. */
+@@ -24,6 +28,8 @@ struct Transition {
+ 	float duration = 0.0f;
+ 	float delay = 0.0f;
+ 	float reverse_adjustment_factor = 0.0f;
++	// The comma-separated item this transition was declared in; a transition-delay list is indexed by it.
++	int list_index = 0;
+ };
+ 
+ struct TransitionList {
+@@ -38,7 +44,8 @@ struct TransitionList {
+ inline bool operator==(const Animation& a, const Animation& b)
+ {
+ 	return a.duration == b.duration && a.tween == b.tween && a.delay == b.delay && a.alternate == b.alternate && a.paused == b.paused &&
+-		a.num_iterations == b.num_iterations && a.name == b.name;
++		a.num_iterations == b.num_iterations && a.name == b.name && a.reverse == b.reverse && a.fill_backwards == b.fill_backwards &&
++		a.fill_forwards == b.fill_forwards;
+ }
+ inline bool operator!=(const Animation& a, const Animation& b)
+ {
+@@ -47,7 +54,7 @@ inline bool operator!=(const Animation& a, const Animation& b)
+ inline bool operator==(const Transition& a, const Transition& b)
+ {
+ 	return a.id == b.id && a.tween == b.tween && a.duration == b.duration && a.delay == b.delay &&
+-		a.reverse_adjustment_factor == b.reverse_adjustment_factor;
++		a.reverse_adjustment_factor == b.reverse_adjustment_factor && a.list_index == b.list_index;
+ }
+ inline bool operator!=(const Transition& a, const Transition& b)
+ {
+diff --git a/Include/RmlUi/Core/Tween.h b/Include/RmlUi/Core/Tween.h
+index ba75415..83b5343 100644
+--- a/Include/RmlUi/Core/Tween.h
++++ b/Include/RmlUi/Core/Tween.h
+@@ -7,14 +7,20 @@ namespace Rml {
+ 
+ class RMLUICORE_API Tween {
+ public:
+-	enum Type { None, Back, Bounce, Circular, Cubic, Elastic, Exponential, Linear, Quadratic, Quartic, Quintic, Sine, Callback, Count };
++	enum Type { None, Back, Bounce, Circular, Cubic, Elastic, Exponential, Linear, Quadratic, Quartic, Quintic, Sine, Callback, CubicBezier, Steps, Count };
+ 	enum Direction { In = 1, Out = 2, InOut = 3 };
++	enum class StepPosition { JumpStart, JumpEnd, JumpNone, JumpBoth };
+ 	using CallbackFnc = float (*)(float);
+ 
+ 	Tween(Type type = Linear, Direction direction = Out);
+ 	Tween(Type type_in, Type type_out);
+ 	Tween(CallbackFnc callback, Direction direction = In);
+ 
++	/// The CSS cubic-bezier() easing function; x1 and x2 lie in [0, 1].
++	static Tween CubicBezierCurve(float x1, float y1, float x2, float y2);
++	/// The CSS steps() easing function; a JumpNone count is at least 2, others at least 1.
++	static Tween StepFunction(int count, StepPosition position);
++
+ 	// Evaluate the Tweening function at point t in [0, 1].
+ 	float operator()(float t) const;
+ 
+@@ -35,6 +41,8 @@ private:
+ 	Type type_in = None;
+ 	Type type_out = None;
+ 	CallbackFnc callback = nullptr;
++	// The cubic-bezier() control points, or the steps() count and position.
++	float parameters[4] = {};
+ };
+ 
+ } // namespace Rml
+diff --git a/Source/Core/ElementAnimation.cpp b/Source/Core/ElementAnimation.cpp
+index 1da5368..7f07690 100644
+--- a/Source/Core/ElementAnimation.cpp
++++ b/Source/Core/ElementAnimation.cpp
+@@ -1,4 +1,5 @@
+ #include "ElementAnimation.h"
++#include "../../Include/RmlUi/Core/Context.h"
+ #include "../../Include/RmlUi/Core/DecorationTypes.h"
+ #include "../../Include/RmlUi/Core/Decorator.h"
+ #include "../../Include/RmlUi/Core/Element.h"
+@@ -10,9 +11,12 @@
+ #include "../../Include/RmlUi/Core/StyleSheetTypes.h"
+ #include "../../Include/RmlUi/Core/Transform.h"
+ #include "../../Include/RmlUi/Core/TransformPrimitive.h"
++#include "ClipPath.h"
+ #include "ComputeProperty.h"
+ #include "ElementStyle.h"
++#include "PropertyParserNumber.h"
+ #include "TransformUtilities.h"
++#include <cmath>
+ 
+ namespace Rml {
+ 
+@@ -24,36 +28,18 @@ static T Mix(const T& v0, const T& v1, float alpha)
+ 	return v0 * (1.0f - alpha) + v1 * alpha;
+ }
+ 
+-static Colourf ColourToLinearSpace(Colourb c)
+-{
+-	Colourf result;
+-	// Approximate inverse sRGB function
+-	result.red = c.red / 255.f;
+-	result.red *= result.red;
+-	result.green = c.green / 255.f;
+-	result.green *= result.green;
+-	result.blue = c.blue / 255.f;
+-	result.blue *= result.blue;
+-	result.alpha = c.alpha / 255.f;
+-	return result;
+-}
+-
+-static Colourb ColourFromLinearSpace(Colourf c)
+-{
+-	Colourb result;
+-	result.red = (byte)Math::Clamp(Math::SquareRoot(c.red) * 255.f, 0.0f, 255.f);
+-	result.green = (byte)Math::Clamp(Math::SquareRoot(c.green) * 255.f, 0.0f, 255.f);
+-	result.blue = (byte)Math::Clamp(Math::SquareRoot(c.blue) * 255.f, 0.0f, 255.f);
+-	result.alpha = (byte)Math::Clamp(c.alpha * 255.f, 0.0f, 255.f);
+-	return result;
+-}
+-
++// Colours mix in sRGB with premultiplied alpha (CSS Color 4 ┬º12.3): a fully transparent end lends its alpha, not
++// its channels. A result past the ends, from an easing that overshoots, clamps to the representable range.
+ static Colourb InterpolateColour(Colourb c0, Colourb c1, float alpha)
+ {
+-	Colourf c0f = ColourToLinearSpace(c0);
+-	Colourf c1f = ColourToLinearSpace(c1);
+-	Colourf c = Mix(c0f, c1f, alpha);
+-	return ColourFromLinearSpace(c);
++	const float a0 = c0.alpha / 255.f;
++	const float a1 = c1.alpha / 255.f;
++	const float a = Mix(a0, a1, alpha);
++	if (a <= 0.f)
++		return Colourb(0, 0);
++	const auto channel = [&](byte v0, byte v1) { return (byte)Math::Clamp(Mix(v0 * a0, v1 * a1, alpha) / a + 0.5f, 0.f, 255.f); };
++	return Colourb(channel(c0.red, c1.red), channel(c0.green, c1.green), channel(c0.blue, c1.blue),
++		(byte)Math::Clamp(a * 255.f + 0.5f, 0.f, 255.f));
+ }
+ 
+ // Merges all the primitives to a single DecomposedMatrix4 primitive
+@@ -182,7 +168,7 @@ static NumericValue InterpolateNumericValue(NumericValue v0, NumericValue v1, fl
+ 	if (Any(v0.unit & Unit::LENGTH) && Any(v1.unit & Unit::LENGTH))
+ 	{
+ 		float f0 = element.ResolveLength(v0);
+-		float f1 = element.ResolveLength(v0);
++		float f1 = element.ResolveLength(v1);
+ 		return NumericValue{Mix(f0, f1, alpha), Unit::PX};
+ 	}
+ 
+@@ -196,10 +182,58 @@ static NumericValue InterpolateNumericValue(NumericValue v0, NumericValue v1, fl
+ 	return alpha < 0.5f ? v0 : v1;
+ }
+ 
++// A length as CSS math terms, a percentage and px (CSS px, RmlUi dp), where one is unbounded.
++static bool LinearLengthTerms(const Property& property, Element& element, float& percent, float& offset)
++{
++	percent = 0;
++	offset = 0;
++	switch (property.unit)
++	{
++	case Unit::LENGTH_CALC:
++	{
++		Style::LengthCalc calc;
++		if (!PropertyParserNumber::ParseLengthCalc(property.Get<String>(), percent, calc) || calc.lower || calc.upper)
++			return false;
++		offset = calc.offset;
++		return true;
++	}
++	case Unit::PERCENT: percent = property.Get<float>(); return true;
++	case Unit::DP: offset = property.Get<float>(); return true;
++	case Unit::PX:
++	{
++		const Context* context = element.GetContext();
++		const float ratio = context ? context->GetDensityIndependentPixelRatio() * element.GetComputedValues().zoom() : 0.f;
++		offset = ratio > 0.f ? property.Get<float>() / ratio : 0.f;
++		return ratio > 0.f;
++	}
++	case Unit::NUMBER: return property.Get<float>() == 0.f;
++	default: return false;
++	}
++}
++
+ static Property InterpolateProperties(const Property& p0, const Property& p1, float alpha, Element& element, const PropertyDefinition* definition)
+ {
+ 	const Property& p_discrete = (alpha < 0.5f ? p0 : p1);
+ 
++	// CSS math over a percentage mixes its terms (CSS Values 4 §10.1); one bounded by min()/max()/clamp() swaps
++	// discretely.
++	if (p0.unit == Unit::LENGTH_CALC || p1.unit == Unit::LENGTH_CALC)
++	{
++		float percent0 = 0, offset0 = 0, percent1 = 0, offset1 = 0;
++		if (!LinearLengthTerms(p0, element, percent0, offset0) || !LinearLengthTerms(p1, element, percent1, offset1))
++			return p_discrete;
++		return Property{CreateString("bbl-calc(%.9g %.9g)", Mix(percent0, percent1, alpha), Mix(offset0, offset1, alpha)), Unit::LENGTH_CALC};
++	}
++
++	// Basic shapes of one function interpolate per value (CSS Shapes 1 §6); others swap discretely.
++	if (definition && definition->GetId() == PropertyId::ClipPath && p0.unit == Unit::STRING && p1.unit == Unit::STRING)
++	{
++		ClipPathShape shape;
++		if (!InterpolateClipPath(ParseClipPath(p0.Get<String>()), ParseClipPath(p1.Get<String>()), alpha, shape))
++			return p_discrete;
++		return Property{SerializeClipPath(shape), Unit::STRING};
++	}
++
+ 	if (Any(p0.unit & Unit::NUMERIC) && Any(p1.unit & Unit::NUMERIC))
+ 	{
+ 		NumericValue v = InterpolateNumericValue(p0.GetNumericValue(), p1.GetNumericValue(), alpha, element, definition);
+@@ -362,6 +396,37 @@ static Property InterpolateProperties(const Property& p0, const Property& p1, fl
+ 		return Property{FiltersPtr(std::move(filter)), Unit::FILTER};
+ 	}
+ 
++	// Shadow lists interpolate shadow by shadow, the shorter padded with transparent zero shadows of the longer
++	// one's inset; an inset paired with an outer shadow swaps the whole list discretely (CSS Backgrounds 3 ┬º7.2).
++	if (p0.unit == Unit::BOXSHADOWLIST && p1.unit == Unit::BOXSHADOWLIST)
++	{
++		const auto& s0 = p0.value.GetReference<BoxShadowList>();
++		const auto& s1 = p1.value.GetReference<BoxShadowList>();
++		const size_t N = std::max(s0.size(), s1.size());
++		BoxShadowList result(N);
++		for (size_t i = 0; i < N; i++)
++		{
++			BoxShadow padding;
++			padding.color = ColourbPremultiplied(0, 0);
++			padding.offset_x = padding.offset_y = padding.blur_radius = padding.spread_distance = NumericValue{0.f, Unit::PX};
++			padding.inset = (i < s0.size() ? s0[i] : s1[i]).inset;
++			const BoxShadow& a = (i < s0.size() ? s0[i] : padding);
++			const BoxShadow& b = (i < s1.size() ? s1[i] : padding);
++			if (a.inset != b.inset)
++				return p_discrete;
++			BoxShadow& shadow = result[i];
++			shadow.inset = a.inset;
++			shadow.color = InterpolateColour(a.color.ToNonPremultiplied(), b.color.ToNonPremultiplied(), alpha).ToPremultiplied();
++			shadow.offset_x = InterpolateNumericValue(a.offset_x, b.offset_x, alpha, element, nullptr);
++			shadow.offset_y = InterpolateNumericValue(a.offset_y, b.offset_y, alpha, element, nullptr);
++			shadow.blur_radius = InterpolateNumericValue(a.blur_radius, b.blur_radius, alpha, element, nullptr);
++			shadow.spread_distance = InterpolateNumericValue(a.spread_distance, b.spread_distance, alpha, element, nullptr);
++			// An easing past its ends extrapolates; a blur radius stays nonnegative.
++			shadow.blur_radius.number = std::max(shadow.blur_radius.number, 0.f);
++		}
++		return Property{Variant(std::move(result)), Unit::BOXSHADOWLIST};
++	}
++
+ 	if (p0.unit == Unit::COLORSTOPLIST && p1.unit == Unit::COLORSTOPLIST)
+ 	{
+ 		RMLUI_ASSERT(p0.value.GetType() == Variant::COLORSTOPLIST && p1.value.GetType() == Variant::COLORSTOPLIST);
+@@ -638,12 +703,13 @@ ElementAnimation::ElementAnimation(PropertyId property_id, ElementAnimationOrigi
+ bool ElementAnimation::InternalAddKey(float time, const Property& in_property, Element& element, Tween tween)
+ {
+ 	const Units valid_units =
+-		(Unit::NUMBER_LENGTH_PERCENT | Unit::ANGLE | Unit::COLOUR | Unit::TRANSFORM | Unit::KEYWORD | Unit::DECORATOR | Unit::FILTER);
++		(Unit::NUMBER_LENGTH_PERCENT | Unit::LENGTH_CALC | Unit::ANGLE | Unit::COLOUR | Unit::TRANSFORM | Unit::KEYWORD | Unit::DECORATOR |
++			Unit::FILTER | Unit::BOXSHADOWLIST);
+ 
+-	if (!Any(in_property.unit & valid_units))
++	// clip-path keeps its basic shapes as authored strings.
++	if (!Any(in_property.unit & valid_units) && !(property_id == PropertyId::ClipPath && in_property.unit == Unit::STRING))
+ 	{
+-		const char* property_type = (in_property.unit == Unit::BOXSHADOWLIST ? "Box shadows do not" : "Property value does not");
+-		Log::Message(Log::LT_WARNING, "%s support animations or transitions. Value: %s", property_type, in_property.ToString().c_str());
++		Log::Message(Log::LT_WARNING, "Property value does not support animations or transitions. Value: %s", in_property.ToString().c_str());
+ 		return false;
+ 	}
+ 
+@@ -653,6 +719,11 @@ bool ElementAnimation::InternalAddKey(float time, const Property& in_property, E
+ 
+ 	if (property.unit == Unit::TRANSFORM)
+ 	{
++		// Preparing keys resolves relative units and mutates the primitive list.
++		// The authored property is shared by the stylesheet and other elements;
++		// retain its percentages so they still follow later layout changes.
++		if (const auto& transform = property.value.GetReference<TransformPtr>())
++			property.value = MakeShared<Transform>(*transform);
+ 		result = PrepareTransforms(keys, element, (int)keys.size() - 1);
+ 	}
+ 	else if (property.unit == Unit::DECORATOR)
+@@ -693,6 +764,12 @@ bool ElementAnimation::AddKey(float target_time, const Property& in_property, El
+ 
+ float ElementAnimation::GetInterpolationFactorAndKeys(int* out_key0, int* out_key1) const
+ {
++	if (duration == 0.0f && keys.size() >= 2)
++	{
++		if (out_key0) *out_key0 = 0;
++		if (out_key1) *out_key1 = int(keys.size()) - 1;
++		return animation_complete ? 1.0f : 0.0f;
++	}
+ 	float t = time_since_iteration_start;
+ 
+ 	if (reverse_direction)
+@@ -745,13 +822,39 @@ float ElementAnimation::GetInterpolationFactorAndKeys(int* out_key0, int* out_ke
+ Property ElementAnimation::UpdateAndGetProperty(double world_time, Element& element)
+ {
+ 	float dt = float(world_time - last_update_world_time);
+-	if (keys.size() < 2 || animation_complete || dt <= 0.0f)
++	if (keys.size() < 2 || animation_complete)
+ 		return Property{};
++	if (dt <= 0.0f)
++	{
++		// Before the start, a backwards fill holds the first frame of the first iteration.
++		if (!fill_backwards || started)
++			return Property{};
++		int key0 = -1;
++		int key1 = -1;
++		const float alpha = GetInterpolationFactorAndKeys(&key0, &key1);
++		return InterpolateProperties(keys[key0].property, keys[key1].property, alpha, element, keys[0].property.definition);
++	}
++	started = true;
+ 
+ 	dt = Math::Min(dt, 0.1f);
+ 
+ 	last_update_world_time = world_time;
+-	time_since_iteration_start += dt;
++	time_since_iteration_start += dt + start_offset;
++
++	if (start_offset > 0.0f && duration > 0.0f && time_since_iteration_start >= 2.0f * duration)
++	{
++		// The start offset can span several iterations: skip all but the last, which the step below completes.
++		float skipped = std::floor(time_since_iteration_start / duration) - 1.0f;
++		if (num_iterations != -1)
++		{
++			skipped = Math::Min(skipped, float(Math::Max(num_iterations - current_iteration - 1, 0)));
++			current_iteration += int(skipped);
++		}
++		if (alternate_direction && std::fmod(skipped, 2.0f) == 1.0f)
++			reverse_direction = !reverse_direction;
++		time_since_iteration_start -= skipped * duration;
++	}
++	start_offset = 0.0f;
+ 
+ 	if (time_since_iteration_start >= duration)
+ 	{
+diff --git a/Source/Core/ElementAnimation.h b/Source/Core/ElementAnimation.h
+index c042012..27e56d7 100644
+--- a/Source/Core/ElementAnimation.h
++++ b/Source/Core/ElementAnimation.h
+@@ -3,6 +3,7 @@
+ #include "../../Include/RmlUi/Core/Header.h"
+ #include "../../Include/RmlUi/Core/Property.h"
+ #include "../../Include/RmlUi/Core/Tween.h"
++#include <optional>
+ 
+ namespace Rml {
+ 
+@@ -31,11 +32,20 @@ private:
+ 
+ 	double last_update_world_time = 0;
+ 	float time_since_iteration_start = 0;
++	float start_offset = 0; // skipped in full at the first update
+ 	int current_iteration = 0;
+ 	bool reverse_direction = false;
+ 
+ 	bool animation_complete = false;
+ 	ElementAnimationOrigin origin = ElementAnimationOrigin::User;
++	// CSS animation-fill-mode: hold the first frame before the start, the final one after the end.
++	bool fill_backwards = false;
++	bool fill_forwards = false;
++	bool started = false;
++	bool end_reported = false;
++	// A transition's after-change value, and the author inline declaration that holds it once the transition ends.
++	Property target;
++	std::optional<Property> declared;
+ 
+ 	bool InternalAddKey(float time, const Property& property, Element& element, Tween tween);
+ 
+@@ -50,6 +60,20 @@ public:
+ 
+ 	Property UpdateAndGetProperty(double time, Element& element);
+ 
++	/// Starts the timeline this far in (a negative CSS delay), from the first update.
++	void SetStartOffset(float seconds) { start_offset = seconds; }
++	/// CSS animation-direction (a reversed first iteration) and animation-fill-mode.
++	void SetPlayback(bool reverse, bool backwards, bool forwards)
++	{
++		reverse_direction = reverse;
++		fill_backwards = backwards;
++		fill_forwards = forwards;
++	}
++	/// A completed animation whose forwards fill keeps its final frame.
++	bool FillsForwards() const { return fill_forwards; }
++	/// True once, when a completed forwards-filling animation first reports its end.
++	bool TakeEnd() { return !end_reported && (end_reported = true); }
++
+ 	PropertyId GetPropertyId() const { return property_id; }
+ 	float GetDuration() const { return duration; }
+ 	bool IsComplete() const { return animation_complete; }
+@@ -57,6 +81,11 @@ public:
+ 	bool IsInitalized() const { return !keys.empty(); }
+ 	float GetInterpolationFactor() const { return GetInterpolationFactorAndKeys(nullptr, nullptr); }
+ 	ElementAnimationOrigin GetOrigin() const { return origin; }
++
++	void SetTarget(const Property& value) { target = value; }
++	const Property& GetTarget() const { return target; }
++	void SetDeclared(std::optional<Property> value) { declared = std::move(value); }
++	const std::optional<Property>& GetDeclared() const { return declared; }
+ };
+ 
+ } // namespace Rml
+diff --git a/Source/Core/PropertyParserAnimation.cpp b/Source/Core/PropertyParserAnimation.cpp
+index 3398d69..b3c13da 100644
+--- a/Source/Core/PropertyParserAnimation.cpp
++++ b/Source/Core/PropertyParserAnimation.cpp
+@@ -3,11 +3,117 @@
+ #include "../../Include/RmlUi/Core/PropertyIdSet.h"
+ #include "../../Include/RmlUi/Core/StringUtilities.h"
+ #include "../../Include/RmlUi/Core/StyleSheetSpecification.h"
++#include "NumberParsing.h"
+ #include "PropertyShorthandDefinition.h"
++#include <cmath>
++#include <system_error>
+ 
+ namespace Rml {
+ 
+-enum class KeywordType { None, Tween, All, Alternate, Infinite, Paused };
++// The finite CSS number starting `text` (an optional '+'), and the lower-case unit text after it.
++static bool ParseNumberAndUnit(const String& text, float& number, String& unit)
++{
++	const char* begin = text.data();
++	const char* const end = begin + text.size();
++	if (begin != end && *begin == '+' && begin + 1 != end && (begin[1] == '.' || (begin[1] >= '0' && begin[1] <= '9')))
++		++begin;
++	const auto [last, error] = number_parsing::from_chars(begin, end, number);
++	if (error != std::errc() || !std::isfinite(number))
++		return false;
++	unit = StringUtilities::ToLower(String(last, end));
++	return true;
++}
++
++// A CSS <time>: a number with an 's' or 'ms' unit (ASCII case-insensitive), in seconds.
++static bool ParseTime(const String& argument, float& seconds)
++{
++	float number = 0.0f;
++	String unit;
++	if (!ParseNumberAndUnit(argument, number, unit))
++		return false;
++	if (unit == "s")
++		seconds = number;
++	else if (unit == "ms")
++		seconds = number / 1000.0f;
++	else
++		return false;
++	return true;
++}
++
++// A CSS cubic-bezier() or steps() easing function: false when `argument` is neither, else `valid`
++// reports whether its arguments are.
++static bool ParseEasingFunction(const String& argument, Tween& tween, bool& valid)
++{
++	const String lower = StringUtilities::ToLower(argument);
++	const size_t open = lower.find('(');
++	if (open == String::npos || lower.back() != ')')
++		return false;
++	const String name = lower.substr(0, open);
++	if (name != "cubic-bezier" && name != "steps")
++		return false;
++	valid = false;
++	StringList arguments;
++	StringUtilities::ExpandString(arguments, lower.substr(open + 1, lower.size() - open - 2), ',');
++	String unit;
++	if (name == "cubic-bezier")
++	{
++		float points[4] = {};
++		if (arguments.size() != 4)
++			return true;
++		for (size_t i = 0; i < 4; ++i)
++			if (!ParseNumberAndUnit(arguments[i], points[i], unit) || !unit.empty())
++				return true;
++		if (points[0] < 0.f || points[0] > 1.f || points[2] < 0.f || points[2] > 1.f)
++			return true;
++		tween = Tween::CubicBezierCurve(points[0], points[1], points[2], points[3]);
++		valid = true;
++		return true;
++	}
++	// steps(<integer> [, <step-position>]?)
++	float count = 0.f;
++	if (arguments.empty() || arguments.size() > 2 || arguments[0].find_first_of(".e") != String::npos ||
++		!ParseNumberAndUnit(arguments[0], count, unit) || !unit.empty() || count > 1e6f)
++		return true;
++	Tween::StepPosition position = Tween::StepPosition::JumpEnd;
++	if (arguments.size() == 2)
++	{
++		if (arguments[1] == "jump-start" || arguments[1] == "start")
++			position = Tween::StepPosition::JumpStart;
++		else if (arguments[1] == "jump-none")
++			position = Tween::StepPosition::JumpNone;
++		else if (arguments[1] == "jump-both")
++			position = Tween::StepPosition::JumpBoth;
++		else if (arguments[1] != "jump-end" && arguments[1] != "end")
++			return true;
++	}
++	if (count < (position == Tween::StepPosition::JumpNone ? 2.f : 1.f))
++		return true;
++	tween = Tween::StepFunction(int(count), position);
++	valid = true;
++	return true;
++}
++
++// The initial CSS easing function.
++static Tween Ease()
++{
++	return Tween::CubicBezierCurve(0.25f, 0.1f, 0.25f, 1.f);
++}
++
++enum class KeywordType {
++	None,
++	Tween,
++	All,
++	Alternate,
++	Infinite,
++	Paused,
++	Running,
++	Normal,
++	Reverse,
++	AlternateReverse,
++	Forwards,
++	Backwards,
++	Both
++};
+ 
+ struct Keyword {
+ 	KeywordType type;
+@@ -18,8 +124,7 @@ struct Keyword {
+ 	bool ValidTransition() const { return type == KeywordType::None || type == KeywordType::Tween || type == KeywordType::All; }
+ 	bool ValidAnimation() const
+ 	{
+-		return type == KeywordType::None || type == KeywordType::Tween || type == KeywordType::Alternate || type == KeywordType::Infinite ||
+-			type == KeywordType::Paused;
++		return type != KeywordType::All;
+ 	}
+ };
+ 
+@@ -30,6 +135,22 @@ struct PropertyParserAnimationData {
+ 		{"alternate", {KeywordType::Alternate}},
+ 		{"infinite", {KeywordType::Infinite}},
+ 		{"paused", {KeywordType::Paused}},
++		{"running", {KeywordType::Running}},
++		{"normal", {KeywordType::Normal}},
++		{"reverse", {KeywordType::Reverse}},
++		{"alternate-reverse", {KeywordType::AlternateReverse}},
++		{"forwards", {KeywordType::Forwards}},
++		{"backwards", {KeywordType::Backwards}},
++		{"both", {KeywordType::Both}},
++
++		// CSS easing keywords.
++		{"linear", {Tween{}}},
++		{"ease", {Ease()}},
++		{"ease-in", {Tween::CubicBezierCurve(0.42f, 0.f, 1.f, 1.f)}},
++		{"ease-out", {Tween::CubicBezierCurve(0.f, 0.f, 0.58f, 1.f)}},
++		{"ease-in-out", {Tween::CubicBezierCurve(0.42f, 0.f, 0.58f, 1.f)}},
++		{"step-start", {Tween::StepFunction(1, Tween::StepPosition::JumpStart)}},
++		{"step-end", {Tween::StepFunction(1, Tween::StepPosition::JumpEnd)}},
+ 
+ 		{"back-in", {Tween{Tween::Back, Tween::In}}},
+ 		{"back-out", {Tween{Tween::Back, Tween::Out}}},
+@@ -93,8 +214,13 @@ PropertyParserAnimation::PropertyParserAnimation(Type type) : type(type) {}
+ 
+ bool PropertyParserAnimation::ParseValue(Property& property, const String& value, const ParameterMap& /*parameters*/) const
+ {
++	// Commas inside functions such as cubic-bezier() do not separate items.
++	String spaced = value;
++	for (char& character : spaced)
++		if (StringUtilities::IsWhitespace(character))
++			character = ' ';
+ 	StringList list_of_values;
+-	StringUtilities::ExpandString(list_of_values, value, ',');
++	StringUtilities::ExpandString(list_of_values, spaced, ',', '(', ')');
+ 
+ 	bool result = false;
+ 	if (type == ANIMATION_PARSER)
+@@ -105,10 +231,69 @@ bool PropertyParserAnimation::ParseValue(Property& property, const String& value
+ 	{
+ 		result = ParseTransition(property, list_of_values);
+ 	}
++	else if (type == DELAY_PARSER || type == DURATION_PARSER)
++	{
++		result = ParseTimes(property, list_of_values, type == DURATION_PARSER);
++	}
+ 
+ 	return result;
+ }
+ 
++bool PropertyParserAnimation::ParseTimes(Property& property, const StringList& time_values, bool durations)
++{
++	TransitionList times{false, false, {}};
++	if (time_values.size() == 1 && StringUtilities::ToLower(time_values[0]) == "auto")
++	{
++		times.none = true;
++	}
++	else
++	{
++		for (const String& value : time_values)
++		{
++			Transition time;
++			float& slot = durations ? time.duration : time.delay;
++			// A negative duration is invalid; a negative delay starts part-way.
++			if (!ParseTime(value, slot) || (durations && slot < 0.0f))
++				return false;
++			times.transitions.push_back(time);
++		}
++		if (times.transitions.empty())
++			return false;
++	}
++
++	property.value = std::move(times);
++	property.unit = Unit::TRANSITION;
++	return true;
++}
++
++Vector<float> PropertyParserAnimation::GetTimes(const Property* declared, const Property* resolved, bool durations)
++{
++	Vector<float> times;
++	if (!declared)
++		return times;
++	if (!resolved || resolved->unit != Unit::TRANSITION || resolved->value.GetType() != Variant::TRANSITIONLIST)
++	{
++		times.push_back(0.0f);
++		return times;
++	}
++	const TransitionList& list = resolved->value.GetReference<TransitionList>();
++	if (list.none)
++		return times;
++	for (const Transition& time : list.transitions)
++		times.push_back(durations ? time.duration : time.delay);
++	return times;
++}
++
++Vector<float> PropertyParserAnimation::GetDelays(const Property* declared, const Property* resolved)
++{
++	return GetTimes(declared, resolved, false);
++}
++
++Vector<float> PropertyParserAnimation::GetDurations(const Property* declared, const Property* resolved)
++{
++	return GetTimes(declared, resolved, true);
++}
++
+ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringList& animation_values)
+ {
+ 	AnimationList animation_list;
+@@ -116,13 +301,20 @@ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringLis
+ 	for (const String& single_animation_value : animation_values)
+ 	{
+ 		Animation animation;
++		animation.tween = Ease();
+ 
+ 		StringList arguments;
+-		StringUtilities::ExpandString(arguments, single_animation_value, ' ');
++		StringUtilities::ExpandString(arguments, single_animation_value, ' ', '(', ')');
+ 
+ 		bool duration_found = false;
+ 		bool delay_found = false;
+ 		bool num_iterations_found = false;
++		// CSS: a keyword fills the first longhand it is valid for that is still unset, else names the animation.
++		bool easing_found = false;
++		bool direction_found = false;
++		bool fill_found = false;
++		bool state_found = false;
++		bool name_found = false;
+ 
+ 		for (auto& argument : arguments)
+ 		{
+@@ -131,40 +323,75 @@ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringLis
+ 
+ 			// See if we have a <keyword> or <tween> specifier as defined in keywords
+ 			auto it = parser_data->keywords.find(StringUtilities::ToLower(argument));
+-			if (it != parser_data->keywords.end() && it->second.ValidAnimation())
++			Tween easing;
++			bool valid_easing = false;
++			const auto take = [](bool& found) { return !found && (found = true); };
++			if (ParseEasingFunction(argument, easing, valid_easing))
+ 			{
+-				switch (it->second.type)
+-				{
+-				case KeywordType::None:
+-				{
+-					if (animation_list.size() > 0) // The none keyword can not be part of multiple definitions
+-						return false;
+-					property = Property{AnimationList{}, Unit::ANIMATION};
+-					return true;
+-				}
+-				break;
+-				case KeywordType::Tween: animation.tween = it->second.tween; break;
+-				case KeywordType::Alternate: animation.alternate = true; break;
+-				case KeywordType::Infinite:
+-					if (num_iterations_found)
+-						return false;
+-					animation.num_iterations = -1;
+-					num_iterations_found = true;
+-					break;
+-				case KeywordType::Paused: animation.paused = true; break;
+-				default: break;
+-				}
++				if (!valid_easing || !take(easing_found))
++					return false;
++				animation.tween = easing;
++			}
++			else if (it != parser_data->keywords.end() && it->second.ValidAnimation() &&
++				[&] {
++					switch (it->second.type)
++					{
++					case KeywordType::None:
++						if (!take(fill_found))
++							return false;
++						return true;
++					case KeywordType::Tween:
++						if (!take(easing_found))
++							return false;
++						animation.tween = it->second.tween;
++						return true;
++					case KeywordType::Infinite:
++						if (!take(num_iterations_found))
++							return false;
++						animation.num_iterations = -1;
++						return true;
++					case KeywordType::Normal:
++					case KeywordType::Reverse:
++					case KeywordType::Alternate:
++					case KeywordType::AlternateReverse:
++						if (!take(direction_found))
++							return false;
++						animation.reverse = it->second.type == KeywordType::Reverse || it->second.type == KeywordType::AlternateReverse;
++						animation.alternate = it->second.type == KeywordType::Alternate || it->second.type == KeywordType::AlternateReverse;
++						return true;
++					case KeywordType::Forwards:
++					case KeywordType::Backwards:
++					case KeywordType::Both:
++						if (!take(fill_found))
++							return false;
++						animation.fill_forwards = it->second.type != KeywordType::Backwards;
++						animation.fill_backwards = it->second.type != KeywordType::Forwards;
++						return true;
++					case KeywordType::Running:
++					case KeywordType::Paused:
++						if (!take(state_found))
++							return false;
++						animation.paused = it->second.type == KeywordType::Paused;
++						return true;
++					default: return false;
++					}
++				}())
++			{
++				// A paused animation's held frame is not represented.
++				if (animation.paused)
++					return false;
+ 			}
+ 			else
+ 			{
+ 				// Either <duration>, <delay>, <num_iterations> or a <keyframes-name>
+ 				float number = 0.0f;
+ 				int count = 0;
++				const bool time = ParseTime(argument, number);
+ 
+-				if (sscanf(argument.c_str(), "%fs%n", &number, &count) == 1)
++				if (time || sscanf(argument.c_str(), "%fs%n", &number, &count) == 1)
+ 				{
+-					// Found a number, if there was an 's' unit, count will be positive
+-					if (count > 0)
++					// Found a number, if there was a time unit, count will be positive
++					if (time || count > 0)
+ 					{
+ 						// Duration or delay was assigned
+ 						if (!duration_found)
+@@ -182,8 +409,8 @@ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringLis
+ 					}
+ 					else
+ 					{
+-						// No 's' unit means num_iterations was found
+-						if (!num_iterations_found)
++						// No 's' unit means num_iterations was found; a fractional or zero count is not represented.
++						if (!num_iterations_found && number >= 1.f && number == float(Math::RoundToInteger(number)))
+ 						{
+ 							animation.num_iterations = Math::RoundToInteger(number);
+ 							num_iterations_found = true;
+@@ -195,13 +422,18 @@ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringLis
+ 				else
+ 				{
+ 					// Must be an animation name
++					if (!take(name_found))
++						return false;
+ 					animation.name = argument;
+ 				}
+ 			}
+ 		}
+ 
+-		// Validate the parsed transition
+-		if (animation.name.empty() || animation.duration <= 0.0f || (animation.num_iterations < -1 || animation.num_iterations == 0))
++		// A keyword that no longhand takes names the animation; 'none' names none.
++		if (StringUtilities::ToLower(animation.name) == "none")
++			animation.name.clear();
++		// Validate the parsed animation: one without a name runs nothing.
++		if ((!animation.name.empty() && animation.duration <= 0.0f) || animation.num_iterations < -1 || animation.num_iterations == 0)
+ 		{
+ 			return false;
+ 		}
+@@ -218,14 +450,17 @@ bool PropertyParserAnimation::ParseAnimation(Property& property, const StringLis
+ bool PropertyParserAnimation::ParseTransition(Property& property, const StringList& transition_values)
+ {
+ 	TransitionList transition_list{false, false, {}};
++	int list_index = 0;
+ 
+ 	for (const String& single_transition_value : transition_values)
+ 	{
+ 		Transition transition;
++		transition.list_index = list_index++;
++		transition.tween = Ease();
+ 		PropertyIdSet target_property_ids;
+ 
+ 		StringList arguments;
+-		StringUtilities::ExpandString(arguments, single_transition_value, ' ');
++		StringUtilities::ExpandString(arguments, single_transition_value, ' ', '(', ')');
+ 
+ 		bool duration_found = false;
+ 		bool delay_found = false;
+@@ -237,8 +472,16 @@ bool PropertyParserAnimation::ParseTransition(Property& property, const StringLi
+ 				continue;
+ 
+ 			// See if we have a <keyword> or <tween> specifier as defined in keywords
+-			auto it = parser_data->keywords.find(argument);
+-			if (it != parser_data->keywords.end() && it->second.ValidTransition())
++			auto it = parser_data->keywords.find(StringUtilities::ToLower(argument));
++			Tween easing;
++			bool valid_easing = false;
++			if (ParseEasingFunction(argument, easing, valid_easing))
++			{
++				if (!valid_easing)
++					return false;
++				transition.tween = easing;
++			}
++			else if (it != parser_data->keywords.end() && it->second.ValidTransition())
+ 			{
+ 				if (it->second.type == KeywordType::None)
+ 				{
+@@ -263,11 +506,12 @@ bool PropertyParserAnimation::ParseTransition(Property& property, const StringLi
+ 				// Either <duration>, <delay> or a <property name>
+ 				float number = 0.0f;
+ 				int count = 0;
++				const bool time = ParseTime(argument, number);
+ 
+-				if (sscanf(argument.c_str(), "%fs%n", &number, &count) == 1)
++				if (time || sscanf(argument.c_str(), "%fs%n", &number, &count) == 1)
+ 				{
+-					// Found a number, if there was an 's' unit, count will be positive
+-					if (count > 0)
++					// Found a number, if there was a time unit, count will be positive
++					if (time || count > 0)
+ 					{
+ 						// Duration or delay was assigned
+ 						if (!duration_found)
+@@ -320,7 +564,7 @@ bool PropertyParserAnimation::ParseTransition(Property& property, const StringLi
+ 		// Validate the parsed transition
+ 		if ((transition_list.all && !target_property_ids.Empty())    //
+ 			|| (!transition_list.all && target_property_ids.Empty()) //
+-			|| transition.duration <= 0.0f                           //
++			|| transition.duration < 0.0f                            //
+ 			|| transition.reverse_adjustment_factor < 0.0f           //
+ 			|| transition.reverse_adjustment_factor > 1.0f           //
+ 		)
+diff --git a/Source/Core/PropertyParserAnimation.h b/Source/Core/PropertyParserAnimation.h
+index 7a3b0c5..87077b4 100644
+--- a/Source/Core/PropertyParserAnimation.h
++++ b/Source/Core/PropertyParserAnimation.h
+@@ -6,12 +6,14 @@
+ namespace Rml {
+ 
+ /**
+-Parses the RCSS 'animation' and 'transition' property specifications.
++Parses the RCSS 'animation' and 'transition' property specifications and their time-list longhands: 'transition-delay',
++'transition-duration', 'animation-delay' and 'animation-duration'. A time list is stored as a TransitionList whose
++entries carry only that time; 'auto' (the initial value) leaves the times the shorthand declares.
+ */
+ 
+ class PropertyParserAnimation : public PropertyParser {
+ public:
+-	enum Type { ANIMATION_PARSER, TRANSITION_PARSER } type;
++	enum Type { ANIMATION_PARSER, TRANSITION_PARSER, DELAY_PARSER, DURATION_PARSER } type;
+ 
+ 	/// Constructs the parser for either the animation or the transition type.
+ 	PropertyParserAnimation(Type type);
+@@ -26,9 +28,18 @@ public:
+ 	static void Initialize();
+ 	static void Shutdown();
+ 
++	/// The delays, in seconds, of a declared delay-list property and its variable-resolved value: empty for 'auto'
++	/// or no declaration, and the initial zero delay when the declaration is invalid at computed-value time.
++	static Vector<float> GetDelays(const Property* declared, const Property* resolved);
++	/// The durations of a declared duration-list property, as GetDelays reads delays; the initial duration is zero.
++	static Vector<float> GetDurations(const Property* declared, const Property* resolved);
++
+ private:
+ 	static bool ParseAnimation(Property& property, const StringList& animation_values);
+ 	static bool ParseTransition(Property& property, const StringList& transition_values);
++	/// A delay list, or with 'durations' a nonnegative duration list.
++	static bool ParseTimes(Property& property, const StringList& time_values, bool durations);
++	static Vector<float> GetTimes(const Property* declared, const Property* resolved, bool durations);
+ 
+ 	static ControlledLifetimeResource<struct PropertyParserAnimationData> parser_data;
+ };
+diff --git a/Source/Core/Tween.cpp b/Source/Core/Tween.cpp
+index 6296bfe..5dd78fc 100644
+--- a/Source/Core/Tween.cpp
++++ b/Source/Core/Tween.cpp
+@@ -1,5 +1,6 @@
+ #include "../../Include/RmlUi/Core/Tween.h"
+ #include "../../Include/RmlUi/Core/Math.h"
++#include "../../Include/RmlUi/Core/StringUtilities.h"
+ #include <utility>
+ 
+ namespace Rml {
+@@ -85,6 +86,59 @@ namespace TweenFunctions {
+ 		return 1.f - Math::Cos(t * Math::RMLUI_PI * 0.5f);
+ 	}
+ 
++	// CSS cubic-bezier(): solve x(s) = t for the curve parameter s, then return y(s).
++	static float cubic_bezier(const float* points, float t)
++	{
++		if (t <= 0.f || t >= 1.f)
++			return t <= 0.f ? 0.f : 1.f;
++		const double cx = 3.0 * points[0], bx = 3.0 * (double(points[2]) - points[0]) - cx, ax = 1.0 - cx - bx;
++		const double cy = 3.0 * points[1], by = 3.0 * (double(points[3]) - points[1]) - cy, ay = 1.0 - cy - by;
++		const auto sample_x = [&](double s) { return ((ax * s + bx) * s + cx) * s; };
++		const auto slope_x = [&](double s) { return (3.0 * ax * s + 2.0 * bx) * s + cx; };
++		const double x = t;
++		double s = x;
++		for (int i = 0; i < 8; ++i)
++		{
++			const double error = sample_x(s) - x;
++			if (error > -1e-7 && error < 1e-7)
++				return float(((ay * s + by) * s + cy) * s);
++			const double slope = slope_x(s);
++			if (slope > -1e-6 && slope < 1e-6)
++				break;
++			s -= error / slope;
++		}
++		double low = 0.0, high = 1.0;
++		s = x;
++		for (int i = 0; i < 64; ++i)
++		{
++			const double sample = sample_x(s);
++			if (sample - x > -1e-7 && sample - x < 1e-7)
++				break;
++			if (x > sample)
++				low = s;
++			else
++				high = s;
++			s = 0.5 * (low + high);
++		}
++		return float(((ay * s + by) * s + cy) * s);
++	}
++
++	// CSS steps(), outside any before phase.
++	static float steps(const float* parameters, float t)
++	{
++		const float count = parameters[0];
++		const auto position = Tween::StepPosition(int(parameters[1]));
++		float step = Math::RoundDown(t * count);
++		if (position == Tween::StepPosition::JumpStart || position == Tween::StepPosition::JumpBoth)
++			step += 1.f;
++		if (t >= 0.f && step < 0.f)
++			step = 0.f;
++		const float jumps = position == Tween::StepPosition::JumpBoth ? count + 1.f : position == Tween::StepPosition::JumpNone ? count - 1.f : count;
++		if (t <= 1.f && step > jumps)
++			step = jumps;
++		return step / jumps;
++	}
++
+ } // namespace TweenFunctions
+ 
+ Tween::Tween(Type type, Direction direction)
+@@ -102,6 +156,22 @@ Tween::Tween(CallbackFnc callback, Direction direction) : callback(callback)
+ 	if (direction & Out)
+ 		type_out = Callback;
+ }
++Tween Tween::CubicBezierCurve(float x1, float y1, float x2, float y2)
++{
++	Tween result(CubicBezier, In);
++	result.parameters[0] = x1;
++	result.parameters[1] = y1;
++	result.parameters[2] = x2;
++	result.parameters[3] = y2;
++	return result;
++}
++Tween Tween::StepFunction(int count, StepPosition position)
++{
++	Tween result(Steps, In);
++	result.parameters[0] = float(count);
++	result.parameters[1] = float(int(position));
++	return result;
++}
+ float Tween::operator()(float t) const
+ {
+ 	if (type_in != None && type_out == None)
+@@ -126,7 +196,8 @@ void Tween::reverse()
+ 
+ bool Tween::operator==(const Tween& other) const
+ {
+-	return type_in == other.type_in && type_out == other.type_out && callback == other.callback;
++	return type_in == other.type_in && type_out == other.type_out && callback == other.callback && parameters[0] == other.parameters[0] &&
++		parameters[1] == other.parameters[1] && parameters[2] == other.parameters[2] && parameters[3] == other.parameters[3];
+ }
+ 
+ bool Tween::operator!=(const Tween& other) const
+@@ -136,9 +207,16 @@ bool Tween::operator!=(const Tween& other) const
+ 
+ String Tween::to_string() const
+ {
+-	static const Array<String, size_t(Count)> type_str = {
+-		{"none", "back", "bounce", "circular", "cubic", "elastic", "exponential", "linear", "quadratic", "quartic", "quintic", "sine", "callback"}};
++	static const Array<String, size_t(Count)> type_str = {{"none", "back", "bounce", "circular", "cubic", "elastic", "exponential", "linear",
++		"quadratic", "quartic", "quintic", "sine", "callback", "cubic-bezier", "steps"}};
+ 
++	if (type_in == CubicBezier && type_out == None)
++		return CreateString("cubic-bezier(%g, %g, %g, %g)", parameters[0], parameters[1], parameters[2], parameters[3]);
++	if (type_in == Steps && type_out == None)
++	{
++		static const Array<const char*, 4> positions = {{"jump-start", "jump-end", "jump-none", "jump-both"}};
++		return CreateString("steps(%d, %s)", int(parameters[0]), positions[size_t(parameters[1])]);
++	}
+ 	if (size_t(type_in) < type_str.size() && size_t(type_out) < type_str.size())
+ 	{
+ 		if (type_in == None && type_out == None)
+@@ -182,6 +260,8 @@ float Tween::tween(Type type, float t) const
+ 	case Quartic: return quartic(t);
+ 	case Quintic: return quintic(t);
+ 	case Sine: return sine(t);
++	case CubicBezier: return cubic_bezier(parameters, t);
++	case Steps: return steps(parameters, t);
+ 	case Callback:
+ 		if (callback)
+ 			return (*callback)(t);

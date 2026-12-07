@@ -4,8 +4,8 @@
 #include <bblite/features/thin_instances.hpp>
 // The Dawn scene renderer's driver: the pass helpers, the pipelines the
 // frame run builds and the frame run itself. The feature families it draws
-// through are their own files (pal_dawn_scene_<family>.cpp), compiled with it
-// as one translation unit (pal_dawn_scene_all.cpp).
+// through are their own files (pal_dawn_scene_<family>.cpp), compiled as
+// separate translation units selected by backend-sources.cmake.
 #include <bblite/upstream/pinned_surface.hpp>
 #include "pal_gpu_samples.hpp"
 #include "pal_gpu_common.hpp"
@@ -21,6 +21,7 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_gpu_shader_passes.hpp"
+#include "pal_gpu_scene_loop.hpp"
 #include <bblite/features/compute_frame_graph.hpp>
 #include <bblite/features/frame_post_submit.hpp>
 #include <bblite/features/screenshot_capture.hpp>
@@ -133,14 +134,10 @@ void fill_base_vertex_attributes(WGPUVertexAttribute* attributes) {
     attribute(5, WGPUVertexFormat_Float32x2, offsetof(GpuVertex, uv2));
     attribute(6, WGPUVertexFormat_Float32x4, offsetof(GpuVertex, color));
 #if BBLITE_GPU_DEFORMATION
-    attribute(8, WGPUVertexFormat_Float32x4, offsetof(GpuVertex, joints));
+    attribute(8, WGPUVertexFormat_Uint32x4, offsetof(GpuVertex, joint_indices));
     attribute(9, WGPUVertexFormat_Float32x4, offsetof(GpuVertex, weights));
-    attribute(10, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_position_0));
-    attribute(11, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_position_1));
-    attribute(12, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_normal_0));
-    attribute(13, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_normal_1));
-    attribute(14, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_tangent_0));
-    attribute(15, WGPUVertexFormat_Float32x3, offsetof(GpuVertex, morph_tangent_1));
+    attribute(10, WGPUVertexFormat_Uint32x4, offsetof(GpuVertex, joint_indices1));
+    attribute(11, WGPUVertexFormat_Float32x4, offsetof(GpuVertex, weights1));
 #endif
     if (next != base_vertex_attribute_count) {
         dawn_error("The shared stage's vertex table lost a lane.");
@@ -469,6 +466,9 @@ WGPURenderPipeline create_diagnostic_pipeline(DawnState& state, WGPUShaderModule
 #else
     constexpr std::uint32_t vertex_buffer_count = 1;
 #endif
+    if (!state.vertex_module) {
+        state.vertex_module = load_wgsl_module(state, "diagnostic.vert");
+    }
     WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     descriptor.layout = diagnostic_pipeline_layout(state);
     descriptor.vertex.module = state.vertex_module;
@@ -974,26 +974,19 @@ class DawnSceneRun {
         }
     }
 
-    void prepare_pipeline([[maybe_unused]] const Scene& scene,
-                          const upstream::RenderDrawCommand& draw, const FrameTaskRecord* task,
+    void prepare_pipeline(const Scene& scene, const upstream::RenderDrawCommand& draw,
+                          const FrameTaskRecord* task,
                           std::vector<std::function<void()>>& pending) {
         auto& state = data_.state;
         const auto& engine = data_.engine;
-        const auto* geometry = task && task->kind == FrameTaskKind::geometry ? task : nullptr;
-        const auto* shadow =
-            task && task->kind == FrameTaskKind::render
-                ? handle_find(engine.shadow_generators, task->render.shadow_generator)
-                : nullptr;
-        [[maybe_unused]] const auto esm = shadow && shadow->filter == ShadowFilter::esm_directional
-                                              ? shadow->esm_index
-                                              : invalid_handle;
-        [[maybe_unused]] const auto* material = handle_find(engine.materials, draw.item.material);
-        std::uint32_t samples = geometry ? task_sample_count(state, geometry->geometry.samples)
-                                : shadow ? 1u
-                                         : state.sample_count;
+        const auto ctx = resolve_prepared_pipeline_context(engine, draw, task);
+        std::uint32_t samples = ctx.geometry
+                                    ? task_sample_count(state, ctx.geometry->geometry.samples)
+                                : ctx.shadow ? 1u
+                                             : state.sample_count;
         bool has_depth = true;
         std::optional<DawnTaskTarget> target;
-        if (task && task->kind == FrameTaskKind::render && !shadow) {
+        if (task && task->kind == FrameTaskKind::render && !ctx.shadow) {
             const auto& record = handle_at(engine.render_targets, task->render.target);
             const auto& gpu = handle_at(state.render_targets, task->render.target);
             const auto& depth =
@@ -1007,82 +1000,51 @@ class DawnSceneRun {
                          : depth.depth_format,
                 record.depth_compare};
         }
-        [[maybe_unused]] const auto shader =
-            geometry ? static_cast<std::size_t>(geometry->geometry.shader_index) : npos;
-        const auto kind = draw.pipeline;
-        const bool shadow_pass = shadow != nullptr;
-        // A geometry-output pipeline reads its task record, so it is made here
-        // on the renderer thread; every other one joins the native preparation.
-        const auto prepare = [&](auto action) {
-            if (geometry)
-                action();
-            else
-                pending.emplace_back(std::move(action));
-        };
-        switch (draw.item.material_kind) {
+        prepare_scene_draw_pipeline(
+            scene, engine, draw, ctx, pending,
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant) {
 #if BBLITE_PBR_VARIANTS > 0
-        case upstream::RenderMaterialKind::pbr: {
-            pal::PinnedVariantKey key;
-            const auto variant = pinned_variant_for_draw(scene, engine, draw, shader, &key);
-            if (variant == npos)
-                throw std::runtime_error("Startup PBR draw has no composed variant: " +
-                                         pal::pinned_variant_request(key, shader));
-            prepare([&state, variant, kind, samples, has_depth, geometry, shadow_pass, esm, target,
-                     a2c = draw.item.alpha_to_coverage] {
-                static_cast<void>(pinned_variant_pipeline(state, variant, kind, samples, has_depth,
-                                                          geometry, shadow_pass, esm, target, a2c));
-            });
-            break;
-        }
+                prepare([&state, variant, kind = ctx.kind, samples, has_depth,
+                         geometry = ctx.geometry, shadow_pass = ctx.shadow_pass, esm = ctx.esm,
+                         target, a2c = draw.item.alpha_to_coverage] {
+                    static_cast<void>(pinned_variant_pipeline(state, variant, kind, samples,
+                                                              has_depth, geometry, shadow_pass, esm,
+                                                              target, a2c));
+                });
 #endif
+            },
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant) {
 #if BBLITE_STANDARD_VARIANTS > 0
-        case upstream::RenderMaterialKind::standard: {
-            const auto variant = standard_variant_for_draw(scene, engine, draw, shader);
-            if (variant == npos)
-                throw std::runtime_error("Startup Standard draw has no composed variant.");
-            const bool unfilterable =
-                !geometry && material && material->has_emissive_render_texture;
-            prepare([&state, variant, kind, samples, has_depth, unfilterable, geometry, shadow_pass,
-                     esm, target, a2c = draw.item.alpha_to_coverage] {
-                static_cast<void>(standard_variant_pipeline(state, variant, kind, samples,
-                                                            has_depth, unfilterable, geometry,
-                                                            shadow_pass, esm, target, a2c));
-            });
-            break;
-        }
+                const bool unfilterable =
+                    !ctx.geometry && ctx.material && ctx.material->has_emissive_render_texture;
+                prepare([&state, variant, kind = ctx.kind, samples, has_depth, unfilterable,
+                         geometry = ctx.geometry, shadow_pass = ctx.shadow_pass, esm = ctx.esm,
+                         target, a2c = draw.item.alpha_to_coverage] {
+                    static_cast<void>(standard_variant_pipeline(state, variant, kind, samples,
+                                                                has_depth, unfilterable, geometry,
+                                                                shadow_pass, esm, target, a2c));
+                });
 #endif
+            },
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant,
+                [[maybe_unused]] bool caster, [[maybe_unused]] std::size_t geometry_variant) {
 #if BBLITE_NODE_VARIANTS > 0
-        case upstream::RenderMaterialKind::node: {
-            const bool caster =
-                !geometry && material && (material->esm_shadow || material->no_color);
-            std::size_t geometry_variant = pal::no_node_geometry_variant;
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-            if (geometry)
-                geometry_variant =
-                    pal::require_node_geometry_variant(draw.item.shader_variant, shader);
-#else
-            if (geometry)
-                throw std::runtime_error("Startup node draw has no composed geometry view.");
+                prepare([&state, variant, kind = ctx.kind, samples, has_depth,
+                         shadow_pass = ctx.shadow_pass, caster, esm = ctx.esm,
+                         geometry = ctx.geometry, geometry_variant, target] {
+                    static_cast<void>(node_variant_pipeline(state, variant, kind, samples,
+                                                            has_depth, shadow_pass, caster, esm,
+                                                            geometry, geometry_variant, target));
+                });
 #endif
-            prepare([&state, variant = draw.item.shader_variant, kind, samples, has_depth,
-                     shadow_pass, caster, esm, geometry, geometry_variant, target] {
-                static_cast<void>(node_variant_pipeline(state, variant, kind, samples, has_depth,
-                                                        shadow_pass, caster, esm, geometry,
-                                                        geometry_variant, target));
+            },
+            [&](auto&& prepare, std::size_t variant) {
+                prepare([&state, kind = ctx.kind, variant, samples, has_depth,
+                         shadow_pass = ctx.shadow_pass, target] {
+                    static_cast<void>(pipeline_for(state, kind, variant, samples, has_depth,
+                                                   shadow_pass, target));
+                });
             });
-            break;
-        }
-#endif
-        case upstream::RenderMaterialKind::shader:
-            prepare([&state, kind, variant = draw.item.shader_variant, samples, has_depth,
-                     shadow_pass, target] {
-                static_cast<void>(
-                    pipeline_for(state, kind, variant, samples, has_depth, shadow_pass, target));
-            });
-            break;
-        default:
-            throw std::runtime_error("Startup draw has no compiled material family.");
-        }
     }
 
 public:
@@ -1263,8 +1225,6 @@ public:
             state.sprite_render_textures, state.sprite_render_texture_views,
             state.frame_color_format, WGPUTextureFormat_Depth24PlusStencil8, state.sample_count);
 #endif
-
-        state.vertex_module = load_wgsl_module(state, "pbr.vert");
 
         state.view_projection = create_buffer(state, WGPUBufferUsage_Uniform, nullptr, 64);
         state.white_texture =
@@ -1521,18 +1481,7 @@ public:
             : state.frame_color_format == WGPUTextureFormat_RGBA8Unorm
                 ? "rgba8unorm"
                 : throw std::runtime_error("Unrepresented default text color target.");
-        const auto& text_surface = bbl::text_surface(engine);
-        text_surface->device = state.text->device;
-        state.text->scene.bind(
-            scene, text_surface,
-            TextTargetSignature{.color_format = text_color_format,
-                                .depth_format = "depth24plus-stencil8",
-                                .depth_compare = std::nullopt,
-                                .sample_count = static_cast<double>(state.sample_count)});
-#endif
-
-#if BBLITE_HAS_UI && !BBLITE_WORKERS
-
+        bind_scene_text_surface(engine, scene, *state.text, text_color_format, state.sample_count);
 #endif
 
         if (benchmark) {
@@ -1548,12 +1497,6 @@ public:
         // holds `state`, the scene and the render plan by reference, all of
         // which die with the scope.
         data_.pick_hook_guard.emplace(engine);
-#if BBLITE_HAS_BILLBOARDS
-        // The contributor's own GPU state, scoped to the hook it serves:
-        // upstream it lives in the closure the picker cached and frees in
-        // `disposePicker`, which is this scope.
-
-#endif
         engine.pick_hook = [&state, &engine, &root_plan = render_plan, &overlay_plans,
                             &active_registered_scenes
 #if BBLITE_HAS_BILLBOARDS
@@ -1571,18 +1514,6 @@ public:
             );
         };
 #endif
-
-        // Caller-owned scratch for the custom-shader stage blocks: the packer
-        // fills it in place, so the per-draw buffer writes reuse one
-        // allocation across draws and frames.
-
-#if BBLITE_GPU_INSTANCING && BBLITE_PBR_VARIANTS > 0
-
-#endif
-        // The shared drain owns the per-event contract; the scene loop only
-        // adds its camera-controls dispatch, which rides the hook so every
-        // event the scene receives also reaches the camera -- and none does
-        // in a deterministic test pass.
 
 #if BBLITE_DEVICE_RECOVERY
         data_.draw_count_scope.emplace(engine);
@@ -1609,12 +1540,6 @@ public:
 #endif
         [[maybe_unused]] auto& offscreen = data_.offscreen;
         [[maybe_unused]] auto& presentation = data_.presentation;
-        const auto camera_pointer_hook = [&](const SDL_Event& event) {
-            if (hidden_test_pass && !is_replayed_ui_event(event))
-                return;
-            dispatch_surface_camera_pointer(engine, event, active_camera(), pointer_state,
-                                            surface_pointer_state);
-        };
 
 #if BBLITE_DEVICE_RECOVERY
         if (state.is_lost()) {
@@ -1627,21 +1552,18 @@ public:
         state.node_capture.capture.begin_frame(static_cast<std::uint64_t>(frame));
 #endif
         ++state.material_upload_frame;
+        if (!prepare_scene_frame_events(
+                engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
+                [&] { return active_camera(); }, pointer_state, surface_pointer_state,
+                [&]([[maybe_unused]] SDL_Event& event) {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        poll_platform_events(
-            engine, running, hidden_test_pass,
-            [&](SDL_Event& event) { return handle_ui_rml_event(*ui_runtime, event); },
-            camera_pointer_hook);
+                    return handle_ui_rml_event(*ui_runtime, event);
 #else
-        poll_platform_events(
-            engine, running, hidden_test_pass, [](const SDL_Event&) { return true; },
-            camera_pointer_hook);
+                    return true;
 #endif
-#if BBLITE_OFFSCREEN_SURFACES
-        if (offscreen && !running)
+                })) {
             return FramePreparation::stop;
-#endif
-        input_replay.dispatch(frame, state.window, engine);
+        }
         if (request_renderer_restart_if_scene_set_changed(engine, active_registered_scenes)) {
             return FramePreparation::restart;
         }
@@ -1701,18 +1623,15 @@ public:
         if (request_renderer_restart_if_scene_set_changed(engine, active_registered_scenes)) {
             return FramePreparation::restart;
         }
-        begin_gpu_task_timing_frame(engine);
-#if BBLITE_FRAME_POST_SUBMIT
-        current_frame().post_submit.emplace(engine);
-#endif
-#if BBLITE_COMPUTE_FRAME_GRAPH
-        begin_compute_frame_prefix(engine);
-#endif
+        begin_scene_frame_systems(
+            engine, current_frame(), [] {},
+            [&] {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        // Browser layout observes DOM changes made by this turn's RAF
-        // callbacks before painting the frame.
-        update_ui_rml_runtime(*ui_runtime, width, height);
+                // Browser layout observes DOM changes made by this turn's RAF
+                // callbacks before painting the frame.
+                update_ui_rml_runtime(*ui_runtime, width, height);
 #endif
+            });
         // The phase stamps below feed only the CPU profile, so with
         // profiling off they cost nothing; `benchmark_start` above stays
         // unconditional because the benchmark bracket reads it.
@@ -4253,18 +4172,7 @@ public:
         submit_dawn_command(state.queue, command);
         command.reset();
         encoder.reset();
-        flush_frame_gpu_retirements(engine);
-        finish_gpu_task_timing_frame(engine);
-        resolve_gpu_frame_timer(engine);
-#if BBLITE_COMPUTE_FRAME_GRAPH
-        finish_compute_frame_prefix(engine);
-#endif
-#if BBLITE_FRAME_POST_SUBMIT
-        auto& post_submit = current_frame().post_submit;
-        if (!post_submit)
-            throw std::logic_error("A submitted frame opened no post-submit scope.");
-        post_submit->submitted();
-#endif
+        finish_scene_frame_submit(engine, current_frame());
 
         if (capture_frame) {
             finish_dawn_surface_capture(state, capture, width, height, screenshot_path);
@@ -4381,12 +4289,9 @@ public:
         data_.frame_rate_profile.complete(completed_frame);
         MemoryProfile::on_frame(engine, scene, state.meshes, state.shared_shader_geometries);
         if (cpu_profile && frame_profile_due(completed_frame, end - benchmark_start)) {
-            std::size_t draw_commands = render_plan.draw_lists.opaque.commands.size() +
-                                        render_plan.draw_lists.transparent.commands.size();
-            for (const DawnRenderTask& profiled : state.render_tasks) {
-                draw_commands += profiled.draw_lists.opaque.commands.size() +
-                                 profiled.draw_lists.transparent.commands.size();
-            }
+            const std::size_t draw_commands = count_scene_draw_commands(
+                render_plan.draw_lists, state.render_tasks,
+                [](const DawnRenderTask& profiled) -> const auto& { return profiled.draw_lists; });
             // The SDL backend's labels where the phase is the same concept.
             // The acquire sits late here rather than at the loop head, and
             // `write_ms` is this backend's own phase: the per-draw block
@@ -4405,7 +4310,7 @@ public:
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
         [[maybe_unused]] auto& ui_runtime = data_.ui_runtime;
 #endif
-        report_benchmark(benchmark_samples, "Dawn", "D3D12");
+        report_benchmark(benchmark_samples, "Dawn", dawn_backend_driver_name(state.adapter));
 #if BBLITE_DEVICE_RECOVERY
         bool owns_device = true;
 #if BBLITE_OFFSCREEN_SURFACES
@@ -4427,26 +4332,10 @@ public:
 };
 
 SceneRun run_dawn_engine(Engine& engine) {
-    if (!composited_root(engine))
-        throw std::runtime_error("Dawn renderer requires a registered scene.");
-    DawnSceneRun renderer(engine);
-    auto initialization = renderer.setup();
-    while (initialization.advance())
-        co_yield false;
-    for (;;) {
-        renderer.discard_frame();
-        const FrameOutcome outcome = conduct_frame(renderer, engine);
-        if (outcome == FrameOutcome::stopped || outcome == FrameOutcome::restart)
-            break;
-        const bool drawn = frame_drawn(outcome);
-#if BBLITE_WORKERS
-        if (drawn || renderer.yield_when_skipped())
-#endif
-            co_yield drawn;
-    }
-    renderer.discard_frame();
-    renderer.finish_run();
-    co_return true;
+    return run_scene_engine_loop<DawnSceneRun>(engine, "Dawn renderer requires a registered scene.",
+                                               [](DawnSceneRun& renderer, Engine& run_engine) {
+                                                   return conduct_frame(renderer, run_engine);
+                                               });
 }
 
 } // namespace bbl::pal

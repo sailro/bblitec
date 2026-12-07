@@ -87,7 +87,6 @@ export const gltfFeatureModules = {
     animations: "src/loader-gltf/gltf-feature-animations.ts",
     animationPointer: "src/loader-gltf/gltf-feature-animation-pointer.ts",
     nodeVisibility: "src/loader-gltf/gltf-ext-node-visibility.ts",
-    textureTransform: "src/loader-gltf/gltf-ext-uv-transform.ts",
     gpuInstancing: "src/loader-gltf/gltf-feature-gpu-instancing.ts",
 } as const;
 

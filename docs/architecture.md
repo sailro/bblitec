@@ -19,9 +19,9 @@ Source pin: [upstream/babylon-lite.json](../upstream/babylon-lite.json). `upstre
 | Pinned execution | `pinned-*.ts`, `executed-module-assets.ts` | Source producers and recording adapters |
 | Lowerers | `src/lowering/` | Pinned AST translation |
 | Runtime | `native/include/bblite/` | Handles, JS identities, scene state, scheduling |
-| Shared PAL | `native/src/pal*.hpp` | Platform services and transport |
+| Shared PAL | `native/src/pal*.{hpp,cpp}` | Platform services and transport |
 | GPU PALs | `pal_sdl_gpu*`, `pal_dawn*` | [Backends](backends.md) |
-| Subsystem PALs | UI, audio, physics, navigation | Library adaptation |
+| Subsystem PALs | `pal_ui_rml*`, `pal_audio_labsound*`, `pal_physics_bullet*`, navigation | Library adaptation |
 
 ## Activation
 
@@ -53,20 +53,22 @@ Paths are relative to `generated/<id>/`.
 
 | Module | Responsibility |
 | --- | --- |
-| `model.ts` | Typed IR: functions, blocks, typed expressions |
+| `model.ts` | Typed IR: functions, blocks, typed expressions, `IrRepresentation` |
 | `frontend.ts` | Checked TypeScript program to IR |
 | `engine.ts` | Generation folds: helper inlining, generation-time values, the browser host |
-| `engine-reach.ts` | Engine reach: features, scene records, assets |
-| `storage.ts` | How each value is held, decided for the whole program |
-| `emit-cpp.ts`, `emit-engine.ts`, `emit-dom.ts`, `intrinsics.ts` | C++ emission; engine, document and library operations |
+| `engine-reach.ts`, `engine-reach-*.ts`, `engine-dispatch.ts` | Engine reach (features, scene records, assets) across state (`engine-reach-state.ts`), walkers (`engine-reach-walk.ts`), UI/DOM (`engine-reach-ui.ts`), materials/targets (`engine-reach-materials.ts`), member stores (`engine-reach-members.ts`), and render/scene operations (`engine-reach-ops-{render,scene}.ts`), plus typed reach/emission dispatch keys |
+| `storage.ts`, `storage-*.ts` | Whole-program storage: flow (`storage-flow.ts`), representations (`storage-representations.ts`), native allocation/field/use analysis (`storage-natives.ts`, `storage-native-fields.ts`, `storage-native-uses.ts`), shared types (`storage-types.ts`) |
+| `emit-cpp.ts`, `emit-engine.ts`, `emit-engine-*.ts`, `emit-dom.ts`, `intrinsics.ts` | C++ emission; coordinated engine args/calls/reads/writes (`emit-engine-{args,calls,reads,writes}.ts`), document, and library operations |
 | `refusal.ts` | Refusals at a construct's site |
 | `compile.ts` | Entry (`compileIrSource`) and compile result |
 
 ## Compiler invariants
 
 - One pass: lowering never decides storage and emission never discovers it; nothing replays the program.
-- Every object is one allocation with a runtime shape (`ir_runtime.hpp`); a property access goes through the shape
-  with an inline cache at its site. A class method's typed body is called where the site's cache finds that method.
+- Whole-program storage (`src/ir/storage.ts`, `ir_runtime.hpp`) assigns every value and place an `IrRepresentation`:
+  - **Primitives**: exact `number`, `string`, `boolean`, and `bigint` values are held unboxed. Places admitting one absent value (`null` or `undefined`, not both) hold `std::optional` (or a nullable native struct reference).
+  - **Native representations**: engine `handle` and `resource` values, plus allocations whose every use native code spells, are held natively without boxing — native `struct`s (object literals, class instances, and constant-indexed tuple literals; co-held literals merge into one struct with unset slots where absent unless keys are enumerated; fields initialized before any read omit initial `undefined`; struct fields hold primitives, native values, handles, or dynamic values per their stores), `typed-array`, `typed-numbers`, `DataView`, `typed-map` (`map-entry`), `typed-set`, `typed-dictionary`, and direct `closure`s (reading no `this`, only called or passed).
+  - **Dynamic values**: all remaining values are `bbl::ir::Value`. Each dynamic object is one allocation with a runtime `Shape` (property names and slots) accessed through a site inline cache; shapes exceeding the property or transition cap switch to dictionary mode (`ir_runtime.hpp`). Class methods invoke their typed body directly where the site cache matches.
 - A construct the compiler does not lower or spell refuses at its site (`IrRefusal`); nothing falls back.
 - Pinned modules whose imports reach a vendored package (`lib/_chunks/vendor/`) that is source-available (the exact
   version installed, byte-identical, its maps carrying TypeScript: `vendored-package-sources.ts`), and nothing that is
@@ -78,9 +80,8 @@ Paths are relative to `generated/<id>/`.
 - Pinned functions use `lowerPinnedFunction`, selected bodies `lowerPinnedBody`. Plain-record pinned modules and whole
   libraries (text, splat stream, MeshLoD) use `PinnedRecordModel`; `pinned-record-transport.ts` rebuilds generation-time
   records; shapes live in `record-shapes.ts`. A lowered library is one `LoweredLibrary` (`library-runtime.ts`).
-- A closure is a `bbl::js::Closure` over a tuple of its captured cells, calling its function's definition; a local
-  holding a closure nothing replaces is called through that definition directly. Async functions are C++20
-  coroutines over `bbl::js::Promise`.
+- Dynamic closures are `bbl::js::Closure` over a tuple of captured cells; closures held natively call their function
+  definition directly. Async functions are C++20 coroutines over `bbl::js::Promise`.
 - Bundled packages bind by `package#name` to native records and adapters. Lowered libraries spell web platform objects
   through `src/lowering/web-platform-schema.ts` over `web_platform.hpp`; fetch, image decode, timers and task queue are
   a seam in `pal_web_platform.cpp`. Lowered library runtime: `library_runtime.hpp`. Text pipeline policy: `text_gpu.hpp`.
@@ -98,11 +99,12 @@ Executables start with authored live defaults; parity and checks apply the regis
 
 ## Runtime and memory
 
-- Handles reach engine records only through `bbl::handle_at` (bound and mesh generation checked) or `bbl::handle_find`
-  (null when missing). Resolve again after storage growth.
+- Handles reach engine records only through `bbl::handle_at` (bound and generation checked) or `bbl::handle_find`
+  (null when missing); dynamically churned handle tables (`ui_elements`, `storage_buffers`, `materials`, `render_targets`,
+  `frame_tasks`) recycle generational slots. Resolve again after storage growth.
 - RAII owns locals; shared containers and `bbl::js::Ref<T>` keep JS identity.
 - Payloads that can own a traced edge join cycle collection at frame boundaries and teardown; others are reference
-  counted. Statics and GC registries are realm-local.
+  counted. Realm state, inline caches, and GC registries are thread-local and cleared on teardown.
 - Non-atomic JS references stay on their realm. A platform event kept past its dispatch (closure, record, container) is
   an owned reference (`bbl::js::EventRef`, `BaseEventRef`) sharing identity, dispatch state and cancellation with
   every copy, so it reads the dispatch's final state; error and rejection events share theirs the same way.

@@ -74,8 +74,7 @@ const urlProducers = new WeakMap<ts.Node, boolean>();
 /**
  * The module and export a call of a bounded URL producer
  * (`isExecutedUrlFunction`) runs as, in the bake driver's page; a message
- * saying why the call cannot be one; undefined for another callee. Both
- * pipelines bind the call to it.
+ * saying why the call cannot be one; undefined for another callee.
  */
 export function executedUrlReference(
     checker: ts.TypeChecker,

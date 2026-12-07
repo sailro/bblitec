@@ -365,8 +365,13 @@ export function checkPatchInventory(root = moduleRepositoryRoot()): string[] {
                 problems.push(`${library.port}/vcpkg.json: ${reason(error)}`);
             }
             for (const patch of patches) {
-                if (
-                    posix(patch.file).startsWith(`${library.port}/`) &&
+                const inPort = posix(patch.file).startsWith(`${library.port}/`);
+                if (!inPort)
+                    problems.push(
+                        `${patch.file}: a library with an overlay port keeps its patches in ${library.port}/.`,
+                    );
+                else if (
+                    library.builder === undefined &&
                     !patch.variants.some(
                         (variant) =>
                             variant === "vcpkg" || features.includes(variant),

@@ -298,19 +298,28 @@ template <class Format, class Convert>
 std::vector<RenderTargetPlan<Format>>
 plan_render_targets(const Engine& engine, std::uint32_t width, std::uint32_t height,
                     Format surface_format, Convert&& convert) {
-    std::vector<RenderTargetPlan<Format>> plans;
-    plans.reserve(engine.render_targets.size());
-    for (const auto& record : engine.render_targets) {
+    const std::size_t count = engine.render_targets.size();
+    std::vector<RenderTargetPlan<Format>> plans(count);
+    std::vector<std::uint8_t> state(count, 0);
+    const auto resolve = [&](auto& self, std::size_t index) -> void {
+        if (state[index] == 2)
+            return;
+        if (state[index] == 1)
+            throw std::runtime_error("A render target scale_source chain contains a cycle.");
+        state[index] = 1;
+        const auto& record = engine.render_targets[index];
         if (record.retired) {
-            plans.push_back({0, 0, Format{}});
-            continue;
+            plans[index] = {0, 0, Format{}};
+            state[index] = 2;
+            return;
         }
         auto [target_width, target_height] = surface_target_extent(engine, record, width, height);
         Format format = surface_format;
         if (record.scale_source.value != invalid_handle) {
-            if (record.scale_source.value >= plans.size()) {
-                throw std::runtime_error("A render target must scale from an earlier target.");
-            }
+            const auto& source_record = handle_at(engine.render_targets, record.scale_source);
+            if (source_record.retired)
+                throw std::runtime_error("A render target cannot scale from a retired target.");
+            self(self, record.scale_source.value);
             const auto& source = plans[record.scale_source.value];
             const auto scaled = scaled_target_extents(record, source.width, source.height);
             target_width = scaled.width;
@@ -321,8 +330,11 @@ plan_render_targets(const Engine& engine, std::uint32_t width, std::uint32_t hei
             format = surface_format;
         else if (record.has_format)
             format = convert(record.format);
-        plans.push_back({target_width, target_height, format});
-    }
+        plans[index] = {target_width, target_height, format};
+        state[index] = 2;
+    };
+    for (std::size_t index = 0; index < count; ++index)
+        resolve(resolve, index);
     return plans;
 }
 

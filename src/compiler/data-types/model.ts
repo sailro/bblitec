@@ -396,7 +396,7 @@ interface DataKinds {
         kind: "i32array";
     };
 }
-export type DataKind = keyof DataKinds;
+type DataKind = keyof DataKinds;
 /** The mapped union preserves the correlation between a kind and its payload. */
 export type DataType<K extends DataKind = DataKind> = {
     [P in K]: DataKinds[P] & {

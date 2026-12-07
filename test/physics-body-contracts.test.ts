@@ -9,6 +9,7 @@ import HavokPhysics, { type HP_BodyId, type Vector3 } from "@babylonjs/havok";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -31,6 +32,7 @@ test(
             "native/src",
             `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
             "test/fixtures/physics-body-contracts-check.cpp",
+            ...physicsBulletSiblingSources,
             "/link",
             `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
             "BulletDynamics.lib",

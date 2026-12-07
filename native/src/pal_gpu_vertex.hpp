@@ -48,27 +48,17 @@ struct GpuVertex {
     float uv2[2];
     float color[4];
 #if BBLITE_GPU_DEFORMATION
-    float joints[4];
-    float weights[4];
-    float morph_position_0[3];
-    float morph_position_1[3];
-    float morph_normal_0[3];
-    float morph_normal_1[3];
-    float morph_tangent_0[3];
-    float morph_tangent_1[3];
-#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
-    // The pin's own skinned vertex stages take joint indices as integers where
-    // the transcribed one takes them as floats. Both are carried while the two
-    // paths coexist, and this sits last so no existing attribute offset moves;
-    // the float pair goes away with the transcription.
+    // Joint indices stay integer u32x4 across every skinned stage (composed
+    // colour, picking, and diagnostic) and carry both influence pairs so
+    // eight-influence skinning needs no second vertex layout.
     std::uint32_t joint_indices[4];
-#endif
+    float weights[4];
+    std::uint32_t joint_indices1[4];
+    float weights1[4];
 #endif
 };
-#if BBLITE_GPU_DEFORMATION && (BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON)
-static_assert(sizeof(GpuVertex) == 192);
-#elif BBLITE_GPU_DEFORMATION
-static_assert(sizeof(GpuVertex) == 176);
+#if BBLITE_GPU_DEFORMATION
+static_assert(sizeof(GpuVertex) == 136);
 #else
 static_assert(sizeof(GpuVertex) == 72);
 #endif
@@ -156,11 +146,10 @@ inline constexpr std::array<VertexInputStream, 3> vertex_streams{
 };
 
 #if BBLITE_GPU_DEFORMATION
-// Vertex deformation uniforms shared by both render backends (moved
-// verbatim from pal_sdl_gpu.cpp).
+// Vertex deformation flag block shared by diagnostic draws on both backends.
+// Bone palettes ride storage buffers (diagnostic) or per-bone textures
+// (composed colour/picking) with no fixed joint cap.
 struct DeformationUniforms {
-    std::array<std::array<float, 16>, 64> bone_matrices{};
-    float morph_weights[4]{};
     float options[4]{};
 };
 

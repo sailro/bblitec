@@ -1,5 +1,4 @@
 import type ts from "typescript";
-import type { DataType } from "./data-types.js";
 import type { CompilerSymbols } from "./symbols.js";
 import type {
     CompileAsset,
@@ -12,14 +11,9 @@ import type { NativeStatement } from "./native-statements.js";
 import type { EvaluationOrder } from "./evaluation-order.js";
 import type { SceneManifestRecorder } from "./scene-manifest.js";
 import type { AssetRegistry } from "./asset-registry.js";
-import type {
-    ExecutedArgument,
-    ExecutedTarget,
-} from "./executed-application-function.js";
 
 /** Shared compiler operations; each lowering module selects its required services. */
 export interface LoweringServices {
-    isInFrameCallback(): boolean;
     hasFeature(feature: Feature): boolean;
     failAtFile(message: string): never;
     attributeRefusalsTo<T>(site: RefusalSite, materialize: () => T): T;
@@ -45,12 +39,6 @@ export interface LoweringServices {
     hasMainEntry: boolean;
     compileValue(expression: ts.Expression): Value;
     isRuntimeResourceConstruction(): boolean;
-    isRuntimeCallback(): boolean;
-    /**
-     * A static list's elements, a spread of a list generation settles
-     * (`...decls()`, `...(flag ? [a] : [])`) contributing its own.
-     */
-    expectStaticArrayElements(expression: ts.Expression): ts.Expression[];
     /** The default-library global an expression names (symbols.ts `libraryGlobal`). */
     libraryGlobal(expression: ts.Expression): string | undefined;
     objectProperty(
@@ -60,45 +48,15 @@ export interface LoweringServices {
     propertyName(name: ts.PropertyName): string | undefined;
     allocateTemporaryCppName(label: string): string;
     compileStaticString(expression: ts.Expression): string;
-    /**
-     * An application function (or a closed call) run once at generation per
-     * declaration and arguments; its plain-data result. `pinnedStandIn`
-     * binds pinned imports the run may reach (`executeApplicationFunction`).
-     */
-    runGenerationFunction(
-        declaration: ExecutedTarget,
-        args: readonly (ExecutedArgument | undefined)[],
-        label: string,
-        pinnedStandIn?: (name: string) => unknown,
-    ): unknown;
     resolveStaticExpression(
         expression: ts.Expression,
         resolving?: ReadonlySet<ts.Symbol>,
     ): ts.Expression;
-    probeStaticArrayLiteral(
-        expression: ts.Expression,
-    ): ts.ArrayLiteralExpression | undefined;
     sourceFiles(): readonly ts.SourceFile[];
     isInRuntimeControlFlow(): boolean;
     withRecordScopes<T>(owner: Value, work: () => T, method?: ts.Node): T;
-    dataValue(cpp: string, dataType: DataType): Value;
     /** Bound, so a walk can take it as its unwrap. */
     readonly unwrap: (expression: ts.Expression) => ts.Expression;
-    compileStoredDataFunction(
-        expression:
-            | ts.Identifier
-            | ts.FunctionDeclaration
-            | ts.ArrowFunction
-            | ts.FunctionExpression
-            | ts.MethodDeclaration,
-        dataType: DataType & {
-            kind: "function";
-        },
-        owner?: Value,
-        prototypeMethod?: boolean,
-        /** What a non-arrow method's `this` reads, when not the owner record itself. */
-        receiver?: Value,
-    ): string;
     reachFeature(feature: Feature, site?: ts.Node | string): void;
     importedName(identifier: ts.Identifier): string | undefined;
     /**

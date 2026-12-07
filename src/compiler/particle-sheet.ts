@@ -1,7 +1,7 @@
 import { writable } from "./writable.js";
 import ts from "typescript";
 import { doubleLiteral } from "../cpp-literals.js";
-import type { AssignmentContext } from "./assignments.js";
+import type { LoweringServices } from "./lowering-services.js";
 import { isGlobalUndefined } from "./symbols.js";
 import { frozenParticleBuffer } from "./particle-buffer.js";
 import { functionKind, propertyKey } from "./syntax.js";
@@ -134,7 +134,7 @@ export const PARTICLE_SHEET_INDICES =
  * The sheet joins its system's frozen buffer request (`sheet`), once.
  */
 export function recordFrozenParticleSheet(
-    context: Pick<AssignmentContext, "sceneManifest" | "fail">,
+    context: Pick<LoweringServices, "sceneManifest" | "fail">,
     owner: { set: number; system: number },
     expression: ts.BinaryExpression,
 ): void {

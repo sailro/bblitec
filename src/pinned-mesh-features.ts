@@ -125,7 +125,13 @@ export async function pinnedMeshFeaturesFromPrimitive(
         },
         _flatNormal:
             options.geometry?.flatNormal ?? attributes.NORMAL === undefined,
-        skeleton: options.skinned ? {} : null,
+        skeleton: options.skinned
+            ? {
+                  joints1Buffer:
+                      attributes.JOINTS_1 !== undefined &&
+                      attributes.WEIGHTS_1 !== undefined,
+              }
+            : null,
         morphTargets:
             (options.morphed ??
             (Array.isArray(primitive.targets) && primitive.targets.length > 0))

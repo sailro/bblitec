@@ -47,8 +47,76 @@ interface EnvironmentConstants {
     imageType: string;
 }
 
+export interface EnvironmentDefaults {
+    readonly enableNoise: boolean;
+    readonly groundSize: number;
+    readonly skyboxSize: number;
+    readonly primaryColor: readonly [number, number, number];
+}
+
+const SCENE_SIZE_MODULE = "src/material/pbr/scene-size.ts";
+const GROUND_BACKGROUND_MODULE = "src/material/pbr/background-ground.ts";
+const DDS_SKYBOX_BACKGROUND_MODULE =
+    "src/material/pbr/background-dds-skybox.ts";
+
 export class EnvironmentLowerer {
     public constructor(private readonly context: LoweringContext) {}
+
+    /**
+     * Pinned `EnvironmentState` background defaults read directly from
+     * `load-env.ts`, `load-hdr.ts`, `background-dds-environment.ts`,
+     * `scene-size.ts`, and the two dithered background builders.
+     */
+    public extractDefaults(): EnvironmentDefaults {
+        const primaryColor = this.extractPrimaryColorDefault();
+        const { groundSize, skyboxSize } = this.extractSceneSizeDefaults();
+        const enableNoise = this.extractEnableNoiseDefault();
+        return {
+            enableNoise,
+            groundSize,
+            skyboxSize,
+            primaryColor,
+        };
+    }
+
+    /**
+     * Generated `upstream/environment_defaults.hpp`: the pinned background
+     * defaults (`enable_noise`, `ground_size`, `skybox_size`, `primary_color`)
+     * applied by environment loaders instead of hardcoded in `runtime.hpp`.
+     */
+    public lowerDefaultsHeader(): string {
+        const defaults = this.extractDefaults();
+        const [r, g, b] = defaults.primaryColor;
+        return `// ${this.context.provenance(
+            "src/loader-env/load-env.ts",
+            "loadEnvironment",
+            "src/loader-hdr/load-hdr.ts#loadHdrEnvironment, src/material/pbr/scene-size.ts#computeSceneSize",
+        )}
+${pinnedHeader(
+    ["<bblite/runtime.hpp>"],
+    `
+struct EnvironmentDefaults {
+    bool enable_noise = ${defaults.enableNoise ? "true" : "false"};
+    double ground_size = ${this.context.doubleLiteral(defaults.groundSize)};
+    double skybox_size = ${this.context.doubleLiteral(defaults.skyboxSize)};
+    Color3 primary_color{
+        ${this.context.floatLiteral(r)},
+        ${this.context.floatLiteral(g)},
+        ${this.context.floatLiteral(b)},
+    };
+};
+
+inline constexpr EnvironmentDefaults environment_defaults{};
+
+inline void apply_environment_defaults(EnvironmentState& environment) {
+    environment.enable_noise = environment_defaults.enable_noise;
+    environment.ground_size = environment_defaults.ground_size;
+    environment.skybox_size = environment_defaults.skybox_size;
+    environment.primary_color = environment_defaults.primary_color;
+}
+`,
+)}`;
+    }
 
     public lowerImageSkyboxAdapter(): LoweredSource {
         const { modulePath, factory: symbolName } = imageSkyboxLoader;
@@ -317,6 +385,21 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
             "scene.imageProcessing.contrast",
             file,
         );
+        const assemble = this.context.callExpression(
+            declaration,
+            "assembleEnvironmentTextures",
+        );
+        const lodExpression = assemble.arguments[3];
+        if (!lodExpression) {
+            this.context.contractError(
+                assemble,
+                "Expected environment LOD generation scale.",
+            );
+        }
+        const lodGenerationScale = this.context.numericValue(
+            lodExpression,
+            file,
+        );
         // Which background renderables the deferred builder pushes is the
         // contract the compiler decides from the two URLs and the two skip
         // flags, so assert the pin still composes it that way.
@@ -374,7 +457,8 @@ ParsedEnvironment parse_env_file(const std::vector<std::uint8_t>& bytes) {
 #include <bblite/js_data.hpp>
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
-${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/renderer_plan.hpp>
+${options.loadEnvironment ? "#include <bblite/upstream/env_parse.hpp>\n" : ""}#include <bblite/upstream/environment_defaults.hpp>
+#include <bblite/upstream/renderer_plan.hpp>
 
 #include <algorithm>
 #include <array>
@@ -464,6 +548,7 @@ ${
 void add_dds_environment_background(
     Scene& scene,
     DdsEnvironmentBackgroundOptions options) {
+    upstream::apply_environment_defaults(scene.environment);
     scene.environment.ground_texture.bytes =
         pal::read_binary_file(options.ground_texture_url);
     scene.environment.has_ground = true;
@@ -481,7 +566,9 @@ std::shared_ptr<const EnvironmentState> load_environment(Scene& scene, Environme
     upstream::ParsedEnvironment parsed =
         upstream::parse_env_file(pal::read_binary_file(options.environment_url));
     EnvironmentState environment = scene.environment;
+    upstream::apply_environment_defaults(environment);
     environment.has_irradiance = true;
+    environment.lod_generation_scale = ${this.context.floatLiteral(lodGenerationScale)};
     environment.spherical_harmonics = parsed.spherical_harmonics;
     environment.specular_width = parsed.width;
     environment.specular_mip_count = parsed.mip_count;
@@ -562,24 +649,9 @@ ${DEFERRED_SCENE_SIZE_CPP}
             }
         }
         // Both renderables take the flag, so a port that dropped it from
-        // either would dither half a background. `?? true` is the pin's own
-        // default and is what makes the `.env` loader's noise-on arm the
-        // same value this one carries when the scene omits it.
-        if (
-            !this.context.hasNode(
-                declaration,
-                (node) =>
-                    ts.isVariableDeclaration(node) &&
-                    ts.isIdentifier(node.name) &&
-                    node.name.text === "enableNoise" &&
-                    sameSource(node.initializer, "options.enableNoise ?? true"),
-            )
-        ) {
-            this.context.contractError(
-                declaration,
-                "Expected the pinned enableNoise default (options.enableNoise ?? true).",
-            );
-        }
+        // either would dither half a background. Cross-check the pin's own
+        // nullish-coalescing fallback against the builder parameter defaults.
+        this.extractEnableNoiseDefault();
         for (const builder of [
             "buildDdsSkyboxRenderable",
             "buildGroundRenderable",
@@ -762,6 +834,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
             label: "HDR",
             functionName: "load_hdr_environment",
             optionsType: "HdrEnvironmentOptions",
+            includeDefaults: true,
             beforeState: "\n",
             brdf: `
     environment.brdf_lut = {};
@@ -807,6 +880,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
         label: string;
         functionName: string;
         optionsType: string;
+        includeDefaults?: boolean;
         /** Text between the dimension check and the state build. */
         beforeState: string;
         /** The BRDF lookup fill, before the state is stored. */
@@ -815,6 +889,12 @@ ${DEFERRED_SCENE_SIZE_CPP}
         tail: string;
     }): LoweredSource {
         const { prefix, label } = spec;
+        const defaultsInclude = spec.includeDefaults
+            ? "#include <bblite/upstream/environment_defaults.hpp>\n"
+            : "";
+        const applyDefaults = spec.includeDefaults
+            ? "    upstream::apply_environment_defaults(environment);\n"
+            : "";
         return {
             modulePath: spec.modulePath,
             symbolName: spec.symbolName,
@@ -826,7 +906,7 @@ ${DEFERRED_SCENE_SIZE_CPP}
             )}
 #include <bblite/pal.hpp>
 #include <bblite/runtime.hpp>
-
+${defaultsInclude}
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -878,7 +958,7 @@ void ${spec.functionName}(
         throw std::runtime_error("Compiled ${label} environment has invalid dimensions.");
     }
 ${spec.beforeState}    EnvironmentState environment = scene.environment;
-    environment.has_irradiance = true;
+${applyDefaults}    environment.has_irradiance = true;
     for (std::size_t coefficient = 0; coefficient < 9; ++coefficient) {
         environment.spherical_harmonics[coefficient] = Color3{
             ${prefix}_f32(bytes, 16 + coefficient * 12),
@@ -1169,5 +1249,305 @@ ${body}`;
             this.assignmentExpression(declaration, path).right,
             file,
         );
+    }
+
+    private extractPrimaryColorDefault(): readonly [number, number, number] {
+        const sites: readonly {
+            modulePath: string;
+            symbolName: string;
+            expectedCount: number;
+        }[] = [
+            {
+                modulePath: "src/loader-env/load-env.ts",
+                symbolName: "loadEnvironment",
+                expectedCount: 1,
+            },
+            {
+                modulePath: "src/loader-hdr/load-hdr.ts",
+                symbolName: "loadHdrEnvironment",
+                expectedCount: 2,
+            },
+            {
+                modulePath: DDS_BACKGROUND_MODULE,
+                symbolName: "addDdsEnvironmentBackground",
+                expectedCount: 1,
+            },
+        ];
+        let agreed: readonly [number, number, number] | undefined;
+        for (const site of sites) {
+            const { file, declaration } = this.context.functionDeclaration(
+                site.modulePath,
+                site.symbolName,
+            );
+            const declarations = this.context.findNodes(
+                declaration,
+                (node): node is ts.VariableDeclaration =>
+                    ts.isVariableDeclaration(node) &&
+                    ts.isIdentifier(node.name) &&
+                    node.name.text === "primaryColor" &&
+                    node.initializer !== undefined,
+            );
+            if (declarations.length !== site.expectedCount) {
+                this.context.contractError(
+                    declaration,
+                    `Expected ${site.expectedCount} primaryColor default(s) in ${site.modulePath}#${site.symbolName}, found ${declarations.length}.`,
+                );
+            }
+            for (const variable of declarations) {
+                const initializer = this.context.unwrapExpression(
+                    variable.initializer!,
+                );
+                if (
+                    !ts.isBinaryExpression(initializer) ||
+                    initializer.operatorToken.kind !==
+                        ts.SyntaxKind.QuestionQuestionToken ||
+                    this.context.propertyPath(initializer.left)?.join(".") !==
+                        "scene.environmentPrimaryColor"
+                ) {
+                    this.context.contractError(
+                        variable,
+                        `Expected primaryColor to coalesce scene.environmentPrimaryColor in ${site.modulePath}.`,
+                    );
+                }
+                const fallback = this.context.unwrapExpression(
+                    initializer.right,
+                );
+                if (
+                    !ts.isArrayLiteralExpression(fallback) ||
+                    fallback.elements.length !== 3
+                ) {
+                    this.context.contractError(
+                        fallback,
+                        `Expected a 3-element primaryColor fallback tuple in ${site.modulePath}.`,
+                    );
+                }
+                const rgb: readonly [number, number, number] = [
+                    this.context.numericValue(fallback.elements[0]!, file),
+                    this.context.numericValue(fallback.elements[1]!, file),
+                    this.context.numericValue(fallback.elements[2]!, file),
+                ];
+                if (!agreed) {
+                    agreed = rgb;
+                } else if (
+                    rgb[0] !== agreed[0] ||
+                    rgb[1] !== agreed[1] ||
+                    rgb[2] !== agreed[2]
+                ) {
+                    this.context.contractError(
+                        fallback,
+                        `Pinned primaryColor default diverged in ${site.modulePath}#${site.symbolName}.`,
+                    );
+                }
+            }
+        }
+        if (!agreed) {
+            throw new Error("Expected pinned primaryColor default.");
+        }
+        return agreed;
+    }
+
+    private extractSceneSizeDefaults(): {
+        groundSize: number;
+        skyboxSize: number;
+    } {
+        const { file, declaration } = this.context.functionDeclaration(
+            SCENE_SIZE_MODULE,
+            "computeSceneSize",
+        );
+        const nullishFallback = (
+            expression: ts.Expression,
+            expectedLeft: string,
+        ): number => {
+            const unwrapped = this.context.unwrapExpression(expression);
+            if (
+                !ts.isBinaryExpression(unwrapped) ||
+                unwrapped.operatorToken.kind !==
+                    ts.SyntaxKind.QuestionQuestionToken ||
+                !ts.isIdentifier(unwrapped.left) ||
+                unwrapped.left.text !== expectedLeft
+            ) {
+                this.context.contractError(
+                    expression,
+                    `Expected '${expectedLeft} ?? <number>' default in ${SCENE_SIZE_MODULE}.`,
+                );
+            }
+            return this.context.numericValue(unwrapped.right, file);
+        };
+
+        const emptyReturn = this.context.findNodes(
+            declaration,
+            (node): node is ts.ReturnStatement => {
+                if (!ts.isReturnStatement(node) || !node.expression) {
+                    return false;
+                }
+                const object = this.context.unwrapExpression(node.expression);
+                return (
+                    ts.isObjectLiteralExpression(object) &&
+                    object.properties.some(
+                        (property) =>
+                            ts.isPropertyAssignment(property) &&
+                            ts.isIdentifier(property.name) &&
+                            property.name.text === "rootPosition",
+                    )
+                );
+            },
+        )[0];
+        if (!emptyReturn?.expression) {
+            this.context.contractError(
+                declaration,
+                `Expected empty-scene default return in ${SCENE_SIZE_MODULE}.`,
+            );
+        }
+        const emptyObject = this.context.unwrapExpression(
+            emptyReturn.expression,
+        );
+        if (!ts.isObjectLiteralExpression(emptyObject)) {
+            this.context.contractError(
+                emptyObject,
+                `Expected object literal empty-scene return in ${SCENE_SIZE_MODULE}.`,
+            );
+        }
+        const emptyGroundSize = this.context.numericValue(
+            this.context.propertyInitializer(emptyObject, "groundSize"),
+            file,
+        );
+        const emptySkyboxSize = nullishFallback(
+            this.context.propertyInitializer(emptyObject, "skyboxSize"),
+            "userSkyboxSize",
+        );
+
+        const localGround = this.context.findNodes(
+            declaration,
+            (node): node is ts.VariableDeclaration =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "groundSize" &&
+                node.initializer !== undefined,
+        )[0];
+        const localSkybox = this.context.findNodes(
+            declaration,
+            (node): node is ts.VariableDeclaration =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "skyboxSize" &&
+                node.initializer !== undefined,
+        )[0];
+        if (!localGround?.initializer || !localSkybox?.initializer) {
+            this.context.contractError(
+                declaration,
+                `Expected groundSize and skyboxSize default locals in ${SCENE_SIZE_MODULE}.`,
+            );
+        }
+        const localGroundSize = this.context.numericValue(
+            localGround.initializer,
+            file,
+        );
+        const localSkyboxSize = nullishFallback(
+            localSkybox.initializer,
+            "userSkyboxSize",
+        );
+        if (localGroundSize !== emptyGroundSize) {
+            this.context.contractError(
+                localGround,
+                `Pinned groundSize defaults diverged in ${SCENE_SIZE_MODULE} (${emptyGroundSize} vs ${localGroundSize}).`,
+            );
+        }
+        if (localSkyboxSize !== emptySkyboxSize) {
+            this.context.contractError(
+                localSkybox,
+                `Pinned skyboxSize defaults diverged in ${SCENE_SIZE_MODULE} (${emptySkyboxSize} vs ${localSkyboxSize}).`,
+            );
+        }
+        return {
+            groundSize: emptyGroundSize,
+            skyboxSize: emptySkyboxSize,
+        };
+    }
+
+    private extractEnableNoiseDefault(): boolean {
+        const booleanLiteral = (node: ts.Expression): boolean => {
+            const unwrapped = this.context.unwrapExpression(node);
+            if (unwrapped.kind === ts.SyntaxKind.TrueKeyword) return true;
+            if (unwrapped.kind === ts.SyntaxKind.FalseKeyword) return false;
+            this.context.contractError(
+                node,
+                "Expected a boolean literal for pinned enableNoise default.",
+            );
+        };
+        const parameterDefault = (
+            modulePath: string,
+            symbolName: string,
+        ): boolean => {
+            const { declaration } = this.context.functionDeclaration(
+                modulePath,
+                symbolName,
+            );
+            const param = declaration.parameters.find(
+                (entry) =>
+                    ts.isIdentifier(entry.name) &&
+                    entry.name.text === "enableNoise",
+            );
+            if (!param?.initializer) {
+                this.context.contractError(
+                    declaration,
+                    `Expected defaulted enableNoise parameter in ${modulePath}#${symbolName}.`,
+                );
+            }
+            return booleanLiteral(param.initializer);
+        };
+
+        const groundDefault = parameterDefault(
+            GROUND_BACKGROUND_MODULE,
+            "buildGroundRenderable",
+        );
+        const skyboxDefault = parameterDefault(
+            DDS_SKYBOX_BACKGROUND_MODULE,
+            "buildDdsSkyboxRenderable",
+        );
+        if (groundDefault !== skyboxDefault) {
+            throw new Error(
+                `Pinned enableNoise default diverged between ${GROUND_BACKGROUND_MODULE} (${groundDefault}) and ${DDS_SKYBOX_BACKGROUND_MODULE} (${skyboxDefault}).`,
+            );
+        }
+
+        const { declaration: ddsBackground } = this.context.functionDeclaration(
+            DDS_BACKGROUND_MODULE,
+            "addDdsEnvironmentBackground",
+        );
+        const ddsLocal = this.context.findNodes(
+            ddsBackground,
+            (node): node is ts.VariableDeclaration =>
+                ts.isVariableDeclaration(node) &&
+                ts.isIdentifier(node.name) &&
+                node.name.text === "enableNoise" &&
+                node.initializer !== undefined,
+        )[0];
+        if (!ddsLocal?.initializer) {
+            this.context.contractError(
+                ddsBackground,
+                `Expected enableNoise default binding in ${DDS_BACKGROUND_MODULE}.`,
+            );
+        }
+        const initializer = this.context.unwrapExpression(ddsLocal.initializer);
+        if (
+            !ts.isBinaryExpression(initializer) ||
+            initializer.operatorToken.kind !==
+                ts.SyntaxKind.QuestionQuestionToken ||
+            this.context.propertyPath(initializer.left)?.join(".") !==
+                "options.enableNoise"
+        ) {
+            this.context.contractError(
+                ddsLocal,
+                `Expected options.enableNoise ?? <bool> in ${DDS_BACKGROUND_MODULE}.`,
+            );
+        }
+        const ddsDefault = booleanLiteral(initializer.right);
+        if (ddsDefault !== groundDefault) {
+            this.context.contractError(
+                ddsLocal,
+                `Pinned enableNoise default diverged in ${DDS_BACKGROUND_MODULE} (${ddsDefault} vs ${groundDefault}).`,
+            );
+        }
+        return groundDefault;
     }
 }

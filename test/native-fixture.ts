@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { regexText } from "./regex.js";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
     existsSync,
@@ -42,9 +42,11 @@ import {
 import { developmentVcpkgInstall } from "../src/vcpkg-install.js";
 import { sceneAggregateSources } from "../src/native-scene-sources.js";
 import {
+    fixtureCompilePlan,
     includeNotes,
     runCompiler,
     runFixtureCompiler,
+    sharedFixtureBuildCache,
     type FixtureCompile,
 } from "./native-fixture-cache.js";
 
@@ -234,6 +236,46 @@ const sharedGpuUnits = [
     "native/src/pal_gpu_images.cpp",
     "native/src/pal_gpu_shared.cpp",
 ] as const;
+
+/** Sibling units of `pal_physics_bullet.cpp`, for fixtures that `#include` it. */
+export const physicsBulletSiblingSources = [
+    "native/src/pal_physics_bullet_constraints.cpp",
+    "native/src/pal_physics_bullet_queries.cpp",
+    "native/src/pal_physics_bullet_shapes.cpp",
+    "native/src/pal_physics_bullet_bodies.cpp",
+] as const;
+
+/** Sibling units of `pal_audio_labsound.cpp`, for fixtures that `#include` it. */
+const audioLabSoundSiblingSources = [
+    "native/src/pal_audio_labsound_nodes.cpp",
+    "native/src/pal_audio_labsound_decode.cpp",
+    "native/src/pal_audio_labsound_media.cpp",
+] as const;
+
+/** Sibling units of `pal_ui_rml.cpp`, for fixtures that `#include` it. */
+const uiRmlSiblingSources = [
+    "native/src/pal_ui_rml_dom.cpp",
+    "native/src/pal_ui_rml_media.cpp",
+    "native/src/pal_ui_rml_style.cpp",
+    "native/src/pal_ui_rml_projection.cpp",
+    "native/src/pal_ui_rml_events.cpp",
+    "native/src/pal_ui_rml_render.cpp",
+] as const;
+
+/**
+ * The RmlUi PAL as one text, internal header first and runtime/family units
+ * after: what a test inspecting the UI PAL's implementation reads, whichever
+ * split unit holds it.
+ */
+export function uiRmlSource(): string {
+    return [
+        "native/src/pal_ui_rml_internal.hpp",
+        "native/src/pal_ui_rml.cpp",
+        ...uiRmlSiblingSources,
+    ]
+        .map((file) => readFileSync(file, "utf8"))
+        .join("\n");
+}
 
 /** Header-only fixtures can opt out of the installed-library prerequisite. */
 export function optionalNativeFixtureTools(
@@ -555,6 +597,163 @@ function processRuns(pid: number): boolean {
     }
 }
 
+interface SpawnCapturedResult {
+    readonly status: number | null;
+    readonly signal: NodeJS.Signals | null;
+    readonly stdout: string;
+    readonly stderr: string;
+    readonly error?: Error;
+}
+
+/**
+ * Spawns `command` without blocking the event loop and collects stdout and
+ * stderr. On timeout the child is killed and reported as an ETIMEDOUT signal
+ * failure so callers see the same shape `spawnSync` produces.
+ */
+function spawnCaptured(
+    command: string,
+    args: readonly string[],
+    options: {
+        cwd?: string;
+        env?: NodeJS.ProcessEnv;
+        timeoutMs?: number;
+    } = {},
+): Promise<SpawnCapturedResult> {
+    return new Promise((resolve_) => {
+        const child = spawn(command, args, {
+            cwd: options.cwd,
+            env: options.env,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsHide: true,
+        });
+        const stdoutChunks: Buffer[] = [];
+        const stderrChunks: Buffer[] = [];
+        let settled = false;
+        let timedOut = false;
+        const finish = (result: SpawnCapturedResult): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            resolve_(result);
+        };
+        const timeout =
+            options.timeoutMs !== undefined && options.timeoutMs > 0
+                ? setTimeout(() => {
+                      timedOut = true;
+                      child.stdout.destroy();
+                      child.stderr.destroy();
+                      child.kill();
+                  }, options.timeoutMs)
+                : undefined;
+        child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+        child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+        child.on("error", (error) => {
+            finish({
+                status: null,
+                signal: null,
+                stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+                stderr: Buffer.concat(stderrChunks).toString("utf8"),
+                error,
+            });
+        });
+        child.on("close", (status, signal) => {
+            const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+            const stderr = Buffer.concat(stderrChunks).toString("utf8");
+            finish({
+                status: timedOut ? null : status,
+                signal: timedOut ? (signal ?? "SIGTERM") : signal,
+                stdout,
+                stderr,
+                ...(timedOut
+                    ? {
+                          error: new Error(
+                              `spawn ${command} ETIMEDOUT (${options.timeoutMs} ms)`,
+                          ),
+                      }
+                    : {}),
+            });
+        });
+    });
+}
+
+/** Async counterpart to `runCompiler` with the same diagnostic error format. */
+async function runCompilerAsync(
+    compiler: string,
+    environment: NodeJS.ProcessEnv,
+    args: readonly string[],
+    cwd: string,
+    reportsIncludes: boolean,
+): Promise<string> {
+    const result = await spawnCaptured(
+        compiler,
+        reportsIncludes ? ["/showIncludes", ...args] : args,
+        {
+            cwd,
+            env: reportsIncludes
+                ? { ...environment, VSLANG: "1033" }
+                : environment,
+        },
+    );
+    if (result.error === undefined && result.status === 0) return result.stdout;
+    const reason =
+        result.error?.message ??
+        `Command failed: ${compiler} (${result.status === null ? `signal ${result.signal ?? "none"}` : `exit ${result.status}`})`;
+    throw new Error(
+        `${reason}\n${includeNotes(result.stdout).rest}\n${result.stderr}`,
+        result.error ? { cause: result.error } : undefined,
+    );
+}
+
+/** Async counterpart to `execFileSync` returning stdout on status 0. */
+async function execFileCapturedAsync(
+    command: string,
+    args: readonly string[],
+): Promise<string> {
+    const result = await spawnCaptured(command, args);
+    if (result.error === undefined && result.status === 0) return result.stdout;
+    throw new Error(
+        `${command} failed (${result.status ?? result.signal ?? "error"}): ${result.error?.message ?? result.stderr}`,
+        result.error ? { cause: result.error } : undefined,
+    );
+}
+
+type AsyncFixtureCompile = (
+    reportsIncludes: boolean,
+) => Promise<readonly string[]>;
+
+async function runNativeFixtureCompilerAsync(
+    tools: WindowsBuildTools,
+    arguments_: readonly string[],
+    compile?: AsyncFixtureCompile,
+): Promise<void> {
+    const cwd = resolve(".");
+    const command = fixtureCommand(tools, arguments_);
+    const plan =
+        process.env.BBLITE_FIXTURE_CACHE === "0"
+            ? undefined
+            : fixtureCompilePlan(command, cwd);
+    const cache = plan ? sharedFixtureBuildCache(cwd) : undefined;
+    const key =
+        plan && cache?.commandKey(tools.compiler, tools.environment, plan);
+    if (plan && key && cache!.restore(key, plan)) return;
+    const reportsIncludes = key !== undefined && plan!.sources.length > 0;
+    const includes = compile
+        ? await compile(reportsIncludes)
+        : includeNotes(
+              await runCompilerAsync(
+                  tools.compiler,
+                  tools.environment,
+                  command,
+                  cwd,
+                  reportsIncludes,
+              ),
+          ).includes;
+    if (!plan || !key) return;
+    if (!reportsIncludes || includes.length > 0) {
+        cache!.store(key, plan, includes);
+    }
+}
+
 /** A generated program's precompiled preamble, and what this process learned of it. */
 interface PrecompiledPreamble {
     readonly path: string;
@@ -568,10 +767,14 @@ interface PrecompiledPreamble {
         size: number,
         mtimeMs: number,
     ])[];
+    /** In-flight async preamble build, deduplicated across concurrent callers. */
+    building?: Promise<readonly string[]>;
     /** Classes programs throw that it declares, by type descriptor, spelled. */
     readonly declared: Map<string, string>;
     /** Classes programs throw that it does not declare: their own. */
     readonly undeclared: Set<string>;
+    /** In-flight async declaration probes keyed by C++ spelling. */
+    readonly checking: Map<string, Promise<boolean>>;
 }
 
 const preambles = new Map<string, PrecompiledPreamble>();
@@ -626,9 +829,41 @@ function precompiledPreamble(
         ]),
         declared: new Map(),
         undeclared: new Set(),
+        checking: new Map(),
     };
     preambles.set(path, preamble);
     return preamble;
+}
+
+function unchangedPreambleHeaders(
+    preamble: PrecompiledPreamble,
+): readonly string[] | undefined {
+    const unchanged = preamble.headers?.every(([path, size, mtimeMs]) => {
+        const stat = statSync(path, { throwIfNoEntry: false });
+        return stat?.size === size && stat.mtimeMs === mtimeMs;
+    });
+    return preamble.headers && unchanged
+        ? preamble.headers.map(([path]) => path)
+        : undefined;
+}
+
+function recordBuiltPreamble(
+    preamble: PrecompiledPreamble,
+    output: string,
+): readonly string[] {
+    const headers = [
+        ...new Set(
+            includeNotes(output).includes.map((include) => resolve(include)),
+        ),
+    ];
+    preamble.headers = headers.map((path) => {
+        const stat = statSync(path);
+        return [path, stat.size, stat.mtimeMs] as const;
+    });
+    preamble.declared.clear();
+    preamble.undeclared.clear();
+    preamble.checking.clear();
+    return headers;
 }
 
 /**
@@ -639,32 +874,45 @@ function builtPreamble(
     tools: WindowsBuildTools,
     preamble: PrecompiledPreamble,
 ): readonly string[] {
-    const unchanged = preamble.headers?.every(([path, size, mtimeMs]) => {
-        const stat = statSync(path, { throwIfNoEntry: false });
-        return stat?.size === size && stat.mtimeMs === mtimeMs;
-    });
-    if (preamble.headers && unchanged)
-        return preamble.headers.map(([path]) => path);
-    const headers = [
-        ...new Set(
-            includeNotes(
-                runCompiler(
-                    tools.compiler,
-                    tools.environment,
-                    preamble.command,
-                    resolve("."),
-                    true,
-                ),
-            ).includes.map((include) => resolve(include)),
-        ),
-    ];
-    preamble.headers = headers.map((path) => {
-        const stat = statSync(path);
-        return [path, stat.size, stat.mtimeMs] as const;
-    });
-    preamble.declared.clear();
-    preamble.undeclared.clear();
-    return headers;
+    return (
+        unchangedPreambleHeaders(preamble) ??
+        recordBuiltPreamble(
+            preamble,
+            runCompiler(
+                tools.compiler,
+                tools.environment,
+                preamble.command,
+                resolve("."),
+                true,
+            ),
+        )
+    );
+}
+
+/** Async counterpart to `builtPreamble`, deduplicating concurrent builds. */
+async function builtPreambleAsync(
+    tools: WindowsBuildTools,
+    preamble: PrecompiledPreamble,
+): Promise<readonly string[]> {
+    const unchanged = unchangedPreambleHeaders(preamble);
+    if (unchanged) return unchanged;
+    if (preamble.building) return preamble.building;
+    const build = (async (): Promise<readonly string[]> => {
+        const output = await runCompilerAsync(
+            tools.compiler,
+            tools.environment,
+            preamble.command,
+            resolve("."),
+            true,
+        );
+        return recordBuiltPreamble(preamble, output);
+    })();
+    preamble.building = build;
+    try {
+        return await build;
+    } finally {
+        if (preamble.building === build) delete preamble.building;
+    }
 }
 
 function readingPreamble(preamble: PrecompiledPreamble): string[] {
@@ -693,16 +941,17 @@ function exceptionRecord(preamble: PrecompiledPreamble): string {
     return path;
 }
 
-/**
- * The classes `object` throws, by type descriptor (`?AV<name>@@`): their
- * throw information symbols, `_TI<qualifiers><count><type>`.
- */
-function thrownClasses(tools: WindowsBuildTools, object: string): string[] {
-    const symbols = execFileSync(
-        join(dirname(tools.compiler), "llvm-nm.exe"),
-        ["--defined-only", "--just-symbol-name", object],
-        { encoding: "utf8", windowsHide: true, maxBuffer: 256 * 1024 * 1024 },
-    );
+function llvmNmCommand(
+    tools: WindowsBuildTools,
+    object: string,
+): { command: string; args: readonly string[] } {
+    return {
+        command: join(dirname(tools.compiler), "llvm-nm.exe"),
+        args: ["--defined-only", "--just-symbol-name", object],
+    };
+}
+
+function parseThrownClasses(symbols: string): string[] {
     return [
         ...new Set(
             symbols
@@ -715,11 +964,33 @@ function thrownClasses(tools: WindowsBuildTools, object: string): string[] {
     ];
 }
 
-/** Each type descriptor's class as C++ spells it, by MSVC's undecorator. */
-function classSpellings(
+/**
+ * The classes `object` throws, by type descriptor (`?AV<name>@@`): their
+ * throw information symbols, `_TI<qualifiers><count><type>`.
+ */
+function thrownClasses(tools: WindowsBuildTools, object: string): string[] {
+    const { command, args } = llvmNmCommand(tools, object);
+    return parseThrownClasses(
+        execFileSync(command, args, {
+            encoding: "utf8",
+            windowsHide: true,
+            maxBuffer: 256 * 1024 * 1024,
+        }),
+    );
+}
+
+async function thrownClassesAsync(
+    tools: WindowsBuildTools,
+    object: string,
+): Promise<string[]> {
+    const { command, args } = llvmNmCommand(tools, object);
+    return parseThrownClasses(await execFileCapturedAsync(command, args));
+}
+
+function undnameCommand(
     tools: WindowsBuildTools,
     descriptors: readonly string[],
-): string[] {
+): { command: string; args: readonly string[] } {
     const undname = findExecutable("undname", {
         environment: tools.environment,
     });
@@ -727,11 +998,16 @@ function classSpellings(
         throw new Error(
             "MSVC's undname.exe names the classes generated programs throw through a precompiled preamble; it is not on the build tools' PATH.",
         );
-    const output = execFileSync(
-        undname,
-        descriptors.map((descriptor) => `??_R0${descriptor}@8`),
-        { encoding: "utf8", windowsHide: true },
-    );
+    return {
+        command: undname,
+        args: descriptors.map((descriptor) => `??_R0${descriptor}@8`),
+    };
+}
+
+function parseClassSpellings(
+    descriptors: readonly string[],
+    output: string,
+): string[] {
     const spelled = [
         ...output.matchAll(/^is :- "(.+) `RTTI Type Descriptor'"\r?$/gm),
     ].map((match) => match[1]!);
@@ -740,6 +1016,97 @@ function classSpellings(
             `undname did not name ${descriptors.join(", ")}:\n${output}`,
         );
     return spelled;
+}
+
+/** Each type descriptor's class as C++ spells it, by MSVC's undecorator. */
+function classSpellings(
+    tools: WindowsBuildTools,
+    descriptors: readonly string[],
+): string[] {
+    const { command, args } = undnameCommand(tools, descriptors);
+    return parseClassSpellings(
+        descriptors,
+        execFileSync(command, args, { encoding: "utf8", windowsHide: true }),
+    );
+}
+
+const classSpellingPromises = new Map<string, Promise<string>>();
+
+async function classSpellingsAsync(
+    tools: WindowsBuildTools,
+    descriptors: readonly string[],
+): Promise<string[]> {
+    const missing = [
+        ...new Set(
+            descriptors.filter(
+                (descriptor) => !classSpellingPromises.has(descriptor),
+            ),
+        ),
+    ];
+    if (missing.length > 0) {
+        const { command, args } = undnameCommand(tools, missing);
+        const batch = execFileCapturedAsync(command, args).then((output) =>
+            parseClassSpellings(missing, output),
+        );
+        missing.forEach((descriptor, index) => {
+            const entry = batch.then(
+                (spelled) => spelled[index]!,
+                (error: unknown) => {
+                    if (classSpellingPromises.get(descriptor) === entry) {
+                        classSpellingPromises.delete(descriptor);
+                    }
+                    throw error;
+                },
+            );
+            classSpellingPromises.set(descriptor, entry);
+        });
+    }
+    return Promise.all(
+        descriptors.map((descriptor) => classSpellingPromises.get(descriptor)!),
+    );
+}
+
+function prepareDeclaresClass(
+    tools: WindowsBuildTools,
+    preamble: PrecompiledPreamble,
+    spelled: string,
+): readonly string[] {
+    if (spelled.includes("`"))
+        throw new Error(
+            `A generated program throws ${spelled}, which no unit can name to record its copy constructor.`,
+        );
+    const source = join(
+        dirname(preamble.path),
+        `declares-${digest(spelled)}.cpp`,
+    );
+    if (!existsSync(source))
+        writeFileSync(
+            source,
+            `inline void bblite_fixture_thrown(const ${spelled}& value) { throw value; }\n`,
+        );
+    return [
+        ...readingPreamble(preamble),
+        ...fixtureCommand(tools, [...preamble.flags, "/Zs", source]),
+    ];
+}
+
+function classifyDeclaresClassError(error: unknown, spelled: string): false {
+    const errors = (error as Error).message
+        .split(/\r?\n/)
+        .filter((line) => /\berror:/.test(line));
+    if (
+        errors.length > 0 &&
+        errors.every((line) =>
+            /\berror: (?:use of undeclared identifier|unknown type name|no (?:type|class|struct|member) named) /.test(
+                line,
+            ),
+        )
+    )
+        return false;
+    throw new Error(
+        `Cannot tell whether a generated program's precompiled preamble declares ${spelled}, which the program throws.`,
+        { cause: error },
+    );
 }
 
 /**
@@ -751,48 +1118,76 @@ function declaresClass(
     preamble: PrecompiledPreamble,
     spelled: string,
 ): boolean {
-    if (spelled.includes("`"))
-        throw new Error(
-            `A generated program throws ${spelled}, which no unit can name to record its copy constructor.`,
-        );
-    const source = join(
-        dirname(preamble.path),
-        `declares-${digest(spelled)}.cpp`,
-    );
-    writeFileSync(
-        source,
-        `inline void bblite_fixture_thrown(const ${spelled}& value) { throw value; }\n`,
-    );
+    const args = prepareDeclaresClass(tools, preamble, spelled);
     try {
         runCompiler(
             tools.compiler,
             tools.environment,
-            [
-                ...readingPreamble(preamble),
-                ...fixtureCommand(tools, [...preamble.flags, "/Zs", source]),
-            ],
+            args,
             resolve("."),
             false,
         );
         return true;
     } catch (error) {
-        const errors = (error as Error).message
-            .split(/\r?\n/)
-            .filter((line) => /\berror:/.test(line));
-        if (
-            errors.length > 0 &&
-            errors.every((line) =>
-                /\berror: (?:use of undeclared identifier|unknown type name|no (?:type|class|struct|member) named) /.test(
-                    line,
-                ),
-            )
-        )
-            return false;
-        throw new Error(
-            `Cannot tell whether a generated program's precompiled preamble declares ${spelled}, which the program throws.`,
-            { cause: error },
-        );
+        return classifyDeclaresClassError(error, spelled);
     }
+}
+
+function declaresClassAsync(
+    tools: WindowsBuildTools,
+    preamble: PrecompiledPreamble,
+    spelled: string,
+): Promise<boolean> {
+    const existing = preamble.checking.get(spelled);
+    if (existing) return existing;
+    const args = prepareDeclaresClass(tools, preamble, spelled);
+    const probe = runCompilerAsync(
+        tools.compiler,
+        tools.environment,
+        args,
+        resolve("."),
+        false,
+    ).then(
+        () => true,
+        (error: unknown) => {
+            try {
+                return classifyDeclaresClassError(error, spelled);
+            } catch (classified) {
+                preamble.checking.delete(spelled);
+                throw classified;
+            }
+        },
+    );
+    preamble.checking.set(spelled, probe);
+    return probe;
+}
+
+function preambleCompileArguments(
+    tools: WindowsBuildTools,
+    preamble: PrecompiledPreamble,
+    record: string,
+    arguments_: readonly string[],
+): readonly string[] {
+    return [
+        ...readingPreamble(preamble),
+        `/FI${record}`,
+        ...fixtureCommand(tools, arguments_),
+    ];
+}
+
+function filterPreambleIncludes(
+    headers: readonly string[],
+    output: string,
+    record: string,
+): readonly string[] {
+    // The record is this process's; the preamble's headers are the build's.
+    return [
+        ...headers,
+        ...includeNotes(output).includes.filter(
+            (include) =>
+                resolve(include).toLowerCase() !== record.toLowerCase(),
+        ),
+    ];
 }
 
 /**
@@ -813,11 +1208,7 @@ function compileReadingPreamble(
             const output = runCompiler(
                 tools.compiler,
                 tools.environment,
-                [
-                    ...readingPreamble(preamble),
-                    `/FI${record}`,
-                    ...fixtureCommand(tools, arguments_),
-                ],
+                preambleCompileArguments(tools, preamble, record, arguments_),
                 resolve("."),
                 reportsIncludes,
             );
@@ -836,40 +1227,72 @@ function compileReadingPreamble(
                 } else preamble.undeclared.add(descriptor);
             });
             if (recorded) continue;
-            // The record is this process's; the preamble's headers are the build's.
-            return [
-                ...headers,
-                ...includeNotes(output).includes.filter(
-                    (include) =>
-                        resolve(include).toLowerCase() !== record.toLowerCase(),
-                ),
-            ];
+            return filterPreambleIncludes(headers, output, record);
         }
     };
 }
 
-/**
- * Runs a fixture executable and returns its stdout. A nonzero exit, a
- * signal or a timeout throws with the exit code (NTSTATUS in hex: a crash
- * prints nothing itself), stderr and stdout, so a failure is diagnosable.
- */
-export function runFixtureExecutable(
+function compileReadingPreambleAsync(
+    tools: WindowsBuildTools,
+    preamble: PrecompiledPreamble,
+    arguments_: readonly string[],
+    object: string,
+): AsyncFixtureCompile {
+    return async (reportsIncludes) => {
+        const headers = await builtPreambleAsync(tools, preamble);
+        for (;;) {
+            const declaredBefore = new Set(preamble.declared.keys());
+            const record = exceptionRecord(preamble);
+            const output = await runCompilerAsync(
+                tools.compiler,
+                tools.environment,
+                preambleCompileArguments(tools, preamble, record, arguments_),
+                resolve("."),
+                reportsIncludes,
+            );
+            const thrown = await thrownClassesAsync(tools, object);
+            const unknown = thrown.filter(
+                (descriptor) =>
+                    !preamble.declared.has(descriptor) &&
+                    !preamble.undeclared.has(descriptor),
+            );
+            if (unknown.length > 0) {
+                const spellings = await classSpellingsAsync(tools, unknown);
+                await Promise.all(
+                    unknown.map(async (descriptor, index) => {
+                        const spelled = spellings[index]!;
+                        if (
+                            await declaresClassAsync(tools, preamble, spelled)
+                        ) {
+                            preamble.declared.set(descriptor, spelled);
+                        } else preamble.undeclared.add(descriptor);
+                    }),
+                );
+            }
+            if (
+                thrown.some(
+                    (descriptor) =>
+                        preamble.declared.has(descriptor) &&
+                        !declaredBefore.has(descriptor),
+                )
+            )
+                continue;
+            return filterPreambleIncludes(headers, output, record);
+        }
+    };
+}
+
+interface ExecutableRunOptions {
+    cwd?: string;
+    args?: readonly string[];
+    env?: NodeJS.ProcessEnv;
+    timeoutMs?: number;
+}
+
+function checkExecutableResult(
     executable: string,
-    options: {
-        cwd?: string;
-        args?: readonly string[];
-        env?: NodeJS.ProcessEnv;
-        timeoutMs?: number;
-    } = {},
+    result: SpawnCapturedResult,
 ): string {
-    const result = spawnSync(executable, options.args ?? [], {
-        cwd: options.cwd,
-        env: options.env,
-        encoding: "utf8",
-        windowsHide: true,
-        timeout: options.timeoutMs ?? 0,
-        maxBuffer: 64 * 1024 * 1024,
-    });
     if (result.error === undefined && result.status === 0) return result.stdout;
     const status =
         result.status === null
@@ -881,6 +1304,48 @@ export function runFixtureExecutable(
             `stderr:\n${result.stderr || "(empty)"}`,
             `stdout:\n${result.stdout || "(empty)"}`,
         ].join("\n"),
+    );
+}
+
+/**
+ * Runs a fixture executable and returns its stdout. A nonzero exit, a
+ * signal or a timeout throws with the exit code (NTSTATUS in hex: a crash
+ * prints nothing itself), stderr and stdout, so a failure is diagnosable.
+ */
+export function runFixtureExecutable(
+    executable: string,
+    options: ExecutableRunOptions = {},
+): string {
+    const result = spawnSync(executable, options.args ?? [], {
+        cwd: options.cwd,
+        env: options.env,
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: options.timeoutMs ?? 0,
+        maxBuffer: 64 * 1024 * 1024,
+    });
+    return checkExecutableResult(executable, {
+        status: result.status,
+        signal: result.signal,
+        stdout: result.stdout ?? "",
+        stderr: result.stderr ?? "",
+        ...(result.error ? { error: result.error } : {}),
+    });
+}
+
+async function runFixtureExecutableAsync(
+    executable: string,
+    options: ExecutableRunOptions = {},
+): Promise<string> {
+    return checkExecutableResult(
+        executable,
+        await spawnCaptured(executable, options.args ?? [], {
+            ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
+            ...(options.env !== undefined ? { env: options.env } : {}),
+            ...(options.timeoutMs !== undefined
+                ? { timeoutMs: options.timeoutMs }
+                : {}),
+        }),
     );
 }
 
@@ -916,6 +1381,7 @@ export function runLabSoundFixture(options: {
         "native/src",
         `/external:I${join(labSound, "include")}`,
         options.source,
+        ...audioLabSoundSiblingSources,
         ...(options.sources ?? []),
         ...(options.webPlatform
             ? [
@@ -960,6 +1426,38 @@ export interface GeneratedProgramOptions {
     expectedOutput?: string;
 }
 
+interface PreparedGeneratedProgram {
+    readonly executable: string;
+    readonly object: string;
+    readonly arguments_: readonly string[];
+    readonly preamble: PrecompiledPreamble | undefined;
+}
+
+function prepareGeneratedProgram(
+    tools: WindowsBuildTools,
+    name: string,
+    cpp: string,
+    options: GeneratedProgramOptions,
+): PreparedGeneratedProgram {
+    const directory = resolve("artifacts", name);
+    mkdirSync(directory, { recursive: true });
+    const source = join(directory, "check.cpp");
+    const executable = join(directory, "check.exe");
+    writeFileSync(source, cpp);
+    const flags = options.flags ?? [];
+    return {
+        executable,
+        object: join(directory, "check.obj"),
+        arguments_: [
+            ...flags,
+            `/Fo:${directory}/`,
+            `/Fe:${executable}`,
+            source,
+        ],
+        preamble: precompiledPreamble(tools, flags, cpp),
+    };
+}
+
 /**
  * Compiles one generated translation unit in `artifacts/<name>` with the
  * fixture's own `flags`, its preamble precompiled (`precompiledPreamble`),
@@ -972,31 +1470,41 @@ export function runGeneratedProgram(
     cpp: string,
     options: GeneratedProgramOptions = {},
 ): string {
-    const directory = resolve("artifacts", name);
-    mkdirSync(directory, { recursive: true });
-    const source = join(directory, "check.cpp"),
-        executable = join(directory, "check.exe");
-    writeFileSync(source, cpp);
-    const flags = options.flags ?? [];
-    const arguments_ = [
-        ...flags,
-        `/Fo:${directory}/`,
-        `/Fe:${executable}`,
-        source,
-    ];
-    const preamble = precompiledPreamble(tools, flags, cpp);
+    const { executable, object, arguments_, preamble } =
+        prepareGeneratedProgram(tools, name, cpp, options);
     runNativeFixtureCompiler(
         tools,
         arguments_,
-        preamble &&
-            compileReadingPreamble(
-                tools,
-                preamble,
-                arguments_,
-                join(directory, "check.obj"),
-            ),
+        preamble && compileReadingPreamble(tools, preamble, arguments_, object),
     );
     const output = runFixtureExecutable(executable, {
+        timeoutMs: options.timeoutMs ?? 0,
+    });
+    if (options.expectedOutput !== undefined)
+        assert.equal(output, options.expectedOutput);
+    return output;
+}
+
+/**
+ * Async counterpart to `runGeneratedProgram` for concurrent native runners
+ * (such as `tools/ir-corpus.mjs`): compiles and executes without blocking the
+ * event loop, sharing the precompiled preamble and fixture build cache.
+ */
+export async function runGeneratedProgramAsync(
+    tools: WindowsBuildTools,
+    name: string,
+    cpp: string,
+    options: GeneratedProgramOptions = {},
+): Promise<string> {
+    const { executable, object, arguments_, preamble } =
+        prepareGeneratedProgram(tools, name, cpp, options);
+    await runNativeFixtureCompilerAsync(
+        tools,
+        arguments_,
+        preamble &&
+            compileReadingPreambleAsync(tools, preamble, arguments_, object),
+    );
+    const output = await runFixtureExecutableAsync(executable, {
         timeoutMs: options.timeoutMs ?? 0,
     });
     if (options.expectedOutput !== undefined)
@@ -1208,6 +1716,10 @@ export function runRmlUiFixture(
         ]);
         return join(output, `${basename(source, ".cpp")}.obj`);
     });
+    const fixtureSource = `test/fixtures/${name}-check.cpp`;
+    const includesUiRml = /#include\s+"pal_ui_rml\.cpp"/.test(
+        readFileSync(fixtureSource, "utf8"),
+    );
     runNativeFixtureCompiler(tools, [
         "/O2",
         "/DBBLITE_HAS_UI=1",
@@ -1221,7 +1733,8 @@ export function runRmlUiFixture(
         "/I",
         "native/src",
         ...(options.includeDirectories ?? []).flatMap((path) => ["/I", path]),
-        `test/fixtures/${name}-check.cpp`,
+        fixtureSource,
+        ...(includesUiRml ? uiRmlSiblingSources : []),
         // The UI unit links the image unit, as `ui:rml` does.
         "native/src/pal_image.cpp",
         ...shared,

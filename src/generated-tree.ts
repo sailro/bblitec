@@ -116,7 +116,7 @@ export class GeneratedTree {
 
     /**
      * A downstream shader artifact whose source WGSL this run emitted.
-     * `pbr.vert.native.wgsl` compiles to the selected offline artifact and
+     * Each `*.native.wgsl` compiles to the selected offline artifact and
      * intermediates, and `shader-compiler.json` records the target/toolchain.
      */
     private isLiveShaderArtifact(key: string): boolean {

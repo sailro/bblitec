@@ -1,0 +1,3309 @@
+/**
+ * Run-order and out-of-order walkers, loop unrolling, function following,
+ * callbacks, runtime value inference, and erasure for engine reach
+ * (`src/ir/engine-reach.ts`).
+ */
+import ts from "typescript";
+import {
+    frameGraphTransmissionStore,
+    pbrTextureSlotProp,
+} from "../compiler/assignments.js";
+import {
+    counterWrite,
+    staticIndexLoopIterations,
+    staticIndexLoopShape,
+} from "../compiler/counted-loops.js";
+import { texture2DParts } from "../compiler/data-sinks/resources.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import {
+    isDeterministicRandomRead,
+    recordDeterministicRandomArrow,
+    recordDeterministicRandomRestore,
+} from "../compiler/deterministic-random.js";
+import { gltfEntitiesSoleRoot } from "../compiler/intrinsics/asset.js";
+import { PARTICLE_2D_BRIDGE_REFUSALS } from "../compiler/intrinsics/particle.js";
+import {
+    enclosingWalk,
+    iteratesSceneMeshes,
+} from "../compiler/lightmap-mesh-walk.js";
+import {
+    PARTICLE_ALIVE_GUARD,
+    particleAliveGuardApplies,
+    recordParticleAliveGuard,
+    recordParticleBufferWrite,
+    recordParticleSystemPush,
+} from "../compiler/particle-buffer.js";
+import {
+    constructAtRunTime,
+    runtimeProfileConstructionIntrinsics,
+} from "../compiler/runtime-construction.js";
+import { MAX_STATIC_ITERATIONS } from "../compiler/static-expansion.js";
+import { libraryName } from "../compiler/symbols.js";
+import { unwrapExpression } from "../compiler/syntax.js";
+import { unionMembers } from "../compiler/type-facts.js";
+import type { CompileAsset } from "../compiler/types.js";
+import {
+    ANIMATION_GROUP_MASK_FEATURE,
+    type EngineArgument,
+    engineOperation,
+    type EngineOperation,
+} from "../engine-operations.js";
+import { selectsPerCallSite } from "./case-split.js";
+import {
+    ENGINE_MEMBER_DISPATCH,
+    isSceneNodeHandle,
+    STORE_SPELLING_KIND,
+} from "./engine-dispatch.js";
+import {
+    compositeScalar,
+    profiledCreationRuns,
+    selectedMaterial,
+    taskTargetRead,
+    taskTexture,
+} from "./engine-reach-materials.js";
+import {
+    assetRootWrite,
+    cameraTouched,
+    cameraWrite,
+    chainCamera,
+    classFieldOwner,
+    containerOwners,
+    elementOf,
+    entitiesList,
+    fieldMapSets,
+    flattenedMeshes,
+    frameGraphTransmission,
+    isNodeInputStore,
+    keyedStore,
+    listReadsOnly,
+    mapCall,
+    mapMethodCall,
+    mappedValueOf,
+    materialPluginsStore,
+    member,
+    nativeRandomStore,
+    nodeInputStore,
+    particle2DOriginStore,
+    particleBufferRead,
+    particleSystemStore,
+    passedValues,
+    pushCall,
+    pushedElementOf,
+    pushSites,
+    randomOverride,
+    reachMemberFeature,
+    recordedStore,
+    recordMapSet,
+    ssaoRead,
+    store,
+    unorderedCameraWrite,
+    walkFilledElementOf,
+    wholeWalkElement,
+    writesCameraType,
+} from "./engine-reach-members.js";
+import {
+    engineOptions,
+    recordsNothingPerCall,
+} from "./engine-reach-ops-render.js";
+import { operation } from "./engine-reach-ops-scene.js";
+import {
+    absorbedFunctions,
+    argument,
+    bound,
+    calledOnce,
+    type CountedLoop,
+    filledRecord,
+    heldByGeneration,
+    holdsScene,
+    inWalk,
+    leavesEarly,
+    LIST_READS,
+    NATIVE_PARTICLE_STEPS,
+    type Reached,
+    reachFeature,
+    type ReachState,
+    type ReachWalkers,
+    RECORDED_STORES,
+    recordEngineMsaaSamples,
+    refuseUnknownOperation,
+    returnedValues,
+    runsInPlace,
+    sameReached,
+    sceneValue,
+    SELF_WRITE,
+    SITE_CONSTRUCTIONS,
+    soleReturn,
+    ssaoMember,
+    ssaoReachedRecord,
+    storedThrough,
+    THIN_INSTANCE_OPERATIONS,
+} from "./engine-reach-state.js";
+import { joinedStore, selectedUrls } from "./engine-reach-ui.js";
+import {
+    assignedValueRead,
+    callbackFunction,
+    detachCall,
+    engineCallName,
+    generationValue,
+    type GenerationValue,
+    heldValue,
+    holdsPathValue,
+    isDecodedDocument,
+    isDocumentPart,
+    iteratedList,
+    knownLoopElements,
+    localInitializer,
+    loopIterable,
+    objectField,
+    objectFields,
+    passedArguments,
+    programCallee,
+    returnedLast,
+    rewriteBlocks,
+    settledNullish,
+    settledTest,
+    UNKNOWN_AT_GENERATION,
+    unview,
+    withoutPathValues,
+    withPathValues,
+} from "./engine.js";
+import { eventParameterUse, eventReaderRefusal } from "./event-records.js";
+import {
+    type IrBlock,
+    type IrExpression,
+    type IrFunction,
+    type IrLocal,
+    type IrPlace,
+    type IrStatement,
+    soleClassMethod,
+} from "./model.js";
+import { refusalUnit, refuse, statementUnit } from "./refusal.js";
+import { engineHandleKind } from "./storage.js";
+import { rewriteFunction, walker, walkFunction } from "./walk.js";
+
+function expression(
+    state: ReachState,
+    value: IrExpression,
+    awaited = false,
+): Reached | undefined {
+    switch (value.kind) {
+        case "view":
+            return expression(state, value.value, awaited);
+        // An await a realm program keeps: the function goes on, in
+        // order, once what it awaits settles; the reactions its
+        // operand registered (`then`) run first, in their order.
+        case "await": {
+            const outer = state.reactions;
+            state.reactions = [];
+            try {
+                const settled = expression(state, value.value, true);
+                for (const react of state.reactions) react();
+                return settled;
+            } finally {
+                state.reactions = outer;
+            }
+        }
+        case "local":
+            return bound(state, value.local);
+        case "this":
+            return thisInstance(state, value);
+        case "property": {
+            if (particleBufferRead(state, value, state.walk.expression))
+                return undefined;
+            const owner = expression(state, value.object);
+            recordEngineMsaaSamples(state, owner, value);
+            ssaoRead(state, owner, value, value.name);
+            // Only an SSAO task publishes temporal settings, which
+            // emission spells off any task (`ssaoTemporalCpp`).
+            if (
+                value.name === "temporal" &&
+                engineHandleKind(value.object.type) === "task" &&
+                owner?.kind !== "ssao-task"
+            )
+                refuse(
+                    value.node,
+                    "The temporal settings of a task the engine reach does not know as a createSsaoTask task are not reached.",
+                );
+            reachMemberFeature(state, value);
+            taskTargetRead(state, owner, value);
+            if (owner?.kind === "post-process-task" && owner.composite)
+                compositeScalar(state, owner.composite, value.name, value);
+            if (value.name === "entities")
+                for (const each of owner?.kind === "asset"
+                    ? [owner]
+                    : owner
+                      ? []
+                      : containerOwners(
+                            state,
+                            value.object,
+                            state.walk.boundValue,
+                        ))
+                    entitiesList(state, each, value);
+            return member(state, owner, value.name);
+        }
+        case "call": {
+            // A method of a camera or of a member of one may write it.
+            if (value.callee.kind === "method")
+                cameraTouched(
+                    state,
+                    chainCamera(state, value.callee.receiver),
+                    value.node,
+                );
+            const name = engineCallName(value);
+            reachMemberFeature(state, value);
+            assetRootWrite(state, value, true);
+            // `set.systems.push(system)`: a step the bake replays
+            // (`recordParticleSystemPush`), which the run spells none of.
+            const listed =
+                name === undefined &&
+                value.callee.kind === "intrinsic" &&
+                value.callee.name === "Array.prototype.push" &&
+                value.callee.receiver
+                    ? unview(value.callee.receiver)
+                    : undefined;
+            const systems =
+                listed?.kind === "property" && listed.name === "systems"
+                    ? expression(state, listed)
+                    : undefined;
+            if (systems?.kind === "particle-systems") {
+                const [pushedSystem] = value.arguments.map((each) =>
+                    each.spread ? undefined : expression(state, each.value),
+                );
+                if (
+                    value.arguments.length !== 1 ||
+                    pushedSystem?.kind !== "particle-system"
+                )
+                    return refuse(
+                        value.node,
+                        "A pushed particle system comes from a built set.",
+                    );
+                recordParticleSystemPush(
+                    state.sceneManifest,
+                    systems.set,
+                    pushedSystem,
+                    (message) => refuse(value.node, message),
+                );
+                state.generated.add(value);
+                return undefined;
+            }
+            // A push onto a local array: what it pushes, as this walk
+            // reaches it (`pushedElementOf`).
+            const pushed = name === undefined ? pushCall(value) : undefined;
+            if (pushed) {
+                const values = state.pushedValues.get(value) ?? [];
+                const reached = expression(state, pushed.value);
+                values.push(pushed.spread ? elementOf(reached) : reached);
+                state.pushedValues.set(value, values);
+                return undefined;
+            }
+            // A set-only map's set, get and has (`mappedValueOf`).
+            const set = name === undefined && mapCall(value, "set");
+            if (set && set.value) {
+                expression(state, set.key);
+                recordMapSet(state, value, expression(state, set.value));
+                return undefined;
+            }
+            const read =
+                name === undefined &&
+                (mapCall(value, "get") ?? mapCall(value, "has"));
+            if (read) {
+                expression(state, read.key);
+                return mappedValueOf(state, value);
+            }
+            if (name === undefined) {
+                // \`Promise.all([...])\` a realm program keeps: its
+                // elements run in order, once each, and it settles
+                // their tuple.
+                const listed =
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Promise.all" &&
+                    value.callee.receiver === undefined &&
+                    value.arguments.length === 1 &&
+                    !value.arguments[0]!.spread
+                        ? unview(value.arguments[0]!.value)
+                        : undefined;
+                if (listed?.kind === "array") return expression(state, listed);
+                // \`promise.then(onFulfilled)\` an await settles: the
+                // promise runs in order, and the function literal, called
+                // once with what it settles, once the await's operand
+                // has run (\`reactions\`).
+                const queue = state.reactions;
+                const reaction =
+                    queue &&
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Promise.prototype.then" &&
+                    value.arguments.length === 1 &&
+                    !value.arguments[0]!.spread
+                        ? unview(value.arguments[0]!.value)
+                        : undefined;
+                const promise =
+                    value.callee.kind === "intrinsic"
+                        ? value.callee.receiver
+                        : undefined;
+                if (queue && reaction?.kind === "closure" && promise) {
+                    const settled = expression(state, promise, true);
+                    queue.push(() =>
+                        follow(
+                            state,
+                            reaction.function,
+                            [promise],
+                            [settled],
+                            value.node,
+                        ),
+                    );
+                    return undefined;
+                }
+                // The entry wrapper a realm program keeps asynchronous,
+                // `main().catch(handler)`: `main` runs in order, its
+                // parameters bound to its arguments, the handler out of
+                // order.
+                const caught =
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Promise.prototype.catch"
+                        ? value.callee.receiver
+                        : undefined;
+                const wrapper = caught ?? value;
+                if (
+                    wrapper.kind === "call" &&
+                    wrapper.callee.kind === "function" &&
+                    wrapper.callee.function === state.facts.entryWrapper
+                ) {
+                    follow(
+                        state,
+                        wrapper.callee.function,
+                        wrapper.arguments.map((argument) => argument.value),
+                        wrapper.arguments.map((argument) =>
+                            expression(state, argument.value),
+                        ),
+                        wrapper.node,
+                    );
+                    for (const argument of caught ? value.arguments : [])
+                        reachUnordered(state, argument.value);
+                    return undefined;
+                }
+                // A post-process pass's `updateUniforms`, which engine
+                // emission spells.
+                if (
+                    value.callee.kind === "method" &&
+                    value.callee.name === "updateUniforms" &&
+                    pinnedHandleKind(value.callee.receiver.type) === "task"
+                ) {
+                    if (
+                        expression(state, value.callee.receiver)?.kind !==
+                        "post-process-task"
+                    )
+                        refuse(
+                            value.node,
+                            "updateUniforms is a post-process pass method.",
+                        );
+                    return undefined;
+                }
+                // An asynchronous function running engine operations
+                // goes on after its first await kept; called without
+                // awaiting it, its caller's operations interleave.
+                const called = programCallee(value);
+                const pending =
+                    called && state.engineFunctions.pending.get(called);
+                if (pending && !awaited)
+                    refuse(
+                        value.node,
+                        "An asynchronous function running engine operations, called without awaiting it, is not reached yet.",
+                    );
+                // A program function running engine operations, called
+                // here in the order the program runs: followed, its
+                // parameters bound to what its arguments reached, when
+                // this is its one call, or when its body runs an
+                // operation that reaches no other way out of run order
+                // (`needsRunOrder`) and each of its calls is one the
+                // program runs in order (`followedCalls`): one walk per
+                // call path. Walked out of run order with its other call
+                // sites otherwise.
+                if (called && state.engineFunctions.running.has(called)) {
+                    const fn = called;
+                    const args = value.arguments.map((argument) => {
+                        if (argument.spread)
+                            refuse(
+                                argument.value.node,
+                                "A spread argument of a function the engine reach follows.",
+                            );
+                        return expression(state, argument.value);
+                    });
+                    // A function literal called where it is written
+                    // (a settled `then` reaction) is called once.
+                    const literal =
+                        value.callee.kind === "value" &&
+                        unview(value.callee.value).kind === "closure";
+                    // One returning an engine object it makes (a mesh
+                    // helper's) is followed too: each call's object is
+                    // one its caller may store on.
+                    const makesObject =
+                        !fn.async &&
+                        !fn.returnType.isUnion() &&
+                        engineHandleKind(fn.returnType) !== undefined;
+                    if (
+                        !literal &&
+                        !calledOnce(state, fn) &&
+                        (state.unorderedFunctions.has(fn) ||
+                            (state.referenced.has(fn) &&
+                                !state.calledDirectly.has(fn)) ||
+                            (!makesObject &&
+                                !needsRunOrder(
+                                    state,
+                                    fn.body,
+                                    parametersOf(fn),
+                                )))
+                    )
+                        return bindAtRunTime(state, fn, args);
+                    state.followedCalls.add(value);
+                    return follow(
+                        state,
+                        fn,
+                        value.arguments.map((argument) => argument.value),
+                        args,
+                        value.node,
+                    );
+                }
+                // What the call evaluates runs here, in run order: its
+                // receiver and its arguments (a load it is handed); a
+                // function it is handed is walked out of order
+                // (`expression`'s default), and its callee runs no
+                // engine operation the reach follows. A program
+                // function's result is what its one `return` reached
+                // at run time (`runtimeReturn`).
+                if (value.callee.kind === "method")
+                    expression(state, value.callee.receiver);
+                else if (
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.receiver
+                )
+                    expression(state, value.callee.receiver);
+                else if (value.callee.kind === "value")
+                    expression(state, value.callee.value);
+                for (const argument of value.arguments)
+                    expression(state, argument.value);
+                return called && runtimeReturn(state, called);
+            }
+            const args = value.arguments.map((argument) =>
+                expression(state, argument.value),
+            );
+            // A material or a mesh made on several paths is one creation
+            // site the run constructs at each: through its runtime
+            // profile, as out of run order, rather than a scene slot per
+            // walk.
+            if (state.severalPaths > 0 && madeAtRunTimeOnPaths(name))
+                return profiledCreationRuns(
+                    state,
+                    constructAt(state, name, value),
+                    value,
+                );
+            const reached = operation(state, name, value, args);
+            // Walked on several paths (`walkIterations`, a function
+            // followed per call), what it made is each path's: a read
+            // out of run order knows none.
+            state.atRunTime.set(
+                value,
+                state.atRunTime.has(value) ? undefined : reached,
+            );
+            return reached;
+        }
+        // `void operand` runs its operand in order (`void main()`).
+        case "unary":
+            if (value.operator !== "void") {
+                reachUnordered(state, value);
+                return undefined;
+            }
+            expression(state, value.operand);
+            return undefined;
+        // A left operand generation settles decides, as the branch of
+        // a conditional does: whether the right one runs, and which
+        // is the value. One the run settles walks out of run order.
+        case "logical": {
+            // A local holding an object the reach knows (a followed
+            // call's parameter bound to its argument's) is never null.
+            const leftRead = unview(value.left);
+            const leftHeld =
+                leftRead.kind === "local" &&
+                !leftRead.local.reassigned &&
+                state.values.has(leftRead.local);
+            const leftOnly =
+                value.operator === "??"
+                    ? leftHeld ||
+                      settledNullish(value.left, state.accessorReads) === false
+                    : settledTest(value.left, state.accessorReads) ===
+                      (value.operator === "||");
+            const rightToo =
+                value.operator === "??"
+                    ? settledNullish(value.left, state.accessorReads) === true
+                    : settledTest(value.left, state.accessorReads) ===
+                      (value.operator === "&&");
+            if (leftOnly) return expression(state, value.left, awaited);
+            if (rightToo) {
+                expression(state, value.left);
+                return expression(state, value.right, awaited);
+            }
+            reachUnordered(state, value);
+            return undefined;
+        }
+        // The branch a test generation settles on this path takes (a
+        // followed call's argument, `withPathValues`): the other does
+        // not run here. A test the run settles walks out of run order.
+        case "conditional": {
+            const taken = settledTest(value.test, state.accessorReads);
+            if (taken === undefined) {
+                reachUnordered(state, value);
+                return runtimeValue(state, value);
+            }
+            return expression(
+                state,
+                taken ? value.then : value.otherwise,
+                awaited,
+            );
+        }
+        // An array literal's elements run in order, once each.
+        case "array":
+            if (value.elements.some((element) => element.spread)) {
+                reachUnordered(state, value);
+                return undefined;
+            }
+            return {
+                kind: "tuple",
+                values: value.elements.map((element) => {
+                    const reached = expression(state, element.value);
+                    taskTexture(state, element.value);
+                    return reached;
+                }),
+            };
+        // So do an object literal's fields, in creation order; a
+        // texture a task publishes is held there as an engine value
+        // (`taskTextures`).
+        case "object":
+            return filledRecord(
+                state,
+                value.fields.map((field, index) => {
+                    const reached = expression(state, field);
+                    taskTexture(state, field);
+                    return [value.layout.fields[index]!.name, reached];
+                }),
+            );
+        // An object literal of data members and spreads of records the
+        // reach knows: their fields in order, a later one setting a
+        // name again; a name a spread may leave unset keeps what came
+        // before it where it is the same, and a spread's open names
+        // leave its own open (`recordEntries`).
+        case "object-members": {
+            if (
+                value.members.some(
+                    (member) =>
+                        member.kind !== "field" && member.kind !== "spread",
+                )
+            ) {
+                reachUnordered(state, value);
+                return undefined;
+            }
+            const members = value.members.flatMap((member) =>
+                member.kind === "field" || member.kind === "spread"
+                    ? [{ member, reached: expression(state, member.value) }]
+                    : [],
+            );
+            const fields = new Map<string, Reached | undefined>();
+            const unset = new Set<string>();
+            let open = false;
+            for (const { member, reached: spread } of members) {
+                if (member.kind === "field") {
+                    const name = value.layout.fields[member.field]?.name;
+                    if (name === undefined) return undefined;
+                    fields.set(name, spread);
+                    unset.delete(name);
+                    continue;
+                }
+                if (spread?.kind !== "record") return undefined;
+                const spreadEntries = state.recordEntries.get(spread.fields);
+                if (spreadEntries?.open) open = true;
+                const spreadUnset = spreadEntries?.unset;
+                for (const [name, reached] of spread.fields) {
+                    const maybe = spreadUnset?.has(name) ?? false;
+                    if (!maybe || !fields.has(name)) {
+                        fields.set(name, reached);
+                        if (maybe) unset.add(name);
+                        else unset.delete(name);
+                    } else if (!sameReached(fields.get(name), reached))
+                        fields.set(name, undefined);
+                }
+            }
+            const record = filledRecord(state, [...fields], open);
+            for (const name of unset)
+                state.recordEntries.get(record.fields)?.unset.add(name);
+            return record;
+        }
+        case "element": {
+            if (particleBufferRead(state, value, state.walk.expression))
+                return undefined;
+            const owner = expression(state, value.object);
+            const index = generationValue(value.index);
+            if (typeof index !== "number") reachUnordered(state, value.index);
+            if (owner?.kind === "particle-systems" && typeof index === "number")
+                return {
+                    kind: "particle-system",
+                    set: owner.set,
+                    system: index,
+                };
+            // One bridge of a live binding: the generated registrar
+            // throws for an index it has no mapping for.
+            if (owner?.kind === "particle-2d-bridges")
+                return Number.isInteger(index) &&
+                    typeof index === "number" &&
+                    index >= 0
+                    ? {
+                          kind: "particle-2d-bridge",
+                          request: owner.request,
+                          bridge: index,
+                      }
+                    : refuse(
+                          value.index.node,
+                          PARTICLE_2D_BRIDGE_REFUSALS.index,
+                      );
+            // An index past the literal's elements reads what the list
+            // grew by after it (a push, a proven fill).
+            return owner?.kind === "tuple" &&
+                typeof index === "number" &&
+                index < owner.values.length
+                ? owner.values[index]
+                : (elementOf(owner) ??
+                      pushedElementOf(state, value.object) ??
+                      walkFilledElementOf(state, value.object));
+        }
+        case "assign": {
+            // Each name's store, its value reached once.
+            const keyed = keyedStore(state, value);
+            if (keyed) {
+                let runs = false;
+                walker((each) => {
+                    const called = programCallee(each);
+                    if (
+                        engineCallName(each) !== undefined ||
+                        (called && state.engineFunctions.running.has(called))
+                    )
+                        runs = true;
+                }).expression(value.value);
+                if (runs)
+                    refuse(
+                        value.node,
+                        "A store by a key of several names whose value runs engine operations is not reached yet.",
+                    );
+                if (value.target.kind === "element")
+                    expression(state, value.target.index);
+                for (const store of keyed) expression(state, store);
+                return undefined;
+            }
+            reachMemberFeature(state, value);
+            assetRootWrite(state, value, true);
+            if (
+                ts.isBinaryExpression(value.node) &&
+                frameGraphTransmissionStore(
+                    {
+                        unwrap: unwrapExpression,
+                        importedName: (node) =>
+                            state.moduleReferences.symbols.importedName(node),
+                    },
+                    value.node,
+                )
+            ) {
+                frameGraphTransmission(state, value);
+                return undefined;
+            }
+            // A live pure-2D bridge's origin lane, spelled at run time.
+            if (particle2DOriginStore(state, value, state.walk.expression)) {
+                expression(state, value.value);
+                return undefined;
+            }
+            // `system.buffer.<column>[<index>] = <value>`: a bake step.
+            const column =
+                value.target.kind === "element"
+                    ? unview(value.target.object)
+                    : undefined;
+            const columnOwner =
+                column?.kind === "property"
+                    ? particleBufferOwner(state, column.object)
+                    : undefined;
+            if (
+                value.target.kind === "element" &&
+                column?.kind === "property" &&
+                columnOwner
+            ) {
+                if (value.operator !== undefined)
+                    return refuse(
+                        value.node,
+                        "A particle column takes a plain assignment.",
+                    );
+                const index = generationValue(value.target.index);
+                const written = generationValue(value.value);
+                const recorded = recordParticleBufferWrite(
+                    state.particleBake,
+                    columnOwner,
+                    { name: column.name, node: column.node },
+                    {
+                        index: typeof index === "number" ? index : undefined,
+                        node: value.target.index.node,
+                    },
+                    typeof written === "number" ? written : undefined,
+                    value.node,
+                );
+                if (recorded !== "baked") {
+                    // A value the run computes, or a column after one:
+                    // the run writes it natively, in run order, by the
+                    // set and system it names (not the system it reads).
+                    expression(state, value.value);
+                    state.runtimeConsumed.add(value.target.object);
+                    state.storeSpellings.set(value, {
+                        kind: STORE_SPELLING_KIND.particleColumn,
+                        set: columnOwner.set,
+                        system: columnOwner.system,
+                        column: column.name,
+                        index: recorded.runtime,
+                    });
+                    return undefined;
+                }
+                state.generated.add(value);
+                return undefined;
+            }
+            // `Math.random = <arrow>`: a frozen bake's seed, which
+            // generation runs before the steps after it; any other
+            // store of it is emission's to refuse.
+            if (
+                state.sceneManifest.reachedNodeParticles.sets.length > 0 &&
+                value.target.kind === "property" &&
+                value.target.name === "random" &&
+                unview(value.target.object).kind === "global" &&
+                ts.isBinaryExpression(value.node) &&
+                ts.isPropertyAccessExpression(value.node.left) &&
+                isDeterministicRandomRead(state.randomContext, value.node.left)
+            ) {
+                // A native set draws at run time: the override is installed there.
+                if (
+                    state.sceneManifest.reachedNodeParticles.sets.some(
+                        (set) => set.native,
+                    )
+                ) {
+                    randomOverride(state, value);
+                    return undefined;
+                }
+                // `Math.random = original`: the generator a local saved
+                // before the seed, which generation restores; the local
+                // holds nothing at run time.
+                const saved = unview(value.value);
+                const original =
+                    saved.kind === "local" && !saved.local.reassigned
+                        ? localInitializer(saved.local)?.node
+                        : undefined;
+                if (
+                    saved.kind === "local" &&
+                    original &&
+                    ts.isPropertyAccessExpression(original) &&
+                    isDeterministicRandomRead(state.randomContext, original)
+                ) {
+                    recordDeterministicRandomRestore(state.randomContext);
+                    state.generationLocals.add(saved.local);
+                    state.generated.add(value);
+                    return undefined;
+                }
+                recordDeterministicRandomArrow(
+                    state.randomContext,
+                    value.node,
+                    state.checker,
+                );
+                state.generated.add(value);
+                return undefined;
+            }
+            if (
+                value.target.kind === "property" &&
+                value.target.name === "plugins" &&
+                engineHandleKind(value.target.object.type) === "material"
+            ) {
+                materialPluginsStore(
+                    state,
+                    value,
+                    expression(state, value.target.object),
+                );
+                return undefined;
+            }
+            const stored = expression(state, value.value);
+            const owner =
+                value.target.kind === "property"
+                    ? expression(state, value.target.object)
+                    : undefined;
+            // A field the constructor run order follows stores on its
+            // instance (`constructorField`).
+            const target = value.target;
+            const storedOn =
+                target.kind === "property" && value.operator === undefined
+                    ? state.thisOwners.get(unview(target.object))
+                    : undefined;
+            if (
+                target.kind === "property" &&
+                storedOn &&
+                state.constructing.at(-1) === storedOn
+            )
+                state.instances.get(storedOn)?.set(target.name, stored);
+            if (value.target.kind !== "local")
+                cameraWrite(
+                    state,
+                    value.target,
+                    value.operator === undefined ? value.value : undefined,
+                    value.node,
+                );
+            // A glTF group's mask, folded at generation.
+            if (
+                value.target.kind === "property" &&
+                value.target.name === "mask" &&
+                stored?.kind === "animation-group-mask"
+            ) {
+                reachFeature(state, ANIMATION_GROUP_MASK_FEATURE, value.node);
+                state.storeSpellings.set(value, stored);
+            }
+            // A rect area light's emission, a processed image (or a
+            // case split's selection of them, `splitCreationCases`).
+            const images = (image: IrExpression): IrExpression[] => {
+                const at = unview(image);
+                return at.kind === "await"
+                    ? images(at.value)
+                    : at.kind === "conditional"
+                      ? [...images(at.then), ...images(at.otherwise)]
+                      : [at];
+            };
+            if (
+                value.target.kind === "property" &&
+                value.target.name === "emissionTexture" &&
+                stored?.kind === "area-light-image" &&
+                images(value.value)
+                    .map((image) => state.unstoredAreaLightImages.delete(image))
+                    .includes(true)
+            )
+                state.storeSpellings.set(value, {
+                    kind: STORE_SPELLING_KIND.areaLightEmission,
+                });
+            if (
+                owner?.kind === "particle-system" &&
+                value.target.kind === "property"
+            ) {
+                // Generation folds it into the bake; the statement goes.
+                particleSystemStore(
+                    state,
+                    owner,
+                    value.target.name,
+                    stored,
+                    value,
+                );
+                if (!state.nativeParticleStores.has(value))
+                    state.generated.add(value);
+            } else if (
+                value.target.kind === "property" &&
+                RECORDED_STORES.includes(value.target.name)
+            )
+                recordedStore(state, value, value.target, owner, stored, true);
+            else if (
+                value.target.kind === "property" &&
+                isNodeInputStore(state, value.target)
+            )
+                nodeInputStore(state, value, true);
+            else if (value.target.kind === "property")
+                store(
+                    state,
+                    owner,
+                    value.target.name,
+                    stored,
+                    value,
+                    value.value,
+                    value.operator === undefined,
+                );
+            else if (value.target.kind === "local" && stored) {
+                state.values.set(value.target.local, stored);
+                // A value only generation holds, in a local written
+                // later: generation's alone, as one declared with it
+                // (`generationAssigns`).
+                if (heldByGeneration(stored)) {
+                    state.generationLocals.add(value.target.local);
+                    state.generationAssigns.add(value);
+                }
+            } else if (
+                value.target.kind === "element" &&
+                value.operator === undefined
+            )
+                recordEntry(state, value.target, stored);
+            return stored;
+        }
+        // A program class's constructor running engine operations, or
+        // a class's whose methods do (their `this` the instance it
+        // makes), at its one `new` in run order: followed as a call
+        // is, its `this` the one instance (`instances`).
+        case "new": {
+            const fn = value.class.construct;
+            const methodsRun = [
+                ...value.class.methods.values(),
+                ...[...value.class.accessors.values()].flatMap((accessor) => [
+                    accessor.get,
+                    accessor.set,
+                ]),
+            ].some(
+                (method) => method && state.engineFunctions.running.has(method),
+            );
+            if (
+                !fn ||
+                !(state.engineFunctions.running.has(fn) || methodsRun) ||
+                !calledOnce(state, fn) ||
+                value.arguments.some((argument) => argument.spread)
+            ) {
+                reachUnordered(state, value);
+                return undefined;
+            }
+            const args = value.arguments.map((argument) =>
+                expression(state, argument.value),
+            );
+            if (state.instances.has(value.class))
+                state.severalInstances.add(value.class);
+            const fields = new Map<string, Reached | undefined>();
+            state.instances.set(value.class, fields);
+            state.followedCalls.add(value);
+            state.constructing.push(value.class);
+            try {
+                follow(
+                    state,
+                    fn,
+                    value.arguments.map((argument) => argument.value),
+                    args,
+                    value.node,
+                );
+            } finally {
+                state.constructing.pop();
+            }
+            return state.severalInstances.has(value.class)
+                ? undefined
+                : { kind: "instance", owner: value.class, fields };
+        }
+        default:
+            reachUnordered(state, value);
+            return undefined;
+    }
+}
+
+/** Whether a loop's body steps a generation bake (`EngineOperation.generation`). */
+function unrollable(loop: IrStatement & { kind: "loop" }): boolean {
+    let steps = false;
+    walker((value) => {
+        const name = engineCallName(value);
+        if (name !== undefined && engineOperation(name)?.generation)
+            steps = true;
+    }).block(loop.body);
+    return steps;
+}
+
+/** Runs `run` as one of several paths (`severalPaths`) when `repeated`. */
+function onPaths<T>(state: ReachState, repeated: boolean, run: () => T): T {
+    if (repeated) state.severalPaths++;
+    try {
+        return run();
+    } finally {
+        if (repeated) state.severalPaths--;
+    }
+}
+
+/**
+ * A factory with a runtime profile (`runtimeProfileConstructionIntrinsics`)
+ * of a material, or of a mesh whose data generation absorbs per walk
+ * (`createMeshFromData`): one creation the run makes on each path.
+ */
+function madeAtRunTimeOnPaths(name: string): boolean {
+    const made = engineOperation(name);
+    return (
+        runtimeProfileConstructionIntrinsics.has(name) &&
+        (made?.result === "material" ||
+            (made?.result === "mesh" &&
+                made.parameters.some(
+                    (parameter) => parameter.kind === "absorbed",
+                )))
+    );
+}
+
+function lengthKept(state: ReachState, local: IrLocal): boolean {
+    if (!state.storeTargets) {
+        state.storeTargets = new Set<object>();
+        for (const fn of state.program.functions)
+            walkFunction(fn, (each) => {
+                if (
+                    each.kind === "assign" ||
+                    each.kind === "update" ||
+                    each.kind === "delete"
+                )
+                    state.storeTargets!.add(each.target);
+            });
+    }
+    const targets = state.storeTargets;
+    let reads = 0;
+    let kept = 0;
+    // The local itself, or one branch of a choice of it.
+    const holds = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "conditional"
+            ? holds(read.then) || holds(read.otherwise)
+            : read.kind === "local" && read.local === local;
+    };
+    for (const fn of state.program.functions)
+        walkFunction(
+            fn,
+            (each) => {
+                if (each.kind === "local" && each.local === local) reads++;
+                if (
+                    (each.kind === "element" ||
+                        (each.kind === "property" && each.name === "length")) &&
+                    !targets.has(each) &&
+                    holds(each.object)
+                )
+                    kept++;
+            },
+            (statement) => {
+                if (statement.kind === "for-of" && holds(statement.iterable))
+                    kept++;
+            },
+        );
+    return reads === kept;
+}
+
+/**
+ * A counted loop's bound: the number generation knows, or the length
+ * of an array literal run order bound unchanged (`boundValue`).
+ */
+function loopLimit(state: ReachState, value: IrExpression): number | undefined {
+    const known = generationValue(value);
+    if (typeof known === "number") return known;
+    const read = unview(value);
+    const list =
+        read.kind === "property" && read.name === "length"
+            ? boundValue(state, read.object)
+            : undefined;
+    if (list?.kind === "tuple") return list.values.length;
+    // An array literal a local never reassigned holds, every read of
+    // which keeps its length (`lengthKept`): its length.
+    const holder =
+        read.kind === "property" && read.name === "length"
+            ? unview(read.object)
+            : undefined;
+    const literal =
+        holder?.kind === "local" &&
+        !holder.local.reassigned &&
+        lengthKept(state, holder.local)
+            ? localInitializer(holder.local)
+            : undefined;
+    const array = literal && unview(literal);
+    return array?.kind === "array" &&
+        !array.elements.some((element) => element.spread)
+        ? array.elements.length
+        : undefined;
+}
+
+/**
+ * A counted loop's shape (`staticIndexLoopShape`) where generation
+ * knows its count: a literal start up by one to a bound generation
+ * knows, the counter written nowhere else.
+ */
+function countedLoop(
+    state: ReachState,
+    loop: IrStatement & { kind: "loop" },
+): CountedLoop | undefined {
+    const test = loop.test && unview(loop.test);
+    const statement_ = loop.test?.node.parent;
+    const shape =
+        !loop.testAfter && statement_ && ts.isForStatement(statement_)
+            ? staticIndexLoopShape(state.moduleReferences.symbols, statement_)
+            : undefined;
+    const counter = test?.kind === "binary" ? unview(test.left) : undefined;
+    const limit =
+        test?.kind === "binary" ? loopLimit(state, test.right) : undefined;
+    const iterations =
+        shape && limit !== undefined
+            ? staticIndexLoopIterations(shape, limit)
+            : undefined;
+    const symbol =
+        shape && state.moduleReferences.symbols.valueSymbol(shape.indexBinding);
+    return shape &&
+        statement_ &&
+        ts.isForStatement(statement_) &&
+        counter?.kind === "local" &&
+        iterations !== undefined &&
+        symbol &&
+        !counterWrite(state.checker, symbol, statement_.statement)
+        ? { counter: counter.local, start: shape.start, iterations }
+        : undefined;
+}
+
+/**
+ * A counted loop walked once per iteration, in run order, its counter
+ * at the iteration's value, within the compilation's budget
+ * (`MAX_STATIC_ITERATIONS`).
+ */
+function walkIterations(
+    state: ReachState,
+    loop: IrStatement & { kind: "loop" },
+    counted: CountedLoop,
+): void {
+    walkPaths(
+        state,
+        loop.test?.node ?? state.sourceFile,
+        loop.body,
+        Array.from({ length: counted.iterations }, (_, index) => ({
+            known: new Map([[counted.counter, counted.start + index]]),
+        })),
+    );
+}
+
+/**
+ * A loop body walked once per iteration, in run order, within the
+ * compilation's budget (`MAX_STATIC_ITERATIONS`): each path with the
+ * locals its iteration holds at the values generation knows (`known`,
+ * `withPathValues`) and the one bound to what the reach knows of its
+ * element (`bound`).
+ */
+function walkPaths(
+    state: ReachState,
+    site: ts.Node,
+    loopBody: IrBlock,
+    paths: readonly {
+        readonly known: ReadonlyMap<IrLocal, GenerationValue>;
+        readonly bound?: readonly [IrLocal, Reached | undefined];
+    }[],
+): void {
+    state.walkedIterations += paths.length;
+    if (state.walkedIterations > MAX_STATIC_ITERATIONS)
+        refuse(
+            site,
+            `The engine reach walks ${MAX_STATIC_ITERATIONS} static loop iterations at most.`,
+        );
+    onPaths(state, paths.length > 1, () => {
+        for (const path of paths) {
+            if (path.bound) {
+                const [local, element] = path.bound;
+                if (element) state.values.set(local, element);
+                else state.values.delete(local);
+            }
+            const walk = () =>
+                withPathValues(path.known, () => {
+                    for (const inner of loopBody.statements)
+                        statement(state, inner);
+                });
+            if (paths.length > 1) inWalk(state, walk);
+            else walk();
+        }
+    });
+}
+
+/**
+ * A counted loop of generation steps, walked once per iteration
+ * (`countedLoop`, `walkIterations`). Every statement of its body is
+ * generation's, so the loop goes with them.
+ */
+function unroll(state: ReachState, loop: IrStatement & { kind: "loop" }): void {
+    const site = loop.test?.node ?? state.sourceFile;
+    const counted = countedLoop(state, loop);
+    if (!counted)
+        return refuse(
+            site,
+            "A loop of generation steps unrolls from a literal start up by one to a bound generation knows, its counter written nowhere else.",
+        );
+    walkIterations(state, loop, counted);
+    if (
+        !loop.body.statements.every(
+            (inner) =>
+                inner.kind === "expression" && state.generated.has(inner.value),
+        )
+    )
+        refuse(
+            site,
+            "A loop mixing generation steps and run-time code is not reached yet.",
+        );
+    state.unrolled.add(loop);
+}
+
+/**
+ * Whether a loop's body runs an engine operation that reaches no other
+ * way out of run order (`needsRunOrder`), no jump leaving an iteration
+ * early: the reach walks it once per iteration, the loop kept, each
+ * spelling the walk prepares the same on every iteration
+ * (`PathSpellings`).
+ */
+function iterable(state: ReachState, body: IrBlock): boolean {
+    return needsRunOrder(state, body) && !leavesEarly(body);
+}
+
+/**
+ * A counted loop (`countedLoop`) the reach walks once per iteration:
+ * one whose body needs run order (`iterable`), or gives a mesh a
+ * material its counter chooses (`choosesMaterialBy`), left by no
+ * jump; whether
+ * it was. Any other loop is walked out of run order.
+ */
+function iterate(
+    state: ReachState,
+    loop: IrStatement & { kind: "loop" },
+): boolean {
+    const counted = countedLoop(state, loop);
+    if (
+        !counted ||
+        !(
+            iterable(state, loop.body) ||
+            (!leavesEarly(loop.body) &&
+                choosesMaterialBy(counted.counter, loop.body))
+        )
+    )
+        return false;
+    walkIterations(state, loop, counted);
+    return true;
+}
+
+/**
+ * A `for...of` left by no jump, walked once per element in run order,
+ * the loop kept (`walkPaths`): one whose body gives a mesh a material
+ * its element chooses (`choosesMaterialBy`), over values generation
+ * knows (`knownElements`, a per-element specialization), the loop's
+ * local at each; one whose body runs an
+ * engine operation that reaches no other way out of run order
+ * (`needsRunOrder`) or chooses a mesh's material over values
+ * generation does not know, its iterable run once, in order, over a tuple the
+ * reach knows unchanged (an array literal a local or a field holds,
+ * `unchangedLocal`, `unchangedField`; what `Promise.all` settles), the
+ * local bound to each element, or over values generation knows, the
+ * local at each (at both where it knows both), its body out of run
+ * order over anything else. Whether it was; any other is walked out of
+ * run order.
+ */
+function iterateEach(
+    state: ReachState,
+    loop: IrStatement & { kind: "for-of" },
+): boolean {
+    if (loop.await || loop.local.reassigned || leavesEarly(loop.body))
+        return false;
+    const elements = knownElements(state, loop);
+    // What generation knows of each element, the loop's local at it.
+    const known = (index: number) =>
+        new Map(
+            elements && elements.length > index
+                ? [[loop.local, elements[index]!] as const]
+                : [],
+        );
+    const chooses = choosesMaterialBy(loop.local, loop.body);
+    if (elements && chooses) {
+        // Each element as the reach knows it too, where it knows the list.
+        const list = expression(state, loop.iterable);
+        const reached =
+            list?.kind === "tuple" && list.values.length === elements.length
+                ? list.values
+                : undefined;
+        walkPaths(
+            state,
+            loop.iterable.node,
+            loop.body,
+            elements.map((_, index) => ({
+                known: known(index),
+                ...(reached
+                    ? { bound: [loop.local, reached[index]] as const }
+                    : {}),
+            })),
+        );
+        return true;
+    }
+    if (!chooses && !needsRunOrder(state, loop.body)) return false;
+    const list = expression(state, loop.iterable);
+    if (list?.kind === "tuple") {
+        walkPaths(
+            state,
+            loop.iterable.node,
+            loop.body,
+            list.values.map((element, index) => ({
+                known:
+                    elements?.length === list.values.length
+                        ? known(index)
+                        : new Map(),
+                bound: [loop.local, element] as const,
+            })),
+        );
+        return true;
+    }
+    if (elements) {
+        walkPaths(
+            state,
+            loop.iterable.node,
+            loop.body,
+            elements.map((_, index) => ({ known: known(index) })),
+        );
+        return true;
+    }
+    inPlace(state, loop.body, () => reachUnordered(state, loop.body));
+    return true;
+}
+
+/**
+ * Whether a loop body stores a mesh's material whose value, or sets a
+ * map (`mappedValueOf`) at a key that, reads the loop's own local (a
+ * `for...of`'s element, a counted loop's counter), or a local the
+ * current path holds at a value, through the initializers of the
+ * locals it reads.
+ */
+function choosesMaterialBy(own: IrLocal, body: IrBlock): boolean {
+    const chosen = (local: IrLocal): boolean =>
+        local === own || holdsPathValue(local);
+    const reads = (value: IrExpression, seen: Set<IrLocal>): boolean => {
+        let found = false;
+        walker((each) => {
+            if (found || each.kind !== "local") return;
+            if (chosen(each.local)) found = true;
+            else if (!seen.has(each.local)) {
+                seen.add(each.local);
+                const initializer = localInitializer(each.local);
+                if (initializer && reads(initializer, seen)) found = true;
+            }
+        }).expression(value);
+        return found;
+    };
+    let chooses = false;
+    walker((value) => {
+        const key = mapCall(value, "set")?.key;
+        if (
+            (value.kind === "assign" &&
+                value.target.kind === "property" &&
+                value.target.name === "material" &&
+                pinnedHandleKind(value.target.object.type) === "mesh" &&
+                reads(value.value, new Set())) ||
+            (key && reads(key, new Set()))
+        )
+            chooses = true;
+    }).block(body);
+    return chooses;
+}
+
+/** The values a `for...of` takes where generation knows them (`knownLoopElements`). */
+function knownElements(
+    state: ReachState,
+    loop: IrStatement & { kind: "for-of" },
+) {
+    return knownLoopElements(loop, storedThrough(state));
+}
+
+/**
+ * The stores a `markMaterialUboDirty` of `material` makes again before
+ * it: the pin keeps each array a store of the material holds, which a
+ * mark re-reads. Each is the store's array read where the mark runs: a
+ * local the mark's function sees that nothing reassigns, or a field of
+ * `this`, in a method of the class whose method stored it, that no
+ * other store replaces.
+ */
+function materialArrayRestores(
+    state: ReachState,
+    mark: IrExpression,
+    material: Reached | undefined,
+): IrExpression[] {
+    const fail = (message: string): never => refuse(mark.node, message);
+    const markArgument = argument(mark, 0);
+    if (material?.kind !== "material" || !markArgument)
+        return fail(
+            "markMaterialUboDirty of a material the engine reach does not know, where a material field holds an array the program may change, is not reached yet.",
+        );
+    const enclosing = (value: IrExpression): IrFunction | undefined =>
+        state.program.functions.find((fn) => {
+            let found = false;
+            walkFunction(fn, (each) => {
+                if (each === value) found = true;
+            });
+            return found;
+        });
+    const markFn = enclosing(mark);
+    const markOwner = markFn?.owner;
+    const restores: IrExpression[] = [];
+    for (const fn of state.program.functions)
+        walkFunction(fn, (store) => {
+            if (
+                engineCallName(store) === "setPbrEmissive" &&
+                unview(argument(store, 1) ?? store).kind !== "array"
+            )
+                fail(
+                    "markMaterialUboDirty where setPbrEmissive's colour is an array the program may change is not reached yet.",
+                );
+            if (
+                store.kind !== "assign" ||
+                store.target.kind !== "property" ||
+                pinnedHandleKind(store.target.object.type) !== "material" ||
+                !state.checker.isArrayLikeType(store.value.type) ||
+                unview(store.value).kind === "array"
+            )
+                return;
+            const target = boundValue(state, store.target.object);
+            if (target?.kind !== "material")
+                fail(
+                    "markMaterialUboDirty where an array the program may change is stored on a material the engine reach does not know is not reached yet.",
+                );
+            if (target?.kind !== "material" || target.value !== material.value)
+                return;
+            const held = unview(store.value);
+            // A local the mark's function sees, which nothing reassigns.
+            if (
+                held.kind === "local" &&
+                !held.local.reassigned &&
+                markFn &&
+                (markFn === fn || markFn.captures.includes(held.local))
+            ) {
+                restores.push({
+                    ...store,
+                    target: {
+                        ...store.target,
+                        object: { ...markArgument },
+                    },
+                    value: { ...held },
+                });
+                return;
+            }
+            const field =
+                held.kind === "property" && unview(held.object).kind === "this"
+                    ? state.checker
+                          .getNonNullableType(held.object.type)
+                          .getProperty(held.name)
+                    : undefined;
+            let stores = 0;
+            for (const each of state.program.functions)
+                walkFunction(each, (other) => {
+                    if (
+                        field &&
+                        (other.kind === "assign" || other.kind === "update") &&
+                        other.target.kind === "property" &&
+                        state.checker
+                            .getNonNullableType(other.target.object.type)
+                            .getProperty(other.target.name) === field &&
+                        // A declared field's first, undefined value.
+                        !(
+                            other.kind === "assign" &&
+                            unview(other.value).kind === "constant" &&
+                            generationValue(other.value) === undefined
+                        )
+                    )
+                        stores += 1;
+                });
+            if (
+                held.kind !== "property" ||
+                !field ||
+                stores !== 1 ||
+                !markOwner ||
+                fn.owner !== markOwner
+            )
+                fail(
+                    "markMaterialUboDirty where a material holds an array other than a local its mark sees or a field of the mark's own `this` its class stores once is not reached yet.",
+                );
+            if (held.kind !== "property") return;
+            restores.push({
+                ...store,
+                target: { ...store.target, object: { ...markArgument } },
+                value: {
+                    ...held,
+                    object: { ...unview(held.object) },
+                },
+            });
+        });
+    return restores;
+}
+
+/**
+ * Erases what generation consumed (`generated`): its statements, the
+ * loops unrolled for it and the locals holding what it made; a call
+ * whose spelling the reach prepared reads such a local as a constant
+ * standing for it, and any other read refuses. The seed a bake ran
+ * leaves no run-time Math.random read behind.
+ */
+export function eraseGenerated(state: ReachState): void {
+    // A pure-2D binding reports its state only through the canvas
+    // dataset (`node-particle-2d-binding`): a local read off one
+    // (`binding.bridges[0]`) is generation's, and a dataset write
+    // reading either erases with the instrumentation around it.
+    const bindingReads = new Set<IrLocal>();
+    for (const fn of state.program.functions)
+        for (const local of fn.locals)
+            if (bound(state, local)?.kind === "particle-2d-binding")
+                bindingReads.add(local);
+    const readsBinding = (value: IrExpression): boolean => {
+        let reads = false;
+        walker((each) => {
+            if (each.kind === "local" && bindingReads.has(each.local))
+                reads = true;
+        }).expression(value);
+        return reads;
+    };
+    for (let grew = bindingReads.size > 0; grew;) {
+        grew = false;
+        for (const fn of state.program.functions)
+            for (const local of fn.locals) {
+                const initializer = localInitializer(local);
+                if (
+                    bindingReads.has(local) ||
+                    local.reassigned ||
+                    !initializer ||
+                    !readsBinding(initializer)
+                )
+                    continue;
+                bindingReads.add(local);
+                state.generationLocals.add(local);
+                grew = true;
+            }
+    }
+    const bindingReport = (value: IrExpression): boolean =>
+        value.kind === "assign" &&
+        value.target.kind === "property" &&
+        libraryName(value.target.object.type) === "DOMStringMap" &&
+        readsBinding(value.value);
+    /**
+     * What stays of a value a local only generation holds is given (its
+     * declaration's initializer, a later write's value): the operation
+     * the run still performs (a native set's build), as a statement.
+     */
+    const performed = (value: IrExpression): IrStatement | null => {
+        const operation = value.kind === "await" ? value.value : value;
+        return operation.kind === "call" &&
+            state.preparedCalls.has(operation) &&
+            !state.generated.has(operation)
+            ? { kind: "expression", value }
+            : null;
+    };
+    const consumed = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "local" && state.generationLocals.has(read.local);
+    };
+    const standIn = (call: IrExpression): IrExpression | undefined => {
+        const prepared =
+            call.kind === "call" ? state.preparedCalls.get(call) : undefined;
+        if (call.kind !== "call" || !prepared) return undefined;
+        if (!call.arguments.some((each) => consumed(each.value)))
+            return undefined;
+        const rebuilt: IrExpression = {
+            ...call,
+            arguments: call.arguments.map((each) =>
+                consumed(each.value)
+                    ? {
+                          ...each,
+                          value: {
+                              node: each.value.node,
+                              type: state.checker.getNumberType(),
+                              kind: "constant",
+                              value: 0,
+                          },
+                      }
+                    : each,
+            ),
+        };
+        state.preparedCalls.set(rebuilt, prepared);
+        return rebuilt;
+    };
+    for (const fn of state.program.functions)
+        rewriteBlocks(fn.body, (each) => {
+            if (each.kind === "expression") {
+                if (
+                    state.generated.has(each.value) ||
+                    bindingReport(each.value)
+                )
+                    return null;
+                // A mark stores the arrays its material holds again
+                // first (`materialArrayRestores`).
+                const restores = state.uboRestores.get(each.value);
+                if (restores && restores.length > 0) {
+                    state.restoredMarks.add(each.value);
+                    return [
+                        ...restores.map((value): IrStatement => ({
+                            kind: "expression",
+                            value,
+                        })),
+                        each,
+                    ];
+                }
+                if (
+                    each.value.kind === "assign" &&
+                    state.generationAssigns.has(each.value)
+                )
+                    return performed(each.value.value);
+                const transmission = state.transmissionStores.get(each.value);
+                return transmission
+                    ? { kind: "expression", value: transmission }
+                    : undefined;
+            }
+            if (each.kind === "loop" && state.unrolled.has(each)) return null;
+            if (each.kind === "if" && state.reachSettledTests.has(each)) {
+                const branch = state.reachSettledTests.get(each)
+                    ? each.then
+                    : each.otherwise;
+                return branch ? { kind: "block", body: branch } : null;
+            }
+            if (each.kind === "declare") {
+                // A local only generation reads, its initializer an
+                // operation the run performs still (a native set's
+                // build): the operation stays, as a statement.
+                if (state.generationLocals.has(each.local))
+                    return each.initializer
+                        ? performed(each.initializer)
+                        : null;
+            }
+            return undefined;
+        });
+    // A prepared call reading a consumed local, wherever it stands (a
+    // statement, an initializer, an assignment's value, a case split's
+    // arm), takes its stand-in.
+    for (const fn of state.program.functions) rewriteFunction(fn, standIn);
+    // A mark other than a statement stores the arrays its material
+    // holds again nowhere.
+    for (const [mark, restores] of state.uboRestores)
+        if (restores.length > 0 && !state.restoredMarks.has(mark))
+            refuse(
+                mark.node,
+                "markMaterialUboDirty other than a statement, where its material holds an array the program may change, is not reached yet.",
+            );
+    // A closure captures an erased local no more.
+    for (const fn of state.program.functions) {
+        const kept = fn.captures.filter(
+            (local) => !state.generationLocals.has(local),
+        );
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    // A consumed option is read at generation only, as is what a
+    // native set's run-time store reads so (`runtimeConsumed`).
+    const inConsumedOptions = new Set<IrExpression>();
+    for (const option of state.consumedOptions)
+        walker((each) => {
+            inConsumedOptions.add(each);
+        }).expression(option);
+    for (const consumedRead of state.runtimeConsumed)
+        walker((each) => {
+            inConsumedOptions.add(each);
+        }).expression(consumedRead);
+    for (const fn of state.program.functions)
+        walkFunction(fn, (value) => {
+            if (consumed(value) && !inConsumedOptions.has(value))
+                refuse(
+                    value.node,
+                    "A value generation consumed is read at run time.",
+                );
+            if (
+                value.kind === "assign" &&
+                value.target.kind === "local" &&
+                state.generationLocals.has(value.target.local) &&
+                !state.generationAssigns.has(value)
+            )
+                refuse(
+                    value.node,
+                    "A local only generation holds is written at run time.",
+                );
+            // An object literal cast to an engine object (a Texture2D of
+            // GPU parts) is no engine object the run could unbox.
+            if (
+                value.kind === "view" &&
+                engineHandleKind(value.type) !== undefined &&
+                (unview(value).kind === "object" ||
+                    unview(value).kind === "object-members") &&
+                !(
+                    engineHandleKind(value.type) === "texture" &&
+                    texture2DParts(objectFields(value) ?? new Map())
+                )
+            )
+                refuse(
+                    value.node,
+                    `An object literal cast to a ${engineHandleKind(value.type)} is not reached yet: the IR does not build an engine object from its parts.`,
+                );
+        });
+    if (
+        !state.sceneManifest.reachedNodeParticles.steps.some(
+            (step) => step.op === "random",
+        )
+    )
+        return;
+    const absorbed = absorbedFunctions(state.program, [
+        ...state.prepared.keys(),
+        ...state.consumedOptions,
+    ]);
+    for (const fn of state.program.functions)
+        if (!absorbed.has(fn))
+            walkFunction(fn, (value) => {
+                if (
+                    value.kind === "call" &&
+                    value.callee.kind === "intrinsic" &&
+                    value.callee.name === "Math.random"
+                )
+                    refuse(
+                        value.node,
+                        "A Math.random read at run time, after a node-particle bake's seed replaced it at generation, is not reached.",
+                    );
+            });
+}
+
+/**
+ * `record[key] = value` in run order, on a record a local never
+ * reassigned holds, at a key generation knows: the record has the key
+ * from there, unless the store is in a `try` with a handler, where a
+ * throw may leave it unset. At any other key, its names are open.
+ */
+function recordEntry(
+    state: ReachState,
+    target: IrPlace & { kind: "element" },
+    stored: Reached | undefined,
+): void {
+    const object = unview(target.object);
+    const owner =
+        object.kind === "local" && !object.local.reassigned
+            ? state.values.get(object.local)
+            : undefined;
+    const entries =
+        owner?.kind === "record"
+            ? state.recordEntries.get(owner.fields)
+            : undefined;
+    if (!entries) return;
+    const key = generationValue(target.index);
+    if (typeof key !== "string") {
+        entries.open = true;
+        return;
+    }
+    if (state.handledTries > 0 && !entries.fields.has(key))
+        entries.unset.add(key);
+    else if (state.handledTries === 0) entries.unset.delete(key);
+    entries.fields.set(
+        key,
+        state.handledTries > 0 &&
+            entries.fields.has(key) &&
+            !sameReached(entries.fields.get(key), stored)
+            ? undefined
+            : stored,
+    );
+}
+
+/**
+ * A local's truthiness the reach settles: one bound to a node-particle
+ * set, its systems or one of them, which a build made, or to a record
+ * an object literal made; one holding a CSG solid on this path, which
+ * only generation writes (`generationLocals`) (`settledTest`).
+ */
+function madeTruthiness(
+    state: ReachState,
+    local: IrLocal,
+): boolean | undefined {
+    const solid = state.values.get(local)?.kind;
+    if (solid === "csg-solid" || solid === "csg2-solid") return true;
+    const reached = local.reassigned ? undefined : state.values.get(local);
+    return reached?.kind === "particle-set" ||
+        reached?.kind === "particle-systems" ||
+        reached?.kind === "particle-system" ||
+        reached?.kind === "record"
+        ? true
+        : undefined;
+}
+
+/** The frozen system a `<system>.buffer` read, or a local holding one, names. */
+function particleBufferOwner(
+    state: ReachState,
+    buffer: IrExpression,
+): { set: number; system: number } | undefined {
+    const reached = boundValue(state, buffer);
+    return reached?.kind === "particle-buffer"
+        ? { set: reached.set, system: reached.system }
+        : undefined;
+}
+
+/**
+ * `if (system.buffer.alive <op> <n>) throw new Error(...)`: the bake's
+ * live-count check (`recordParticleAliveGuard`); the statement runs
+ * nothing at run time.
+ */
+function particleAliveGuard(
+    state: ReachState,
+    each: IrStatement & { kind: "if" },
+): boolean {
+    const test = unview(each.test);
+    const alive = test.kind === "binary" ? unview(test.left) : undefined;
+    const owner =
+        alive?.kind === "property" && alive.name === "alive"
+            ? particleBufferOwner(state, alive.object)
+            : undefined;
+    if (
+        test.kind !== "binary" ||
+        !owner ||
+        !particleAliveGuardApplies(state.particleBake, owner)
+    )
+        return false;
+    if (test.operator !== "===" && test.operator !== "!==")
+        return refuse(each.test.node, PARTICLE_ALIVE_GUARD.operator);
+    const value = generationValue(test.right);
+    if (typeof value !== "number")
+        return refuse(test.right.node, PARTICLE_ALIVE_GUARD.value);
+    const [only, ...rest] = each.then.statements;
+    const thrown = only?.kind === "throw" ? unview(only.value) : undefined;
+    if (
+        rest.length > 0 ||
+        thrown?.kind !== "new-intrinsic" ||
+        thrown.name !== "Error"
+    )
+        return refuse(each.test.node, PARTICLE_ALIVE_GUARD.throws);
+    if (each.otherwise)
+        return refuse(each.test.node, PARTICLE_ALIVE_GUARD.otherwise);
+    recordParticleAliveGuard(state.particleBake, owner, test.operator, value);
+    return true;
+}
+
+/**
+ * The case a `switch` runs from where the current path settles it: its
+ * discriminant and every case test generation knows (`withPathValues`),
+ * and the only jumps in its cases an unlabeled `break` among a case's
+ * own statements; the first case strictly equal, else `default`.
+ * Undefined otherwise.
+ */
+function settledCase(
+    each: IrStatement & { kind: "switch" },
+): number | undefined {
+    const known = generationValue(each.discriminant);
+    if (known === UNKNOWN_AT_GENERATION) return undefined;
+    let jumps = 0;
+    let trailing = 0;
+    for (const { body } of each.cases) {
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "break" || statement.kind === "continue")
+                    jumps++;
+            },
+        ).block(body);
+        trailing += body.statements.filter(
+            (inner) => inner.kind === "break" && !inner.label,
+        ).length;
+    }
+    if (jumps !== trailing) return undefined;
+    let fallback: number | undefined;
+    for (const [index, { test }] of each.cases.entries()) {
+        if (!test) {
+            fallback = index;
+            continue;
+        }
+        const value = generationValue(test);
+        if (value === UNKNOWN_AT_GENERATION) return undefined;
+        if (value === known) return index;
+    }
+    return fallback;
+}
+
+/** A statement in run order; a `return`'s value is what it returns. */
+function statement(
+    state: ReachState,
+    each: IrStatement,
+): { returned: Reached | undefined } | undefined {
+    if (each.kind === "if" && particleAliveGuard(state, each)) {
+        state.reachSettledTests.set(each, false);
+        return undefined;
+    }
+    const taken =
+        each.kind === "if"
+            ? settledTest(each.test, state.accessorReads, (local) =>
+                  madeTruthiness(state, local),
+              )
+            : undefined;
+    // A test only what the reach made settles: the run never takes the
+    // other branch, which emission drops (`eraseGenerated`).
+    if (
+        each.kind === "if" &&
+        taken !== undefined &&
+        settledTest(each.test, state.accessorReads) === undefined
+    )
+        state.reachSettledTests.set(each, taken);
+    if (each.kind === "expression") expression(state, each.value);
+    else if (each.kind === "declare") {
+        const reached = each.initializer && expression(state, each.initializer);
+        if (reached) state.values.set(each.local, reached);
+        if (
+            (each.initializer &&
+                (isDecodedDocument(each.initializer) ||
+                    isDocumentPart(each.initializer))) ||
+            heldByGeneration(reached)
+        )
+            state.generationLocals.add(each.local);
+    } else if (each.kind === "block")
+        // A block runs its statements once, in order.
+        for (const inner of each.body.statements) {
+            const result = statement(state, inner);
+            if (result) return result;
+        }
+    else if (each.kind === "loop" && unrollable(each)) unroll(state, each);
+    else if (each.kind === "return")
+        return { returned: each.value && expression(state, each.value) };
+    // A `try` runs its block in order, then its finalizer, a `return`
+    // of the block included; its handler runs only when something
+    // throws, which run order does not walk: out of run order, where
+    // it stands.
+    else if (each.kind === "try") {
+        let result: { returned: Reached | undefined } | undefined;
+        if (each.handler) state.handledTries++;
+        try {
+            for (const inner of each.body.statements) {
+                result = statement(state, inner);
+                if (result) break;
+            }
+        } finally {
+            if (each.handler) state.handledTries--;
+        }
+        const handler = each.handler;
+        if (handler)
+            inPlace(state, handler, () => reachUnordered(state, handler));
+        for (const inner of each.finalizer?.statements ?? []) {
+            const finished = statement(state, inner);
+            if (finished) return finished;
+        }
+        return result;
+    } else if (each.kind === "switch" && settledCase(each) !== undefined) {
+        // A switch the current path settles: the matched case's
+        // statements and the ones it falls through to run in order, as
+        // a block, to its `break`.
+        for (const block of each.cases
+            .slice(settledCase(each))
+            .map((each) => each.body))
+            for (const inner of block.statements) {
+                if (inner.kind === "break") return undefined;
+                const result = statement(state, inner);
+                if (result) return result;
+            }
+    } else if (each.kind === "if" && taken !== undefined) {
+        // A test the current path settles (a followed call's argument,
+        // a loop's element, `withPathValues`): its branch runs in order,
+        // as a block; the other does not run on this path.
+        const branch = taken ? each.then : each.otherwise;
+        for (const inner of branch?.statements ?? []) {
+            const result = statement(state, inner);
+            if (result) return result;
+        }
+    } else if (each.kind === "if" && state.workerDispatch) {
+        // A worker's message listener dispatching on the message, which
+        // only the run knows: each branch handles the messages it
+        // tests for, in order, one message at a time.
+        for (const branch of [each.then, each.otherwise])
+            for (const inner of branch?.statements ?? []) {
+                const result = statement(state, inner);
+                if (result) break;
+            }
+    } else if (
+        !(each.kind === "loop" && iterate(state, each)) &&
+        !(each.kind === "for-of" && iterateEach(state, each))
+    ) {
+        // A loop run order reaches here runs here, once on this one path.
+        if (each.kind === "for-of" && state.severalPaths === 0)
+            state.definiteLoops.add(each.local);
+        inPlace(state, { statements: [each] }, () =>
+            reachUnordered(state, { statements: [each] }),
+        );
+    }
+    return undefined;
+}
+
+/** A function's body in run order; what its last statement, a `return`, returns. */
+export function body(state: ReachState, fn: IrFunction): Reached | undefined {
+    const statements = fn.body.statements;
+    for (const [index, each] of statements.entries()) {
+        const result = refusalUnit(
+            statementUnit(each),
+            () => statement(state, each),
+            () => undefined,
+        );
+        if (!result) continue;
+        if (index !== statements.length - 1)
+            reachUnordered(state, { statements: statements.slice(index + 1) });
+        return result.returned;
+    }
+    return undefined;
+}
+
+/**
+ * A function called once in run order, walked at its call: each
+ * parameter bound to what its argument reached (`passed`, `args`). A
+ * defaulted one whose argument is absent, or undefined at generation,
+ * binds what its initializer reaches, walked there as JavaScript runs
+ * it; where generation does not know whether the argument is undefined
+ * (no engine object reached, which never is), the initializer runs at
+ * a time it does not know. A rest parameter's list is the run's: its
+ * arguments were reached at the call. A parameter the body never
+ * reassigns, whose argument is a primitive generation knows, has that
+ * value on this path (`withPathValues`).
+ */
+function follow(
+    state: ReachState,
+    fn: IrFunction,
+    passed: readonly IrExpression[],
+    args: readonly (Reached | undefined)[],
+    site: ts.Node,
+): Reached | undefined {
+    if (state.following.has(fn))
+        return refuse(
+            site,
+            "A recursive function running engine operations is not reached yet.",
+        );
+    const onPath = new Map<IrLocal, GenerationValue>();
+    const literals = new Map<IrLocal, IrExpression>();
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const argument = passed[index];
+        let reached = parameter.rest ? undefined : args[index];
+        const known = argument && generationValue(argument);
+        if (parameter.initializer && !reached) {
+            if (known === undefined)
+                reached = expression(state, parameter.initializer);
+            else if (known === UNKNOWN_AT_GENERATION)
+                reachUnordered(state, parameter.initializer);
+        }
+        if (reached) state.values.set(parameter.local, reached);
+        else state.values.delete(parameter.local);
+        // A defaulted parameter whose argument is absent or undefined
+        // holds its initializer on this path; an absent argument's
+        // other parameter is undefined.
+        const initializer =
+            parameter.initializer &&
+            !parameter.local.reassigned &&
+            (argument === undefined || known === undefined)
+                ? parameter.initializer
+                : undefined;
+        const initial = initializer && generationValue(initializer);
+        if (initializer)
+            if (
+                initial !== UNKNOWN_AT_GENERATION &&
+                (initial === null || typeof initial !== "object")
+            )
+                onPath.set(parameter.local, initial);
+            else literals.set(parameter.local, initializer);
+        else if (
+            !parameter.rest &&
+            !parameter.initializer &&
+            !parameter.local.reassigned &&
+            known !== UNKNOWN_AT_GENERATION &&
+            (known === null || typeof known !== "object")
+        )
+            onPath.set(parameter.local, known);
+        // Any other argument is the literal generation reads the
+        // parameter at where no read changes it (`literalOf`).
+        else if (argument && !parameter.rest)
+            literals.set(parameter.local, argument);
+    }
+    state.following.add(fn);
+    state.followed.add(fn);
+    const outer = state.workerDispatch;
+    state.workerDispatch = fn === state.workerListener;
+    try {
+        const repeated = (state.callSites.get(fn)?.length ?? 0) > 1;
+        const walk = () =>
+            withPathValues(onPath, () => body(state, fn), literals);
+        return onPaths(state, repeated, () =>
+            repeated ? inWalk(state, walk) : walk(),
+        );
+    } finally {
+        state.following.delete(fn);
+        state.workerDispatch = outer;
+    }
+}
+
+/**
+ * An operation's callbacks, wherever the operation runs: each the
+ * function its argument is (`callbackFunction`), which the engine calls
+ * later (each frame, at a scene's disposal), walked out of order and
+ * marked for emission.
+ */
+function reachCallbacks(
+    state: ReachState,
+    name: string,
+    call: IrExpression,
+    operation: EngineOperation,
+): void {
+    for (const [index, parameter] of operation.parameters.entries()) {
+        if (
+            parameter.kind === "predicate-bag" ||
+            parameter.kind === "callback-bag" ||
+            (parameter.kind === "bag" && parameter.callbacks)
+        ) {
+            const bag = argument(call, index);
+            // An absent bag passes undefined (a function value's call
+            // of the operation spells each parameter it leaves).
+            if (bag && generationValue(bag) !== undefined)
+                reachBag(state, name, bag, parameter);
+            continue;
+        }
+        if (
+            parameter.kind !== "frame-callback" &&
+            parameter.kind !== "callback" &&
+            parameter.kind !== "event-callback"
+        )
+            continue;
+        const callback = argument(call, index);
+        const fn = callback && callbackFunction(callback);
+        // The detach function an engine operation returns, natively a callback.
+        if (!fn && callback && detachCall(callback)) continue;
+        if (!fn)
+            refuse(
+                callback?.node ?? call.node,
+                `${name}'s callback is reached as a function literal or a local declared with one only.`,
+            );
+        state.callbacks.add(fn);
+        reachUnorderedFunction(state, fn);
+    }
+}
+
+/**
+ * An options bag of callbacks: an object literal of its members, each
+ * walked as `reachCallbacks` walks one. A predicate's (`predicate-bag`)
+ * declares no parameter, or the pointer event one of its `eventMembers`
+ * is called with, which it only reads (`eventParameterUse`); another's
+ * (`callback-bag`) at most the one its member's `argument` spells. An
+ * options bag's (`bag`) are its `callbacks` members, its others
+ * spelled as they are.
+ */
+function reachBag(
+    state: ReachState,
+    name: string,
+    bag: IrExpression,
+    parameter: EngineArgument & {
+        kind: "predicate-bag" | "callback-bag" | "bag";
+    },
+): void {
+    const fields =
+        objectFields(bag) ??
+        refuse(
+            bag.node,
+            `${name}'s options are reached as an object literal only.`,
+        );
+    for (const [member, value] of fields) {
+        const members =
+            parameter.kind === "callback-bag"
+                ? parameter.members
+                : parameter.kind === "bag"
+                  ? (parameter.callbacks ?? [])
+                  : undefined;
+        const callback = members?.find((each) => each.name === member);
+        if (parameter.kind === "bag") {
+            if (!callback) continue;
+        } else if (
+            parameter.kind === "predicate-bag"
+                ? !parameter.members.includes(member)
+                : !callback
+        )
+            refuse(value.node, parameter.refusal);
+        const fn =
+            callbackFunction(value) ??
+            refuse(
+                value.node,
+                `${name}'s ${member} is reached as a function literal or a local declared with one only.`,
+            );
+        if (parameter.kind !== "predicate-bag") {
+            if (fn.parameters.length > (callback?.argument ? 1 : 0))
+                refuse(
+                    value.node,
+                    `${name}'s ${member} declares more parameters than the runtime passes it.`,
+                );
+            state.callbacks.add(fn);
+            reachUnorderedFunction(state, fn);
+            continue;
+        }
+        const reads =
+            fn.parameters.length === 1 &&
+            parameter.eventMembers.includes(member)
+                ? eventParameterUse(fn, state.program)
+                : undefined;
+        if (fn.parameters.length > 0 && (!reads || reads.methods.length > 0))
+            refuse(value.node, eventReaderRefusal(`${name}'s ${member}`));
+        state.callbacks.add(fn);
+        reachUnorderedFunction(state, fn);
+    }
+}
+
+/**
+ * A call out of run order of a program function: its arguments bind
+ * its parameters (`reachUnorderedFunction`), and what it returns is
+ * what its one `return` reached at run time (`runtimeValue`), the same
+ * construction profile whichever call returns it.
+ */
+function bindAtRunTime(
+    state: ReachState,
+    fn: IrFunction,
+    args: readonly (Reached | undefined)[],
+): Reached | undefined {
+    const sites = state.bindings.get(fn) ?? [];
+    sites.push([...args]);
+    state.bindings.set(fn, sites);
+    return runtimeReturn(state, fn);
+}
+
+/**
+ * The engine objects a value may be at run time: what the run holds
+ * (`runtimeValue`: a method's return the walk does not follow), else
+ * each arm of a conditional, each value a program function running no
+ * engine operation returns, each a local's initializer may be, each
+ * value pushed on the array an element is read of, or a parameter's
+ * (`passedValues`).
+ */
+function valueChoices(
+    state: ReachState,
+    value: IrExpression,
+    seen = new Set<IrFunction | IrLocal>(),
+): (Reached | undefined)[] {
+    const known = runtimeValue(state, value);
+    if (known) return [known];
+    const read = unview(value);
+    if (read.kind === "conditional")
+        return [
+            ...valueChoices(state, read.then, seen),
+            ...valueChoices(state, read.otherwise, seen),
+        ];
+    if (
+        read.kind === "local" &&
+        !read.local.reassigned &&
+        !seen.has(read.local)
+    ) {
+        const initializer = localInitializer(read.local);
+        if (initializer) {
+            seen.add(read.local);
+            return valueChoices(state, initializer, seen);
+        }
+        // A local taking each element of a list a `map` of a function
+        // literal made, every read of the list reading it: each value
+        // the function returns.
+        const list = iteratedList(read.local);
+        const held = list && unview(list);
+        const listLocal =
+            held?.kind === "local" && !held.local.reassigned
+                ? held.local
+                : undefined;
+        const made = listLocal && localInitializer(listLocal);
+        const mapped = made && unview(made);
+        const [callback] =
+            mapped?.kind === "call" &&
+            mapped.callee.kind === "intrinsic" &&
+            mapped.callee.name === "Array.prototype.map"
+                ? mapped.arguments
+                : [];
+        const mapper =
+            callback && !callback.spread ? unview(callback.value) : undefined;
+        if (
+            mapper?.kind === "closure" &&
+            listLocal &&
+            listReadsOnly(
+                state,
+                listLocal,
+                (each) => {
+                    const receiver =
+                        each.kind === "call" &&
+                        each.callee.kind === "intrinsic" &&
+                        LIST_READS.has(each.callee.name) &&
+                        each.callee.receiver
+                            ? unview(each.callee.receiver)
+                            : undefined;
+                    return (
+                        receiver?.kind === "local" &&
+                        receiver.local === listLocal
+                    );
+                },
+                new Set(),
+            )
+        ) {
+            seen.add(read.local);
+            return returnedValues(mapper.function).flatMap((each) =>
+                valueChoices(state, each, seen),
+            );
+        }
+    }
+    // An element of a list only pushes grow: what each push pushed,
+    // on every walk that reached it.
+    const list = read.kind === "element" ? unview(read.object) : undefined;
+    const sites =
+        list?.kind === "local" ? pushSites(state, list.local) : undefined;
+    if (sites && sites.length > 0)
+        return sites.flatMap(
+            (site) => state.pushedValues.get(site) ?? [undefined],
+        );
+    const called = programCallee(read);
+    if (
+        called &&
+        !called.async &&
+        !called.generator &&
+        !seen.has(called) &&
+        !state.engineFunctions.running.has(called)
+    ) {
+        seen.add(called);
+        return returnedValues(called).flatMap((each) =>
+            valueChoices(state, each, seen),
+        );
+    }
+    return passedValues(state, value);
+}
+
+/**
+ * A mesh the run chooses among scene meshes (`valueChoices`), each one
+ * the reach knows; undefined otherwise.
+ */
+function chosenMesh(
+    state: ReachState,
+    value: IrExpression,
+): Reached | undefined {
+    const meshes = valueChoices(state, value).map((each) =>
+        each?.kind === "mesh" ? each.sceneMeshIndex : undefined,
+    );
+    return meshes.length > 0 &&
+        meshes.every((each): each is number => each !== undefined)
+        ? { kind: "runtime-mesh", meshes: [...new Set(meshes)] }
+        : undefined;
+}
+
+/** What a program function's one `return` reached at run time (`runtimeValue`). */
+function runtimeReturn(state: ReachState, fn: IrFunction): Reached | undefined {
+    if (state.returning.has(fn)) return undefined;
+    const returned = soleReturn(fn);
+    if (!returned) return undefined;
+    state.returning.add(fn);
+    try {
+        return runtimeValue(state, returned);
+    } finally {
+        state.returning.delete(fn);
+    }
+}
+
+/**
+ * What every call site passes a parameter, joined: the one value they
+ * all pass, or a texture of the one storage they all pass one of, its
+ * own source no longer known; undefined otherwise.
+ */
+function joinedArgument(
+    passed: readonly (Reached | undefined)[],
+): Reached | undefined {
+    const [first] = passed;
+    if (!first) return undefined;
+    if (passed.every((each) => each === first)) return first;
+    if (
+        first.kind === "engine" &&
+        passed.every(
+            (each) =>
+                each?.kind === "engine" &&
+                (each.samples ?? 4) === (first.samples ?? 4),
+        )
+    )
+        return { kind: "engine", samples: first.samples ?? 4 };
+    return first.kind === "texture" &&
+        passed.every(
+            (each) =>
+                each?.kind === "texture" && each.storage === first.storage,
+        )
+        ? { kind: "texture", storage: first.storage }
+        : undefined;
+}
+
+/**
+ * A function walked out of run order, once: each parameter but a rest
+ * one bound to what every call site passes it, joined
+ * (`joinedArgument`); its initializers run at a time generation does
+ * not know.
+ */
+function reachUnorderedFunction(state: ReachState, fn: IrFunction): void {
+    if (state.unordered.has(fn)) return;
+    state.unordered.add(fn);
+    state.walkedFunctions.push(fn);
+    try {
+        const sites = state.bindings.get(fn) ?? [];
+        for (const [index, parameter] of fn.parameters.entries()) {
+            const joined = parameter.rest
+                ? undefined
+                : joinedArgument(sites.map((site) => site[index]));
+            if (joined) state.values.set(parameter.local, joined);
+            else state.values.delete(parameter.local);
+            if (parameter.initializer)
+                reachUnordered(state, parameter.initializer);
+        }
+        reachUnordered(state, fn.body);
+    } finally {
+        state.walkedFunctions.pop();
+    }
+}
+
+/** The one instance a `this` is, its class's (`instances`). */
+function thisInstance(
+    state: ReachState,
+    read: IrExpression,
+): Reached | undefined {
+    const owner = state.thisOwners.get(read);
+    const fields = owner && state.instances.get(owner);
+    return owner && fields && !state.severalInstances.has(owner)
+        ? { kind: "instance", owner, fields }
+        : undefined;
+}
+
+/**
+ * What run order bound a value to, read without reaching anything: a
+ * local's bound value, else its initializer's, else, for a `for...of`
+ * binding, an element of its iterable's (`elementOf`); a member of those.
+ */
+function boundValue(
+    state: ReachState,
+    value: IrExpression,
+): Reached | undefined {
+    const read = unview(value);
+    if (read.kind === "property")
+        return member(state, boundValue(state, read.object), read.name);
+    if (read.kind === "element")
+        return elementOf(boundValue(state, read.object));
+    if (read.kind === "this") return thisInstance(state, read);
+    if (read.kind !== "local") return undefined;
+    if (state.values.has(read.local) || read.local.reassigned)
+        return bound(state, read.local);
+    const initializer = localInitializer(read.local);
+    if (initializer) return boundValue(state, initializer);
+    const iterated = loopIterable(read.local);
+    return iterated && elementOf(boundValue(state, iterated));
+}
+
+/** Whether a value is a native set (`withNodeParticleEmitterProvider`). */
+function nativeParticleSet(
+    state: ReachState,
+    value: IrExpression | undefined,
+): boolean {
+    const set = value && boundValue(state, value);
+    return (
+        set?.kind === "particle-set" &&
+        state.sceneManifest.reachedNodeParticles.sets[set.set]?.native === true
+    );
+}
+
+/** Whether a call runs where an `if` the reach walks in place stands, in no loop: at most once. */
+function runsOnceInPlace(state: ReachState, call: IrExpression): boolean {
+    const holds = (block: IrBlock): boolean => {
+        let found = false;
+        walker((value) => {
+            if (value === call) found = true;
+        }).block(block);
+        return found;
+    };
+    let looped = false;
+    for (const fn of state.program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    (statement.kind === "loop" ||
+                        statement.kind === "for-of" ||
+                        statement.kind === "for-in") &&
+                    holds({ statements: [statement] })
+                )
+                    looped = true;
+            },
+        );
+    return (
+        !looped &&
+        state.inPlaceBlocks.some(
+            (block) =>
+                block.statements.length === 1 &&
+                block.statements[0]!.kind === "if" &&
+                holds(block),
+        )
+    );
+}
+
+/** Whether a value is a system of a native set (`withNodeParticleEmitterProvider`). */
+function nativeParticleSystem(
+    state: ReachState,
+    value: IrExpression | undefined,
+): boolean {
+    const system = value && boundValue(state, value);
+    return (
+        system?.kind === "particle-system" &&
+        state.sceneManifest.reachedNodeParticles.sets[system.set]?.native ===
+            true
+    );
+}
+
+/**
+ * How an engine operation reaches out of run order: `whole`, as in run
+ * order, where it records nothing per call (`recordsNothingPerCall`, a
+ * mesh's `addToScene`) or the same at every call (a caster list the
+ * run builds); `profile` where a factory with a runtime
+ * profile constructs (`constructAtRunTime`); undefined where it does
+ * not reach there.
+ */
+function outOfOrderReach(
+    state: ReachState,
+    name: string,
+    call: IrExpression,
+    operation: EngineOperation,
+): "whole" | "site" | "profile" | undefined {
+    // A mesh added to a scene or removed from it records nothing, nor
+    // does an entity of a glTF container whose entities are its root
+    // alone (`gltfEntitiesSoleRoot`), or such a container, each one a
+    // run-time choice may be (`containerOwners`), nor a node added or
+    // removed (a scene node handle, a clone's, holds no light); a light joins or leaves the
+    // scene's lights, which run order counts. A caster list the run
+    // builds (a list, or a literal spreading one) makes its generator's
+    // casters dynamic, at every call alike (`recordShadowTaskCasters`).
+    const added = argument(call, 1);
+    const runBuiltList = (list: IrExpression): boolean => {
+        const read = unview(list);
+        return (
+            read.kind !== "array" ||
+            read.elements.some((element) => element.spread)
+        );
+    };
+    const entity = added && boundValue(state, added);
+    // A mesh or a scene node handle, or a union of them (a scene node
+    // handle, a clone's, holds no light).
+    const addedKinds = added
+        ? unionMembers(state.checker.getNonNullableType(added.type)).map(
+              pinnedHandleKind,
+          )
+        : [];
+    const addedNode =
+        addedKinds.length > 0 && addedKinds.every(isSceneNodeHandle);
+    const soleRoot = (asset: CompileAsset | undefined): boolean =>
+        asset?.kind === "gltf" &&
+        gltfEntitiesSoleRoot(state.gltf, call.node, asset) === true;
+    // A container, or a choice of one and the pin's container literal.
+    const soleRootContainers = (value: IrExpression): boolean => {
+        const kinds = unionMembers(value.type).map(engineHandleKind);
+        if (
+            !kinds.includes("asset") ||
+            !kinds.every((kind) => kind === "asset" || kind === undefined)
+        )
+            return false;
+        const owners = containerOwners(state, value, state.walk.boundValue);
+        return (
+            owners.length > 0 && owners.every((each) => soleRoot(each.asset))
+        );
+    };
+    // A lightmap a `scene.meshes` walk's every visit stamps records the
+    // walk's selection, the same at every call (`foldedLightmapMeshWalk`).
+    const walk =
+        name === "setPbrLightmap" ? enclosingWalk(call.node) : undefined;
+    // A scene the reach knows, registered at a time the run decides:
+    // its topology, the same at every call; whether run order
+    // registered a scene stays run order's (`registered`).
+    const scene =
+        name === "registerScene"
+            ? sceneValue(boundValue(state, argument(call, 0) ?? call))
+            : undefined;
+    const first = argument(call, 0);
+    const sceneTypedArgument =
+        first !== undefined &&
+        engineHandleKind(state.checker.getNonNullableType(first.type)) ===
+            "scene";
+    // A sprite renderer retaining no clear colour records nothing a
+    // call of its own adds (`recordPureSpriteVertex`).
+    const options = argument(call, 1);
+    if (
+        scene !== undefined ||
+        (name === "createSpriteRenderer" &&
+            options !== undefined &&
+            objectField(options, "clearValue") === undefined) ||
+        recordsNothingPerCall(operation) ||
+        // A texture load the run selects among packaged files records
+        // the same candidates at every call (`selectedUrls`).
+        (name === "loadTexture2D" &&
+            selectedUrls(state, argument(call, 1)) !== undefined) ||
+        // An environment load prepares its URL's and options' load,
+        // which generation knows, the same at every call.
+        name === "loadHdrEnvironment" ||
+        name === "loadDdsEnvironment" ||
+        // A mesh a task draws with its own material records nothing:
+        // only a material override does (`addMeshToTask`).
+        (name === "addMeshToTask" && argument(call, 2) === undefined) ||
+        // A native set's system runs at run time, recording nothing.
+        (NATIVE_PARTICLE_STEPS.includes(name) &&
+            nativeParticleSystem(state, argument(call, 0))) ||
+        // A native set's registration where an `if` the reach walks
+        // in place stands, outside any loop: it runs at most once, its
+        // request one of the `if`'s alternatives.
+        (name === "registerNodeParticleSet" &&
+            nativeParticleSet(state, argument(call, 1)) &&
+            runsOnceInPlace(state, call)) ||
+        (walk !== undefined &&
+            iteratesSceneMeshes(walk, (identifier) =>
+                holdsScene(state, identifier),
+            )) ||
+        (name === "setShadowTaskCasterMeshes" &&
+            added !== undefined &&
+            runBuiltList(added)) ||
+        ((name === "addToScene" || name === "removeFromScene") &&
+            added !== undefined &&
+            (addedNode ||
+                (entity?.kind === "asset-entity" && soleRoot(entity.asset)) ||
+                soleRootContainers(added)))
+    )
+        return "whole";
+    // A scene, a camera, a light, a shadow generator or a utility layer
+    // a function out of run order makes (a game mode's), reached once
+    // at its site; a
+    // light it adds joins the scene's dynamic lights. Run order, where
+    // it walks the site, records each one's identity.
+    if (
+        SITE_CONSTRUCTIONS.has(name) ||
+        operation.lightKind !== undefined ||
+        // A scene such a function registers, whichever the run gives
+        // it: its topology where the reach knows the scene, else none
+        // (`registerSceneTopology`); a generation step on it (a
+        // material plugin opt-in) composes as in run order.
+        ((name === "registerScene" ||
+            name === "registerSceneWithShadowSupport" ||
+            name === "enableMaterialPlugins") &&
+            sceneTypedArgument) ||
+        (name === "addToScene" &&
+            (entity?.kind === "light" ||
+                (entity === undefined &&
+                    addedKinds.length > 0 &&
+                    addedKinds.every((kind) => kind === "light"))))
+    )
+        return "site";
+    return runtimeProfileConstructionIntrinsics.has(name)
+        ? "profile"
+        : undefined;
+}
+
+/**
+ * Whether a block runs, itself or through the program functions it
+ * calls, an engine operation that does not reach out of run order
+ * (`outOfOrderReach`): walked there, it would refuse. So does a
+ * mesh's material store of a value reading one of the `parameters` of
+ * the function the block is the body of (the parameter itself, or a
+ * creation a case split selects by it, `splitCreationCases`): a
+ * material each call names, which only the walk of that call knows
+ * (the call inlined). So does an engine call passing
+ * such a parameter where its reach reads the value generation knows (a
+ * `color3` parameter `known`, `setPbrUnlit`'s tint).
+ */
+function needsRunOrder(
+    state: ReachState,
+    block: IrBlock,
+    parameters: ReadonlySet<IrLocal> = new Set(),
+    seen = new Set<IrFunction>(),
+): boolean {
+    let needs = false;
+    walker((value) => {
+        if (
+            value.kind === "assign" &&
+            value.operator === undefined &&
+            value.target.kind === "property" &&
+            value.target.name === "material" &&
+            pinnedHandleKind(value.target.object.type) === "mesh"
+        )
+            if (readsAny(value.value, parameters)) needs = true;
+        if (runOrderOnly(state, value)) needs = true;
+        const name = engineCallName(value);
+        // A thin-instance pool is attached in run order only.
+        if (name === "setThinInstances") needs = true;
+        const reached = name !== undefined && engineOperation(name);
+        // A thin-instance operation takes a mesh the reach knows: one a
+        // parameter passes, only the walk of each call knows.
+        const pooled =
+            name !== undefined && THIN_INSTANCE_OPERATIONS.has(name)
+                ? argument(value, 0)
+                : undefined;
+        if (pooled && readsAny(pooled, parameters)) needs = true;
+        // An argument whose generation value the reach reads, passed a
+        // parameter: what each call passes, which only its walk knows.
+        if (reached && value.kind === "call")
+            reached.parameters.forEach((parameter, index) => {
+                const passed = value.arguments[index]?.value;
+                if (
+                    parameter.kind === "color3" &&
+                    parameter.known &&
+                    passed &&
+                    readsAny(passed, parameters)
+                )
+                    needs = true;
+            });
+        if (joinedStore(value)) needs = true;
+        // One creation per call site, selected by the site's index
+        // (`splitCallSites`): which one each call makes.
+        if (
+            value.kind === "conditional" &&
+            selectsPerCallSite(value) &&
+            readsAny(value.test, parameters)
+        )
+            needs = true;
+        const fn = name === undefined ? programCallee(value) : undefined;
+        if (fn && state.engineFunctions.running.has(fn) && !seen.has(fn)) {
+            seen.add(fn);
+            if (needsRunOrder(state, fn.body, parametersOf(fn), seen))
+                needs = true;
+        }
+    }).block(block);
+    return needs;
+}
+
+/**
+ * Whether a value is an engine operation to walk in run order
+ * (`outOfOrderReach`): out of it, one refuses, and one reached once at
+ * its site loses what run order records of each call.
+ */
+function runOrderOnly(state: ReachState, value: IrExpression): boolean {
+    const name = engineCallName(value);
+    const reached = name === undefined ? undefined : engineOperation(name);
+    if (name === undefined || reached === undefined) return false;
+    const how = outOfOrderReach(state, name, value, reached);
+    return how === undefined || how === "site";
+}
+
+/** Whether an expression reads one of `locals`. */
+function readsAny(
+    expression: IrExpression,
+    locals: ReadonlySet<IrLocal>,
+): boolean {
+    let reads = false;
+    walker((read) => {
+        if (read.kind === "local" && locals.has(read.local)) reads = true;
+    }).expression(expression);
+    return reads;
+}
+
+/** The locals a function's parameters bind. */
+function parametersOf(fn: IrFunction): ReadonlySet<IrLocal> {
+    return new Set(fn.parameters.map((parameter) => parameter.local));
+}
+
+/**
+ * An engine operation out of run order (`outOfOrderReach`): one that
+ * records nothing per call as in run order; a construction by a
+ * factory with a runtime profile through the run-time consequences
+ * (`constructAtRunTime`), a mesh drawing through
+ * its profile (`runtimeMeshes`); any other refuses.
+ */
+function constructAt(
+    state: ReachState,
+    name: string,
+    call: IrExpression,
+): Reached | undefined {
+    if (state.atRunTime.has(call)) return state.atRunTime.get(call);
+    state.atRunTime.set(call, undefined);
+    const reached = engineOperation(name);
+    if (!reached) return refuseUnknownOperation(name, call);
+    // Once for every path: no path's values (`withoutPathValues`).
+    const reach = () =>
+        withoutPathValues(() =>
+            operation(
+                state,
+                name,
+                call,
+                call.kind === "call"
+                    ? call.arguments.map((argument) =>
+                          runtimeValue(state, argument.value),
+                      )
+                    : [],
+                true,
+            ),
+        );
+    const how = outOfOrderReach(state, name, call, reached);
+    let value: Reached | undefined;
+    if (how === "whole" || how === "site") value = reach();
+    else if (how === "profile") {
+        value = constructAtRunTime(state.sceneManifest, reach, (made) =>
+            made?.kind === "mesh" ? made.sceneMeshIndex : undefined,
+        );
+        if (value?.kind === "mesh")
+            state.runtimeMeshes.set(call, value.sceneMeshIndex);
+        if (
+            value?.kind === "material" &&
+            value.value.scenePbrMaterialIndex !== undefined
+        )
+            state.profiledPbrMaterials.set(
+                value.value.scenePbrMaterialIndex,
+                new Set(),
+            );
+    } else
+        refuse(
+            call.node,
+            "An engine operation that records per call, where the engine reach does not walk it once in run order, is not reached yet: only a factory with a runtime profile constructs there.",
+        );
+    state.atRunTime.set(call, value);
+    return value;
+}
+
+/**
+ * The method a call on a class instance runs (`cache.get(key)`): the
+ * class its receiver's type declares, its sole method of the name
+ * (`soleClassMethod`); undefined otherwise.
+ */
+function classMethodCallee(
+    state: ReachState,
+    call: IrExpression,
+): IrFunction | undefined {
+    if (
+        call.kind !== "call" ||
+        call.callee.kind !== "method" ||
+        call.callee.optional
+    )
+        return undefined;
+    const symbol = state.checker
+        .getNonNullableType(call.callee.receiver.type)
+        .getSymbol();
+    const owner = state.program.classes.find((each) =>
+        symbol?.declarations?.includes(each.declaration),
+    );
+    return owner
+        ? soleClassMethod(owner, call.callee.name, state.program.classes)
+        : undefined;
+}
+
+/**
+ * What a reassigned local holds at run time where no one write reaches
+ * a read (`assignedValueRead`): what all its writes -- its declaration's
+ * initializer and its plain assignments -- hold, joined (`joinedWrites`).
+ * A write reading the local itself adds nothing, and the `get` of a
+ * class field's set-only Map (`fieldMapSets`) holds what its sets store.
+ * Undefined where a write is not plain or one is unknown.
+ */
+function writtenValue(state: ReachState, local: IrLocal): Reached | undefined {
+    if (local.captured || state.joiningLocals.has(local)) return undefined;
+    const writes: IrExpression[] = [];
+    let plain = true;
+    walkFunction(
+        local.function,
+        (each) => {
+            if (
+                (each.kind === "assign" || each.kind === "update") &&
+                each.target.kind === "local" &&
+                each.target.local === local
+            ) {
+                if (each.kind === "assign" && each.operator === undefined)
+                    writes.push(each.value);
+                else plain = false;
+            }
+        },
+        (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.local === local &&
+                statement.initializer
+            )
+                writes.push(statement.initializer);
+        },
+    );
+    if (!plain || writes.length === 0) return undefined;
+    state.joiningLocals.add(local);
+    try {
+        return joinedWrites(
+            writes.map((each) => writeValue(state, each, local)),
+        );
+    } finally {
+        state.joiningLocals.delete(local);
+    }
+}
+
+/** What a write of `local` holds (`writtenValue`), or `SELF_WRITE` where it reads the local itself. */
+function writeValue(
+    state: ReachState,
+    written: IrExpression,
+    local: IrLocal,
+): Reached | undefined | typeof SELF_WRITE {
+    const read = unview(written);
+    if (read.kind === "local" && read.local === local) return SELF_WRITE;
+    const get = mapMethodCall(read, "get");
+    const owner =
+        get?.receiver.kind === "property"
+            ? classFieldOwner(state, get.receiver.object)
+            : undefined;
+    if (get?.receiver.kind === "property" && owner) {
+        const sets = fieldMapSets(state, owner, get.receiver.name);
+        if (!sets) return undefined;
+        const stored = sets.map((set) => {
+            const value = mapMethodCall(set, "set")?.value;
+            return value ? writeValue(state, value, local) : undefined;
+        });
+        // A map storing only the local itself holds what the local does.
+        return stored.every((each) => each === SELF_WRITE)
+            ? SELF_WRITE
+            : joinedWrites(stored);
+    }
+    // A write running an engine operation only run order reaches
+    // (`runOrderOnly`) holds nothing known out of it.
+    let runOrder = false;
+    walker((value) => {
+        if (runOrderOnly(state, value)) runOrder = true;
+    }).expression(written);
+    return runOrder ? undefined : runtimeValue(state, written);
+}
+
+/**
+ * Writes' values joined: the one value they all hold, or the material
+ * a run-time selection between two gives (`selectedMaterial`); writes
+ * reading the local itself aside. Undefined where one is unknown.
+ */
+function joinedWrites(
+    values: readonly (Reached | undefined | typeof SELF_WRITE)[],
+): Reached | undefined {
+    const known = values.filter(
+        (each): each is Reached | undefined => each !== SELF_WRITE,
+    );
+    let joined: Reached | undefined = known[0];
+    for (const each of known.slice(1))
+        joined = joined === each ? joined : selectedMaterial(joined, each);
+    return known.every((each) => each !== undefined) ? joined : undefined;
+}
+
+/**
+ * An element of the list a local never reassigned holds from a
+ * `list.map(callback)`: what the callback's one returned value holds
+ * at run time.
+ */
+function mappedElementOf(
+    state: ReachState,
+    list: IrExpression,
+): Reached | undefined {
+    const holder = unview(list);
+    const initializer =
+        holder.kind === "local" && !holder.local.reassigned
+            ? localInitializer(holder.local)
+            : undefined;
+    const mapped = initializer && unview(initializer);
+    const [callback] =
+        mapped?.kind === "call" &&
+        mapped.callee.kind === "intrinsic" &&
+        mapped.callee.name === "Array.prototype.map"
+            ? mapped.arguments
+            : [];
+    const fn =
+        callback && !callback.spread
+            ? callbackFunction(callback.value, state.program)
+            : undefined;
+    const last =
+        fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
+    return last && runtimeValue(state, last.returned);
+}
+
+/**
+ * What the reach knows of a value out of run order: what run order
+ * bound to a local never reassigned, else what the engine operation it
+ * was declared with reached (`constructAt`), or what a program
+ * function running engine operations returns (`runtimeReturn`).
+ */
+function runtimeValue(
+    state: ReachState,
+    value: IrExpression | undefined,
+): Reached | undefined {
+    const read = value && unview(value);
+    if (!read) return undefined;
+    if (read.kind === "await") return runtimeValue(state, read.value);
+    // A method's \`this\`: its class's one instance run order built.
+    if (read.kind === "this") return thisInstance(state, read);
+    if (read.kind === "local") {
+        if (read.local.reassigned) {
+            const assigned = assignedValueRead(read);
+            return assigned
+                ? runtimeValue(state, assigned)
+                : writtenValue(state, read.local);
+        }
+        const iterable = loopIterable(read.local);
+        return iterable
+            ? (wholeWalkElement(state, read.local, iterable) ??
+                  elementOf(runtimeValue(state, iterable)) ??
+                  pushedElementOf(state, iterable) ??
+                  walkFilledElementOf(state, iterable))
+            : (bound(state, read.local) ??
+                  runtimeValue(state, localInitializer(read.local)));
+    }
+    if (read.kind === "property") {
+        const field = member(
+            state,
+            runtimeValue(state, read.object),
+            read.name,
+        );
+        if (field) return field;
+        // A field of an object literal the object holds, or a program
+        // function returns last (`const { sun } = createWorldLights()`),
+        // as its return holds it.
+        const returned = heldValue(read.object);
+        const called = programCallee(returned);
+        const last =
+            called && !called.async && !called.generator
+                ? returnedLast(called)
+                : undefined;
+        const value = objectField(last ? last.returned : returned, read.name);
+        return value && runtimeValue(state, value);
+    }
+    if (read.kind === "element")
+        return (
+            elementOf(runtimeValue(state, read.object)) ??
+            pushedElementOf(state, read.object) ??
+            walkFilledElementOf(state, read.object) ??
+            mappedElementOf(state, read.object)
+        );
+    if (read.kind === "conditional")
+        return selectedMaterial(
+            runtimeValue(state, read.then),
+            runtimeValue(state, read.otherwise),
+        );
+    // `list ?? []`: the list's elements, or none.
+    if (read.kind === "logical" && read.operator === "??") {
+        const fallback = unview(read.right);
+        if (fallback.kind === "array" && fallback.elements.length === 0)
+            return runtimeValue(state, read.left);
+    }
+    if (mapCall(read, "get")) return mappedValueOf(state, read);
+    const flattened = flattenedMeshes(state, read, false);
+    if (flattened) return flattened;
+    const called = programCallee(read) ?? classMethodCallee(state, read);
+    if (called && state.engineFunctions.running.has(called))
+        return runtimeReturn(state, called);
+    // A call of a callback (`matFor(c)`) running no engine operation:
+    // what its one returned value holds, the one the path binds, else
+    // each one a call site passes the parameter holding it, joined.
+    if (read.kind === "call" && read.callee.kind === "value") {
+        const returnOf = (callback: IrFunction | undefined) => {
+            const last =
+                callback &&
+                !callback.async &&
+                !callback.generator &&
+                !state.engineFunctions.running.has(callback)
+                    ? returnedLast(callback)
+                    : undefined;
+            return last && runtimeValue(state, last.returned);
+        };
+        const bound = callbackFunction(read.callee.value, state.program);
+        if (bound) return returnOf(bound);
+        const holder = unview(read.callee.value);
+        const passed =
+            holder.kind === "local" && !holder.local.reassigned
+                ? passedArguments(holder.local)
+                : undefined;
+        const each = passed?.map((argument) =>
+            returnOf(callbackFunction(argument, state.program)),
+        );
+        if (each && each.length > 0 && each.every((value) => value))
+            return each.reduce((joined, value) =>
+                joined === value ? joined : selectedMaterial(joined, value),
+            );
+    }
+    const name = engineCallName(read);
+    // The program's one engine, which run order created: the engine a
+    // function out of run order gets back from its creation (an async
+    // helper's return).
+    if (name === "createEngine" && state.engineCreation !== undefined) {
+        const recorded = state.atRunTime.get(read);
+        if (recorded?.kind === "engine") return recorded;
+        const opts = argument(read, 1);
+        const samples = opts ? engineOptions(opts).samples : undefined;
+        return {
+            kind: "engine",
+            ...(samples !== undefined ? { samples } : {}),
+        };
+    }
+    return name === undefined ? undefined : constructAt(state, name, read);
+}
+
+function inPlace(state: ReachState, block: IrBlock, walk: () => void): void {
+    state.inPlaceBlocks.push(block);
+    try {
+        walk();
+    } finally {
+        state.inPlaceBlocks.pop();
+    }
+}
+
+/** Out of run order, once for every path: no path's values (`withoutPathValues`). */
+function reachUnordered(state: ReachState, at: IrExpression | IrBlock): void {
+    state.unorderedDepth++;
+    try {
+        withoutPathValues(() =>
+            inWalk(
+                state,
+                () => reachUnorderedOnce(state, at),
+                "node" in at
+                    ? { statements: [{ kind: "expression", value: at }] }
+                    : at,
+            ),
+        );
+    } finally {
+        state.unorderedDepth--;
+    }
+}
+
+function reachUnorderedOnce(
+    state: ReachState,
+    at: IrExpression | IrBlock,
+): void {
+    const calls: { name?: string; call: IrExpression; fn?: IrFunction }[] = [];
+    const stores: IrExpression[] = [];
+    const pushes: IrExpression[] = [];
+    const visit = (value: IrExpression): void => {
+        if (writesCameraType(value)) unorderedCameraWrite(state, value.node);
+        if (value.kind === "assign")
+            particle2DOriginStore(state, value, state.walk.runtimeValue);
+        particleBufferRead(state, value, state.walk.runtimeValue);
+        reachMemberFeature(state, value);
+        assetRootWrite(state, value, false);
+        if (value.kind === "property" && value.name === "entities")
+            for (const owner of containerOwners(state, value.object))
+                entitiesList(state, owner, value);
+        if (pushCall(value) || mapCall(value, "set")) pushes.push(value);
+        // An engine's sample count read wherever it runs.
+        if (
+            value.kind === "property" &&
+            value.name === ENGINE_MEMBER_DISPATCH.msaaSamples
+        )
+            recordEngineMsaaSamples(
+                state,
+                runtimeValue(state, value.object),
+                value,
+            );
+        // An SSAO record's setting read wherever it runs.
+        if (value.kind === "property" && ssaoMember(value))
+            ssaoRead(
+                state,
+                runtimeValue(state, value.object),
+                value,
+                value.name,
+            );
+        // A composite's scalar read wherever it runs.
+        const composite =
+            value.kind === "property" &&
+            engineHandleKind(value.object.type) === "task"
+                ? runtimeValue(state, value.object)
+                : undefined;
+        if (
+            value.kind === "property" &&
+            composite?.kind === "post-process-task" &&
+            composite.composite
+        )
+            compositeScalar(state, composite.composite, value.name, value);
+        const name = engineCallName(value);
+        const fn = programCallee(value);
+        const keyed = keyedStore(state, value);
+        if (name !== undefined) calls.push({ name, call: value });
+        else if (fn && state.engineFunctions.running.has(fn))
+            calls.push({ call: value, fn });
+        else if (keyed) stores.push(...keyed);
+        else if (
+            value.kind === "assign" &&
+            value.target.kind === "property" &&
+            (RECORDED_STORES.includes(value.target.name) ||
+                ssaoMember(value.target) ||
+                isNodeInputStore(state, value.target) ||
+                state.guardedSlotStores.has(value.node) ||
+                pbrTextureSlotProp(value.target.name)?.setup === "rebuilt" ||
+                nativeParticleSystem(state, value.target.object) ||
+                nativeRandomStore(state, value) ||
+                (engineHandleKind(value.target.object.type) === "task" &&
+                    runtimeValue(state, value.target.object)?.kind ===
+                        "post-process-task"))
+        )
+            stores.push(value);
+    };
+    if ("node" in at) walker(visit).expression(at);
+    else walker(visit).block(at);
+    // Each call and store refuses once, in collect mode the others still reached.
+    const refused = new Set<IrExpression>();
+    const reach = (site: IrExpression, run: () => void): void =>
+        refusalUnit(undefined, run, () => {
+            refused.add(site);
+        });
+    for (const { name, call } of calls)
+        if (name !== undefined && !engineOperation(name))
+            reach(call, () => refuseUnknownOperation(name, call));
+    // An asynchronous function's continuation runs later, which out of
+    // run order changes nothing: each operation is reached once, at a
+    // time generation does not know.
+    for (const { name, call, fn } of calls) {
+        if (refused.has(call)) continue;
+        reach(call, () => {
+            if (fn && call.kind === "call")
+                bindAtRunTime(
+                    state,
+                    fn,
+                    call.arguments.map((argument) =>
+                        runtimeValue(state, argument.value),
+                    ),
+                );
+            else if (name !== undefined)
+                profiledCreationRuns(
+                    state,
+                    constructAt(state, name, call),
+                    call,
+                );
+        });
+    }
+    // A push or a map's set records what the run gives it
+    // (`pushedElementOf`, `mappedValueOf`).
+    for (const push of pushes) {
+        const set = mapCall(push, "set");
+        if (set) {
+            recordMapSet(state, push, runtimeValue(state, set.value));
+            continue;
+        }
+        const pushed = pushCall(push);
+        const values = state.pushedValues.get(push) ?? [];
+        const reached = pushed && runtimeValue(state, pushed.value);
+        values.push(pushed?.spread ? elementOf(reached) : reached);
+        state.pushedValues.set(push, values);
+    }
+    // A store records as in run order, on what the reach knows of its
+    // object and value (`recordedStore`); an SSAO setting's
+    // (`ssaoMember`) only on an SSAO record the reach knows, another
+    // task's member being emission's.
+    for (const stored of stores)
+        reach(stored, () => {
+            if (stored.kind !== "assign" || stored.target.kind !== "property")
+                return;
+            if (isNodeInputStore(state, stored.target))
+                return nodeInputStore(state, stored, false);
+            if (nativeRandomStore(state, stored))
+                return randomOverride(state, stored);
+            const owner = runtimeValue(state, stored.target.object);
+            // A native set's system scalar, written at run time wherever.
+            if (
+                owner?.kind === "particle-system" &&
+                nativeParticleSystem(state, stored.target.object)
+            )
+                return particleSystemStore(
+                    state,
+                    owner,
+                    stored.target.name,
+                    runtimeValue(state, stored.value),
+                    stored,
+                );
+            // A live slot's guarded store records the same wherever it
+            // runs (`presenceGuardedSlotStores`), as does a screen-space
+            // task's setting: a field of its record.
+            if (!runsInPlace(state, stored)) state.pastFirstBuild.add(stored);
+            if (
+                state.guardedSlotStores.has(stored.node) ||
+                owner?.kind === "screen-space-task" ||
+                owner?.kind === "post-process-task" ||
+                pbrTextureSlotProp(stored.target.name)?.setup === "rebuilt"
+            )
+                return store(
+                    state,
+                    owner,
+                    stored.target.name,
+                    runtimeValue(state, stored.value),
+                    stored,
+                    stored.value,
+                    stored.operator === undefined,
+                );
+            if (
+                !RECORDED_STORES.includes(stored.target.name) &&
+                !ssaoReachedRecord(owner)
+            )
+                return;
+            recordedStore(
+                state,
+                stored,
+                stored.target,
+                owner,
+                runtimeValue(state, stored.value),
+                false,
+            );
+        });
+}
+
+/** Wires the mutually recursive walker callbacks for `ReachState.walk`. */
+export function createReachWalkers(state: ReachState): ReachWalkers {
+    return {
+        expression: (value, awaited) => expression(state, value, awaited),
+        follow: (fn, argumentNodes, args, site) =>
+            follow(state, fn, argumentNodes, args, site),
+        reachCallbacks: (name, call, reached) =>
+            reachCallbacks(state, name, call, reached),
+        reachBag: (name, bag, parameter) =>
+            reachBag(state, name, bag, parameter),
+        reachUnorderedFunction: (fn) => reachUnorderedFunction(state, fn),
+        boundValue: (value) => boundValue(state, value),
+        runtimeValue: (value) => runtimeValue(state, value),
+        valueChoices: (value) => valueChoices(state, value),
+        chosenMesh: (value) => chosenMesh(state, value),
+        materialArrayRestores: (mark, material) =>
+            materialArrayRestores(state, mark, material),
+    };
+}

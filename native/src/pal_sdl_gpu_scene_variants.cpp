@@ -950,6 +950,7 @@ void draw_pinned_variant(
         if (block == upstream::rect_area_emission_slots_block)
             return area_light_emission_slots_block(state);
 #endif
+#if BBLITE_MESH_OPACITY || BBLITE_GEOMETRY_VELOCITY
         switch (feature_binding(block)) {
 #if BBLITE_MESH_OPACITY
         case FeatureBinding::mesh_opacity:
@@ -968,6 +969,10 @@ void draw_pinned_variant(
         default:
             return {};
         }
+#else
+        static_cast<void>(block);
+        return {};
+#endif
     };
 #if BBLITE_PBR_SHADOWS
     // The cached rows parallel to this variant's slot lists; the walks

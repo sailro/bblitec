@@ -5,8 +5,6 @@
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_frame_graph_renderer.hpp>
 #include <bblite/features/has_post_process.hpp>
-#include <bblite/features/live_task_add.hpp>
-#include <bblite/features/render_target_disposal.hpp>
 
 #include <bblite/pal.hpp>
 #include "pal_gpu_samples.hpp"
@@ -28,6 +26,7 @@
 #include "pal_platform_events.hpp"
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
+#include "pal_gpu_frame_graph.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_sdl_gpu_post_process.hpp"
 #include "pal_render_capture.hpp"
@@ -152,61 +151,37 @@ void release(State& state) {
 }
 
 void build_graph(State& state, const Engine& engine, std::uint32_t width, std::uint32_t height) {
-#if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-    require_executable_frame_tasks(engine);
-#endif
-    if (state.render_targets_version == engine.render_targets_version &&
-        state.targets.size() == engine.render_targets.size() && state.width == width &&
-        state.height == height) {
-        return;
-    }
-    const auto target_plans =
-        plan_render_targets(engine, width, height, state.gpu.swapchain_format,
-                            [](TextureFormatClass format) { return texture_format(format); });
-    release_graph(state);
-    state.width = width;
-    state.render_targets_version = engine.render_targets_version;
-    state.height = height;
-    state.targets.resize(engine.render_targets.size());
-    for (std::size_t index = 0; index < engine.render_targets.size(); ++index) {
-        const RenderTargetRecord& record = engine.render_targets[index];
-        if (record.retired)
-            continue;
-        Target& target = state.targets[index];
-        target = Target{state.gpu.device};
-        const auto& planned = target_plans[index];
-        target.width = planned.width;
-        target.height = planned.height;
-        target.format = planned.color_format;
-        if (record.swapchain)
-            continue;
-        if (!record.has_color) {
-            throw std::runtime_error("Standalone frame graphs currently require color targets.");
-        }
-        const SDL_GPUSampleCount samples = target_samples(state, record.samples);
-        target.color = create_texture(
-            state, target.format, samples, target.width, target.height,
-            SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
-        target.sampled =
-            samples == SDL_GPU_SAMPLECOUNT_1
-                ? target.color
-                : create_texture(state, target.format, SDL_GPU_SAMPLECOUNT_1, target.width,
-                                 target.height,
-                                 SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
-    }
+    rebuild_standalone_frame_graph(
+        state, engine, width, height, state.gpu.swapchain_format,
+        [](TextureFormatClass format) { return texture_format(format); },
+        [&] { release_graph(state); }, [&](Target& target) { target = Target{state.gpu.device}; },
+        [&](const RenderTargetRecord& record, Target& target) {
+            const SDL_GPUSampleCount samples = target_samples(state, record.samples);
+            target.color = create_texture(
+                state, target.format, samples, target.width, target.height,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                    (samples == SDL_GPU_SAMPLECOUNT_1 ? SDL_GPU_TEXTUREUSAGE_SAMPLER : 0));
+            target.sampled = samples == SDL_GPU_SAMPLECOUNT_1
+                                 ? target.color
+                                 : create_texture(state, target.format, SDL_GPU_SAMPLECOUNT_1,
+                                                  target.width, target.height,
+                                                  SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                                      SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        },
+        [&] {
 #if BBLITE_HAS_EFFECT_TASK
-    state.effects.resize(engine.frame_tasks.size());
+            state.effects.resize(engine.frame_tasks.size());
 #endif
 #if BBLITE_HAS_POST_PROCESS
-    state.post_processes.resize(engine.frame_tasks.size());
-    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
-        const FrameTaskRecord& task = engine.frame_tasks[index];
-        if (task.kind == FrameTaskKind::post_process) {
-            state.post_processes[index].resize(task.post_process.passes.size());
-        }
-    }
+            state.post_processes.resize(engine.frame_tasks.size());
+            for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
+                const FrameTaskRecord& task = engine.frame_tasks[index];
+                if (task.kind == FrameTaskKind::post_process) {
+                    state.post_processes[index].resize(task.post_process.passes.size());
+                }
+            }
 #endif
+        });
 }
 
 SDL_GPUTexture* target_texture(State& state, const Engine& engine, RenderTargetHandle handle,
@@ -221,14 +196,9 @@ SDL_GPUTexture* target_texture(State& state, const Engine& engine, RenderTargetH
 #if BBLITE_HAS_POST_PROCESS
 SDL_GPUTexture* source_texture(State& state, const Engine& engine, const RenderTextureRef& source,
                                SDL_GPUTexture* swapchain, TargetUser user) {
-    if (source.source != RenderTextureSource::render_target) {
-        throw std::runtime_error("A standalone frame graph cannot sample a scene geometry task.");
-    }
-    const RenderTargetRecord& record = resolve_render_target(engine, source.target, user);
-    if (record.swapchain) {
-        throw std::runtime_error("A post-process pass cannot sample the swapchain target.");
-    }
-    return target_texture(state, engine, source.target, swapchain, true, user);
+    const RenderTargetHandle target_handle =
+        require_standalone_post_process_source(engine, source, user);
+    return target_texture(state, engine, target_handle, swapchain, true, user);
 }
 
 // The find-or-create walk is the shared `find_or_create_program`; only
@@ -251,24 +221,13 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
                          std::size_t pass_index, SDL_GPUCommandBuffer* command,
                          SDL_GPUTexture* swapchain, std::uint32_t width, std::uint32_t height,
                          SDL_GPUTexture*& capture_texture) {
-    FrameTaskRecord& task = handle_at(engine.frame_tasks, task_handle);
-    const TargetUser user = task_target_user(task);
-    PostProcessPassOptions& pass = task.post_process.passes.at(pass_index);
-    const upstream::PostProcessShaderInfo& info =
-        upstream::post_process_shader_infos.at(pass.shader_index);
+    const StandalonePostProcessPassContext ctx = resolve_standalone_post_process_pass(
+        engine, task_handle, pass_index, state.targets, width, height);
+    PostProcessPassOptions& pass = ctx.pass;
+    const upstream::PostProcessShaderInfo& info = ctx.info;
+    const RenderTargetRecord& output_record = ctx.output_record;
     PostProcessPass& gpu = state.post_processes.at(task_handle.value).at(pass_index);
-    const RenderTargetRecord& output_record =
-        resolve_render_target(engine, pass.output_target, user);
     const Target& output = state.targets.at(pass.output_target.value);
-    const std::uint32_t output_width = output_record.swapchain ? width : output.width;
-    const std::uint32_t output_height = output_record.swapchain ? height : output.height;
-    std::uint32_t source_width = output_width;
-    std::uint32_t source_height = output_height;
-    if (pass.source.source == RenderTextureSource::render_target) {
-        const Target& source = state.targets.at(pass.source.target.value);
-        source_width = source.width;
-        source_height = source.height;
-    }
     const bool presents = output_record.swapchain;
     if (presents && !state.present_copy) {
         state.present_copy =
@@ -296,8 +255,9 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
     const PostProcessProgram& program = state.programs[gpu.program];
     if (!gpu.uniforms.empty()) {
         std::fill(gpu.uniforms.begin(), gpu.uniforms.end(), 0.0f);
-        upstream::write_post_process_uniforms(engine, pass, output_width, output_height,
-                                              source_width, source_height, gpu.uniforms.data());
+        upstream::write_post_process_uniforms(engine, pass, ctx.extent.output_width,
+                                              ctx.extent.output_height, ctx.extent.source_width,
+                                              ctx.extent.source_height, gpu.uniforms.data());
         const Uint32 bytes = static_cast<Uint32>(gpu.uniforms.size() * sizeof(float));
         if (!program.vertex_slots.uniforms.empty()) {
             SdlGpuWriteDevice{}.write_vertex_uniform(command, 0, gpu.uniforms.data(), bytes);
@@ -309,15 +269,15 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
     SDL_GPUColorTargetInfo target{};
     target.texture =
         presents ? state.present_copy
-                 : target_texture(state, engine, pass.output_target, swapchain, false, user);
+                 : target_texture(state, engine, pass.output_target, swapchain, false, ctx.user);
     target.load_op = pass.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
     target.clear_color = SDL_FColor{0.0f, 0.0f, 0.0f, 0.0f};
     target.store_op = SDL_GPU_STOREOP_STORE;
     SdlRenderPass render_pass{SDL_BeginGPURenderPass(command, &target, 1, nullptr)};
     SDL_BindGPUGraphicsPipeline(render_pass, program.pipeline.get());
     if (pass.has_viewport) {
-        const PixelViewport rect =
-            upstream::resolve_post_process_viewport(pass.viewport, output_width, output_height);
+        const PixelViewport rect = upstream::resolve_post_process_viewport(
+            pass.viewport, ctx.extent.output_width, ctx.extent.output_height);
         const SDL_GPUViewport viewport{static_cast<float>(rect.x),
                                        static_cast<float>(rect.y),
                                        static_cast<float>(rect.width),
@@ -340,7 +300,7 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
             source_texture(state, engine,
                            source < 0 ? pass.source
                                       : pass.extra_textures.at(static_cast<std::size_t>(source)),
-                           swapchain, user),
+                           swapchain, ctx.user),
             sampler};
     }
     if (!gpu.texture_sources.empty()) {
@@ -383,9 +343,7 @@ public:
     }
     void setup() {
         reject_unsupported_frame_options(frame_options, "SDL_GPU frame graph", true, false);
-        if (engine.frame_graph_contexts().empty() || !engine.frame_graph_contexts().front())
-            throw std::runtime_error("Frame-graph renderer requires a registered context.");
-        context = engine.frame_graph_contexts().front();
+        context = require_standalone_frame_graph_context(engine);
         state.samples =
             gpu_sample_count_from(surface_sample_count(frame_options, engine.options.msaa_samples));
         const DeviceOptions device_options = frame_device_options(frame_options);
@@ -439,21 +397,15 @@ public:
         capture_texture = nullptr;
         if (const auto frame_timer = gpu_frame_timer_begin(engine))
             encode_sdl_gpu_timestamp(command, *frame_timer);
-        GpuTaskTimingSequence timing_sequence(engine);
-        for (const TaskHandle handle : context->tasks) {
-            FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-            if (!frame_task_executes(task)) {
-                continue;
-            }
-            const auto timing_scope = timing_sequence.scoped_task(engine, handle);
+        encode_standalone_frame_graph_tasks(
+            engine, *context, state.targets, width, height,
+            [&]([[maybe_unused]] TaskHandle handle, [[maybe_unused]] FrameTaskRecord& task,
+                [[maybe_unused]] TargetUser user, [[maybe_unused]] const RenderTargetRecord& record,
+                [[maybe_unused]] const Target& output, [[maybe_unused]] std::uint32_t target_width,
+                [[maybe_unused]] std::uint32_t target_height,
+                [[maybe_unused]] GpuTaskTimingSequence& timing_sequence) {
 #if BBLITE_HAS_EFFECT_TASK
-            if (task.kind == FrameTaskKind::effect) {
-                prepare_effect_task(engine, task);
-                const TargetUser user = task_target_user(task);
                 EffectPass& pass = state.effects.at(handle.value);
-                const RenderTargetRecord& record =
-                    resolve_render_target(engine, task.effect.target, user);
-                const Target& output = state.targets.at(task.effect.target.value);
                 if (!pass.pipeline) {
                     pass = create_effect_pass(
                         state.gpu.device, engine, task.effect.effect, output.format,
@@ -476,38 +428,25 @@ public:
                 const auto effect_timing = sdl_timed_pass(command, timing_sequence.pass());
                 SdlRenderPass render_pass{SDL_BeginGPURenderPass(command, &target, 1, nullptr)};
                 record_effect_task_pass(
-                    command, render_pass, engine, pass, task,
-                    record.swapchain ? width : output.width,
-                    record.swapchain ? height : output.height,
+                    command, render_pass, engine, pass, task, target_width, target_height,
                     [&](const RenderTextureRef& source) -> SDL_GPUTexture* {
-                        if (source.depth_only)
-                            throw std::runtime_error(
-                                "Standalone frame graphs do not allocate sampled depth targets.");
-                        if (resolve_render_target(engine, source.target, user).swapchain)
-                            throw std::runtime_error(
-                                "An effect cannot sample the swapchain target.");
-                        return target_texture(state, engine, source.target, swapchain, true, user);
+                        const RenderTargetHandle target_handle =
+                            require_standalone_effect_source(engine, source, user);
+                        return target_texture(state, engine, target_handle, swapchain, true, user);
                     });
                 render_pass.end();
                 if (record.swapchain)
                     capture_texture = swapchain;
-            } else
 #endif
+            },
+            [&]([[maybe_unused]] TaskHandle handle, [[maybe_unused]] std::size_t index,
+                [[maybe_unused]] GpuTaskTimingSequence& timing_sequence) {
 #if BBLITE_HAS_POST_PROCESS
-                if (task.kind == FrameTaskKind::post_process) {
-                for (std::size_t index = 0; index < task.post_process.passes.size(); ++index) {
-                    const auto post_process_timing =
-                        sdl_timed_pass(command, timing_sequence.pass());
-                    record_post_process(state, engine, handle, index, command, swapchain, width,
-                                        height, capture_texture);
-                }
-            } else
+                const auto post_process_timing = sdl_timed_pass(command, timing_sequence.pass());
+                record_post_process(state, engine, handle, index, command, swapchain, width, height,
+                                    capture_texture);
 #endif
-            {
-                throw std::runtime_error(
-                    "Standalone frame graphs support effect and post-process tasks.");
-            }
-        }
+            });
     }
     void present() {
         if (const auto frame_timer = gpu_frame_timer_end(engine))

@@ -36,15 +36,29 @@ const featureTus = [
             ),
     ),
 ];
-const aggregateScene = (source: string): string =>
-    source === "src/pal_sdl_gpu.cpp" ? "src/pal_sdl_gpu_scene_all.cpp" : source;
+const coreSceneTus = [
+    "src/pal_sdl_gpu_scene_meshes.cpp",
+    "src/pal_sdl_gpu_scene_variants.cpp",
+    "src/pal_sdl_gpu_scene_textures.cpp",
+    "src/pal_sdl_gpu_scene_targets.cpp",
+    "src/pal_sdl_gpu.cpp",
+];
+const optionalSceneTus = [
+    "src/pal_sdl_gpu_scene_shadows.cpp",
+    "src/pal_sdl_gpu_scene_post_process.cpp",
+    "src/pal_sdl_gpu_scene_ssao.cpp",
+    "src/pal_sdl_gpu_scene_picking.cpp",
+];
+const expandScene = (source: string): string[] =>
+    source === "src/pal_sdl_gpu.cpp" ? coreSceneTus : [source];
 const dawnTwin = (source: string): string =>
     source.replace("src/pal_sdl_gpu", "src/pal_dawn");
 
 test("every reached GPU translation unit has both backend implementations", () => {
     assert.ok(featureTus.length > 0);
     for (const source of [
-        ...featureTus.map(aggregateScene),
+        ...featureTus.flatMap(expandScene),
+        ...optionalSceneTus,
         "src/pal_sdl_gpu_window_presenter.cpp",
     ]) {
         for (const path of [source, dawnTwin(source)])
@@ -83,7 +97,8 @@ test(
             const useSdl = backend !== "dawn";
             const useDawn = backend !== "sdl";
             for (const source of [
-                ...featureTus.map(aggregateScene),
+                ...featureTus.flatMap(expandScene),
+                ...optionalSceneTus,
                 "src/pal_sdl_gpu_window_presenter.cpp",
             ]) {
                 if (useSdl) writeFileSync(join(native, source), "");
@@ -101,8 +116,13 @@ test(
                 featureTus,
             ]) {
                 for (const window of [false, true]) {
+                    const nonScene = paths.filter(
+                        (source) => source !== "src/pal_sdl_gpu.cpp",
+                    );
+                    const hasScene = paths.includes("src/pal_sdl_gpu.cpp");
                     const canonical = [
-                        ...paths.map(aggregateScene),
+                        ...nonScene,
+                        ...(hasScene ? coreSceneTus : []),
                         ...(window
                             ? ["src/pal_sdl_gpu_window_presenter.cpp"]
                             : []),

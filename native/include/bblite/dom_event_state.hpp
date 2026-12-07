@@ -27,6 +27,16 @@ struct DomEventTarget {
     [[nodiscard]] bool operator==(const DomEventTarget&) const = default;
 };
 
+/** Stable 64-bit identity key combining a DOM target's kind and element slot. */
+[[nodiscard]] constexpr std::uint64_t dom_target_identity_key(DomEventTargetKind kind,
+                                                              std::uint32_t element) noexcept {
+    return (static_cast<std::uint64_t>(kind) << 32) | element;
+}
+
+[[nodiscard]] constexpr std::uint64_t dom_target_identity_key(DomEventTarget target) noexcept {
+    return dom_target_identity_key(target.kind, target.element);
+}
+
 /** Source-visible identity belongs to the owning document. The transport uses
  * DomEventTarget alone and reconstructs this value on the receiving realm. */
 struct DomEventTargetValue {

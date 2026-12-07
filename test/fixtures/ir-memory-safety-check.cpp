@@ -1,0 +1,505 @@
+#include <bblite/ir_engine.hpp>
+#include <bblite/ir_runtime.hpp>
+#include <bblite/js_generator.hpp>
+#include <bblite/library_runtime.hpp>
+#include <bblite/pal_event_loop.hpp>
+#include <bblite/runtime.hpp>
+
+#include <atomic>
+#include <cassert>
+#include <iostream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+using namespace bbl;
+using namespace bbl::ir;
+
+void check_cpp1_concurrent_realms_and_restarts() {
+    static const Class widget_class{"Widget", nullptr, {}, {}, nullptr, {}};
+    static const PrivateName static_secret{"#secret", &widget_class, true,
+                                           PrivateName::Member::field};
+    static const Method widget_method{
+        "ping", [](const Value&, Array<Value>) -> Value { return Value(42.0); }};
+
+    // Sequential realm restarts on one thread must release all realm scratch and GC nodes.
+    for (int iteration = 0; iteration < 3; ++iteration) {
+        int exit_callbacks_ran = 0;
+        {
+            const js::RealmScope realm;
+            static thread_local Value simulated_global;
+            static thread_local PropertyCache simulated_cache;
+            on_realm_exit([] {
+                simulated_global = {};
+                simulated_cache = {};
+            });
+            // Keep a non-capturing exit probe via thread_local pointer.
+            static thread_local int* probe = nullptr;
+            probe = &exit_callbacks_ran;
+            on_realm_exit([] {
+                if (probe)
+                    ++(*probe);
+            });
+
+            Value cycle_a = make_literal();
+            Value cycle_b = make_literal();
+            set(cycle_a, "other", cycle_b, simulated_cache);
+            set(cycle_b, "other", cycle_a, simulated_cache);
+            simulated_global = cycle_a;
+
+            const Value cls = class_value(widget_class);
+            private_define(cls, static_secret, Value(static_cast<double>(iteration)));
+            assert(to_number(private_get(cls, static_secret)) == static_cast<double>(iteration));
+
+            const Value fn = method_value(widget_method);
+            assert(to_number(call(fn, Value(), {})) == 42.0);
+
+            auto refs = library::texture_references();
+            refs.set(js::WeakIdentity(*cycle_a.get_if<ObjectRef>()), 1.0);
+            assert(refs.has(js::WeakIdentity(*cycle_a.get_if<ObjectRef>())));
+
+            StoredEngine engine(std::make_shared<Engine>());
+            const auto reads = install_engine_object_reads(*engine);
+            remember_engine_canvas(*engine, UiElementHandle{7});
+            assert(engine_canvas(*engine).value == 7u);
+        }
+        assert(exit_callbacks_ran == 1);
+        assert(js::gc::registry.nodes.empty());
+        assert(js::gc::registry.weak_maps == 0);
+    }
+
+    // Concurrent worker realms must operate independently without data races or leaks.
+    std::atomic<int> passed{0};
+    std::vector<std::thread> workers;
+    constexpr int worker_count = 4;
+    workers.reserve(worker_count);
+    for (int id = 0; id < worker_count; ++id) {
+        workers.emplace_back([id, &passed] {
+            for (int round = 0; round < 2; ++round) {
+                {
+                    const js::RealmScope realm;
+                    const Value cls = class_value(widget_class);
+                    const double expected = static_cast<double>(id * 100 + round);
+                    private_define(cls, static_secret, Value(expected));
+                    assert(to_number(private_get(cls, static_secret)) == expected);
+
+                    const Value fn = method_value(widget_method);
+                    assert(to_number(call(fn, Value(), {})) == 42.0);
+
+                    Value obj = make_literal();
+                    PropertyCache cache;
+                    for (int k = 0; k < 20; ++k) {
+                        const std::string key = "w" + std::to_string(id) + "_" + std::to_string(k);
+                        set(obj, key, Value(static_cast<double>(k + id)), cache);
+                    }
+                    assert(to_number(get(obj, "w" + std::to_string(id) + "_19", cache)) ==
+                           static_cast<double>(19 + id));
+
+                    auto refs = library::texture_references();
+                    refs.set(js::WeakIdentity(*obj.get_if<ObjectRef>()), expected);
+                    const auto found = refs.get(js::WeakIdentity(*obj.get_if<ObjectRef>()));
+                    assert(found.has_value() && *found == expected);
+
+                    StoredEngine engine(std::make_shared<Engine>());
+                    const auto reads = install_engine_object_reads(*engine);
+                    remember_engine_canvas(*engine,
+                                           UiElementHandle{static_cast<std::uint32_t>(id + 1)});
+                    assert(engine_canvas(*engine).value == static_cast<std::uint32_t>(id + 1));
+                }
+                assert(js::gc::registry.nodes.empty());
+                assert(js::gc::registry.weak_maps == 0);
+            }
+            ++passed;
+        });
+    }
+    for (auto& worker : workers)
+        worker.join();
+    assert(passed.load() == worker_count);
+}
+
+void check_cpp2_ir_weak_collections() {
+    {
+        const js::RealmScope realm;
+        const Value wm = make_weak_map();
+        const Value ws = make_weak_set();
+        const std::size_t baseline_nodes = js::gc::registry.nodes.size();
+
+        {
+            Value key = make_literal();
+            Value val = make_literal();
+            PropertyCache cache;
+            // Ephemeron cycle: key -> (WeakMap) -> val -> key.
+            set(val, "back", key, cache);
+            static_cast<void>(map_set(wm, key, val));
+            static_cast<void>(set_add(ws, key));
+            assert(js::gc::registry.weak_maps >= 2);
+            assert(collection_has(wm, key));
+            assert(map_get(wm, key) == val);
+            assert(collection_has(ws, key));
+        }
+
+        // Dropping key and val must let ephemeron GC reclaim both and prune both collections.
+        static_cast<void>(js::collect_cycles());
+        assert(js::gc::registry.weak_maps == 0);
+        assert(js::gc::registry.nodes.size() == baseline_nodes);
+
+        // EngineObject keys remain supported in IR WeakMap/WeakSet.
+        const Value mesh_key = box_engine(MeshHandle{3, 1});
+        static_cast<void>(map_set(wm, mesh_key, Value(99.0)));
+        assert(collection_has(wm, mesh_key));
+        assert(to_number(map_get(wm, mesh_key)) == 99.0);
+        assert(collection_delete(wm, mesh_key));
+        assert(!collection_has(wm, mesh_key));
+    }
+    assert(js::gc::registry.nodes.empty());
+    assert(js::gc::registry.weak_maps == 0);
+}
+
+void check_cpp4_weak_engine_and_traced_dispatcher_cleanup() {
+    {
+        const js::RealmScope realm;
+        WeakEngine weak_engine;
+        library::PbrMaterial pbr_mat;
+        {
+            StoredEngine engine(std::make_shared<Engine>());
+            weak_engine = WeakEngine{engine};
+            assert(weak_engine.live());
+            assert(weak_engine.try_get() == &*engine);
+
+            MaterialRecord mat;
+            mat.metallic_factor = 0.25f;
+            const MaterialHandle handle = store_material_record(*engine, std::move(mat));
+            pbr_mat = library::pbr_material(engine, handle);
+            assert(pbr_mat.record().metallic_factor == 0.25f);
+
+            // Proxy pointer dispatcher with a traced cleanup closure forming a cycle through canvas.
+            {
+                Value canvas = make_literal();
+                Array<Value> listeners;
+                auto dispatcher = js::make_gc_shared<PointerDragDispatcher>();
+                dispatcher->cleanup = js::make_closure(std::tuple{canvas, listeners}, [](auto&) {});
+                PropertyCache cache;
+                set(canvas, "dispatcher_listener",
+                    Value(Function(js::make_closure(
+                        std::tuple{dispatcher},
+                        [](auto&, Value, Array<Value>) -> Value { return Value(); }))),
+                    cache);
+                proxy_pointer_dispatchers(*engine).set(
+                    js::WeakIdentity(*canvas.get_if<ObjectRef>()), dispatcher);
+                assert(pointer_dispatcher(*engine, canvas) == dispatcher);
+            }
+            static_cast<void>(js::collect_cycles());
+            assert(js::gc::registry.weak_maps == 0);
+        }
+
+        // After Engine destruction, WeakEngine and PbrMaterial fail cleanly instead of UAF.
+        assert(!weak_engine.live());
+        assert(weak_engine.try_get() == nullptr);
+        bool weak_threw = false;
+        try {
+            static_cast<void>(*weak_engine);
+        } catch (const std::runtime_error&) {
+            weak_threw = true;
+        }
+        assert(weak_threw);
+
+        bool pbr_threw = false;
+        try {
+            static_cast<void>(pbr_mat.record());
+        } catch (const std::runtime_error&) {
+            pbr_threw = true;
+        }
+        assert(pbr_threw);
+    }
+    assert(js::gc::registry.nodes.empty());
+    assert(js::gc::registry.weak_maps == 0);
+}
+
+void check_cpp5_bounded_shapes_and_dictionary_mode() {
+    {
+        const js::RealmScope realm;
+        const std::size_t before_depth = Shape::shared_shape_count();
+        Value deep = make_literal();
+        PropertyCache cache;
+        for (int i = 0; i < 200; ++i)
+            set(deep, "deep_" + std::to_string(i), Value(static_cast<double>(i)), cache);
+        const std::size_t after_depth = Shape::shared_shape_count();
+        assert(after_depth - before_depth <= Shape::max_shared_properties);
+        assert((*deep.get_if<ObjectRef>())->dictionary != nullptr);
+        for (int i = 0; i < 200; ++i)
+            assert(to_number(get(deep, "deep_" + std::to_string(i), cache)) ==
+                   static_cast<double>(i));
+
+        // Deletion in dictionary mode keeps dict_index_ consistent.
+        assert(remove(deep, "deep_50"));
+        assert(get(deep, "deep_50", cache).is<Undefined>());
+        assert(to_number(get(deep, "deep_49", cache)) == 49.0);
+        assert(to_number(get(deep, "deep_51", cache)) == 51.0);
+        assert(to_number(get(deep, "deep_199", cache)) == 199.0);
+
+        // Fan-out from one shape is capped at Shape::max_transitions.
+        const std::size_t before_fanout = Shape::shared_shape_count();
+        std::vector<Value> objects;
+        objects.reserve(100);
+        for (int i = 0; i < 100; ++i) {
+            Value obj = make_literal();
+            PropertyCache site;
+            set(obj, "fanout_unique_" + std::to_string(i), Value(static_cast<double>(i)), site);
+            objects.push_back(std::move(obj));
+        }
+        const std::size_t after_fanout = Shape::shared_shape_count();
+        assert(after_fanout - before_fanout <= Shape::max_transitions);
+        for (int i = 0; i < 100; ++i) {
+            PropertyCache site;
+            assert(to_number(get(objects[static_cast<std::size_t>(i)],
+                                 "fanout_unique_" + std::to_string(i), site)) ==
+                   static_cast<double>(i));
+        }
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+void check_cpp6_engine_slot_recycling_and_eviction() {
+    const js::RealmScope realm;
+    Engine engine;
+
+    // StorageBufferHandle generational recycling.
+    const std::vector<float> initial_storage(16, 0.0f);
+    StorageBufferHandle first_buf = create_storage_buffer(engine, initial_storage, "buf0");
+    dispose_storage_buffer(engine, first_buf);
+    for (int i = 0; i < 200; ++i) {
+        StorageBufferHandle h = create_storage_buffer(engine, initial_storage, "buf");
+        assert(h.value == 0u);
+        assert(h.generation == static_cast<std::uint32_t>(i + 1));
+        dispose_storage_buffer(engine, h);
+    }
+    assert(engine.storage_buffers.size() == 1u);
+    bool stale_buf_threw = false;
+    try {
+        static_cast<void>(handle_at(engine.storage_buffers, first_buf));
+    } catch (const std::out_of_range&) {
+        stale_buf_threw = true;
+    }
+    assert(stale_buf_threw);
+
+    // MaterialHandle generational recycling + object_properties eviction.
+    auto props = std::make_shared<std::unordered_map<std::uint64_t, int>>();
+    engine.object_properties[props.get()] = Engine::ObjectPropertyTable{
+        props, [](void* table, std::uint64_t key) {
+            static_cast<std::unordered_map<std::uint64_t, int>*>(table)->erase(key);
+        }};
+    MaterialHandle first_mat = store_material_record(engine, MaterialRecord{});
+    (*props)[engine_object_identity(first_mat)] = 123;
+    retire_material_record(engine, first_mat);
+    assert(props->empty());
+    for (int i = 0; i < 200; ++i) {
+        MaterialHandle h = store_material_record(engine, MaterialRecord{});
+        assert(h.value == 0u);
+        assert(h.generation == static_cast<std::uint32_t>(i + 1));
+        retire_material_record(engine, h);
+    }
+    assert(engine.materials.size() == 1u);
+    bool stale_mat_threw = false;
+    try {
+        static_cast<void>(handle_at(engine.materials, first_mat));
+    } catch (const std::out_of_range&) {
+        stale_mat_threw = true;
+    }
+    assert(stale_mat_threw);
+
+    // RenderTargetHandle generational recycling.
+    RenderTargetHandle first_rt = store_render_target_record(engine, RenderTargetRecord{});
+    retire_render_target_record(engine, first_rt);
+    for (int i = 0; i < 200; ++i) {
+        RenderTargetHandle h = store_render_target_record(engine, RenderTargetRecord{});
+        assert(h.value == 0u);
+        assert(h.generation == static_cast<std::uint32_t>(i + 1));
+        retire_render_target_record(engine, h);
+    }
+    assert(engine.render_targets.size() == 1u);
+    bool stale_rt_threw = false;
+    try {
+        static_cast<void>(handle_at(engine.render_targets, first_rt));
+    } catch (const std::out_of_range&) {
+        stale_rt_threw = true;
+    }
+    assert(stale_rt_threw);
+
+    // Retained render texture must not alias a retired render target's recycled slot.
+    {
+        const RenderTargetHandle rt0 = store_render_target_record(engine, RenderTargetRecord{});
+        RenderTextureRef ref0;
+        ref0.source = RenderTextureSource::render_target;
+        ref0.target = rt0;
+        const RenderTexture facade0 = retained_render_texture(engine, ref0);
+        retire_render_target_record(engine, rt0);
+        const RenderTargetHandle rt1 = store_render_target_record(engine, RenderTargetRecord{});
+        assert(rt1.value == rt0.value);
+        assert(rt1.generation == rt0.generation + 1);
+        RenderTextureRef ref1;
+        ref1.source = RenderTextureSource::render_target;
+        ref1.target = rt1;
+        const RenderTexture facade1 = retained_render_texture(engine, ref1);
+        assert(facade1.identity != facade0.identity);
+        assert(facade1.source && facade1.source->reference.target == rt1);
+        retire_render_target_record(engine, rt1);
+    }
+
+    // FrameTaskRecord free-list recycling with generational TaskHandle.
+    TaskHandle first_task = append_frame_task(engine, FrameTaskRecord{});
+    retire_frame_task(engine, first_task);
+    for (int i = 0; i < 200; ++i) {
+        TaskHandle h = append_frame_task(engine, FrameTaskRecord{});
+        assert(h.value == 0u);
+        assert(h.generation == static_cast<std::uint32_t>(i + 1));
+        retire_frame_task(engine, h);
+    }
+    assert(engine.frame_tasks.size() == 1u);
+    bool stale_task_threw = false;
+    try {
+        static_cast<void>(handle_at(engine.frame_tasks, first_task));
+    } catch (const std::out_of_range&) {
+        stale_task_threw = true;
+    }
+    assert(stale_task_threw);
+
+    // UiElementRecord free-list recycling + DOM identity token & property eviction.
+    UiElementHandle first_ui = store_ui_element_record(engine, UiElementRecord{});
+    const auto ui_dom_key = dom_target_identity_key(DomEventTargetKind::Element, first_ui.value);
+    static_cast<void>(engine.dom_targets.identities.at(ui_dom_key));
+    assert(engine.dom_targets.identities.size() == 1u);
+    (*props)[engine_object_identity(first_ui)] = 456;
+    retire_ui_element_record(engine, first_ui);
+    assert(engine.dom_targets.identities.empty());
+    assert(props->empty());
+    for (int i = 0; i < 200; ++i) {
+        UiElementHandle h = store_ui_element_record(engine, UiElementRecord{});
+        assert(h.value == 0u);
+        assert(h.generation == static_cast<std::uint32_t>(i + 1));
+        retire_ui_element_record(engine, h);
+    }
+    assert(engine.ui_elements.size() == 1u);
+    bool stale_ui_threw = false;
+    try {
+        static_cast<void>(handle_at(engine.ui_elements, first_ui));
+    } catch (const std::out_of_range&) {
+        stale_ui_threw = true;
+    }
+    assert(stale_ui_threw);
+
+    // Mesh identity token eviction on slot reuse.
+    for (int i = 0; i < 200; ++i) {
+        MeshRecord record;
+        const MeshHandle h = store_mesh_record(engine, std::move(record));
+        static_cast<void>(engine.mesh_identities.at(engine_object_identity(h)));
+        retire_mesh_record(engine, h);
+    }
+    // At most 1 token for the retired slot + 1 for the active slot.
+    assert(engine.mesh_identities.size() <= 2u);
+}
+
+js::AsyncIterator<double> hanging_async_gen(js::Promise<double> never_resolves, bool* destroyed) {
+    struct Guard {
+        bool* flag;
+        ~Guard() { *flag = true; }
+    } guard{destroyed};
+    const double value = co_await never_resolves;
+    co_yield value;
+}
+
+js::Iterator<Value> cyclic_sync_gen(Value holder, bool* destroyed) {
+    struct Guard {
+        bool* flag;
+        ~Guard() { *flag = true; }
+    } guard{destroyed};
+    // Keep holder (which will point back to this Iterator!) as an opaque coroutine local.
+    co_yield holder;
+}
+
+void check_cpp7_generators_and_coroutine_teardown() {
+    // 1. AsyncGeneratorFrame self-cycle (keepAlive) collected during live EventLoop.
+    bool async_destroyed = false;
+    {
+        const js::RealmScope realm;
+        pal::EventLoop loop;
+        loop.run([&] {
+            {
+                js::Promise<double> never;
+                auto gen = hanging_async_gen(never, &async_destroyed);
+                static_cast<void>(gen.next());
+            }
+            // No external roots remain, only AsyncGeneratorFrame::keepAlive self-cycle + continuation.
+            static_cast<void>(js::collect_cycles());
+            assert(async_destroyed);
+            loop.close();
+        });
+    }
+    assert(async_destroyed);
+    assert(js::gc::registry.nodes.empty());
+
+    // 2. GeneratorFrame with opaque C++ coroutine local holding a strong cycle to the Iterator.
+    bool sync_destroyed = false;
+    {
+        const js::RealmScope realm;
+        Value holder = make_literal();
+        auto iter = cyclic_sync_gen(holder, &sync_destroyed);
+        const Value gen_val = make_generator(iter);
+        PropertyCache cache;
+        set(holder, "self_gen", gen_val, cache);
+        // Pull once so the coroutine is suspended holding `holder` in its opaque C++ frame.
+        MethodCache next_cache;
+        static_cast<void>(call_method(gen_val, "next", next_cache, {}));
+        assert(!sync_destroyed);
+    }
+    // RealmScope teardown runs CoroutineFrameList before CollectOnExit, destroying the frame and cycle.
+    assert(sync_destroyed);
+    assert(js::gc::registry.nodes.empty());
+}
+
+void check_cpp8_value_variant_lifecycle() {
+    {
+        const js::RealmScope realm;
+        std::vector<Value> values;
+        values.emplace_back(Undefined{});
+        values.emplace_back(Null{});
+        values.emplace_back(Hole{});
+        values.emplace_back(true);
+        values.emplace_back(3.14);
+        values.emplace_back(std::string("hello world long string to force heap allocation"));
+        values.emplace_back(js::BigInt::from_number(123456789));
+        values.emplace_back(make_literal());
+        values.emplace_back(make_array({Value(1.0), Value(2.0)}));
+        values.emplace_back(Value(Function(js::make_closure(
+            std::tuple<>{}, [](auto&, Value, Array<Value>) -> Value { return Value(7.0); }))));
+        values.emplace_back(box_engine(MeshHandle{1, 0}));
+
+        // Copy-assign and move-assign across all pairs of alternatives.
+        Value slot;
+        for (const Value& each : values) {
+            slot = each;
+            Value copy(slot);
+            Value moved(std::move(copy));
+            slot = std::move(moved);
+        }
+    }
+    assert(js::gc::registry.nodes.empty());
+}
+
+} // namespace
+
+int main() {
+    check_cpp1_concurrent_realms_and_restarts();
+    check_cpp2_ir_weak_collections();
+    check_cpp4_weak_engine_and_traced_dispatcher_cleanup();
+    check_cpp5_bounded_shapes_and_dictionary_mode();
+    check_cpp6_engine_slot_recycling_and_eviction();
+    check_cpp7_generators_and_coroutine_teardown();
+    check_cpp8_value_variant_lifecycle();
+    std::cout << "ok\n";
+    return 0;
+}

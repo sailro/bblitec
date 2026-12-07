@@ -1,0 +1,1825 @@
+DOM elements, context, scrolling and form controls: fragment roots,
+generated-box ownership, container queries, independent overscroll axes,
+stable scrollbar-gutter, stacking-context isolation, containment clipping,
+clip-path hit testing, inline style-attribute updates and transitions,
+animation update scheduling, CSS zoom ratio propagation, object-fit and
+pixel-snapped images, horizontal range layout with Home/End keys, textarea
+leading metrics, and search fields with Chromium's cancel button part.
+
+diff --git a/Include/RmlUi/Core/Context.h b/Include/RmlUi/Core/Context.h
+index bf73811..cdab5c3 100644
+--- a/Include/RmlUi/Core/Context.h
++++ b/Include/RmlUi/Core/Context.h
+@@ -292,6 +292,8 @@ public:
+ 	/// as fast as possible", for example if an animation is playing.
+ 	/// @return Time until the next update is expected.
+ 	double GetNextUpdateDelay() const;
++	size_t GetContainerQueryRevision() const { return container_query_revision; }
++	void NotifyContainerQueryChange() { ++container_query_revision; }
+ 
+ protected:
+ 	void Release() override;
+@@ -349,6 +351,7 @@ private:
+ 		Vector2f inertia_position;
+ 		Vector2f last_position;
+ 		Element* scroll_container = nullptr;
++		Vector2f scroll_allowed_axes{1.f};
+ 		double scrolling_last_time = 0;
+ 		double scrolling_start_time_x = 0;
+ 		double scrolling_start_time_y = 0;
+@@ -389,6 +392,7 @@ private:
+ 	// Time in seconds until Update and Render should be called again. This allows applications to only redraw the ui if needed.
+ 	// See RequestNextUpdate() and NextUpdateRequested() for details.
+ 	double next_update_timeout = 0;
++	size_t container_query_revision = 0;
+ 
+ 	// Internal callback for when an element is detached or removed from the hierarchy.
+ 	void OnElementDetach(Element* element);
+diff --git a/Include/RmlUi/Core/Element.h b/Include/RmlUi/Core/Element.h
+index 4fbbbed..7263949 100644
+--- a/Include/RmlUi/Core/Element.h
++++ b/Include/RmlUi/Core/Element.h
+@@ -27,6 +27,7 @@ class ElementDefinition;
+ class ElementDocument;
+ class ElementScroll;
+ class ElementStyle;
++class ElementEffects;
+ class LayoutEngine;
+ class ContainerBox;
+ class InlineLevelBox;
+@@ -56,6 +57,16 @@ public:
+ 	/// Clones this element, returning a new, unparented element.
+ 	ElementPtr Clone() const;
+ 
++	// Generated boxes participate in layout while retaining their originating
++	// element's selector identity. Hosts create them before/after normal children.
++	enum class PseudoElement { None, Before, After, Internal, Placeholder };
++	PseudoElement GetPseudoElement() const { return pseudo_element; }
++	void SetPseudoElement(PseudoElement value) {
++		if (pseudo_element == value) return;
++		pseudo_element = value;
++		DirtyDefinition(DirtyNodes::Self);
++	}
++
+ 	/** @name Classes
+ 	 */
+ 	//@{
+@@ -107,6 +118,10 @@ public:
+ 	/// Returns the area the element uses as its clip area.
+ 	/// @return The box area used as the element's clip area.
+ 	BoxArea GetClipArea() const;
++	/// Narrows the clip area from its right edge, which then always clips: a control part beside the content, such
++	/// as a search field's cancel button, keeps the content from painting under it.
++	void SetClipAreaRightInset(float inset);
++	float GetClipAreaRightInset() const;
+ 
+ 	/// Sets the dimensions of the element's scrollable overflow rectangle. This is the tightest fitting box surrounding
+ 	/// all of this element's logical children, and the element's padding box.
+@@ -175,6 +190,10 @@ public:
+ 	/// @param[in] value The new property to set.
+ 	/// @return True if the property parsed successfully, false otherwise.
+ 	bool SetProperty(const String& name, const String& value);
++	/// Sets an author inline declaration, or removes it for an empty value. Properties the element's transition list
++	/// covers animate from their current values to the declared ones (CSS Transitions 1 §3).
++	/// @return True if the declaration parsed successfully, false otherwise.
++	bool SetInlineProperty(const String& name, const String& value);
+ 	/// Sets a local property override on the element to a pre-parsed value.
+ 	/// @param[in] id The id of the new property.
+ 	/// @param[in] property The parsed property to set.
+@@ -551,6 +570,8 @@ public:
+ 	/// @param[in] selector The selector or comma-separated selectors to match against.
+ 	/// @return True if the element matches the given RCSS selector query, false otherwise.
+ 	bool Matches(const String& selector);
++	bool IsInlineSizeContainer() const;
++	bool MatchesContainerSize(float max_width, bool include_self = false) const;
+ 	/// Checks if the provided element is a descendant of the current element.
+ 	/// @param[in] element The element to test with.
+ 	/// @return True if the provided element is a descendant of this element, false otherwise.
+@@ -571,7 +592,7 @@ public:
+ 	/// Returns the element's scrollbar functionality.
+ 	ElementScroll* GetElementScroll() const;
+ 	/// Returns the element's nearest scroll container for any non-zero axis in the scroll delta, if any. Defaults to both axes.
+-	Element* GetClosestScrollableContainer(Vector2f scroll_delta = Vector2f(1.f));
++	Element* GetClosestScrollableContainer(Vector2f scroll_delta = Vector2f(1.f), Vector2f* allowed_delta = nullptr);
+ 	/// Returns the element's transform state.
+ 	const TransformState* GetTransformState() const noexcept;
+ 	/// Returns the data model of this element.
+@@ -698,6 +719,8 @@ private:
+ 
+ 	/// Removes all transitions that are no longer part of the element's 'transition' property.
+ 	void HandleTransitionProperty();
++	/// Ends an animation's hold on its property, restoring the inline declaration a transition ran towards.
++	void ReleaseAnimatedProperty(const ElementAnimation& animation);
+ 
+ 	/// Starts new animations and removes animations no longer part of the element's 'animation' property.
+ 	void HandleAnimationProperty();
+@@ -730,9 +753,11 @@ private:
+ 
+ 	// Defines which box area to use for clipping; this is usually padding, but may be content.
+ 	BoxArea clip_area;
++	float clip_area_right_inset = 0;
+ 
+ 	// Original tag this element came from.
+ 	String tag;
++	PseudoElement pseudo_element = PseudoElement::None;
+ 
+ 	// The optional, unique ID of this object.
+ 	String id;
+@@ -785,9 +810,12 @@ private:
+ 	ElementAnimationList animations;
+ 
+ 	ElementMeta* meta;
++	// A decorator-local paint box never changes layout or the authored tree.
++	const RenderBox* decorator_render_box = nullptr;
+ 
+ 	friend class Rml::Context;
+ 	friend class Rml::ElementStyle;
++	friend class Rml::ElementEffects;
+ 	friend class Rml::ContainerBox;
+ 	friend class Rml::InlineLevelBox;
+ 	friend class Rml::ReplacedBox;
+diff --git a/Include/RmlUi/Core/ElementScroll.h b/Include/RmlUi/Core/ElementScroll.h
+index 7a668cf..323f67a 100644
+--- a/Include/RmlUi/Core/ElementScroll.h
++++ b/Include/RmlUi/Core/ElementScroll.h
+@@ -29,6 +29,8 @@ public:
+ 	/// Disables and hides one of the scrollbars.
+ 	/// @param[in] orientation Which scrollbar (vertical or horizontal) to disable.
+ 	void DisableScrollbar(Orientation orientation);
++	/// Reserves layout space without painting a scrollbar until it overflows.
++	void ReserveScrollbar(Orientation orientation, float element_width);
+ 
+ 	/// Updates the position of the scrollbar.
+ 	/// @param[in] orientation Which scrollbar (vertical or horizontal) to update).
+@@ -57,6 +59,7 @@ private:
+ 		Element* element = nullptr;
+ 		UniquePtr<WidgetScroll> widget;
+ 		bool enabled = false;
++		bool reserved = false;
+ 		float size = 0;
+ 	};
+ 
+diff --git a/Include/RmlUi/Core/ElementUtilities.h b/Include/RmlUi/Core/ElementUtilities.h
+index 29eb922..445e10c 100644
+--- a/Include/RmlUi/Core/ElementUtilities.h
++++ b/Include/RmlUi/Core/ElementUtilities.h
+@@ -46,16 +46,16 @@ public:
+ 	/// @param[in] class_name Class name to search for.
+ 	static void GetElementsByClassName(ElementList& elements, Element* root_element, const String& class_name);
+ 
+-	/// Returns an element's density-independent pixel ratio, defined by its context.
++	/// Returns an element's density-independent pixel ratio, defined by its context and scaled by its effective zoom.
+ 	/// @param[in] element The element to determine the density-independent pixel ratio for.
+-	/// @return The density-independent pixel ratio of the context, or 1.0 if no context assigned.
++	/// @return The density-independent pixel ratio of the context, or 1.0 if no context assigned, times the element's zoom.
+ 	static float GetDensityIndependentPixelRatio(Element* element);
+ 	/// Returns the width of a string rendered within the context of the given element.
+ 	/// @param[in] element The element to measure the string from.
+ 	/// @param[in] string The string to measure.
+ 	/// @param[in] prior_character The character placed just before this string, used for kerning.
+ 	/// @return The string width, in pixels.
+-	static int GetStringWidth(Element* element, StringView string, Character prior_character = Character::Null);
++	static float GetStringWidth(Element* element, StringView string, Character prior_character = Character::Null);
+ 
+ 	/// Generates the clipping region for an element.
+ 	/// @param[in] element The element to generate the clipping region for.
+diff --git a/Source/Core/Context.cpp b/Source/Core/Context.cpp
+index 31e798a..838910c 100644
+--- a/Source/Core/Context.cpp
++++ b/Source/Core/Context.cpp
+@@ -12,6 +12,7 @@
+ #include "../../Include/RmlUi/Core/StreamMemory.h"
+ #include "../../Include/RmlUi/Core/SystemInterface.h"
+ #include "DataModel.h"
++#include "ElementEffects.h"
+ #include "EventDispatcher.h"
+ #include "PluginRegistry.h"
+ #include "ScrollController.h"
+@@ -20,6 +21,8 @@
+ #include <clocale>
+ #include <iterator>
+ #include <limits>
++#include <stdexcept>
++#include "../../Include/RmlUi/Core/StyleSheet.h"
+ 
+ namespace Rml {
+ 
+@@ -202,16 +205,46 @@ bool Context::Update()
+ 	root->dirty_definition = false;
+ 	root->dirty_child_definitions = false;
+ 
+-	root->Update(density_independent_pixel_ratio, Vector2f(dimensions));
+-
+-	for (int i = 0; i < root->GetNumChildren(); ++i)
+-	{
+-		if (auto doc = root->GetChild(i)->GetOwnerDocument())
+-		{
+-			doc->UpdateLayout();
+-			doc->UpdatePosition();
+-		}
+-	}
++    // Query results depend on the settled content box, not on temporary boxes
++    // used during intrinsic sizing. Iterate only while a threshold result or
++    // container identity changes. Inline containment breaks child-size feedback.
++    const auto snapshot = [&] {
++        Vector<Pair<const Element*, Vector<bool>>> result;
++        for (int i = 0; i < root->GetNumChildren(); ++i) {
++            auto* doc = root->GetChild(i)->GetOwnerDocument();
++            const auto* sheet = doc ? doc->GetStyleSheet() : nullptr;
++            if (!sheet || sheet->GetContainerQueryWidths().empty()) continue;
++            const auto visit = [&](const auto& self, const Element* element) -> void {
++                if (element->GetComputedValues().display() == Style::Display::None) return;
++                if (element->IsInlineSizeContainer()) {
++                    Vector<bool> matches;
++                    for (const float width : sheet->GetContainerQueryWidths()) matches.push_back(element->MatchesContainerSize(width, true));
++                    result.emplace_back(element, std::move(matches));
++                }
++                for (int child = 0; child < element->GetNumChildren(); ++child) self(self, element->GetChild(child));
++            };
++            visit(visit, doc);
++        }
++        return result;
++    };
++    auto previous_queries = snapshot();
++    size_t max_passes = previous_queries.size() + 2;
++    for (size_t pass = 0;; ++pass) {
++        root->Update(density_independent_pixel_ratio, Vector2f(dimensions));
++        for (int i = 0; i < root->GetNumChildren(); ++i) {
++            if (auto doc = root->GetChild(i)->GetOwnerDocument()) {
++                doc->UpdateLayout();
++                doc->UpdatePosition();
++            }
++        }
++        auto queries = snapshot();
++        if (queries == previous_queries) break;
++        max_passes = std::max(max_passes, queries.size() + 2);
++        if (pass >= max_passes) throw std::runtime_error("Container query layout did not converge.");
++        NotifyContainerQueryChange();
++        previous_queries = std::move(queries);
++        root->dirty_definition = true;
++    }
+ 
+ 	// Release any documents that were unloaded during the update.
+ 	ReleaseUnloadedDocuments();
+@@ -716,7 +749,11 @@ bool Context::ProcessMouseButtonDown(int button_index, int key_modifier_state)
+ 
+ 		// Dispatch a mouse scroll event, this gives elements an opportunity to block autoscroll from being initialized.
+ 		if (hover->DispatchEvent(EventId::Mousescroll, scroll_parameters))
+-			scroll_controller->ActivateAutoscroll(hover->GetClosestScrollableContainer(), mouse_position);
++			{
++			Vector2f allowed_axes(1.f);
++			Element* target = hover->GetClosestScrollableContainer(allowed_axes, &allowed_axes);
++			scroll_controller->ActivateAutoscroll(target, mouse_position, allowed_axes);
++		}
+ 	}
+ 
+ 	return !IsMouseInteracting();
+@@ -825,8 +862,8 @@ bool Context::ProcessMouseWheel(Vector2f wheel_delta, int key_modifier_state)
+ 		return false;
+ 
+ 	const float unit_scroll_length = UNIT_SCROLL_LENGTH * density_independent_pixel_ratio;
++	Element* target = hover->GetClosestScrollableContainer(wheel_delta, &wheel_delta);
+ 	const Vector2f scroll_length = wheel_delta * unit_scroll_length;
+-	Element* target = hover->GetClosestScrollableContainer(wheel_delta);
+ 
+ 	if (scroll_controller->GetMode() == ScrollController::Mode::Smoothscroll && scroll_controller->GetTarget() == target)
+ 		scroll_controller->IncrementSmoothscrollTarget(scroll_length);
+@@ -907,7 +944,8 @@ bool Context::ProcessTouchStart(const Touch& touch, int key_modifier_state)
+ 	state->scrolling_last_time = GetSystemInterface()->GetElapsedTime();
+ 
+ 	Element* touch_element = GetElementAtPoint(touch.position);
+-	state->scroll_container = touch_element ? touch_element->GetClosestScrollableContainer() : nullptr;
++	state->scroll_allowed_axes = Vector2f(1.f);
++	state->scroll_container = touch_element ? touch_element->GetClosestScrollableContainer(state->scroll_allowed_axes, &state->scroll_allowed_axes) : nullptr;
+ 
+ 	// reset any scrolling when we touch the element
+ 	if (state->scroll_container && scroll_controller->GetTarget() == state->scroll_container)
+@@ -942,7 +980,7 @@ bool Context::ProcessTouchMove(const Touch& touch, int key_modifier_state)
+ 		else if (delta.x != 0 || delta.y != 0)
+ 		{
+ 			// Use instant scrolling when touch is pressed even when default scroll behavior is smooth.
+-			scroll_controller->InstantScrollOnTarget(state->scroll_container, -delta);
++			scroll_controller->InstantScrollOnTarget(state->scroll_container, -delta * state->scroll_allowed_axes);
+ 
+ 			const double current_time = GetSystemInterface()->GetElapsedTime();
+ 
+@@ -1010,7 +1048,7 @@ bool Context::ProcessTouchEnd(const Touch& touch, int key_modifier_state)
+ 			if (elapsed_time_y > 0)
+ 				velocity.y /= elapsed_time_y;
+ 
+-			scroll_controller->ActivateInertia(state->scroll_container, velocity);
++			scroll_controller->ActivateInertia(state->scroll_container, velocity * state->scroll_allowed_axes);
+ 		}
+ 	}
+ 
+@@ -1440,10 +1478,11 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
+ 	}
+ 
+ 	// Ignore elements whose pointer events are disabled.
+-	if (element->GetComputedValues().pointer_events() == Style::PointerEvents::None)
++	if (!element->IsVisible(true) || element->GetComputedValues().pointer_events() == Style::PointerEvents::None)
+ 		return nullptr;
+ 
+ 	// Projection may fail if we have a singular transformation matrix.
++	const Vector2f window_point = point;
+ 	bool projection_result = element->Project(point);
+ 
+ 	// Check if the point is actually within this element.
+@@ -1454,6 +1493,8 @@ Element* Context::GetElementAtPoint(Vector2f point, const Element* ignore_elemen
+ 		Rectanglei clip_region;
+ 		if (ElementUtilities::GetClippingRegion(element, clip_region))
+ 			within_element = clip_region.Contains(Vector2i(point));
++		// Points a clip-path of the element or an ancestor excludes do not hit it.
++		within_element = within_element && ElementEffects::ClipPathHits(element, window_point);
+ 	}
+ 
+ 	if (within_element)
+diff --git a/Source/Core/Element.cpp b/Source/Core/Element.cpp
+index f4b656a..f551eb4 100644
+--- a/Source/Core/Element.cpp
++++ b/Source/Core/Element.cpp
+@@ -30,6 +30,7 @@
+ #include "PluginRegistry.h"
+ #include "Pool.h"
+ #include "PropertiesIterator.h"
++#include "PropertyParserAnimation.h"
+ #include "StyleSheetNode.h"
+ #include "StyleSheetParser.h"
+ #include "TransformState.h"
+@@ -148,7 +149,8 @@ void Element::Update(float dp_ratio, Vector2f vp_dimensions)
+ 	for (size_t i = 0; i < children.size(); i++)
+ 		children[i]->Update(dp_ratio, vp_dimensions);
+ 
+-	if (!animations.empty() && IsVisible(true))
++	// A running animation steps by clamped deltas, visible or not.
++	if (std::any_of(animations.begin(), animations.end(), [](const ElementAnimation& animation) { return !animation.IsComplete(); }))
+ 	{
+ 		if (Context* ctx = GetContext())
+ 			ctx->RequestNextUpdate(0);
+@@ -187,6 +189,16 @@ void Element::Render()
+ 
+ 	UpdateAbsoluteOffsetAndRenderBoxData();
+ 
++	// A fully transparent group paints nothing.
++	if (GetComputedValues().group_opacity() <= 0.f)
++		return;
++
++	// A clip-path enclosing no area hides the element and its stacking context, which it always establishes.
++	bool clipped_away = false;
++	ElementEffects::GetClipPath(this, clipped_away);
++	if (clipped_away)
++		return;
++
+ 	if (stacking_context_dirty)
+ 		BuildLocalStackingContext();
+ 
+@@ -195,7 +207,7 @@ void Element::Render()
+ 
+ 	meta->effects.RenderEffects(RenderStage::Enter);
+ 
+-	if (ElementUtilities::SetClippingRegion(this))
++	if (IsVisible() && ElementUtilities::SetClippingRegion(this))
+ 	{
+ 		meta->background_border.Render(this);
+ 		meta->effects.RenderEffects(RenderStage::Decoration);
+@@ -417,6 +429,16 @@ BoxArea Element::GetClipArea() const
+ 	return clip_area;
+ }
+ 
++void Element::SetClipAreaRightInset(float inset)
++{
++	clip_area_right_inset = inset;
++}
++
++float Element::GetClipAreaRightInset() const
++{
++	return clip_area_right_inset;
++}
++
+ void Element::SetScrollableOverflowRectangle(Vector2f _scrollable_overflow_rectangle, bool clamp_scroll_offset)
+ {
+ 	if (scrollable_overflow_rectangle != _scrollable_overflow_rectangle)
+@@ -482,6 +504,7 @@ const Box& Element::GetBox(int index, Vector2f& offset)
+ 
+ RenderBox Element::GetRenderBox(BoxArea fill_area, int index)
+ {
++	if (decorator_render_box) return *decorator_render_box;
+ 	RMLUI_ASSERTMSG(fill_area >= BoxArea::Border && fill_area <= BoxArea::Content,
+ 		"Render box can only be generated with fill area of border, padding or content.");
+ 
+@@ -520,7 +543,15 @@ RenderBox Element::GetRenderBox(BoxArea fill_area, int index)
+ 	case BoxArea::Auto: RMLUI_ERROR;
+ 	}
+ 
+-	return RenderBox{inner_size, box.offset, edge_sizes, meta->computed_values.border_radius()};
++	const Vector2f border_size = box.padding_size + box.box.GetFrameSize(BoxArea::Border);
++	const auto computed_radii = meta->computed_values.border_radius();
++	CornerSizes radii;
++	for (size_t i = 0; i < radii.size(); ++i)
++	{
++		const auto& radius = computed_radii[i];
++		radii[i] = Math::Max(radius.type == Style::LengthPercentage::Percentage ? radius.value * border_size * 0.01f : radius.value, Vector2f(0));
++	}
++	return RenderBox{inner_size, box.offset, edge_sizes, radii};
+ }
+ 
+ int Element::GetNumBoxes()
+@@ -568,12 +599,12 @@ bool Element::IsPointWithinElement(const Vector2f point)
+ 
+ bool Element::IsVisible(bool include_ancestors) const
+ {
+-	if (!include_ancestors)
++	if (!visible || !include_ancestors)
+ 		return visible;
+ 	const Element* element = this;
+ 	while (element)
+ 	{
+-		if (!element->visible)
++		if (element->GetComputedValues().display() == Style::Display::None)
+ 			return false;
+ 		element = element->parent;
+ 	}
+@@ -1155,7 +1186,8 @@ void Element::GetInnerRML(String& content) const
+ {
+ 	for (int i = 0; i < GetNumChildren(); i++)
+ 	{
+-		children[i]->GetRML(content);
++		if (children[i]->GetPseudoElement() == PseudoElement::None)
++			children[i]->GetRML(content);
+ 	}
+ }
+ 
+@@ -1181,6 +1213,8 @@ void Element::SetInnerRML(const String& rml)
+ bool Element::Focus(bool focus_visible)
+ {
+ 	// Are we allowed focus?
++	if (!IsVisible(true))
++		return false;
+ 	Style::Focus focus_property = meta->computed_values.focus();
+ 	if (focus_property == Style::Focus::None)
+ 		return false;
+@@ -1546,7 +1580,7 @@ static Element* QuerySelectorMatchRecursive(const StyleSheetNodeListRaw& nodes,
+ 	for (int i = 0; i < num_children; i++)
+ 	{
+ 		Element* child = element->GetChild(i);
+-		if (child->GetTagName() == "#text")
++		if (child->GetTagName() == "#text" || child->GetPseudoElement() != Element::PseudoElement::None)
+ 			continue;
+ 
+ 		for (const StyleSheetNode* node : nodes)
+@@ -1570,7 +1604,7 @@ static void QuerySelectorAllMatchRecursive(ElementList& matching_elements, const
+ 	for (int i = 0; i < num_children; i++)
+ 	{
+ 		Element* child = element->GetChild(i);
+-		if (child->GetTagName() == "#text")
++		if (child->GetTagName() == "#text" || child->GetPseudoElement() != Element::PseudoElement::None)
+ 			continue;
+ 
+ 		for (const StyleSheetNode* node : nodes)
+@@ -1694,6 +1728,30 @@ void Element::OnUpdate() {}
+ 
+ void Element::OnRender() {}
+ 
++bool Element::IsInlineSizeContainer() const
++{
++    if (meta->style.GetProperty(PropertyId::ContainerType)->Get<int>() != 1 || const_cast<Element*>(this)->IsReplaced()) return false;
++    switch (GetComputedValues().display()) {
++    case Style::Display::Block: case Style::Display::FlowRoot: case Style::Display::InlineBlock:
++    case Style::Display::Flex: case Style::Display::InlineFlex: case Style::Display::Grid: case Style::Display::InlineGrid: return true;
++    default: return false;
++    }
++}
++
++bool Element::MatchesContainerSize(float max_width, bool include_self) const
++{
++    for (auto* ancestor = include_self ? this : GetParentNode(); ancestor; ancestor = ancestor->GetParentNode()) {
++        if (ancestor->GetComputedValues().display() == Style::Display::None) return false;
++        if (!ancestor->IsInlineSizeContainer()) continue;
++        // The container's size compares in its own zoomed pixels.
++        const float density = (ancestor->GetContext() ? ancestor->GetContext()->GetDensityIndependentPixelRatio() : 1.f) *
++            ancestor->GetComputedValues().zoom();
++        const float content_width = ancestor->main_box.GetSize().x - ancestor->GetElementScroll()->GetScrollbarSize(ElementScroll::VERTICAL);
++        return content_width <= max_width * density;
++    }
++    return false;
++}
++
+ void Element::OnResize() {}
+ 
+ void Element::OnLayout() {}
+@@ -1755,23 +1813,52 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+ 		}
+ 		else if (attribute == "style")
+ 		{
++			PropertyDictionary properties;
+ 			if (value.GetType() == Variant::STRING)
+ 			{
+-				PropertyDictionary properties;
+ 				StyleSheetParser parser;
+ 				parser.ParseProperties(properties, value.GetReference<String>());
++			}
++			else if (value.GetType() != Variant::NONE)
++				Log::Message(Log::LT_WARNING, "Invalid 'style' attribute, string type required. In element: %s", GetAddress().c_str());
+ 
++			// The attribute is the element's inline declaration block (CSSOM): a replaced or removed value drops the
++			// declarations it no longer makes.
++			PropertyIdSet declared;
++			for (const auto& name_value : properties.GetProperties())
++				declared.Insert(name_value.first);
++			PropertyIdSet dropped = meta->style_attribute_properties;
++			for (const PropertyId id : declared)
++				dropped.Erase(id);
++			meta->style.ApplyInlineChange(declared | dropped, [&] {
++				for (const PropertyId id : dropped)
++					meta->style.RemoveProperty(id);
+ 				for (const auto& name_value : properties.GetProperties())
+ 					meta->style.SetProperty(name_value.first, name_value.second);
++			});
++			meta->style_attribute_properties = declared;
++
++			const auto& custom_properties = properties.GetCustomProperties();
++			for (const String& name : meta->style_attribute_custom_properties)
++				if (custom_properties.find(name) == custom_properties.end())
++					meta->style.RemoveCustomProperty(name);
++			meta->style_attribute_custom_properties.clear();
++			for (const auto& name_value : custom_properties)
++			{
++				meta->style.SetCustomProperty(name_value.first, name_value.second);
++				meta->style_attribute_custom_properties.push_back(name_value.first);
++			}
+ 
+-				for (const auto& name_value : properties.GetCustomProperties())
+-					meta->style.SetCustomProperty(name_value.first, name_value.second);
+-
+-				for (const auto& [shorthand_id, property] : properties.GetVarShorthands())
+-					meta->style.SetVarShorthand(shorthand_id, property);
++			const auto& var_shorthands = properties.GetVarShorthands();
++			for (const ShorthandId id : meta->style_attribute_var_shorthands)
++				if (var_shorthands.find(id) == var_shorthands.end())
++					meta->style.RemoveVarShorthand(id);
++			meta->style_attribute_var_shorthands.clear();
++			for (const auto& [shorthand_id, property] : var_shorthands)
++			{
++				meta->style.SetVarShorthand(shorthand_id, property);
++				meta->style_attribute_var_shorthands.push_back(shorthand_id);
+ 			}
+-			else if (value.GetType() != Variant::NONE)
+-				Log::Message(Log::LT_WARNING, "Invalid 'style' attribute, string type required. In element: %s", GetAddress().c_str());
+ 		}
+ 		else if (attribute == "lang")
+ 		{
+@@ -1809,6 +1896,11 @@ void Element::OnAttributeChange(const ElementAttributes& changed_attributes)
+ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ {
+ 	RMLUI_ZoneScoped;
++    if (changed_properties.Contains(PropertyId::ContainerType) ||
++        (changed_properties.Contains(PropertyId::Display) && meta->style.GetProperty(PropertyId::ContainerType)->Get<int>() == 1)) {
++        for (const auto& child : children) child->DirtyDefinition(DirtyNodes::Self);
++        if (auto* context = GetContext()) context->NotifyContainerQueryChange();
++    }
+ 	const bool top_right_bottom_left_changed = (           //
+ 		changed_properties.Contains(PropertyId::Top) ||    //
+ 		changed_properties.Contains(PropertyId::Right) ||  //
+@@ -1884,14 +1976,20 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		changed_properties.Contains(PropertyId::TransformOriginY) || changed_properties.Contains(PropertyId::TransformOriginZ);
+ 
+ 	// Update the z-index and stacking context.
+-	if (changed_properties.Contains(PropertyId::ZIndex) || filter_or_mask_changed || perspective_changed || transform_changed)
++	if (changed_properties.Contains(PropertyId::ZIndex) || changed_properties.Contains(PropertyId::Isolation) ||
++		changed_properties.Contains(PropertyId::Contain) || filter_or_mask_changed || perspective_changed || transform_changed ||
++		changed_properties.Contains(PropertyId::ClipPath) || changed_properties.Contains(PropertyId::Opacity))
+ 	{
+ 		const Style::ZIndex z_index_property = meta->computed_values.z_index();
++		const Property* clip_path = GetLocalProperty(PropertyId::ClipPath) ? GetProperty(PropertyId::ClipPath) : nullptr;
++		const bool has_clip_path = clip_path && StringUtilities::ToLower(StringUtilities::StripWhitespace(clip_path->Get<String>())) != "none";
+ 
+ 		const float new_z_index = (z_index_property.type == Style::ZIndex::Auto ? 0.f : z_index_property.value);
+ 		const bool enable_local_stacking_context = (z_index_property.type != Style::ZIndex::Auto || local_stacking_context_forced ||
+ 			meta->computed_values.has_filter() || meta->computed_values.has_backdrop_filter() || meta->computed_values.has_mask_image() ||
+-			meta->computed_values.has_local_transform() || meta->computed_values.has_local_perspective());
++			meta->computed_values.has_local_transform() || meta->computed_values.has_local_perspective() || meta->computed_values.isolation() == Style::Isolation::Isolate ||
++			meta->computed_values.contain() != Style::Contain::None ||
++			has_clip_path || meta->computed_values.group_opacity() < 1.f);
+ 
+ 		if (z_index != new_z_index || local_stacking_context != enable_local_stacking_context)
+ 		{
+@@ -1913,9 +2011,19 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		}
+ 	}
+ 
++	// A flex item's order re-indexes the stacking context it paints in.
++	if (changed_properties.Contains(PropertyId::Order) && parent)
++		parent->DirtyStackingContext();
++
+ 	// Dirty the background if it's changed.
+ 	if (border_radius_changed ||                                    //
+ 		changed_properties.Contains(PropertyId::BackgroundColor) || //
++		changed_properties.Contains(PropertyId::BorderImageSource) ||
++		changed_properties.Contains(PropertyId::BorderImageSlice) ||
++		changed_properties.Contains(PropertyId::BorderImageWidth) ||
++		changed_properties.Contains(PropertyId::BorderImageOutset) ||
++		changed_properties.Contains(PropertyId::BorderImageRepeat) ||
++		changed_properties.Contains(PropertyId::BackgroundClip) ||  //
+ 		changed_properties.Contains(PropertyId::Opacity) ||         //
+ 		changed_properties.Contains(PropertyId::ImageColor) ||      //
+ 		changed_properties.Contains(PropertyId::BoxShadow))         //
+@@ -1933,6 +2041,10 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		changed_properties.Contains(PropertyId::BorderRightColor) ||  //
+ 		changed_properties.Contains(PropertyId::BorderBottomColor) || //
+ 		changed_properties.Contains(PropertyId::BorderLeftColor) ||   //
++		changed_properties.Contains(PropertyId::BorderTopStyle) ||    //
++		changed_properties.Contains(PropertyId::BorderRightStyle) ||  //
++		changed_properties.Contains(PropertyId::BorderBottomStyle) || //
++		changed_properties.Contains(PropertyId::BorderLeftStyle) ||   //
+ 		changed_properties.Contains(PropertyId::Opacity))
+ 	{
+ 		meta->background_border.DirtyBorder();
+@@ -1958,6 +2070,14 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		meta->effects.DirtyEffectsData();
+ 	}
+ 
++	// A zoom change dirties every local property; what painting resolves on its own follows it as a dp ratio change does.
++	if (changed_properties.Contains(PropertyId::Zoom))
++	{
++		meta->effects.DirtyEffects();
++		meta->background_border.DirtyBackground();
++		OnDpRatioChange();
++	}
++
+ 	if (perspective_changed)
+ 		DirtyTransformState(true, false);
+ 
+@@ -1965,7 +2085,8 @@ void Element::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		DirtyTransformState(false, true);
+ 
+ 	// Check for `animation' changes
+-	if (changed_properties.Contains(PropertyId::Animation))
++	if (changed_properties.Contains(PropertyId::Animation) || changed_properties.Contains(PropertyId::AnimationDelay) ||
++		changed_properties.Contains(PropertyId::AnimationDuration))
+ 	{
+ 		dirty_animation = true;
+ 	}
+@@ -1995,23 +2116,22 @@ bool Element::IsLayoutDirty()
+ 	return false;
+ }
+ 
+-Element* Element::GetClosestScrollableContainer(Vector2f scroll_delta)
++Element* Element::GetClosestScrollableContainer(Vector2f scroll_delta, Vector2f* allowed_delta)
+ {
+ 	using namespace Style;
+-
+-	const Overflow overflow_x = meta->computed_values.overflow_x();
+-	const Overflow overflow_y = meta->computed_values.overflow_y();
+-	const bool scrollable_x =
+-		(scroll_delta.x != 0.f && (overflow_x == Overflow::Auto || overflow_x == Overflow::Scroll) && GetScrollWidth() > GetClientWidth());
+-	const bool scrollable_y =
+-		(scroll_delta.y != 0.f && (overflow_y == Overflow::Auto || overflow_y == Overflow::Scroll) && GetScrollHeight() > GetClientHeight());
+-
+-	if (scrollable_x || scrollable_y || meta->computed_values.overscroll_behavior() == OverscrollBehavior::Contain)
+-		return this;
+-	else if (parent)
+-		return parent->GetClosestScrollableContainer(scroll_delta);
+-
+-	return nullptr;
++	const auto& values = meta->computed_values;
++	const auto scrollable = [](Overflow overflow) { return overflow == Overflow::Auto || overflow == Overflow::Scroll; };
++	const auto container = [](Overflow overflow) { return overflow == Overflow::Hidden || overflow == Overflow::Auto || overflow == Overflow::Scroll; };
++	const bool scrollable_x = scroll_delta.x != 0.f && scrollable(values.overflow_x()) && GetScrollWidth() > GetClientWidth();
++	const bool scrollable_y = scroll_delta.y != 0.f && scrollable(values.overflow_y()) && GetScrollHeight() > GetClientHeight();
++	// RmlUi retains the nearest scrollable target at its boundary. Containment
++	// also stops an axis at a zero-extent scroll container, without blocking the
++	// other axis or turning an ordinary visible box into a scroll container.
++	if (!scrollable_x && container(values.overflow_x()) && values.overscroll_behavior_x() != OverscrollBehavior::Auto) scroll_delta.x = 0.f;
++	if (!scrollable_y && container(values.overflow_y()) && values.overscroll_behavior_y() != OverscrollBehavior::Auto) scroll_delta.y = 0.f;
++	if (allowed_delta) *allowed_delta = scroll_delta;
++	if (scrollable_x || scrollable_y || scroll_delta == Vector2f(0.f)) return this;
++	return parent ? parent->GetClosestScrollableContainer(scroll_delta, allowed_delta) : nullptr;
+ }
+ 
+ void Element::ProcessDefaultAction(Event& event)
+@@ -2179,6 +2299,7 @@ void Element::SetParent(Element* _parent)
+ 	// Assumes we are already detached from the hierarchy or we are detaching now.
+ 	RMLUI_ASSERT(!parent || !_parent);
+ 
++	meta->style.ReparentInheritDeclarations(parent, _parent);
+ 	parent = _parent;
+ 
+ 	if (parent)
+@@ -2382,11 +2503,27 @@ void Element::BuildLocalStackingContext()
+ 
+ void Element::AddChildrenToStackingContext(Vector<StackingContextChild>& stacking_children)
+ {
+-	bool is_flex_container = (GetDisplay() == Style::Display::Flex);
++	bool is_flex_container = (GetDisplay() == Style::Display::Flex || GetDisplay() == Style::Display::Grid || GetDisplay() == Style::Display::InlineGrid);
+ 	const int num_children = (int)children.size();
++	const int num_dom_children = num_children - num_non_dom_children;
++	// A flex container's items paint in order-modified document order (CSS Flexbox 5.4).
++	const auto order = [](Element* element) { return element->GetProperty(PropertyId::Order)->Get<float>(); };
++	if (is_flex_container &&
++		std::any_of(children.begin(), children.begin() + num_dom_children, [&](const ElementPtr& child) { return order(child.get()) != 0.f; }))
++	{
++		Vector<Element*> items;
++		for (int i = 0; i < num_dom_children; ++i)
++			items.push_back(children[i].get());
++		std::stable_sort(items.begin(), items.end(), [&](Element* a, Element* b) { return order(a) < order(b); });
++		for (Element* item : items)
++			item->AddToStackingContext(stacking_children, true, false);
++		for (int i = num_dom_children; i < num_children; ++i)
++			children[i]->AddToStackingContext(stacking_children, true, true);
++		return;
++	}
+ 	for (int i = 0; i < num_children; ++i)
+ 	{
+-		const bool is_non_dom_element = (i >= num_children - num_non_dom_children);
++		const bool is_non_dom_element = (i >= num_dom_children);
+ 		children[i]->AddToStackingContext(stacking_children, is_flex_container, is_non_dom_element);
+ 	}
+ }
+@@ -2395,7 +2532,7 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+ {
+ 	using Style::Display;
+ 
+-	if (!IsVisible())
++	if (GetDisplay() == Display::None)
+ 		return;
+ 
+ 	const Display display = GetDisplay();
+@@ -2446,12 +2583,14 @@ void Element::AddToStackingContext(Vector<StackingContextChild>& stacking_childr
+ 		case Display::FlowRoot:
+ 		case Display::Table:
+ 		case Display::Flex:
++		case Display::Grid:
+ 			order = RenderOrder::Block;
+ 			render_as_atomic_unit = (display == Display::Table || is_flex_item);
+ 			break;
+ 
+ 		case Display::Inline:
+ 		case Display::InlineBlock:
++		case Display::InlineGrid:
+ 		case Display::InlineFlex:
+ 		case Display::InlineTable:
+ 			order = RenderOrder::Inline;
+@@ -2507,6 +2646,11 @@ Element* Element::ClosestStackingContextContainer()
+ 
+ void Element::DirtyDefinition(DirtyNodes dirty_nodes)
+ {
++	// A relative selector can depend on a changed descendant or following sibling.
++	// Only sheets which reach :has() need the wider definition invalidation.
++	if (auto* document = GetOwnerDocument(); document && document != this)
++		if (const auto* sheet = document->GetStyleSheet(); sheet && sheet->HasRelationalSelectors())
++			document->dirty_definition = true;
+ 	switch (dirty_nodes)
+ 	{
+ 	case DirtyNodes::Self: dirty_definition = true; break;
+@@ -2628,8 +2772,10 @@ ElementAnimationList::iterator Element::StartAnimation(PropertyId property_id, c
+ 	if (value.definition)
+ 	{
+ 		ElementAnimationOrigin origin = (initiated_by_animation_property ? ElementAnimationOrigin::Animation : ElementAnimationOrigin::User);
+-		double start_time = Clock::GetElapsedTime() + (double)delay;
++		// A negative delay starts the animation now, part-way through its timeline.
++		double start_time = Clock::GetElapsedTime() + (double)Math::Max(delay, 0.0f);
+ 		*it = ElementAnimation{property_id, origin, value, *this, start_time, 0.0f, num_iterations, alternate_direction};
++		it->SetStartOffset(Math::Max(-delay, 0.0f));
+ 	}
+ 
+ 	if (!it->IsInitalized())
+@@ -2673,8 +2819,18 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+ 	if (it != animations.end() && !it->IsTransition())
+ 		return false;
+ 
++	// CSS Transitions 1 §3: a running transition already ending at the after-change value continues unchanged.
++	std::optional<Property> declared;
++	if (it != animations.end())
++	{
++		if (it->GetTarget() == target_value)
++			return true;
++		declared = it->GetDeclared();
++	}
++
+ 	float duration = transition.duration;
+-	double start_time = Clock::GetElapsedTime() + (double)transition.delay;
++	// A negative delay starts the transition now, part-way through.
++	double start_time = Clock::GetElapsedTime() + (double)Math::Max(transition.delay, 0.0f);
+ 
+ 	if (it == animations.end())
+ 	{
+@@ -2691,17 +2847,60 @@ bool Element::StartTransition(const Transition& transition, const Property& star
+ 		// Replace old transition
+ 		*it = ElementAnimation{transition.id, ElementAnimationOrigin::Transition, start_value, *this, start_time, 0.0f, 1, false};
+ 	}
++	it->SetStartOffset(Math::Max(-transition.delay, 0.0f));
+ 
+ 	bool result = it->AddKey(duration, target_value, *this, transition.tween, true);
+ 
+ 	if (result)
+-		SetProperty(transition.id, start_value);
++	{
++		it->SetTarget(target_value);
++		it->SetDeclared(std::move(declared));
++		Property start = start_value;
++		start.important = true;
++		SetProperty(transition.id, start);
++	}
+ 	else
+ 		animations.erase(it);
+ 
+ 	return result;
+ }
+ 
++void Element::ReleaseAnimatedProperty(const ElementAnimation& animation)
++{
++	// The inline declaration a transition animated towards holds its value again.
++	if (const auto& declared = animation.GetDeclared())
++		meta->style.SetProperty(animation.GetPropertyId(), *declared);
++	else
++		RemoveProperty(animation.GetPropertyId());
++}
++
++bool Element::SetInlineProperty(const String& name, const String& value)
++{
++	PropertyDictionary properties;
++	PropertyIdSet changed;
++	if (value.empty())
++	{
++		const PropertyId id = StyleSheetSpecification::GetPropertyId(name);
++		const ShorthandId shorthand = StyleSheetSpecification::GetShorthandId(name);
++		if (id != PropertyId::Invalid)
++			changed.Insert(id);
++		else if (shorthand != ShorthandId::Invalid)
++			changed = StyleSheetSpecification::GetShorthandUnderlyingProperties(shorthand);
++		meta->style.ApplyInlineChange(changed, [&] { RemoveProperty(name); });
++		return true;
++	}
++	if (!StyleSheetSpecification::ParsePropertyDeclaration(properties, name, value))
++	{
++		Log::Message(Log::LT_WARNING, "Syntax error parsing inline property declaration '%s: %s;'.", name.c_str(), value.c_str());
++		return false;
++	}
++	for (const auto& id_property : properties.GetProperties())
++		changed.Insert(id_property.first);
++	bool result = true;
++	meta->style.ApplyInlineChange(changed, [&] { result = SetProperty(name, value); });
++	return result;
++}
++
+ void Element::HandleTransitionProperty()
+ {
+ 	if (dirty_transition)
+@@ -2742,7 +2941,7 @@ void Element::HandleTransitionProperty()
+ 
+ 		// We can decide what to do with canceled transitions here.
+ 		for (auto it = it_remove; it != animations.end(); ++it)
+-			RemoveProperty(it->GetPropertyId());
++			ReleaseAnimatedProperty(*it);
+ 
+ 		animations.erase(it_remove, animations.end());
+ 	}
+@@ -2756,6 +2955,12 @@ void Element::HandleAnimationProperty()
+ 	{
+ 		dirty_animation = false;
+ 
++		// Declared animation-delay and animation-duration lists replace the times of the animation list, item by item.
++		// Read before the animation list: each resolves variables into the same returned storage.
++		const Vector<float> delays = PropertyParserAnimation::GetDelays(meta->style.GetLocalProperty(PropertyId::AnimationDelay),
++			meta->style.GetLocalPropertyWithResolvedVariables(PropertyId::AnimationDelay));
++		const Vector<float> durations = PropertyParserAnimation::GetDurations(meta->style.GetLocalProperty(PropertyId::AnimationDuration),
++			meta->style.GetLocalPropertyWithResolvedVariables(PropertyId::AnimationDuration));
+ 		const AnimationList* animation_list = meta->computed_values.animation();
+ 		bool element_has_animations = ((animation_list && !animation_list->empty()) || !animations.empty());
+ 		const StyleSheet* stylesheet = nullptr;
+@@ -2782,8 +2987,11 @@ void Element::HandleAnimationProperty()
+ 			if (animation_list)
+ 			{
+ 				Property property_storage;
+-				for (const auto& animation : *animation_list)
++				for (size_t animation_index = 0; animation_index < animation_list->size(); ++animation_index)
+ 				{
++					const Animation& animation = (*animation_list)[animation_index];
++					const float delay = delays.empty() ? animation.delay : delays[animation_index % delays.size()];
++					const float duration = durations.empty() ? animation.duration : durations[animation_index % durations.size()];
+ 					const Keyframes* keyframes_ptr = stylesheet->GetKeyframes(animation.name);
+ 					if (keyframes_ptr && keyframes_ptr->blocks.size() >= 1 && !animation.paused)
+ 					{
+@@ -2813,14 +3021,16 @@ void Element::HandleAnimationProperty()
+ 						for (PropertyId id : property_ids)
+ 						{
+ 							const Property* property = ResolveProperty(id, (has_from_key ? blocks.front().properties.GetProperty(id) : nullptr), 0);
+-							StartAnimation(id, property, animation.num_iterations, animation.alternate, animation.delay, true);
++							auto started = StartAnimation(id, property, animation.num_iterations, animation.alternate, delay, true);
++							if (started != animations.end())
++								started->SetPlayback(animation.reverse, animation.fill_backwards, animation.fill_forwards);
+ 						}
+ 
+ 						// Add middle keys: Need to skip the first and last keys if they set the initial and end conditions, respectively.
+ 						for (int i = (has_from_key ? 1 : 0); i < (int)blocks.size() + (has_to_key ? -1 : 0); i++)
+ 						{
+ 							// Add properties of current key to animation
+-							float time = blocks[i].normalized_time * animation.duration;
++							float time = blocks[i].normalized_time * duration;
+ 							for (const auto& [id, unresolved_property] : blocks[i].properties.GetProperties())
+ 							{
+ 								const Property* property = ResolveProperty(id, &unresolved_property, i);
+@@ -2829,7 +3039,7 @@ void Element::HandleAnimationProperty()
+ 						}
+ 
+ 						// If the last key defines end conditions for a given property, use those values, else, use this element's current values.
+-						float time = animation.duration;
++						float time = duration;
+ 						for (PropertyId id : property_ids)
+ 						{
+ 							const Property* property =
+@@ -2852,19 +3062,31 @@ void Element::AdvanceAnimations()
+ 		for (auto& animation : animations)
+ 		{
+ 			Property property = animation.UpdateAndGetProperty(time, *this);
++			// Transitions override important declarations as in CSS; keyframe animations do not.
++			property.important = animation.IsTransition();
+ 			if (property.unit != Unit::UNKNOWN)
+ 				SetProperty(animation.GetPropertyId(), property);
+ 		}
+ 
+-		// Move all completed animations to the end of the list
+-		auto it_completed =
+-			std::partition(animations.begin(), animations.end(), [](const ElementAnimation& animation) { return !animation.IsComplete(); });
++		// Move all completed animations to the end of the list, except those whose forwards fill keeps their final frame.
++		auto it_completed = std::partition(animations.begin(), animations.end(),
++			[](const ElementAnimation& animation) { return !animation.IsComplete() || animation.FillsForwards(); });
+ 
+ 		Vector<Dictionary> dictionary_list;
+ 		Vector<bool> is_transition;
+ 		dictionary_list.reserve(animations.end() - it_completed);
+ 		is_transition.reserve(animations.end() - it_completed);
+ 
++		for (auto it = animations.begin(); it != it_completed; ++it)
++		{
++			if (it->IsComplete() && it->TakeEnd())
++			{
++				dictionary_list.emplace_back();
++				dictionary_list.back().emplace("property", Variant(StyleSheetSpecification::GetPropertyName(it->GetPropertyId())));
++				is_transition.push_back(false);
++			}
++		}
++
+ 		for (auto it = it_completed; it != animations.end(); ++it)
+ 		{
+ 			const String& property_name = StyleSheetSpecification::GetPropertyName(it->GetPropertyId());
+@@ -2876,7 +3098,7 @@ void Element::AdvanceAnimations()
+ 			// Remove completed transition- and animation-initiated properties.
+ 			// Should behave like in HandleTransitionProperty() and HandleAnimationProperty() respectively.
+ 			if (it->GetOrigin() != ElementAnimationOrigin::User)
+-				RemoveProperty(it->GetPropertyId());
++				ReleaseAnimatedProperty(*it);
+ 		}
+ 
+ 		// Need to erase elements before submitting event, as iterators might be invalidated when calling external code.
+@@ -3063,6 +3285,8 @@ void Element::OnStyleSheetChangeRecursive()
+ void Element::OnDpRatioChangeRecursive()
+ {
+ 	meta->effects.DirtyEffects();
++	// Border-image auto and dp widths live in a string property.
++	meta->background_border.DirtyBackground();
+ 	GetStyle()->DirtyPropertiesWithUnits(Unit::DP_SCALABLE_LENGTH);
+ 
+ 	OnDpRatioChange();
+diff --git a/Source/Core/ElementDocument.cpp b/Source/Core/ElementDocument.cpp
+index 381e4c8..5f1b526 100644
+--- a/Source/Core/ElementDocument.cpp
++++ b/Source/Core/ElementDocument.cpp
+@@ -29,8 +29,10 @@ namespace {
+ 
+ 	CanFocus CanFocusElement(Element* element)
+ 	{
+-		if (!element->IsVisible())
++		if (element->GetDisplay() == Style::Display::None)
+ 			return CanFocus::NoAndNoChildren;
++		if (!element->IsVisible())
++			return CanFocus::No;
+ 
+ 		const ComputedValues& computed = element->GetComputedValues();
+ 
+diff --git a/Source/Core/ElementScroll.cpp b/Source/Core/ElementScroll.cpp
+index 42e3ffc..b42799c 100644
+--- a/Source/Core/ElementScroll.cpp
++++ b/Source/Core/ElementScroll.cpp
+@@ -29,6 +29,7 @@ void ElementScroll::Update()
+ 
+ void ElementScroll::EnableScrollbar(Orientation orientation, float element_width)
+ {
++	scrollbars[orientation].reserved = false;
+ 	if (!scrollbars[orientation].enabled)
+ 	{
+ 		CreateScrollbar(orientation);
+@@ -55,6 +56,7 @@ void ElementScroll::EnableScrollbar(Orientation orientation, float element_width
+ 
+ void ElementScroll::DisableScrollbar(Orientation orientation)
+ {
++	scrollbars[orientation].reserved = false;
+ 	if (scrollbars[orientation].enabled)
+ 	{
+ 		scrollbars[orientation].element->SetProperty(PropertyId::Visibility, Property(Style::Visibility::Hidden));
+@@ -65,6 +67,13 @@ void ElementScroll::DisableScrollbar(Orientation orientation)
+ 	}
+ }
+ 
++void ElementScroll::ReserveScrollbar(Orientation orientation, float element_width)
++{
++	EnableScrollbar(orientation, element_width);
++	DisableScrollbar(orientation);
++	scrollbars[orientation].reserved = true;
++}
++
+ void ElementScroll::UpdateScrollbar(Orientation orientation)
+ {
+ 	float bar_position;
+@@ -101,7 +110,7 @@ Element* ElementScroll::GetScrollbar(Orientation orientation)
+ 
+ float ElementScroll::GetScrollbarSize(Orientation orientation)
+ {
+-	if (!scrollbars[orientation].enabled)
++	if (!scrollbars[orientation].enabled && !scrollbars[orientation].reserved)
+ 		return 0;
+ 
+ 	return scrollbars[orientation].size;
+@@ -114,6 +123,16 @@ void ElementScroll::FormatScrollbars()
+ 
+ 	for (int i = 0; i < 2; i++)
+ 	{
++		if (scrollbars[i].reserved)
++		{
++			const bool vertical = i == VERTICAL;
++			const auto& values = element->GetComputedValues();
++			const auto overflow = vertical ? values.overflow_y() : values.overflow_x();
++			const float extent = vertical ? element->GetScrollHeight() - element->GetClientHeight() : element->GetScrollWidth() - element->GetClientWidth();
++			scrollbars[i].enabled = overflow == Style::Overflow::Auto && extent > .5f;
++			scrollbars[i].element->SetProperty(PropertyId::Visibility,
++				Property(scrollbars[i].enabled ? Style::Visibility::Visible : Style::Visibility::Hidden));
++		}
+ 		if (!scrollbars[i].enabled)
+ 			continue;
+ 
+@@ -157,6 +176,9 @@ void ElementScroll::FormatScrollbars()
+ 		scrollbars[i].element->SetOffset(offset, element, true);
+ 	}
+ 
++	if (corner && !(scrollbars[0].enabled && scrollbars[1].enabled))
++		corner->SetProperty(PropertyId::Visibility, Property(Style::Visibility::Hidden));
++
+ 	// Format the corner, if it is necessary.
+ 	if (scrollbars[0].enabled && scrollbars[1].enabled)
+ 	{
+diff --git a/Source/Core/ElementUtilities.cpp b/Source/Core/ElementUtilities.cpp
+index c146399..565f7a2 100644
+--- a/Source/Core/ElementUtilities.cpp
++++ b/Source/Core/ElementUtilities.cpp
+@@ -14,6 +14,7 @@
+ #include "DataModel.h"
+ #include "DataView.h"
+ #include "ElementBackgroundBorder.h"
++#include "ElementEffects.h"
+ #include "ElementStyle.h"
+ #include "Layout/LayoutDetails.h"
+ #include "Layout/LayoutEngine.h"
+@@ -41,7 +42,8 @@ Element* ElementUtilities::GetElementById(Element* root_element, const String& i
+ 
+ 		// Add all children to search
+ 		for (int i = 0; i < element->GetNumChildren(); i++)
+-			search_queue.push(element->GetChild(i));
++			if (element->GetChild(i)->GetPseudoElement() == Element::PseudoElement::None)
++				search_queue.push(element->GetChild(i));
+ 	}
+ 
+ 	return nullptr;
+@@ -60,6 +62,7 @@ void ElementUtilities::GetElementsByTagName(ElementList& elements, Element* root
+ 		Element* element = search_queue.front();
+ 		search_queue.pop();
+ 
++		if (element->GetPseudoElement() != Element::PseudoElement::None) continue;
+ 		if (element->GetTagName() == tag)
+ 			elements.push_back(element);
+ 
+@@ -85,6 +88,7 @@ void ElementUtilities::GetElementsByClassName(ElementList& elements, Element* ro
+ 		Element* element = search_queue.front();
+ 		search_queue.pop();
+ 
++		if (element->GetPseudoElement() != Element::PseudoElement::None) continue;
+ 		if (element->IsClassSet(class_name))
+ 			elements.push_back(element);
+ 
+@@ -97,13 +101,14 @@ void ElementUtilities::GetElementsByClassName(ElementList& elements, Element* ro
+ float ElementUtilities::GetDensityIndependentPixelRatio(Element* element)
+ {
+ 	Context* context = element->GetContext();
++	const float zoom = element->GetComputedValues().zoom();
+ 	if (context == nullptr)
+-		return 1.0f;
++		return zoom;
+ 
+-	return context->GetDensityIndependentPixelRatio();
++	return context->GetDensityIndependentPixelRatio() * zoom;
+ }
+ 
+-int ElementUtilities::GetStringWidth(Element* element, StringView string, Character prior_character)
++float ElementUtilities::GetStringWidth(Element* element, StringView string, Character prior_character)
+ {
+ 	const auto& computed = element->GetComputedValues();
+ 	const TextShapingContext text_shaping_context{computed.language(), computed.direction(), computed.font_kerning(), computed.letter_spacing()};
+@@ -137,7 +142,9 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 		const bool force_clip_current_element = (force_clip_self && clipping_element == element);
+ 		const ComputedValues& clip_computed = clipping_element->GetComputedValues();
+ 		const bool clip_enabled = (clip_computed.overflow_x() != Style::Overflow::Visible || clip_computed.overflow_y() != Style::Overflow::Visible);
+-		const bool clip_always = (clip_computed.clip() == Clip::Type::Always);
++		// Paint containment clips the content to the padding box, as 'clip: always' does.
++		const bool clip_always = (clip_computed.clip() == Clip::Type::Always || clip_computed.contain() == Style::Contain::Paint ||
++			clip_computed.contain() == Style::Contain::LayoutPaint);
+ 		const bool clip_none = (clip_computed.clip() == Clip::Type::None);
+ 		const int clip_number = clip_computed.clip().GetNumber();
+ 
+@@ -145,8 +152,10 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 		if (((clip_always || clip_enabled) && num_ignored_clips == 0) || force_clip_current_element)
+ 		{
+ 			const BoxArea clip_area = (force_clip_current_element ? BoxArea::Border : clipping_element->GetClipArea());
++			const float right_inset = (force_clip_current_element ? 0.f : clipping_element->GetClipAreaRightInset());
+ 			const bool has_clipping_content =
+-				(clip_always || force_clip_current_element || clipping_element->GetClientWidth() < clipping_element->GetScrollWidth() - 0.5f ||
++				(clip_always || force_clip_current_element || right_inset > 0.f ||
++					clipping_element->GetClientWidth() < clipping_element->GetScrollWidth() - 0.5f ||
+ 					clipping_element->GetClientHeight() < clipping_element->GetScrollHeight() - 0.5f);
+ 			bool disable_scissor_clipping = false;
+ 
+@@ -154,8 +163,8 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 			{
+ 				const TransformState* transform_state = clipping_element->GetTransformState();
+ 				const Matrix4f* transform = (transform_state ? transform_state->GetTransform() : nullptr);
+-				const bool has_border_radius = (clip_computed.border_top_left_radius() > 0.f || clip_computed.border_top_right_radius() > 0.f ||
+-					clip_computed.border_bottom_right_radius() > 0.f || clip_computed.border_bottom_left_radius() > 0.f);
++				const bool has_border_radius = (clip_computed.border_top_left_radius().value != Vector2f(0) || clip_computed.border_top_right_radius().value != Vector2f(0) ||
++					clip_computed.border_bottom_right_radius().value != Vector2f(0) || clip_computed.border_bottom_left_radius().value != Vector2f(0));
+ 
+ 				// If the element has border-radius we always use a clip mask, since we can't easily predict if content is located on the curved
+ 				// region to be clipped. If the element has a transform we only use a clip mask when the content clips.
+@@ -180,6 +189,7 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 				// Shrink the scissor region to the element's client area.
+ 				Vector2f element_offset = clipping_element->GetAbsoluteOffset(clip_area).Round();
+ 				Vector2f element_size = clipping_element->GetRenderBox(clip_area).GetFillSize();
++				element_size.x = Math::Max(element_size.x - right_inset, 0.f);
+ 				Rectanglef element_region = Rectanglef::FromPositionSize(element_offset, element_size);
+ 
+ 				clip_region = element_region.IntersectIfValid(clip_region);
+@@ -201,6 +211,22 @@ bool ElementUtilities::GetClippingRegion(Element* element, Rectanglei& out_clip_
+ 		clipping_element = clipping_element->GetOffsetParent();
+ 	}
+ 
++	// clip-path clips its element and every descendant (CSS Masking 1 §5). The owner of an open filter or mask
++	// layer and its ancestors clip the layer's composite instead, since filters apply before clipping.
++	if (out_clip_mask_list)
++	{
++		for (Element* clipping = element; clipping && !ElementEffects::PaintsIntoOpenLayer(clipping); clipping = clipping->GetParentNode())
++		{
++			bool empty = false;
++			Geometry* geometry = ElementEffects::GetClipPath(clipping, empty);
++			if (!geometry || empty)
++				continue;
++			const TransformState* transform_state = clipping->GetTransformState();
++			out_clip_mask_list->push_back(ClipMaskGeometry{out_clip_mask_list->empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect,
++				geometry, clipping->GetAbsoluteOffset(BoxArea::Border).Round(), transform_state ? transform_state->GetTransform() : nullptr});
++		}
++	}
++
+ 	if (clip_region.Valid())
+ 	{
+ 		Math::SnapToPixelGrid(clip_region);
+diff --git a/Source/Core/Elements/ElementFormControlInput.cpp b/Source/Core/Elements/ElementFormControlInput.cpp
+index 3550269..d86131a 100644
+--- a/Source/Core/Elements/ElementFormControlInput.cpp
++++ b/Source/Core/Elements/ElementFormControlInput.cpp
+@@ -105,6 +105,8 @@ void ElementFormControlInput::OnAttributeChange(const ElementAttributes& changed
+ 
+ 		if (new_type_name == "password")
+ 			type = MakeUnique<InputTypeText>(this, InputTypeText::OBSCURED);
++		else if (new_type_name == "search")
++			type = MakeUnique<InputTypeText>(this, InputTypeText::VISIBLE, true);
+ 		else if (new_type_name == "radio")
+ 			type = MakeUnique<InputTypeRadio>(this);
+ 		else if (new_type_name == "checkbox")
+diff --git a/Source/Core/Elements/ElementImage.cpp b/Source/Core/Elements/ElementImage.cpp
+index 90b754f..0936d39 100644
+--- a/Source/Core/Elements/ElementImage.cpp
++++ b/Source/Core/Elements/ElementImage.cpp
+@@ -77,11 +77,13 @@ void ElementImage::EnsureSourceLoaded()
+ 
+ void ElementImage::OnRender()
+ {
+-	// Regenerate the geometry if required (this will be set if 'rect' changes but does not result in a resize).
+-	if (geometry_dirty)
++	// Regenerate the geometry if required (this will be set if 'rect' changes but does not result in a resize), or
++	// when a sub-pixel move changes where the image snaps.
++	const Vector2f offset = GetAbsoluteOffset(BoxArea::Border);
++	if (geometry_dirty || offset - offset.Round() != geometry_offset_fraction)
+ 		GenerateGeometry();
+ 
+-	geometry.Render(GetAbsoluteOffset(BoxArea::Border), texture);
++	geometry.Render(offset, texture);
+ }
+ 
+ void ElementImage::OnAttributeChange(const ElementAttributes& changed_attributes)
+@@ -124,7 +126,8 @@ void ElementImage::OnPropertyChange(const PropertyIdSet& changed_properties)
+ {
+ 	Element::OnPropertyChange(changed_properties);
+ 
+-	if (changed_properties.Contains(PropertyId::ImageColor) || changed_properties.Contains(PropertyId::Opacity))
++	if (changed_properties.Contains(PropertyId::ImageColor) || changed_properties.Contains(PropertyId::Opacity) ||
++		changed_properties.Contains(PropertyId::ObjectFit))
+ 		geometry_dirty = true;
+ }
+ 
+@@ -180,7 +183,41 @@ void ElementImage::GenerateGeometry()
+ 	const ColourbPremultiplied quad_colour = computed.image_color().ToPremultiplied(computed.opacity());
+ 	const RenderBox render_box = GetRenderBox(BoxArea::Content);
+ 
+-	MeshUtilities::GenerateQuad(mesh, render_box.GetFillOffset(), render_box.GetFillSize(), quad_colour, texcoords[0], texcoords[1]);
++	// Object fitting changes the painted image, never its CSS layout box.
++	// Keyword order is shared with the object-fit property specification.
++	enum class ObjectFit { Fill, Contain, Cover, None, ScaleDown };
++	const auto fit = static_cast<ObjectFit>(GetProperty(PropertyId::ObjectFit)->Get<int>());
++	const Vector2f box_size = render_box.GetFillSize();
++	const Vector2f natural_size = (rect_source == RectSource::None ? Vector2f(texture.GetDimensions()) : rect.Size()) * dimensions_scale;
++	Vector2f fitted_size = box_size;
++	if (fit != ObjectFit::Fill && natural_size.x > 0 && natural_size.y > 0)
++	{
++		const float contain_scale = Math::Min(box_size.x / natural_size.x, box_size.y / natural_size.y);
++		float scale = 1.0f;
++		if (fit == ObjectFit::Contain) scale = contain_scale;
++		else if (fit == ObjectFit::Cover) scale = Math::Max(box_size.x / natural_size.x, box_size.y / natural_size.y);
++		else if (fit == ObjectFit::ScaleDown) scale = Math::Min(1.0f, contain_scale);
++		fitted_size = natural_size * scale;
++	}
++	// Like Blink's image painter, snap the centred image and the content box to whole pixels, then clip the image to
++	// the box, mapping the UVs through the snapped image rectangle. Geometry renders at the rounded absolute offset.
++	const Vector2f offset = GetAbsoluteOffset(BoxArea::Border);
++	geometry_offset_fraction = offset - offset.Round();
++	const auto snapped = [&offset](Vector2f position, Vector2f size) {
++		Rectanglef rectangle = Rectanglef::FromPositionSize(offset + position, size);
++		Math::SnapToPixelGrid(rectangle);
++		return Rectanglef::FromPositionSize(rectangle.Position() - offset.Round(), rectangle.Size());
++	};
++	const Vector2f box_start = render_box.GetFillOffset();
++	const Rectanglef image = snapped(box_start + (box_size - fitted_size) * 0.5f, fitted_size);
++	const Rectanglef shown = image.Intersect(snapped(box_start, box_size));
++	if (shown.Width() > 0 && shown.Height() > 0)
++	{
++		const Vector2f uv_size = texcoords[1] - texcoords[0];
++		const Vector2f uv_start = texcoords[0] + (shown.TopLeft() - image.TopLeft()) / image.Size() * uv_size;
++		const Vector2f uv_end = texcoords[0] + (shown.BottomRight() - image.TopLeft()) / image.Size() * uv_size;
++		MeshUtilities::GenerateQuad(mesh, shown.TopLeft(), shown.Size(), quad_colour, uv_start, uv_end);
++	}
+ 
+ 	if (RenderManager* render_manager = GetRenderManager())
+ 		geometry = render_manager->MakeGeometry(std::move(mesh));
+diff --git a/Source/Core/Elements/ElementImage.h b/Source/Core/Elements/ElementImage.h
+index d92272e..2b54437 100644
+--- a/Source/Core/Elements/ElementImage.h
++++ b/Source/Core/Elements/ElementImage.h
+@@ -96,6 +96,8 @@ private:
+ 	// The geometry used to render this element.
+ 	Geometry geometry;
+ 	bool geometry_dirty;
++	// The sub-pixel part of the absolute offset the geometry was snapped against.
++	Vector2f geometry_offset_fraction;
+ };
+ 
+ } // namespace Rml
+diff --git a/Source/Core/Elements/InputTypeRange.cpp b/Source/Core/Elements/InputTypeRange.cpp
+index e76ae82..f626719 100644
+--- a/Source/Core/Elements/InputTypeRange.cpp
++++ b/Source/Core/Elements/InputTypeRange.cpp
+@@ -31,6 +31,12 @@ void InputTypeRange::OnResize()
+ 	widget->FormatElements();
+ }
+ 
++void InputTypeRange::OnLayout()
++{
++	// Part styles may change while the input's own dimensions stay fixed.
++	widget->FormatElements();
++}
++
+ bool InputTypeRange::OnAttributeChange(const ElementAttributes& changed_attributes)
+ {
+ 	bool dirty_layout = false;
+diff --git a/Source/Core/Elements/InputTypeRange.h b/Source/Core/Elements/InputTypeRange.h
+index 832eabb..a4a8659 100644
+--- a/Source/Core/Elements/InputTypeRange.h
++++ b/Source/Core/Elements/InputTypeRange.h
+@@ -24,6 +24,7 @@ public:
+ 
+ 	/// Called every time the host element's size changes.
+ 	void OnResize() override;
++	void OnLayout() override;
+ 
+ 	/// Checks for necessary functional changes in the control as a result of changed attributes.
+ 	/// @param[in] changed_attributes The list of changed attributes.
+diff --git a/Source/Core/Elements/InputTypeText.cpp b/Source/Core/Elements/InputTypeText.cpp
+index b1d1f0b..11ba954 100644
+--- a/Source/Core/Elements/InputTypeText.cpp
++++ b/Source/Core/Elements/InputTypeText.cpp
+@@ -1,5 +1,8 @@
+ #include "InputTypeText.h"
++#include "../../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../../Include/RmlUi/Core/ElementUtilities.h"
++#include "../../../Include/RmlUi/Core/Factory.h"
++#include "../../../Include/RmlUi/Core/Math.h"
+ #include "../../../Include/RmlUi/Core/Elements/ElementFormControlInput.h"
+ #include "../../../Include/RmlUi/Core/PropertyIdSet.h"
+ #include "../../../Include/RmlUi/Core/StyleSheetSpecification.h"
+@@ -8,15 +11,34 @@
+ 
+ namespace Rml {
+ 
+-InputTypeText::InputTypeText(ElementFormControlInput* element, Visibility visibility) : InputType(element)
++InputTypeText::InputTypeText(ElementFormControlInput* element, Visibility visibility, bool search) : InputType(element)
+ {
+ 	if (visibility == VISIBLE)
+ 		widget = MakeUnique<WidgetTextInputSingleLine>(element);
+ 	else
+ 		widget = MakeUnique<WidgetTextInputSingleLinePassword>(element);
++
++	if (search)
++	{
++		// Chromium's -webkit-search-cancel-button: a part of the field after its text, which the field focuses for
++		// and the text's clip leaves visible.
++		ElementPtr button = Factory::InstanceElement(element, "*", "searchcancel", XMLAttributes());
++		button->SetProperty("focus", "none");
++		button->SetProperty("clip", "1");
++		cancel_button = element->AppendChild(std::move(button), false);
++		widget->SetSearch(true);
++		UpdateCancelButtonVisibility();
++	}
+ }
+ 
+-InputTypeText::~InputTypeText() {}
++InputTypeText::~InputTypeText()
++{
++	if (cancel_button)
++	{
++		widget->SetRightReserve(0);
++		element->RemoveChild(cancel_button);
++	}
++}
+ 
+ void InputTypeText::OnUpdate()
+ {
+@@ -30,14 +52,60 @@ void InputTypeText::OnRender()
+ 
+ void InputTypeText::OnResize()
+ {
++	LayoutCancelButton();
+ 	widget->OnResize();
+ }
+ 
+ void InputTypeText::OnLayout()
+ {
++	LayoutCancelButton();
+ 	widget->OnLayout();
+ }
+ 
++void InputTypeText::LayoutCancelButton()
++{
++	if (!cancel_button)
++		return;
++	// Chromium's LayoutThemeDefault::AdjustSearchFieldCancelButtonStyle: 9px at its 13px control font, scaled with the
++	// font size and rounded, within 5px to 21px, in CSS pixels.
++	const float dp_ratio = ElementUtilities::GetDensityIndependentPixelRatio(element);
++	const float font_size = element->GetComputedValues().font_size() / dp_ratio;
++	const float side = Math::Round(Math::Clamp(9.f * font_size / 13.f, 5.f, 21.f)) * dp_ratio;
++
++	const Box& field = element->GetBox();
++	const Vector2f content_position = field.GetPosition(BoxArea::Content);
++	const Vector2f content_size = field.GetSize(BoxArea::Content);
++	const ComputedValues& computed = cancel_button->GetComputedValues();
++	const float margin_left = ResolveValue(computed.margin_left(), content_size.x);
++	const float margin_right = ResolveValue(computed.margin_right(), content_size.x);
++
++	Box box{Vector2f(side)};
++	box.SetEdge(BoxArea::Margin, BoxEdge::Left, margin_left);
++	box.SetEdge(BoxArea::Margin, BoxEdge::Right, margin_right);
++	cancel_button->SetBox(box);
++	// A flex item at the end of the field's content, centered across it; it never scrolls with the text.
++	cancel_button->SetOffset(
++		content_position + Vector2f(content_size.x - margin_right - side, 0.5f * (content_size.y - side)), element, true);
++	widget->SetRightReserve(margin_left + side + margin_right);
++}
++
++void InputTypeText::UpdateCancelButtonVisibility()
++{
++	if (!cancel_button)
++		return;
++	// Chromium's SearchInputType::UpdateCancelButtonVisibility.
++	if (widget->GetAttributeValue().empty())
++	{
++		cancel_button->SetProperty("opacity", "0");
++		cancel_button->SetProperty("pointer-events", "none");
++	}
++	else
++	{
++		cancel_button->RemoveProperty("opacity");
++		cancel_button->RemoveProperty("pointer-events");
++	}
++}
++
+ bool InputTypeText::OnAttributeChange(const ElementAttributes& changed_attributes)
+ {
+ 	bool dirty_layout = false;
+@@ -55,7 +123,10 @@ bool InputTypeText::OnAttributeChange(const ElementAttributes& changed_attribute
+ 
+ 	it = changed_attributes.find("value");
+ 	if (it != changed_attributes.end())
++	{
+ 		widget->OnValueAttributeChanged(it->second.Get<String>());
++		UpdateCancelButtonVisibility();
++	}
+ 
+ 	it = changed_attributes.find("placeholder");
+ 	if (it != changed_attributes.end())
+@@ -80,7 +151,13 @@ void InputTypeText::OnPropertyChange(const PropertyIdSet& changed_properties)
+ 		widget->GenerateCursor();
+ }
+ 
+-void InputTypeText::ProcessDefaultAction(Event& /*event*/) {}
++void InputTypeText::ProcessDefaultAction(Event& event)
++{
++	// The context clicks the field it focused for the press; the press and release were on the button when the button
++	// is both active and hovered.
++	if (cancel_button && event == EventId::Click && cancel_button->IsPseudoClassSet("active") && cancel_button->IsPseudoClassSet("hover"))
++		widget->ClearSearch();
++}
+ 
+ bool InputTypeText::GetIntrinsicDimensions(Vector2f& dimensions, float& /*ratio*/)
+ {
+diff --git a/Source/Core/Elements/InputTypeText.h b/Source/Core/Elements/InputTypeText.h
+index 515c021..13bf992 100644
+--- a/Source/Core/Elements/InputTypeText.h
++++ b/Source/Core/Elements/InputTypeText.h
+@@ -14,7 +14,8 @@ class InputTypeText : public InputType {
+ public:
+ 	enum Visibility { VISIBLE, OBSCURED };
+ 
+-	InputTypeText(ElementFormControlInput* element, Visibility visibility = VISIBLE);
++	/// @param[in] search A search field, with a cancel button after its text that empties it.
++	InputTypeText(ElementFormControlInput* element, Visibility visibility = VISIBLE, bool search = false);
+ 	virtual ~InputTypeText();
+ 
+ 	/// Called every update from the host element.
+@@ -56,9 +57,16 @@ public:
+ 	void SetCompositionRange(int range_start, int range_end) override;
+ 
+ private:
++	/// Sizes and places the cancel button, reserving its margin box after the text.
++	void LayoutCancelButton();
++	/// Hides the cancel button of an empty field.
++	void UpdateCancelButtonVisibility();
++
+ 	int size = 20;
+ 
+ 	UniquePtr<WidgetTextInput> widget;
++	/// A search field's cancel button, or null.
++	Element* cancel_button = nullptr;
+ };
+ 
+ } // namespace Rml
+diff --git a/Source/Core/Elements/WidgetDropDown.cpp b/Source/Core/Elements/WidgetDropDown.cpp
+index 678c0f1..faae5bf 100644
+--- a/Source/Core/Elements/WidgetDropDown.cpp
++++ b/Source/Core/Elements/WidgetDropDown.cpp
+@@ -32,7 +32,7 @@ WidgetDropDown::WidgetDropDown(ElementFormControl* element)
+ 	selection_element->SetProperty(PropertyId::OverflowY, Property(Style::Overflow::Auto));
+ 
+ 	// Prevent scrolling in the parent document when the mouse is inside the selection box.
+-	selection_element->SetProperty(PropertyId::OverscrollBehavior, Property(Style::OverscrollBehavior::Contain));
++	selection_element->SetProperty("overscroll-behavior", "contain");
+ 
+ 	parent_element->AddEventListener(EventId::Click, this, true);
+ 	parent_element->AddEventListener(EventId::Blur, this);
+diff --git a/Source/Core/Elements/WidgetSlider.cpp b/Source/Core/Elements/WidgetSlider.cpp
+index 0a01d4a..6b06c72 100644
+--- a/Source/Core/Elements/WidgetSlider.cpp
++++ b/Source/Core/Elements/WidgetSlider.cpp
+@@ -218,6 +218,7 @@ void WidgetSlider::FormatElements()
+ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_length)
+ {
+ 	int length_axis = orientation == VERTICAL ? 1 : 0;
++	const bool input_range = orientation == HORIZONTAL && parent->GetTagName() == "input";
+ 
+ 	// Build the box for the containing slider element.
+ 	Box parent_box;
+@@ -240,6 +241,19 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
+ 	if (orientation == HORIZONTAL && content.y < 0)
+ 		content.y = parent_box.GetSize().y;
+ 
++	// A horizontal input's anonymous track is centered in its content box.
++	// An auto track takes the thumb's margin-box height; explicit track heights
++	// retain their own size. Other slider owners keep their existing geometry.
++	if (input_range && track->GetComputedValues().height().type == Style::Height::Auto)
++	{
++		Box thumb_box;
++		ElementUtilities::BuildBox(thumb_box, parent_box.GetSize(), bar);
++		Vector2f thumb_content = thumb_box.GetSize();
++		if (thumb_content.y < 0) thumb_content.y = parent_box.GetSize().y;
++		thumb_box.SetContent(thumb_content);
++		content.y = Math::Max(0.f, thumb_box.GetSize(BoxArea::Margin).y);
++	}
++
+ 	// Now we size the arrows.
+ 	for (int i = 0; i < 2; i++)
+ 	{
+@@ -284,6 +298,7 @@ void WidgetSlider::FormatElements(const Vector2f containing_block, float slider_
+ 		offset.x += arrows[0]->GetBox().GetSize(BoxArea::Border).x + arrows[0]->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right) +
+ 			track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Left);
+ 		offset.y = track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top);
++		if (input_range) offset.y += .5f * (parent_box.GetSize().y - track->GetBox().GetSize(BoxArea::Margin).y);
+ 		track->SetOffset(offset, parent);
+ 
+ 		offset.x += track->GetBox().GetSize(BoxArea::Border).x + track->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Right) +
+@@ -462,6 +477,11 @@ void WidgetSlider::ProcessEvent(Event& event)
+ 			SetBarPosition(decrement ? OnLineDecrement() : OnLineIncrement());
+ 			event.StopPropagation();
+ 		}
++		else if (key_identifier == Input::KI_HOME || key_identifier == Input::KI_END)
++		{
++			SetValue(key_identifier == Input::KI_HOME ? min_value : max_value);
++			event.StopPropagation();
++		}
+ 	}
+ 	break;
+ 
+@@ -561,7 +581,8 @@ void WidgetSlider::PositionBar()
+ 		const float traversable_track_length = track_dimensions.x - bar_dimensions.x - edge_left - edge_right;
+ 		const Vector2f offset = {
+ 			track->GetRelativeOffset().x + edge_left + traversable_track_length * bar_position,
+-			bar->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top),
++			bar->GetBox().GetEdge(BoxArea::Margin, BoxEdge::Top) +
++				(parent->GetTagName() == "input" ? track->GetRelativeOffset().y : 0.f),
+ 		};
+ 		bar->SetOffset(offset.Round(), parent);
+ 	}
+diff --git a/Source/Core/Elements/WidgetTextInput.cpp b/Source/Core/Elements/WidgetTextInput.cpp
+index 1ff0750..2017d46 100644
+--- a/Source/Core/Elements/WidgetTextInput.cpp
++++ b/Source/Core/Elements/WidgetTextInput.cpp
+@@ -1,4 +1,5 @@
+ #include "WidgetTextInput.h"
++#include <cmath>
+ #include "../../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../../Include/RmlUi/Core/Context.h"
+ #include "../../../Include/RmlUi/Core/Core.h"
+@@ -584,6 +585,12 @@ void WidgetTextInput::ProcessEvent(Event& event)
+ 		case Input::KI_RETURN:
+ 		{
+ 			LineBreak();
++			if (search)
++			{
++				Dictionary parameters;
++				parameters["cleared"] = Variant(false);
++				parent->DispatchEvent("search", parameters);
++			}
+ 		}
+ 		break;
+ 
+@@ -633,6 +640,13 @@ void WidgetTextInput::ProcessEvent(Event& event)
+ 		// Ignore tabs so input fields can be navigated through with keys.
+ 		case Input::KI_TAB: return;
+ 
++		case Input::KI_ESCAPE:
++		{
++			if (search)
++				ClearSearch();
++		}
++		break;
++
+ 		default: break;
+ 		}
+ 
+@@ -1024,6 +1038,7 @@ void WidgetTextInput::SetValueOrPlaceholder(const String& value, const String& p
+ 	}
+ 
+ 	parent->SetPseudoClass("placeholder-shown", showing_placeholder);
++	text_element->SetPseudoElement(showing_placeholder ? Element::PseudoElement::Placeholder : Element::PseudoElement::None);
+ 	text_element->SetText(showing_placeholder ? placeholder : value);
+ 
+ 	ForceFormattingOnNextLayout();
+@@ -1256,7 +1271,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 	// Determine the line-height of the text element.
+ 	const float line_height = GetLineHeight();
+ 
+-	const float half_leading = 0.5f * (line_height - (font_metrics.ascent + font_metrics.descent));
++	const float half_leading = std::floor(0.5f * (line_height - (font_metrics.ascent + font_metrics.descent)));
+ 	const float top_to_baseline = font_metrics.ascent + half_leading;
+ 
+ 	// When the selection contains endlines, we expand the selection area by this width.
+@@ -1327,7 +1342,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 		// the beginning of this line, then this will be empty).
+ 		if (!pre_selection.empty())
+ 		{
+-			const int width = ElementUtilities::GetStringWidth(text_element, pre_selection);
++			const float width = ElementUtilities::GetStringWidth(text_element, pre_selection);
+ 			text_element->AddLine(line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0}, String(pre_selection));
+ 			line_position.x += width;
+ 		}
+@@ -1340,8 +1355,8 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 			// the two neighboring characters from each string and compare the string width with and without kerning, which should be much faster.
+ 			const Character left_back = StringUtilities::ToCharacter(StringUtilities::SeekBackwardUTF8(left.end() - 1, left.begin()), left.end());
+ 			const StringView right_front_u8 = StringView(right.begin(), StringUtilities::SeekForwardUTF8(right.begin() + 1, right.end()));
+-			const int width_kerning = ElementUtilities::GetStringWidth(text_element, right_front_u8, left_back);
+-			const int width_no_kerning = ElementUtilities::GetStringWidth(text_element, right_front_u8, Character::Null);
++			const float width_kerning = ElementUtilities::GetStringWidth(text_element, right_front_u8, left_back);
++			const float width_no_kerning = ElementUtilities::GetStringWidth(text_element, right_front_u8, Character::Null);
+ 			return float(width_kerning - width_no_kerning);
+ 		};
+ 
+@@ -1351,7 +1366,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 		{
+ 			line_position.x += GetKerningBetween(pre_selection, selection);
+ 
+-			const int selection_width = ElementUtilities::GetStringWidth(selected_text_element, selection);
++			const float selection_width = ElementUtilities::GetStringWidth(selected_text_element, selection);
+ 			const bool selection_contains_endline = (selection_begin_index + selection_length > line_begin + line.editable_length);
+ 			const Vector2f selection_size = {float(selection_width + (selection_contains_endline ? endline_font_width : 0)), line_height};
+ 			const Vector2f aligned_position = line_position + Vector2f{GetAlignmentSpecificTextOffset(line), 0};
+@@ -1380,7 +1395,7 @@ Vector2f WidgetTextInput::FormatText(float height_constraint)
+ 		if (!ime_composition.empty())
+ 		{
+ 			const bool composition_contains_endline = (ime_composition_end_index > line_begin + line.editable_length);
+-			const int composition_width = ElementUtilities::GetStringWidth(text_element, ime_composition);
++			const float composition_width = ElementUtilities::GetStringWidth(text_element, ime_composition);
+ 			const Vector2f composition_position = {
+ 				float(ElementUtilities::GetStringWidth(text_element, ime_pre_composition)) + GetAlignmentSpecificTextOffset(line),
+ 				line_position.y - top_to_baseline + line_height - COMPOSITION_UNDERLINE_WIDTH,
+@@ -1457,7 +1472,7 @@ void WidgetTextInput::UpdateCursorPosition(bool update_ideal_cursor_position)
+ 	GetRelativeCursorIndices(cursor_line_index, cursor_character_index);
+ 
+ 	const auto& line = lines[cursor_line_index];
+-	const int string_width_pre_cursor =
++	const float string_width_pre_cursor =
+ 		ElementUtilities::GetStringWidth(text_element, StringView(text_element->GetText(), line.value_offset, cursor_character_index));
+ 
+ 	auto AlignmentOffsetForPlaceholder = [this]() {
+@@ -1624,14 +1639,37 @@ void WidgetTextInput::SetKeyboardActive(bool active)
+ 
+ float WidgetTextInput::GetLineHeight() const
+ {
+-	// This is rounded to improve the navigation experience in a multi-line text field. If it's not rounded then lines
+-	// may move a single pixel for every line, which looks a bit jaggedy when moving up and down.
+-	return Math::Round(parent->GetLineHeight());
++	return parent->GetLineHeight();
+ }
+ 
+ float WidgetTextInput::GetAvailableWidth() const
+ {
+-	return parent->GetClientWidth() - parent->GetBox().GetFrameSize(BoxArea::Padding).x;
++	return Math::Max(parent->GetClientWidth() - parent->GetBox().GetFrameSize(BoxArea::Padding).x - right_reserve, 0.f);
++}
++
++void WidgetTextInput::SetRightReserve(float width)
++{
++	if (width == right_reserve)
++		return;
++	right_reserve = width;
++	parent->SetClipAreaRightInset(width);
++	ForceFormattingOnNextLayout();
++}
++
++void WidgetTextInput::SetSearch(bool _search)
++{
++	search = _search;
++}
++
++bool WidgetTextInput::ClearSearch()
++{
++	if (parent->IsDisabled() || GetAttributeValue().empty())
++		return false;
++	parent->SetValue(String());
++	Dictionary parameters;
++	parameters["cleared"] = Variant(true);
++	parent->DispatchEvent("search", parameters);
++	return true;
+ }
+ 
+ float WidgetTextInput::GetAvailableHeight() const
+diff --git a/Source/Core/Elements/WidgetTextInput.h b/Source/Core/Elements/WidgetTextInput.h
+index ff04868..b43f789 100644
+--- a/Source/Core/Elements/WidgetTextInput.h
++++ b/Source/Core/Elements/WidgetTextInput.h
+@@ -73,6 +73,17 @@ public:
+ 
+ 	/// Returns the used line height.
+ 	float GetLineHeight() const;
++
++	/// Reserves a width at the right of the content area for a control part beside the text, which the text neither
++	/// enters nor paints under.
++	void SetRightReserve(float width);
++	/// Makes the field a search field: Escape clears a non-empty field (see ClearSearch), and Enter dispatches
++	/// "search" (its "cleared" parameter false) after the line break's change.
++	void SetSearch(bool search);
++	/// Empties a non-empty, enabled field and dispatches "search" (its "cleared" parameter true) at its element: a
++	/// search field's cancel action.
++	/// @return True if the field was cleared.
++	bool ClearSearch();
+ 	
+ 	/// Updates the cursor, if necessary.
+ 	void OnUpdate();
+@@ -233,6 +244,9 @@ private:
+ 
+ 	/// Returns the width available for the text contents without overflowing, that is, the content area subtracted by any scrollbar.
+ 	float GetAvailableWidth() const;
++
++	float right_reserve = 0;
++	bool search = false;
+ 	/// Returns the height available for the text contents without overflowing, that is, the content area subtracted by any scrollbar.
+ 	float GetAvailableHeight() const;
+ 
+diff --git a/Source/Core/Factory.cpp b/Source/Core/Factory.cpp
+index 4690e35..fe720a4 100644
+--- a/Source/Core/Factory.cpp
++++ b/Source/Core/Factory.cpp
+@@ -371,6 +371,10 @@ bool Factory::InstanceElementText(Element* parent, const String& in_text)
+ 		auto stream = MakeUnique<StreamMemory>(text.size() + 32);
+ 		Context* context = parent->GetContext();
+ 		String tag = context ? context->GetDocumentsBaseTag() : "body";
++		// A custom document tag need not register an XML handler. Fragments
++		// still need the body handler to attach their contents to the parent.
++		if (!XMLParser::GetNodeHandler(tag))
++			tag = "body";
+ 		String open_tag = "<" + tag + ">";
+ 		String close_tag = "</" + tag + ">";
+ 		stream->Write(open_tag.c_str(), open_tag.size());
+diff --git a/Source/Core/ScrollController.cpp b/Source/Core/ScrollController.cpp
+index c9a1169..282065d 100644
+--- a/Source/Core/ScrollController.cpp
++++ b/Source/Core/ScrollController.cpp
+@@ -63,7 +63,7 @@ static Vector2f CalculateSmoothscrollVelocity(Vector2f target_delta, Vector2f sc
+ 	return dp_ratio * target_delta_signum * smooth_window * Math::Min(velocity_constant + velocity_square, Vector2f(SMOOTHSCROLL_MAX_VELOCITY));
+ }
+ 
+-void ScrollController::ActivateAutoscroll(Element* in_target, Vector2i start_position)
++void ScrollController::ActivateAutoscroll(Element* in_target, Vector2i start_position, Vector2f allowed_axes)
+ {
+ 	Reset();
+ 	if (!in_target)
+@@ -71,6 +71,7 @@ void ScrollController::ActivateAutoscroll(Element* in_target, Vector2i start_pos
+ 	target = in_target;
+ 	mode = Mode::Autoscroll;
+ 	autoscroll_start_position = start_position;
++	autoscroll_allowed_axes = allowed_axes;
+ 	UpdateTime();
+ }
+ 
+@@ -145,7 +146,7 @@ void ScrollController::UpdateAutoscroll(float dt, Vector2i mouse_position, float
+ 	RMLUI_ASSERT(mode == Mode::Autoscroll && target);
+ 
+ 	const Vector2f scroll_delta = Vector2f(mouse_position - autoscroll_start_position);
+-	const Vector2f scroll_velocity = CalculateAutoscrollVelocity(scroll_delta, dp_ratio);
++	const Vector2f scroll_velocity = CalculateAutoscrollVelocity(scroll_delta, dp_ratio) * autoscroll_allowed_axes;
+ 
+ 	autoscroll_accumulated_length += scroll_velocity * dt;
+ 
+@@ -295,7 +296,7 @@ String ScrollController::GetAutoscrollCursor(Vector2i mouse_position, float dp_r
+ 	RMLUI_ASSERT(mode == Mode::Autoscroll);
+ 
+ 	const Vector2f scroll_delta = Vector2f(mouse_position - autoscroll_start_position);
+-	const Vector2f scroll_velocity = CalculateAutoscrollVelocity(scroll_delta, dp_ratio);
++	const Vector2f scroll_velocity = CalculateAutoscrollVelocity(scroll_delta, dp_ratio) * autoscroll_allowed_axes;
+ 
+ 	if (scroll_velocity == Vector2f(0.f))
+ 		return "rmlui-scroll-idle";
+diff --git a/Source/Core/ScrollController.h b/Source/Core/ScrollController.h
+index 9dcab92..5060296 100644
+--- a/Source/Core/ScrollController.h
++++ b/Source/Core/ScrollController.h
+@@ -21,7 +21,7 @@ public:
+ 		Inertia,      // Applying scrolling inertia when using swipe gesture
+ 	};
+ 
+-	void ActivateAutoscroll(Element* target, Vector2i start_position);
++	void ActivateAutoscroll(Element* target, Vector2i start_position, Vector2f allowed_axes = Vector2f(1.f));
+ 	void ActivateSmoothscroll(Element* target, Vector2f delta_distance, ScrollBehavior scroll_behavior);
+ 	void ActivateInertia(Element* target, Vector2f velocity);
+ 
+@@ -65,6 +65,7 @@ private:
+ 	double previous_update_time = 0;
+ 
+ 	Vector2i autoscroll_start_position;
++	Vector2f autoscroll_allowed_axes{1.f};
+ 	Vector2f autoscroll_accumulated_length;
+ 	bool autoscroll_moved = false;
+ 
+diff --git a/Tests/Source/UnitTests/Element.cpp b/Tests/Source/UnitTests/Element.cpp
+index b78e7e6..9298932 100644
+--- a/Tests/Source/UnitTests/Element.cpp
++++ b/Tests/Source/UnitTests/Element.cpp
+@@ -390,7 +390,7 @@ TEST_CASE("Element.GetClosestScrollableContainer")
+ 	REQUIRE(horizontal->SetProperty("overscroll-behavior", "contain"));
+ 	TestsShell::RenderLoop();
+ 	CHECK(target->GetClosestScrollableContainer({0.f, 1.f}) == horizontal);
+-	horizontal->RemoveProperty(PropertyId::OverscrollBehavior);
++	horizontal->RemoveProperty("overscroll-behavior");
+ 	TestsShell::RenderLoop();
+ 	CHECK(contained_target->GetClosestScrollableContainer() == contained_y);
+ 	CHECK(contained_target->GetClosestScrollableContainer({0.f, 1.f}) == contained_y);

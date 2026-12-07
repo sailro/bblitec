@@ -709,7 +709,7 @@ test("the babylon walk mirrors the generated loader's records", async () => {
             { isVisible: false, positions: [0], normals: [0], indices: [0] },
         ],
     };
-    assert.equal(babylonRenderableCount(document), 2);
+    assert.equal(await babylonRenderableCount(document), 2);
     const flags = await importPinnedModule<{
         HAS_DIFFUSE_TEXTURE: number;
         HAS_AMBIENT_TEXTURE: number;

@@ -10,7 +10,7 @@ export function renderTargetTextureRefusal(slot: string): string {
     return `${slot} binds a texture of its own texels; a render target's texture does not bind there.`;
 }
 
-/** The file texture a `bbl::SolidTexture` uploads as, to be held where a `bbl::StoredTexture` is. */
+/** Wraps a `bbl::SolidTexture` as a `bbl::StoredTexture`. */
 export function solidTextureFileCpp(solid: string): string {
     return `bbl::solid_texture_file(${solid})`;
 }

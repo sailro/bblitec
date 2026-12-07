@@ -37,42 +37,19 @@ private:
     std::shared_ptr<AsyncGeneratorFrame<T>> state_;
 };
 
-template <typename T> struct AsyncGeneratorPromise {
+template <typename T> struct AsyncGeneratorPromise : GeneratorPromiseBase {
     std::weak_ptr<AsyncGeneratorFrame<T>> frame;
     pal::EventLoop* loop = &pal::EventLoop::current();
     pal::EventLoop::ContinuationId continuation = 0;
-    std::exception_ptr error;
-    bool closing = false;
     AsyncIterator<T> get_return_object();
-    std::suspend_always initial_suspend() const noexcept { return {}; }
     std::suspend_always final_suspend() noexcept {
         if (auto owner = frame.lock())
             owner->finish(error);
         return {};
     }
-    struct Yield {
-        AsyncGeneratorPromise* promise;
-        bool await_ready() const noexcept { return false; }
-        void await_suspend(std::coroutine_handle<>) const noexcept {}
-        void await_resume() const {
-            if (promise->closing)
-                throw GeneratorClose{};
-        }
-    };
     Yield yield_value(T value) {
         frame.lock()->yield(std::move(value));
-        return {this};
-    }
-    void return_void() const noexcept {}
-    void unhandled_exception() noexcept {
-        try {
-            throw;
-        } catch (const GeneratorClose&) {
-            // Requested close completes the generator normally.
-            return;
-        } catch (...) {
-            error = std::current_exception();
-        }
+        return suspend_yield();
     }
     ~AsyncGeneratorPromise() {
         if (auto owner = frame.lock()) {
@@ -84,27 +61,53 @@ template <typename T> struct AsyncGeneratorPromise {
     }
 };
 
-template <typename T>
-struct AsyncGeneratorFrame : std::enable_shared_from_this<AsyncGeneratorFrame<T>> {
+template <typename T> struct AsyncGeneratorFrame {
     using Result = typename AsyncIterator<T>::Result;
     struct Request {
         Promise<Result> result;
         bool close;
+        void gc_trace(const TraceVisitor& visitor) const { visitor(result); }
     };
     std::coroutine_handle<AsyncGeneratorPromise<T>> handle;
+    std::weak_ptr<AsyncGeneratorFrame> self;
     std::shared_ptr<AsyncGeneratorFrame> keepAlive;
     std::deque<Request> requests;
     pal::EventLoop* loop = &pal::EventLoop::current();
+    detail::CoroutineFrameNode frame_node{};
     bool started = false;
     bool running = false;
     bool complete = false;
     explicit AsyncGeneratorFrame(std::coroutine_handle<AsyncGeneratorPromise<T>> frame)
-        : handle(frame) {}
+        : handle(frame) {
+        frame_node.owner = this;
+        frame_node.dispose = &dispose_node;
+        detail::coroutine_frames().link(frame_node);
+    }
     ~AsyncGeneratorFrame() {
+        detail::CoroutineFrameList::unlink(frame_node);
         if (handle) {
+            handle.promise().frame.reset();
             const GeneratorDisposal disposing;
-            handle.destroy();
+            std::exchange(handle, {}).destroy();
         }
+    }
+    void dispose_coroutine() noexcept {
+        auto pin = std::move(keepAlive);
+        complete = true;
+        running = false;
+        requests.clear();
+        if (handle) {
+            handle.promise().frame.reset();
+            const GeneratorDisposal disposing;
+            std::exchange(handle, {}).destroy();
+        }
+    }
+    static void dispose_node(void* owner) noexcept {
+        static_cast<AsyncGeneratorFrame*>(owner)->dispose_coroutine();
+    }
+    void gc_trace(const TraceVisitor& visitor) const {
+        visitor(keepAlive);
+        visitor(requests);
     }
     Promise<Result> request(bool close) {
         loop->checkpoint();
@@ -121,10 +124,16 @@ struct AsyncGeneratorFrame : std::enable_shared_from_this<AsyncGeneratorFrame<T>
     void pump() {
         if (running || requests.empty() || complete)
             return;
-        keepAlive = this->shared_from_this();
+        auto pin = self.lock();
+        if (!pin)
+            return;
+        keepAlive = pin;
         if (!started && requests.front().close) {
             complete = true;
-            std::exchange(handle, {}).destroy();
+            if (handle) {
+                handle.promise().frame.reset();
+                std::exchange(handle, {}).destroy();
+            }
             finish({});
             return;
         }
@@ -134,10 +143,26 @@ struct AsyncGeneratorFrame : std::enable_shared_from_this<AsyncGeneratorFrame<T>
         loop->resume_continuation(handle.promise().continuation);
     }
     void settled() {
+        if (loop->aborting()) {
+            auto pin = std::move(keepAlive);
+            if (complete && handle) {
+                handle.promise().frame.reset();
+                const GeneratorDisposal disposing;
+                std::exchange(handle, {}).destroy();
+            }
+            return;
+        }
+        auto owner = self.lock();
+        if (!owner) {
+            auto pin = std::move(keepAlive);
+            return;
+        }
         // Release the activation only after co_yield/final_suspend has returned.
-        loop->queue_microtask([owner = this->shared_from_this()] {
-            if (owner->complete && owner->handle)
+        loop->queue_microtask([owner = std::move(owner)] {
+            if (owner->complete && owner->handle) {
+                owner->handle.promise().frame.reset();
                 std::exchange(owner->handle, {}).destroy();
+            }
             if (owner->requests.empty())
                 owner->keepAlive.reset();
             else
@@ -168,7 +193,8 @@ struct AsyncGeneratorFrame : std::enable_shared_from_this<AsyncGeneratorFrame<T>
 
 template <typename T> AsyncIterator<T> AsyncGeneratorPromise<T>::get_return_object() {
     auto handle = std::coroutine_handle<AsyncGeneratorPromise>::from_promise(*this);
-    auto owner = std::make_shared<AsyncGeneratorFrame<T>>(handle);
+    auto owner = make_gc_shared<AsyncGeneratorFrame<T>>(handle);
+    owner->self = owner;
     frame = owner;
     continuation = loop->own_continuation(handle);
     return AsyncIterator<T>(std::move(owner));

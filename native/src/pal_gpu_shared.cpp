@@ -502,29 +502,8 @@ BillboardPassSource billboard_pass_source(const Engine& engine, BillboardSystemH
 #if BBLITE_GPU_DEFORMATION
 DeformationUniforms build_deformation_uniforms(const MeshRecord& mesh) {
     DeformationUniforms result;
-    for (std::array<float, 16>& matrix : result.bone_matrices) {
-        matrix[0] = 1.0f;
-        matrix[5] = 1.0f;
-        matrix[10] = 1.0f;
-        matrix[15] = 1.0f;
-    }
-    if (!mesh.gpu_deformation)
-        return result;
-    // A palette on the pin's own texture is read by the composed skeleton
-    // stage, not from this block, so the bone lanes stay the identity:
-    // filling them would be dead bytes, and this 64-matrix array could
-    // not hold a larger palette anyway. The morph half still travels,
-    // since the two transports are independent.
-    if (!mesh.pinned_bone_palette) {
-        // Sized by the loader from the skin's joint count, which
-        // generation refuses above this array's length and the loader
-        // refuses again for a BBLITE_ASSET_DIR override -- so the copy
-        // cannot overrun and needs no third check here.
-        std::copy(mesh.bone_matrices.begin(), mesh.bone_matrices.end(),
-                  result.bone_matrices.begin());
-    }
-    std::copy(mesh.morph_weights.begin(), mesh.morph_weights.end(), result.morph_weights);
-    result.options[0] = 1.0f;
+    if (mesh.gpu_deformation)
+        result.options[0] = 1.0f;
     return result;
 }
 #endif
@@ -535,18 +514,13 @@ std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
         geometry.render_vertices_override ? *geometry.render_vertices_override : geometry.vertices;
     std::vector<GpuVertex> result;
     result.reserve(vertices.size());
+    for (const ModelVertex& vertex : vertices) {
 #if BBLITE_GPU_DEFORMATION
-    const auto morph_lane = [&](const std::vector<std::vector<Vec3>>& targets, std::size_t target,
-                                std::size_t vertex_index) {
-        if (targets.size() <= target)
-            return std::array<float, 3>{};
-        const Vec3& delta = targets[target][vertex_index];
-        return std::array<float, 3>{delta.x, delta.y, delta.z};
-    };
+        const float weight_sum = vertex.weights.x + vertex.weights.y + vertex.weights.z +
+                                 vertex.weights.w + vertex.weights1.x + vertex.weights1.y +
+                                 vertex.weights1.z + vertex.weights1.w;
 #endif
-    for (std::size_t vertex_index = 0; vertex_index < vertices.size(); ++vertex_index) {
-        const ModelVertex& vertex = vertices[vertex_index];
-        GpuVertex packed{
+        const GpuVertex packed{
             {vertex.position.x, vertex.position.y, vertex.position.z},
             {vertex.normal.x, vertex.normal.y, vertex.normal.z},
             {vertex.tangent.x, vertex.tangent.y, vertex.tangent.z, vertex.tangent.w},
@@ -555,50 +529,33 @@ std::vector<GpuVertex> mesh_gpu_vertices(const ModelGeometry& geometry,
             {vertex.color.x, vertex.color.y, vertex.color.z, vertex.color.w},
 #if BBLITE_GPU_DEFORMATION
             {
-                static_cast<float>(vertex.joints[0]),
-                static_cast<float>(vertex.joints[1]),
-                static_cast<float>(vertex.joints[2]),
-                static_cast<float>(vertex.joints[3]),
-            },
-            {
-                // A deformed mesh with no skin weights reads the identity
-                // palette entry, so the influence sum is the identity.
-                mesh.gpu_deformation &&
-                        vertex.weights.x + vertex.weights.y + vertex.weights.z + vertex.weights.w <=
-                            0.0f
-                    ? 1.0f
-                    : vertex.weights.x,
-                vertex.weights.y,
-                vertex.weights.z,
-                vertex.weights.w,
-            },
-            {},
-            {},
-            {},
-            {},
-            {},
-            {},
-#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
-            {
                 static_cast<std::uint32_t>(vertex.joints[0]),
                 static_cast<std::uint32_t>(vertex.joints[1]),
                 static_cast<std::uint32_t>(vertex.joints[2]),
                 static_cast<std::uint32_t>(vertex.joints[3]),
             },
-#endif
+            {
+                // A deformed mesh with no skin weights reads the identity
+                // palette entry, so the influence sum is the identity.
+                mesh.gpu_deformation && weight_sum <= 0.0f ? 1.0f : vertex.weights.x,
+                vertex.weights.y,
+                vertex.weights.z,
+                vertex.weights.w,
+            },
+            {
+                static_cast<std::uint32_t>(vertex.joints1[0]),
+                static_cast<std::uint32_t>(vertex.joints1[1]),
+                static_cast<std::uint32_t>(vertex.joints1[2]),
+                static_cast<std::uint32_t>(vertex.joints1[3]),
+            },
+            {
+                vertex.weights1.x,
+                vertex.weights1.y,
+                vertex.weights1.z,
+                vertex.weights1.w,
+            },
 #endif
         };
-#if BBLITE_GPU_DEFORMATION
-        const auto store = [](float (&lane)[3], const std::array<float, 3>& value) {
-            std::copy(value.begin(), value.end(), lane);
-        };
-        store(packed.morph_position_0, morph_lane(geometry.morph_positions, 0, vertex_index));
-        store(packed.morph_position_1, morph_lane(geometry.morph_positions, 1, vertex_index));
-        store(packed.morph_normal_0, morph_lane(geometry.morph_normals, 0, vertex_index));
-        store(packed.morph_normal_1, morph_lane(geometry.morph_normals, 1, vertex_index));
-        store(packed.morph_tangent_0, morph_lane(geometry.morph_tangents, 0, vertex_index));
-        store(packed.morph_tangent_1, morph_lane(geometry.morph_tangents, 1, vertex_index));
-#endif
         result.push_back(packed);
     }
     return result;
@@ -659,16 +616,18 @@ PinnedVertexInput pinned_vertex_input(std::string_view name) {
     }
 #endif
 #if BBLITE_GPU_DEFORMATION
-    if (name == "weights") {
-        return at(VertexInputLane::float4, offsetof(GpuVertex, weights));
-    }
-#if BBLITE_PBR_VARIANTS > 0 || BBLITE_STANDARD_SKELETON
-    // The pin takes joint indices as integers; the transcribed stage takes
-    // them as floats, so the vertex carries both while the two coexist.
     if (name == "joints") {
         return at(VertexInputLane::uint4, offsetof(GpuVertex, joint_indices));
     }
-#endif
+    if (name == "weights") {
+        return at(VertexInputLane::float4, offsetof(GpuVertex, weights));
+    }
+    if (name == "joints1") {
+        return at(VertexInputLane::uint4, offsetof(GpuVertex, joint_indices1));
+    }
+    if (name == "weights1") {
+        return at(VertexInputLane::float4, offsetof(GpuVertex, weights1));
+    }
 #endif
     return PinnedVertexInput{};
 }

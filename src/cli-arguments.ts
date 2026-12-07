@@ -1,20 +1,22 @@
-/**
- * The compiler command line. Parsing it loads nothing of the compiler, so
- * `bblitec` reads the conditions a run builds under before starting it.
- */
-export interface CliOptions {
+import { hasHelpFlag, type FlagSpec } from "./tooling/flags.js";
+
+interface SharedCliOptions {
+    width?: number;
+    height?: number;
+    siteUrl?: string;
+    environment: Record<string, string>;
+}
+
+interface EntryCliOptions extends SharedCliOptions {
+    scene?: undefined;
     input: string;
     /** The generated tree's directory. */
     output: string;
     title?: string;
-    width?: number;
-    height?: number;
     search?: string;
     initialSearch?: string;
     publicDir?: string;
     publicUrl?: string;
-    siteUrl?: string;
-    environment: Record<string, string>;
     siteRoot?: string;
     /** An HTML page's site public directory, when not `publicDir`. */
     sitePublicDir?: string;
@@ -24,6 +26,19 @@ export interface CliOptions {
     /** The bundler conditions the run builds under (`compiler-node-flags.ts`). */
     conditions: string[];
 }
+
+interface SceneCliOptions extends SharedCliOptions {
+    /** A registered scene id (`--scene <id>`), whose entry and options come from `scene-registry.ts`. */
+    scene: string;
+    /** Optional output directory override; defaults to the registry entry's `output`. */
+    output?: string;
+}
+
+/**
+ * The compiler command line. Parsing it loads nothing of the compiler, so
+ * `bblitec` reads the conditions a run builds under before starting it.
+ */
+export type CliOptions = EntryCliOptions | SceneCliOptions;
 
 /**
  * Every option `parseArguments` accepts, with its value placeholder. The
@@ -47,15 +62,32 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--condition", value: "<name>" },
 ];
 
-function usage(): never {
+const CLI_HELP_SPEC: FlagSpec = {
+    value: [
+        "--out",
+        "--scene",
+        ...OPTION_FLAGS.filter((option) => option.value !== undefined).map(
+            (option) => option.flag,
+        ),
+    ],
+    boolean: OPTION_FLAGS.filter((option) => option.value === undefined).map(
+        (option) => option.flag,
+    ),
+};
+
+function usageText(): string {
     const spell = (option: { flag: string; value?: string }): string =>
         option.value === undefined
             ? option.flag
             : `${option.flag} ${option.value}`;
-    console.error(
-        "Usage: bblitec <entry.ts | page.html> --out <directory> " +
-            OPTION_FLAGS.map((option) => `[${spell(option)}]`).join(" "),
+    return (
+        "Usage: bblitec (<entry.ts | page.html> --out <directory> | --scene <id> [--out <directory>]) " +
+        OPTION_FLAGS.map((option) => `[${spell(option)}]`).join(" ")
     );
+}
+
+function usage(): never {
+    console.error(usageText());
     process.exit(2);
 }
 
@@ -68,11 +100,22 @@ function parsePositiveInteger(value: string | undefined, flag: string): number {
 }
 
 export function parseArguments(arguments_: readonly string[]): CliOptions {
-    const input = arguments_[0];
-    if (!input || input.startsWith("--")) {
+    if (hasHelpFlag(arguments_, CLI_HELP_SPEC)) {
+        console.log(usageText());
+        process.exit(0);
+    }
+    if (arguments_.length === 0) {
         usage();
     }
 
+    let input: string | undefined;
+    let index = 0;
+    if (arguments_[0] && !arguments_[0].startsWith("--")) {
+        input = arguments_[0];
+        index = 1;
+    }
+
+    let scene: string | undefined;
     let output: string | undefined;
     let title: string | undefined;
     let width: number | undefined;
@@ -89,10 +132,15 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let idDiagnostics = false;
     const conditions: string[] = [];
 
-    for (let index = 1; index < arguments_.length; index += 1) {
+    for (; index < arguments_.length; index += 1) {
         const flag = arguments_[index];
         const value = arguments_[index + 1];
         switch (flag) {
+            case "--scene":
+                if (!value) usage();
+                scene = value;
+                index += 1;
+                break;
             case "--out":
                 if (!value) usage();
                 output = value;
@@ -175,21 +223,53 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         }
     }
 
-    if (!output) usage();
+    const shared: SharedCliOptions = {
+        environment: Object.fromEntries(environment),
+        ...(width ? { width } : {}),
+        ...(height ? { height } : {}),
+        ...(siteUrl ? { siteUrl } : {}),
+    };
+
+    if (scene !== undefined) {
+        if (input !== undefined) {
+            throw new Error("--scene cannot be combined with an entry path.");
+        }
+        const registryOwned = [
+            ...(title !== undefined ? ["--title"] : []),
+            ...(search !== undefined ? ["--search"] : []),
+            ...(initialSearch !== undefined ? ["--initial-search"] : []),
+            ...(publicDir !== undefined ? ["--public-dir"] : []),
+            ...(publicUrl !== undefined ? ["--public-url"] : []),
+            ...(siteRoot !== undefined ? ["--site-root"] : []),
+            ...(sitePublicDir !== undefined ? ["--site-public-dir"] : []),
+            ...(pageEntry !== undefined ? ["--page-entry"] : []),
+            ...(idDiagnostics ? ["--id-diagnostics"] : []),
+            ...(conditions.length > 0 ? ["--condition"] : []),
+        ];
+        if (registryOwned.length > 0) {
+            throw new Error(
+                `${registryOwned.join(", ")} cannot be combined with --scene; the registry entry owns them.`,
+            );
+        }
+        return {
+            ...shared,
+            scene,
+            ...(output ? { output } : {}),
+        };
+    }
+
+    if (!input || !output) usage();
 
     return {
+        ...shared,
         input,
         output,
         idDiagnostics,
-        environment: Object.fromEntries(environment),
         ...(title ? { title } : {}),
-        ...(width ? { width } : {}),
-        ...(height ? { height } : {}),
         ...(search ? { search } : {}),
         ...(initialSearch !== undefined ? { initialSearch } : {}),
         ...(publicDir ? { publicDir } : {}),
         ...(publicUrl ? { publicUrl } : {}),
-        ...(siteUrl ? { siteUrl } : {}),
         ...(siteRoot ? { siteRoot } : {}),
         ...(sitePublicDir ? { sitePublicDir } : {}),
         ...(pageEntry ? { pageEntry } : {}),

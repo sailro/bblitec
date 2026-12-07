@@ -388,7 +388,30 @@ export async function compileOfflineShaders(
         directoriesReused: 0,
     };
 
+    const concurrency = Math.max(1, Math.min(8, availableParallelism()));
     const pendingStages = new Map<string, Promise<void>>();
+    const pendingDxil = new Map<string, Promise<Buffer>>();
+    const sourceAdaptations = new Map<
+        string,
+        { wgsl: string; adaptation: SdlUniformAdaptation | undefined }
+    >();
+
+    interface PreparedDirectory {
+        directory: string;
+        stages: ReadonlyMap<string, OfflineShaderStage>;
+        input: string;
+        checkpointPath: string;
+        tree: GeneratedTree;
+        nativeSources: string[];
+    }
+
+    const preparedDirectories: PreparedDirectory[] = [];
+    const tintJobs: Array<{
+        prepared: PreparedDirectory;
+        name: string;
+        stage: OfflineShaderStage;
+    }> = [];
+
     for (const directory of directories) {
         const stages = readShaderComposition(directory);
         const current = directoryDigests(directory, stages);
@@ -431,23 +454,34 @@ export async function compileOfflineShaders(
             sourceStages.push(stage);
             bySource.set(stage.sourceName, sourceStages);
         }
-        const stageJobs = nativeSources.flatMap((name) => {
+        const prepared: PreparedDirectory = {
+            directory,
+            stages,
+            input,
+            checkpointPath,
+            tree,
+            nativeSources,
+        };
+        preparedDirectories.push(prepared);
+        for (const name of nativeSources) {
             const sourceStages = bySource.get(name);
             if (!sourceStages)
                 throw new Error(
                     `${join(directory, name)} is not declared in composition.json.`,
                 );
-            return sourceStages.map((stage) => ({ name, stage }));
-        });
-        const sourceAdaptations = new Map<
-            string,
-            { wgsl: string; adaptation: SdlUniformAdaptation | undefined }
-        >();
+            for (const stage of sourceStages) {
+                tintJobs.push({ prepared, name, stage });
+            }
+        }
+    }
+
+    if (tintJobs.length > 0) {
         await runConcurrently(
-            stageJobs,
-            Math.min(8, availableParallelism()),
+            tintJobs,
+            concurrency,
             ({ stage }) => stage.stem,
-            async ({ name, stage }) => {
+            async ({ prepared, name, stage }) => {
+                const { directory, tree } = prepared;
                 const source = join(directory, name);
                 const tool = requireTint();
                 const kind = stageKind(stage.stem);
@@ -613,62 +647,115 @@ export async function compileOfflineShaders(
                 };
                 const pending = compileStage();
                 pendingStages.set(key, pending);
-                await pending;
+                try {
+                    await pending;
+                } finally {
+                    if (pendingStages.get(key) === pending) {
+                        pendingStages.delete(key);
+                    }
+                }
             },
         );
-        if (needsDxc) {
-            for (const name of filesIn(directory).filter((name) =>
-                name.endsWith(".hlsl"),
-            )) {
-                const source = join(directory, name);
-                const stem = name.slice(0, -".hlsl".length);
-                const profile = {
-                    compute: "cs_6_0",
-                    vertex: "vs_6_0",
-                    fragment: "ps_6_0",
-                }[stageKind(stem)];
-                const entryPoint = stages.get(stem)?.entryPoint ?? "main";
-                if (!tools.dxc)
-                    throw new Error("DXC is required for DXIL shaders.");
-                const key = sha256(
-                    `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
-                );
-                const cachePath = join(cacheRoot, `${key}${dxil.extension}`);
-                let binary = readValidDxil(cachePath);
-                if (binary) {
-                    result.reused++;
-                } else {
-                    const temporary = `${cachePath}.${process.pid}-${randomUUID()}.tmp`;
-                    try {
-                        await runCompiler(
-                            tools.dxc,
-                            [
-                                "-T",
-                                profile,
-                                "-E",
-                                entryPoint,
-                                ...dxil.flags,
-                                "-Fo",
-                                temporary,
-                                source,
-                            ],
-                            environment,
-                            source,
-                        );
-                        binary = readValidDxil(temporary);
-                        if (!binary)
-                            throw new Error(
-                                `DXC produced an invalid DXIL binary for ${source}.`,
-                            );
-                        renameSync(temporary, cachePath);
-                    } finally {
-                        rmSync(temporary, { force: true });
+    }
+
+    if (needsDxc && preparedDirectories.length > 0) {
+        const dxcJobs = preparedDirectories.flatMap((prepared) =>
+            filesIn(prepared.directory)
+                .filter((name) => name.endsWith(".hlsl"))
+                .map((name) => ({ prepared, name })),
+        );
+        if (dxcJobs.length > 0) {
+            await runConcurrently(
+                dxcJobs,
+                concurrency,
+                ({ name }) => name,
+                async ({ prepared, name }) => {
+                    const { directory, stages, tree } = prepared;
+                    const source = join(directory, name);
+                    const stem = name.slice(0, -".hlsl".length);
+                    const profile = {
+                        compute: "cs_6_0",
+                        vertex: "vs_6_0",
+                        fragment: "ps_6_0",
+                    }[stageKind(stem)];
+                    const entryPoint = stages.get(stem)?.entryPoint ?? "main";
+                    if (!tools.dxc)
+                        throw new Error("DXC is required for DXIL shaders.");
+                    const dxcPath = tools.dxc;
+                    const key = sha256(
+                        `${compilerHash}|dxil|${profile}|${entryPoint}|${dxil.flags.join(",")}|${digestUpper(source)}`,
+                    );
+                    const cachePath = join(
+                        cacheRoot,
+                        `${key}${dxil.extension}`,
+                    );
+                    const inFlight = pendingDxil.get(key);
+                    if (inFlight) {
+                        const binary = await inFlight;
+                        result.reused++;
+                        tree.write(`${stem}${dxil.extension}`, binary);
+                        return;
                     }
-                    result.compiled++;
-                }
-                tree.write(`${stem}${dxil.extension}`, binary);
-            }
+                    const cached = readValidDxil(cachePath);
+                    if (cached) {
+                        result.reused++;
+                        tree.write(`${stem}${dxil.extension}`, cached);
+                        return;
+                    }
+                    const compileDxil = async (): Promise<Buffer> => {
+                        const temporary = `${cachePath}.${process.pid}-${randomUUID()}.tmp`;
+                        try {
+                            await runCompiler(
+                                dxcPath,
+                                [
+                                    "-T",
+                                    profile,
+                                    "-E",
+                                    entryPoint,
+                                    ...dxil.flags,
+                                    "-Fo",
+                                    temporary,
+                                    source,
+                                ],
+                                environment,
+                                source,
+                            );
+                            const binary = readValidDxil(temporary);
+                            if (!binary)
+                                throw new Error(
+                                    `DXC produced an invalid DXIL binary for ${source}.`,
+                                );
+                            renameSync(temporary, cachePath);
+                            result.compiled++;
+                            return binary;
+                        } finally {
+                            rmSync(temporary, { force: true });
+                        }
+                    };
+                    const promise = compileDxil();
+                    pendingDxil.set(key, promise);
+                    try {
+                        const binary = await promise;
+                        tree.write(`${stem}${dxil.extension}`, binary);
+                    } finally {
+                        if (pendingDxil.get(key) === promise) {
+                            pendingDxil.delete(key);
+                        }
+                    }
+                },
+            );
         }
+    }
+
+    for (const prepared of preparedDirectories) {
+        const {
+            directory,
+            stages,
+            input,
+            checkpointPath,
+            tree,
+            nativeSources,
+        } = prepared;
         let tintCommit: string | undefined;
         if (nativeSources.length > 0) {
             const pin: unknown = JSON.parse(readFileSync(pinPath, "utf8"));

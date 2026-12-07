@@ -1,4 +1,10 @@
-import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    readFileSync,
+    renameSync,
+    writeFileSync,
+} from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -10,13 +16,18 @@ import {
     developmentTriplet,
     hostOfflineShaderTarget,
 } from "./build-options.js";
+import {
+    historicalBuildCostMs,
+    orderByHistoricalCost,
+} from "./build-scheduling.js";
 import { holdDistLock } from "./dist-lock.js";
 import { applicationScenes, type SceneDefinition } from "./scene-registry.js";
 import { compilerProcessBudget, runConcurrently } from "./run-concurrently.js";
 import { flagNumber, isMainModule, parseFlags } from "./tooling/flags.js";
 import {
-    installVcpkgManifest,
+    installVcpkgManifestAsync,
     vcpkgInstallDirectory,
+    vcpkgManifestHash,
     type VcpkgManifestInstall,
 } from "./vcpkg-install.js";
 import { buildShippingTree, shippingBuildState } from "./shipping-iteration.js";
@@ -27,11 +38,7 @@ import {
     writeJsonRecord,
 } from "./tooling/records.js";
 import { runLoggedProcess } from "./tooling/logged-process.js";
-import {
-    packageDesktopDemo,
-    shippingPlatform,
-    type ShippingPlatform,
-} from "./package-demo.js";
+import { shippingPlatform, type ShippingPlatform } from "./package-demo.js";
 import {
     writeShippingProfile,
     type ShippingFeatures,
@@ -76,6 +83,7 @@ export function shippingPlan(
     platform: ShippingPlatform = shippingPlatform(),
 ): { scenes: ShippingScene[]; profiles: VcpkgManifestInstall[] } {
     const profiles = new Map<string, VcpkgManifestInstall>();
+    const manifestHash = vcpkgManifestHash();
     const architectures =
         platform === "darwin" ? (["x86_64", "arm64"] as const) : [undefined];
     const scenes = inputs.flatMap(({ scene, reached }) =>
@@ -137,7 +145,7 @@ export function shippingPlan(
                 ),
                 rmlUiDirectory: resolve(
                     root,
-                    `artifacts/tools/${basename(installedDirectory)}/rmlui-static${has("ui:inline-svg") ? "-svg" : ""}${suffix}`,
+                    `artifacts/tools/freetype-${triplet}-${manifestHash}/rmlui-static${has("ui:inline-svg") ? "-svg" : ""}${suffix}`,
                 ),
             };
         }),
@@ -165,7 +173,10 @@ export function shippingConfigureArguments(
             ? [`-DCMAKE_OSX_ARCHITECTURES=${scene.macArchitecture}`]
             : []),
         ...(scene.platform === "win32"
-            ? ["-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded"]
+            ? [
+                  "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded",
+                  "-DBBLITE_NATIVE_CACHE=OFF",
+              ]
             : ["-DCMAKE_SKIP_RPATH=ON"]),
         `-DCMAKE_TOOLCHAIN_FILE=${vcpkgToolchain}`,
         `-DVCPKG_TARGET_TRIPLET=${scene.triplet}`,
@@ -433,70 +444,143 @@ async function main(): Promise<void> {
             stamps,
         };
     });
-    const installs = new Map(
-        plan.profiles.map((profile) => [
-            profile.installedDirectory,
-            installVcpkgManifest(vcpkg, profile, environment, toolKey),
-        ]),
-    );
-    const prepared = new Map<string, string>();
-    for (const { scene, stamps } of builds) {
-        const prepare = async (
-            library: string,
-            directory: string,
-            options: string[],
-        ): Promise<void> => {
-            let stamp = prepared.get(directory);
-            if (!stamp) {
-                await run(
-                    "dependency",
-                    buildId(scene) + "-" + library,
-                    powershell,
-                    [
-                        "-NoProfile",
-                        "-File",
-                        resolve(root, "tools/prepare-shipping-dependency.ps1"),
-                        "-Library",
-                        library,
-                        "-OutputDirectory",
-                        directory,
-                        "-ToolchainIdentity",
-                        hashEntries([toolKey, scene.platform, scene.triplet]),
-                        "-Jobs",
-                        String(jobs),
-                        ...(scene.macArchitecture
-                            ? ["-MacArchitecture", scene.macArchitecture]
-                            : []),
-                        ...options,
-                    ],
-                );
-                stamp = contentDigest(
-                    join(directory, "dependency-build-inputs.txt"),
-                );
-                prepared.set(directory, stamp);
-            }
-            stamps.push(stamp);
-        };
-        stamps.push(installs.get(scene.installedDirectory)!);
+    interface DependencyJob {
+        key: string;
+        label: string;
+        library: string;
+        directory: string;
+        scene: ShippingScene;
+        options: string[];
+    }
+
+    const earlyDeps = new Map<string, DependencyJob>();
+    const rmlDeps = new Map<string, DependencyJob>();
+    for (const { scene } of builds) {
         const has = (feature: string): boolean =>
             scene.runtime.includes(feature);
-        await prepare("sdl3", scene.sdlDirectory, [
-            ...(has("audio:engine") ? ["-EnableAudio"] : []),
-            ...(has("input:gamepad") ? ["-EnableGamepad"] : []),
-        ]);
-        if (has("audio:engine"))
-            await prepare(
-                "labsound",
-                scene.labSoundDirectory,
-                has("audio:decoded-buffer") ? ["-EnableCodecs"] : [],
-            );
-        if (has("ui:rml"))
-            await prepare("rmlui", scene.rmlUiDirectory, [
-                "-FreetypeRoot",
-                join(scene.installedDirectory, scene.triplet),
-                ...(has("ui:inline-svg") ? ["-EnableSvg"] : []),
-            ]);
+        if (!earlyDeps.has(scene.sdlDirectory)) {
+            earlyDeps.set(scene.sdlDirectory, {
+                key: scene.sdlDirectory,
+                label: `${buildId(scene)}-sdl3`,
+                library: "sdl3",
+                directory: scene.sdlDirectory,
+                scene,
+                options: [
+                    ...(has("audio:engine") ? ["-EnableAudio"] : []),
+                    ...(has("input:gamepad") ? ["-EnableGamepad"] : []),
+                ],
+            });
+        }
+        if (has("audio:engine") && !earlyDeps.has(scene.labSoundDirectory)) {
+            earlyDeps.set(scene.labSoundDirectory, {
+                key: scene.labSoundDirectory,
+                label: `${buildId(scene)}-labsound`,
+                library: "labsound",
+                directory: scene.labSoundDirectory,
+                scene,
+                options: has("audio:decoded-buffer") ? ["-EnableCodecs"] : [],
+            });
+        }
+        if (has("ui:rml") && !rmlDeps.has(scene.rmlUiDirectory)) {
+            rmlDeps.set(scene.rmlUiDirectory, {
+                key: scene.rmlUiDirectory,
+                label: `${buildId(scene)}-rmlui`,
+                library: "rmlui",
+                directory: scene.rmlUiDirectory,
+                scene,
+                options: [
+                    "-FreetypeRoot",
+                    join(scene.installedDirectory, scene.triplet),
+                    ...(has("ui:inline-svg") ? ["-EnableSvg"] : []),
+                ],
+            });
+        }
     }
+
+    const installs = new Map<string, string>();
+    const prepared = new Map<string, string>();
+    const prepareDependency = async (job: DependencyJob): Promise<void> => {
+        await run("dependency", job.label, powershell, [
+            "-NoProfile",
+            "-File",
+            resolve(root, "tools/prepare-shipping-dependency.ps1"),
+            "-Library",
+            job.library,
+            "-OutputDirectory",
+            job.directory,
+            "-ToolchainIdentity",
+            hashEntries([toolKey, job.scene.platform, job.scene.triplet]),
+            "-Jobs",
+            String(jobs),
+            ...(job.scene.macArchitecture
+                ? ["-MacArchitecture", job.scene.macArchitecture]
+                : []),
+            ...job.options,
+        ]);
+        prepared.set(
+            job.directory,
+            contentDigest(join(job.directory, "dependency-build-inputs.txt")),
+        );
+    };
+
+    // Independent vcpkg profiles and non-FreeType dependencies (SDL3, LabSound)
+    // run concurrently; RmlUi waits for vcpkg to populate FreeType/LunaSVG.
+    await Promise.all([
+        runConcurrently(
+            plan.profiles,
+            Math.max(1, Math.min(workers, plan.profiles.length)),
+            (profile) => basename(profile.installedDirectory),
+            async (profile) => {
+                const profileId = basename(profile.installedDirectory);
+                const log = join(logs, `vcpkg-${profileId}.log`);
+                console.log(`vcpkg ${profileId}: running`);
+                let exit = 1;
+                try {
+                    const stamp = await installVcpkgManifestAsync(
+                        vcpkg,
+                        profile,
+                        environment,
+                        toolKey,
+                        log,
+                    );
+                    installs.set(profile.installedDirectory, stamp);
+                    exit = 0;
+                    console.log(`vcpkg ${profileId}: PASS`);
+                } finally {
+                    results.push({ stage: "vcpkg", id: profileId, exit, log });
+                    writeJsonRecord(join(logs, "results.json"), results);
+                }
+            },
+        ),
+        runConcurrently(
+            [...earlyDeps.values()],
+            Math.max(1, Math.min(workers, earlyDeps.size)),
+            (job) => job.label,
+            prepareDependency,
+        ),
+    ]);
+    if (rmlDeps.size > 0) {
+        await runConcurrently(
+            [...rmlDeps.values()],
+            Math.max(1, Math.min(workers, rmlDeps.size)),
+            (job) => job.label,
+            prepareDependency,
+        );
+    }
+
+    for (const { scene, stamps } of builds) {
+        const has = (feature: string): boolean =>
+            scene.runtime.includes(feature);
+        stamps.push(installs.get(scene.installedDirectory)!);
+        stamps.push(prepared.get(scene.sdlDirectory)!);
+        if (has("audio:engine")) {
+            stamps.push(prepared.get(scene.labSoundDirectory)!);
+        }
+        if (has("ui:rml")) {
+            stamps.push(prepared.get(scene.rmlUiDirectory)!);
+        }
+    }
+
     const shaderLog = join(logs, "shaders-all.log");
     let shaderExit = 1;
     try {
@@ -539,8 +623,11 @@ async function main(): Promise<void> {
         });
         writeJsonRecord(join(logs, "results.json"), results);
     }
+    const scheduledBuilds = orderByHistoricalCost(builds, ({ scene }) =>
+        historicalBuildCostMs(scene.buildDirectory, "Ninja"),
+    );
     await runConcurrently(
-        builds,
+        scheduledBuilds,
         workers,
         ({ scene }) => buildId(scene),
         ({ scene, args, state, stamps }) =>
@@ -556,46 +643,63 @@ async function main(): Promise<void> {
             ),
         { completed: "built" },
     );
-    const receipts: PackageSize[] = [];
-    for (const scene of plan.scenes.filter(
+    const packageScenes = plan.scenes.filter(
         (scene) => scene.macArchitecture !== "arm64",
-    )) {
-        const arm = plan.scenes.find(
-            (candidate) =>
-                candidate.id === scene.id &&
-                candidate.macArchitecture === "arm64",
-        );
-        console.log(`package ${scene.id}: running`);
-        let exit = 1;
-        const log = join(logs, `package-${scene.id}.log`);
-        try {
-            const receipt = packageDesktopDemo({
-                scene: scene.id,
-                buildDirectory: scene.buildDirectory,
-                ...(arm ? { arm64BuildDirectory: arm.buildDirectory } : {}),
-                expectBackend: "SDL_GPU",
-                outputRoot: output,
-                cmake,
-                platform,
-                root,
-            });
-            writeJsonRecord(log, receipt);
-            receipts.push(receipt);
-            exit = 0;
-        } catch (error) {
-            writeFileSync(
-                log,
-                error instanceof Error
-                    ? (error.stack ?? error.message)
-                    : String(error),
+    );
+    const receipts: PackageSize[] = new Array<PackageSize>(
+        packageScenes.length,
+    );
+    const packageDemoEntry = join(moduleDirectory, "package-demo.js");
+    await runConcurrently(
+        packageScenes.map((scene, index) => ({ scene, index })),
+        Math.max(1, Math.min(workers, 4, packageScenes.length)),
+        ({ scene }) => scene.id,
+        async ({ scene, index }) => {
+            const arm = plan.scenes.find(
+                (candidate) =>
+                    candidate.id === scene.id &&
+                    candidate.macArchitecture === "arm64",
             );
-            throw error;
-        } finally {
-            results.push({ stage: "package", id: scene.id, exit, log });
-            writeJsonRecord(join(logs, "results.json"), results);
-        }
-        console.log(`package ${scene.id}: PASS`);
-    }
+            console.log(`package ${scene.id}: running`);
+            let exit = 1;
+            const log = join(logs, `package-${scene.id}.log`);
+            const receiptPath = join(logs, `package-${scene.id}.receipt.json`);
+            const packageArgs = [
+                packageDemoEntry,
+                "--scene",
+                scene.id,
+                "--build-directory",
+                scene.buildDirectory,
+                ...(arm ? ["--arm64-build-directory", arm.buildDirectory] : []),
+                "--backend",
+                "sdl_gpu",
+                "--output",
+                output,
+                "--receipt",
+                receiptPath,
+            ];
+            try {
+                exit = await runLoggedProcess(
+                    process.execPath,
+                    packageArgs,
+                    log,
+                    { cwd: root, env: environment },
+                );
+                if (exit !== 0) {
+                    throw new Error(
+                        `package ${scene.id} exited ${exit}; see ${log}`,
+                    );
+                }
+                receipts[index] = JSON.parse(
+                    readFileSync(receiptPath, "utf8"),
+                ) as PackageSize;
+            } finally {
+                results.push({ stage: "package", id: scene.id, exit, log });
+                writeJsonRecord(join(logs, "results.json"), results);
+            }
+            console.log(`package ${scene.id}: PASS`);
+        },
+    );
     const report = packageSizeReport(receipts, platform);
     const reportPath = join(output, "SIZE-COMPARISON.md");
     if (existsSync(reportPath)) {

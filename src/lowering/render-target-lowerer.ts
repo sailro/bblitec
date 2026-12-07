@@ -177,11 +177,12 @@ RenderTargetHandle create_render_target(
     }
     if (
         options.scale_source.value != invalid_handle &&
-        options.scale_source.value >= engine.render_targets.size()) {
+        (!handle_names_record(engine.render_targets, options.scale_source) ||
+            ${recordAt("engine.render_targets", "options.scale_source")}.retired)) {
         throw std::runtime_error(
             "Render target scales from a target that does not exist yet.");
     }
-    engine.render_targets.push_back(RenderTargetRecord{
+    return store_render_target_record(engine, RenderTargetRecord{
         options.samples == 4 ? 4u : 1u,
         options.has_color,
         options.has_depth,
@@ -205,8 +206,6 @@ RenderTargetHandle create_render_target(
         options.depth_format,
         options.depth_compare,
     });
-    return RenderTargetHandle{
-        static_cast<std::uint32_t>(engine.render_targets.size() - 1)};
 }
 
 RenderTargetTexture create_render_target_texture(
@@ -258,9 +257,8 @@ RenderTargetHandle swapchain_render_target(Engine& engine) {
         target.samples = 1u;
         target.has_color = true;
         target.swapchain = true;
-        engine.render_targets.push_back(target);
-        engine.swapchain_target = RenderTargetHandle{
-            static_cast<std::uint32_t>(engine.render_targets.size() - 1)};
+        engine.swapchain_target =
+            store_render_target_record(engine, std::move(target));
     }
     return engine.swapchain_target;
 }

@@ -1,3 +1,4 @@
+import { CUBE_FACE_SUFFIXES } from "../../cube-face-suffixes.js";
 import { GLTF_MESH_WALKS } from "../../gltf-document.js";
 import { recordAt } from "../../compiler/record-access.js";
 
@@ -156,13 +157,8 @@ MaterialHandle load_material(
             if (existing != reflection_cubes.end()) {
                 return existing->second;
             } else {
-                constexpr std::array<const char*, 6> suffixes{
-                    "_px.jpg",
-                    "_nx.jpg",
-                    "_py.jpg",
-                    "_ny.jpg",
-                    "_pz.jpg",
-                    "_nz.jpg",
+                constexpr std::array<const char*, ${CUBE_FACE_SUFFIXES.length}> suffixes{
+${CUBE_FACE_SUFFIXES.map((suffix) => `                    "${suffix}.jpg",`).join("\n")}
                 };
                 std::array<TextureData, 6> faces;
                 for (std::size_t index = 0;
@@ -183,10 +179,7 @@ MaterialHandle load_material(
                 return index;
             }
     });
-    engine.materials.push_back(std::move(material));
-    const MaterialHandle handle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
-    return handle;
+    return store_material_record(engine, std::move(material));
 }
 
 MaterialHandle default_material(Engine& engine) {
@@ -194,9 +187,7 @@ MaterialHandle default_material(Engine& engine) {
     material.standard_material = true;
     apply_babylon_material_properties(material, Json::object(), {0, 0, 0});
     project_material_source_colors(material);
-    engine.materials.push_back(std::move(material));
-    return MaterialHandle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }
 
 ${lowered.submeshDefaults}

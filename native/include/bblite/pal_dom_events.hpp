@@ -709,8 +709,7 @@ inline Engine& dom_target_owner(DomEventTargetValue value) {
 /** Weak collections distinguish targets without extending their document's lifetime. */
 inline js::WeakIdentity dom_target_weak_identity(DomEventTargetValue value) {
     auto& engine = dom_target_owner(value);
-    return engine.dom_targets.identities.at((static_cast<std::uint64_t>(value.target.kind) << 32) |
-                                            value.target.element);
+    return engine.dom_targets.identities.at(dom_target_identity_key(value.target));
 }
 
 namespace js {
@@ -789,12 +788,13 @@ template <typename Event>
 inline UiElementHandle dom_target_retained_element(DomEventTargetValue value) {
     const auto& engine = dom_target_owner(value);
     const auto element = value.target.kind == DomEventTargetKind::Element
-                             ? UiElementHandle{value.target.element}
+                             ? ui_element_handle_at(engine, value.target.element)
                          : value.target.kind == DomEventTargetKind::Canvas ? engine.primary_canvas
                                                                            : UiElementHandle{};
-    if (element.value >= engine.ui_elements.size())
+    const auto* record = handle_find(engine.ui_elements, element);
+    if (!record || record->retired)
         return {};
-    const auto& tag = engine.ui_elements[element.value].tag;
+    const auto& tag = record->tag;
     return tag.empty() || tag.front() == '#' ? UiElementHandle{} : element;
 }
 
@@ -871,7 +871,8 @@ inline bool dom_target_is_connected(DomEventTargetValue value) {
 inline bool dom_target_is_node(DomEventTargetValue value) {
     if (value.target.kind != DomEventTargetKind::Element)
         return value.target.kind != DomEventTargetKind::Window;
-    return value.target.element < dom_target_owner(value).ui_elements.size();
+    return ui_element_handle_at(dom_target_owner(value), value.target.element).value !=
+           invalid_handle;
 }
 
 inline bool dom_target_is_node(const js::Nullable<DomEventTargetValue>& value) {
@@ -889,11 +890,14 @@ inline bool dom_target_within(Engine& engine, UiElementHandle ancestor,
 
 inline std::vector<DomEventTarget> dom_ui_path(const Engine& engine, UiElementHandle target) {
     std::vector<DomEventTarget> path;
-    for (; target.value != invalid_handle;
-         target = ui_tree_parent(handle_at(engine.ui_elements, target)))
+    bool attached_to_root = false;
+    while (target.value != invalid_handle) {
+        const auto& record = handle_at(engine.ui_elements, target);
         path.push_back(DomEventTarget::node(target.value));
-    if (!path.empty() &&
-        handle_at(engine.ui_elements, UiElementHandle{path.back().element}).attached_to_root) {
+        attached_to_root = record.attached_to_root;
+        target = ui_tree_parent(record);
+    }
+    if (attached_to_root) {
         path.push_back(DomEventTarget::document());
         path.push_back(DomEventTarget::window());
     }
@@ -907,9 +911,10 @@ inline double dom_pointer_id(double value) { return static_cast<double>(js::to_i
 inline bool dom_capture_target_connected(const Engine& engine, DomEventTarget target) {
     if (target.kind == DomEventTargetKind::Canvas)
         return true;
-    return target.kind == DomEventTargetKind::Element &&
-           target.element < engine.ui_elements.size() &&
-           ui_is_connected(engine, UiElementHandle{target.element});
+    if (target.kind != DomEventTargetKind::Element)
+        return false;
+    const auto element = ui_element_handle_at(engine, target.element);
+    return element.value != invalid_handle && ui_is_connected(engine, element);
 }
 
 /** The event path of a pointer capture target, or the Document's once it left the tree. */
@@ -918,7 +923,7 @@ inline std::vector<DomEventTarget> dom_capture_path(const Engine& engine, DomEve
         return dom_canvas_path();
     if (!dom_capture_target_connected(engine, target))
         return {DomEventTarget::document(), DomEventTarget::window()};
-    return dom_ui_path(engine, UiElementHandle{target.element});
+    return dom_ui_path(engine, ui_element_handle_at(engine, target.element));
 }
 
 namespace detail {

@@ -3286,14 +3286,18 @@ function emitOptionRows(
         .map((shader) => shader.family)
         .join(", ");
     return [
-        row(
+        checkedRow(
             "nonTrianglePrimitives",
             "emit-option",
             emit.nonTrianglePrimitives,
-            emit.nonTrianglePrimitives
-                ? "a glTF primitive has mode !== 4"
-                : "every glTF primitive is a triangle list (or there are " +
-                      "no glTF assets)",
+            [
+                [
+                    inputs.specialization.nonTrianglePrimitives,
+                    "a glTF primitive has mode !== 4",
+                ],
+            ],
+            "every glTF primitive is a triangle list (or there are " +
+                "no glTF assets)",
             "src/loader-gltf/gltf-feature-registry.ts primitive row, the " +
                 "anyPrimitive(mode !== 4) half -> gltf-feature-primitive.js; " +
                 "the hasNegDetNode half is unconditional inline code in the " +
@@ -3311,65 +3315,70 @@ function emitOptionRows(
                 "KHR_node_visibility -> gltf-ext-node-visibility.js",
             ["loader flag", "renderer plan"],
         ),
-        row(
+        checkedRow(
             "animationPointer",
             "emit-option",
             emit.animationPointer,
-            emit.animationPointer
-                ? "an asset uses KHR_animation_pointer"
-                : "no asset uses KHR_animation_pointer",
+            [
+                [
+                    inputs.specialization.animationPointer,
+                    "an asset uses KHR_animation_pointer",
+                ],
+            ],
+            "no asset uses KHR_animation_pointer",
             "src/loader-gltf/gltf-feature-registry.ts: " +
                 "KHR_animation_pointer -> gltf-feature-animation-pointer.js",
             ["loader flag"],
         ),
-        row(
+        checkedRow(
             "gltfInteractivity",
             "emit-option",
             emit.gltfInteractivity ?? false,
-            emit.gltfInteractivity
-                ? "an asset carries the KHR_interactivity extension"
-                : "no asset carries the KHR_interactivity extension",
+            [
+                [
+                    inputs.specialization.interactivity,
+                    "an asset carries the KHR_interactivity extension",
+                ],
+            ],
+            "no asset carries the KHR_interactivity extension",
             "src/loader-gltf/gltf-feature-registry.ts: the " +
                 "j.extensions?.KHR_interactivity predicate -> " +
                 "gltf-feature-interactivity.js",
             ["loader flag"],
         ),
-        row(
+        checkedRow(
             "animationPointerMaterials",
             "emit-option",
             emit.animationPointerMaterials,
-            emit.animationPointerMaterials
-                ? "a KHR_animation_pointer channel targets /materials/..."
-                : "no animation-pointer channel targets materials",
+            [
+                [
+                    inputs.specialization.animationPointer &&
+                        inputs.specialization.animationPointerMaterials,
+                    "a KHR_animation_pointer channel targets /materials/...",
+                ],
+            ],
+            "no animation-pointer channel targets materials",
             "the pinned animation-pointer split: material targets pull " +
                 "their own writers (src/loader-gltf/animation-pointer-ext.ts) " +
                 "while the base module resolves node targets, so a " +
                 "node-only scene never carries the material half",
             ["loader flag"],
         ),
-        row(
-            "textureTransform",
-            "emit-option",
-            emit.textureTransform,
-            emit.textureTransform
-                ? "an asset uses KHR_texture_transform"
-                : "no asset uses KHR_texture_transform",
-            "src/loader-gltf/gltf-feature-registry.ts: " +
-                "KHR_texture_transform -> gltf-ext-uv-transform.js; " +
-                "fragment src/material/pbr/fragments/uv-transform-fragment.ts",
-            ["renderer plan"],
-        ),
-        row(
+        checkedRow(
             "gaussianSplats",
             "emit-option",
             emit.gaussianSplats,
-            emit.gaussianSplats
-                ? "an asset uses KHR_gaussian_splatting (its GS primitives " +
-                      "were converted to the pin's own splat rows at " +
-                      "packaging, and the loader builds one cloud per row " +
-                      "buffer and registers it through the container's scene " +
-                      "hook)"
-                : "no asset uses KHR_gaussian_splatting",
+            [
+                [
+                    inputs.specialization.gaussianSplats,
+                    "an asset uses KHR_gaussian_splatting (its GS primitives " +
+                        "were converted to the pin's own splat rows at " +
+                        "packaging, and the loader builds one cloud per row " +
+                        "buffer and registers it through the container's scene " +
+                        "hook)",
+                ],
+            ],
+            "no asset uses KHR_gaussian_splatting",
             "src/loader-gltf/gltf-feature-registry.ts: " +
                 "KHR_gaussian_splatting -> " +
                 "gltf-feature-gaussian-splatting.js; its preParse strips " +
@@ -3389,13 +3398,17 @@ function emitOptionRows(
             "src/loader-gltf/gltf-ext-lights-image-based.ts",
             ["renderer plan"],
         ),
-        row(
+        checkedRow(
             "punctualLights",
             "emit-option",
             emit.punctualLights,
-            emit.punctualLights
-                ? "an asset's executed light plan registers punctual light nodes"
-                : "no asset registers a punctual light node",
+            [
+                [
+                    emit.assetLightNodes !== undefined,
+                    "an asset's executed light plan registers punctual light nodes",
+                ],
+            ],
+            "no asset registers a punctual light node",
             "src/loader-gltf/gltf-feature-lights-punctual.ts " +
                 "(KHR_lights_punctual)",
             ["renderer plan"],
@@ -3468,9 +3481,8 @@ function emitOptionRows(
                 ? "the composed variants carry the pin's own skeleton " +
                       "mesh bit, so the bone palette rides its per-bone " +
                       "texture (which caps no joint count)"
-                : "no composed variant carries the skeleton bit; a " +
-                      "skinned asset would take the transcribed 64-matrix " +
-                      "uniform palette",
+                : "no composed variant carries the skeleton bit; diagnostic " +
+                      "captures upload an unbounded storage bone palette",
             "src/loader-gltf/gltf-feature-skeleton.ts: the pin uploads " +
                 "its bone palette as a per-bone texture; which transport " +
                 "a scene takes is decided by whether its composed " +
@@ -3591,7 +3603,7 @@ function compositionRows(
                     "the upstream .env loader enables tone mapping",
                 ],
                 [
-                    inputs.assetJoinedFeatures.has("environment:ibl"),
+                    emit.imageBasedLighting,
                     "an asset-carried EXT_lights_image_based environment " +
                         "enables tone mapping",
                 ],
@@ -4002,12 +4014,13 @@ function refusalRows(inputs: FeatureActivationInputs): FeatureActivationRow[] {
             "generation-refusal",
             spec.eightInfluenceSkinning,
             spec.eightInfluenceSkinning
-                ? "the pinned skeleton created a second influence pair: four-influence-skinning adaptation"
+                ? "the pinned skeleton created a second influence pair: JOINTS_1/WEIGHTS_1 travel in ModelVertex/GpuVertex, CPU deformation, diagnostic passes, and MSH_HAS_SKELETON_8 colour variants; records four-influence-skinning for GPU picking"
                 : "no asset carries a second influence pair",
-            "src/loader-gltf/gltf-feature-skeleton.ts reads the second " +
-                "influence pair and skins eight influences " +
-                "(MSH_HAS_SKELETON_8); the generated loader reads four, and " +
-                "the truncation is documented in docs/fidelity.md",
+            "src/loader-gltf/gltf-feature-skeleton.ts reads JOINTS_1/WEIGHTS_1 " +
+                "and skins eight influences (MSH_HAS_SKELETON_8); the generated " +
+                "loader, ModelVertex/GpuVertex, CPU deformation, diagnostic " +
+                "vertex stage, and composed colour variants skin all eight " +
+                "influences while GPU picking uses four influences",
             ["fidelity.json"],
         ),
     ];

@@ -103,12 +103,14 @@ private:
 inline const RenderTargetRecord& resolve_render_target(const Engine& engine,
                                                        RenderTargetHandle handle,
                                                        [[maybe_unused]] TargetUser user) {
-    const RenderTargetRecord& record = handle_at(engine.render_targets, handle);
 #if BBLITE_RENDER_TARGET_DISPOSAL
-    if (record.retired)
-        refuse_disposed_render_target(user);
+    if (handle.value < engine.render_targets.size()) {
+        const RenderTargetRecord& slot = engine.render_targets[handle.value];
+        if (slot.retired || slot.generation != handle.generation)
+            refuse_disposed_render_target(user);
+    }
 #endif
-    return record;
+    return handle_at(engine.render_targets, handle);
 }
 
 /** A backend's GPU target for `handle`, resolved through `resolve_render_target`. */
@@ -276,7 +278,7 @@ inline void require_executable_frame_tasks(const Engine& engine) {
         // before the frame encodes anything.
         detail::visit_task_targets(
             *task, [&engine, user = task_target_user(*task)](RenderTargetHandle target) {
-                if (handle_find(engine.render_targets, target))
+                if (target.value != invalid_handle && target.value < engine.render_targets.size())
                     resolve_render_target(engine, target, user);
             });
 #endif

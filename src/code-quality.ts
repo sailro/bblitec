@@ -37,7 +37,13 @@ import { findRepositoryRoot } from "./repository-root.js";
 import { compilerProcessBudget, runConcurrently } from "./run-concurrently.js";
 import { sceneAggregateSources } from "./native-scene-sources.js";
 import { applicationScenes, scenes } from "./scene-registry.js";
-import { flagNumber, isMainModule, parseFlags } from "./tooling/flags.js";
+import {
+    flagNumber,
+    hasHelpFlag,
+    isMainModule,
+    parseFlags,
+    type FlagSpec,
+} from "./tooling/flags.js";
 import { runLoggedProcess } from "./tooling/logged-process.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
 import {
@@ -45,6 +51,7 @@ import {
     toolIdentity,
     writeJsonRecord,
 } from "./tooling/records.js";
+import { writeReport } from "./tooling/reports.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -347,20 +354,29 @@ function trackedNativeFiles(root: string): string[] {
     );
 }
 
+const FORMAT_FLAGS: FlagSpec = {
+    boolean: ["--write"],
+    value: ["--file"],
+    positionals: 0,
+};
+
+const LINT_FLAGS: FlagSpec = {
+    boolean: ["--generated", "--no-cache"],
+    value: ["--file", "--jobs", "--backend"],
+    positionals: Number.MAX_SAFE_INTEGER,
+};
+
+const FORMAT_USAGE = "code-quality format [--write] [--file <owned-source>]";
+const LINT_USAGE =
+    "code-quality lint <scene|build-directory|demos|all> [...] [--generated] [--backend sdl_gpu|dawn|both] [--file <source>] [--jobs <count>] [--no-cache]";
+const CODE_QUALITY_USAGE = `Usage:\n  ${FORMAT_USAGE}\n  ${LINT_USAGE}`;
+
 function formatCommand(args: readonly string[]): void {
-    const parsed = parseFlags(
-        args,
-        {
-            boolean: ["--write", "--help"],
-            value: ["--file"],
-            positionals: 0,
-        },
-        "code-quality format",
-    );
-    if (parsed.flags.has("--help")) {
-        console.log("code-quality format [--write] [--file <owned-source>]");
+    if (hasHelpFlag(args, FORMAT_FLAGS)) {
+        console.log(FORMAT_USAGE);
         return;
     }
+    const parsed = parseFlags(args, FORMAT_FLAGS, "code-quality format");
     const root = findRepositoryRoot();
     const files = trackedNativeFiles(root);
     const selected = parsed.values.get("--file");
@@ -400,21 +416,11 @@ function formatCommand(args: readonly string[]): void {
 }
 
 async function lintCommand(args: readonly string[]): Promise<void> {
-    const parsed = parseFlags(
-        args,
-        {
-            boolean: ["--help", "--generated", "--no-cache"],
-            value: ["--file", "--jobs", "--backend"],
-            positionals: Number.MAX_SAFE_INTEGER,
-        },
-        "code-quality lint",
-    );
-    if (parsed.flags.has("--help")) {
-        console.log(
-            "code-quality lint <scene|build-directory|demos|all> [...] [--generated] [--backend sdl_gpu|dawn|both] [--file <source>] [--jobs <count>] [--no-cache]",
-        );
+    if (hasHelpFlag(args, LINT_FLAGS)) {
+        console.log(LINT_USAGE);
         return;
     }
+    const parsed = parseFlags(args, LINT_FLAGS, "code-quality lint");
     const reuseResults = !parsed.flags.has("--no-cache");
     if (parsed.positionals.length === 0) {
         throw new Error(
@@ -463,11 +469,9 @@ async function lintCommand(args: readonly string[]): Promise<void> {
               (target) => scenes.find((scene) => scene.id === target) ?? target,
           );
     const includeGenerated = parsed.flags.has("--generated");
-    const logs = join(
+    const logs = resolve(
         root,
-        "artifacts",
-        "code-quality",
-        `${Date.now()}-${process.pid}`,
+        artifactDirectory("code-quality", `${Date.now()}-${process.pid}`),
     );
     const directoryOf = (target: (typeof targets)[number]): string =>
         typeof target === "string"
@@ -757,27 +761,32 @@ async function lintCommand(args: readonly string[]): Promise<void> {
             },
         );
     } finally {
-        writeJsonRecord(join(logs, "report.json"), {
-            tool,
-            generated: includeGenerated,
-            invocations: work.length,
-            passed: units.filter((item) => item.exitCode === 0).length,
-            failed: units.filter(
-                (item) => item.exitCode !== undefined && item.exitCode !== 0,
-            ).length,
-            incomplete: units.filter((item) => item.exitCode === undefined)
-                .length,
-            units: units.map(
-                ({ build, file, log, fixes, scene, exitCode }) => ({
-                    scene,
-                    build: relative(root, build),
-                    file: relative(root, file),
-                    log: relative(root, log),
-                    fixes: relative(root, fixes),
-                    exitCode: exitCode ?? null,
-                }),
-            ),
-        });
+        writeReport(
+            join(logs, "report.json"),
+            { tool: "code-quality" },
+            {
+                clangTidy: tool,
+                generated: includeGenerated,
+                invocations: work.length,
+                passed: units.filter((item) => item.exitCode === 0).length,
+                failed: units.filter(
+                    (item) =>
+                        item.exitCode !== undefined && item.exitCode !== 0,
+                ).length,
+                incomplete: units.filter((item) => item.exitCode === undefined)
+                    .length,
+                units: units.map(
+                    ({ build, file, log, fixes, scene, exitCode }) => ({
+                        scene,
+                        build: relative(root, build),
+                        file: relative(root, file),
+                        log: relative(root, log),
+                        fixes: relative(root, fixes),
+                        exitCode: exitCode ?? null,
+                    }),
+                ),
+            },
+        );
         console.log(
             `clang-tidy report: ${relative(root, join(logs, "report.json"))}`,
         );
@@ -789,14 +798,29 @@ async function lintCommand(args: readonly string[]): Promise<void> {
 
 async function main(args: readonly string[]): Promise<void> {
     const [command, ...rest] = args;
+    if (
+        command === undefined ||
+        command === "help" ||
+        command === "--help" ||
+        command === "-h"
+    ) {
+        if (command === "help" && rest[0] === "format") {
+            console.log(FORMAT_USAGE);
+            return;
+        }
+        if (command === "help" && rest[0] === "lint") {
+            console.log(LINT_USAGE);
+            return;
+        }
+        console.log(CODE_QUALITY_USAGE);
+        return;
+    }
     if (command === "format") {
         formatCommand(rest);
     } else if (command === "lint") {
         await lintCommand(rest);
     } else {
-        throw new Error(
-            "Expected code-quality format [--write] or lint <scene|build-directory|all> [...].",
-        );
+        throw new Error(`Expected ${FORMAT_USAGE} or ${LINT_USAGE}.`);
     }
 }
 

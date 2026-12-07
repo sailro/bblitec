@@ -120,7 +120,7 @@ test("single-map directional fit follows the pin across thin-pool mutations", as
     mesh.thinInstances.count = 1.5;
     check("pool->count=1.5;");
     mesh.boundMin[0] = -3;
-    check("mesh.bounds_min_override.x=-3;");
+    check("std::get<Vec3>(mesh.bounds_min_override).x=-3;");
     mesh.thinInstances.matrices = matrices.slice();
     mesh.thinInstances.matrices[12] = -100;
     check(
@@ -157,7 +157,7 @@ int main() {
     using namespace bbl;
     Engine engine; engine.meshes.emplace_back();
     auto& mesh=engine.meshes.front(); mesh.transform_version=1;
-    mesh.has_bounds_min_override=true; mesh.bounds_min_override={-1.5f,-1.f,-.25f};
+    mesh.bounds_min_override=Vec3{-1.5f,-1.f,-.25f};
     LightRecord light; light.direction={-1,-2,1};
     ShadowGeneratorRecord generator;
     generator.caster_meshes.push_back({0});

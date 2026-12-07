@@ -111,7 +111,7 @@ export function determinedTypeArguments(
  * intersection member, as a reference's argument or as a function type's
  * parameter or result. Read off the checker's type alone.
  */
-export function mentionsTypeParameter(
+function mentionsTypeParameter(
     checker: ts.TypeChecker,
     type: ts.Type,
     seen: Set<ts.Type> = new Set(),

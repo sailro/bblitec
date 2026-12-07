@@ -2746,6 +2746,37 @@ export function sameSyntax(left: ts.Node, right: ts.Node): boolean {
 }
 
 /**
+ * Whether `actual` is `template` with each free identifier in `substitutions`
+ * replaced by the expression parsed from its mapped source text.
+ */
+export function sameSyntaxWithSubstitutions(
+    actual: ts.Node,
+    template: ts.Node,
+    substitutions: Readonly<Record<string, string>>,
+): boolean {
+    const mapped = new Map<string, string>(
+        Object.entries(substitutions).map(([name, replacement]) => [
+            name,
+            shapeFingerprint(replacement, "expression", true),
+        ]),
+    );
+    const isMemberName = (node: ts.Identifier): boolean =>
+        (ts.isPropertyAccessExpression(node.parent) &&
+            node.parent.name === node) ||
+        (ts.isPropertyAssignment(node.parent) && node.parent.name === node) ||
+        (ts.isQualifiedName(node.parent) && node.parent.right === node);
+    const expected = fingerprintIn(
+        template,
+        template.getSourceFile(),
+        (node) =>
+            isMemberName(node)
+                ? `identifier:${node.text}`
+                : (mapped.get(node.text) ?? `identifier:${node.text}`),
+    );
+    return sourceFingerprint(actual) === expected;
+}
+
+/**
  * `a.b.c` (or `this.b.c`) as its names, read through wrappers: the path a
  * lowering names a member chain by. Undefined for anything else.
  */

@@ -22,9 +22,12 @@ const COPY_TASK_OPTIONS = [
     "ownsTargetTexture",
 ];
 
-/** A copy task: its name, and its creation's options over the engine from what the run spells. */
+/** A copy task: its name, generation-time options, and creation options over the engine from what the run spells. */
 export interface DecidedCopyTask {
     readonly name: string;
+    readonly computedName: boolean;
+    readonly hasViewport: boolean;
+    readonly owning: boolean;
     readonly cpp: (spellings: TaskSpellings, engine: string) => string;
 }
 
@@ -63,6 +66,9 @@ export function decideCopyTask(descriptor: TaskDescriptor): DecidedCopyTask {
         target && descriptor.property("ownsTargetTexture") !== undefined;
     return {
         name,
+        computedName: computed,
+        hasViewport,
+        owning,
         cpp: (spellings, engine) => {
             const viewport = hasViewport
                 ? `bbl::NormalizedViewport{${["x", "y", "width", "height"]

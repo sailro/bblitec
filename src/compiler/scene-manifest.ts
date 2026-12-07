@@ -1458,8 +1458,8 @@ export class SceneManifestRecorder {
      * source's geometry with a scene-mesh identity of its own, so what a
      * scene later writes to it (its name, its material, its transform)
      * lands on the clone; it spreads the source's current thin-instance
-     * owner (any, where the source's scene mesh is unknown). Both
-     * pipelines record it; its index.
+     * owner (any, where the source's scene mesh is unknown). Returns its
+     * index.
      */
     public recordMeshClone(sourceIndex: number | undefined): number {
         const cloneIndex = this.recordSceneMesh("mesh-clone");

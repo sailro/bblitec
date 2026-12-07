@@ -99,13 +99,16 @@ Sync-PinnedCheckout `
     $pin.dependencies.libnyquist.commit `
     "libnyquist"
 
+$generatorArguments = if ($IsWindows -and -not $AndroidAbi) {
+    @(Use-WindowsNinjaToolchain -BuildDirectory $build -Toolchain Msvc)
+} else { @() }
 $configureArguments = @(
     "-S", $source,
     "-B", $build,
     "-DCMAKE_BUILD_TYPE=Release",
     "-DLIBNYQUIST_SOURCE_DIR=$nyquist",
     "-DLIBNYQUIST_BUILD_EXAMPLE=OFF"
-)
+) + $generatorArguments
 if ($StaticRuntime) {
     $cppFlags = '/O1 /Ob1 /DNDEBUG /Gw /GL'
     if ($coreOnlyBuild) {

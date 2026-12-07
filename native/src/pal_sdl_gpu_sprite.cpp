@@ -33,6 +33,7 @@
 
 #include "pal_platform_events.hpp"
 #include "pal_gpu_frame.hpp"
+#include "pal_gpu_sprite.hpp"
 #include "pal_gpu_sprites.hpp"
 #include "pal_gpu_surface.hpp"
 #include "pal_render_capture.hpp"
@@ -89,52 +90,38 @@ class SdlSpriteRun : public RendererRun<SdlSpriteRun> {
     bool canvas_only = false, capture_ui = false;
 #if BBLITE_HAS_SPRITE_RENDERER
     void sync_render_textures() {
-        render_textures.resize(engine.sprite_render_textures.size(), nullptr);
-        // The one refusal walk covers every disposed record, so it
-        // runs once per sync -- at the first disposed record, before
-        // any release -- rather than once per record per frame.
-        bool disposed_refused = false;
-        for (std::size_t index = 0; index < engine.sprite_render_textures.size(); ++index) {
-            const SpriteRenderTextureRecord& record = engine.sprite_render_textures[index];
-            SDL_GPUTexture*& texture = render_textures[index];
-            if (record.disposed) {
-                if (!disposed_refused) {
-                    refuse_disposed_sprite_render_texture_in_use(engine);
-                    disposed_refused = true;
+        sync_standalone_sprite_render_textures(
+            engine, [&](std::size_t count) { render_textures.resize(count, nullptr); },
+            [&](std::size_t index) { return render_textures[index] != nullptr; },
+            [&](std::size_t index) {
+                if (render_textures[index])
+                    SDL_ReleaseGPUTexture(device, render_textures[index]);
+                render_textures[index] = nullptr;
+            },
+            [&](std::size_t index, const SpriteRenderTextureRecord& record) {
+                SDL_GPUTextureCreateInfo info{};
+                info.type = SDL_GPU_TEXTURETYPE_2D;
+                info.format = swapchain_format;
+                info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+                info.width = record.width;
+                info.height = record.height;
+                info.layer_count_or_depth = 1;
+                info.num_levels = 1;
+                info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                SDL_GPUTexture* texture = SDL_CreateGPUTexture(device, &info);
+                if (!texture) {
+                    gpu_error("SDL_CreateGPUTexture sprite target");
                 }
-                if (texture)
-                    SDL_ReleaseGPUTexture(device, texture);
-                texture = nullptr;
-                continue;
-            }
-            if (texture)
-                continue;
-            SDL_GPUTextureCreateInfo info{};
-            info.type = SDL_GPU_TEXTURETYPE_2D;
-            info.format = swapchain_format;
-            info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-            info.width = record.width;
-            info.height = record.height;
-            info.layer_count_or_depth = 1;
-            info.num_levels = 1;
-            info.sample_count = SDL_GPU_SAMPLECOUNT_1;
-            texture = SDL_CreateGPUTexture(device, &info);
-            if (!texture) {
-                gpu_error("SDL_CreateGPUTexture sprite target");
-            }
-        }
+                render_textures[index] = texture;
+            });
     }
     void sync_renderer_passes() {
-        if (sprite_passes_match_registered(engine, passes))
-            return;
-        for (SpritePass& pass : passes) {
-            release_sprite_pass(device, pass);
-        }
-        passes.clear();
-        for (const SpriteRendererHandle& handle : engine.sprite_renderer_contexts()) {
-            passes.push_back(
-                create_sprite_pass(device, engine, handle, render_textures, swapchain_format));
-        }
+        sync_standalone_sprite_renderer_passes(
+            engine, passes, [&](SpritePass& pass) { release_sprite_pass(device, pass); },
+            [&](SpriteRendererHandle handle) {
+                return create_sprite_pass(device, engine, handle, render_textures,
+                                          swapchain_format);
+            });
     }
 #endif
 
@@ -174,15 +161,7 @@ public:
     }
     void setup() {
         reject_unsupported_frame_options(frame_options, "SDL_GPU sprites", true, false);
-        canvas_only = !bbl::has_sprite_renderers(engine) && !bbl::has_text_renderers(engine);
-        if (canvas_only
-#if BBLITE_HAS_UI
-            && engine.primary_canvas.value >= engine.ui_elements.size()
-#endif
-        ) {
-            throw std::runtime_error(
-                "The 2D frame host requires a sprite renderer or primary Canvas2D surface.");
-        }
+        canvas_only = validate_standalone_sprite_host(engine);
         const DeviceOptions device_options = frame_device_options(frame_options);
         presentation.open(offscreen, engine, frame_options.screenshot_path, device_options, gpu);
         swapchain_format = gpu.swapchain_format;
@@ -297,18 +276,13 @@ public:
         // Every context updates before any records, which is the
         // pinned loop's order and, on D3D12, the only legal one: an
         // upload and a draw cannot share two open command lists.
-        for (SpritePass& pass : passes) {
-            // `spriteRendererUpdate` runs the renderer's own hooks
-            // first, so one that moves a sprite or a layer is seen by
-            // this frame's mirror rebuild and upload rather than the
-            // next one's.
-            begin_sprite_renderer_update(engine, pass.renderer, delta_ms);
+        synchronize_standalone_sprite_passes(engine, passes, delta_ms, [&](SpritePass& pass) {
             // A scene callback may have added, removed or disposed a
             // layer since the last frame; the GPU mirror is addressed
             // by position, so it is rebuilt before anything reads it.
             sync_sprite_pass_layers(device, engine, pass, render_textures);
             upload_sprite_pass(device, engine, pass, delta_ms, *buffer_uploads);
-        }
+        });
         buffer_uploads->submit();
 #endif
     }
@@ -334,33 +308,32 @@ public:
                                       page_canvas(engine.ui_page_viewport, width, height));
 #endif
 #if BBLITE_HAS_SPRITE_RENDERER
-        for (std::size_t first_index = 0; first_index < passes.size();) {
-            const SpriteRendererRecord& first_renderer =
-                engine.sprite_renderers[passes[first_index].renderer.value];
-            SDL_GPUTexture* target = capture_run ? color : swapchain;
-            if (first_renderer.has_target) {
-                target = render_textures[first_renderer.target.value];
-            }
-            const std::size_t end_index = sprite_pass_target_run_end(engine, passes, first_index);
-            SDL_GPUColorTargetInfo color_target{};
-            color_target.texture = target;
-            const Color4 clear_value = sprite_renderer_clear_value(first_renderer);
-            color_target.clear_color = gpu_clear_color(
-                device, swapchain_format,
-                SDL_FColor{clear_value.r, clear_value.g, clear_value.b, clear_value.a});
-            color_target.load_op =
-                first_renderer.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-            color_target.store_op = SDL_GPU_STOREOP_STORE;
-            SdlRenderPass render_pass{SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
-            const PageCanvas canvas = set_page_canvas_viewport(render_pass, engine, width, height,
-                                                               !first_renderer.has_target);
-            for (std::size_t index = first_index; index < end_index; ++index) {
-                record_sprite_pass(command, render_pass, engine, passes[index], canvas.width(),
-                                   canvas.height());
-            }
-            render_pass.end();
-            first_index = end_index;
-        }
+        for_each_standalone_sprite_target_run(
+            engine, passes,
+            [&](const SpriteRendererRecord& first_renderer, const Color4& clear_value,
+                std::size_t first_index, std::size_t end_index) {
+                SDL_GPUTexture* target = capture_run ? color : swapchain;
+                if (first_renderer.has_target) {
+                    target = render_textures[first_renderer.target.value];
+                }
+                SDL_GPUColorTargetInfo color_target{};
+                color_target.texture = target;
+                color_target.clear_color = gpu_clear_color(
+                    device, swapchain_format,
+                    SDL_FColor{clear_value.r, clear_value.g, clear_value.b, clear_value.a});
+                color_target.load_op =
+                    first_renderer.clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+                color_target.store_op = SDL_GPU_STOREOP_STORE;
+                SdlRenderPass render_pass{
+                    SDL_BeginGPURenderPass(command, &color_target, 1, nullptr)};
+                const PageCanvas canvas = set_page_canvas_viewport(
+                    render_pass, engine, width, height, !first_renderer.has_target);
+                for (std::size_t index = first_index; index < end_index; ++index) {
+                    record_sprite_pass(command, render_pass, engine, passes[index], canvas.width(),
+                                       canvas.height());
+                }
+                render_pass.end();
+            });
 #endif
 
 #if BBLITE_HAS_UI && !BBLITE_WORKERS

@@ -113,20 +113,11 @@ function Find-CMake([string]$Requested = "") {
     return $candidate
 }
 
-# The development scene builds select clang-cl when Visual Studio ships it
-# (MSVC otherwise), with the MSVC and Windows SDK directories composed onto
-# PATH/INCLUDE/LIB exactly as `discoverWindowsBuildTools` composes them. A
-# dependency built for those consumers must be built the same way: RmlUi
-# is a header-inlining-heavy C++ static library, and an MSVC-built archive
-# linked into clang-cl consumers crashed inside `Context::Render`.
-# $null when the toolchain is not installed.
-function Get-DevToolchain {
+# Shared Visual Studio, MSVC, Windows SDK 10, and bundled Ninja discovery used
+# by Get-DevToolchain and Get-MsvcNinjaToolchain. $null when unavailable.
+function Get-WindowsSdkLayout {
     $vsRoot = Get-VisualStudioRoot
     if (-not $vsRoot) { return $null }
-    $clang = Join-Path $vsRoot "VC\Tools\Llvm\x64\bin\clang-cl.exe"
-    $ninja = Join-Path $vsRoot `
-        "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
-    if (-not (Test-Path $clang) -or -not (Test-Path $ninja)) { return $null }
     $msvc = Get-ChildItem (Join-Path $vsRoot "VC\Tools\MSVC") -Directory |
         Sort-Object Name | Select-Object -Last 1
     $sdkRoot = Join-Path ${env:ProgramFiles(x86)} "Windows Kits\10"
@@ -134,14 +125,11 @@ function Get-DevToolchain {
         Sort-Object Name | Select-Object -Last 1
     if (-not $msvc -or -not $sdk) { return $null }
     [pscustomobject]@{
-        Clang = $clang
-        Ninja = $ninja
-        Path = @(
-            (Split-Path $clang),
-            (Join-Path $msvc.FullName "bin\Hostx64\x64"),
-            (Join-Path $sdkRoot "bin\$($sdk.Name)\x64"),
-            (Split-Path $ninja)
-        ) -join ";"
+        VsRoot = $vsRoot
+        MsvcBin = Join-Path $msvc.FullName "bin\Hostx64\x64"
+        SdkBin = Join-Path $sdkRoot "bin\$($sdk.Name)\x64"
+        BundledNinja = Join-Path $vsRoot `
+            "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"
         Include = @(
             (Join-Path $msvc.FullName "include"),
             (Join-Path $sdkRoot "Include\$($sdk.Name)\ucrt"),
@@ -156,6 +144,139 @@ function Get-DevToolchain {
             (Join-Path $sdkRoot "Lib\$($sdk.Name)\um\x64")
         ) -join ";"
     }
+}
+
+# The development scene builds select clang-cl when Visual Studio ships it
+# (MSVC otherwise), with the MSVC and Windows SDK directories composed onto
+# PATH/INCLUDE/LIB exactly as `discoverWindowsBuildTools` composes them. A
+# dependency built for those consumers must be built the same way: RmlUi
+# is a header-inlining-heavy C++ static library, and an MSVC-built archive
+# linked into clang-cl consumers crashed inside `Context::Render`.
+# $null when the toolchain is not installed.
+function Get-DevToolchain {
+    $layout = Get-WindowsSdkLayout
+    if (-not $layout) { return $null }
+    $clang = Join-Path $layout.VsRoot "VC\Tools\Llvm\x64\bin\clang-cl.exe"
+    $ninja = $layout.BundledNinja
+    if (-not (Test-Path $clang) -or -not (Test-Path $ninja)) { return $null }
+    [pscustomobject]@{
+        Clang = $clang
+        Ninja = $ninja
+        Path = @(
+            (Split-Path $clang),
+            $layout.MsvcBin,
+            $layout.SdkBin,
+            (Split-Path $ninja)
+        ) -join ";"
+        Include = $layout.Include
+        Lib = $layout.Lib
+    }
+}
+
+# MSVC cl.exe + Ninja toolchain with the MSVC and Windows SDK directories
+# composed onto PATH/INCLUDE/LIB. Used by Windows shipping dependency builders
+# so trimmed static libraries compile through Ninja instead of MSBuild.
+# $null when Visual Studio C++ tools or Ninja are unavailable.
+function Get-MsvcNinjaToolchain {
+    $layout = Get-WindowsSdkLayout
+    if (-not $layout) { return $null }
+    $cl = Join-Path $layout.MsvcBin "cl.exe"
+    $ninja = $null
+    $ninjaCommand = Get-Command ninja -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($ninjaCommand) {
+        $ninja = $ninjaCommand.Source
+    } elseif (Test-Path $layout.BundledNinja) {
+        $ninja = $layout.BundledNinja
+    }
+    if (-not (Test-Path $cl) -or -not $ninja) { return $null }
+    [pscustomobject]@{
+        Cl = $cl
+        Ninja = $ninja
+        Path = @(
+            $layout.MsvcBin,
+            $layout.SdkBin,
+            (Split-Path $ninja)
+        ) -join ";"
+        Include = $layout.Include
+        Lib = $layout.Lib
+    }
+}
+
+# Removes an existing CMake build directory when its recorded CMAKE_GENERATOR
+# or source/build directory differs from the upcoming configure (for example
+# transitioning a cached Visual Studio build tree to Ninja or reusing a cache
+# relocated from another checkout).
+function Reset-MismatchedCMakeGenerator(
+    [string]$BuildDirectory,
+    [string]$ExpectedGenerator,
+    [string]$ExpectedSourceDirectory = "",
+    [string]$WorkspacePath = ""
+) {
+    $cachePath = Join-Path $BuildDirectory "CMakeCache.txt"
+    if (-not (Test-Path -LiteralPath $cachePath)) { return }
+    $cache = Read-CMakeCache $cachePath
+    $normalize = {
+        param([string]$p)
+        if (-not $p) { return "" }
+        $full = [System.IO.Path]::GetFullPath($p).TrimEnd('\', '/')
+        if ($IsWindows) { return $full.ToLowerInvariant() }
+        return $full
+    }
+    $current = $cache["CMAKE_GENERATOR"]
+    $generatorMatches = if ($ExpectedGenerator) {
+        (-not $current) -or ($current -eq $ExpectedGenerator)
+    } else {
+        $current -ne "Ninja"
+    }
+    $cachedDir = $cache["CMAKE_CACHEFILE_DIR"]
+    $dirMatches = (-not $cachedDir) -or ((& $normalize $cachedDir) -eq (& $normalize $BuildDirectory))
+    $cachedSource = $cache["CMAKE_HOME_DIRECTORY"]
+    $sourceMatches = (-not $ExpectedSourceDirectory) -or (-not $cachedSource) -or ((& $normalize $cachedSource) -eq (& $normalize $ExpectedSourceDirectory))
+    if (-not ($generatorMatches -and $dirMatches -and $sourceMatches)) {
+        if ($WorkspacePath) { Assert-ContainedPath $WorkspacePath $BuildDirectory }
+        Write-Host "Resetting $BuildDirectory (stale CMake cache: generator='$current', dir='$cachedDir')."
+        Remove-Item -LiteralPath $BuildDirectory -Recurse -Force
+    }
+}
+
+# Configures PATH/INCLUDE/LIB, resets any mismatched CMake cache in
+# $BuildDirectory, and returns Ninja + compiler configure arguments for the
+# requested Windows toolchain ('Msvc' or 'ClangCl'). Returns @() outside
+# Windows or when the requested toolchain is unavailable; -ResetOnFallback
+# still resets a mismatched cache against $FallbackGenerator.
+function Use-WindowsNinjaToolchain(
+    [Parameter(Mandatory)][string]$BuildDirectory,
+    [ValidateSet('Msvc', 'ClangCl')][string]$Toolchain = 'Msvc',
+    [string]$SourceDirectory = "",
+    [string]$WorkspacePath = "",
+    [string]$FallbackGenerator = "",
+    [switch]$ResetOnFallback
+) {
+    $selected = if (-not $IsWindows) {
+        $null
+    } elseif ($Toolchain -eq 'ClangCl') {
+        Get-DevToolchain
+    } else {
+        Get-MsvcNinjaToolchain
+    }
+    if (-not $selected) {
+        if ($ResetOnFallback) {
+            Reset-MismatchedCMakeGenerator $BuildDirectory $FallbackGenerator $SourceDirectory $WorkspacePath
+        }
+        return @()
+    }
+    Reset-MismatchedCMakeGenerator $BuildDirectory "Ninja" $SourceDirectory $WorkspacePath
+    $env:PATH = "$($selected.Path);$env:PATH"
+    $env:INCLUDE = $selected.Include
+    $env:LIB = $selected.Lib
+    $compiler = if ($Toolchain -eq 'ClangCl') { $selected.Clang } else { $selected.Cl }
+    return @(
+        "-G", "Ninja",
+        "-DCMAKE_MAKE_PROGRAM=$($selected.Ninja)",
+        "-DCMAKE_C_COMPILER=$compiler",
+        "-DCMAKE_CXX_COMPILER=$compiler"
+    )
 }
 
 # Brings a disposable checkout under $Path to exactly $Commit of
@@ -214,6 +335,18 @@ function Invoke-PatchIdentity(
     }
 }
 
+# Refuses an artifact whose recorded source, patch series or variants differ
+# from what the pin and native/patches/manifest.json select.
+function Assert-PatchIdentity(
+    [string]$Library,
+    [string]$Artifact,
+    [string[]]$RequiredVariants = @(),
+    [string]$CMake = ""
+) {
+    $state = @(Invoke-PatchIdentity state $Library -CMake $CMake -Artifact $Artifact -RequiredVariants $RequiredVariants)
+    if ($state[0] -ne 'current') { throw "$Library at ${Artifact}: $($state -join ' ')" }
+}
+
 # The maintained patches of one library that a build for $Variants applies,
 # in application order (native/patches/manifest.json).
 function Get-MaintainedPatches([string]$Library, [string[]]$Variants = @(), [string]$CMake = "") {
@@ -223,18 +356,25 @@ function Get-MaintainedPatches([string]$Library, [string[]]$Variants = @(), [str
 }
 
 # The files a $Library artifact built for $Variants depends on: its pin file
-# and builder (native/patches/manifest.json), the manifest, the patch-identity
-# owner and the patches the build applies. Build-DependencyArtifact's inputs.
-function Get-DependencyInputs([string]$Library, [string[]]$Variants = @(), [string]$CMake = "") {
+# and builder (native/patches/manifest.json, or -Builder when a minimal variant
+# uses a sibling script), the manifest, the patch-identity owner and the
+# patches the build applies. Build-DependencyArtifact's inputs.
+function Get-DependencyInputs(
+    [string]$Library,
+    [string[]]$Variants = @(),
+    [string]$CMake = "",
+    [string]$Builder = ""
+) {
     $root = Get-RepositoryRoot
     $manifestPath = Join-Path $root 'native/patches/manifest.json'
     $definition = (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).libraries.$Library
-    if (-not $definition -or -not $definition.builder) {
+    $selectedBuilder = if ($Builder) { $Builder } else { $definition.builder }
+    if (-not $definition -or -not $selectedBuilder) {
         throw "native/patches/manifest.json names no builder for '$Library'."
     }
     return @(
         (Join-Path $root $definition.pin.file),
-        (Join-Path $root $definition.builder),
+        (Join-Path $root $selectedBuilder),
         $manifestPath,
         (Join-Path $root 'native/patch-identity.cmake')
     ) + @(Get-MaintainedPatches $Library $Variants $CMake | ForEach-Object Path)
@@ -431,6 +571,23 @@ function Get-BuildParallelArguments([int]$Jobs = 0) {
     return , @("--parallel")
 }
 
+# The PowerShell twin of parseBackendName/compiledBackend (src/tooling/backends.ts):
+# case-insensitive, '-' and '_' alike, 'gpu' accepted for 'sdl_gpu', returning
+# CMake's BBLITE_BACKEND spelling ('SDL_GPU', 'DAWN', or 'BOTH' with -AllowBoth).
+function Resolve-BackendName(
+    [string]$Value,
+    [switch]$AllowBoth,
+    [string]$Source = '-Backend'
+) {
+    $normalized = $Value.ToLowerInvariant().Replace('-', '_')
+    if ($normalized -eq 'gpu') { $normalized = 'sdl_gpu' }
+    if ($normalized -eq 'sdl_gpu') { return 'SDL_GPU' }
+    if ($normalized -eq 'dawn') { return 'DAWN' }
+    if ($AllowBoth -and $normalized -eq 'both') { return 'BOTH' }
+    $allowed = if ($AllowBoth) { 'sdl_gpu|dawn|both' } else { 'sdl_gpu|dawn' }
+    throw "$Source must be $allowed (got '$Value')."
+}
+
 Export-ModuleMember -Function @(
     "Get-RepositoryRoot",
     "Invoke-Checked",
@@ -439,9 +596,13 @@ Export-ModuleMember -Function @(
     "Get-VisualStudioRoot",
     "Find-CMake",
     "Get-DevToolchain",
+    "Get-MsvcNinjaToolchain",
+    "Reset-MismatchedCMakeGenerator",
+    "Use-WindowsNinjaToolchain",
     "Sync-PinnedCheckout",
     "Sync-PatchedCheckout",
     "Invoke-PatchIdentity",
+    "Assert-PatchIdentity",
     "Get-MaintainedPatches",
     "Get-DependencyInputs",
     "Install-MaintainedPatches",
@@ -450,8 +611,9 @@ Export-ModuleMember -Function @(
     "Copy-ArtifactItem",
     "Assert-ContainedPath",
     "Read-CMakeCache",
-    "Get-BuildParallelArguments"
-    "Get-PosixCompilerArguments"
-    "Get-AndroidCompilerArguments"
+    "Get-BuildParallelArguments",
+    "Resolve-BackendName",
+    "Get-PosixCompilerArguments",
+    "Get-AndroidCompilerArguments",
     "Get-IosCompilerArguments"
 )

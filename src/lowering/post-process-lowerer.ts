@@ -603,12 +603,18 @@ void write_post_process_uniforms(
     (void)source_width;
     (void)source_height;
     (void)data;
-    switch (task.shader_index) {
+${
+    this.uniformCases().trim().length > 0
+        ? `    switch (task.shader_index) {
 ${this.uniformCases()}
         default:
             throw std::runtime_error(
                 "Post-process pass has no generated uniform writer.");
-    }
+    }`
+        : `    (void)task;
+    throw std::runtime_error(
+        "Post-process pass has no generated uniform writer.");`
+}
 }
 
 } // namespace bbl::upstream

@@ -68,6 +68,7 @@ import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
 import { elementInterfaceTag } from "../compiler/dom-targets.js";
 import type { IrExpression } from "./model.js";
 import { uiTreeReadCpp } from "../compiler/properties.js";
+import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import type {
     AuthoredAlternative,
     LoweredAlternative,
@@ -77,7 +78,7 @@ import type {
 /** An `innerHTML` store of form controls, as the reach spelled it. */
 type AuthoredSpelling = Extract<
     StoreSpelling,
-    { kind: "authored-alternatives" }
+    { kind: typeof STORE_SPELLING_KIND.authoredAlternatives }
 >;
 import { spellAuthoredMarkup } from "../compiler/ui-authored-markup.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
@@ -294,6 +295,9 @@ function createdFileInput(object: EngineOperand): boolean {
  * held by a local: its lower-cased tag, null where generation does not
  * know it; undefined for an element it does not create.
  */
+/** The IR runtime header `fileInputSelection`'s helper (`input_files_value`) lives in. */
+export const FILE_INPUT_SELECTION_HEADER = "ir_web_files.hpp";
+
 /**
  * A created file input's selection (`input.files`), which
  * `input_files_value` answers (`ir_web_files.hpp`).
@@ -580,13 +584,17 @@ export function uiElementWrite(store: UiElementStore): string | false {
     // an audited style, the strings or markups it may store, a host page's
     // link, an img's packaged source.
     const lowered =
-        spelling?.kind === "lowered-alternatives"
+        spelling?.kind === STORE_SPELLING_KIND.loweredAlternatives
             ? spelling.alternatives
             : undefined;
     const authored =
-        spelling?.kind === "authored-alternatives" ? spelling : undefined;
+        spelling?.kind === STORE_SPELLING_KIND.authoredAlternatives
+            ? spelling
+            : undefined;
     const imageSource =
-        spelling?.kind === "image-source" ? spelling : undefined;
+        spelling?.kind === STORE_SPELLING_KIND.imageSource
+            ? spelling
+            : undefined;
     const refused = (message: string): never => refuseDom(node, message);
     if (store.compound)
         refused(
@@ -649,7 +657,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     : undefined,
             text,
             important: false,
-            audited: spelling?.kind === "audited-style",
+            audited: spelling?.kind === STORE_SPELLING_KIND.auditedStyle,
             refused,
         });
     if (view === "dataset") {
@@ -729,7 +737,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
     // reach read the location at run time).
     if (
         name === "href" &&
-        (spelling?.kind === "link-href" || declaresTags(object, UI_LINK_TAGS))
+        (spelling?.kind === STORE_SPELLING_KIND.linkHref ||
+            declaresTags(object, UI_LINK_TAGS))
     )
         return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
     // A form control's value.
@@ -770,7 +779,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
         return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
     if (name === "textContent" || name === "innerText")
         return [
-            ...(spelling?.kind === "style-sheet"
+            ...(spelling?.kind === STORE_SPELLING_KIND.styleSheet
                 ? spelling.statements(engine, object.cpp)
                 : []),
             `${uiSetTextCpp(engine, object.cpp, text())};`,
