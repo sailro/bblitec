@@ -146,7 +146,7 @@ export function externalGltfResourceUri(bytes: Uint8Array): string | undefined {
 }
 
 /** Every buffer and image URI a glTF document fetches beside itself. */
-export function externalGltfResourceUris(bytes: Uint8Array): string[] {
+function externalGltfResourceUris(bytes: Uint8Array): string[] {
     const document = gltfDocumentFromBytes(bytes);
     if (!document) return [];
     return [...asRecords(document.buffers), ...asRecords(document.images)]
@@ -198,6 +198,17 @@ export function parseGlbJson(path: string): JsonRecord {
     const record = asObject(parsed);
     if (!record) throw new Error(`${path} GLB JSON root is not an object.`);
     return record;
+}
+
+/**
+ * Whether a document declares punctual lights (`KHR_lights_punctual`): the
+ * only entities a glTF load appends beside its synthetic root.
+ */
+export function declaresPunctualLights(document: JsonRecord): boolean {
+    const lights = asObject(
+        asObject(document.extensions)?.["KHR_lights_punctual"],
+    )?.lights;
+    return Array.isArray(lights) && lights.length > 0;
 }
 
 /**

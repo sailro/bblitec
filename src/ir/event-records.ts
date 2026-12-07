@@ -1,0 +1,471 @@
+/**
+ * What a function taking a platform event does with it, and the record of
+ * a pointer or keyboard event its reads are served by: DOM listeners reading their
+ * event (`intrinsics.ts`) and engine predicates called with one
+ * (`emit-engine.ts`) share them.
+ */
+import { DOM_EVENT_METHODS } from "../compiler/dom-listeners.js";
+import {
+    KEYBOARD_EVENT_MEMBERS,
+    MOUSE_EVENT_MEMBERS,
+    TOUCH_EVENT_MEMBERS,
+    TOUCH_NUMBER_FIELDS,
+    domEventTargetCpp,
+    type PlatformEventMember,
+} from "../compiler/properties.js";
+import { libraryName } from "../compiler/symbols.js";
+import { stringLiteral } from "../cpp-literals.js";
+import type ts from "typescript";
+import { callbackFunction, unview } from "./engine.js";
+import {
+    soleClassMethod,
+    type IrCallee,
+    type IrClass,
+    type IrExpression,
+    type IrFunction,
+    type IrProgram,
+} from "./model.js";
+import { walkFunction } from "./walk.js";
+
+/** The program an event's use is found in: its functions and classes. */
+export type EventProgram = Pick<IrProgram, "functions" | "classes">;
+
+/** What a one-parameter function does with its parameter (`eventParameterUse`). */
+export interface EventParameterUse {
+    readonly members: readonly string[];
+    readonly methods: readonly string[];
+    /** The calls of those methods, each during the function's call: its own, or a sole-called helper's. */
+    readonly methodCalls: ReadonlySet<ts.Node>;
+    readonly async: boolean;
+    /** The members read of a Touch anywhere among the functions, which a touch event's lists hold. */
+    readonly touchMembers: readonly string[];
+    /**
+     * Whether the function passes the event on (`passedEventUse`): its
+     * record holds the native event (`bbl::ir::native_event_key`).
+     */
+    readonly native?: true;
+}
+
+/**
+ * Whether the program calls an event method (`DOM_EVENT_METHODS`) on a
+ * value of `type`'s interface anywhere: a passed-on event's record
+ * (`passedEventUse`) serves no method call.
+ */
+export function eventMethodCalled(
+    program: EventProgram,
+    type: ts.Type,
+): boolean {
+    const symbol = type.getNonNullableType().getSymbol();
+    let called = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                !expression.callee.receiver
+            )
+                return;
+            const method = /\.prototype\.(\w+)$/.exec(
+                expression.callee.name,
+            )?.[1];
+            if (
+                method !== undefined &&
+                DOM_EVENT_METHODS.has(method) &&
+                expression.callee.receiver.type
+                    .getNonNullableType()
+                    .getSymbol() === symbol
+            )
+                called = true;
+        });
+    return called;
+}
+
+/**
+ * The use of an event a function passes on, where `eventParameterUse`
+ * finds none and the program calls none of its methods
+ * (`eventMethodCalled`): every member of its family, read at the dispatch, and the
+ * native event, which a native listener it reaches takes
+ * (`bbl::ir::event_listener_value`).
+ */
+export function passedEventUse(family: RecordEventFamily): EventParameterUse {
+    return {
+        members: ["target", ...RECORD_EVENTS[family].members.keys()],
+        methods: [],
+        methodCalls: new Set(),
+        async: false,
+        touchMembers: [],
+        native: true,
+    };
+}
+
+/**
+ * What `fn` does with its one parameter, among `program`'s functions
+ * (which a closure reading it may be): the members it reads, in any of
+ * them or in a program function or `this` method it passes it to that
+ * does the same, and the methods it calls directly on it in its own body
+ * or in such a helper's, each a name, where the helper is synchronous, its
+ * call is in the caller's own body and is the helper's only use
+ * (`soleCall`); stored as a field of an object literal no read of the
+ * program names (`readsProperty`), it holds no member; undefined where it
+ * does anything else with it (passes it elsewhere, stores through it,
+ * reassigns it, calls a method of it from a nested function, which may run
+ * after the dispatch).
+ */
+export function eventParameterUse(
+    fn: IrFunction,
+    program: EventProgram,
+): EventParameterUse | undefined {
+    if (fn.parameters.length !== 1) return undefined;
+    const use = parameterUse(fn, 0, program, new Map());
+    if (!use) return undefined;
+    const touchMembers = new Set<string>();
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (
+                expression.kind === "property" &&
+                libraryName(expression.object.type) === "Touch"
+            )
+                touchMembers.add(expression.name);
+        });
+    return { ...use, async: fn.async, touchMembers: [...touchMembers] };
+}
+
+/**
+ * What `fn` does with its parameter at `index` (`eventParameterUse`);
+ * `visiting` holds the parameters whose use is being found, by function,
+ * a call passing one on again adding nothing.
+ */
+function parameterUse(
+    fn: IrFunction,
+    index: number,
+    program: EventProgram,
+    visiting: Map<IrFunction, Set<number>>,
+): Pick<EventParameterUse, "members" | "methods" | "methodCalls"> | undefined {
+    const parameter = fn.parameters[index];
+    if (
+        !parameter ||
+        parameter.rest ||
+        parameter.initializer ||
+        parameter.local.reassigned
+    )
+        return undefined;
+    const indices = visiting.get(fn) ?? new Set<number>();
+    visiting.set(fn, indices.add(index));
+    const local = parameter.local;
+    const isParameter = (expression: IrExpression): boolean => {
+        const read = unview(expression);
+        return read.kind === "local" && read.local === local;
+    };
+    const members = new Set<string>();
+    const methods = new Set<string>();
+    const methodCalls = new Set<ts.Node>();
+    const accounted = new Set<IrExpression>();
+    let other = false;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (expression.kind === "object") {
+                expression.fields.forEach((field, at) => {
+                    const name = expression.layout.fields[at]?.name;
+                    if (
+                        isParameter(field) &&
+                        name !== undefined &&
+                        !readsProperty(program, name)
+                    )
+                        accounted.add(field);
+                });
+                return;
+            }
+            if (
+                expression.kind === "property" &&
+                isParameter(expression.object)
+            ) {
+                members.add(expression.name);
+                accounted.add(expression.object);
+                return;
+            }
+            if (expression.kind !== "call") return;
+            const callee = expression.callee;
+            const called =
+                callee.kind === "function"
+                    ? callee.function
+                    : callee.kind === "value"
+                      ? callbackFunction(callee.value)
+                      : callee.kind === "method"
+                        ? thisMethod(callee, each, program.classes)
+                        : undefined;
+            if (called) {
+                // Passed to a program function that reads its members:
+                // its reads are the record's too, and its method calls
+                // where it runs during this function's call alone.
+                expression.arguments.forEach((argument, at) => {
+                    if (!isParameter(argument.value)) return;
+                    accounted.add(argument.value);
+                    if (argument.spread) other = true;
+                    else if (!visiting.get(called)?.has(at)) {
+                        const passed = parameterUse(
+                            called,
+                            at,
+                            program,
+                            visiting,
+                        );
+                        if (
+                            !passed ||
+                            (passed.methods.length > 0 &&
+                                (each !== fn ||
+                                    called.async ||
+                                    called.generator ||
+                                    !soleCall(program, called, expression)))
+                        )
+                            other = true;
+                        else {
+                            for (const name of passed.members)
+                                members.add(name);
+                            for (const name of passed.methods)
+                                methods.add(name);
+                            for (const node of passed.methodCalls)
+                                methodCalls.add(node);
+                        }
+                    }
+                });
+                return;
+            }
+            const receiver =
+                callee.kind === "method" || callee.kind === "intrinsic"
+                    ? callee.receiver
+                    : undefined;
+            if (!receiver || !isParameter(receiver)) return;
+            const name =
+                callee.kind === "method"
+                    ? callee.name
+                    : callee.kind === "intrinsic"
+                      ? /\.prototype\.(\w+)$/.exec(callee.name)?.[1]
+                      : undefined;
+            if (name === undefined || each !== fn) other = true;
+            else {
+                methods.add(name);
+                methodCalls.add(expression.node);
+            }
+            accounted.add(receiver);
+        });
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (isParameter(expression) && expression.kind !== "view") {
+                // A read some member or method use holds, through its views.
+                let held = false;
+                for (const use of accounted)
+                    if (unview(use) === expression) held = true;
+                if (!held) other = true;
+            }
+        });
+    indices.delete(index);
+    return other
+        ? undefined
+        : { members: [...members], methods: [...methods], methodCalls };
+}
+
+/**
+ * The method a call on `this` (in `fn`, or captured from its method or
+ * constructor) runs: its class's, where no class extending it, nor an
+ * instance's field or accessor, runs another for the name.
+ */
+function thisMethod(
+    callee: IrCallee & { kind: "method" },
+    fn: IrFunction,
+    classes: readonly IrClass[],
+): IrFunction | undefined {
+    const receiver = unview(callee.receiver);
+    const cls =
+        receiver.kind === "this"
+            ? fn.owner
+            : receiver.kind === "local" &&
+                receiver.local.name === "this" &&
+                !receiver.local.reassigned
+              ? receiver.local.function.owner
+              : undefined;
+    return callee.optional
+        ? undefined
+        : soleClassMethod(cls, callee.name, classes);
+}
+
+/** Whether a read of the program names property `name`: `o.name`, or `o["name"]`. */
+function readsProperty(program: EventProgram, name: string): boolean {
+    let read = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const index =
+                expression.kind === "element"
+                    ? unview(expression.index)
+                    : undefined;
+            if (
+                (expression.kind === "property" && expression.name === name) ||
+                (index?.kind === "constant" && index.value === name)
+            )
+                read = true;
+        });
+    return read;
+}
+
+/**
+ * Whether `call` is the one use of `helper` in the program: no other call
+ * of a function, method or super method of its name, no read of a property
+ * of its name, and no closure of it, so no other value reaches its
+ * parameters.
+ */
+function soleCall(
+    program: EventProgram,
+    helper: IrFunction,
+    call: IrExpression,
+): boolean {
+    const name = helper.owner
+        ? [...helper.owner.methods].find(([, each]) => each === helper)?.[0]
+        : undefined;
+    let sole = true;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression === call) return;
+            if (
+                (expression.kind === "closure" &&
+                    expression.function === helper) ||
+                (expression.kind === "property" && expression.name === name)
+            )
+                sole = false;
+            if (expression.kind !== "call") return;
+            const callee = expression.callee;
+            if (
+                (callee.kind === "function" && callee.function === helper) ||
+                (callee.kind === "value" &&
+                    callbackFunction(callee.value) === helper) ||
+                ((callee.kind === "method" || callee.kind === "super-method") &&
+                    callee.name === name)
+            )
+                sole = false;
+        });
+    return sole;
+}
+
+/** The refusal of `reader` (a function called with an event) using it other than by reading its members. */
+export function eventReaderRefusal(reader: string): string {
+    return `${reader} does other than read the members of the event it is called with: it is not spelled yet.`;
+}
+
+/** The event families a record serves, and their native events. */
+const RECORD_EVENTS = {
+    pointer: { cpp: "bbl::PlatformMouseEvent", members: MOUSE_EVENT_MEMBERS },
+    keyboard: {
+        cpp: "bbl::PlatformKeyboardEvent",
+        members: KEYBOARD_EVENT_MEMBERS,
+    },
+    touch: { cpp: "bbl::PlatformTouchEvent", members: TOUCH_EVENT_MEMBERS },
+    // A GamepadEvent's gamepad, the snapshot `navigator.getGamepads()`
+    // makes (`gamepad_value`), over the engine the record takes.
+    gamepad: {
+        cpp: "bbl::PlatformGamepadEvent",
+        members: new Map<string, PlatformEventMember>(),
+    },
+} as const;
+
+/** The event families whose listeners and predicates a record serves. */
+type RecordEventFamily = keyof typeof RECORD_EVENTS;
+
+/** Whether a listener family's event a record serves. */
+export function isRecordEventFamily(
+    family: string,
+): family is RecordEventFamily {
+    return Object.hasOwn(RECORD_EVENTS, family);
+}
+
+/** The native event a record family's function is called with (`bbl::PlatformMouseEvent`). */
+export function recordEventCpp(family: RecordEventFamily): string {
+    return RECORD_EVENTS[family].cpp;
+}
+
+/**
+ * A member's value in a record: the native field, as a value, where the
+ * event carries the payload it is on, else undefined, as the browser reads a
+ * member another interface declares (a SubmitEvent's clientX, a MouseEvent's
+ * pointerId).
+ */
+function recordFieldCpp(member: PlatformEventMember): string {
+    // A touch list: each Touch a record of its numbers (`TOUCH_NUMBER_FIELDS`).
+    if (member.kind === "touch-list") {
+        const names = [...TOUCH_NUMBER_FIELDS.keys()].map((name) =>
+            stringLiteral(name),
+        );
+        const fields = [...TOUCH_NUMBER_FIELDS.values()].map(
+            (field) => `bbl::ir::Value(touch.${field})`,
+        );
+        return `[&]() { static const bbl::ir::Shape& touch_shape = bbl::ir::Shape::literal({${names.join(", ")}}); bbl::js::Array<bbl::ir::Value> touches; for (const auto& touch : bbl::dom_touch_list(event, bbl::DomTouchListKind::${member.field})) touches.push_back(bbl::ir::make_object(touch_shape, {${fields.join(", ")}})); return bbl::ir::Value(touches); }()`;
+    }
+    const field = `event.${member.field}`;
+    const value =
+        member.kind === "integer"
+            ? `bbl::ir::Value(static_cast<double>(${field}))`
+            : `bbl::ir::Value(${field})`;
+    if (member.payload === undefined) return value;
+    const carried =
+        member.payload === "mouse"
+            ? "event.has_mouse_payload()"
+            : "event.payload_kind == bbl::DomInputEventKind::Pointer";
+    return `(${carried} ? ${value} : bbl::ir::Value())`;
+}
+
+/**
+ * The conversion of a `family` event to the record a function reading it
+ * takes: the members it reads (`MOUSE_EVENT_MEMBERS`,
+ * `KEYBOARD_EVENT_MEMBERS`, the native event's fields) and the methods it
+ * calls on it during the dispatch (`DOM_EVENT_METHODS`), filled at each
+ * call; `reader` names the function in a refusal of another member.
+ */
+export function eventRecordCpp(
+    family: RecordEventFamily,
+    use: EventParameterUse,
+    reader: string,
+    refuse: (message: string) => never,
+    engine?: string,
+): string {
+    const event = `const ${recordEventCpp(family)}`;
+    // A Touch is a record of its numbers: a read of another member refuses.
+    if (family === "touch")
+        for (const name of use.touchMembers)
+            if (!TOUCH_NUMBER_FIELDS.has(name))
+                refuse(
+                    `${reader}'s read of a Touch's ${name} is not spelled yet.`,
+                );
+    const fields = [
+        ...use.members.map((name) => {
+            // Its target, the native DOM target boxed: what an element
+            // interface's `instanceof` tests (`dom_instance_target`).
+            if (name === "target")
+                return `bbl::ir::box_engine(${domEventTargetCpp("event", "target")})`;
+            if (family === "gamepad" && name === "gamepad")
+                return "bbl::ir::gamepad_value(*engine, event.gamepad)";
+            const member: PlatformEventMember | undefined =
+                RECORD_EVENTS[family].members.get(name);
+            return member
+                ? recordFieldCpp(member)
+                : refuse(
+                      `${reader}'s read of its event's ${name} is not spelled yet.`,
+                  );
+        }),
+        ...use.methods.map((method) => {
+            const native = DOM_EVENT_METHODS.get(method);
+            return native
+                ? `bbl::ir::event_method(event, +[](${event}& dispatched) { dispatched.${native}(); })`
+                : refuse(
+                      `${reader}'s call of its event's ${method} is not spelled yet.`,
+                  );
+        }),
+    ];
+    if (use.native)
+        fields.push(`bbl::ir::box_engine(bbl::js::BaseEventRef(event))`);
+    const names = [
+        ...[...use.members, ...use.methods].map((name) => stringLiteral(name)),
+        ...(use.native ? ["bbl::ir::native_event_key"] : []),
+    ];
+    // A gamepad record reads the platform's state through the engine.
+    const capture =
+        family === "gamepad"
+            ? `engine = &(${engine ?? refuse(`${reader} reads a gamepad without an engine.`)})`
+            : "";
+    return `[${capture}](${event}& event) { static const bbl::ir::Shape& shape = bbl::ir::Shape::literal({${names.join(", ")}}); return bbl::ir::make_object(shape, {${fields.join(", ")}}); }`;
+}

@@ -1,4 +1,3 @@
-import { EmissionSet } from "./emission-transaction.js";
 import ts from "typescript";
 import type { NativeHostUi } from "./types.js";
 import {
@@ -726,7 +725,7 @@ export function writesUnobservedCanvasMetadata(
         !hasOnlyInstrumentationEffects(checker, call, declaration, symbol)
     )
         return false;
-    const fields = new EmissionSet<string>();
+    const fields = new Set<string>();
     let valid = true;
     const visit = (node: ts.Node): void => {
         if (!valid || ts.isTypeNode(node)) return;
@@ -769,7 +768,7 @@ export function writesUnobservedCanvasMetadata(
  * naming the attribute. `ignore` excludes the writes being judged: a whole
  * subtree, or one node whose children are still read.
  */
-export function observesDatasetFields(
+function observesDatasetFields(
     checker: ts.TypeChecker,
     sourceFiles: readonly ts.SourceFile[],
     fields: ReadonlySet<string>,

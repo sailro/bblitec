@@ -12,19 +12,11 @@ import {
     type Projection,
 } from "./projections.js";
 import { bindingIsOnlyCalledDirectly } from "./binding-rebinds.js";
-import { bindingReferences } from "./binding-references.js";
-import { onlyDirectCalls } from "./written-holders.js";
-import {
-    forEachAnalysisNode,
-    identifiersByName,
-    someAnalysisNode,
-} from "./analysis-walk.js";
+import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
 import { engineBodies, isEngineDeclaration } from "./engine-bodies.js";
 import {
-    callbackTakesReceiver,
     callsArgumentInPlace,
     isStoringDataCall,
-    lengthPreservingArrayMethods,
     libraryMethodWritesReceiver,
     readOnlyDataMethods,
     storingDataMethods,
@@ -64,7 +56,6 @@ import {
     runsBeforeFirstSuspension,
     functionOfDeclaration,
     isMemberAccess,
-    keysMayMatch,
     mutatingCallTarget,
     referenceBases,
     variableKind,
@@ -77,7 +68,6 @@ import {
 } from "./data-types/typed-arrays.js";
 import {
     callResultHoldsArguments,
-    keptArguments,
     libraryResultMayHold,
 } from "./kept-values.js";
 import {
@@ -241,7 +231,7 @@ function callbackPositions(method: string): {
     return { elements: [0], receiver: 2 };
 }
 
-/** @unjournaled A pure function of the checked source, kept across replays. */
+/** A pure function of the checked source. */
 const summaries = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.Identifier, ParameterEffects>
@@ -299,69 +289,6 @@ function argumentBinding(
         : undefined;
 }
 
-/** One synchronous program body receiving this argument itself, not a rest container. */
-export function directArgumentBinding(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-):
-    | { body: EffectFunction; binding: ts.Identifier; argument: ts.Expression }
-    | undefined {
-    const argument = call.arguments[index];
-    if (!argument) return undefined;
-    const target = callTarget(checker, call);
-    if (target.kind !== "bodies" || target.engine || target.bodies.length !== 1)
-        return undefined;
-    const body = target.bodies[0]!;
-    const binding = argumentBinding(call, body, index);
-    return binding && !isRestBinding(binding) && functionKind(body) === "plain"
-        ? { body, binding, argument }
-        : undefined;
-}
-
-/**
- * Check every use of a value through closed direct helper calls. A leaf gives
- * its verdict, or leaves a call argument to be followed into its parameter.
- * A captured parameter or a cycle is not a proof.
- */
-export function everyForwardedArgumentUse(
-    context: { program: ts.Program; checker: ts.TypeChecker },
-    reference: ts.Expression,
-    leaf: (use: ts.Expression) => boolean | undefined,
-): boolean {
-    const { program, checker } = context;
-    const active = new Set<EffectFunction>();
-    const visit = (use: ts.Expression): boolean => {
-        const verdict = leaf(use);
-        if (verdict !== undefined) return verdict;
-        const argument = outermostWrapper(use);
-        const call = argument.parent;
-        if (!ts.isCallExpression(call)) return false;
-        const bound = directArgumentBinding(
-            checker,
-            call,
-            call.arguments.indexOf(argument),
-        );
-        if (
-            !bound ||
-            active.has(bound.body) ||
-            !onlyDirectCalls(program, checker, bound.body)?.includes(call)
-        )
-            return false;
-        const symbol = declaredSymbol(checker, bound.binding);
-        if (!symbol) return false;
-        active.add(bound.body);
-        const valid = bindingReferences(program, checker, symbol).every(
-            (read) =>
-                ts.findAncestor(read, ts.isFunctionLike) === bound.body &&
-                visit(read),
-        );
-        active.delete(bound.body);
-        return valid;
-    };
-    return visit(reference);
-}
-
 function summarize(
     checker: ts.TypeChecker,
     fn: EffectFunction,
@@ -394,16 +321,16 @@ interface Scope {
 /** One walk of a function's body for the uses of one parameter's objects. */
 class EffectWalker {
     /** What each local binding may hold of the parameter's objects. */
-    /** @unjournaled State of one analysis walk, discarded with the walker. */
+    /** State of one analysis walk, discarded with the walker. */
     private readonly aliases = new Map<ts.Symbol, readonly Projection[]>();
-    /** @unjournaled The binding names an alias declares, which are not references; one walk's state. */
+    /** The binding names an alias declares, which are not references; one walk's state. */
     private readonly aliasNames = new Set<ts.Node>();
-    /** @unjournaled State of one analysis walk, discarded with the walker. */
+    /** State of one analysis walk, discarded with the walker. */
     private readonly inPlaceScopes = new Map<ts.Node, boolean>();
     private readonly writeTargets: ReadonlySet<ts.Node>;
-    /** @unjournaled State of one analysis walk, discarded with the walker. */
+    /** State of one analysis walk, discarded with the walker. */
     private changed = false;
-    /** @unjournaled State of one analysis walk, discarded with the walker. */
+    /** State of one analysis walk, discarded with the walker. */
     private uses: ParameterUse[] = [];
 
     public constructor(
@@ -1334,30 +1261,6 @@ function libraryOnlyReads(
     );
 }
 
-/** A library call that only reads the argument at `index` and keeps no argument past it. */
-function libraryCallLeavesIntact(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-): boolean {
-    return (
-        libraryArgumentEffect(checker, call, index) === "reads" &&
-        keptArguments(checker, call).length === 0
-    );
-}
-
-/** Whether a default-library call may write its argument at `index`. */
-export function libraryCallMayWriteArgument(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-): boolean {
-    return (
-        callTarget(checker, call).kind === "library" &&
-        libraryArgumentEffect(checker, call, index) !== "reads"
-    );
-}
-
 /**
  * One predicate's answers per checker and parameter binding. A query that
  * reaches itself through recursion assumes `assumed` for the inner one (the
@@ -1365,15 +1268,15 @@ export function libraryCallMayWriteArgument(
  * is kept only once the query it assumed about has its own.
  */
 class PredicateMemo<T> {
-    /** @unjournaled Pure functions of the checked source, kept across replays. */
+    /** Pure functions of the checked source. */
     private readonly answers = new WeakMap<
         ts.TypeChecker,
         WeakMap<ts.Identifier, T>
     >();
-    /** @unjournaled The queries in progress, outermost first. */
+    /** The queries in progress, outermost first. */
     private readonly active: ts.Identifier[] = [];
     /**
-     * @unjournaled Per query in progress, the lowest position of a query in
+     * Per query in progress, the lowest position of a query in
      * progress whose assumed answer it read.
      */
     private readonly assumptions: number[] = [];
@@ -1423,7 +1326,7 @@ class PredicateMemo<T> {
 
 /** One {@link PredicateMemo} per key, each assuming `assumed`. */
 class KeyedPredicateMemo<T> {
-    /** @unjournaled Pure functions of the checked source, kept across replays. */
+    /** Pure functions of the checked source. */
     private readonly memos = new Map<string, PredicateMemo<T>>();
 
     public constructor(private readonly assumed: T) {}
@@ -1489,8 +1392,57 @@ export function parameterIsReadOnly(
     });
 }
 
+/**
+ * The argument a call passes a parameter, when the parameter's reads in
+ * the function's body read that argument as written: the call calls the
+ * function, no spread precedes the argument, the parameter is read-only
+ * (with `held` `"object"`, never rebound: it may be written through),
+ * and the argument names nothing the function declares and no invocation
+ * context (`this`, `super`, `new.target`, `arguments`).
+ */
+export function passedArgument(
+    checker: ts.TypeChecker,
+    call: ts.CallExpression,
+    fn: EffectFunction,
+    parameter: ts.ParameterDeclaration,
+    held: "value" | "object" = "value",
+): ts.Expression | undefined {
+    const index = fn.parameters.indexOf(parameter);
+    const argument = call.arguments[index];
+    if (
+        !argument ||
+        !ts.isIdentifier(parameter.name) ||
+        calledDeclaration(checker, call) !== fn ||
+        call.arguments.slice(0, index + 1).some(ts.isSpreadElement) ||
+        (held === "object"
+            ? parameterIsRebound(checker, fn, parameter.name)
+            : !parameterIsReadOnly(checker, fn, parameter.name))
+    )
+        return undefined;
+    const foreign = someAnalysisNode(
+        argument,
+        (node) => {
+            if (
+                node.kind === ts.SyntaxKind.ThisKeyword ||
+                node.kind === ts.SyntaxKind.SuperKeyword ||
+                (ts.isMetaProperty(node) &&
+                    node.keywordToken === ts.SyntaxKind.NewKeyword)
+            )
+                return true;
+            if (!ts.isIdentifier(node)) return false;
+            const binding = resolvedSymbol(checker, node)?.valueDeclaration;
+            return binding
+                ? ts.findAncestor(binding, (owner) => owner === fn) !==
+                      undefined
+                : node.text === "arguments";
+        },
+        { types: "skip", names: "references" },
+    );
+    return foreign ? undefined : argument;
+}
+
 /** Whether a function rebinds a parameter: its name then no longer holds the argument. */
-export function parameterIsRebound(
+function parameterIsRebound(
     checker: ts.TypeChecker,
     fn: EffectFunction,
     binding: ts.Identifier,
@@ -1514,139 +1466,6 @@ function argumentWritesNothing(
     return (
         target.kind === "library" &&
         libraryArgumentEffect(checker, use.call, use.index) === "reads"
-    );
-}
-
-const leftIntactMemo = new PredicateMemo(true);
-
-/**
- * Whether a call leaves a parameter binding's objects as they were and keeps
- * none of them past it: {@link parameterIsReadOnly} without the stores,
- * returns, escapes, constructions and storing methods that keep an object a
- * later write can reach, in a run that ends with the call.
- */
-function parameterLeftIntact(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-): boolean {
-    return leftIntactMemo.answer(checker, binding, () => {
-        const effects = parameterEffects(checker, fn, binding);
-        return (
-            effects.analyzable &&
-            !effects.deferred &&
-            effects.uses.every((use) => useLeavesIntact(checker, use))
-        );
-    });
-}
-
-/** Whether one use neither changes a parameter's object nor keeps it. */
-function useLeavesIntact(checker: ts.TypeChecker, use: ParameterUse): boolean {
-    switch (use.kind) {
-        case "write":
-        case "rebind":
-        case "stored":
-        case "returned":
-        case "escaped":
-            return false;
-        case "method":
-            return (
-                readOnlyDataMethods.has(use.method) &&
-                !storingDataMethods.has(use.method)
-            );
-        case "argument": {
-            if (use.spread || ts.isNewExpression(use.call)) return false;
-            const target = callTarget(checker, use.call);
-            return target.kind === "bodies"
-                ? everyArgumentBody(
-                      use.call,
-                      target,
-                      use.index,
-                      parameterLeftIntact,
-                  )
-                : target.kind === "library" &&
-                      libraryCallLeavesIntact(checker, use.call, use.index);
-        }
-        default:
-            return true;
-    }
-}
-
-/**
- * Whether the objects a parameter binding holds are still as the call's
- * argument gave them where `read` runs: `read` sits in the function's own
- * body outside any loop, and every use that changes or keeps one of them
- * (`parameterLeftIntact`'s) runs after it. A use before it in the source
- * runs first, as may one in a hoisted function or in a closure created
- * before it.
- */
-function parameterIntactBefore(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    read: ts.Node,
-): boolean {
-    const effects = parameterEffects(checker, fn, binding);
-    if (
-        !effects.analyzable ||
-        effects.deferred ||
-        ts.findAncestor(
-            read,
-            (node) =>
-                ts.isFunctionLike(node) || ts.isIterationStatement(node, false),
-        ) !== fn
-    )
-        return false;
-    return effects.uses.every(
-        (use) => useLeavesIntact(checker, use) || useRunsAfter(use, fn, read),
-    );
-}
-
-/** A use, or the creation of its non-hoisted closure, follows this read. */
-function useRunsAfter(
-    use: ParameterUse,
-    fn: EffectFunction,
-    read: ts.Node,
-): boolean {
-    if (!use.nested)
-        return (
-            use.node.pos >= read.end ||
-            (use.node.pos <= read.pos && use.node.end >= read.end)
-        );
-    let closure: ts.Node | undefined;
-    for (
-        let node: ts.Node | undefined = use.node;
-        node && node !== fn;
-        node = node.parent
-    )
-        if (ts.isFunctionLike(node)) closure = node;
-    return (
-        closure !== undefined &&
-        !ts.isFunctionDeclaration(closure) &&
-        closure.pos >= read.end
-    );
-}
-
-/**
- * Whether `name` reads a parameter that took its own object (`objects`)
- * where that object is still as the call's argument gave it
- * (`parameterIntactBefore`): the argument's facts describe it there.
- */
-export function readsIntactParameterObject(
-    checker: ts.TypeChecker,
-    objects: ReadonlySet<ts.ParameterDeclaration>,
-    name: ts.Node,
-): boolean {
-    const parameter = ts.isIdentifier(name)
-        ? declaredSymbol(checker, name)?.valueDeclaration
-        : undefined;
-    return (
-        parameter !== undefined &&
-        ts.isParameter(parameter) &&
-        ts.isIdentifier(parameter.name) &&
-        objects.has(parameter) &&
-        isEffectFunction(parameter.parent) &&
-        parameterIntactBefore(checker, parameter.parent, parameter.name, name)
     );
 }
 
@@ -1697,7 +1516,7 @@ function visibleWrites(
  * program function, the engine's pinned body, a writing or storing library
  * call). Code the program does not hold proves nothing.
  */
-export function parameterIsMutated(
+function parameterIsMutated(
     checker: ts.TypeChecker,
     fn: EffectFunction,
     binding: ts.Identifier,
@@ -1706,80 +1525,6 @@ export function parameterIsMutated(
         checker,
         binding,
         () => visibleWrites(checker, fn, binding).length > 0,
-    );
-}
-
-/**
- * The paths below a parameter that its visible writes reach (`[]` for the
- * object itself, `["state"]` for `param.state.reset()`): what
- * {@link parameterIsMutated} answers, kept per use so a caller can see which
- * members of the object it passes those writes can touch.
- */
-export function parameterMutatedPaths(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-): readonly KeyPath[] {
-    return visibleWrites(checker, fn, binding).flatMap((use) => {
-        if (use.kind === "rebind") return [[]];
-        // A write's path is the slot: the object written holds it.
-        const object = use.kind === "write" ? use.path.slice(0, -1) : use.path;
-        // A value computed from the object may be any object below it.
-        return use.derived ? [object, [...object, ANY_KEY]] : [object];
-    });
-}
-
-/**
- * Whether a callee handed, as its parameter `binding`, a container holding
- * an object at `at` visibly writes that object or one below it, a store
- * keeping it included.
- */
-export function parameterHeldObjectWritten(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    at: KeyPath,
-): boolean {
-    return heldObjectWritten(checker, fn, binding, at, true);
-}
-
-/**
- * The first keys of the parameter slots a write can reach (`""` for the
- * object itself): a write through `param.a`, or through a value computed
- * from it, cannot replace `param.b`'s slot, whatever the values alias.
- * At a read in the function's own straight-line body, later uses do not
- * invalidate its slots yet.
- */
-export function parameterWrittenSlots(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    before?: ts.Node,
-): ReadonlySet<string> {
-    const effects = parameterEffects(checker, fn, binding);
-    const atRead =
-        before !== undefined &&
-        effects.analyzable &&
-        !effects.deferred &&
-        ts.findAncestor(
-            before,
-            (node) =>
-                ts.isFunctionLike(node) || ts.isIterationStatement(node, false),
-        ) === fn;
-    return new Set(
-        effects.uses
-            .filter((use) => !atRead || !useRunsAfter(use, fn, before))
-            .filter(
-                (use) =>
-                    use.kind === "write" ||
-                    use.kind === "rebind" ||
-                    use.kind === "stored" ||
-                    (use.kind === "method" &&
-                        !readOnlyDataMethods.has(use.method)) ||
-                    (use.kind === "argument" &&
-                        argumentVisiblyWritten(checker, use)),
-            )
-            .map((use) => (use.kind === "rebind" ? "" : (use.path[0] ?? ""))),
     );
 }
 
@@ -1831,9 +1576,9 @@ function argumentVisiblyWritten(
     );
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const heldAnswers = new WeakMap<ts.Identifier, Map<string, boolean>>();
-/** @unjournaled The held-object queries in progress, by binding. */
+/** The held-object queries in progress, by binding. */
 const heldActive = new WeakMap<ts.Identifier, Set<string>>();
 let heldDepth = 0;
 /** A query in progress read the assumed answer of one that encloses it. */
@@ -1985,136 +1730,6 @@ export function engineCallMutatesArgument(
     );
 }
 
-const fixedLengthMemo = new PredicateMemo<number | null>(0);
-
-/**
- * How many leading elements a call writes through an array parameter whose
- * length and identity it keeps to itself, or undefined when that is not
- * proven: inside the function's own body the array is read, written at
- * constant indices, searched, iterated, spread, compared, or handed to a
- * function keeping it the same way; it is never resized, rebound, stored,
- * returned or captured. A numeric tuple of at least that many elements can
- * then be passed as the parameter's array.
- */
-export function fixedLengthParameterWrites(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-): number | undefined {
-    const written = fixedLengthMemo.answer(checker, binding, () => {
-        const effects = parameterEffects(checker, fn, binding);
-        if (!effects.analyzable || isRestBinding(binding)) return null;
-        let lanes = 0;
-        for (const use of effects.uses) {
-            // A value computed from the array is another array, or an
-            // element.
-            if (use.derived && use.kind !== "write") continue;
-            if (use.nested) return null;
-            const own = use.path.length === 0;
-            switch (use.kind) {
-                case "write": {
-                    const lane =
-                        use.path.length === 1 && !use.derived
-                            ? keyIndex(use.path[0])
-                            : undefined;
-                    if (lane === undefined) return null;
-                    lanes = Math.max(lanes, lane + 1);
-                    break;
-                }
-                case "method":
-                    if (!own) break;
-                    if (readOnlyDataMethods.has(use.method)) {
-                        if (
-                            callbackTakesReceiver(
-                                checker,
-                                use.method,
-                                use.call.arguments[0],
-                            )
-                        )
-                            return null;
-                    } else if (
-                        !lengthPreservingArrayMethods.has(use.method) ||
-                        !ts.isExpressionStatement(
-                            outermostWrapper(use.call).parent,
-                        )
-                    )
-                        return null;
-                    break;
-                case "argument": {
-                    if (!own || use.spread) break;
-                    if (use.at.length > 0) return null;
-                    const nested = callFixedLengthWrites(
-                        checker,
-                        use.call,
-                        use.index,
-                    );
-                    if (nested === undefined) return null;
-                    lanes = Math.max(lanes, nested);
-                    break;
-                }
-                case "identity":
-                    break;
-                default:
-                    if (own) return null;
-            }
-        }
-        return lanes;
-    });
-    return written ?? undefined;
-}
-
-/**
- * How many leading elements `call` writes through the array it is handed
- * as argument `index`, keeping the array's length and identity to itself
- * (`fixedLengthParameterWrites` of every body it reaches); undefined when
- * that is not proven.
- */
-function callFixedLengthWrites(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    index: number,
-): number | undefined {
-    const target = callTarget(checker, call);
-    if (target.kind === "library") {
-        const callee = namedMember(checker, unwrapExpression(call.expression));
-        return callee && storingDataMethods.has(callee.name) ? undefined : 0;
-    }
-    if (target.kind !== "bodies" || target.engine) return undefined;
-    let lanes = 0;
-    for (const body of target.bodies) {
-        const binding = argumentBinding(call, body, index);
-        const nested =
-            binding &&
-            fixedLengthParameterWrites(target.checker, body, binding);
-        if (nested === undefined) return undefined;
-        lanes = Math.max(lanes, nested);
-    }
-    return lanes;
-}
-
-/**
- * Whether the call `argument` is handed to keeps that array's length and
- * identity to itself, writing at most its first `length` elements
- * (`callFixedLengthWrites`): a fixed-length tuple can be the array.
- */
-export function argumentKeepsLength(
-    checker: ts.TypeChecker,
-    argument: ts.Expression,
-    length: number,
-): boolean {
-    const use = outermostWrapper(argument);
-    const call = use.parent;
-    if (
-        !(ts.isCallExpression(call) || ts.isNewExpression(call)) ||
-        call.expression === use
-    )
-        return false;
-    const index = call.arguments?.indexOf(use) ?? -1;
-    if (index < 0) return false;
-    const written = callFixedLengthWrites(checker, call, index);
-    return written !== undefined && written <= length;
-}
-
 /** Array methods that read their receiver's elements and return none of them. */
 const READING_ARRAY_METHODS: ReadonlySet<string> = new Set([
     "every",
@@ -2253,76 +1868,6 @@ function argumentUseOnlyRead(
 }
 
 /**
- * Whether one call provably leaves the argument at `index` unchanged: an
- * argument holding no object, `Object.keys`' argument, or a function's
- * parameter it writes nothing through. With `kept: "refused"`, a program
- * body must also keep none of it past the call (`parameterLeftIntact`);
- * what engine bodies keep stays `keptArguments`' question.
- */
-export function callArgumentIsReadOnly(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-    kept: "allowed" | "refused" = "allowed",
-): boolean {
-    const argument = call.arguments[index];
-    // `Math.hypot(a[0] - b[0], ...)` mentions the composite and hands the
-    // callee a number: there is nothing to write through.
-    if (
-        argument !== undefined &&
-        !typeCanCarryReference(checker.getTypeAtLocation(argument))
-    )
-        return true;
-    const target = callTarget(checker, call);
-    if (target.kind === "library")
-        return libraryArgumentEffect(checker, call, index) === "reads";
-    return (
-        target.kind === "bodies" &&
-        everyArgumentBody(
-            call,
-            target,
-            index,
-            kept === "refused" && !target.engine
-                ? parameterLeftIntact
-                : parameterIsReadOnly,
-        )
-    );
-}
-
-/**
- * Whether a function only reads the object its parameter `binding` holds
- * (`onlyRead`): a borrowed view or a lent copy of it cannot be told from
- * the object while the call runs.
- */
-export function parameterOnlyRead(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-): boolean {
-    return onlyRead(checker, fn, binding);
-}
-
-/**
- * Whether the callee a value is handed to as argument `index` of `call`
- * only reads it (`onlyRead`): a copy handed there lives for the call, and
- * cannot grow or outlive it through the callee.
- */
-export function callOnlyReadsArgument(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-    property?: string,
-): boolean {
-    const target = callTarget(checker, call);
-    return (
-        target.kind === "bodies" &&
-        everyArgumentBody(call, target, index, (c, body, binding) =>
-            onlyRead(c, body, binding, property),
-        )
-    );
-}
-
-/**
  * Whether an engine function may write or keep the object a call hands it
  * at `index`: its pinned bodies do more than read it (`onlyRead`), or the
  * typing names none.
@@ -2371,7 +1916,7 @@ export function callWritesReceiver(
         : libraryMethodWritesReceiver(checker, receiver, method);
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const thisWriters = new WeakMap<ts.Node, boolean>();
 
 /**
@@ -2380,7 +1925,7 @@ const thisWriters = new WeakMap<ts.Node, boolean>();
  * sharing it, a method of `this` that does, or `this` passed, stored or
  * returned rather than read through or compared.
  */
-export function functionWritesThis(
+function functionWritesThis(
     checker: ts.TypeChecker,
     declaration: ts.SignatureDeclaration,
     active = new Set<ts.Node>(),
@@ -2487,216 +2032,4 @@ function literalMemberFunction(
     return ts.isArrowFunction(value) || ts.isFunctionExpression(value)
         ? value
         : namedFunction(checker, value);
-}
-
-/**
- * Whether a function tests whether one of its parameters is present: a
- * comparison of the parameter with `null` or `undefined` in its body, or
- * the parameter passed whole to a program function that tests its own. A
- * caller whose argument binds it present (`bindsPresent`) answers that
- * test in the body it specializes.
- */
-export function parameterPresenceTested(
-    checker: ts.TypeChecker,
-    parameter: ts.ParameterDeclaration,
-    declaration: ts.SignatureDeclaration,
-): boolean {
-    let known = presenceTests.get(checker);
-    if (!known) presenceTests.set(checker, (known = new WeakMap()));
-    let answer = known.get(parameter);
-    if (answer === undefined) {
-        answer = presenceTestReached(checker, parameter, declaration, known);
-        known.set(parameter, answer);
-    }
-    return answer;
-}
-
-/**
- * @unjournaled Pure functions of the checked source, kept across replays:
- * per checker, `parameterPresenceTested`'s answers.
- */
-const presenceTests = new WeakMap<
-    ts.TypeChecker,
-    WeakMap<ts.ParameterDeclaration, boolean>
->();
-
-/**
- * {@link parameterPresenceTested} from each reference to the parameter in
- * its function's body: a reached parameter in `visiting` adds nothing, and
- * one in `known` its answer.
- */
-function presenceTestReached(
-    checker: ts.TypeChecker,
-    parameter: ts.ParameterDeclaration,
-    declaration: ts.SignatureDeclaration,
-    known: WeakMap<ts.ParameterDeclaration, boolean>,
-    visiting = new Set<ts.ParameterDeclaration>(),
-): boolean {
-    const answer = known.get(parameter);
-    if (answer !== undefined) return answer;
-    if (visiting.has(parameter)) return false;
-    visiting.add(parameter);
-    const name = parameter.name;
-    if (!ts.isIdentifier(name)) return false;
-    const symbol = declaredSymbol(checker, name);
-    const body = "body" in declaration ? declaration.body : undefined;
-    if (!symbol || !body) return false;
-    return (identifiersByName(body.getSourceFile()).get(name.text) ?? []).some(
-        (reference) => {
-            if (
-                reference.pos < body.pos ||
-                reference.end > body.end ||
-                resolvedSymbol(checker, reference) !== symbol
-            )
-                return false;
-            const operand = outermostWrapper(reference);
-            const site = operand.parent;
-            if (ts.isBinaryExpression(site))
-                return nullishComparison(checker, site)?.tested === operand;
-            if (!ts.isCallExpression(site)) return false;
-            const index = site.arguments.indexOf(operand);
-            const callee =
-                index >= 0 ? calledFunction(checker, site) : undefined;
-            const target = callee?.parameters[index];
-            return (
-                callee !== undefined &&
-                target !== undefined &&
-                !target.dotDotDotToken &&
-                presenceTestReached(checker, target, callee, known, visiting)
-            );
-        },
-    );
-}
-
-type ArgumentEffect = "intact" | "returned" | "changed";
-
-/** Per key path into the parameter (its `JSON` text), the answers so far. */
-const argumentEffectMemos = new KeyedPredicateMemo<ArgumentEffect>("intact");
-
-/**
- * What a function does, at any time, to the object at key path `at` of
- * a parameter binding (the binding's own object when empty): `intact` --
- * no write, deletion, rebinding, store, escape or storing method reaches
- * it, and every program callee it is handed to leaves it intact or returns
- * it (the uses of that result are this binding's derived uses);
- * `returned` -- the same, except the function's own return may be the
- * object; `changed` otherwise. A use of another member of the parameter
- * does not reach the object; a use of a record holding it does, at the
- * rest of its path. Unlike `parameterLeftIntact`, a deferred use counts as
- * any other: what a later run does is what this asks.
- */
-function parameterArgumentEffect(
-    checker: ts.TypeChecker,
-    fn: EffectFunction,
-    binding: ts.Identifier,
-    at: KeyPath = [],
-): ArgumentEffect {
-    const memo = argumentEffectMemos.for(JSON.stringify(at));
-    return memo.answer(checker, binding, () => {
-        const effects = parameterEffects(checker, fn, binding);
-        if (!effects.analyzable) return "changed";
-        let returned = false;
-        for (const use of effects.uses) {
-            const object =
-                use.kind === "write"
-                    ? use.path.slice(0, -1)
-                    : use.kind === "method" && use.memberOnly
-                      ? // A call of the function a member holds reaches it;
-                        // a write replacing the member is one of the object
-                        // holding it, which reaches every member.
-                        boundedKeyPath([...use.path, use.method])
-                      : use.path;
-            const length = Math.min(object.length, at.length);
-            // A use of another member leaves this object as it is.
-            if (
-                !object
-                    .slice(0, length)
-                    .every((part, index) => keysMayMatch(part, at[index]!))
-            )
-                continue;
-            // The path from the used object down to this one.
-            const below = at.slice(object.length);
-            switch (use.kind) {
-                case "returned":
-                    if (use.derived || use.nested) return "changed";
-                    returned = true;
-                    break;
-                case "argument":
-                    if (
-                        use.spread ||
-                        ts.isNewExpression(use.call) ||
-                        callArgumentEffect(checker, use.call, use.index, [
-                            ...use.at,
-                            ...below,
-                        ]) === "changed"
-                    )
-                        return "changed";
-                    break;
-                default:
-                    if (!useLeavesIntact(checker, use)) return "changed";
-            }
-        }
-        return returned ? "returned" : "intact";
-    });
-}
-
-/**
- * What a call does, at any time, to the object at key path `at` of the
- * argument at `index` (`parameterArgumentEffect`): a default-library
- * callee only reading and keeping none leaves it intact; any callee the
- * program does not hold changes it.
- */
-export function callArgumentEffect(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-    index: number,
-    at: KeyPath = [],
-): ArgumentEffect {
-    const target = callTarget(checker, call);
-    if (target.kind === "library")
-        return libraryCallLeavesIntact(checker, call, index)
-            ? "intact"
-            : "changed";
-    if (target.kind !== "bodies") return "changed";
-    let returned = false;
-    const agree = everyArgumentBody(
-        call,
-        target,
-        index,
-        (bodyChecker, body, binding) => {
-            const effect = parameterArgumentEffect(
-                bodyChecker,
-                body,
-                binding,
-                at,
-            );
-            if (effect === "returned") returned = true;
-            return effect !== "changed";
-        },
-    );
-    return !agree ? "changed" : returned ? "returned" : "intact";
-}
-
-/**
- * Whether no write the program can make reaches the member at key path `at`
- * of the object a function's local `const` holds, nor what that member
- * holds: the function and every callee it hands the object to leave it
- * intact at any time (`parameterArgumentEffect`), and the function does not
- * return it to a caller that could write it.
- */
-export function bindingSubtreeIntact(
-    checker: ts.TypeChecker,
-    declaration: ts.VariableDeclaration,
-    at: KeyPath,
-): boolean {
-    const fn = ts.findAncestor(declaration.parent, isEffectFunction);
-    if (
-        !fn ||
-        !ts.isIdentifier(declaration.name) ||
-        variableKind(declaration) !== "const"
-    )
-        return false;
-    return (
-        parameterArgumentEffect(checker, fn, declaration.name, at) === "intact"
-    );
 }

@@ -56,7 +56,6 @@ const resourceMetadataFields = {
         "recordGetters",
         "recordSetters",
         "runtimeRecordCpp",
-        "runtimeRecordMark",
         "sharedRecordContainer",
         "retainedNativeRecord",
         "recordProperties",
@@ -249,24 +248,3 @@ export type ValueMetadataPayloads = {
 };
 
 export type ValueMetadataKey = keyof ValueMetadataPayloads["data"];
-
-/**
- * Metadata strings bound to the source value's own storage: C++ spellings
- * that read it, or the storage form it holds.
- */
-export const spelledMetadataFields: ReadonlySet<ValueMetadataKey> = new Set([
-    "runtimeCallbackIdentityCpp",
-    "runtimeRecordCpp",
-    "spriteLayerCpp",
-    "animationFrameRate",
-    "animationDuration",
-    "textureStorage",
-] as const);
-
-export function metadataFieldsForKind(
-    kind: ValueKind,
-): readonly ValueMetadataKey[] {
-    const fields: Partial<Record<ValueKind, readonly ValueMetadataKey[]>> =
-        valueMetadataFields;
-    return fields[kind] ?? [];
-}

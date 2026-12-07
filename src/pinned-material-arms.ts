@@ -479,7 +479,7 @@ function stampSceneLightmap(
  * an interpretation: every shape it cannot represent was refused where the
  * scene wrote it.
  */
-export function meshNameSelected(
+function meshNameSelected(
     predicate: SceneMeshNamePredicate,
     name: string,
 ): boolean {

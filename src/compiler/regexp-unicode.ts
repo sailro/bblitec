@@ -7,6 +7,8 @@
 // read from the JavaScript engine itself (`codePointRanges`), so classes,
 // property escapes and case folding under `iu` are the language's own.
 
+import { stringLiteral } from "../cpp-literals.js";
+
 type Range = readonly [first: number, last: number];
 
 const LAST_CODE_POINT = 0x10ffff;
@@ -169,7 +171,7 @@ function classEnd(pattern: string, index: number): number {
  * The UTF-16 pattern of a valid `u`-flag `pattern` (flags `g`, `i`, `u`), or
  * the refusal of a construct the runtime engine cannot express.
  */
-export function unicodeUnitPattern(
+function unicodeUnitPattern(
     pattern: string,
     ignoreCase: boolean,
 ): { pattern: string } | { refusal: string } {
@@ -265,4 +267,47 @@ export function unicodeUnitPattern(
         }
     }
     return { pattern: output };
+}
+
+/**
+ * A RegExp of a known pattern and flags as `bbl::js::RegExp` constructs it:
+ * the g, i and u flags (another
+ * refuses; `site` names the construct), a `u` pattern rewritten over UTF-16
+ * units with its case folding (`unicodeUnitPattern`). `pattern` is the
+ * pattern the runtime matches.
+ */
+export function regexpConstruction(
+    pattern: string,
+    flags: string,
+    site: "literals" | "constructors",
+):
+    | {
+          readonly cpp: string;
+          readonly pattern: string;
+          readonly unicode: boolean;
+          readonly global: boolean;
+      }
+    | { readonly refusal: string } {
+    for (const flag of flags)
+        if (flag !== "g" && flag !== "i" && flag !== "u")
+            return {
+                refusal: `Reached RegExp ${site} support the g, i and u flags, not '${flag}'.`,
+            };
+    const unicode = flags.includes("u");
+    const ignoreCase = flags.includes("i");
+    const global = flags.includes("g");
+    const translated = unicode
+        ? unicodeUnitPattern(pattern, ignoreCase)
+        : { pattern };
+    if ("refusal" in translated) return translated;
+    return {
+        pattern: translated.pattern,
+        unicode,
+        global,
+        cpp:
+            `bbl::js::RegExp(${stringLiteral(translated.pattern)}, ` +
+            `${global ? "true" : "false"}, ` +
+            `${ignoreCase && !unicode ? "true" : "false"}` +
+            `${unicode ? ", true" : ""})`,
+    };
 }

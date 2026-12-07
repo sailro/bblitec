@@ -113,3 +113,18 @@ export function compositeScalarFunction(
 ): string {
     return `${write ? "set" : "get"}_composite_post_process_${index}_${property}`;
 }
+
+/**
+ * A read of a composite's scalar `property`, or with `value` a write of
+ * it, through its generated accessor (`compositeScalarFunction`).
+ */
+export function compositeScalarCpp(
+    index: number,
+    property: string,
+    engine: string,
+    task: string,
+    value?: string,
+): string {
+    const write = value !== undefined;
+    return `bbl::${compositeScalarFunction(index, property, write)}(${engine}, ${task}${write ? `, ${value}` : ""})`;
+}

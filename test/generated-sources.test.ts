@@ -78,7 +78,10 @@ test("is the only place a generated source is declared", () => {
     // The emitter is checked against this table at generation time; the
     // compiler and the asset join both project a finished feature list
     // through the one projection, and neither carries a second copy.
-    for (const path of ["src/compiler.ts", "src/asset-feature-join.ts"]) {
+    for (const path of [
+        "src/compiler/compile-result.ts",
+        "src/asset-feature-join.ts",
+    ]) {
         const source = readFileSync(path, "utf8");
         assert.doesNotMatch(source, /generatedSources\.push/);
         assert.match(source, /projectFeatures\(/);

@@ -1,9 +1,5 @@
 import ts from "typescript";
-import {
-    bindingNameIdentifiers,
-    isBlockScopedVariable,
-    isValueReference,
-} from "./syntax.js";
+import { isValueReference } from "./syntax.js";
 
 interface AnalysisWalkPolicy {
     includeRoot?: boolean;
@@ -21,7 +17,7 @@ interface AnalysisWalkPolicy {
 
 type AnalysisMatch = boolean | "skip";
 
-/** @unjournaled Parsed syntax is immutable: each file's node list, kept. */
+/** Parsed syntax is immutable: each file's node list, kept. */
 const fileNodes = new WeakMap<ts.SourceFile, readonly ts.Node[]>();
 
 /**
@@ -46,22 +42,7 @@ export function sourceFileNodes(file: ts.SourceFile): readonly ts.Node[] {
     return nodes;
 }
 
-/**
- * The index of the first of `nodes` starting at or after `pos`: a preorder
- * walk (`sourceFileNodes`) lists nodes by position.
- */
-export function firstNodeFrom(nodes: readonly ts.Node[], pos: number): number {
-    let low = 0;
-    let high = nodes.length;
-    while (low < high) {
-        const middle = (low + high) >>> 1;
-        if (nodes[middle]!.pos < pos) low = middle + 1;
-        else high = middle;
-    }
-    return low;
-}
-
-/** @unjournaled Parsed syntax is immutable: each file's identifiers by name, kept. */
+/** Parsed syntax is immutable: each file's identifiers by name, kept. */
 const fileIdentifiers = new WeakMap<
     ts.SourceFile,
     ReadonlyMap<string, readonly ts.Identifier[]>
@@ -83,51 +64,6 @@ export function identifiersByName(
         fileIdentifiers.set(file, (known = names));
     }
     return known;
-}
-
-/** @unjournaled Parsed syntax is immutable: per block, where its last binding read ahead is declared. */
-const fileForwardReads = new WeakMap<
-    ts.SourceFile,
-    ReadonlyMap<ts.Node, number>
->();
-
-/**
- * Whether `statement` precedes a `let`/`const` statement of its own block
- * whose name is read ahead of it: a closure `statement` builds or reaches
- * may read that binding before its declaration.
- */
-export function precedesForwardRead(statement: ts.Statement): boolean {
-    const file = statement.getSourceFile() as ts.SourceFile | undefined;
-    if (!file) return false;
-    let limits = fileForwardReads.get(file);
-    if (!limits) {
-        const found = new Map<ts.Node, number>();
-        const identifiers = identifiersByName(file);
-        for (const node of sourceFileNodes(file)) {
-            if (
-                !ts.isVariableStatement(node) ||
-                !isBlockScopedVariable(node.declarationList)
-            )
-                continue;
-            const readAhead = node.declarationList.declarations.some(
-                (declaration) =>
-                    bindingNameIdentifiers(declaration.name).some((name) => {
-                        for (const read of identifiers.get(name.text) ?? []) {
-                            if (read.pos >= node.pos) break;
-                            if (
-                                read.pos >= node.parent.pos &&
-                                isValueReference(read)
-                            )
-                                return true;
-                        }
-                        return false;
-                    }),
-            );
-            if (readAhead) found.set(node.parent, node.pos);
-        }
-        fileForwardReads.set(file, (limits = found));
-    }
-    return statement.pos < (limits.get(statement.parent) ?? -1);
 }
 
 /** Preorder analysis with explicit boundaries and early termination. */
@@ -205,7 +141,7 @@ export function forEachAnalysisNode(
 /**
  * A walk over a program's source files (not its declaration files) keeping,
  * in source order, what `select` maps each node to: run once per file list
- * and kept for every replay.
+ * and kept.
  */
 export function sourceFilesWalk<T, A extends readonly unknown[] = []>(
     select: (node: ts.Node, ...args: A) => T | undefined,

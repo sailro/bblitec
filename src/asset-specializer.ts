@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { compressedTextureFormat } from "./compressed-texture-format.js";
 import { dirname, resolve } from "node:path";
 import ts from "typescript";
-import { CompileAsset } from "./compiler.js";
+import { CompileAsset } from "./compiler/types.js";
 import {
     GAUSSIAN_SPLATTING_EXTENSION,
     GAUSSIAN_SPLAT_DOCUMENT_KEY,

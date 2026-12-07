@@ -1,6 +1,5 @@
 import ts from "typescript";
 import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
-import { EmissionWeakMap } from "./emission-transaction.js";
 import { declaredSymbol, valueSymbolOf } from "./symbols.js";
 import { directCallOf, writeSites, type WriteSite } from "./syntax.js";
 import { hoistedVarWrites } from "./var-bindings.js";
@@ -83,7 +82,7 @@ export function isRebound(
     return bindingRebinds(checker, sourceFiles, symbol).length > 0;
 }
 
-const directCallBindingCache = new EmissionWeakMap<
+const directCallBindingCache = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.Node, WeakMap<ts.Identifier, boolean>>
 >();
@@ -102,10 +101,9 @@ export function bindingIsOnlyCalledDirectly(
 ): boolean {
     const key = caller ?? scope;
     let scopes = directCallBindingCache.get(checker);
-    if (!scopes)
-        directCallBindingCache.set(checker, (scopes = new EmissionWeakMap()));
+    if (!scopes) directCallBindingCache.set(checker, (scopes = new WeakMap()));
     let bindings = scopes.get(key);
-    if (!bindings) scopes.set(key, (bindings = new EmissionWeakMap()));
+    if (!bindings) scopes.set(key, (bindings = new WeakMap()));
     const cached = caller === undefined ? bindings.get(name) : undefined;
     if (cached !== undefined) return cached;
     const symbol = declaredSymbol(checker, name);

@@ -10,7 +10,7 @@
 // `features.cmake`, and its feature-keyed adaptation rows. The capabilities
 // an asset and a scene call can both activate are decided here once, with
 // their reasons, as the activation plan every consumer reads.
-import type { CompileAsset, CompileResult } from "./compiler.js";
+import type { CompileAsset, CompileResult } from "./compiler/types.js";
 import type { Feature } from "./compiler/types.js";
 import {
     featureKeyedAdaptations,

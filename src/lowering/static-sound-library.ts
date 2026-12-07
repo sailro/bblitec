@@ -152,7 +152,7 @@ const MEDIA_STREAM_ROOTS = ["createAudioEngineMediaStream"] as const;
  * Every public function of the family a program can call, each lowered
  * with what it reaches; a program's header holds the ones it calls.
  */
-export const AUDIO_LIBRARY_ROOTS: readonly string[] = [
+const AUDIO_LIBRARY_ROOTS: readonly string[] = [
     ...ENGINE_ROOTS,
     ...STATIC_SOUND_ROOTS,
     ...SOURCE_ROOTS,

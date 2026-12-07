@@ -95,6 +95,29 @@ const ROLES = new Map([
     ["text-slug-curves", "curves"],
     ["text-slug-bands", "bands"],
 ]);
+/** The bytes of one texel of the text textures' formats. */
+const TEXEL_BYTES = /** @type {Record<string, number>} */ ({
+    rgba32float: 16,
+    rg32uint: 8,
+});
+/**
+ * The bytes a recorded buffer or texture allocates.
+ * @param {Receipts["resources"][number]} resource
+ * @param {string} where
+ */
+function allocationBytes(resource, where) {
+    if (resource.kind === "buffer") return resource.size;
+    assert(
+        resource.kind === "texture",
+        `${where} is a ${resource.kind}, not an allocation`,
+    );
+    const texel = TEXEL_BYTES[resource.format];
+    assert(
+        texel,
+        `${where}'s format ${resource.format} has no known texel size`,
+    );
+    return resource.size.width * resource.size.height * texel;
+}
 /** @param {Record<string, number> | undefined} value */
 const constants = (value) =>
     Object.entries(value ?? {})
@@ -155,14 +178,8 @@ function verifyReceipts(capture, observed, backend, where) {
                 false,
                 `${where}: ${role} destroyed while still in use`,
             );
-            assert(
-                resource.kind === "buffer" || resource.kind === "texture",
-                `${where}: ${label} is a ${resource.kind}, not an allocation`,
-            );
+            const size = allocationBytes(resource, `${where}: ${label}`);
             const texture = resource.kind === "texture";
-            const size = texture
-                ? resource.size.width * resource.size.height * 16
-                : resource.size;
             assert.equal(
                 native.allocationBytes,
                 size,

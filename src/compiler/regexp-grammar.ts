@@ -10,10 +10,6 @@ export interface RegExpLayout {
     readonly global: boolean;
     /** The `u` flag; absent when unknown. */
     readonly unicode?: boolean;
-    /** Capture groups; absent for a pattern only known at run time. */
-    readonly captureCount?: number;
-    /** Whether a match can leave a capture undefined; absent when unknown. */
-    readonly optionalCaptures?: boolean;
 }
 
 type RegExpToken =
@@ -66,54 +62,6 @@ function scanRegExpSource(
             visit({ kind: "atom" });
         }
     }
-}
-
-/** The number of capture groups. The empty first alternative exposes every capture without a matching input. */
-export function regexpCaptureCount(pattern: string): number {
-    return new RegExp(`|(?:${pattern})`).exec("")!.length - 1;
-}
-
-/**
- * Whether a match can leave a capture group unmatched (undefined): a capture
- * inside an alternative, under a quantifier that admits zero repetitions, or
- * inside a negative lookaround. A capture whose own content alternates still
- * participates.
- */
-export function regexpCapturesMayBeUnmatched(pattern: string): boolean {
-    interface Frame {
-        capturing: boolean;
-        negative: boolean;
-        alternation: boolean;
-        captures: number;
-    }
-    const stack: Frame[] = [
-        { capturing: false, negative: false, alternation: false, captures: 0 },
-    ];
-    let unmatched = false;
-    scanRegExpSource(pattern, (token) => {
-        const frame = stack.at(-1)!;
-        if (token.kind === "alternative") frame.alternation = true;
-        else if (token.kind === "open")
-            stack.push({
-                capturing: token.capturing,
-                negative: token.negative,
-                alternation: false,
-                captures: 0,
-            });
-        else if (token.kind === "close" && stack.length > 1) {
-            const group = stack.pop()!;
-            const optional = /^[?*]|^\{0+(?:,\d*)?\}/.test(token.rest);
-            const inner = group.captures;
-            const own = group.capturing ? 1 : 0;
-            if (
-                (group.alternation && inner > 0) ||
-                ((optional || group.negative) && inner + own > 0)
-            )
-                unmatched = true;
-            stack.at(-1)!.captures += inner + own;
-        }
-    });
-    return unmatched || (stack[0]!.alternation && stack[0]!.captures > 0);
 }
 
 /** Whether a pattern has a `^` or `$` assertion (outside classes and escapes). */

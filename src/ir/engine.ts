@@ -1,0 +1,10532 @@
+import {
+    DISPATCH_CUSTOM_EVENTS,
+    FORM_NAMED_ITEM,
+    GLOBAL_DEFINE_PROPERTY,
+    WINDOW_HOOK,
+} from "./synthetic-intrinsics.js";
+import ts from "typescript";
+import {
+    engineOperation,
+    PHYSICS_PRIVATE,
+    PINNED_SUBPATH_OPERATIONS,
+} from "../engine-operations.js";
+import {
+    locationProperty,
+    moduleRelativeUrl,
+    type LocationProperty,
+} from "../compiler/deployment.js";
+import {
+    PAGE_ENTRY_IMPORT_UNDECIDED,
+    PAGE_ENTRY_IMPORT_UNREACHED,
+} from "../compiler/page-loader.js";
+import { CACHE_MODES } from "../compiler/http.js";
+import { browserGeneratedString } from "../compiler/browser-generated-string.js";
+import {
+    isImportMetaUrlSyntax,
+    moduleRelativeAssetHelper,
+} from "../compiler/module-relative-assets.js";
+import { definesAccessors, hasEffects } from "./effects.js";
+import { splitCreationCases } from "./case-split.js";
+import {
+    closedRunContext,
+    liftShaderSourceBuilders,
+} from "./shader-builders.js";
+import { PURE_STRING_METHODS } from "./string-methods.js";
+import {
+    isEffectFunction,
+    passedArgument,
+} from "../compiler/parameter-effects.js";
+import {
+    opensCanvasReadyGate,
+    UI_LINK_TAGS,
+} from "../compiler/ui-operations.js";
+import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
+import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
+import {
+    CompilerSymbols,
+    declaredIn,
+    GLOBAL_OBJECT_NAMES,
+    libraryGlobal,
+    isTopLevelWindow,
+    libraryName,
+    pinnedConstantProperty,
+    pinnedInterfaceType,
+} from "../compiler/symbols.js";
+import {
+    activationOrderIsUnobservable,
+    reactionOrderIsUnobservable,
+} from "../compiler/continuation-order.js";
+import { EvaluationOrder } from "../compiler/evaluation-order.js";
+import { ClassHierarchy } from "../compiler/class-members.js";
+import { engineBodies } from "../compiler/engine-bodies.js";
+import type { EntryOptions } from "../compiler/entry-options.js";
+import type { HostPage, ResolvedCompileOptions } from "../compiler/types.js";
+import { hostUiTags } from "../compiler/host-ui.js";
+import {
+    isSupportedFunction,
+    staticIterationCall,
+    unwrapExpression,
+} from "../compiler/syntax.js";
+import { isFrameYield } from "../compiler/promise-executor.js";
+import {
+    CANVAS_FUNCTION_MEMBERS,
+    canvasSizeAxis,
+    NATIVE_FUNCTION_GLOBALS,
+} from "../compiler/canvas.js";
+import { foldMathCall } from "../compiler/math-intrinsics.js";
+import {
+    foldNumberFormat,
+    numberFormatOf,
+} from "../compiler/number-intrinsics.js";
+import { isSampleCount } from "../compiler/option-helpers.js";
+import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
+import {
+    admitsUndefined,
+    holdsOnly,
+    presentMembers,
+} from "../compiler/type-facts.js";
+import { fieldLocation, helperHandleRead } from "../compiler/properties.js";
+import { helperDataValue } from "./engine-data-reads.js";
+import {
+    canvasContextIds,
+    implicitEngineCanvasIds,
+    primaryCanvasIds,
+    type PrimaryCanvasContext,
+} from "../compiler/browser-erasure.js";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import {
+    PINNED_PACKAGE,
+    pinnedOperationCall,
+    pinnedOperationCallee,
+} from "./frontend.js";
+import { knownEngineSampleCount } from "../compiler/engine-samples.js";
+import type {
+    IrArgument,
+    IrBlock,
+    IrClass,
+    IrExpression,
+    IrFunction,
+    IrLocal,
+    IrObjectMember,
+    IrPlace,
+    IrProgram,
+    IrStatement,
+} from "./model.js";
+import {
+    rewriteFunction,
+    rewriter,
+    someExpression,
+    walkFunction,
+    walker,
+} from "./walk.js";
+import { engineHandleKind } from "./storage.js";
+import { pinnedResourceValueKind } from "../compiler/data-types/pinned-handles.js";
+import { sceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
+import {
+    foldedSearchParamGet,
+    foldedSearchParamHas,
+} from "../compiler/search-params.js";
+import { refuse, refusalUnit } from "./refusal.js";
+import {
+    gltfProducerCallRefusal,
+    gltfProducerShape,
+    gltfProducerStandIn,
+    producedGltfDocument,
+} from "../compiler/executed-gltf-function.js";
+import {
+    bakeExecutedVideoFunction,
+    executedVideoFunctionShape,
+    type ExecutedVideoBake,
+} from "../compiler/executed-video-function.js";
+import { findRepositoryRoot } from "../upstream-source.js";
+import { dirname, resolve } from "node:path";
+import {
+    executeApplicationFunction,
+    type ExecutedArgument,
+} from "../compiler/executed-application-function.js";
+import {
+    decodedGzipBase64Json,
+    isGzipBase64JsonDecoder,
+    isInputNameAliasRestorer,
+    restoreInputNameAliases,
+} from "../compiler/compressed-json.js";
+
+/**
+ * The generation stage of an engine program, between the frontend and
+ * storage (`artifacts/refonte/engine-design.md`): what generation knows
+ * of the browser host and of the engine, folded into the IR in place.
+ *
+ * - The entry wrapper: `main().catch(handler)` at the top level, `main`
+ *   an async function nothing else calls, each of whose awaits awaits an
+ *   engine operation the native runtime completes before it returns,
+ *   becomes a synchronous `main()`; its exceptions reach the native
+ *   uncaught-error report, the handler's job in the browser.
+ * - The canvas a program finds is the PAL surface: an engine operation's
+ *   canvas argument becomes `undefined`, its `dataset` writes are erased
+ *   where they write instrumentation or the program reads none back, and
+ *   so is the canvas itself, and the timings
+ *   (`performance.now()`), once nothing else reads them. A realm
+ *   program's canvas is the window document's primary canvas instead:
+ *   `createEngine` keeps it, and so do its `dataset` writes. Outside a
+ *   realm, the canvas an engine operation takes as its surface, and a
+ *   parameter every call site passes it to, is the surface itself
+ *   (`EngineFacts.surfaceCanvases`): the parameter and its arguments go,
+ *   its lookup is erased, and its size reads are the engine's.
+ * - A module-relative asset helper's call against the module's own URL
+ *   (`demoAssetUrl("./model.glb", import.meta.url)`), its path known,
+ *   is the package path it folds to.
+ *
+ * Anything else of the browser stays, and emission refuses it. A program
+ * that reaches no engine operation is left as it is.
+ */
+export interface EngineFacts {
+    /** Whether the program calls the pinned package's engine. */
+    readonly engine: boolean;
+    /**
+     * The browser entry wrapper (`main().catch(handler)`), when there is
+     * one: the entry calls it synchronously once its awaits settle, and as
+     * written in a realm program.
+     */
+    readonly entryWrapper: IrFunction | undefined;
+    /**
+     * Whether the program keeps asynchronous functions after settling (an
+     * await of something other than an engine operation the runtime
+     * completes before it returns): it runs as a realm application, on
+     * an event loop. A node material's block loader, which only generation
+     * runs (`nodeBlockLoaderFunctions`), is not one of them.
+     */
+    readonly realm: boolean;
+    /** The awaits of engine operations the stage settled. */
+    readonly settledAwaits: readonly ts.Node[];
+    /** The canvas lookups and instrumentation writes the stage erased. */
+    readonly erasedBrowser: readonly ts.Node[];
+    /**
+     * The primary canvas ids the document creates its canvas under before
+     * the program looks it up: a realm program's engine canvas the realm
+     * main creates in the window document (`implicitEngineCanvasIds`), or
+     * a presentation host's canvas (`hostPresentation`). At most one.
+     */
+    readonly primaryCanvasIds: readonly string[];
+    /**
+     * Whether the program's engine is its presentation host
+     * (`hostPresentation`): created first in the entry, started last.
+     */
+    readonly presentationHost: boolean;
+    /**
+     * Whether a realm program writes its canvas's `dataset.ready`
+     * (`opensCanvasReadyGate`): the window capture waits for it.
+     */
+    readonly canvasReadyGate: boolean;
+    /**
+     * In a realm program without a canvas ready gate, the await the IR
+     * does not settle that keeps it asynchronous: the engine reach refuses
+     * it unless an operation of the program needs an application realm,
+     * which then runs it as a window application too.
+     */
+    readonly ungatedAwait?: ts.Node;
+    /**
+     * The local holding the program's engine (`createEngine`'s result):
+     * the engine every operation runs on. A program creating several
+     * refuses.
+     */
+    readonly engineLocal: IrLocal | undefined;
+    /**
+     * Outside a realm, the canvases that are the engine's surface
+     * (`surfaceCanvasLocals`): no storage holds one, and a read of its
+     * size is the engine's (`canvasSizeAxis`).
+     */
+    readonly surfaceCanvases: ReadonlySet<IrLocal>;
+    /**
+     * In a realm or under a presentation host, the locals holding the
+     * document's canvas and the parameters every call passes one
+     * (`withPassedParameters`): a retained UI canvas whose client box is
+     * the engine surface's (`canvasSizeAxis`), as a primary canvas's.
+     */
+    readonly documentCanvases: ReadonlySet<IrLocal>;
+    /**
+     * The locals holding the canvas the program's createEngine takes, and
+     * the parameters every call passes one (`engineCreationCanvases`): what
+     * pointer lock targets.
+     */
+    readonly engineCanvases: ReadonlySet<IrLocal>;
+}
+
+/**
+ * A navigation of the window, and its kind: `location.assign` or a store to
+ * the window's `location.search` or `location.href` (`location`); a link's
+ * href store, which then navigates when followed: an `HTMLAnchorElement`
+ * or `HTMLAreaElement` (`link`), or a host page's element whose tag
+ * `pageTag` names one of `UI_LINK_TAGS`, whatever its declared type
+ * (`page-link`). A program that navigates is a window application.
+ */
+export function windowNavigation(
+    expression: IrExpression,
+    checker: ts.TypeChecker,
+    pageTag?: (object: IrExpression) => string | undefined,
+): "location" | "link" | "page-link" | undefined {
+    if (
+        expression.kind === "call" &&
+        expression.callee.kind === "intrinsic" &&
+        expression.callee.name === "location.assign"
+    )
+        return "location";
+    if (expression.kind !== "assign" || expression.target.kind !== "property")
+        return undefined;
+    const { name, object } = expression.target;
+    if (name === "href" && UI_LINK_TAGS.includes(pageTag?.(object) ?? ""))
+        return "page-link";
+    const link = libraryName(checker.getNonNullableType(object.type));
+    if (
+        name === "href" &&
+        (link === "HTMLAnchorElement" || link === "HTMLAreaElement")
+    )
+        return "link";
+    const owner = unview(object);
+    return owner.kind === "global" &&
+        owner.name === "location" &&
+        (name === "search" || name === "href")
+        ? "location"
+        : undefined;
+}
+
+/** Whether the program navigates the window (`windowNavigation`). */
+function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
+    return someExpression(
+        program,
+        (expression) => windowNavigation(expression, checker) !== undefined,
+    );
+}
+
+/** Whether the program holds a DOM element (a retained UI element) anywhere. */
+function holdsDocumentElement(program: IrProgram): boolean {
+    return someExpression(program, (expression) => {
+        const symbol = expression.type.getSymbol();
+        return symbol !== undefined && isUiElementHandleType(symbol);
+    });
+}
+
+export function engineStage(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    canvas: IrPrimaryCanvasContext,
+    location?: (property: LocationProperty) => string | undefined,
+    order?: ReactionOrderContext,
+    /**
+     * Where the program is in a worker application, whether it is a worker
+     * module, whose realm no window capture waits on; undefined elsewhere.
+     * Either runs on a realm's loop.
+     */
+    worker?: { readonly module: boolean },
+): EngineFacts {
+    const workerModule = worker?.module === true;
+    if (order)
+        reactionsAtOnce.set(checker, (call) =>
+            reactionOrderIsUnobservable(order, call),
+        );
+    if (location) foldLocation(program, location);
+    if (program.loader) settleLoader(program, program.loader);
+    dropUncalledDeclarations(program);
+    hoistConditionalAwaits(program);
+    // A page running startup scripts is a window application: its scripts
+    // and its entry share the window realm's loop, where its awaits wait.
+    const pageRealm = program.startup.length > 0;
+    const engine = someExpression(
+        program,
+        (expression) => engineCallName(expression) !== undefined,
+    );
+    // A page without an engine runs on the window's document: a program
+    // holding one of its elements is a realm program.
+    // What generation reads of its locals (a created element's tag, a
+    // style sheet's text) is their initializers, and of its parameters
+    // what each call site passes.
+    if (!engine) {
+        if (!pageRealm) dropEntryReporter(program, checker);
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+        const realm =
+            pageRealm || worker !== undefined || holdsDocumentElement(program);
+        return {
+            engine,
+            entryWrapper: undefined,
+            realm,
+            settledAwaits: [],
+            erasedBrowser: program.erasedBrowser,
+            primaryCanvasIds: [],
+            presentationHost: false,
+            // Its capture waits for the canvas it raises, as an engine
+            // program's does.
+            canvasReadyGate:
+                realm && writesCanvasReady(program, canvasLocals(program)),
+            engineLocal: undefined,
+            surfaceCanvases: new Set(),
+            documentCanvases: new Set(),
+            engineCanvases: new Set(),
+        };
+    }
+    foldPinnedConstants(program, checker);
+    spriteRendererHookPushes(program, checker);
+    characterTriggerSubscriptions(program, checker);
+    hoistEngineArguments(program);
+    // Before the awaits settle: a fetch it folds awaits nothing any more,
+    // nor does a branch generation does not take (a debug import).
+    recordLocalInitializers(program);
+    foldGltfProducers(program, checker);
+    foldVideoProducers(program, checker);
+    foldCompressedJson(program, checker);
+    foldPackagedFetches(program);
+    foldTopLevelWindowIdentity(program);
+    foldGlobalDefinitions(program);
+    wrapPinnedOperationValues(program, checker);
+    foldPhysicsPrivateMembers(program);
+    foldNodeContainerMeshes(program);
+    foldCsmReceiverTextures(program);
+    foldEventHandlerStores(program);
+    foldSpriteRenderTargets(program);
+    lookUpFormItemsOnTheForm(program);
+    dispatchCustomEventsWhole(program);
+    pruneSettledBranches(program);
+    const helpers = pageRealm
+        ? []
+        : settleAwaitedHelpers(program, checker, order);
+    // A top-level await settles in the entry itself.
+    const topLevel =
+        program.entry.async && !pageRealm
+            ? (settleAwaits(program.entry, checker) ?? [])
+            : [];
+    const wrapper = settleEntryWrapper(program, checker, !pageRealm);
+    // Once the folds and the settled awaits took theirs.
+    if (spillLeadingAwaits(program)) recordLocalInitializers(program);
+    // A settled frame yield's promise is gone: its executor's functions too.
+    const settledAwaits = [
+        ...helpers,
+        ...topLevel,
+        ...(wrapper?.settled ?? []),
+    ];
+    for (const node of settledAwaits) {
+        const promise = frameYields.get(node);
+        if (promise) dropUnreachedFunctions(program, promise);
+    }
+    unpackDestructuredArrays(program);
+    inlineEngineAliases(program);
+    // What a pass that changed the program leaves the next ones to read.
+    const recordValues = () => {
+        recordLocalInitializers(program);
+        recordParameterArguments(program, checker);
+    };
+    recordValues();
+    if (unrollDocumentLoops(program, checker)) recordValues();
+    if (unrollLiteralForEach(program)) recordValues();
+    if (unrollLiteralMap(program)) recordValues();
+    if (inlineHelpers(program, checker)) recordValues();
+    if (inlinePassedCallbacks(program, checker)) recordValues();
+    // A canvas helper's data URL is generation's, each unrolled or inlined
+    // call's its own; the helper then goes.
+    if (foldBrowserGeneratedStrings(program, checker)) {
+        dropUncalledDeclarations(program);
+        recordValues();
+    }
+    declareAssignedEngine(program);
+    recordLocalInitializers(program);
+    let engine_ = engineLocal(program);
+    foldShaderSources(program);
+    liftShaderSourceBuilders(program, checker);
+    foldModuleRelativeAssets(program, checker);
+    // The folds replaced initializers and arguments: what follows reads
+    // the folded ones.
+    recordValues();
+    foldQueries(program);
+    eraseUnreadHandleExpandos(program, checker);
+    pruneSettledBranches(program);
+    flattenLiteralSpreads(program);
+    splitCreationCases(program, checker);
+    // The split replaced creations locals are declared with.
+    recordLocalInitializers(program);
+    const generationOnly = nodeBlockLoaderFunctions(program);
+    // A worker application's programs run on their realms' loops, and a
+    // program that navigates the window is a window application.
+    const realm =
+        pageRealm ||
+        worker !== undefined ||
+        program.functions.some((fn) => fn.async && !generationOnly.has(fn)) ||
+        navigatesWindow(program, checker);
+    const presentationHost =
+        !engine_ && !realm && !canvas.options.hostPage
+            ? hostPresentation(program, canvas)
+            : undefined;
+    engine_ ??= presentationHost;
+    const canvases = canvasLocals(program);
+    const surfaces = realm
+        ? engineCanvasLocals(program)
+        : surfaceCanvasLocals(program, canvases);
+    if (dropSurfaceParameters(program, surfaces))
+        recordLocalInitializers(program);
+    // A canvas a parameter holds is the one every call passes it.
+    const erasedHost = eraseBrowserHost(
+        program,
+        checker,
+        realm,
+        new Set([...withPassedParameters(program, canvases), ...surfaces]),
+    );
+    // Once the erasures dropped what only instrumentation held; a branch
+    // on a member it folds is settled.
+    if (foldUnwrittenGlobalExpandos(program)) {
+        recordLocalInitializers(program);
+        pruneSettledBranches(program);
+    }
+    const canvasReadyGate = realm && writesCanvasReady(program, canvases);
+    // A window realm's capture waits for its canvas's `data-ready`; one the
+    // program never raises is the run's, which a window-frame capture takes
+    // at the window's first frame, before the asynchronous entry draws.
+    // Generation does not know the run's capture mode: an ungated realm
+    // program is one only where the engine reach's `ungatedAwait` check
+    // allows it.
+    let ungatedAwait: ts.Node | undefined;
+    if (realm && !canvasReadyGate && !workerModule) {
+        const kept = program.functions.find(
+            (fn) => fn.async && !generationOnly.has(fn),
+        );
+        if (!kept)
+            refuse(
+                canvas.sourceFile,
+                "An engine program on a page running startup scripts, without a canvas ready gate, is not reached yet: its window realm's capture would precede its first drawn frame.",
+            );
+        ungatedAwait = unsettledAwait(kept, checker)?.node ?? kept.declaration;
+    }
+    const erasedSurfaces = eraseSurfaceCanvases(program, surfaces);
+    if (engine_ && !realm) deferHostLookups(program, engine_);
+    return {
+        engine,
+        entryWrapper: wrapper?.function,
+        realm,
+        settledAwaits,
+        erasedBrowser: [
+            ...program.erasedBrowser,
+            ...erasedHost,
+            ...erasedSurfaces,
+        ],
+        primaryCanvasIds: realm
+            ? implicitEngineCanvasIds(
+                  canvas,
+                  hostUiTags(canvas.options.hostPage?.hostUi),
+                  (message) => refuse(canvas.sourceFile, message),
+              )
+            : presentationHost
+              ? [...primaryCanvasIds(canvas)]
+              : [],
+        presentationHost: presentationHost !== undefined,
+        canvasReadyGate,
+        ...(ungatedAwait ? { ungatedAwait } : {}),
+        engineLocal: engine_,
+        surfaceCanvases: surfaces,
+        documentCanvases:
+            realm || presentationHost
+                ? withPassedParameters(program, canvases)
+                : new Set(),
+        engineCanvases: engineCreationCanvases(program),
+    };
+}
+
+/**
+ * The locals, never reassigned, createEngine takes as its canvas, and the
+ * parameters every call passes one (`withPassedParameters`).
+ */
+function engineCreationCanvases(program: IrProgram): Set<IrLocal> {
+    const locals = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "createEngine"
+            )
+                return;
+            const [canvas] = expression.arguments;
+            const read = canvas && !canvas.spread && unview(canvas.value);
+            if (read && read.kind === "local" && !read.local.reassigned)
+                locals.add(read.local);
+        });
+    return withPassedParameters(program, locals);
+}
+
+/**
+ * A call of a scene helper that draws a canvas and returns its data URL
+ * (`createFenceTextureUrl()`), every argument a value generation knows:
+ * the string the helper returns, which generation runs in the capture
+ * browser, so the helper's
+ * canvas code never runs. Whether one was folded.
+ */
+function foldBrowserGeneratedStrings(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const symbols = new CompilerSymbols(checker);
+    let folded = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function" ||
+                !ts.isCallExpression(expression.node) ||
+                expression.arguments.some((each) => each.spread)
+            )
+                return undefined;
+            const operands = new Map(
+                expression.arguments.map((each) => [
+                    each.value.node,
+                    each.value,
+                ]),
+            );
+            const value = browserGeneratedString(
+                checker,
+                expression.node,
+                (argument) => {
+                    const operand = operands.get(argument);
+                    const known = operand && generationValue(operand);
+                    return typeof known === "string" ||
+                        typeof known === "number" ||
+                        typeof known === "boolean"
+                        ? known
+                        : undefined;
+                },
+                (template) => symbols.pinnedWgslTemplate(template),
+            );
+            if (value === undefined) return undefined;
+            folded = true;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value,
+            };
+        });
+    return folded;
+}
+
+/**
+ * A call statement awaiting in a conditional argument (`members.set(name,
+ * stored ? bytes : await inflate(bytes))`), every operand before it a
+ * constant or a local nothing reassigns: the conditional is a local's, set
+ * by an `if` before the call, so each await is a statement's (emission
+ * spells an operand sequence as a lambda, where a coroutine cannot
+ * suspend). Reading those earlier operands first is unobservable.
+ */
+function hoistConditionalAwaits(program: IrProgram): void {
+    let next = freshLocalId(program);
+    const awaits = (value: IrExpression): boolean => {
+        let found = false;
+        walker((each) => {
+            if (each.kind === "await") found = true;
+        }).expression(value);
+        return found;
+    };
+    const steady = (value: IrExpression | undefined): boolean => {
+        if (!value) return true;
+        const read = unview(value);
+        return (
+            read.kind === "constant" ||
+            (read.kind === "local" && !read.local.reassigned)
+        );
+    };
+    for (const fn of program.functions) {
+        if (!fn.async) continue;
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const call = unview(statement.value);
+            if (
+                call.kind !== "call" ||
+                (call.callee.kind !== "function" &&
+                    call.callee.kind !== "method" &&
+                    call.callee.kind !== "intrinsic") ||
+                !steady(call.callee.receiver)
+            )
+                return undefined;
+            const index = call.arguments.findIndex((each) => {
+                const value = unview(each.value);
+                return (
+                    !each.spread &&
+                    value.kind === "conditional" &&
+                    (awaits(value.then) || awaits(value.otherwise))
+                );
+            });
+            const argument = call.arguments[index];
+            const conditional = argument && unview(argument.value);
+            if (
+                !argument ||
+                conditional?.kind !== "conditional" ||
+                call.arguments
+                    .slice(0, index)
+                    .some((each) => each.spread || !steady(each.value))
+            )
+                return undefined;
+            const local: IrLocal = {
+                id: next++,
+                name: "awaited",
+                type: argument.value.type,
+                declaration: argument.value.node,
+                function: fn,
+                captured: false,
+                reassigned: true,
+            };
+            fn.locals.push(local);
+            const store = (value: IrExpression): IrStatement => ({
+                kind: "expression",
+                value: {
+                    node: value.node,
+                    type: value.type,
+                    kind: "assign",
+                    target: { kind: "local", local },
+                    value,
+                },
+            });
+            const read: IrExpression = {
+                node: argument.value.node,
+                type: argument.value.type,
+                kind: "local",
+                local,
+            };
+            return {
+                kind: "block",
+                body: {
+                    statements: [
+                        { kind: "declare", local },
+                        {
+                            kind: "if",
+                            test: conditional.test,
+                            then: { statements: [store(conditional.then)] },
+                            otherwise: {
+                                statements: [store(conditional.otherwise)],
+                            },
+                        },
+                        {
+                            kind: "expression",
+                            value: {
+                                ...call,
+                                arguments: call.arguments.map((each, at) =>
+                                    at === index
+                                        ? { ...each, value: read }
+                                        : each,
+                                ),
+                            },
+                        },
+                    ],
+                },
+            };
+        });
+    }
+}
+
+/**
+ * A statement reaching its first await after operands it runs before
+ * (`const model = parse(await res.arrayBuffer(), this.palette)`,
+ * `this.cache.set(key, decode(await res.arrayBuffer()))`): each operand
+ * run before the await, then the await, is a local's, declared in that
+ * order before the statement, which reads them; the operands after it run
+ * where they were. Each await is then a statement's (emission spells an
+ * operand sequence as a lambda, where a coroutine cannot suspend), and the
+ * program's order is kept.
+ */
+function spillLeadingAwaits(program: IrProgram): boolean {
+    let next = freshLocalId(program);
+    let spilled = false;
+    const awaits = (value: IrExpression): boolean => {
+        let found = false;
+        walker((each) => {
+            if (each.kind === "await") found = true;
+        }).expression(value);
+        return found;
+    };
+    const steady = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "constant" ||
+            read.kind === "this" ||
+            read.kind === "closure" ||
+            (read.kind === "local" && !read.local.reassigned)
+        );
+    };
+    for (const fn of program.functions) {
+        if (!fn.async) continue;
+        rewriteBlocks(fn.body, (statement) => {
+            const value =
+                statement.kind === "expression"
+                    ? statement.value
+                    : statement.kind === "declare" ||
+                        statement.kind === "return"
+                      ? statement.kind === "declare"
+                          ? statement.initializer
+                          : statement.value
+                      : undefined;
+            // A statement's own await (`const x = await f()`) is one
+            // emission spells already.
+            const outer = value && unview(value);
+            if (
+                !value ||
+                !awaits(value) ||
+                (outer?.kind === "await" && !awaits(outer.value))
+            )
+                return undefined;
+            const prelude: IrStatement[] = [];
+            const declared = fn.locals.length;
+            const spillTo = (
+                expression: IrExpression,
+                name: string,
+            ): IrExpression => {
+                const local: IrLocal = {
+                    id: next++,
+                    name,
+                    type: expression.type,
+                    declaration: expression.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                prelude.push({
+                    kind: "declare",
+                    local,
+                    initializer: expression,
+                });
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "local",
+                    local,
+                };
+            };
+            // `expression` up to and including its first await, the
+            // operands before it spilled; undefined where this does not
+            // reach it, or where an engine operation takes what is awaited
+            // or makes it complete, which the stage settles in place.
+            const spill = (
+                expression: IrExpression,
+            ): IrExpression | undefined => {
+                if (engineCallName(expression) !== undefined) return undefined;
+                switch (expression.kind) {
+                    case "await": {
+                        // An engine operation the runtime completes before
+                        // it returns is the stage's to settle in place.
+                        const operation = engineCallName(
+                            unview(expression.value),
+                        );
+                        if (
+                            operation !== undefined &&
+                            engineOperation(operation)?.synchronous !== false
+                        )
+                            return undefined;
+                        const inner = awaits(expression.value)
+                            ? spill(expression.value)
+                            : expression.value;
+                        return (
+                            inner &&
+                            spillTo({ ...expression, value: inner }, "awaited")
+                        );
+                    }
+                    case "view": {
+                        const inner = spill(expression.value);
+                        return inner && { ...expression, value: inner };
+                    }
+                    case "binary": {
+                        if (awaits(expression.left)) {
+                            const left = spill(expression.left);
+                            return left && { ...expression, left };
+                        }
+                        const right = spill(expression.right);
+                        return (
+                            right && {
+                                ...expression,
+                                left: steady(expression.left)
+                                    ? expression.left
+                                    : spillTo(expression.left, "operand"),
+                                right,
+                            }
+                        );
+                    }
+                    case "call": {
+                        const callee = expression.callee;
+                        if (
+                            expression.optional ||
+                            (callee.kind !== "function" &&
+                                callee.kind !== "method" &&
+                                callee.kind !== "intrinsic") ||
+                            ("optional" in callee && callee.optional)
+                        )
+                            return undefined;
+                        let receiver =
+                            callee.kind === "function"
+                                ? undefined
+                                : callee.receiver;
+                        let reached = false;
+                        if (receiver && awaits(receiver)) {
+                            receiver = spill(receiver);
+                            if (!receiver) return undefined;
+                            reached = true;
+                        } else if (receiver && !steady(receiver))
+                            receiver = spillTo(receiver, "receiver");
+                        const operands: IrArgument[] = [];
+                        for (const argument of expression.arguments) {
+                            if (reached) {
+                                operands.push(argument);
+                                continue;
+                            }
+                            if (argument.spread) return undefined;
+                            if (awaits(argument.value)) {
+                                const operand = spill(argument.value);
+                                if (!operand) return undefined;
+                                operands.push({ ...argument, value: operand });
+                                reached = true;
+                            } else
+                                operands.push(
+                                    steady(argument.value)
+                                        ? argument
+                                        : {
+                                              ...argument,
+                                              value: spillTo(
+                                                  argument.value,
+                                                  "operand",
+                                              ),
+                                          },
+                                );
+                        }
+                        return reached
+                            ? {
+                                  ...expression,
+                                  callee:
+                                      receiver && callee.kind !== "function"
+                                          ? { ...callee, receiver }
+                                          : callee,
+                                  arguments: operands,
+                              }
+                            : undefined;
+                    }
+                    default:
+                        return undefined;
+                }
+            };
+            const rewritten = spill(value);
+            if (!rewritten) {
+                fn.locals.splice(declared);
+                return undefined;
+            }
+            const replaced: IrStatement =
+                statement.kind === "expression"
+                    ? { ...statement, value: rewritten }
+                    : statement.kind === "declare"
+                      ? { ...statement, initializer: rewritten }
+                      : { kind: "return", value: rewritten };
+            spilled = true;
+            return [...prelude, replaced];
+        });
+    }
+    return spilled;
+}
+
+/** A local id no function of the program uses yet. */
+function freshLocalId(program: IrProgram): number {
+    return (
+        Math.max(
+            -1,
+            ...program.functions.flatMap((fn) => [
+                ...fn.locals.map((local) => local.id),
+                ...fn.parameters.map((parameter) => parameter.local.id),
+            ]),
+        ) + 1
+    );
+}
+
+/**
+ * The presentation host of a program reaching the engine without creating
+ * one, which draws its primary canvas through a 2D context
+ * (`canvasContextIds`): an engine `createEngine()` makes first in the entry, on
+ * which its animation manager runs and whose document holds the canvas,
+ * and which `startEngine` starts last. Undefined for a program drawing no
+ * canvas.
+ */
+function hostPresentation(
+    program: IrProgram,
+    canvas: IrPrimaryCanvasContext,
+): IrLocal | undefined {
+    if (canvasContextIds(canvas).size === 0) return undefined;
+    const node = canvas.sourceFile;
+    const ids = primaryCanvasIds(canvas);
+    if (ids.size !== 1)
+        refuse(
+            node,
+            `The native primary canvas carries one id; this program looks it up by ${[...ids].map((id) => JSON.stringify(id)).join(", ")}.`,
+        );
+    const type =
+        pinnedInterfaceType(canvas.program, canvas.checker, "EngineContext") ??
+        refuse(node, "The pinned typings declare no EngineContext.");
+    const entry = program.entry;
+    const local: IrLocal = {
+        id: freshLocalId(program),
+        name: "presentation_host",
+        type,
+        declaration: node,
+        function: entry,
+        captured: false,
+        reassigned: false,
+    };
+    entry.locals.push(local);
+    const operation = (
+        name: string,
+        args: readonly IrExpression[],
+        result: ts.Type,
+    ): IrExpression => pinnedOperationCall(node, result, name, args);
+    entry.body.statements.unshift({
+        kind: "declare",
+        local,
+        // Its canvas is the PAL surface (`withoutSurface`).
+        initializer: operation(
+            "createEngine",
+            [
+                {
+                    kind: "constant",
+                    value: undefined,
+                    node,
+                    type: canvas.checker.getUndefinedType(),
+                },
+            ],
+            type,
+        ),
+    });
+    entry.body.statements.push({
+        kind: "expression",
+        value: operation(
+            "startEngine",
+            [{ kind: "local", local, node, type }],
+            canvas.checker.getVoidType(),
+        ),
+    });
+    return local;
+}
+
+/**
+ * The options an IR compile resolves: its entry's (`entryOptions`), its
+ * host page, and whether the program reads its location at run time
+ * (`runtimeLocationSearch`: it navigates, `withRuntimeLocation`).
+ */
+export type IrEntryOptions = EntryOptions &
+    Pick<ResolvedCompileOptions, "hostPage" | "runtimeLocationSearch">;
+
+/** A value generation knows: a constant, or an array or object literal of known values. */
+export type GenerationValue =
+    | number
+    | string
+    | boolean
+    | bigint
+    | null
+    | undefined
+    | readonly GenerationValue[]
+    | { readonly [key: string]: GenerationValue };
+
+/** What `generationValue` answers for a value only the run time knows. */
+export const UNKNOWN_AT_GENERATION = Symbol("unknown at generation");
+
+/**
+ * The initializers of the locals an engine program never reassigns after
+ * their declaration (`const MODEL_URL = "..."`): a read of one holding a
+ * primitive has its initializer's value at generation.
+ */
+const localInitializers = new WeakMap<IrLocal, IrExpression>();
+/** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
+export function localInitializer(local: IrLocal): IrExpression | undefined {
+    return localInitializers.get(local);
+}
+/**
+ * The locals never reassigned whose every read leaves their value as it is:
+ * an element read's object, a `length` read's, an engine operation's
+ * argument. What run order bound to one (an array literal's elements) is
+ * what each read sees; any other read (a method call, an element store, a
+ * call of a program function, an alias) may change it.
+ */
+const unchangedLocals = new WeakSet<IrLocal>();
+/** Whether every read of a local leaves its value as it is (`unchangedLocals`). */
+export function unchangedLocal(local: IrLocal): boolean {
+    return unchangedLocals.has(local);
+}
+/**
+ * Per program, the property names no store, `delete` or `Object.assign`
+ * writes (`unwritten`), a store through an engine object aside (its
+ * engine's, no object literal's): what run order bound to such a field of an object
+ * literal is what each read of it sees; and those of them every read of
+ * which also leaves the value as it is (`unchanged`, `unchangedLocals`'
+ * reads), which an array literal held there needs.
+ */
+const programFields = new WeakMap<
+    IrProgram,
+    {
+        /** Undefined where an `Object.assign` may write any name. */
+        readonly written: ReadonlySet<string> | undefined;
+        /** The names a read of which may change the value. */
+        readonly changing: ReadonlySet<string>;
+    }
+>();
+/**
+ * Whether a store's object is an engine object by its own type, no view
+ * of another value (`x as unknown as Mesh`): its field is the engine's,
+ * which no object literal holds.
+ */
+function engineObjectStore(object: IrExpression): boolean {
+    return (
+        object.kind !== "view" && engineHandleKind(object.type) !== undefined
+    );
+}
+/** Whether nothing writes a property named `name` (`programFields`). */
+export function unwrittenField(program: IrProgram, name: string): boolean {
+    const written = programFields.get(program)?.written;
+    return written !== undefined && !written.has(name);
+}
+/** Each class's fields its constructor alone writes (`constructorField`). */
+const constructorFields = new WeakMap<
+    IrProgram,
+    ReadonlyMap<IrClass, ReadonlySet<string>>
+>();
+/**
+ * Whether the program writes a property named `name` only where `owner`'s
+ * constructor stores it on its instance, a statement of its body itself
+ * (`this.name = value`): what each read of the field on an instance sees
+ * once the constructor has run.
+ */
+export function constructorField(
+    program: IrProgram,
+    owner: IrClass,
+    name: string,
+): boolean {
+    let fields = constructorFields.get(program);
+    if (!fields) {
+        const own = new Map<IrClass, Set<string>>();
+        const stores = new Set<IrExpression>();
+        for (const fn of program.functions) {
+            const cls = fn.owner;
+            if (!cls || cls.construct !== fn) continue;
+            for (const statement of fn.body.statements) {
+                const store =
+                    statement.kind === "expression"
+                        ? statement.value
+                        : undefined;
+                if (
+                    store?.kind === "assign" &&
+                    store.operator === undefined &&
+                    store.target.kind === "property" &&
+                    store.target.object.kind === "this"
+                ) {
+                    stores.add(store);
+                    own.set(
+                        cls,
+                        (own.get(cls) ?? new Set()).add(store.target.name),
+                    );
+                }
+            }
+        }
+        // A name written anywhere else, on any object but an engine object
+        // (which no program instance is), is no constructor's.
+        const elsewhere = new Set<string>();
+        let assignsAny = false;
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "delete" ||
+                        expression.kind === "update") &&
+                    expression.target.kind === "property" &&
+                    !stores.has(expression) &&
+                    engineHandleKind(expression.target.object.type) ===
+                        undefined
+                )
+                    elsewhere.add(expression.target.name);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Object.assign"
+                )
+                    assignsAny = true;
+            });
+        fields = new Map(
+            [...own].map(([cls, names]) => [
+                cls,
+                new Set(
+                    assignsAny
+                        ? []
+                        : [...names].filter((each) => !elsewhere.has(each)),
+                ),
+            ]),
+        );
+        constructorFields.set(program, fields);
+    }
+    return fields.get(owner)?.has(name) === true;
+}
+/** Whether nothing writes a property named `name` and every read of one leaves it as it is (`programFields`). */
+export function unchangedField(program: IrProgram, name: string): boolean {
+    return (
+        unwrittenField(program, name) &&
+        programFields.get(program)?.changing.has(name) === false
+    );
+}
+const loopIterables = new WeakMap<IrLocal, IrExpression>();
+/**
+ * The list each local taking its elements in turn iterates: a `for...of`
+ * local's, a `forEach` or `map` callback's element (`unchangedElements`).
+ */
+const iteratedLists = new WeakMap<IrLocal, IrExpression>();
+/** What a `for...of` local the program never reassigns takes each value of (`loopIterables`). */
+export function loopIterable(local: IrLocal): IrExpression | undefined {
+    return loopIterables.get(local);
+}
+/** The pin's `wgsl` tag, through the package entry or its own module (`pinnedApiName`). */
+const PINNED_WGSL_TAG = `${PINNED_PACKAGE}#wgsl`;
+
+/**
+ * The arguments each call site passes a parameter of a function the program
+ * only calls directly, where every call reads that argument through the
+ * parameter (`passedArgument`): a read of the parameter has their value at generation when they
+ * all have the same primitive one.
+ */
+const parameterArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
+
+/** The locals `generationValue` is reading through, so a cycle is unknown. */
+const readingLocals = new Set<IrLocal>();
+/**
+ * The locals the engine reach's walk of one path holds: a loop's counter
+ * at its iteration's value, a followed function's parameter at the
+ * primitive its argument has on that path, or at the literal its argument
+ * is, which `literalOf` reads where no read changes it.
+ */
+type PathValue =
+    { readonly value: GenerationValue } | { readonly literal: IrExpression };
+const pathValues = new Map<IrLocal, PathValue>();
+
+/**
+ * What the walk of the current path holds a local at (`pathValues`), or a
+ * local never reassigned declared as an alias of one, which holds the same.
+ */
+function pathHeld(local: IrLocal): PathValue | undefined {
+    const held = pathValues.get(local);
+    if (held || local.reassigned) return held;
+    const initializer = localInitializers.get(local);
+    const alias = initializer && unview(initializer);
+    return alias?.kind === "local" ? pathHeld(alias.local) : undefined;
+}
+
+/** The literal the walk of the current path holds a parameter at (`pathValues`). */
+function literalBound(local: IrLocal): IrExpression | undefined {
+    const held = pathValues.get(local);
+    return held && "literal" in held ? held.literal : undefined;
+}
+
+/** Whether the walk of the current path holds `local` at a value or a literal (`withPathValues`). */
+export function holdsPathValue(local: IrLocal): boolean {
+    return pathValues.has(local);
+}
+
+/**
+ * Runs `run` with no local at a path's value: what the engine reach does
+ * once for every path (out of run order) knows none of them.
+ */
+export function withoutPathValues<T>(run: () => T): T {
+    const saved = [...pathValues];
+    pathValues.clear();
+    try {
+        return run();
+    } finally {
+        for (const [local, value] of saved) pathValues.set(local, value);
+    }
+}
+
+/**
+ * Runs `run` with generation reading each local of `bound` at its value,
+ * and each of `literals` at the literal its argument is (`pathValues`).
+ */
+export function withPathValues<T>(
+    bound: ReadonlyMap<IrLocal, GenerationValue>,
+    run: () => T,
+    literals: ReadonlyMap<IrLocal, IrExpression> = new Map(),
+): T {
+    const held = [
+        ...[...bound].map(([local, value]) => [local, { value }] as const),
+        ...[...literals].map(
+            ([local, literal]) => [local, { literal }] as const,
+        ),
+    ];
+    const outer = held.map(
+        ([local]) => [local, pathValues.get(local)] as const,
+    );
+    for (const [local, value] of held) pathValues.set(local, value);
+    try {
+        return run();
+    } finally {
+        for (const [local, value] of outer)
+            if (value) pathValues.set(local, value);
+            else pathValues.delete(local);
+    }
+}
+/**
+ * The locals never reassigned that hold an array or object literal no read
+ * changes (`literalOf`): every read reads a property of the local or of
+ * one of its elements, is an engine operation's argument (which leaves it
+ * as it is, `unchangedLocals`), or hands the local or an element to a
+ * local of the same kind (a parameter it is passed to, a local an element
+ * initializes).
+ * No store, method call, spread or alias reaches the literal, so a
+ * primitive field of it, or of an element literal of it, keeps its value.
+ */
+let readOnlyLiterals = new WeakSet<IrLocal>();
+/**
+ * The read-only literals (`readOnlyLiterals`) only engine operations read,
+ * as operands: no read hands a nested object of them out, so generation
+ * knows the whole literal, nested records included.
+ */
+let wholeLiterals = new WeakSet<IrLocal>();
+/**
+ * The locals whose literal the program changes in place: a store, update
+ * or delete through it, or a call of an array method that changes its
+ * receiver (`mutatingArrayMethods`).
+ */
+let changedLiterals = new WeakSet<IrLocal>();
+
+/** Whether no read changes the array or object a local holds (`readOnlyLiterals`). */
+export function isReadOnlyLiteral(local: IrLocal): boolean {
+    return readOnlyLiterals.has(local);
+}
+
+/**
+ * A local's value from the expression it holds from its start (its
+ * initializer, or the literal a followed call passes it): a primitive's,
+ * a decoded document's (which no run reads, so none changes), or, for an
+ * object or an array the program may mutate after, a literal of
+ * primitives no read changes (`readOnlyLiterals`, `wholeLiterals`).
+ */
+function readOnlyValue(
+    local: IrLocal,
+    source: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (readingLocals.has(local)) return UNKNOWN_AT_GENERATION;
+    readingLocals.add(local);
+    try {
+        const value = generationValue(source);
+        return typeof value !== "object" ||
+            value === null ||
+            wholeLiterals.has(local) ||
+            documentObjects.has(value) ||
+            (readOnlyLiterals.has(local) &&
+                Object.values(value).every(
+                    (field) => typeof field !== "object" || field === null,
+                ))
+            ? value
+            : UNKNOWN_AT_GENERATION;
+    } finally {
+        readingLocals.delete(local);
+    }
+}
+
+/**
+ * The array or object literal an expression is at generation, where no
+ * read changes it (`readOnlyLiterals`): the literal itself, a read-only
+ * local's (its initializer, or the argument its parameter is passed), or
+ * the element literal at an index generation knows of one of those.
+ */
+export function literalOf(
+    expression: IrExpression,
+): (IrExpression & { kind: "array" | "object" }) | undefined {
+    const read = unview(expression);
+    if (read.kind === "array" || read.kind === "object") return read;
+    if (read.kind === "local") {
+        if (!readOnlyLiterals.has(read.local) || readingLocals.has(read.local))
+            return undefined;
+        const source =
+            literalBound(read.local) ?? recordInitializer(read.local);
+        if (!source) return undefined;
+        readingLocals.add(read.local);
+        try {
+            return literalOf(source);
+        } finally {
+            readingLocals.delete(read.local);
+        }
+    }
+    if (read.kind !== "element") return undefined;
+    // Only an element written as a literal: a local held there aliases it.
+    const element = literalElement(read);
+    const value = element && unview(element);
+    return value?.kind === "array" || value?.kind === "object"
+        ? value
+        : undefined;
+}
+
+/**
+ * `list.forEach(callback)` or `list.map(callback)`, a static iteration's
+ * call (`staticIterationCall`) whose callback is a function literal
+ * declaring its element, and at most its index, neither reassigned: the
+ * list and the local taking each element. Undefined for another expression.
+ */
+function iterationElementTaker(
+    expression: IrExpression,
+    method: "forEach" | "map",
+): { readonly receiver: IrExpression; readonly element: IrLocal } | undefined {
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "intrinsic" ||
+        expression.callee.name !== `Array.prototype.${method}` ||
+        expression.callee.optional ||
+        !expression.callee.receiver ||
+        !ts.isCallExpression(expression.node)
+    )
+        return undefined;
+    const iteration = staticIterationCall(expression.node, method);
+    const [argument] = expression.arguments;
+    const callback = argument && unview(argument.value);
+    if (
+        !iteration ||
+        "refusal" in iteration ||
+        callback?.kind !== "closure" ||
+        callback.function.declaration !== iteration.local
+    )
+        return undefined;
+    const parameters = callback.function.parameters;
+    const [element] = parameters;
+    return element &&
+        parameters.length <= 2 &&
+        parameters.every(
+            (parameter) =>
+                !parameter.rest &&
+                !parameter.initializer &&
+                !parameter.local.reassigned,
+        )
+        ? { receiver: expression.callee.receiver, element: element.local }
+        : undefined;
+}
+
+/** The elements of the read-only array literal an expression is (`literalOf`), where it spreads none. */
+function literalElements(
+    expression: IrExpression,
+): readonly IrExpression[] | undefined {
+    const array = literalOf(expression);
+    return array?.kind === "array" &&
+        !array.elements.some((element) => element.spread)
+        ? array.elements.map((element) => element.value)
+        : undefined;
+}
+
+/** The element expression an element read of a read-only array literal (`literalOf`) reads, at an index generation knows. */
+function literalElement(
+    read: IrExpression & { kind: "element" },
+): IrExpression | undefined {
+    const array = literalOf(read.object);
+    const index = generationValue(read.index);
+    if (
+        array?.kind !== "array" ||
+        typeof index !== "number" ||
+        !Number.isInteger(index) ||
+        index < 0 ||
+        array.elements.slice(0, index + 1).some((element) => element.spread)
+    )
+        return undefined;
+    return array.elements[index]?.value;
+}
+
+/** The list a local takes each element of in turn (`iteratedLists`): a `for...of` local's, a `forEach` or `map` callback's element. */
+export function iteratedList(local: IrLocal): IrExpression | undefined {
+    return iteratedLists.get(local);
+}
+
+/**
+ * Whether a local holds an array literal whose elements an element read
+ * cannot change: primitives generation knows, or object literals of them
+ * none of whose fields a store of the program names (`written`, every
+ * field name the program stores; undefined where one may store any). Its
+ * initializer, what every call site passes a parameter
+ * (`parameterArguments`), or each element of the array literal a local
+ * iterating one takes (`iteratedLists`).
+ */
+function unchangedElements(
+    local: IrLocal,
+    written: ReadonlySet<string> | undefined,
+    seen = new Set<IrLocal>(),
+): boolean {
+    const passed = parameterArguments.get(local);
+    const iterated = iteratedLists.get(local);
+    const list = iterated && unview(iterated);
+    const literal =
+        list?.kind === "local" ? recordInitializer(list.local) : list;
+    const listed = literal && unview(literal);
+    const sources = iterated
+        ? listed?.kind === "array" &&
+          !listed.elements.some((element) => element.spread)
+            ? listed.elements.map((element) => element.value)
+            : [undefined]
+        : passed && passed.length > 0
+          ? passed
+          : [recordInitializer(local)];
+    seen.add(local);
+    const primitive = (value: IrExpression): boolean => {
+        const known = generationValue(value);
+        return (
+            known !== UNKNOWN_AT_GENERATION &&
+            (typeof known !== "object" || known === null)
+        );
+    };
+    return sources.every((source) => {
+        const array = source && unview(source);
+        if (array?.kind === "local")
+            return (
+                !seen.has(array.local) &&
+                unchangedElements(array.local, written, new Set(seen))
+            );
+        return (
+            array?.kind === "array" &&
+            array.elements.every((element) => {
+                if (element.spread) return false;
+                const record = unview(element.value);
+                return record.kind === "object"
+                    ? written !== undefined &&
+                          record.layout.fields.every(
+                              (field, index) =>
+                                  !written.has(field.name) &&
+                                  record.fields[index] !== undefined &&
+                                  primitive(record.fields[index]),
+                          )
+                    : primitive(element.value) ||
+                          isFunctionType(element.value.type);
+            })
+        );
+    });
+}
+
+/**
+ * Whether a type is a function's alone (a callback's): its value, held
+ * whole, aliases no literal's data.
+ */
+function isFunctionType(type: ts.Type): boolean {
+    return (
+        type.getCallSignatures().length > 0 && type.getProperties().length === 0
+    );
+}
+
+/**
+ * A primitive a read-only literal holds (`literalOf`): an array's
+ * `length`, an object's field, undefined for a field it lacks that no
+ * object has (`Object.prototype`'s); unknown for a field that holds an
+ * object, which the literal does not keep from change.
+ */
+function literalProperty(
+    literal: IrExpression & { kind: "array" | "object" },
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (literal.kind === "array")
+        return name === "length" &&
+            literal.elements.every((element) => !element.spread)
+            ? literal.elements.length
+            : UNKNOWN_AT_GENERATION;
+    const index = literal.layout.fields.findIndex(
+        (field) => field.name === name,
+    );
+    if (index < 0)
+        return name in Object.prototype ? UNKNOWN_AT_GENERATION : undefined;
+    const field = literal.fields[index];
+    const value = field ? generationValue(field) : UNKNOWN_AT_GENERATION;
+    return typeof value === "object" && value !== null
+        ? UNKNOWN_AT_GENERATION
+        : value;
+}
+
+/**
+ * The expression a read of a read-only literal (`literalOf`) reads: an
+ * object literal's field, or an array literal's element at an index
+ * generation knows (`literalElement`). Undefined for another read.
+ */
+export function literalRead(
+    expression: IrExpression,
+): IrExpression | undefined {
+    const read = unview(expression);
+    if (read.kind === "element") return literalElement(read);
+    if (read.kind !== "property") return undefined;
+    const literal = literalOf(read.object);
+    if (literal?.kind !== "object") return undefined;
+    const index = literal.layout.fields.findIndex(
+        (field) => field.name === read.name,
+    );
+    return index < 0 ? undefined : literal.fields[index];
+}
+
+/**
+ * The functions a local never reassigned is declared with, every read of
+ * the local a call of it (`const plane = (...) => ...; plane(a);`): their
+ * calls are all direct, as a declared function's. Each with its calls.
+ */
+export function localCalledFunctions(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const reads = new Map<IrLocal, number>();
+    const calls = new Map<IrLocal, IrExpression[]>();
+    const declared = new Map<IrLocal, IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local")
+                    reads.set(
+                        expression.local,
+                        (reads.get(expression.local) ?? 0) + 1,
+                    );
+                const callee =
+                    expression.kind === "call" &&
+                    expression.callee.kind === "value"
+                        ? unview(expression.callee.value)
+                        : undefined;
+                if (callee?.kind === "local")
+                    calls.set(callee.local, [
+                        ...(calls.get(callee.local) ?? []),
+                        expression,
+                    ]);
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    initializer?.kind === "closure"
+                )
+                    declared.set(statement.local, initializer.function);
+            },
+        );
+    const called = new Map<IrFunction, IrExpression[]>();
+    for (const [local, fn] of declared) {
+        const sites = calls.get(local) ?? [];
+        if (reads.get(local) === sites.length) called.set(fn, sites);
+    }
+    return called;
+}
+
+/**
+ * The call sites of each function the program only calls directly, never
+ * taking it as a value. A static method's definition, the class's static
+ * local declared with it where the class is declared, takes no value where
+ * nothing reads that local or writes it, and no member access names it (a
+ * method call or a read of that name, any keyed call): `C.m()` calls the
+ * function itself.
+ */
+export function directCalls(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const closures: (IrExpression & { kind: "closure" })[] = [];
+    const statics = new Set(
+        program.classes.flatMap((each) => [...each.statics.values()]),
+    );
+    const definitions = new Map<IrExpression, IrLocal>();
+    const readStatics = new Set<IrLocal>();
+    // The member names any access may reach at run time; a keyed call any.
+    const named = new Set<string>();
+    let keyed = false;
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "property") named.add(expression.name);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "method"
+                )
+                    named.add(expression.callee.name);
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "keyed-method"
+                )
+                    keyed = true;
+                if (expression.kind === "closure") closures.push(expression);
+                else if (
+                    expression.kind === "local" &&
+                    statics.has(expression.local)
+                )
+                    readStatics.add(expression.local);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                ) {
+                    const list = calls.get(expression.callee.function) ?? [];
+                    list.push(expression);
+                    calls.set(expression.callee.function, list);
+                }
+            },
+            (statement) => {
+                const initializer =
+                    statement.kind === "declare"
+                        ? statement.initializer
+                        : undefined;
+                if (
+                    statement.kind === "declare" &&
+                    initializer?.kind === "closure" &&
+                    statics.has(statement.local) &&
+                    !statement.local.reassigned
+                )
+                    definitions.set(initializer, statement.local);
+            },
+        );
+    const staticNames = new Map(
+        program.classes.flatMap((each) =>
+            [...each.statics].map(([name, local]) => [local, name] as const),
+        ),
+    );
+    for (const closure of closures) {
+        const local = definitions.get(closure);
+        if (
+            !local ||
+            keyed ||
+            readStatics.has(local) ||
+            named.has(staticNames.get(local) ?? "")
+        )
+            calls.delete(closure.function);
+    }
+    return calls;
+}
+
+function recordParameterArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    // A function a local holds, called only through it, as a declared one.
+    for (const [fn, list] of [
+        ...directCalls(program),
+        ...localCalledFunctions(program),
+    ]) {
+        const declaration = fn.declaration;
+        if (!isEffectFunction(declaration)) continue;
+        fn.parameters.forEach((parameter, index) => {
+            const source = declaration.parameters[index];
+            if (
+                !source ||
+                parameter.rest ||
+                parameter.initializer ||
+                parameter.local.reassigned
+            )
+                return;
+            const passed = list.map((call) =>
+                call.kind === "call" &&
+                ts.isCallExpression(call.node) &&
+                call.arguments
+                    .slice(0, index + 1)
+                    .every((each) => !each.spread) &&
+                passedArgument(checker, call.node, declaration, source)
+                    ? call.arguments[index]?.value
+                    : undefined,
+            );
+            if (passed.every((argument) => argument !== undefined))
+                parameterArguments.set(parameter.local, passed);
+            // Object literals each call passes a parameter its function
+            // never writes through (`passedRecordArguments`).
+            const records = list.map((call) =>
+                call.kind === "call" &&
+                call.arguments.slice(0, index + 1).every((each) => !each.spread)
+                    ? call.arguments[index]?.value
+                    : undefined,
+            );
+            if (
+                !parameter.local.captured &&
+                !writesThrough(fn, parameter.local) &&
+                records.every((record) => record && objectFields(record))
+            )
+                passedRecords.set(parameter.local, records as IrExpression[]);
+        });
+    }
+    recordEngineHandedArguments(program);
+}
+
+/**
+ * The object literals every call site passes a parameter nothing
+ * reassigns, no closure captures and its function writes no property
+ * through: what reading one of its fields reads (`parameterFieldFunction`).
+ */
+const passedRecords = new WeakMap<IrLocal, readonly IrExpression[]>();
+
+/** Whether `fn` stores to or deletes a property or element of what `local` holds. */
+function writesThrough(fn: IrFunction, local: IrLocal): boolean {
+    let writes = false;
+    walkFunction(fn, (expression) => {
+        const target =
+            expression.kind === "assign" ||
+            expression.kind === "update" ||
+            expression.kind === "delete"
+                ? expression.target
+                : undefined;
+        const object =
+            target?.kind === "property" || target?.kind === "element"
+                ? unview(target.object)
+                : undefined;
+        if (object?.kind === "local" && object.local === local) writes = true;
+    });
+    return writes;
+}
+
+/**
+ * The arguments every call passes a parameter its function only hands to
+ * engine operations (`handedToEngineOnly`), where the program calls the
+ * function directly, through the locals and parameters holding it
+ * (`heldClosureCalls`), or as an object literal's method
+ * (`objectMethodCalls`): the operation reads what the call passes, which
+ * `possibleExpressions` follows (a compute wrapper's options).
+ */
+const engineHandedArguments = new WeakMap<IrLocal, readonly IrExpression[]>();
+
+function recordEngineHandedArguments(program: IrProgram): void {
+    const direct = directCalls(program);
+    for (const [fn, list] of [
+        ...direct,
+        ...heldClosureCalls(program, direct),
+        ...objectMethodCalls(program),
+    ])
+        fn.parameters.forEach((parameter, index) => {
+            const passed =
+                !parameter.rest &&
+                !parameter.initializer &&
+                !parameter.local.reassigned &&
+                handedToEngineOnly(fn, parameter.local)
+                    ? list.map((call) =>
+                          call.kind === "call" &&
+                          call.arguments
+                              .slice(0, index + 1)
+                              .every((each) => !each.spread)
+                              ? call.arguments[index]?.value
+                              : undefined,
+                      )
+                    : [undefined];
+            if (passed.every((argument) => argument !== undefined))
+                engineHandedArguments.set(parameter.local, passed);
+            else engineHandedArguments.delete(parameter.local);
+        });
+}
+
+/**
+ * Whether every read of `local` in its function (closures within it
+ * included) is an argument of a pinned engine operation's call: the
+ * function reads, writes and hands on nothing of it.
+ */
+function handedToEngineOnly(fn: IrFunction, local: IrLocal): boolean {
+    let reads = 0;
+    let handed = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind === "local" && expression.local === local) reads++;
+        if (
+            expression.kind === "call" &&
+            expression.callee.kind === "intrinsic" &&
+            expression.callee.name.startsWith(`${PINNED_PACKAGE}#`)
+        )
+            for (const argument of expression.arguments) {
+                const value = unview(argument.value);
+                if (
+                    !argument.spread &&
+                    value.kind === "local" &&
+                    value.local === local
+                )
+                    handed++;
+            }
+    });
+    return reads > 0 && reads === handed;
+}
+
+/**
+ * The calls of each method of an object literal the program provably
+ * never lets escape (`owner.shader(options)`): the literal held by a local
+ * it initializes, or the one return of a function only called directly,
+ * each call initializing a local (`objectHolders`), and the parameters it
+ * is handed to (`heldValueUses`); every read of those a call of one of its
+ * methods, a read of another of its fields, or handed to such a parameter,
+ * and no method reading `this`. Any other use -- another argument, a
+ * spread, a store, a return, `Object.values`, a computed key, `for...in`
+ * -- may call a method where the program does not show, and leaves it out.
+ */
+function objectMethodCalls(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const direct = directCalls(program);
+    const initialized = new Map<IrExpression, IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    initialized.set(
+                        unview(statement.initializer),
+                        statement.local,
+                    );
+            },
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (object) => {
+            if (object.kind !== "object") return;
+            const methods = new Map<string, IrFunction>();
+            object.layout.fields.forEach((field, index) => {
+                const value = unview(object.fields[index]!);
+                if (
+                    value.kind === "closure" &&
+                    ts.isMethodDeclaration(value.function.declaration)
+                )
+                    methods.set(field.name, value.function);
+            });
+            const holders =
+                methods.size > 0
+                    ? objectHolders(fn, object, direct, initialized)
+                    : undefined;
+            const found =
+                holders && !readsThis([...methods.values()])
+                    ? holderMethodCalls(program, holders, methods, direct)
+                    : undefined;
+            for (const [method, list] of found ?? []) calls.set(method, list);
+        });
+    return calls;
+}
+
+/**
+ * The locals that alone hold an object literal: the one it initializes,
+ * or, for the one value `fn` returns (`fn` neither async nor a
+ * generator), the one each of its calls initializes, every call direct.
+ */
+function objectHolders(
+    fn: IrFunction,
+    object: IrExpression,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+    initialized: ReadonlyMap<IrExpression, IrLocal>,
+): ReadonlySet<IrLocal> | undefined {
+    const own = initialized.get(object);
+    if (own) return new Set([own]);
+    const returns: IrExpression[] = [];
+    let others = 0;
+    walkFunction(
+        fn,
+        () => undefined,
+        (statement) => {
+            if (statement.kind !== "return") return;
+            if (statement.value && unview(statement.value) === object)
+                returns.push(object);
+            else others++;
+        },
+    );
+    const sites = direct.get(fn);
+    if (
+        returns.length !== 1 ||
+        others > 0 ||
+        fn.async ||
+        fn.generator ||
+        !sites ||
+        sites.length === 0
+    )
+        return undefined;
+    const holders = new Set<IrLocal>();
+    for (const site of sites) {
+        const local = initialized.get(site);
+        if (!local) return undefined;
+        holders.add(local);
+    }
+    return holders;
+}
+
+/** Whether a method reads `this`, through which its object may escape. */
+function readsThis(methods: readonly IrFunction[]): boolean {
+    let reads = false;
+    for (const method of methods)
+        walkFunction(method, (expression) => {
+            if (expression.kind === "this") reads = true;
+        });
+    return reads;
+}
+
+/**
+ * The calls of an object's methods through the locals holding it
+ * (`heldValueUses`): each read a call's receiver or a read of a field no
+ * method holds; undefined where a read is any other use.
+ */
+function holderMethodCalls(
+    program: IrProgram,
+    roots: ReadonlySet<IrLocal>,
+    methods: ReadonlyMap<string, IrFunction>,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+): Map<IrFunction, IrExpression[]> | undefined {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    const complete = heldValueUses(
+        program,
+        roots,
+        direct,
+        (expression, held) => {
+            if (
+                expression.kind === "call" &&
+                expression.callee.kind === "method" &&
+                held(expression.callee.receiver)
+            ) {
+                const method = methods.get(expression.callee.name);
+                if (method)
+                    calls.set(method, [
+                        ...(calls.get(method) ?? []),
+                        expression,
+                    ]);
+                return method !== undefined;
+            }
+            return (
+                expression.kind === "property" &&
+                held(expression.object) &&
+                !methods.has(expression.name)
+            );
+        },
+    );
+    return complete ? calls : undefined;
+}
+
+/**
+ * The calls of each closure a local it initializes alone holds (`const
+ * create = async (options) => ...`), through that local and the
+ * parameters it is passed to (`heldValueUses`), where every read calls it
+ * or hands it on so; a closure a read takes otherwise is left out.
+ */
+function heldClosureCalls(
+    program: IrProgram,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+): Map<IrFunction, IrExpression[]> {
+    const calls = new Map<IrFunction, IrExpression[]>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                const closure =
+                    statement.kind === "declare" && statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                if (
+                    statement.kind !== "declare" ||
+                    closure?.kind !== "closure" ||
+                    statement.local.reassigned
+                )
+                    return;
+                const sites: IrExpression[] = [];
+                const complete = heldValueUses(
+                    program,
+                    new Set([statement.local]),
+                    direct,
+                    (expression, held) => {
+                        const called =
+                            expression.kind === "call" &&
+                            expression.callee.kind === "value" &&
+                            held(expression.callee.value);
+                        if (called) sites.push(expression);
+                        return called;
+                    },
+                );
+                if (complete && sites.length > 0)
+                    calls.set(closure.function, sites);
+            },
+        );
+    return calls;
+}
+
+/**
+ * Whether a value the `roots` alone hold stays within uses the program
+ * shows: closed over parameters -- a parameter of a function the program
+ * only calls directly holds it where every call passes a holder there --,
+ * every read of a holder either handed to such a parameter or a use `own`
+ * accepts (`held` telling whether an expression reads a holder).
+ */
+function heldValueUses(
+    program: IrProgram,
+    roots: ReadonlySet<IrLocal>,
+    direct: ReadonlyMap<IrFunction, readonly IrExpression[]>,
+    own: (
+        expression: IrExpression,
+        held: (value: IrExpression) => boolean,
+    ) => boolean,
+): boolean {
+    const holders = new Set(roots);
+    const held = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "local" && holders.has(read.local);
+    };
+    // A parameter every call passes a holder holds the value too.
+    for (let grown = true; grown;) {
+        grown = false;
+        for (const [fn, sites] of direct)
+            fn.parameters.forEach((parameter, index) => {
+                if (
+                    holders.has(parameter.local) ||
+                    parameter.rest ||
+                    parameter.initializer ||
+                    parameter.local.reassigned ||
+                    sites.length === 0 ||
+                    !sites.every((site) => {
+                        const argument =
+                            site.kind === "call"
+                                ? site.arguments[index]
+                                : undefined;
+                        return (
+                            site.kind === "call" &&
+                            site.arguments
+                                .slice(0, index + 1)
+                                .every((each) => !each.spread) &&
+                            argument !== undefined &&
+                            held(argument.value)
+                        );
+                    })
+                )
+                    return;
+                holders.add(parameter.local);
+                grown = true;
+            });
+    }
+    let reads = 0;
+    let allowed = 0;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && holders.has(expression.local))
+                reads++;
+            if (own(expression, held)) allowed++;
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function" &&
+                direct.has(expression.callee.function)
+            ) {
+                const parameters = expression.callee.function.parameters;
+                expression.arguments.forEach((argument, index) => {
+                    const parameter = parameters[index];
+                    if (
+                        !argument.spread &&
+                        held(argument.value) &&
+                        parameter !== undefined &&
+                        holders.has(parameter.local)
+                    )
+                        allowed++;
+                });
+            }
+        });
+    return reads === allowed;
+}
+
+/** Each local's stored `type`s (`input.type = "file"`), as generation knows them (`recordLocalInitializers`). */
+let storedTypes = new Map<
+    IrLocal,
+    (GenerationValue | typeof UNKNOWN_AT_GENERATION)[]
+>();
+/** The `type`s the program stores on a local's element. */
+export function storedInputTypes(
+    local: IrLocal,
+): readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[] {
+    return storedTypes.get(local) ?? [];
+}
+
+function recordLocalInitializers(program: IrProgram): void {
+    const reads = new Map<IrLocal, number>();
+    storedTypes = new Map();
+    storedMembers = new Map();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const target =
+                expression.kind === "assign" ||
+                expression.kind === "update" ||
+                expression.kind === "delete"
+                    ? expression.target
+                    : undefined;
+            if (target?.kind === "property") {
+                const owner = fieldOwner(target.object.type);
+                let members = storedMembers.get(owner);
+                if (!members) storedMembers.set(owner, (members = new Set()));
+                members.add(target.name);
+            }
+            const owner =
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                expression.target.name === "type"
+                    ? unview(expression.target.object)
+                    : undefined;
+            if (owner?.kind === "local" && expression.kind === "assign") {
+                let types = storedTypes.get(owner.local);
+                if (!types) storedTypes.set(owner.local, (types = []));
+                types.push(
+                    expression.operator === undefined
+                        ? generationValue(expression.value)
+                        : UNKNOWN_AT_GENERATION,
+                );
+            }
+        });
+
+    const unchangingReads = new Map<IrLocal, number>();
+    // `readOnlyLiterals`: each local's reads that read a literal of it
+    // (a property of it or of its element), and the locals that take it
+    // or its element, read so in turn.
+    const literalReads = new Map<IrLocal, number>();
+    const literalTakers = new Map<IrLocal, IrLocal[]>();
+    // The element reads a property read or a taker counts, and the other
+    // element reads of each local.
+    const readElements = new Set<IrExpression>();
+    const elementReads = new Map<IrLocal, number>();
+    // The reads that are an engine operation's operand (`wholeLiterals`).
+    const operandReads = new Map<IrLocal, number>();
+    // A store, an update or a delete through a property or an element of
+    // a local, at any depth, changes its literal.
+    const stored = new Set<IrLocal>();
+    const storeThrough = (target: IrPlace): void => {
+        let object =
+            target.kind === "property" || target.kind === "element"
+                ? unview(target.object)
+                : undefined;
+        while (object?.kind === "property" || object?.kind === "element")
+            object = unview(object.object);
+        if (object?.kind === "local") stored.add(object.local);
+    };
+    const takenBy = (value: IrExpression, taker: IrLocal): void => {
+        const read = unview(value);
+        if (read.kind !== "local") return;
+        const takers = literalTakers.get(read.local) ?? [];
+        takers.push(taker);
+        literalTakers.set(read.local, takers);
+    };
+    const fieldReads = new Map<string, number>();
+    const unchangingFieldReads = new Map<string, number>();
+    const writtenFields = new Set<string>();
+    // `Object.assign` of a source other than an object literal may write
+    // any name: no field is unchanged then.
+    let assignsAny = false;
+    const assignedSources: IrLocal[] = [];
+    const count = <K>(counts: Map<K, number>, key: K) =>
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+    const calls: (IrExpression & { kind: "call" })[] = [];
+    // A local stored whole to an engine object's property, by that name.
+    const engineStores: { local: IrLocal; name: string }[] = [];
+    const unchanging = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") count(unchangingReads, read.local);
+        else if (read.kind === "property")
+            count(unchangingFieldReads, read.name);
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "local") count(reads, expression.local);
+                else if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "delete") &&
+                    expression.target.kind === "property" &&
+                    !engineObjectStore(expression.target.object)
+                )
+                    writtenFields.add(expression.target.name);
+                else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "intrinsic" &&
+                    expression.callee.name === "Object.assign"
+                )
+                    for (const source of expression.arguments.slice(1)) {
+                        const object = unview(source.value);
+                        if (!source.spread && object.kind === "local")
+                            assignedSources.push(object.local);
+                        if (source.spread || object.kind !== "object")
+                            assignsAny = true;
+                        else
+                            for (const field of object.layout.fields)
+                                writtenFields.add(field.name);
+                    }
+                // A spread reads each own property of the object it copies,
+                // as a property read does, leaving it as it is.
+                if (expression.kind === "object-members")
+                    for (const member of expression.members) {
+                        const source =
+                            member.kind === "spread"
+                                ? unview(member.value)
+                                : undefined;
+                        if (source?.kind === "local")
+                            count(literalReads, source.local);
+                    }
+                // `list.forEach((element, index) => ...)` and `list.map(...)`
+                // leave the list as it is, as a loop over it does; the
+                // callback's element takes each element.
+                const taker =
+                    iterationElementTaker(expression, "forEach") ??
+                    iterationElementTaker(expression, "map");
+                if (expression.kind === "property") {
+                    count(fieldReads, expression.name);
+                    const object = unview(expression.object);
+                    if (object.kind === "local")
+                        count(literalReads, object.local);
+                    else if (object.kind === "element") {
+                        const array = unview(object.object);
+                        if (array.kind === "local") {
+                            count(literalReads, array.local);
+                            readElements.add(object);
+                        }
+                    }
+                    if (expression.name === "length")
+                        unchanging(expression.object);
+                } else if (expression.kind === "element") {
+                    unchanging(expression.object);
+                    // An element read on its own: one of an unchanged array
+                    // literal aliases nothing (`unchangedElements`).
+                    const array = unview(expression.object);
+                    if (array.kind === "local" && !readElements.has(expression))
+                        count(elementReads, array.local);
+                } else if (engineCallName(expression) !== undefined) {
+                    for (const argument of expression.kind === "call"
+                        ? expression.arguments
+                        : [])
+                        if (!argument.spread) {
+                            unchanging(argument.value);
+                            // An operation's argument, or an element or a
+                            // field of an array or object literal it takes,
+                            // at any depth, which it reads.
+                            const operandLocals = (
+                                value: IrExpression,
+                            ): IrLocal[] => {
+                                const read = unview(value);
+                                return read.kind === "local"
+                                    ? [read.local]
+                                    : read.kind === "array"
+                                      ? read.elements.flatMap((element) =>
+                                            element.spread
+                                                ? []
+                                                : operandLocals(element.value),
+                                        )
+                                      : read.kind === "object"
+                                        ? read.fields.flatMap((field) =>
+                                              field ? operandLocals(field) : [],
+                                          )
+                                        : [];
+                            };
+                            for (const local of operandLocals(argument.value)) {
+                                count(literalReads, local);
+                                count(operandReads, local);
+                            }
+                        }
+                } else if (taker) {
+                    unchanging(taker.receiver);
+                    takenBy(taker.receiver, taker.element);
+                    iteratedLists.set(taker.element, taker.receiver);
+                } else if (expression.kind === "call") calls.push(expression);
+                else if (
+                    expression.kind === "assign" &&
+                    !expression.operator &&
+                    expression.target.kind === "property" &&
+                    engineHandleKind(unview(expression.target.object).type)
+                ) {
+                    const value = unview(expression.value);
+                    if (value.kind === "local")
+                        engineStores.push({
+                            local: value.local,
+                            name: expression.target.name,
+                        });
+                }
+                if (
+                    expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete"
+                )
+                    storeThrough(expression.target);
+                // `list.push(...)`: an array method changing its receiver.
+                const callee =
+                    expression.kind === "call" ? expression.callee : undefined;
+                const receiver =
+                    (callee?.kind === "method" ||
+                        callee?.kind === "intrinsic") &&
+                    callee.receiver &&
+                    mutatingArrayMethods.has(
+                        callee.name.slice(callee.name.lastIndexOf(".") + 1),
+                    )
+                        ? unview(callee.receiver)
+                        : undefined;
+                if (receiver?.kind === "local") stored.add(receiver.local);
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer) {
+                    const element = unview(statement.initializer);
+                    // A primitive element aliases nothing, nor does a
+                    // function's (the literal holds the function itself):
+                    // a read of the element on its own.
+                    if (
+                        element.kind === "element" &&
+                        !holdsOnly(statement.local.type, [
+                            "number",
+                            "string",
+                            "boolean",
+                        ]) &&
+                        !isFunctionType(statement.local.type)
+                    ) {
+                        takenBy(element.object, statement.local);
+                        readElements.add(element);
+                    } else if (element.kind === "local")
+                        // An alias (`const A = B`) holds the same literal.
+                        takenBy(element, statement.local);
+                }
+                if (
+                    statement.kind === "declare" &&
+                    statement.initializer &&
+                    !statement.local.reassigned
+                )
+                    localInitializers.set(
+                        statement.local,
+                        statement.initializer,
+                    );
+                else if (statement.kind === "for-of") {
+                    // Iterating a value leaves it as it is; its local takes
+                    // each element, as a declaration of one does: a
+                    // primitive or a function aliasing nothing.
+                    unchanging(statement.iterable);
+                    if (!statement.local.reassigned) {
+                        loopIterables.set(statement.local, statement.iterable);
+                        iteratedLists.set(statement.local, statement.iterable);
+                        if (
+                            !holdsOnly(statement.local.type, [
+                                "number",
+                                "string",
+                                "boolean",
+                            ]) &&
+                            !isFunctionType(statement.local.type)
+                        )
+                            takenBy(statement.iterable, statement.local);
+                        else {
+                            const list = unview(statement.iterable);
+                            if (list.kind === "local")
+                                count(literalReads, list.local);
+                        }
+                    }
+                }
+            },
+        );
+    // An argument a program function's parameter takes, before any spread:
+    // passing it leaves it as it is where every read of the parameter does,
+    // to a fixpoint over the calls; and the parameter takes its literal
+    // (`readOnlyLiterals`).
+    const unchangedRead = (local: IrLocal): boolean =>
+        !local.reassigned && reads.get(local) === unchangingReads.get(local);
+    const passes: (
+        { argument: IrExpression; parameter: IrLocal } | undefined
+    )[] = calls.flatMap((call) => {
+        const callee = programCallee(call);
+        const spread = call.arguments.findIndex((each) => each.spread);
+        return callee
+            ? call.arguments
+                  .slice(0, spread < 0 ? undefined : spread)
+                  .flatMap((argument, index) => {
+                      const parameter = callee.parameters[index];
+                      return parameter && !parameter.rest
+                          ? [
+                                {
+                                    argument: argument.value,
+                                    parameter: parameter.local,
+                                },
+                            ]
+                          : [];
+                  })
+            : [];
+    });
+    for (const pass of passes) if (pass) takenBy(pass.argument, pass.parameter);
+    for (let passed = true; passed;) {
+        passed = false;
+        for (const [index, pass] of passes.entries())
+            if (pass && unchangedRead(pass.parameter)) {
+                unchanging(pass.argument);
+                passes[index] = undefined;
+                passed = true;
+            }
+    }
+    programFields.set(program, {
+        written: assignsAny ? undefined : writtenFields,
+        changing: new Set(
+            [...fieldReads].flatMap(([name, total]) =>
+                unchangingFieldReads.get(name) === total ? [] : [name],
+            ),
+        ),
+    });
+    // An engine object takes a stored value as an operation's operand
+    // does, where the program never reads that property back, so no read
+    // hands the stored literal out or writes through it.
+    for (const { local, name } of engineStores)
+        if (!fieldReads.has(name)) {
+            count(literalReads, local);
+            count(operandReads, local);
+        }
+    // `Object.assign` copies its sources' fields, leaving them as they
+    // are: an object literal of primitives, of which the target aliases
+    // nothing, is read so.
+    for (const local of assignedSources) {
+        const initializer = localInitializers.get(local);
+        const literal = initializer && unview(initializer);
+        if (
+            literal?.kind === "object" &&
+            literal.fields.every(
+                (field) =>
+                    !field ||
+                    holdsOnly(field.type, ["number", "string", "boolean"]),
+            )
+        )
+            count(literalReads, local);
+    }
+    for (const local of unchangingReads.keys())
+        if (unchangedRead(local)) unchangedLocals.add(local);
+    // The greatest set of locals whose every read reads a literal of them
+    // or is taken by a local of the set.
+    const candidates = new Set(
+        [...reads.keys(), ...[...literalTakers.values()].flat()].filter(
+            (local) =>
+                !local.reassigned &&
+                !stored.has(local) &&
+                (reads.get(local) ?? 0) ===
+                    (literalReads.get(local) ?? 0) +
+                        (literalTakers.get(local)?.length ?? 0) +
+                        (elementReads.has(local) &&
+                        unchangedElements(
+                            local,
+                            assignsAny ? undefined : writtenFields,
+                        )
+                            ? elementReads.get(local)!
+                            : 0),
+        ),
+    );
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const local of candidates)
+            if (
+                literalTakers
+                    .get(local)
+                    ?.some((taker) => !candidates.has(taker))
+            ) {
+                candidates.delete(local);
+                changed = true;
+            }
+    }
+    readOnlyLiterals = new WeakSet(candidates);
+    changedLiterals = new WeakSet(stored);
+    wholeLiterals = new WeakSet(
+        [...candidates].filter(
+            (local) => (reads.get(local) ?? 0) === operandReads.get(local),
+        ),
+    );
+}
+
+/**
+ * The literal a record local holds from its start: its initializer, or the
+ * argument of a parameter's one call site (`parameterArguments`).
+ */
+function recordInitializer(local: IrLocal): IrExpression | undefined {
+    const passed = parameterArguments.get(local);
+    return (
+        localInitializers.get(local) ??
+        (passed?.length === 1 ? passed[0] : undefined)
+    );
+}
+
+/**
+ * The document a value is at generation when it is a literal the program
+ * reads as data (a node material's graph): its own value, or that of the
+ * object or array literal a local never reassigned was declared with,
+ * which generation folds; `UNKNOWN_AT_GENERATION` for anything computed.
+ */
+export function generationDocument(
+    expression: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const read = unview(expression);
+    // A literal the program changes in place is the run's (`changedLiterals`).
+    if (read.kind === "local" && changedLiterals.has(read.local))
+        return UNKNOWN_AT_GENERATION;
+    const initializer =
+        read.kind === "local" ? localInitializers.get(read.local) : undefined;
+    return generationValue(initializer ?? expression);
+}
+
+/**
+ * The value an expression has at generation: the partial evaluator's
+ * answer over constants, arithmetic and template literals of them, array and object literals of
+ * them, reads of primitive locals never reassigned (`localInitializers`)
+ * and primitives of literals no read changes (`readOnlyLiterals`);
+ * `UNKNOWN_AT_GENERATION` for anything else.
+ */
+export function generationValue(
+    expression: IrExpression,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    switch (expression.kind) {
+        case "constant":
+            return decodedDocuments.has(expression)
+                ? decodedDocuments.get(expression)
+                : expression.value;
+        case "view":
+            return generationValue(expression.value);
+        case "local": {
+            const onPath = pathValues.get(expression.local);
+            if (onPath && "value" in onPath)
+                return typeof onPath.value === "object" &&
+                    onPath.value !== null &&
+                    partialRecordValues.has(onPath.value)
+                    ? UNKNOWN_AT_GENERATION
+                    : onPath.value;
+            // The literal a followed call passes the parameter on this path.
+            if (onPath) return readOnlyValue(expression.local, onPath.literal);
+            if (parameterArguments.has(expression.local)) {
+                const known = knownArgument(expression.local);
+                return known ? generationValue(known) : UNKNOWN_AT_GENERATION;
+            }
+            const initializer = localInitializers.get(expression.local);
+            return initializer
+                ? readOnlyValue(expression.local, initializer)
+                : UNKNOWN_AT_GENERATION;
+        }
+        case "element": {
+            const object = unview(expression.object);
+            // An element of an array a path holds a local at, or an alias
+            // of one (a destructured loop head's `tmp = element`).
+            const held =
+                object.kind === "local" ? pathHeld(object.local) : undefined;
+            if (held && "value" in held) {
+                const index = generationValue(expression.index);
+                const array = held.value;
+                return isGenerationList(array) &&
+                    typeof index === "number" &&
+                    Number.isInteger(index) &&
+                    index >= 0 &&
+                    index < array.length
+                    ? array[index]!
+                    : UNKNOWN_AT_GENERATION;
+            }
+            // A primitive element of a literal no read changes.
+            const element = literalElement(expression);
+            const value = element
+                ? generationValue(element)
+                : UNKNOWN_AT_GENERATION;
+            return typeof value === "object" && value !== null
+                ? UNKNOWN_AT_GENERATION
+                : value;
+        }
+        case "property": {
+            if (expression.name === "msaaSamples") {
+                const samples = engineSampleCount(expression.object);
+                if (samples !== undefined) return samples;
+            }
+            const object = unview(expression.object);
+            // A known string's length.
+            if (expression.name === "length") {
+                const text = generationValue(object);
+                if (typeof text === "string") return text.length;
+            }
+            // A member of a record a path holds a local at, at any depth.
+            const onPath = pathMember(object);
+            if (onPath) return recordMember(onPath.value, expression.name);
+            // A primitive of a literal no read changes (`INFO.cellWidthPx`).
+            const literal = literalOf(expression.object);
+            if (literal) return literalProperty(literal, expression.name);
+            // A member of a decoded document (`json.blocks`), at any depth.
+            const owner = generationValue(object);
+            if (
+                typeof owner === "object" &&
+                owner !== null &&
+                documentObjects.has(owner)
+            )
+                return documentMember(owner, expression.name);
+            return returnedRecordMember(object, expression.name);
+        }
+        // A chain whose links generation knows: none is null or undefined
+        // where it knows the whole.
+        case "optional-chain":
+            return generationValue(expression.value);
+        // The pin's `wgsl` tag (src/shader/wgsl.ts) joins the cooked
+        // strings with `String` of each value.
+        case "tagged-template":
+            return pinnedWgslTemplate(expression)
+                ? generationTemplate(expression.strings, expression.values)
+                : UNKNOWN_AT_GENERATION;
+        // A template literal joins its strings with `String` of each value.
+        case "template":
+            return generationTemplate(expression.strings, expression.values);
+        case "unary": {
+            if (expression.operator === "typeof") {
+                const native = nativeTypeof(expression.operand);
+                if (native) return native;
+            }
+            const operand = generationValue(expression.operand);
+            if (expression.operator === "!")
+                return operand === UNKNOWN_AT_GENERATION
+                    ? operand
+                    : !generationTruthy(operand);
+            if (typeof operand !== "number") return UNKNOWN_AT_GENERATION;
+            return expression.operator === "-"
+                ? -operand
+                : expression.operator === "+"
+                  ? operand
+                  : UNKNOWN_AT_GENERATION;
+        }
+        case "binary": {
+            const left = generationValue(expression.left);
+            const right = generationValue(expression.right);
+            // A string concatenation, its parts as JavaScript's `String` writes them.
+            const part = (value: typeof left) =>
+                typeof value === "string" ||
+                typeof value === "number" ||
+                typeof value === "boolean";
+            if (
+                expression.operator === "+" &&
+                (typeof left === "string" || typeof right === "string") &&
+                part(left) &&
+                part(right)
+            )
+                return String(left) + String(right);
+            // A strict comparison of two primitives generation knows.
+            const primitive = (value: typeof left) =>
+                value === null ||
+                (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
+            if (
+                (expression.operator === "===" ||
+                    expression.operator === "!==") &&
+                primitive(left) &&
+                primitive(right)
+            )
+                return (left === right) === (expression.operator === "===");
+            if (typeof left !== "number" || typeof right !== "number")
+                return UNKNOWN_AT_GENERATION;
+            switch (expression.operator) {
+                case "+":
+                    return left + right;
+                case "-":
+                    return left - right;
+                case "*":
+                    return left * right;
+                case "/":
+                    return left / right;
+                case "%":
+                    return left % right;
+                case "<":
+                    return left < right;
+                case "<=":
+                    return left <= right;
+                case ">":
+                    return left > right;
+                case ">=":
+                    return left >= right;
+                case "**":
+                    return left ** right;
+                case "<<":
+                    return left << right;
+                case ">>":
+                    return left >> right;
+                case ">>>":
+                    return left >>> right;
+                case "&":
+                    return left & right;
+                case "|":
+                    return left | right;
+                case "^":
+                    return left ^ right;
+                default:
+                    return UNKNOWN_AT_GENERATION;
+            }
+        }
+        // The branch a known test takes.
+        case "conditional": {
+            const test = generationValue(expression.test);
+            return test === UNKNOWN_AT_GENERATION
+                ? test
+                : generationValue(
+                      generationTruthy(test)
+                          ? expression.then
+                          : expression.otherwise,
+                  );
+        }
+        case "logical": {
+            const left = generationValue(expression.left);
+            if (left === UNKNOWN_AT_GENERATION) return left;
+            const takesRight =
+                expression.operator === "||"
+                    ? !left
+                    : expression.operator === "&&"
+                      ? Boolean(left)
+                      : left === null || left === undefined;
+            return takesRight ? generationValue(expression.right) : left;
+        }
+        case "call":
+            return generationCall(expression);
+        case "array": {
+            const elements: GenerationValue[] = [];
+            for (const element of expression.elements) {
+                const value = element.spread
+                    ? UNKNOWN_AT_GENERATION
+                    : generationValue(element.value);
+                if (value === UNKNOWN_AT_GENERATION) return value;
+                elements.push(value);
+            }
+            return elements;
+        }
+        case "object": {
+            const fields: Record<string, GenerationValue> = {};
+            for (const [index, field] of expression.layout.fields.entries()) {
+                const part = expression.fields[index];
+                const value = part
+                    ? generationValue(part)
+                    : UNKNOWN_AT_GENERATION;
+                if (value === UNKNOWN_AT_GENERATION) return value;
+                fields[field.name] = value;
+            }
+            return fields;
+        }
+        default:
+            return UNKNOWN_AT_GENERATION;
+    }
+}
+
+/**
+ * `typeof value` the native platform answers whatever the run: a global or
+ * a canvas element's member natively a function (`NATIVE_FUNCTION_GLOBALS`,
+ * `CANVAS_FUNCTION_MEMBERS`); undefined otherwise.
+ */
+export function nativeTypeof(operand: IrExpression): "function" | undefined {
+    const read = unview(operand);
+    if (read.kind === "global" && NATIVE_FUNCTION_GLOBALS.has(read.name))
+        return "function";
+    return read.kind === "property" &&
+        CANVAS_FUNCTION_MEMBERS.has(read.name) &&
+        read.object.type.getNonNullableType().getSymbol()?.name ===
+            "HTMLCanvasElement"
+        ? "function"
+        : undefined;
+}
+
+/**
+ * What a path holds a local at (`withPathValues`), or a member chain of it
+ * (`opts.tone`); undefined for another expression.
+ */
+function pathMember(
+    expression: IrExpression,
+): { readonly value: GenerationValue } | undefined {
+    if (expression.kind === "local") {
+        const held = pathValues.get(expression.local);
+        return held && "value" in held ? held : undefined;
+    }
+    if (expression.kind !== "property") return undefined;
+    const owner = pathMember(unview(expression.object));
+    if (!owner) return undefined;
+    const value = recordMember(owner.value, expression.name);
+    return value === UNKNOWN_AT_GENERATION ? undefined : { value };
+}
+
+/** The intrinsics creating an element of a tag. */
+const CREATE_ELEMENT: readonly string[] = [
+    "document.createElement",
+    "Document.prototype.createElement",
+];
+
+/**
+ * An element creation (`document.createElement(tag)`): its tag, in lower
+ * case, where generation knows it; undefined for another value.
+ */
+export function elementCreation(
+    expression: IrExpression,
+): { readonly tag: string | undefined } | undefined {
+    const call = unview(expression);
+    if (
+        call.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !CREATE_ELEMENT.includes(call.callee.name)
+    )
+        return undefined;
+    const [tag] = call.arguments;
+    const known = tag && !tag.spread ? generationValue(tag.value) : undefined;
+    return { tag: typeof known === "string" ? known.toLowerCase() : undefined };
+}
+
+/** Whether a value generation knows is a record of them: an object, no array, no null. */
+export function isGenerationRecord(
+    value: unknown,
+): value is { readonly [key: string]: GenerationValue } {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * An options record generation knows, each of its keys one of `names`:
+ * the record; `refuseRecord` refuses another value, `refuseKey` another key.
+ */
+export function knownOptionRecord(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    names: readonly string[],
+    refuseRecord: () => never,
+    refuseKey: (name: string) => never,
+): { readonly [key: string]: GenerationValue } {
+    if (!isGenerationRecord(known)) return refuseRecord();
+    for (const name of Object.keys(known))
+        if (!names.includes(name)) refuseKey(name);
+    return known;
+}
+
+/** A list of `count` numbers generation knows, or undefined. */
+export function numberLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    count: number,
+): number[] | undefined {
+    if (!Array.isArray(value) || value.length !== count) return undefined;
+    const lanes = value.filter(
+        (lane): lane is number => typeof lane === "number",
+    );
+    return lanes.length === count ? lanes : undefined;
+}
+
+/** A record's numbers at `lanes`, in order, where generation knows each; undefined otherwise. */
+export function recordLanes(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    lanes: readonly string[],
+): number[] | undefined {
+    if (!isGenerationRecord(value)) return undefined;
+    const numbers = lanes
+        .map((lane) => value[lane])
+        .filter((lane): lane is number => typeof lane === "number");
+    return numbers.length === lanes.length ? numbers : undefined;
+}
+
+/** Whether a value generation knows is an array of them. */
+export function isGenerationList(
+    value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+): value is readonly GenerationValue[] {
+    return Array.isArray(value);
+}
+
+/**
+ * `device.queue.writeTexture({ texture: pixels.texture }, texels, ...)` on
+ * the engine's GPU device (`engineDevice`): the texture object it uploads
+ * (`pixels`) and the texels; undefined for another call, or a destination
+ * other than a texture object's GPU texture.
+ */
+export function pixelsTextureUpload(
+    expression: IrExpression,
+): { texture: IrExpression; texels: IrExpression | undefined } | undefined {
+    if (expression.kind !== "call") return undefined;
+    const callee = expression.callee;
+    const receiver =
+        (callee.kind === "method" && callee.name === "writeTexture") ||
+        (callee.kind === "intrinsic" &&
+            callee.name === "GPUQueue.prototype.writeTexture")
+            ? callee.receiver
+            : undefined;
+    const queue = receiver && unview(receiver);
+    if (
+        queue?.kind !== "property" ||
+        queue.name !== "queue" ||
+        !engineDevice(queue.object)
+    )
+        return undefined;
+    const [destination, texels] = expression.arguments;
+    const field = destination && objectField(destination.value, "texture");
+    const read = field && unview(field);
+    return read?.kind === "property" && read.name === "texture"
+        ? { texture: read.object, texels: texels?.value }
+        : undefined;
+}
+
+/** Whether a value is the engine's GPU device: `engine._device`, or a local declared with it. */
+function engineDevice(expression: IrExpression): boolean {
+    const value = unview(expression);
+    const initializer =
+        value.kind === "local" && !value.local.reassigned
+            ? localInitializers.get(value.local)
+            : undefined;
+    const read = initializer ? unview(initializer) : value;
+    return (
+        read.kind === "property" &&
+        read.name === "_device" &&
+        engineHandleKind(read.object.type) === "engine"
+    );
+}
+
+/**
+ * Whether a tagged template's tag is the pin's `wgsl` (src/shader/wgsl.ts),
+ * which joins the cooked strings with `String` of each value, as a
+ * template literal does.
+ */
+export function pinnedWgslTemplate(
+    expression: IrExpression & { kind: "tagged-template" },
+): boolean {
+    const callee = expression.callee;
+    const read = callee.kind === "value" ? unview(callee.value) : undefined;
+    const tag =
+        callee.kind === "intrinsic"
+            ? callee.name
+            : read?.kind === "global"
+              ? read.name
+              : undefined;
+    return tag === PINNED_WGSL_TAG;
+}
+
+/**
+ * The names of the properties the program stores, deletes or updates on
+ * values of each owner type (`fieldOwner`), found once per pass
+ * (`recordLocalInitializers`).
+ */
+let storedMembers = new Map<ts.Symbol | undefined, Set<string>>();
+
+/**
+ * A primitive member of the record a synchronous program helper returns,
+ * an object literal ending it or the one a local it returns was declared
+ * with (`generateWorld({ width: 96 }).width`), read
+ * through the locals and parameters holding the call: the field's value
+ * with the helper's parameters at what the call passes (their defaults
+ * where it passes none), where the program stores that member on no value
+ * of the record's type; `UNKNOWN_AT_GENERATION` otherwise.
+ */
+function returnedRecordMember(
+    object: IrExpression,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const read = unview(object);
+    if (read.kind === "local") {
+        if (readingLocals.has(read.local)) return UNKNOWN_AT_GENERATION;
+        const source =
+            literalBound(read.local) ??
+            (read.local.reassigned
+                ? undefined
+                : localInitializers.get(read.local));
+        if (!source) return UNKNOWN_AT_GENERATION;
+        readingLocals.add(read.local);
+        try {
+            return returnedRecordMember(source, name);
+        } finally {
+            readingLocals.delete(read.local);
+        }
+    }
+    const fn =
+        read.kind === "call" && read.callee.kind === "function"
+            ? read.callee.function
+            : undefined;
+    if (
+        read.kind !== "call" ||
+        !fn ||
+        fn.async ||
+        fn.generator ||
+        storedMembers.get(fieldOwner(read.type))?.has(name)
+    )
+        return UNKNOWN_AT_GENERATION;
+    const last = returnedLast(fn);
+    // The literal returned, or the one a local it returns was declared with.
+    const returned = last && unview(last.returned);
+    const record =
+        returned?.kind === "local" && !returned.local.reassigned
+            ? localInitializers.get(returned.local)
+            : returned;
+    const field = record && objectField(record, name);
+    if (!field) return UNKNOWN_AT_GENERATION;
+    // Each parameter at its argument, or its default where the call
+    // passes none: a primitive generation knows by value, another as the
+    // literal generation reads it at (`withPathValues`).
+    const bound = new Map<IrLocal, GenerationValue>();
+    const literals = new Map<IrLocal, IrExpression>();
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const argument = read.arguments[index];
+        if (parameter.rest || parameter.local.reassigned || argument?.spread)
+            return UNKNOWN_AT_GENERATION;
+        const source = argument?.value ?? parameter.initializer;
+        if (!source) continue;
+        const value = generationValue(source);
+        if (
+            value !== UNKNOWN_AT_GENERATION &&
+            (value === null || typeof value !== "object")
+        )
+            bound.set(parameter.local, value);
+        else literals.set(parameter.local, source);
+    }
+    const value = withPathValues(bound, () => generationValue(field), literals);
+    return value === null || typeof value !== "object"
+        ? value
+        : UNKNOWN_AT_GENERATION;
+}
+
+/** A record's own property generation knows; a decoded document's member (`documentMember`). */
+export function recordMember(
+    record: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (
+        typeof record === "object" &&
+        record !== null &&
+        documentObjects.has(record)
+    )
+        return documentMember(record, name);
+    return typeof record === "object" &&
+        record !== null &&
+        !Array.isArray(record) &&
+        Object.hasOwn(record, name)
+        ? (record as { readonly [key: string]: GenerationValue })[name]!
+        : UNKNOWN_AT_GENERATION;
+}
+
+/** The program functions whose return `returnedValue` is evaluating. */
+const evaluatingFunctions = new Set<IrFunction>();
+
+/**
+ * What a call of a program function returns where generation knows it: a
+ * synchronous function whose body generation runs (`bodyValue`), each
+ * parameter at the value generation knows its argument at (its
+ * initializer's, or undefined, where the call passes none), or at the
+ * function an argument is (`callbackFunction`), which a call of the
+ * parameter then runs.
+ */
+function returnedValue(
+    fn: IrFunction,
+    args: readonly IrArgument[],
+    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (
+        fn.async ||
+        fn.generator ||
+        fn.owner ||
+        values.length > fn.parameters.length ||
+        evaluatingFunctions.has(fn)
+    )
+        return UNKNOWN_AT_GENERATION;
+    const bound = new Map<IrLocal, GenerationValue>();
+    const callbacks = new Map<IrLocal, IrExpression>();
+    for (const [index, parameter] of fn.parameters.entries()) {
+        const passed = args[index]?.value;
+        const callback = passed && callbackFunction(passed);
+        if (parameter.rest) return UNKNOWN_AT_GENERATION;
+        if (callback) {
+            callbacks.set(parameter.local, {
+                kind: "closure",
+                node: passed.node,
+                type: passed.type,
+                function: callback,
+            });
+            continue;
+        }
+        const value =
+            index < values.length
+                ? values[index]!
+                : parameter.initializer
+                  ? generationValue(parameter.initializer)
+                  : undefined;
+        if (value === UNKNOWN_AT_GENERATION) return UNKNOWN_AT_GENERATION;
+        bound.set(parameter.local, value);
+    }
+    evaluatingFunctions.add(fn);
+    try {
+        const value = bodyValue(fn.body.statements, bound, callbacks);
+        return value === FELL_THROUGH ? undefined : value;
+    } finally {
+        evaluatingFunctions.delete(fn);
+    }
+}
+
+/** A body that ran to its end without a `return` (`bodyValue`). */
+const FELL_THROUGH = Symbol("fell through");
+
+/**
+ * The value a body returns where generation knows it, run statement by
+ * statement: a `const` declaration binds its local (one generation does not
+ * know is read through its initializer), an `if` whose test generation
+ * settles runs the branch it takes, a block runs its statements, a
+ * `return` returns. Any other statement, a reassigned local or a test
+ * generation does not settle makes it unknown.
+ */
+function bodyValue(
+    statements: readonly IrStatement[],
+    bound: Map<IrLocal, GenerationValue>,
+    callbacks: ReadonlyMap<IrLocal, IrExpression>,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION | typeof FELL_THROUGH {
+    const known = (expression: IrExpression) =>
+        withPathValues(bound, () => generationValue(expression), callbacks);
+    for (const statement of statements) {
+        switch (statement.kind) {
+            case "declare": {
+                if (!statement.initializer || statement.local.reassigned)
+                    return UNKNOWN_AT_GENERATION;
+                const value = known(statement.initializer);
+                if (value !== UNKNOWN_AT_GENERATION)
+                    bound.set(statement.local, value);
+                break;
+            }
+            case "if": {
+                const test = known(statement.test);
+                if (test === UNKNOWN_AT_GENERATION) return test;
+                const branch = test ? statement.then : statement.otherwise;
+                const value = branch
+                    ? bodyValue(branch.statements, bound, callbacks)
+                    : FELL_THROUGH;
+                if (value !== FELL_THROUGH) return value;
+                break;
+            }
+            case "block": {
+                const value = bodyValue(
+                    statement.body.statements,
+                    bound,
+                    callbacks,
+                );
+                if (value !== FELL_THROUGH) return value;
+                break;
+            }
+            case "return":
+                return statement.value ? known(statement.value) : undefined;
+            default:
+                return UNKNOWN_AT_GENERATION;
+        }
+    }
+    return FELL_THROUGH;
+}
+
+/**
+ * Whether generation reads an approximated `Math` member's JavaScript
+ * value (`foldMathCall`'s `formatted`): only into text JavaScript formats (a number's `toFixed`) or an
+ * argument of a function it evaluates for a scalar; the exact members fold
+ * everywhere.
+ */
+let formattedMath = false;
+function withFormattedMath<T>(run: () => T): T {
+    const outer = formattedMath;
+    formattedMath = true;
+    try {
+        return run();
+    } finally {
+        formattedMath = outer;
+    }
+}
+
+/** A receiver's value, formatted where a number method formats it (`withFormattedMath`). */
+function receiverValue(
+    receiver: IrExpression,
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    return numberFormatOf(name)
+        ? withFormattedMath(() => generationValue(receiver))
+        : generationValue(receiver);
+}
+
+/**
+ * A library call generation answers: a known number's or string's method (`knownMethodCall`),
+ * `parseFloat` of a known string, and a read of a query a
+ * `URLSearchParams` built from a known text holds (search-params.ts).
+ */
+function generationCall(
+    call: IrExpression & { kind: "call" },
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (call.arguments.some((argument) => argument.spread))
+        return UNKNOWN_AT_GENERATION;
+    const called = programCallee(call);
+    const arguments_ = () =>
+        call.arguments.map((argument) => generationValue(argument.value));
+    // A function generation evaluates for a scalar takes its arguments as
+    // JavaScript formats them.
+    const values =
+        called && holdsOnly(called.returnType, ["number", "string", "boolean"])
+            ? withFormattedMath(arguments_)
+            : arguments_();
+    // A regular expression literal a string method takes (`replace`).
+    const first_ = call.arguments[0] && unview(call.arguments[0].value);
+    const pattern = first_?.kind === "regexp" ? regExpOf(first_) : undefined;
+    if (call.callee.kind === "method" && call.callee.receiver)
+        return knownMethodCall(
+            receiverValue(call.callee.receiver, call.callee.name),
+            call.callee.name,
+            values,
+            pattern,
+        );
+    if (called) return returnedValue(called, call.arguments, values);
+    if (call.callee.kind !== "intrinsic") return UNKNOWN_AT_GENERATION;
+    const [first, second] = values;
+    const method = /^(?:Number|String)\.prototype\.(\w+)$/.exec(
+        call.callee.name,
+    );
+    if (method && call.callee.receiver)
+        return knownMethodCall(
+            receiverValue(call.callee.receiver, method[1]!),
+            method[1]!,
+            values,
+            pattern,
+        );
+    // A `Math` member of numbers generation knows (`foldMathCall`, the one
+    // table).
+    const math = /^Math\.(\w+)$/.exec(call.callee.name);
+    if (math) {
+        const numbers = values.filter(
+            (value): value is number => typeof value === "number",
+        );
+        return (
+            (numbers.length === values.length
+                ? foldMathCall(math[1]!, numbers, formattedMath)
+                : undefined) ?? UNKNOWN_AT_GENERATION
+        );
+    }
+    switch (call.callee.name) {
+        case "parseFloat":
+            return values.length === 1 && typeof first === "string"
+                ? parseFloat(first)
+                : UNKNOWN_AT_GENERATION;
+        // ToNumber of a primitive generation knows.
+        case "Number":
+            return values.length === 0
+                ? 0
+                : values.length === 1 &&
+                    (first === null ||
+                        first === undefined ||
+                        ["number", "string", "boolean"].includes(typeof first))
+                  ? Number(first)
+                  : UNKNOWN_AT_GENERATION;
+        case "Number.isFinite":
+            return values.length === 1 && first !== UNKNOWN_AT_GENERATION
+                ? Number.isFinite(first)
+                : UNKNOWN_AT_GENERATION;
+        case "URLSearchParams.prototype.get":
+        case "URLSearchParams.prototype.has": {
+            const query =
+                call.callee.receiver && generationQuery(call.callee.receiver);
+            if (query === undefined || typeof first !== "string")
+                return UNKNOWN_AT_GENERATION;
+            if (call.callee.name.endsWith(".get"))
+                return values.length === 1
+                    ? foldedSearchParamGet(query, first)
+                    : UNKNOWN_AT_GENERATION;
+            return values.length === 1
+                ? foldedSearchParamHas(query, first)
+                : values.length === 2 && typeof second === "string"
+                  ? foldedSearchParamHas(query, first, second)
+                  : UNKNOWN_AT_GENERATION;
+        }
+        default:
+            return UNKNOWN_AT_GENERATION;
+    }
+}
+
+/**
+ * A method of a number or a string generation knows, called with values it
+ * knows, as JavaScript answers it: a number's `toFixed`, `toExponential` or
+ * `toPrecision` (`${x.toFixed(1)}` in a shader source), a string's
+ * `replace` or `replaceAll` of a string by a string. A call JavaScript
+ * throws for (a digit count out of range) is unknown.
+ */
+function knownMethodCall(
+    receiver: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    name: string,
+    values: readonly (GenerationValue | typeof UNKNOWN_AT_GENERATION)[],
+    pattern?: RegExp,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    const [first, second] = values;
+    try {
+        if (
+            typeof receiver === "string" &&
+            pattern &&
+            values.length === 2 &&
+            typeof second === "string"
+        ) {
+            if (name === "replace") return receiver.replace(pattern, second);
+            if (name === "replaceAll")
+                return receiver.replaceAll(pattern, second);
+        }
+        if (
+            typeof receiver === "number" &&
+            values.length <= 1 &&
+            (first === undefined || typeof first === "number")
+        ) {
+            const format = numberFormatOf(name);
+            if (format) {
+                const formatted = foldNumberFormat(format, receiver, first);
+                return formatted ?? UNKNOWN_AT_GENERATION;
+            }
+        }
+        const pure = PURE_STRING_METHODS.get(name);
+        if (typeof receiver === "string" && pure) {
+            const primitives = values.filter(
+                (value) =>
+                    typeof value === "string" ||
+                    typeof value === "number" ||
+                    typeof value === "boolean",
+            );
+            return primitives.length === values.length
+                ? pure(receiver, primitives)
+                : UNKNOWN_AT_GENERATION;
+        }
+        if (
+            typeof receiver === "string" &&
+            values.length === 2 &&
+            typeof first === "string" &&
+            typeof second === "string"
+        ) {
+            if (name === "replace") return receiver.replace(first, second);
+            if (name === "replaceAll")
+                return receiver.replaceAll(first, second);
+        }
+    } catch {
+        return UNKNOWN_AT_GENERATION;
+    }
+    return UNKNOWN_AT_GENERATION;
+}
+
+/** A regular expression literal's object (a fresh one, as each evaluation makes); undefined for one generation cannot make. */
+function regExpOf(
+    literal: IrExpression & { kind: "regexp" },
+): RegExp | undefined {
+    try {
+        return new RegExp(literal.pattern, literal.flags);
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * The text of the query a value is at generation: a `URLSearchParams`
+ * built from a known string, or held by a local never reassigned.
+ */
+function generationQuery(expression: IrExpression): string | undefined {
+    const read = unview(expression);
+    const query =
+        read.kind === "local" ? localInitializers.get(read.local) : read;
+    const built = query && unview(query);
+    if (
+        built?.kind !== "new-intrinsic" ||
+        built.name !== "URLSearchParams" ||
+        built.arguments.length > 1 ||
+        built.arguments.some((argument) => argument.spread)
+    )
+        return undefined;
+    const [text] = built.arguments;
+    if (!text) return "";
+    const value = generationValue(text.value);
+    return typeof value === "string" ? value : undefined;
+}
+
+/** The reads of a query object (`params.get(key)`) an expression makes. */
+function queryReads(expression: IrExpression): IrExpression[] {
+    const reads: IrExpression[] = [];
+    walker((value) => {
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name.startsWith("URLSearchParams.prototype.")
+        )
+            reads.push(value);
+    }).expression(expression);
+    return reads;
+}
+
+/**
+ * Whether a call's receiver and arguments run no code (`hasEffects`): a
+ * receiver may also be a query generation builds from a known text
+ * (`generationQuery`), whose construction runs none.
+ */
+function operandsRunNoCode(call: IrExpression, reads: boolean): boolean {
+    if (call.kind !== "call") return false;
+    const receiver =
+        call.callee.kind === "intrinsic" ? call.callee.receiver : undefined;
+    const built = receiver && unview(receiver);
+    const queryBuilt =
+        built?.kind === "new-intrinsic" &&
+        generationQuery(built) !== undefined &&
+        built.arguments.every((argument) => !hasEffects(argument.value, reads));
+    return (
+        (!receiver || queryBuilt || !hasEffects(receiver, reads)) &&
+        call.arguments.every((argument) => !hasEffects(argument.value, reads))
+    );
+}
+
+/**
+ * A module-relative asset helper's call (`moduleRelativeAssetHelper`)
+ * against the module's own URL, its path a string generation knows, as the
+ * package path it folds to (`moduleRelativeUrl`). Its
+ * operands run no code (`hasEffects`): the fold drops their evaluation.
+ * A helper no call reaches any more is absorbed, so emission spells none.
+ */
+function foldModuleRelativeAssets(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const reads = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function" ||
+                expression.arguments.length !== 2 ||
+                expression.arguments.some((argument) => argument.spread)
+            )
+                return undefined;
+            const declaration = expression.callee.function.declaration;
+            const replacements = ts.isFunctionDeclaration(declaration)
+                ? moduleRelativeAssetHelper(checker, declaration)
+                : undefined;
+            const [path, moduleUrl] = expression.arguments;
+            if (!replacements || !isModuleUrl(moduleUrl!.value))
+                return undefined;
+            const text = hasEffects(path!.value, reads)
+                ? undefined
+                : generationValue(path!.value);
+            const folded =
+                typeof text === "string"
+                    ? moduleRelativeUrl(text, replacements)
+                    : undefined;
+            if (folded === undefined) {
+                // A directory generation knows, then a run-time name
+                // (`./sounds/${name}`): the directory's URL, then the name,
+                // which packaged directory fetches select by
+                // (`packagedDirectory`).
+                const template = unview(path!.value);
+                const [head, tail, ...more] =
+                    template.kind === "template" ? template.strings : [];
+                const name =
+                    template.kind === "template"
+                        ? template.values[0]
+                        : undefined;
+                const directory =
+                    head?.endsWith("/") &&
+                    tail === "" &&
+                    more.length === 0 &&
+                    name
+                        ? moduleRelativeUrl(head, replacements)
+                        : undefined;
+                return directory === undefined || !name
+                    ? undefined
+                    : {
+                          node: expression.node,
+                          type: expression.type,
+                          kind: "binary",
+                          operator: "+",
+                          left: {
+                              node: expression.node,
+                              type: expression.type,
+                              kind: "constant",
+                              value: directory,
+                          },
+                          right: name,
+                      };
+            }
+            const urls = moduleAssetUrls.get(program) ?? new Set<string>();
+            moduleAssetUrls.set(program, urls.add(folded));
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value: folded,
+            };
+        });
+}
+
+/** A value through its views and the local, never reassigned, it initializes. */
+export function heldValue(expression: IrExpression): IrExpression {
+    const read = unview(expression);
+    const initializer =
+        read.kind === "local" && !read.local.reassigned
+            ? localInitializer(read.local)
+            : undefined;
+    return initializer ? unview(initializer) : read;
+}
+
+/** The URLs the module-relative asset helper's calls name, by program (`foldModuleRelativeAssets`). */
+const moduleAssetUrls = new WeakMap<IrProgram, Set<string>>();
+
+/**
+ * The URLs the program's calls of the module-relative asset helper name
+ * (`demoAssetUrl("./brdf.png", import.meta.url)`): the packaged files a
+ * URL generation knows nothing of may select (`staticAssetUrlCandidates`).
+ */
+export function moduleRelativeAssetUrls(program: IrProgram): readonly string[] {
+    return [...(moduleAssetUrls.get(program) ?? [])].sort();
+}
+
+/**
+ * The frame yields the stage settled (`settleStatement`), by their await's
+ * node: the promise each awaited, whose executor's functions go with it.
+ */
+const frameYields = new WeakMap<ts.Node, IrExpression>();
+
+/** Whether a statement starts the engine: `startEngine(...)`, awaited or not. */
+export function isEngineStartStatement(statement: IrStatement): boolean {
+    if (statement.kind !== "expression") return false;
+    const value = unview(statement.value);
+    return (
+        engineCallName(value.kind === "await" ? unview(value.value) : value) ===
+        "startEngine"
+    );
+}
+
+/**
+ * Whether a statement is a frame yield the stage settled: nothing before
+ * the frame loop exists, a cut of the `startEngine` continuation to the
+ * next frame boundary after it (`BrowserErasure.isFrameYield`).
+ */
+export function isFrameYieldStatement(statement: IrStatement): boolean {
+    return (
+        statement.kind === "expression" &&
+        statement.value.kind === "constant" &&
+        frameYields.has(statement.value.node)
+    );
+}
+
+/** The `loadGltf` arguments a packaged fetch's bytes fold to (`foldPackagedFetches`). */
+const fetchedGltfData = new WeakSet<IrExpression>();
+
+/** The `loadGltf` documents a glTF producer's run built (`foldGltfProducers`). */
+const generatedGltfData = new WeakSet<IrExpression>();
+
+/**
+ * Whether a `loadGltf` argument is the `data:` URL of a document a glTF
+ * producer built at generation (`foldGltfProducers`): raw data the pin
+ * parses with no base URL.
+ */
+export function isGeneratedGltfData(expression: IrExpression): boolean {
+    return generatedGltfData.has(expression);
+}
+
+/**
+ * A call of a glTF producer (`gltfProducerShape`), run at generation,
+ * closed: the
+ * call is `loadGltf(engine, document)` over the `data:` URL its run built
+ * (`isGeneratedGltfData`), and a producer no other call reaches goes.
+ */
+function foldGltfProducers(program: IrProgram, checker: ts.TypeChecker): void {
+    const context = {
+        checker,
+        symbols: new CompilerSymbols(checker),
+        fail: (node: ts.Node, message: string): never => refuse(node, message),
+    };
+    const documents = new Map<IrFunction, string | null>();
+    const folded: IrExpression[] = [];
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "function"
+            )
+                return undefined;
+            const producer = expression.callee.function;
+            const shape = gltfProducerShape(context, producer.declaration);
+            if (!shape) return undefined;
+            const engine = expression.arguments[shape.engine];
+            if (!engine || engine.spread || expression.arguments.length !== 1)
+                return refuse(expression.node, gltfProducerCallRefusal(shape));
+            let document = documents.get(producer);
+            if (document === undefined) {
+                document = producedGltfDocument(
+                    shape,
+                    expression.node,
+                    context.fail,
+                    (label) =>
+                        executeApplicationFunction(
+                            {
+                                checker,
+                                fail: context.fail,
+                                foldEnclosing: () => undefined,
+                                pinnedStandIn: gltfProducerStandIn,
+                            },
+                            shape.declaration,
+                            [null],
+                            label,
+                        ),
+                );
+                documents.set(producer, document);
+            }
+            const data: IrExpression = {
+                node: expression.node,
+                type: checker.getStringType(),
+                kind: "constant",
+                value: document,
+            };
+            generatedGltfData.add(data);
+            folded.push(expression);
+            return {
+                ...expression,
+                callee: pinnedOperationCallee("loadGltf"),
+                arguments: [engine, { value: data, spread: false }],
+            };
+        });
+    for (const call of folded) dropUnreachedFunctions(program, call);
+}
+
+/** The videos the producers' folds bake (`foldVideoProducers`), by their `createBakedVideo` call. */
+const bakedVideoCalls = new WeakMap<IrExpression, ExecutedVideoBake["video"]>();
+
+/** The video a `createBakedVideo` call the engine stage made bakes (`foldVideoProducers`); undefined for another call. */
+export function bakedVideoOf(
+    call: IrExpression,
+): ExecutedVideoBake["video"] | undefined {
+    return bakedVideoCalls.get(call);
+}
+
+/**
+ * A bounded video producer (`executedVideoFunctionShape`), run at
+ * generation: its body becomes the video it returns, the frame generation
+ * baked (`createBakedVideo`), held by the record it returns, whose method
+ * writes the readyState the bake measured it to leave
+ * (`setBakedVideoReadyState`). Awaiting nothing then, its awaits settle
+ * (`settleAwaitedHelpers`); what only its old body called goes.
+ */
+function foldVideoProducers(program: IrProgram, checker: ts.TypeChecker): void {
+    for (const fn of [...program.functions]) {
+        const shape = executedVideoFunctionShape(checker, fn.declaration);
+        if (!shape) continue;
+        const site =
+            ts.isFunctionDeclaration(fn.declaration) && fn.declaration.name
+                ? fn.declaration.name
+                : fn.declaration;
+        if (shape.refusal) refuse(site, shape.refusal);
+        let bake: ExecutedVideoBake;
+        try {
+            bake = bakeExecutedVideoFunction(
+                shape,
+                findRepositoryRoot(dirname(resolve(shape.sourceFile.fileName))),
+            );
+        } catch (error) {
+            return refuse(
+                site,
+                error instanceof Error ? error.message : String(error),
+            );
+        }
+        // Its one top-level return (`singleReturnedExpression`, the shape's).
+        const returned = fn.body.statements.find(
+            (statement) => statement.kind === "return",
+        );
+        if (returned?.kind !== "return" || !returned.value)
+            return refuse(
+                site,
+                "A video producer ends with the return of its video here.",
+            );
+        const operation = (
+            name: string,
+            args: readonly IrExpression[],
+            type: ts.Type,
+        ): IrExpression & { kind: "call" } =>
+            pinnedOperationCall(returned.value!.node, type, name, args);
+        const constant = (value: string | number): IrExpression => ({
+            kind: "constant",
+            node: returned.value!.node,
+            type:
+                typeof value === "string"
+                    ? checker.getStringType()
+                    : checker.getNumberType(),
+            value,
+        });
+        const dropped: IrBlock = { statements: [...fn.body.statements] };
+        const record = unview(returned.value);
+        const field = (name: string): IrExpression | undefined =>
+            record.kind === "object"
+                ? record.fields[
+                      record.layout.fields.findIndex(
+                          (each) => each.name === name,
+                      )
+                  ]
+                : undefined;
+        const held =
+            shape.member === undefined ? undefined : field(shape.member);
+        const local = held && unview(held);
+        if (shape.member !== undefined && local?.kind !== "local")
+            return refuse(
+                site,
+                "A video producer's record holds its video in a local here.",
+            );
+        const video = operation(
+            "createBakedVideo",
+            [constant(shape.name)],
+            local?.kind === "local" ? local.local.type : returned.value.type,
+        );
+        bakedVideoCalls.set(video, bake.video);
+        if (local?.kind !== "local")
+            fn.body.statements.splice(0, fn.body.statements.length, {
+                kind: "return",
+                value: video,
+            });
+        else {
+            fn.body.statements.splice(
+                0,
+                fn.body.statements.length,
+                { kind: "declare", local: local.local, initializer: video },
+                returned,
+            );
+            fn.locals.splice(0, fn.locals.length, local.local);
+        }
+        if (shape.method !== undefined) {
+            const method = field(shape.method);
+            const closure = method && unview(method);
+            if (closure?.kind !== "closure" || local?.kind !== "local")
+                return refuse(
+                    site,
+                    "A video producer's record carries its method as a function literal here.",
+                );
+            const body = closure.function;
+            body.body.statements.splice(0, body.body.statements.length, {
+                kind: "expression",
+                value: operation(
+                    "setBakedVideoReadyState",
+                    [
+                        {
+                            kind: "local",
+                            node: returned.value.node,
+                            type: local.local.type,
+                            local: local.local,
+                        },
+                        constant(bake.methodReadyState!),
+                    ],
+                    checker.getVoidType(),
+                ),
+            });
+            body.locals.splice(0, body.locals.length);
+            body.captures.splice(0, body.captures.length, local.local);
+        }
+        dropUnreachedFunctions(program, dropped);
+    }
+}
+
+/** The JSON documents awaits of compressed documents fold to (`foldCompressedJson`). */
+const decodedDocuments = new WeakMap<IrExpression, GenerationValue>();
+
+/**
+ * Whether a value is a JSON document generation decoded
+ * (`foldCompressedJson`): only generation reads it, a run never.
+ */
+export function isDecodedDocument(expression: IrExpression): boolean {
+    return decodedDocuments.has(expression);
+}
+
+/**
+ * The objects and arrays of the decoded documents (`isDecodedDocument`),
+ * nested ones included: no run reads them, so none changes, and
+ * generation reads them wherever it knows a value is one.
+ */
+const documentObjects = new WeakSet<object>();
+
+/** Records a decoded document's objects (`documentObjects`). */
+function recordDocumentObjects(value: GenerationValue): void {
+    if (typeof value !== "object" || value === null) return;
+    documentObjects.add(value);
+    for (const member of Object.values(value)) recordDocumentObjects(member);
+}
+
+/**
+ * A member of a decoded document's object or array (`documentObjects`),
+ * a plain JSON value: its own, an array's `length`, undefined for a name
+ * it lacks that no object has (`Object.prototype`'s).
+ */
+function documentMember(
+    owner:
+        | readonly GenerationValue[]
+        | { readonly [key: string]: GenerationValue },
+    name: string,
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    if (isGenerationList(owner))
+        return name === "length" ? owner.length : UNKNOWN_AT_GENERATION;
+    return Object.hasOwn(owner, name)
+        ? owner[name]
+        : name in Object.prototype
+          ? UNKNOWN_AT_GENERATION
+          : undefined;
+}
+
+/** Whether generation knows a value as part of a decoded document (`documentObjects`). */
+export function isDocumentPart(expression: IrExpression): boolean {
+    const value = generationValue(expression);
+    return (
+        typeof value === "object" &&
+        value !== null &&
+        documentObjects.has(value)
+    );
+}
+
+/**
+ * An await of a compressed JSON document, decoded at generation: a call of a
+ * gzip/base64 JSON decoder (`isGzipBase64JsonDecoder`) over a string
+ * generation knows, its `then` of an input-name alias restorer
+ * (`isInputNameAliasRestorer`), or a call without arguments of a function
+ * returning one, or returning what it builds of documents
+ * (`settledDocument`); and a pass over documents (`documentPass`). Each
+ * becomes the document (`isDecodedDocument`), until none is left; a
+ * function no other call reaches goes, and so does the declaration of a
+ * local only what went read (the encoded text, the restorer's binding),
+ * its initializer running no code.
+ */
+function foldCompressedJson(program: IrProgram, checker: ts.TypeChecker): void {
+    const readBefore = localReads(program);
+    const folded: IrExpression[] = [];
+    const entryFile = program.entry.declaration.getSourceFile();
+    const documentConstant = (
+        expression: IrExpression,
+        document: GenerationValue,
+    ): IrExpression => {
+        const value: IrExpression = {
+            node: expression.node,
+            type: expression.type,
+            kind: "constant",
+            value: undefined,
+        };
+        decodedDocuments.set(value, document);
+        recordDocumentObjects(document);
+        return value;
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                const settled =
+                    expression.kind === "await"
+                        ? settledDocument(checker, expression.value)
+                        : undefined;
+                if (settled !== undefined && expression.kind === "await") {
+                    folded.push(expression.value);
+                    changed = true;
+                    return documentConstant(expression, settled);
+                }
+                const passed = documentPass(checker, entryFile, expression);
+                if (passed === undefined) return undefined;
+                folded.push(expression);
+                changed = true;
+                return documentConstant(expression, passed);
+            });
+        // What a fold replaced, locals were declared with.
+        if (changed) recordLocalInitializers(program);
+    }
+    if (folded.length === 0) return;
+    for (const awaited of folded) dropUnreachedFunctions(program, awaited);
+    const readAfter = localReads(program);
+    const accessors = definesAccessors(program);
+    const dropped = new Map<IrLocal, IrExpression | undefined>();
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "declare" ||
+                !readBefore.has(statement.local) ||
+                readAfter.has(statement.local) ||
+                (statement.initializer &&
+                    hasEffects(statement.initializer, accessors))
+            )
+                return undefined;
+            dropped.set(statement.local, statement.initializer);
+            return null;
+        });
+    // A closure captures a dropped local no more.
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !dropped.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    for (const initializer of dropped.values())
+        if (initializer) dropUnreachedFunctions(program, initializer);
+}
+
+/** At most this many elements a loop over a decoded document unrolls into (`unrollDocumentLoops`). */
+const MAX_UNROLLED_ELEMENTS = 256;
+
+/** Whether a statement holds a jump (`break`, `continue`, `return`). */
+function holdsJump(statement: IrStatement): boolean {
+    let jumps = false;
+    walker(
+        () => undefined,
+        (each) => {
+            if (
+                each.kind === "break" ||
+                each.kind === "continue" ||
+                each.kind === "return"
+            )
+                jumps = true;
+        },
+    ).block({ statements: [statement] });
+    return jumps;
+}
+
+/** One element's statements of an unrolled loop, and the jump that ended them. */
+interface FoldedIteration {
+    readonly statements: IrStatement[];
+    readonly jump?: "break" | "continue";
+}
+
+/**
+ * A loop body's statements for one element (`unrollDocumentLoops`,
+ * `unrollLiteralForEach`), with generation's values: the locals of
+ * `bound` at their values (the loop's local at the element, a callback's
+ * index), each of `literals` at its literal (a callback's element, its
+ * reads the literal's fields, `literalRead`), each local the body declares
+ * at the value generation knows of its initializer (its declaration gone),
+ * each primitive generation knows a constant, each test it settles its
+ * branch alone, and the loop's own unlabeled `continue` or `break` (with
+ * `returns`, a callback's bare `return`) the end of the element's
+ * statements. Undefined where a local generation bound is still read, a
+ * jump stands under a test it does not settle or in a `try`, or the body
+ * holds another `return` or a statement other than an expression, a
+ * declaration, an `if`, a block, a `try` or a `throw`.
+ */
+function foldIteration(
+    body: IrBlock,
+    known: ReadonlyMap<IrLocal, GenerationValue>,
+    literals: ReadonlyMap<IrLocal, IrExpression> = new Map(),
+    returns = false,
+): FoldedIteration | undefined {
+    const bound = new Map(known);
+    const held = <T>(run: () => T): T => withPathValues(bound, run, literals);
+    // A read of a literal's field is that field's expression.
+    const literalField = (each: IrExpression): IrExpression | undefined => {
+        if (literals.size === 0) return undefined;
+        const read = unview(each);
+        const object =
+            read.kind === "property" || read.kind === "element"
+                ? unview(read.object)
+                : undefined;
+        return object?.kind === "local" && literals.has(object.local)
+            ? held(() => literalRead(read))
+            : undefined;
+    };
+    const primitive = (
+        value: GenerationValue | typeof UNKNOWN_AT_GENERATION,
+    ): value is Exclude<GenerationValue, object> | null =>
+        value === null ||
+        (value !== UNKNOWN_AT_GENERATION && typeof value !== "object");
+    const rewrite = rewriter((each) => {
+        const value = generationValue(each);
+        if (primitive(value))
+            return {
+                node: each.node,
+                type: each.type,
+                kind: "constant",
+                value,
+            };
+        const field = literalField(each);
+        if (field) return field;
+        // Each call is the element's own, a creation the engine reach
+        // walks once per element.
+        return each.kind === "call" ? copiedCall(each, fold) : undefined;
+    });
+    const fold = (value: IrExpression): IrExpression =>
+        held(() => rewrite.expression(value));
+    const branch = (block: IrBlock): IrBlock | undefined => {
+        const folded = statements(block.statements);
+        return folded && !folded.jump
+            ? { statements: folded.statements }
+            : undefined;
+    };
+    const statement = (each: IrStatement): FoldedIteration | undefined => {
+        switch (each.kind) {
+            case "expression":
+            case "throw":
+                return { statements: [{ ...each, value: fold(each.value) }] };
+            case "declare": {
+                const value =
+                    each.initializer && !each.local.reassigned
+                        ? held(() => generationValue(each.initializer!))
+                        : UNKNOWN_AT_GENERATION;
+                if (value !== UNKNOWN_AT_GENERATION) {
+                    bound.set(each.local, value);
+                    return { statements: [] };
+                }
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            ...(each.initializer && {
+                                initializer: fold(each.initializer),
+                            }),
+                        },
+                    ],
+                };
+            }
+            case "block": {
+                const inner = statements(each.body.statements);
+                return (
+                    inner && {
+                        ...inner,
+                        statements: [
+                            {
+                                kind: "block",
+                                body: { statements: inner.statements },
+                            },
+                        ],
+                    }
+                );
+            }
+            case "if": {
+                const test = held(() => generationValue(each.test));
+                if (test !== UNKNOWN_AT_GENERATION) {
+                    const taken = generationTruthy(test)
+                        ? each.then
+                        : each.otherwise;
+                    const inner = statements(taken?.statements ?? []);
+                    return (
+                        inner && {
+                            ...inner,
+                            statements:
+                                inner.statements.length > 0
+                                    ? [
+                                          {
+                                              kind: "block",
+                                              body: {
+                                                  statements: inner.statements,
+                                              },
+                                          },
+                                      ]
+                                    : [],
+                        }
+                    );
+                }
+                if (holdsJump(each)) return undefined;
+                const then = branch(each.then);
+                const otherwise = each.otherwise && branch(each.otherwise);
+                if (!then || (each.otherwise && !otherwise)) return undefined;
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            test: fold(each.test),
+                            then,
+                            ...(otherwise && { otherwise }),
+                        },
+                    ],
+                };
+            }
+            case "try": {
+                if (holdsJump(each)) return undefined;
+                const body_ = branch(each.body);
+                const handler = each.handler && branch(each.handler);
+                const finalizer = each.finalizer && branch(each.finalizer);
+                if (
+                    !body_ ||
+                    (each.handler && !handler) ||
+                    (each.finalizer && !finalizer)
+                )
+                    return undefined;
+                return {
+                    statements: [
+                        {
+                            ...each,
+                            body: body_,
+                            ...(handler && { handler }),
+                            ...(finalizer && { finalizer }),
+                        },
+                    ],
+                };
+            }
+            case "break":
+            case "continue":
+                return each.label === undefined
+                    ? { statements: [], jump: each.kind }
+                    : undefined;
+            case "return":
+                return returns && !each.value
+                    ? { statements: [], jump: "continue" }
+                    : undefined;
+            default:
+                return undefined;
+        }
+    };
+    const statements = (
+        list: readonly IrStatement[],
+    ): FoldedIteration | undefined => {
+        const kept: IrStatement[] = [];
+        for (const each of list) {
+            const folded = statement(each);
+            if (!folded) return undefined;
+            kept.push(...folded.statements);
+            if (folded.jump) return { statements: kept, jump: folded.jump };
+        }
+        return { statements: kept };
+    };
+    const folded = statements(body.statements);
+    if (!folded) return undefined;
+    let unfolded = false;
+    walker((each) => {
+        if (
+            each.kind === "local" &&
+            (bound.has(each.local) || literals.has(each.local))
+        )
+            unfolded = true;
+    }).block({ statements: folded.statements });
+    return unfolded ? undefined : folded;
+}
+
+/**
+ * Each `for...of` over a list a decoded document holds, which no run
+ * reads: unrolled at generation, into one block per element of its body as generation knows
+ * it there (`foldIteration`), an element a jump leaves before anything
+ * runs leaving none. A loop it cannot unroll stays, and a run reading the
+ * document refuses. What only such a loop read goes after: a declaration
+ * of a local its initializer runs no code for, and a parameter's argument,
+ * which each call passes undefined instead. Whether a loop unrolled.
+ */
+function unrollDocumentLoops(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const readBefore = localReads(program);
+    let unrolled = false;
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (
+                statement.kind !== "for-of" ||
+                statement.await ||
+                statement.local.reassigned
+            )
+                return undefined;
+            const elements = generationValue(statement.iterable);
+            if (
+                !isGenerationList(elements) ||
+                !documentObjects.has(elements) ||
+                elements.length > MAX_UNROLLED_ELEMENTS
+            )
+                return undefined;
+            const blocks: IrStatement[] = [];
+            for (const element of elements) {
+                const folded = foldIteration(
+                    statement.body,
+                    new Map([[statement.local, element]]),
+                );
+                if (!folded) return undefined;
+                if (folded.statements.length > 0)
+                    blocks.push({
+                        kind: "block",
+                        body: { statements: folded.statements },
+                    });
+                if (folded.jump === "break") break;
+            }
+            unrolled = true;
+            return { kind: "block", body: { statements: blocks } };
+        });
+    if (!unrolled) return false;
+    const readAfter = localReads(program);
+    const accessors = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" &&
+            readBefore.has(statement.local) &&
+            !readAfter.has(statement.local) &&
+            statement.initializer &&
+            isDocumentPart(statement.initializer) &&
+            !hasEffects(statement.initializer, accessors)
+                ? null
+                : undefined,
+        );
+    dropUnreadArguments(program, checker, readBefore, isDocumentPart);
+    return true;
+}
+
+/**
+ * Each argument a direct call passes a parameter `readBefore` held a read
+ * of and nothing reads any more, where `droppable` says its evaluation
+ * runs no code: undefined in its place, so what only it reached goes.
+ */
+function dropUnreadArguments(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    readBefore: ReadonlySet<IrLocal>,
+    droppable: (argument: IrExpression) => boolean,
+): void {
+    const readLast = localReads(program);
+    const unread = (local: IrLocal) =>
+        readBefore.has(local) && !readLast.has(local);
+    for (const [fn, calls] of directCalls(program)) {
+        const dropped = fn.parameters.flatMap((parameter, index) =>
+            !parameter.rest && unread(parameter.local) ? [index] : [],
+        );
+        if (dropped.length === 0) continue;
+        const sites = new Set(calls);
+        for (const caller of program.functions)
+            rewriteFunction(caller, (expression) =>
+                sites.has(expression) && expression.kind === "call"
+                    ? {
+                          ...expression,
+                          arguments: expression.arguments.map(
+                              (argument, index) =>
+                                  dropped.includes(index) &&
+                                  !argument.spread &&
+                                  droppable(argument.value)
+                                      ? {
+                                            spread: false,
+                                            value: {
+                                                node: argument.value.node,
+                                                type: checker.getUndefinedType(),
+                                                kind: "constant" as const,
+                                                value: undefined,
+                                            },
+                                        }
+                                      : argument,
+                          ),
+                      }
+                    : undefined,
+            );
+    }
+}
+
+/**
+ * Each `list.forEach(callback)` statement over a read-only array literal
+ * (`literalElements`) whose callback (`iterationElementTaker`), an arrow
+ * function holding no function of its own, reaches an engine operation:
+ * unrolled at generation (`staticIterationCall`), into one block per element of the callback's body
+ * as generation knows it there (`foldIteration`): its element at the
+ * element's literal, its index at the element's, a bare `return` the end of
+ * the element's statements, each local it declares a fresh local of the
+ * caller's. Each element's operations are then expressions of their own,
+ * which the engine reach walks in run order. A call it cannot unroll stays.
+ * Whether one unrolled.
+ */
+function unrollLiteralForEach(program: IrProgram): boolean {
+    let nextId = freshLocalId(program);
+    const unrolled: { call: IrExpression; from: IrFunction }[] = [];
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const call = statement.value;
+            const taker = iterationElementTaker(call, "forEach");
+            const closure =
+                taker && call.kind === "call"
+                    ? unview(call.arguments[0]!.value)
+                    : undefined;
+            if (!taker || closure?.kind !== "closure") return undefined;
+            const callback = closure.function;
+            const elements = literalElements(taker.receiver);
+            if (
+                !elements ||
+                elements.length > MAX_UNROLLED_ELEMENTS ||
+                callback.async ||
+                callback.generator ||
+                !ts.isArrowFunction(callback.declaration) ||
+                holdsFunction(callback) ||
+                !reachesEngineOperation(callback)
+            )
+                return undefined;
+            const [, index] = callback.parameters;
+            const fresh: IrLocal[] = [];
+            const blocks: IrStatement[] = [];
+            for (const [at, element] of elements.entries()) {
+                const folded = foldIteration(
+                    callback.body,
+                    new Map(index ? [[index.local, at]] : []),
+                    new Map([[taker.element, element]]),
+                    true,
+                );
+                const moved =
+                    folded &&
+                    movedStatements(
+                        folded.statements,
+                        callback,
+                        fn,
+                        () => nextId++,
+                    );
+                if (!moved) return undefined;
+                fresh.push(...moved.locals);
+                if (moved.statements.length > 0)
+                    blocks.push({
+                        kind: "block",
+                        body: { statements: moved.statements },
+                    });
+            }
+            fn.locals.push(...fresh);
+            unrolled.push({ call, from: callback });
+            return { kind: "block", body: { statements: blocks } };
+        });
+    dropInlined(program, unrolled);
+    return unrolled.length > 0;
+}
+
+/**
+ * Each `list.map(callback)` over a read-only array literal
+ * (`literalElements`) whose callback (`iterationElementTaker`), an arrow
+ * function holding no function of its own and returning one value, the
+ * declarations before it ones generation folds (a destructured element's
+ * parts), reaches an engine operation: unrolled at generation
+ * (`staticIterationCall`), into
+ * the array literal of each element's value as generation knows it there
+ * (`foldIteration`), each call in it the element's own. Each element's
+ * operations are then expressions of their own (an awaited
+ * `Promise.all`'s, which `inlineHelpers` takes per call). An async
+ * callback's, where an async function's awaited `Promise.all` takes the
+ * list: each element the call of an async function of its own whose body
+ * returns the element's value, started in order as the callback's calls
+ * are, so that each element's awaits wait together. A call it cannot
+ * unroll stays.
+ * Whether one unrolled.
+ */
+function unrollLiteralMap(program: IrProgram): boolean {
+    let nextId = freshLocalId(program);
+    let nextFunctionId =
+        Math.max(-1, ...program.functions.map((fn) => fn.id)) + 1;
+    const unrolled: { call: IrExpression; from: IrFunction }[] = [];
+    // The lists an async function's awaited `Promise.all` takes whole.
+    const awaitedLists = new Set<IrExpression>();
+    for (const fn of program.functions)
+        if (fn.async)
+            walkFunction(fn, (expression) => {
+                const awaited = unview(expression);
+                const all =
+                    awaited.kind === "await"
+                        ? unview(awaited.value)
+                        : undefined;
+                const [list] =
+                    all?.kind === "call" &&
+                    all.callee.kind === "intrinsic" &&
+                    all.callee.name === "Promise.all" &&
+                    all.arguments.length === 1
+                        ? all.arguments
+                        : [];
+                if (list && !list.spread) awaitedLists.add(unview(list.value));
+            });
+    for (const fn of program.functions)
+        rewriteFunction(fn, (call) => {
+            const taker = iterationElementTaker(call, "map");
+            const closure =
+                taker && call.kind === "call"
+                    ? unview(call.arguments[0]!.value)
+                    : undefined;
+            if (!taker || call.kind !== "call" || closure?.kind !== "closure")
+                return undefined;
+            const callback = closure.function;
+            const elements = literalElements(taker.receiver);
+            const only = returnedLast(callback);
+            if (
+                !elements ||
+                elements.length > MAX_UNROLLED_ELEMENTS ||
+                (callback.async && !awaitedLists.has(call)) ||
+                callback.generator ||
+                !ts.isArrowFunction(callback.declaration) ||
+                holdsFunction(callback) ||
+                !reachesEngineOperation(callback) ||
+                !only
+            )
+                return undefined;
+            const [, index] = callback.parameters;
+            const fresh: IrLocal[] = [];
+            const values: IrExpression[] = [];
+            const made: IrFunction[] = [];
+            for (const [at, element] of elements.entries()) {
+                const folded = foldIteration(
+                    {
+                        statements: [
+                            ...only.before,
+                            { kind: "expression", value: only.returned },
+                        ],
+                    },
+                    new Map(index ? [[index.local, at]] : []),
+                    new Map([[taker.element, element]]),
+                );
+                // An async callback's element runs in a function of its own.
+                const into: IrFunction = callback.async
+                    ? {
+                          ...callback,
+                          id: nextFunctionId++,
+                          parameters: [],
+                          locals: [],
+                          captures: [...callback.captures],
+                          body: { statements: [] },
+                      }
+                    : fn;
+                const moved =
+                    folded &&
+                    !folded.jump &&
+                    movedStatements(
+                        folded.statements,
+                        callback,
+                        into,
+                        () => nextId++,
+                    );
+                const [value] = moved ? moved.statements : [];
+                if (
+                    !moved ||
+                    moved.statements.length !== 1 ||
+                    value?.kind !== "expression"
+                )
+                    return undefined;
+                if (into === fn) {
+                    fresh.push(...moved.locals);
+                    values.push(value.value);
+                    continue;
+                }
+                into.locals.push(...moved.locals);
+                into.body.statements.push({
+                    kind: "return",
+                    value: value.value,
+                });
+                made.push(into);
+                values.push({
+                    node: value.value.node,
+                    type: callback.returnType,
+                    kind: "call",
+                    callee: {
+                        kind: "value",
+                        value: { ...closure, kind: "closure", function: into },
+                    },
+                    arguments: [],
+                    optional: false,
+                });
+            }
+            fn.locals.push(...fresh);
+            program.functions = [...program.functions, ...made];
+            unrolled.push({ call, from: callback });
+            return {
+                node: call.node,
+                type: call.type,
+                kind: "array",
+                elements: values.map((value) => ({ spread: false, value })),
+            };
+        });
+    dropInlined(program, unrolled);
+    return unrolled.length > 0;
+}
+
+/**
+ * The calls of program helpers called at two sites or more that the
+ * engine reach follows no record through, inlined at each call site: each
+ * call's operations are then
+ * expressions of its own, which the reach walks and emission spells per
+ * call.
+ * - A call that is a statement or a declaration's value, of a helper
+ *   passing or returning a record of engine objects (`holdsEngineRecord`),
+ *   returning an engine object (each call's its own, which the caller may
+ *   deform or dress apart), loading a texture whose URL a parameter names
+ *   (`preparesFromParameters`), or copying a parameter onto an object
+ *   (`assignsParameter`, whose calls inside a statement are declared
+ *   first, `hoistCalls`):
+ *   each argument a fresh local of the caller declared at its parameter's
+ *   place in order (of the argument's type where nothing reassigns it),
+ *   or, for a local of the caller both leave unreassigned, that local,
+ *   the helper's straight-line body moved in (`movedStatements`), its
+ *   final `return` the value the declaration takes (or a statement where
+ *   none does), all in the caller's own block. An async helper's call
+ *   is inlined where it is awaited and returns no promise: its awaits
+ *   run in the caller's, the awaited value the one it returns.
+ * - A call that is a field of an object literal, of a helper whose body is
+ *   one `return` of an engine object, every argument a constant or a local
+ *   never reassigned: that value, each parameter read as its argument,
+ *   each call in it its own (`copiedCall`).
+ * A helper that holds a function or reads `this` stays called. To a
+ * fixpoint: an inlined body's own calls are inlined in turn. Whether one was.
+ */
+function inlineHelpers(program: IrProgram, checker: ts.TypeChecker): boolean {
+    let nextId = freshLocalId(program);
+    const reads = definesAccessors(program);
+    const inlined: { call: IrExpression; from: IrFunction }[] = [];
+    for (let pass = 0, grew = true; grew && pass < MAX_INLINE_PASSES; pass++) {
+        grew = false;
+        const sites = new Map<IrFunction, number>();
+        for (const fn of program.functions)
+            walkFunction(fn, (expression) => {
+                if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "function"
+                )
+                    sites.set(
+                        expression.callee.function,
+                        (sites.get(expression.callee.function) ?? 0) + 1,
+                    );
+            });
+        // Whether a helper copies a parameter onto an object, once per pass.
+        const assigns = new Map<IrFunction, boolean>();
+        const copies = (fn: IrFunction): boolean => {
+            let known = assigns.get(fn);
+            if (known === undefined)
+                assigns.set(fn, (known = assignsParameter(fn)));
+            return known;
+        };
+        // An async helper only where its call is awaited, handing back no
+        // promise: its awaits then run in the caller's, the awaited value
+        // the one it returns.
+        const helperOf = (
+            call: IrExpression | undefined,
+            caller: IrFunction,
+            carries: (type: ts.Type) => boolean,
+            awaited = false,
+        ): IrFunction | undefined => {
+            const helper =
+                call?.kind === "call" &&
+                call.callee.kind === "function" &&
+                !call.arguments.some((argument) => argument.spread)
+                    ? call.callee.function
+                    : undefined;
+            return helper &&
+                helper !== caller &&
+                (helper.async ? awaited : !awaited) &&
+                // A copying helper's last call too: its argument is the
+                // literal its stores spell.
+                ((sites.get(helper) ?? 0) > 1 || copies(helper)) &&
+                call?.kind === "call" &&
+                passesEach(call, helper) &&
+                inlinedHelper(
+                    helper,
+                    helper.async
+                        ? (type) =>
+                              carries(checker.getAwaitedType(type) ?? type)
+                        : carries,
+                )
+                ? helper
+                : undefined;
+        };
+        // Each parameter its argument, or its default where the call
+        // passes none; an argument that may be undefined would choose.
+        const passesEach = (
+            call: IrExpression & { kind: "call" },
+            helper: IrFunction,
+        ): boolean =>
+            call.arguments.length <= helper.parameters.length &&
+            helper.parameters.every((parameter, index) => {
+                const passed = call.arguments[index];
+                return passed
+                    ? !parameter.initializer ||
+                          !admitsUndefined(passed.value.type)
+                    : parameter.initializer !== undefined;
+            });
+        const records = (type: ts.Type) => holdsEngineRecord(type, checker);
+        const engineObject = (type: ts.Type) =>
+            engineHandleKind(checker.getNonNullableType(type)) !== undefined;
+        // A helper a statement's call inlines: one carrying records,
+        // preparing an operation's argument from a parameter, or copying a
+        // parameter onto an object (`assignsParameter`).
+        const assigning = (call: IrExpression | undefined): boolean =>
+            call?.kind === "call" &&
+            call.callee.kind === "function" &&
+            copies(call.callee.function);
+        const statementHelper = (
+            call: IrExpression | undefined,
+            caller: IrFunction,
+            awaited: boolean,
+        ): IrFunction | undefined =>
+            helperOf(call, caller, records, awaited) ??
+            (call?.kind === "call" &&
+            call.callee.kind === "function" &&
+            (preparesFromParameters(call.callee.function) ||
+                assigning(call) ||
+                engineObject(
+                    awaited
+                        ? (checker.getAwaitedType(
+                              call.callee.function.returnType,
+                          ) ?? call.callee.function.returnType)
+                        : call.callee.function.returnType,
+                ))
+                ? helperOf(call, caller, () => true, awaited)
+                : undefined);
+        let running: Set<IrFunction> | undefined;
+        for (const fn of program.functions) {
+            // A copying helper's call inside a statement, its own
+            // declaration first, which the statement then reads.
+            const hoisted = hoistCalls(
+                fn,
+                (call) =>
+                    assigning(call) &&
+                    statementHelper(call, fn, false) !== undefined,
+                () => nextId++,
+                reads,
+            );
+            if (hoisted) grew = true;
+            rewriteBlocks(fn.body, (statement) => {
+                // An array literal, or an awaited `Promise.all` of one, one
+                // of whose elements such a call is: each element a
+                // declaration of its own in order (an ordered setup input),
+                // awaited where
+                // the `Promise.all` awaits it (a settled helper's call
+                // completes); the value the array of them.
+                const whole =
+                    statement.kind === "expression"
+                        ? statement.value
+                        : statement.kind === "declare"
+                          ? statement.initializer
+                          : undefined;
+                const literal = whole && unview(whole);
+                const awaitedList = whole && awaitedPromiseAll(whole);
+                const list =
+                    awaitedList ??
+                    (literal?.kind === "array" &&
+                    !literal.elements.some((element) => element.spread)
+                        ? literal
+                        : undefined);
+                if (
+                    whole &&
+                    list &&
+                    list.elements.some((element) => {
+                        const value = unview(element.value);
+                        const asyncCall =
+                            awaitedList !== undefined &&
+                            value.kind === "call" &&
+                            value.callee.kind === "function" &&
+                            value.callee.function.async;
+                        // An asynchronous function running engine
+                        // operations is that input too.
+                        return (
+                            statementHelper(value, fn, asyncCall) !==
+                                undefined ||
+                            (asyncCall &&
+                                value.kind === "call" &&
+                                value.callee.kind === "function" &&
+                                (running ??=
+                                    functionsRunningEngine(program)).has(
+                                    value.callee.function,
+                                ))
+                        );
+                    })
+                ) {
+                    const temporaries = list.elements.map((element) => {
+                        const value = unview(element.value);
+                        const settled =
+                            !awaitedList ||
+                            (value.kind === "call" &&
+                                value.callee.kind === "function" &&
+                                settledHelpers.has(value.callee.function));
+                        const type = settled
+                            ? element.value.type
+                            : (checker.getAwaitedType(element.value.type) ??
+                              element.value.type);
+                        const local: IrLocal = {
+                            id: nextId++,
+                            name: "element",
+                            type,
+                            declaration: element.value.node,
+                            function: fn,
+                            captured: false,
+                            reassigned: false,
+                        };
+                        return {
+                            local,
+                            initializer: settled
+                                ? element.value
+                                : {
+                                      node: element.value.node,
+                                      type,
+                                      kind: "await" as const,
+                                      value: element.value,
+                                  },
+                        };
+                    });
+                    fn.locals.push(...temporaries.map(({ local }) => local));
+                    const results: IrExpression = {
+                        ...list,
+                        type: whole.type,
+                        elements: temporaries.map(({ local, initializer }) => ({
+                            spread: false,
+                            value: {
+                                node: initializer.node,
+                                type: local.type,
+                                kind: "local" as const,
+                                local,
+                            },
+                        })),
+                    };
+                    grew = true;
+                    return [
+                        ...temporaries.map(
+                            ({ local, initializer }): IrStatement => ({
+                                kind: "declare",
+                                local,
+                                initializer,
+                            }),
+                        ),
+                        statement.kind === "declare"
+                            ? { ...statement, initializer: results }
+                            : { kind: "expression", value: results },
+                    ];
+                }
+                const value =
+                    statement.kind === "expression"
+                        ? unview(statement.value)
+                        : statement.kind === "declare" && statement.initializer
+                          ? unview(statement.initializer)
+                          : undefined;
+                const awaited = value?.kind === "await";
+                const call = awaited ? unview(value.value) : value;
+                const helper = statementHelper(call, fn, awaited);
+                if (!helper || call?.kind !== "call") return undefined;
+                const last = returnedLast(helper);
+                // An async helper returning a promise: the caller's await
+                // waits on that promise.
+                const returned =
+                    last && helper.async && returnsPromise(helper, checker)
+                        ? {
+                              node: last.returned.node,
+                              type:
+                                  checker.getAwaitedType(last.returned.type) ??
+                                  last.returned.type,
+                              kind: "await" as const,
+                              value: last.returned,
+                          }
+                        : last?.returned;
+                // A parameter nothing reassigns, passed a local of the
+                // caller nothing reassigns: that local itself, so the moved
+                // body reads what the caller holds, no alias between.
+                const bound = new Map(
+                    helper.parameters.flatMap((parameter, index) => {
+                        const passed = call.arguments[index]?.value;
+                        return !parameter.local.reassigned &&
+                            passed?.kind === "local" &&
+                            !passed.local.reassigned
+                            ? [[parameter.local, passed.local] as const]
+                            : [];
+                    }),
+                );
+                const statements: IrStatement[] = [
+                    ...helper.parameters.flatMap(
+                        (parameter, index): IrStatement[] => {
+                            if (bound.has(parameter.local)) return [];
+                            const initializer =
+                                call.arguments[index]?.value ??
+                                parameter.initializer;
+                            return [
+                                initializer
+                                    ? {
+                                          kind: "declare",
+                                          local: parameter.local,
+                                          initializer,
+                                      }
+                                    : {
+                                          kind: "declare",
+                                          local: parameter.local,
+                                      },
+                            ];
+                        },
+                    ),
+                    ...(last?.before ?? helper.body.statements),
+                    ...(statement.kind === "declare"
+                        ? [
+                              {
+                                  ...statement,
+                                  initializer: returned ?? {
+                                      node: call.node,
+                                      type: checker.getUndefinedType(),
+                                      kind: "constant" as const,
+                                      value: undefined,
+                                  },
+                              },
+                          ]
+                        : returned
+                          ? [{ kind: "expression" as const, value: returned }]
+                          : []),
+                ];
+                // A parameter nothing reassigns holds its argument: its type.
+                const argumentTypes = new Map(
+                    helper.parameters.flatMap((parameter, index) =>
+                        parameter.local.reassigned
+                            ? []
+                            : [
+                                  [
+                                      parameter.local,
+                                      call.arguments[index]?.value.type ??
+                                          parameter.local.type,
+                                  ] as const,
+                              ],
+                    ),
+                );
+                const moved = movedStatements(
+                    statements,
+                    helper,
+                    fn,
+                    () => nextId++,
+                    argumentTypes,
+                    bound,
+                );
+                if (!moved) return undefined;
+                fn.locals.push(...moved.locals);
+                inlined.push({ call, from: helper });
+                grew = true;
+                // In the caller's own block: the call's declaration is the
+                // caller's, read after it.
+                return moved.statements;
+            });
+            rewriteFunction(fn, (expression) => {
+                if (expression.kind !== "object") return undefined;
+                let changed = false;
+                const fields = expression.fields.map((field) => {
+                    const call = unview(field);
+                    const helper = helperOf(call, fn, engineObject);
+                    const only = helper && returnedLast(helper);
+                    if (
+                        !helper ||
+                        call.kind !== "call" ||
+                        call.arguments.length !== helper.parameters.length ||
+                        !only ||
+                        only.before.length > 0 ||
+                        !engineObject(helper.returnType) ||
+                        !call.arguments.every(({ value }) => {
+                            const read = unview(value);
+                            return (
+                                read.kind === "constant" ||
+                                (read.kind === "local" &&
+                                    !read.local.reassigned)
+                            );
+                        })
+                    )
+                        return field;
+                    inlined.push({ call, from: helper });
+                    changed = grew = true;
+                    return returnedFor(helper, only.returned, call.arguments);
+                });
+                return changed ? { ...expression, fields } : undefined;
+            });
+        }
+    }
+    dropInlined(program, inlined);
+    return inlined.length > 0;
+}
+
+/**
+ * The array literal an awaited `Promise.all([...])` takes, no element
+ * spread; undefined for another value.
+ */
+function awaitedPromiseAll(
+    value: IrExpression,
+): (IrExpression & { kind: "array" }) | undefined {
+    const awaited = unview(value);
+    const all = awaited.kind === "await" ? unview(awaited.value) : undefined;
+    const list =
+        all?.kind === "call" &&
+        all.callee.kind === "intrinsic" &&
+        all.callee.name === "Promise.all" &&
+        all.callee.receiver === undefined &&
+        all.arguments.length === 1 &&
+        !all.arguments[0]!.spread
+            ? unview(all.arguments[0]!.value)
+            : undefined;
+    return list?.kind === "array" &&
+        !list.elements.some((element) => element.spread)
+        ? list
+        : undefined;
+}
+
+/** The passes `inlineHelpers` runs at most: helpers inlined into helpers. */
+const MAX_INLINE_PASSES = 8;
+
+/**
+ * Whether a helper is one `inlineHelpers` inlines: a function of the
+ * program (an async one where its call is awaited, `helperOf`), no
+ * method, no rest parameter (a default one takes what `passesEach` says),
+ * whose body is straight-line (only its last statement a `return`), holds
+ * no function and reads no `this`, passing or returning what `carries`
+ * answers for.
+ */
+function inlinedHelper(
+    fn: IrFunction,
+    carries: (type: ts.Type) => boolean,
+): boolean {
+    if (
+        fn.generator ||
+        fn.owner ||
+        fn.parameters.some((parameter) => parameter.rest) ||
+        holdsFunction(fn)
+    )
+        return false;
+    // Straight-line: no return, or one, its last statement's.
+    let readsThis = false;
+    let returns = 0;
+    walker(
+        (expression) => {
+            if (expression.kind === "this") readsThis = true;
+        },
+        (statement) => {
+            if (statement.kind === "return") returns++;
+        },
+    ).block(fn.body);
+    return (
+        !readsThis &&
+        (returns === 0 || (returns === 1 && returnedLast(fn) !== undefined)) &&
+        [
+            fn.returnType,
+            ...fn.parameters.map((parameter) => parameter.local.type),
+        ].some(carries)
+    );
+}
+
+/**
+ * Whether a helper loads a texture whose argument generation prepares
+ * (`prepared`, the texture's URL) a program function computes from one of
+ * its parameters (`labelTextureUrl(text)`, a canvas helper's data URL):
+ * each call's is that function's value for its own arguments, which
+ * generation folds (`foldBrowserGeneratedStrings`) once the call is
+ * inlined; a URL the helper spells itself (a template of a parameter) is
+ * the call-site split's.
+ */
+function preparesFromParameters(fn: IrFunction): boolean {
+    const parameters = new Set(
+        fn.parameters.map((parameter) => parameter.local),
+    );
+    let prepares = false;
+    walkFunction(fn, (expression) => {
+        const name = engineCallName(expression);
+        const operation =
+            name === undefined ? undefined : engineOperation(name);
+        if (operation?.result !== "texture" || expression.kind !== "call")
+            return;
+        for (const [index, parameter] of operation.parameters.entries()) {
+            const argument = expression.arguments[index];
+            if (parameter.kind !== "prepared" || !argument) continue;
+            walker((call) => {
+                if (call.kind !== "call" || call.callee.kind !== "function")
+                    return;
+                for (const passed of call.arguments)
+                    walker((each) => {
+                        if (each.kind === "local" && parameters.has(each.local))
+                            prepares = true;
+                    }).expression(passed.value);
+            }).expression(argument.value);
+        }
+    });
+    return prepares;
+}
+
+/**
+ * Whether a helper copies one of its parameters onto an object
+ * (`Object.assign(node, props)`, an element builder's properties): each
+ * call's are then its own argument's, an object literal whose stores
+ * emission spells one by one (`engineObjectAssign`), once the call is
+ * inlined.
+ */
+function assignsParameter(fn: IrFunction): boolean {
+    const parameters = new Set(fn.parameters.map(({ local }) => local));
+    let assigns = false;
+    walkFunction(fn, (expression) => {
+        if (
+            expression.kind !== "call" ||
+            expression.callee.kind !== "intrinsic" ||
+            expression.callee.name !== "Object.assign"
+        )
+            return;
+        const source = expression.arguments[1];
+        const read =
+            source && !source.spread ? unview(source.value) : undefined;
+        if (read?.kind === "local" && parameters.has(read.local))
+            assigns = true;
+    });
+    return assigns;
+}
+
+/**
+ * Each call `hoists` answers for inside a statement of `fn` (an argument,
+ * an array element, an object field, the value returned) declared by a
+ * fresh local just before the statement, which reads the local instead, as
+ * long as nothing the statement evaluates before the call runs code: the
+ * calls keep their run order. Whether one was.
+ */
+function hoistCalls(
+    fn: IrFunction,
+    hoists: (call: IrExpression) => boolean,
+    nextId: () => number,
+    reads: boolean,
+): boolean {
+    let any = false;
+    rewriteBlocks(fn.body, (statement) => {
+        const declared: IrStatement[] = [];
+        // Once a part the statement evaluates runs code, a later call
+        // moved before the statement would run before it.
+        let ordered = true;
+        const visit = (value: IrExpression): IrExpression => {
+            if (ordered && hoists(unview(value))) {
+                const local: IrLocal = {
+                    id: nextId(),
+                    name: "element",
+                    type: value.type,
+                    declaration: value.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                declared.push({ kind: "declare", local, initializer: value });
+                return {
+                    node: value.node,
+                    type: value.type,
+                    kind: "local",
+                    local,
+                };
+            }
+            if (value.kind === "call") {
+                const callee = value.callee;
+                if (
+                    "receiver" in callee &&
+                    callee.receiver &&
+                    hasEffects(callee.receiver, reads)
+                )
+                    ordered = false;
+                const args = value.arguments.map((argument) => ({
+                    ...argument,
+                    value: visit(argument.value),
+                }));
+                // The call runs after its arguments, before what follows.
+                ordered = false;
+                return args.some(
+                    (argument, index) =>
+                        argument.value !== value.arguments[index]!.value,
+                )
+                    ? { ...value, arguments: args }
+                    : value;
+            }
+            if (value.kind === "array") {
+                const elements = value.elements.map((element) => ({
+                    ...element,
+                    value: visit(element.value),
+                }));
+                return elements.some(
+                    (element, index) =>
+                        element.value !== value.elements[index]!.value,
+                )
+                    ? { ...value, elements }
+                    : value;
+            }
+            if (value.kind === "object") {
+                const fields = value.fields.map(visit);
+                return fields.some(
+                    (field, index) => field !== value.fields[index],
+                )
+                    ? { ...value, fields }
+                    : value;
+            }
+            if (hasEffects(value, reads)) ordered = false;
+            return value;
+        };
+        // A statement that is the call itself is inlined where it is.
+        const top = (value: IrExpression): IrExpression =>
+            hoists(unview(value)) ? value : visit(value);
+        const rewritten: IrStatement | undefined =
+            statement.kind === "expression"
+                ? { ...statement, value: top(statement.value) }
+                : statement.kind === "declare" && statement.initializer
+                  ? { ...statement, initializer: top(statement.initializer) }
+                  : statement.kind === "return" && statement.value
+                    ? { ...statement, value: visit(statement.value) }
+                    : undefined;
+        if (!rewritten || declared.length === 0) return undefined;
+        any = true;
+        return [...declared, rewritten];
+    });
+    return any;
+}
+
+/**
+ * Whether a type is a record (no engine object itself, no array) with a
+ * property holding an engine object, or a dictionary of them
+ * (`Record<string, Texture2D>`).
+ */
+function holdsEngineRecord(type: ts.Type, checker: ts.TypeChecker): boolean {
+    const record = checker.getNonNullableType(type);
+    const entry = record.getStringIndexType();
+    return (
+        engineHandleKind(record) === undefined &&
+        (record.flags & ts.TypeFlags.Object) !== 0 &&
+        !checker.isArrayType(record) &&
+        (record
+            .getProperties()
+            .some(
+                (property) =>
+                    engineHandleKind(
+                        checker.getNonNullableType(
+                            checker.getTypeOfSymbol(property),
+                        ),
+                    ) !== undefined,
+            ) ||
+            (entry !== undefined &&
+                engineHandleKind(checker.getNonNullableType(entry)) !==
+                    undefined))
+    );
+}
+
+/**
+ * A function's one returned value for a call's arguments (each a constant
+ * or a local nothing reassigns, read again at each use): each parameter
+ * read as its argument, each call in it the call site's own (`copiedCall`).
+ */
+function returnedFor(
+    fn: IrFunction,
+    returned: IrExpression,
+    args: readonly IrArgument[],
+): IrExpression {
+    const passed = new Map(
+        fn.parameters.map((parameter, index) => [
+            parameter.local,
+            args[index]!.value,
+        ]),
+    );
+    const copy = rewriter((each) =>
+        each.kind === "local" && passed.has(each.local)
+            ? passed.get(each.local)
+            : each.kind === "call"
+              ? copiedCall(each, copy.expression)
+              : undefined,
+    );
+    return copy.expression(returned);
+}
+
+/**
+ * Each call of a parameter nothing reassigns that every call site passes
+ * the same function literal (`passedArguments`), one capturing no local
+ * and returning one value, every argument a constant or a local nothing
+ * reassigns: that value for the call's arguments (`returnedFor`); a call
+ * site then passes
+ * the parameter nothing (`dropUnreadArguments`). Generation folds what it
+ * folds of the value (a module-relative asset URL,
+ * `foldModuleRelativeAssets`). Whether one was.
+ */
+function inlinePassedCallbacks(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): boolean {
+    const readBefore = localReads(program);
+    let inlined = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (call) => {
+            const callee =
+                call.kind === "call" && call.callee.kind === "value"
+                    ? unview(call.callee.value)
+                    : undefined;
+            if (
+                call.kind !== "call" ||
+                callee?.kind !== "local" ||
+                callee.local.reassigned
+            )
+                return undefined;
+            const passed = (passedArguments(callee.local) ?? []).map(unview);
+            const [first] = passed;
+            const callback =
+                first?.kind === "closure" ? first.function : undefined;
+            const only = callback && returnedLast(callback);
+            if (
+                !callback ||
+                !only ||
+                only.before.length > 0 ||
+                !passed.every(
+                    (each) =>
+                        each.kind === "closure" && each.function === callback,
+                ) ||
+                callback.async ||
+                callback.generator ||
+                callback.captures.length > 0 ||
+                holdsFunction(callback) ||
+                callback.parameters.some(
+                    (parameter) =>
+                        parameter.rest ||
+                        parameter.initializer ||
+                        parameter.local.reassigned,
+                ) ||
+                call.arguments.length !== callback.parameters.length ||
+                !call.arguments.every(({ spread, value }) => {
+                    const read = unview(value);
+                    return (
+                        !spread &&
+                        (read.kind === "constant" ||
+                            (read.kind === "local" && !read.local.reassigned))
+                    );
+                })
+            )
+                return undefined;
+            inlined = true;
+            return returnedFor(callback, only.returned, call.arguments);
+        });
+    // A callback every call of whose parameter was inlined is passed no
+    // more: a function literal's evaluation runs no code.
+    if (inlined)
+        dropUnreadArguments(
+            program,
+            checker,
+            readBefore,
+            (argument) => unview(argument).kind === "closure",
+        );
+    return inlined;
+}
+
+/**
+ * A call copied where it runs again (an unrolled element's, an inlined
+ * call's): a new expression, its callee's operands and its arguments
+ * through `inner`, so each copy is a creation of its own.
+ */
+function copiedCall(
+    call: IrExpression & { kind: "call" },
+    inner: (value: IrExpression) => IrExpression,
+): IrExpression {
+    const callee = call.callee;
+    return {
+        ...call,
+        callee:
+            callee.kind === "value"
+                ? { ...callee, value: inner(callee.value) }
+                : callee.kind === "keyed-method"
+                  ? {
+                        ...callee,
+                        receiver: inner(callee.receiver),
+                        key: inner(callee.key),
+                    }
+                  : "receiver" in callee && callee.receiver
+                    ? { ...callee, receiver: inner(callee.receiver) }
+                    : callee,
+        arguments: call.arguments.map((argument) => ({
+            ...argument,
+            value: inner(argument.value),
+        })),
+    };
+}
+
+/**
+ * Statements of `from`'s body moved into `into` (`ownedStatements`):
+ * each local `from` declares there a fresh one of `into`'s, which the
+ * caller adds to its locals once the move is kept. Undefined where a
+ * statement is not kept.
+ */
+function movedStatements(
+    statements: readonly IrStatement[],
+    from: IrFunction,
+    into: IrFunction,
+    nextId: () => number,
+    types: ReadonlyMap<IrLocal, ts.Type> = new Map(),
+    /** Locals of `from` that are one of `into`'s already (an inlined parameter's argument). */
+    bound: ReadonlyMap<IrLocal, IrLocal> = new Map(),
+): { statements: IrStatement[]; locals: IrLocal[] } | undefined {
+    const locals: IrLocal[] = [];
+    const moved = ownedStatements(statements, from, (local) => {
+        const held = bound.get(local);
+        if (held) return held;
+        const own = {
+            ...local,
+            id: nextId(),
+            function: into,
+            captured: false,
+            type: types.get(local) ?? local.type,
+        };
+        locals.push(own);
+        return own;
+    });
+    return moved && { statements: moved, locals };
+}
+
+/**
+ * After calls were inlined or unrolled (their callee's body moved into
+ * the caller): the functions only those calls reached go, and what only
+ * a moved function captured is its caller's own local again.
+ */
+function dropInlined(
+    program: IrProgram,
+    inlined: readonly { call: IrExpression; from: IrFunction }[],
+): void {
+    for (const { call } of inlined) dropUnreachedFunctions(program, call);
+    for (const { from } of inlined)
+        for (const local of from.captures)
+            local.captured = program.functions.some(
+                (fn) => fn !== local.function && fn.captures.includes(local),
+            );
+}
+
+/** Whether a function's body holds a function of its own (a closure, an accessor). */
+function holdsFunction(fn: IrFunction): boolean {
+    let holds = false;
+    walkFunction(fn, (expression) => {
+        if (
+            expression.kind === "closure" ||
+            expression.kind === "object-members"
+        )
+            holds = true;
+    });
+    return holds;
+}
+
+/** Whether a function, or one it reaches (`reachedFunctions`), calls an engine operation. */
+function reachesEngineOperation(fn: IrFunction): boolean {
+    return [...reachedFunctions([fn])].some((each) => {
+        let calls = false;
+        walkFunction(each, (expression) => {
+            if (engineCallName(expression) !== undefined) calls = true;
+        });
+        return calls;
+    });
+}
+
+/**
+ * Statements of `from`'s body (`foldIteration`'s) moved into another
+ * function: each local `from` declares there the one `own` makes for it,
+ * at its declaration and at each read and store. Undefined for a statement
+ * `foldIteration` does not keep.
+ */
+function ownedStatements(
+    statements: readonly IrStatement[],
+    from: IrFunction,
+    own: (local: IrLocal) => IrLocal,
+): IrStatement[] | undefined {
+    const owned = new Map<IrLocal, IrLocal>();
+    const local = (each: IrLocal): IrLocal => {
+        if (each.function !== from) return each;
+        const known = owned.get(each);
+        if (known) return known;
+        const made = own(each);
+        owned.set(each, made);
+        return made;
+    };
+    const rewrite = rewriter((each) => {
+        if (each.kind === "local" && each.local.function === from)
+            return { ...each, local: local(each.local) };
+        if (
+            (each.kind === "assign" || each.kind === "update") &&
+            each.target.kind === "local" &&
+            each.target.local.function === from
+        ) {
+            const target = {
+                kind: "local" as const,
+                local: local(each.target.local),
+            };
+            return each.kind === "assign"
+                ? { ...each, target, value: rewrite.expression(each.value) }
+                : { ...each, target };
+        }
+        // Each moved call is the mover's own creation (`copiedCall`).
+        return each.kind === "call"
+            ? copiedCall(each, rewrite.expression)
+            : undefined;
+    });
+    const block = (body: IrBlock): IrBlock | undefined => {
+        const inner = list(body.statements);
+        return inner && { statements: inner };
+    };
+    // The moved loops a statement is in.
+    let loops = 0;
+    const statement = (each: IrStatement): IrStatement | undefined => {
+        switch (each.kind) {
+            case "expression":
+            case "throw":
+                return { ...each, value: rewrite.expression(each.value) };
+            case "declare":
+                return {
+                    ...each,
+                    local: local(each.local),
+                    ...(each.initializer && {
+                        initializer: rewrite.expression(each.initializer),
+                    }),
+                };
+            case "block": {
+                const body = block(each.body);
+                return body && { kind: "block", body };
+            }
+            // A loop moves whole: its breaks and continues its own.
+            case "for-of": {
+                if (each.label) return undefined;
+                loops++;
+                const body = block(each.body);
+                loops--;
+                return body
+                    ? {
+                          ...each,
+                          local: local(each.local),
+                          iterable: rewrite.expression(each.iterable),
+                          body,
+                      }
+                    : undefined;
+            }
+            case "break":
+            case "continue":
+                return loops > 0 && !each.label ? each : undefined;
+            case "if": {
+                const then = block(each.then);
+                const otherwise = each.otherwise && block(each.otherwise);
+                if (!then || (each.otherwise && !otherwise)) return undefined;
+                return {
+                    ...each,
+                    test: rewrite.expression(each.test),
+                    then,
+                    ...(otherwise && { otherwise }),
+                };
+            }
+            case "try": {
+                const body = block(each.body);
+                const handler = each.handler && block(each.handler);
+                const finalizer = each.finalizer && block(each.finalizer);
+                if (
+                    !body ||
+                    (each.handler && !handler) ||
+                    (each.finalizer && !finalizer)
+                )
+                    return undefined;
+                return {
+                    ...each,
+                    body,
+                    ...(each.catchLocal && {
+                        catchLocal: local(each.catchLocal),
+                    }),
+                    ...(handler && { handler }),
+                    ...(finalizer && { finalizer }),
+                };
+            }
+            default:
+                return undefined;
+        }
+    };
+    const list = (each: readonly IrStatement[]): IrStatement[] | undefined => {
+        const kept: IrStatement[] = [];
+        for (const one of each) {
+            const moved = statement(one);
+            if (!moved) return undefined;
+            kept.push(moved);
+        }
+        return kept;
+    };
+    return list(statements);
+}
+
+/** Data generation knows as JSON, crossing into a run (`ExecutedArgument`); undefined for anything else. */
+export function jsonArgument(
+    value: GenerationValue,
+): { readonly argument: ExecutedArgument } | undefined {
+    if (
+        value === null ||
+        typeof value === "string" ||
+        typeof value === "boolean" ||
+        (typeof value === "number" && Number.isFinite(value))
+    )
+        return { argument: value };
+    if (isGenerationList(value)) {
+        const elements: ExecutedArgument[] = [];
+        for (const element of value) {
+            const crossed = jsonArgument(element);
+            if (!crossed) return undefined;
+            elements.push(crossed.argument);
+        }
+        return { argument: elements };
+    }
+    if (typeof value !== "object") return undefined;
+    const record: Record<string, ExecutedArgument> = {};
+    for (const [key, member] of Object.entries(value)) {
+        if (member === undefined) continue;
+        const crossed = jsonArgument(member);
+        if (!crossed) return undefined;
+        record[key] = crossed.argument;
+    }
+    return { argument: record };
+}
+
+/**
+ * A pass over decoded documents: the input-name alias restorer
+ * over a document (`restoreInputNameAliases`), or a function a module
+ * other than the entry's declares, called with a document and data
+ * generation knows, run at generation (`executeApplicationFunction`)
+ * without writing through its
+ * arguments: what it returns. Undefined for any other call.
+ */
+function documentPass(
+    checker: ts.TypeChecker,
+    entryFile: ts.SourceFile,
+    expression: IrExpression,
+): GenerationValue | undefined {
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "function" ||
+        expression.arguments.some((each) => each.spread)
+    )
+        return undefined;
+    const declaration = expression.callee.function.declaration;
+    if (
+        !ts.isFunctionDeclaration(declaration) ||
+        declaration.getSourceFile() === entryFile
+    )
+        return undefined;
+    const values = expression.arguments.map((each) =>
+        generationValue(each.value),
+    );
+    if (
+        !values.some(
+            (value) =>
+                typeof value === "object" &&
+                value !== null &&
+                documentObjects.has(value),
+        )
+    )
+        return undefined;
+    if (isInputNameAliasRestorer(checker, declaration)) {
+        const [document] = expression.arguments;
+        // The restorer writes the document it restores: only one no
+        // other read holds.
+        return document &&
+            expression.arguments.length === 1 &&
+            isDecodedDocument(unview(document.value))
+            ? jsonDocument(restoreInputNameAliases(values[0]), expression.node)
+            : undefined;
+    }
+    const args: (ExecutedArgument | undefined)[] = [];
+    for (const value of values) {
+        if (value === UNKNOWN_AT_GENERATION) return undefined;
+        if (value === undefined) {
+            args.push(undefined);
+            continue;
+        }
+        const crossed = jsonArgument(value);
+        if (!crossed) return undefined;
+        args.push(crossed.argument);
+    }
+    return jsonDocument(
+        executeApplicationFunction(
+            { ...closedRunContext(checker), readOnlyArguments: true },
+            declaration,
+            args,
+            declaration.name?.text ?? "A document pass",
+        ),
+        expression.node,
+    );
+}
+
+/** The document a promise of a compressed JSON document settles with (`foldCompressedJson`). */
+function settledDocument(
+    checker: ts.TypeChecker,
+    expression: IrExpression,
+    visiting = new Set<IrFunction>(),
+): GenerationValue | undefined {
+    const call = unview(expression);
+    if (call.kind !== "call" || call.arguments.some((each) => each.spread))
+        return undefined;
+    if (
+        call.callee.kind === "intrinsic" &&
+        call.callee.name === "Promise.prototype.then" &&
+        call.callee.receiver &&
+        call.arguments.length === 1
+    ) {
+        const restorer = callbackFunction(call.arguments[0]!.value);
+        const settled =
+            restorer &&
+            ts.isFunctionDeclaration(restorer.declaration) &&
+            isInputNameAliasRestorer(checker, restorer.declaration)
+                ? settledDocument(checker, call.callee.receiver, visiting)
+                : undefined;
+        return settled === undefined
+            ? undefined
+            : jsonDocument(restoreInputNameAliases(settled), call.node);
+    }
+    if (call.callee.kind !== "function") return undefined;
+    const fn = call.callee.function;
+    if (
+        ts.isFunctionDeclaration(fn.declaration) &&
+        isGzipBase64JsonDecoder(checker, fn.declaration)
+    ) {
+        const [encoded] = call.arguments;
+        const text =
+            encoded && call.arguments.length === 1
+                ? generationValue(encoded.value)
+                : undefined;
+        if (typeof text !== "string")
+            return refuse(
+                call.node,
+                "A gzip/base64 JSON decoder's argument is one string generation knows.",
+            );
+        let decoded: unknown;
+        try {
+            decoded = decodedGzipBase64Json(text);
+        } catch (error) {
+            return refuse(
+                call.node,
+                `Unable to decode the static gzip/base64 JSON: ${String(error)}`,
+            );
+        }
+        return jsonDocument(decoded, call.node);
+    }
+    const [only] = fn.body.statements;
+    if (
+        call.arguments.length !== 0 ||
+        fn.parameters.length !== 0 ||
+        fn.generator ||
+        fn.owner ||
+        visiting.has(fn)
+    )
+        return undefined;
+    if (
+        !fn.async &&
+        fn.body.statements.length === 1 &&
+        only?.kind === "return" &&
+        only.value
+    ) {
+        visiting.add(fn);
+        try {
+            return settledDocument(checker, only.value, visiting);
+        } finally {
+            visiting.delete(fn);
+        }
+    }
+    return builtDocument(fn);
+}
+
+/**
+ * What a function returns, where its body declares locals generation knows
+ * and returns data generation knows that holds a decoded document
+ * (`documentObjects`), as `getGraph`'s `{ json, textures }`: its run
+ * reads nothing else and writes nothing. Undefined otherwise.
+ */
+function builtDocument(fn: IrFunction): GenerationValue | undefined {
+    const shape = returnedLast(fn);
+    if (
+        !shape ||
+        shape.before.some(
+            (each) =>
+                each.kind !== "declare" ||
+                each.local.reassigned ||
+                !each.initializer ||
+                generationValue(each.initializer) === UNKNOWN_AT_GENERATION,
+        )
+    )
+        return undefined;
+    const returned = shape.returned;
+    const value = generationValue(returned);
+    if (typeof value !== "object" || value === null) return undefined;
+    const holdsDocument = (held: GenerationValue): boolean =>
+        typeof held === "object" &&
+        held !== null &&
+        (documentObjects.has(held) || Object.values(held).some(holdsDocument));
+    return holdsDocument(value) ? value : undefined;
+}
+
+/**
+ * A function body that runs its statements and ends returning a value, no
+ * other statement returning: the statements before, and the value.
+ */
+export function returnedLast(
+    fn: IrFunction,
+): { before: readonly IrStatement[]; returned: IrExpression } | undefined {
+    const statements = fn.body.statements;
+    for (const [index, each] of statements.entries())
+        if (each.kind === "return")
+            return index === statements.length - 1 && each.value
+                ? { before: statements.slice(0, index), returned: each.value }
+                : undefined;
+    return undefined;
+}
+
+/** A `JSON.parse` result, as the generation value it is. */
+function jsonDocument(json: unknown, site: ts.Node): GenerationValue {
+    if (
+        json === null ||
+        typeof json === "string" ||
+        typeof json === "number" ||
+        typeof json === "boolean"
+    )
+        return json;
+    if (Array.isArray(json))
+        return json.map((each: unknown) => jsonDocument(each, site));
+    if (typeof json === "object")
+        return Object.fromEntries(
+            Object.entries(json).map(([key, each]) => [
+                key,
+                jsonDocument(each, site),
+            ]),
+        );
+    return refuse(site, "A JSON document holds a value JSON cannot represent.");
+}
+
+/**
+ * Whether a `loadGltf` argument is a packaged fetch's bytes folded to the
+ * fetch's URL (`foldPackagedFetches`): raw data the pin parses with no
+ * base URL.
+ */
+export function isFetchedGltfData(expression: IrExpression): boolean {
+    return fetchedGltfData.has(expression);
+}
+
+/**
+ * A fetch of a URL generation knows, with at most a cache mode, whose
+ * response the program reads only through `ok` and one `arrayBuffer()`
+ * that `loadGltf` parses: a generation-time response. `ok` folds to true, the bytes to the URL
+ * (`isFetchedGltfData`), and the fetch and its response go; the engine
+ * reach packages the file, refusing one it cannot read or that needs a
+ * base URL. Any other fetch stays, which emission refuses.
+ */
+function foldPackagedFetches(program: IrProgram): void {
+    const reads = definesAccessors(program);
+    const declared: [IrLocal, IrExpression][] = [];
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind === "declare" && statement.initializer)
+                declared.push([statement.local, statement.initializer]);
+            return undefined;
+        });
+    const urls = new Map<IrLocal, IrExpression>();
+    // An await the entry wrapper settled is its value already.
+    const awaitedValue = (value: IrExpression): IrExpression => {
+        const read = unview(value);
+        return read.kind === "await" ? unview(read.value) : read;
+    };
+    for (const [local, initializer] of declared) {
+        const call = awaitedValue(initializer);
+        if (
+            local.reassigned ||
+            call.kind !== "call" ||
+            call.callee.kind !== "intrinsic" ||
+            call.callee.name !== "fetch" ||
+            call.arguments.length < 1 ||
+            call.arguments.length > 2 ||
+            call.arguments.some((argument) => argument.spread)
+        )
+            continue;
+        const [url, options] = call.arguments;
+        if (
+            typeof generationValue(url!.value) !== "string" ||
+            hasEffects(url!.value, reads)
+        )
+            continue;
+        if (options) {
+            const object = unview(options.value);
+            const mode = objectField(options.value, "cache");
+            const known = mode && generationValue(mode);
+            if (
+                object.kind !== "object" ||
+                object.layout.fields.length !== 1 ||
+                typeof known !== "string" ||
+                !CACHE_MODES.has(known)
+            )
+                continue;
+        }
+        urls.set(local, url!.value);
+    }
+    if (urls.size === 0) return;
+    // Each response's reads: every one an `ok` or the one parsed body.
+    const uses = new Map<IrLocal, number>();
+    const allowed = new Map<IrLocal, { ok: number; bytes: number }>();
+    const responseOf = (value: IrExpression): IrLocal | undefined => {
+        const read = unview(value);
+        return read.kind === "local" && urls.has(read.local)
+            ? read.local
+            : undefined;
+    };
+    const parsedBody = (argument: IrExpression): IrLocal | undefined => {
+        const call = awaitedValue(argument);
+        return call.kind === "call" &&
+            call.callee.kind === "intrinsic" &&
+            call.callee.name === "Body.prototype.arrayBuffer" &&
+            call.callee.receiver &&
+            call.arguments.length === 0
+            ? responseOf(call.callee.receiver)
+            : undefined;
+    };
+    const count = (local: IrLocal, use: "ok" | "bytes"): void => {
+        const each = allowed.get(local) ?? { ok: 0, bytes: 0 };
+        each[use]++;
+        allowed.set(local, each);
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local" && urls.has(expression.local))
+                uses.set(
+                    expression.local,
+                    (uses.get(expression.local) ?? 0) + 1,
+                );
+            const ok =
+                expression.kind === "property" && expression.name === "ok"
+                    ? responseOf(expression.object)
+                    : undefined;
+            if (ok) count(ok, "ok");
+            const bytes =
+                engineCallName(expression) === "loadGltf" &&
+                expression.kind === "call"
+                    ? expression.arguments[1] &&
+                      parsedBody(expression.arguments[1].value)
+                    : undefined;
+            if (bytes) count(bytes, "bytes");
+        });
+    const folded = new Set(
+        [...urls.keys()].filter((local) => {
+            const each = allowed.get(local);
+            return (
+                each?.bytes === 1 && each.ok + each.bytes === uses.get(local)
+            );
+        }),
+    );
+    if (folded.size === 0) return;
+    for (const fn of program.functions) {
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                expression.name === "ok" &&
+                folded.has(responseOf(expression.object)!)
+            )
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "constant",
+                    value: true,
+                };
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "loadGltf"
+            )
+                return undefined;
+            const bytes = expression.arguments[1];
+            const response = bytes && parsedBody(bytes.value);
+            if (!bytes || !response || !folded.has(response)) return undefined;
+            const url = urls.get(response)!;
+            const data: IrExpression = {
+                node: bytes.value.node,
+                type: url.type,
+                kind: "constant",
+                value: generationValue(url) as string,
+            };
+            fetchedGltfData.add(data);
+            return {
+                ...expression,
+                arguments: expression.arguments.map((each) =>
+                    each === bytes ? { ...each, value: data } : each,
+                ),
+            };
+        });
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" && folded.has(statement.local)
+                ? null
+                : undefined,
+        );
+        const kept = fn.captures.filter((local) => !folded.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+}
+
+/**
+ * Whether a value is the module's own URL: `import.meta.url`, or a local
+ * never reassigned declared with it.
+ */
+function isModuleUrl(expression: IrExpression): boolean {
+    const read = unview(expression);
+    if (read.kind === "local") {
+        // A parameter every call site passes a module URL (`passedArguments`).
+        const passed = passedArguments(read.local);
+        if (passed) return passed.every(isModuleUrl);
+        const initializer = localInitializers.get(read.local);
+        return initializer !== undefined && isModuleUrl(initializer);
+    }
+    return (
+        read.kind === "constant" &&
+        ts.isExpression(read.node) &&
+        isImportMetaUrlSyntax(unwrapExpression(read.node))
+    );
+}
+
+/**
+ * Reads a pinned constant's member (`PhysicsShapeType.SPHERE`) as the
+ * constant it is (`pinnedConstantProperty`): the pin declares no object holding it.
+ */
+function foldPinnedConstants(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "property" ||
+                engineConstantName(expression.object) === undefined ||
+                !ts.isPropertyAccessExpression(expression.node)
+            )
+                return undefined;
+            const value = pinnedConstantProperty(checker, expression.node);
+            return value === undefined
+                ? undefined
+                : {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value,
+                  };
+        });
+}
+
+/**
+ * A statement pushing a hook onto a sprite renderer's own per-frame list
+ * (`renderer._beforeUpdate.push(hook)`): the engine operation that
+ * installs it (`spriteRendererBeforeUpdate`). A push whose length is
+ * read stays a push of the list, which the engine does not hold.
+ */
+function spriteRendererHookPushes(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            const push =
+                statement.kind === "expression" ? statement.value : undefined;
+            // The list's `push`, a method of the pin's field.
+            const hooks =
+                push?.kind === "call" &&
+                push.callee.kind === "method" &&
+                push.callee.name === "push" &&
+                !push.callee.optional
+                    ? unview(push.callee.receiver)
+                    : undefined;
+            const [hook, ...others] =
+                push?.kind === "call" ? push.arguments : [];
+            if (
+                push?.kind !== "call" ||
+                hooks?.kind !== "property" ||
+                hooks.name !== "_beforeUpdate" ||
+                pinnedResourceValueKind(hooks.object.type) !==
+                    "sprite-renderer" ||
+                !hook ||
+                hook.spread ||
+                others.length > 0
+            )
+                return undefined;
+            return {
+                kind: "expression",
+                value: {
+                    kind: "call",
+                    node: push.node,
+                    type: checker.getVoidType(),
+                    callee: pinnedOperationCallee("spriteRendererBeforeUpdate"),
+                    arguments: [{ value: hooks.object, spread: false }, hook],
+                    optional: false,
+                },
+            };
+        });
+}
+
+/**
+ * A statement subscribing a handler to a character controller's trigger
+ * collisions (`controller.onTriggerCollisionObservable.add(handler)`): the
+ * engine operation that does (`characterControllerTriggerCollision`). A
+ * subscription whose
+ * remover is kept stays a call, which emission refuses.
+ */
+function characterTriggerSubscriptions(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            const add =
+                statement.kind === "expression" ? statement.value : undefined;
+            const observable =
+                add?.kind === "call" &&
+                add.callee.kind === "method" &&
+                add.callee.name === "add" &&
+                !add.callee.optional
+                    ? unview(add.callee.receiver)
+                    : undefined;
+            const [handler, ...others] =
+                add?.kind === "call" ? add.arguments : [];
+            if (
+                add?.kind !== "call" ||
+                observable?.kind !== "property" ||
+                observable.optional ||
+                observable.name !== "onTriggerCollisionObservable" ||
+                engineHandleKind(
+                    checker.getNonNullableType(observable.object.type),
+                ) !== "physics-character-controller" ||
+                !handler ||
+                handler.spread ||
+                others.length > 0
+            )
+                return undefined;
+            return {
+                kind: "expression",
+                value: {
+                    kind: "call",
+                    node: add.node,
+                    type: checker.getVoidType(),
+                    callee: pinnedOperationCallee(
+                        "characterControllerTriggerCollision",
+                    ),
+                    arguments: [
+                        { value: observable.object, spread: false },
+                        handler,
+                    ],
+                    optional: false,
+                },
+            };
+        });
+}
+
+/**
+ * Reads the page's `location` as the values generation knows (the
+ * deployment's, `deploymentLocation`).
+ */
+function foldLocation(
+    program: IrProgram,
+    location: (property: LocationProperty) => string | undefined,
+): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "global" ||
+                !expression.name.startsWith("location.")
+            )
+                return undefined;
+            const property = locationProperty(
+                expression.name.slice("location.".length),
+            );
+            const value = property && location(property);
+            return value === undefined
+                ? undefined
+                : {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "constant",
+                      value,
+                  };
+        });
+}
+
+/**
+ * The page's inline module script (`IrProgram.loader`) settled: the branches generation
+ * decides pruned, its entry import must then run unconditionally, last;
+ * its marker goes, the entry's own evaluation following the script.
+ */
+function settleLoader(
+    program: IrProgram,
+    loader: NonNullable<IrProgram["loader"]>,
+): void {
+    const reads = definesAccessors(program);
+    const dropped: (IrExpression | IrBlock)[] = [];
+    pruneSettledIfs(loader.body, (test) => settledTest(test, reads), dropped);
+    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+    const marker = (statement: IrStatement): boolean =>
+        statement.kind === "expression" &&
+        statement.value.node === loader.entryImport;
+    // Blocks run their statements in order: the script's top level, flat.
+    const flat = (statements: readonly IrStatement[]): IrStatement[] =>
+        statements.flatMap((statement) =>
+            statement.kind === "block"
+                ? flat(statement.body.statements)
+                : [statement],
+        );
+    const script = flat(loader.body.statements);
+    const last = script.at(-1);
+    if (last && marker(last)) {
+        loader.body.statements.splice(
+            0,
+            loader.body.statements.length,
+            ...script.slice(0, -1),
+        );
+        return;
+    }
+    let nested = false;
+    rewriteBlocks(loader.body, (statement) => {
+        if (marker(statement)) nested = true;
+        return undefined;
+    });
+    refuse(
+        loader.entryImport,
+        nested ? PAGE_ENTRY_IMPORT_UNDECIDED : PAGE_ENTRY_IMPORT_UNREACHED,
+    );
+}
+
+/**
+ * Declares the value a read of a query object built from a known text
+ * has at generation, where the reads'
+ * receivers and arguments run no code; then erases the query objects
+ * nothing reads any more: building one runs no code.
+ */
+function foldQueries(program: IrProgram): void {
+    const accessors = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const reads = queryReads(statement.initializer);
+            if (
+                reads.length === 0 ||
+                !reads.every((read) => operandsRunNoCode(read, accessors))
+            )
+                return undefined;
+            const value = generationValue(statement.initializer);
+            return value === UNKNOWN_AT_GENERATION ||
+                (typeof value === "object" && value !== null)
+                ? undefined
+                : {
+                      ...statement,
+                      initializer: {
+                          node: statement.initializer.node,
+                          type: statement.initializer.type,
+                          kind: "constant",
+                          value,
+                      },
+                  };
+        });
+    const reads = localReads(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) =>
+            statement.kind === "declare" &&
+            statement.initializer &&
+            !reads.has(statement.local) &&
+            generationQuery(statement.initializer) !== undefined
+                ? null
+                : undefined,
+        );
+}
+
+/**
+ * Cooked template strings joined with `String` of each value, where
+ * generation knows each as a primitive `String` writes as JavaScript does.
+ */
+function generationTemplate(
+    strings: readonly string[],
+    values: readonly IrExpression[],
+): GenerationValue | typeof UNKNOWN_AT_GENERATION {
+    let joined = strings[0] ?? "";
+    for (const [index, part] of values.entries()) {
+        const value = generationValue(part);
+        if (
+            typeof value !== "string" &&
+            typeof value !== "number" &&
+            typeof value !== "boolean"
+        )
+            return UNKNOWN_AT_GENERATION;
+        joined += String(value) + (strings[index + 1] ?? "");
+    }
+    return joined;
+}
+
+/** Whether a value generation knows is truthy, as JavaScript's `Boolean` reads it. */
+function generationTruthy(value: GenerationValue): boolean {
+    return (typeof value === "object" && value !== null) || Boolean(value);
+}
+
+/**
+ * Whether a test is true where generation settles it and evaluating it runs
+ * no code (`reads`: a property read may run a getter's); undefined where the
+ * run settles it.
+ */
+export function settledTest(
+    test: IrExpression,
+    reads: boolean,
+    known?: KnownTruthiness,
+): boolean | undefined {
+    if (hasEffects(test, reads)) return undefined;
+    return settledTruthiness(test, new Set(), known);
+}
+
+/** What a caller knows of a local's truthiness that generation does not (the engine reach's made objects). */
+export type KnownTruthiness = (local: IrLocal) => boolean | undefined;
+
+/**
+ * Whether a value is truthy where generation settles that, though not
+ * always the value itself: an engine object an operation made, an object,
+ * array or function literal whatever its members, a local `known` answers
+ * for, a never-reassigned local through its initializer, and `!`, `&&`,
+ * `||`, `??` and a conditional over
+ * such operands.
+ */
+function settledTruthiness(
+    expression: IrExpression,
+    seen: ReadonlySet<IrLocal> = new Set(),
+    known?: KnownTruthiness,
+): boolean | undefined {
+    const settle = (
+        each: IrExpression,
+        within: ReadonlySet<IrLocal> = seen,
+    ): boolean | undefined => settledTruthiness(each, within, known);
+    const value = generationValue(expression);
+    if (value !== UNKNOWN_AT_GENERATION) return generationTruthy(value);
+    if (madeEngineObject(expression)) return true;
+    const read = unview(expression);
+    switch (read.kind) {
+        case "object":
+        case "array":
+        case "closure":
+            return true;
+        case "local": {
+            const answered = known?.(read.local);
+            if (answered !== undefined) return answered;
+            const initializer = localInitializers.get(read.local);
+            if (read.local.reassigned || seen.has(read.local) || !initializer)
+                return undefined;
+            return settle(initializer, new Set([...seen, read.local]));
+        }
+        case "unary": {
+            const operand =
+                read.operator === "!" ? settle(read.operand) : undefined;
+            return operand === undefined ? undefined : !operand;
+        }
+        case "conditional": {
+            const test = settle(read.test);
+            return test === undefined
+                ? undefined
+                : settle(test ? read.then : read.otherwise);
+        }
+        // A program function's result where its body declares and evaluates,
+        // then returns one value: that value's.
+        case "call": {
+            const fn = programCallee(read);
+            const shape = fn && !fn.async && !fn.generator && returnedLast(fn);
+            return shape &&
+                shape.before.every(
+                    (each) =>
+                        each.kind === "declare" || each.kind === "expression",
+                )
+                ? settle(shape.returned)
+                : undefined;
+        }
+        case "logical": {
+            if (read.operator === "??") return undefined;
+            const left = settle(read.left);
+            if (left === undefined) return undefined;
+            return left === (read.operator === "||")
+                ? left
+                : settle(read.right);
+        }
+        default:
+            return undefined;
+    }
+}
+
+/**
+ * Whether a value is null or undefined where generation settles it (a
+ * `??`'s left, `settledTest`'s conditions); undefined where the run does.
+ */
+export function settledNullish(
+    value: IrExpression,
+    reads: boolean,
+): boolean | undefined {
+    if (hasEffects(value, reads)) return undefined;
+    const known = generationValue(value);
+    return known !== UNKNOWN_AT_GENERATION
+        ? known === null || known === undefined
+        : madeEngineObject(value)
+          ? false
+          : undefined;
+}
+
+/**
+ * Whether a value is an engine object an engine operation made: its call,
+ * through views and awaits and the locals never reassigned declared with
+ * it, typed one engine object kind (`engineHandleKind`) that is never null
+ * or undefined. Such a value is truthy wherever it is read.
+ */
+function madeEngineObject(
+    expression: IrExpression,
+    seen = new Set<IrLocal>(),
+): boolean {
+    const read = unview(expression);
+    if (read.kind === "await") return madeEngineObject(read.value, seen);
+    if (read.kind === "local") {
+        if (read.local.reassigned || seen.has(read.local)) return false;
+        seen.add(read.local);
+        const initializer = localInitializers.get(read.local);
+        return initializer !== undefined && madeEngineObject(initializer, seen);
+    }
+    return (
+        engineCallName(read) !== undefined &&
+        !read.type.isUnion() &&
+        engineHandleKind(read.type) !== undefined
+    );
+}
+
+/**
+ * An object literal whose spreads are object literals (`{ a, ...{ b } }`,
+ * a conditional spread `pruneSettledBranches` settled): the plain object
+ * literal of its members in source order, where each key is set once and
+ * the keys are its layout's, in their order. Nothing reads the spread
+ * object itself, and its fields evaluate where they did.
+ */
+function flattenLiteralSpreads(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (expression.kind !== "object-members") return undefined;
+            const names: string[] = [];
+            const values: IrExpression[] = [];
+            for (const member of expression.members) {
+                if (member.kind === "field") {
+                    const field = expression.layout.fields[member.field];
+                    if (!field) return undefined;
+                    names.push(field.name);
+                    values.push(member.value);
+                    continue;
+                }
+                const spread =
+                    member.kind === "spread" ? unview(member.value) : undefined;
+                if (spread?.kind !== "object") return undefined;
+                spread.layout.fields.forEach((field, index) => {
+                    const value = spread.fields[index];
+                    if (value) {
+                        names.push(field.name);
+                        values.push(value);
+                    }
+                });
+            }
+            // The plain literal evaluates its fields in its layout's order:
+            // two members that order swaps evaluate as in source order where
+            // one of them is inert.
+            const layout = expression.layout.fields.map((field) =>
+                names.indexOf(field.name),
+            );
+            if (
+                names.length !== layout.length ||
+                new Set(names).size !== names.length ||
+                layout.some((at) => at < 0) ||
+                layout.some((at, index) =>
+                    layout
+                        .slice(index + 1)
+                        .some(
+                            (later) =>
+                                later < at &&
+                                !inert(values[at]!) &&
+                                !inert(values[later]!),
+                        ),
+                )
+            )
+                return undefined;
+            return {
+                kind: "object",
+                node: expression.node,
+                type: expression.type,
+                layout: expression.layout,
+                fields: layout.map((at) => values[at]!),
+            };
+        });
+}
+
+/** Whether a value is constants and literals of them alone: its evaluation reads and writes nothing. */
+function inert(value: IrExpression): boolean {
+    let inert = true;
+    walker((each) => {
+        if (!["constant", "view", "array", "object"].includes(each.kind))
+            inert = false;
+    }).expression(value);
+    return inert;
+}
+
+/**
+ * Keeps only the branch an `if` or a conditional expression takes where
+ * generation settles its condition and evaluating it runs no code: the
+ * other branch is
+ * unreachable, and its machinery (an import, an engine operation) is not
+ * reached. A pruned conditional is its branch viewed at its type. A test
+ * of the page's canvas holds (`pageCanvasRead`).
+ */
+function pruneSettledBranches(program: IrProgram): void {
+    const reads = definesAccessors(program);
+    const settled = (test: IrExpression): boolean | undefined =>
+        settledTest(test, reads) ?? (pageCanvasRead(test) || undefined);
+    // The branches not taken, whose functions go once nothing else reaches them.
+    const dropped: (IrExpression | IrBlock)[] = [];
+    for (const fn of program.functions) {
+        pruneSettledIfs(fn.body, settled, dropped);
+        // A pruned branch may hold another settled conditional: until none.
+        for (let pruned = true; pruned;) {
+            pruned = false;
+            rewriteFunction(fn, (expression) => {
+                const taken =
+                    expression.kind === "conditional"
+                        ? settled(expression.test)
+                        : undefined;
+                if (expression.kind !== "conditional" || taken === undefined)
+                    return undefined;
+                pruned = true;
+                dropped.push(taken ? expression.otherwise : expression.then);
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "view",
+                    value: taken ? expression.then : expression.otherwise,
+                };
+            });
+        }
+    }
+    for (const branch of dropped) dropUnreachedFunctions(program, branch);
+}
+
+/**
+ * Keeps only the branch each `if` in `block` takes where `settled`
+ * decides its test; the branches not taken go to `dropped`.
+ */
+function pruneSettledIfs(
+    block: IrBlock,
+    settled: (test: IrExpression) => boolean | undefined,
+    dropped: (IrExpression | IrBlock)[],
+): void {
+    rewriteBlocks(block, (statement) => {
+        const taken =
+            statement.kind === "if" ? settled(statement.test) : undefined;
+        if (statement.kind !== "if" || taken === undefined) return undefined;
+        const branch = taken ? statement.then : statement.otherwise;
+        const other = taken ? statement.otherwise : statement.then;
+        if (other) dropped.push(other);
+        return branch ? { kind: "block", body: branch } : null;
+    });
+}
+
+/**
+ * The arguments the call sites pass a parameter, one per site, where every
+ * site passes it through the parameter (`parameterArguments`); undefined
+ * for another local. A caller checking a property of the argument (its
+ * provenance) checks each.
+ */
+export function passedArguments(
+    parameter: IrLocal,
+): readonly IrExpression[] | undefined {
+    return parameterArguments.get(parameter);
+}
+
+/**
+ * The argument every call site passes a parameter (`parameterArguments`),
+ * where generation knows them all to have the same primitive value, or to
+ * be the same part of a decoded document (`documentObjects`): the first
+ * of them; undefined otherwise.
+ */
+function knownArgument(parameter: IrLocal): IrExpression | undefined {
+    const passed = passedArguments(parameter);
+    if (!passed || passed.length === 0 || readingLocals.has(parameter))
+        return undefined;
+    readingLocals.add(parameter);
+    try {
+        const [first, ...rest] = passed.map(generationValue);
+        return first !== UNKNOWN_AT_GENERATION &&
+            (typeof first !== "object" ||
+                first === null ||
+                documentObjects.has(first)) &&
+            rest.every((value) => Object.is(value, first))
+            ? passed[0]
+            : undefined;
+    } finally {
+        readingLocals.delete(parameter);
+    }
+}
+
+/**
+ * Every value generation knows an expression holds wherever it runs: its
+ * value, each value a parameter's call sites pass it
+ * (`parameterArguments`), or each element of the read-only array literal
+ * a loop local takes in turn (`literalElements`); undefined where one is
+ * unknown.
+ */
+export function possibleValues(
+    expression: IrExpression,
+): readonly GenerationValue[] | undefined {
+    const known = generationValue(expression);
+    if (known !== UNKNOWN_AT_GENERATION) return [known];
+    const read = unview(expression);
+    if (read.kind !== "local" || readingLocals.has(read.local))
+        return undefined;
+    const iterable = read.local.reassigned
+        ? undefined
+        : loopIterables.get(read.local);
+    const passed = iterable
+        ? literalElements(iterable)
+        : passedArguments(read.local);
+    if (!passed || passed.length === 0) return undefined;
+    readingLocals.add(read.local);
+    try {
+        const values = passed.map(possibleValues);
+        return values.every((each) => each !== undefined)
+            ? values.flat()
+            : undefined;
+    } finally {
+        readingLocals.delete(read.local);
+    }
+}
+
+/**
+ * Every expression a value may be where it runs: the literal it is on the
+ * walk's path (`literalOf`), else itself, or for a parameter each
+ * argument its call sites pass it (`parameterArguments`, else
+ * `engineHandedArguments`), followed as `possibleValues` follows them;
+ * undefined for a parameter read within its own arguments.
+ */
+export function possibleExpressions(
+    expression: IrExpression,
+): readonly IrExpression[] | undefined {
+    const literal = literalOf(expression);
+    if (literal) return [literal];
+    const read = unview(expression);
+    const passed =
+        read.kind === "local"
+            ? (passedArguments(read.local) ??
+              engineHandedArguments.get(read.local))
+            : undefined;
+    if (read.kind !== "local" || !passed || passed.length === 0)
+        return [expression];
+    if (readingLocals.has(read.local)) return undefined;
+    readingLocals.add(read.local);
+    try {
+        const each = passed.map(possibleExpressions);
+        return each.every((one) => one !== undefined) ? each.flat() : undefined;
+    } finally {
+        readingLocals.delete(read.local);
+    }
+}
+
+/**
+ * Every object literal an expression may be (`possibleExpressions`, each
+ * one's `objectFields`); undefined where one is not a literal.
+ */
+export function possibleObjectFields(
+    expression: IrExpression,
+): readonly ReadonlyMap<string, IrExpression>[] | undefined {
+    const literals = possibleExpressions(expression)?.map(objectFields);
+    return literals?.every((each) => each !== undefined) ? literals : undefined;
+}
+
+/** An object literal's field `name`, through views; undefined when it has none. */
+export function objectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    return objectFields(expression)?.get(name);
+}
+
+/**
+ * An object literal's field `name` that nothing after it replaces
+ * (`{ ...defaults(), name: v }`): its last data member of that name, where
+ * no spread, run-time key or accessor of that name follows; undefined
+ * otherwise.
+ */
+export function finalObjectField(
+    expression: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object-members") return objectField(expression, name);
+    let found: IrExpression | undefined;
+    for (const member of object.members) {
+        const named =
+            (member.kind === "field" || member.kind === "accessor") &&
+            object.layout.fields[member.field]!.name === name;
+        if (member.kind === "field" && named) found = member.value;
+        else if (named || member.kind === "spread" || member.kind === "keyed")
+            found = undefined;
+    }
+    return found;
+}
+
+/**
+ * An options literal with its conditional spreads resolved
+ * (`...(test ? { a } : {})`): its fields, or its first such spread's test
+ * and the literal with each arm's fields in the spread's place.
+ */
+export type OptionLiteral =
+    | { readonly fields: ReadonlyMap<string, IrExpression> }
+    | {
+          readonly condition: IrExpression;
+          readonly then: OptionLiteral;
+          readonly otherwise: OptionLiteral;
+      };
+
+/**
+ * An options literal of plain fields and spreads of a test between two
+ * plain literals, or a test between two plain literals itself
+ * (`c ? { a } : { b }`), as its arms (`OptionLiteral`); undefined for
+ * another expression, and for a plain literal (`objectFields`).
+ */
+export function conditionalOptionLiteral(
+    expression: IrExpression,
+): OptionLiteral | undefined {
+    const object = unview(expression);
+    if (object.kind === "conditional") {
+        const then = objectFields(object.then);
+        const otherwise = objectFields(object.otherwise);
+        return then && otherwise
+            ? {
+                  condition: object.test,
+                  then: { fields: then },
+                  otherwise: { fields: otherwise },
+              }
+            : undefined;
+    }
+    if (
+        object.kind !== "object-members" ||
+        !object.members.some((member) => member.kind === "spread")
+    )
+        return undefined;
+    const literal = (
+        members: readonly IrObjectMember[],
+        fields: ReadonlyMap<string, IrExpression>,
+    ): OptionLiteral | undefined => {
+        const own = new Map(fields);
+        for (const [index, member] of members.entries()) {
+            if (member.kind === "field") {
+                own.set(object.layout.fields[member.field]!.name, member.value);
+                continue;
+            }
+            const spread =
+                member.kind === "spread" ? unview(member.value) : undefined;
+            if (spread?.kind !== "conditional") return undefined;
+            const arm = (value: IrExpression) => {
+                const armFields = objectFields(value);
+                return (
+                    armFields &&
+                    literal(
+                        members.slice(index + 1),
+                        new Map([...own, ...armFields]),
+                    )
+                );
+            };
+            const then = arm(spread.then);
+            const otherwise = arm(spread.otherwise);
+            return then && otherwise
+                ? { condition: spread.test, then, otherwise }
+                : undefined;
+        }
+        return { fields: own };
+    };
+    return literal(object.members, new Map());
+}
+
+/**
+ * An object literal's fields by name: a plain literal's, or the data
+ * members of a literal of data members alone (`object-members`, a case
+ * split's resolved spreads), the last setting a name winning; undefined
+ * for another value.
+ */
+export function objectFields(
+    expression: IrExpression,
+): ReadonlyMap<string, IrExpression> | undefined {
+    const object = unview(expression);
+    if (object.kind === "object")
+        return new Map(
+            object.layout.fields.map((field, index) => [
+                field.name,
+                object.fields[index]!,
+            ]),
+        );
+    if (
+        object.kind !== "object-members" ||
+        object.members.some((member) => member.kind !== "field")
+    )
+        return undefined;
+    const fields = new Map<string, IrExpression>();
+    for (const member of object.members)
+        if (member.kind === "field")
+            fields.set(object.layout.fields[member.field]!.name, member.value);
+    return fields;
+}
+
+/** A literal's fields (`objectFields`), each one named in `names`: `refuseKey` refuses another, at its value. */
+export function closedFields(
+    fields: ReadonlyMap<string, IrExpression>,
+    names: readonly string[],
+    refuseKey: (key: string, value: IrExpression) => never,
+): ReadonlyMap<string, IrExpression> {
+    for (const [key, value] of fields)
+        if (!names.includes(key)) refuseKey(key, value);
+    return fields;
+}
+
+/**
+ * An object literal that copies one value, then sets fields of its own
+ * (`{ ...run, defaultColor: color }`): the value it copies and its fields
+ * by name, in source order; undefined for another expression.
+ */
+export function copiedObjectFields(expression: IrExpression):
+    | {
+          readonly source: IrExpression;
+          readonly fields: ReadonlyMap<string, IrExpression>;
+      }
+    | undefined {
+    const object = unview(expression);
+    if (object.kind !== "object-members") return undefined;
+    const [first, ...rest] = object.members;
+    if (first?.kind !== "spread") return undefined;
+    const fields = new Map<string, IrExpression>();
+    for (const member of rest) {
+        if (member.kind !== "field") return undefined;
+        fields.set(object.layout.fields[member.field]!.name, member.value);
+    }
+    return { source: first.value, fields };
+}
+
+/**
+ * The values a `for...of` takes where generation knows them: an array
+ * literal written in place, or the one a local was declared with, which no
+ * read changes (`unchangedLocal`) and no store reaches through
+ * (`storedThrough`, `localsStoredThrough`), nor through the loop's local;
+ * object literals some of whose fields only the run knows are the partial
+ * records of the others (`partialRecords`).
+ */
+export function knownLoopElements(
+    loop: IrStatement & { kind: "for-of" },
+    storedThrough: ReadonlySet<IrLocal>,
+): readonly GenerationValue[] | undefined {
+    const read = unview(loop.iterable);
+    // An array literal written in place, which nothing else holds.
+    if (read.kind === "array" && !storedThrough.has(loop.local)) {
+        const value = generationValue(read);
+        return isGenerationList(value) ? value : partialRecords(read);
+    }
+    if (
+        read.kind !== "local" ||
+        !unchangedLocal(read.local) ||
+        storedThrough.has(read.local) ||
+        storedThrough.has(loop.local)
+    )
+        return undefined;
+    const initializer = localInitializer(read.local);
+    const value = initializer && generationValue(initializer);
+    return isGenerationList(value)
+        ? value
+        : initializer && partialRecords(unview(initializer));
+}
+
+/**
+ * The records an object literal's fields generation knows make, whose
+ * other fields it does not: read member by member only (`pathMember`), a
+ * read of the whole unknown (`generationValue`), so no fold sees a record
+ * missing a field the run holds.
+ */
+const partialRecordValues = new WeakSet<object>();
+
+/**
+ * An array literal of object literals as the partial records generation
+ * knows of its elements (`partialRecordValues`): a loop over rows that mix
+ * values generation knows with ones the run makes (`{ op: "union", label }`)
+ * reads the known ones per element. Undefined for another list.
+ */
+function partialRecords(
+    list: IrExpression,
+): readonly GenerationValue[] | undefined {
+    if (list.kind !== "array" || list.elements.some((each) => each.spread))
+        return undefined;
+    const records: GenerationValue[] = [];
+    for (const element of list.elements) {
+        const object = unview(element.value);
+        if (object.kind !== "object") return undefined;
+        const record: Record<string, GenerationValue> = {};
+        for (const [index, field] of object.layout.fields.entries()) {
+            const part = object.fields[index];
+            const value = part ? generationValue(part) : UNKNOWN_AT_GENERATION;
+            if (value !== UNKNOWN_AT_GENERATION) record[field.name] = value;
+        }
+        partialRecordValues.add(record);
+        records.push(record);
+    }
+    return records;
+}
+
+/**
+ * The engine's sample count from the count `createEngine` names
+ * (`knownEngineSampleCount`).
+ */
+export function engineSamples(named: 1 | 4 | undefined): 1 | 4 | undefined {
+    return knownEngineSampleCount(
+        named === undefined ? {} : { msaaSamples: named },
+    );
+}
+
+/**
+ * The sample count of the engine a value is (`engine.msaaSamples`): a
+ * local never reassigned holding `await createEngine(...)`, whose options
+ * name 1 or 4 or none (`engineSamples`), or another such local; a
+ * parameter every call site passes engines of one count
+ * (`parameterArguments`). Undefined for anything else.
+ */
+function engineSampleCount(value: IrExpression): 1 | 4 | undefined {
+    const read = unview(value);
+    if (
+        read.kind !== "local" ||
+        read.local.reassigned ||
+        readingLocals.has(read.local)
+    )
+        return undefined;
+    readingLocals.add(read.local);
+    try {
+        const passed = parameterArguments.get(read.local);
+        if (passed) {
+            const [first, ...rest] = passed.map(engineSampleCount);
+            return rest.every((count) => count === first) ? first : undefined;
+        }
+        const initializer = localInitializers.get(read.local);
+        const awaited = initializer && unview(initializer);
+        const made =
+            awaited?.kind === "await" ? unview(awaited.value) : awaited;
+        if (made?.kind !== "call" || engineCallName(made) !== "createEngine")
+            return initializer && engineSampleCount(initializer);
+        const options = made.arguments[1];
+        const named = options && objectField(options.value, "msaaSamples");
+        const count = named === undefined ? undefined : generationValue(named);
+        const samples =
+            typeof count === "number" && isSampleCount(count)
+                ? count
+                : undefined;
+        return options?.spread ||
+            (options && unview(options.value).kind !== "object") ||
+            (named !== undefined && samples === undefined)
+            ? undefined
+            : engineSamples(samples);
+    } finally {
+        readingLocals.delete(read.local);
+    }
+}
+
+/**
+ * The pinned export an engine call calls (`createSphere`): the package
+ * entry's, or a subpath module's the operations table names
+ * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
+ */
+export function engineCallName(expression: IrExpression): string | undefined {
+    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
+        return undefined;
+    const [module, name] = expression.callee.name.split("#");
+    return module === PINNED_PACKAGE ||
+        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        ? name
+        : undefined;
+}
+
+/** Whether a value is the call of an engine operation returning its detach function (`EngineOperation.detach`). */
+export function detachCall(value: IrExpression): boolean {
+    const name = engineCallName(unview(value));
+    return name !== undefined && engineOperation(name)?.detach === true;
+}
+
+/** The pinned export an engine constant reads (`spriteBlendAlpha`), or undefined for any other expression. */
+export function engineConstantName(
+    expression: IrExpression,
+): string | undefined {
+    const read = unview(expression);
+    if (read.kind !== "global") return undefined;
+    const [module, name] = read.name.split("#");
+    return module === PINNED_PACKAGE ? name : undefined;
+}
+
+/**
+ * The engine a call of a program function creates as its first argument
+ * (`run(await createEngine(canvas))`), held in a local of its own declared
+ * just before the call, as `engineLocal` finds the program's engine: the
+ * callee is a function, so nothing runs between the two.
+ */
+function hoistEngineArguments(program: IrProgram): void {
+    let next = freshLocalId(program);
+    for (const fn of program.functions) {
+        const hoist = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) hoist(nested);
+                const value =
+                    statement.kind === "declare"
+                        ? statement.initializer
+                        : statement.kind === "expression" ||
+                            statement.kind === "return"
+                          ? statement.value
+                          : undefined;
+                const awaited = value?.kind === "await" ? value : undefined;
+                const call = awaited?.value ?? value;
+                const created =
+                    call?.kind === "call" ? call.arguments[0] : undefined;
+                if (
+                    call?.kind !== "call" ||
+                    call.callee.kind !== "function" ||
+                    !created ||
+                    created.spread
+                )
+                    continue;
+                const creation = unview(created.value);
+                if (
+                    engineCallName(
+                        creation.kind === "await"
+                            ? unview(creation.value)
+                            : creation,
+                    ) !== "createEngine"
+                )
+                    continue;
+                const local: IrLocal = {
+                    id: next++,
+                    name: "engine",
+                    type: created.value.type,
+                    declaration: created.value.node,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                };
+                fn.locals.push(local);
+                const hoisted: IrExpression = {
+                    ...call,
+                    arguments: [
+                        {
+                            ...created,
+                            value: {
+                                kind: "local",
+                                local,
+                                node: created.value.node,
+                                type: created.value.type,
+                            },
+                        },
+                        ...call.arguments.slice(1),
+                    ],
+                };
+                const replaced = awaited
+                    ? { ...awaited, value: hoisted }
+                    : hoisted;
+                statements.splice(
+                    at,
+                    1,
+                    { kind: "declare", local, initializer: created.value },
+                    statement.kind === "declare"
+                        ? { ...statement, initializer: replaced }
+                        : statement.kind === "return"
+                          ? { ...statement, value: replaced }
+                          : { kind: "expression", value: replaced },
+                );
+                at++;
+            }
+        };
+        hoist(fn.body);
+    }
+}
+
+/**
+ * A local declared without the engine and assigned it once, by an
+ * expression statement of the function declaring it (`let engine = null;
+ * ... engine = await createEngine(canvas)`): that statement declares a
+ * local of its own holding the creation, the program's engine
+ * (`engineLocal`), which every read of the first one reads; emission
+ * spells a read past the block declaring it through the stored engine
+ * (`engineReference`).
+ */
+function declareAssignedEngine(program: IrProgram): void {
+    // Each local's writes: its declaration's value, its stores.
+    const writes = new Map<IrLocal, number>();
+    const wrote = (local: IrLocal): void => {
+        writes.set(local, (writes.get(local) ?? 0) + 1);
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "local"
+            )
+                wrote(expression.target.local);
+        });
+    const creation = (value: IrExpression): boolean => {
+        const created = unview(value);
+        return (
+            engineCallName(
+                created.kind === "await" ? unview(created.value) : created,
+            ) === "createEngine"
+        );
+    };
+    let next = freshLocalId(program);
+    for (const fn of program.functions) {
+        // The locals `fn` declares with no value or an absent one.
+        const declaredAbsent = new Set<IrLocal>();
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    (!statement.initializer ||
+                        generationValue(statement.initializer) === null ||
+                        generationValue(statement.initializer) === undefined)
+                )
+                    declaredAbsent.add(statement.local);
+            },
+        );
+        const engines = new Map<IrLocal, IrLocal>();
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const store = unview(statement.value);
+            if (
+                store.kind !== "assign" ||
+                store.operator !== undefined ||
+                store.target.kind !== "local" ||
+                !declaredAbsent.has(store.target.local) ||
+                writes.get(store.target.local) !== 1 ||
+                !creation(store.value)
+            )
+                return undefined;
+            const assigned = store.target.local;
+            const local: IrLocal = {
+                id: next++,
+                name: assigned.name,
+                type: store.value.type,
+                declaration: store.node,
+                function: fn,
+                captured: assigned.captured,
+                reassigned: false,
+            };
+            fn.locals.push(local);
+            engines.set(assigned, local);
+            return { kind: "declare", local, initializer: store.value };
+        });
+        if (engines.size === 0) continue;
+        for (const each of program.functions)
+            rewriteFunction(each, (expression) => {
+                const engine =
+                    expression.kind === "local"
+                        ? engines.get(expression.local)
+                        : undefined;
+                return engine && { ...expression, local: engine };
+            });
+    }
+}
+
+/**
+ * The local `createEngine`'s result is declared in, its await settled or
+ * not (a realm program creates its engine behind one); refuses a second
+ * engine.
+ */
+function engineLocal(program: IrProgram): IrLocal | undefined {
+    let found: IrLocal | undefined;
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (statement.kind !== "declare" || !statement.initializer)
+                    return;
+                const created = unview(statement.initializer);
+                if (
+                    engineCallName(
+                        created.kind === "await"
+                            ? unview(created.value)
+                            : created,
+                    ) !== "createEngine"
+                )
+                    return;
+                const site = statement.initializer.node;
+                if (found)
+                    return refusalUnit(
+                        undefined,
+                        () =>
+                            refuse(
+                                site,
+                                "A program creating a second engine is not spelled yet.",
+                            ),
+                        () => undefined,
+                    );
+                found = statement.local;
+            },
+        );
+    return found;
+}
+
+/**
+ * The first await of `fn` the engine stage does not settle (one not of
+ * an engine operation the runtime completes before it returns), which
+ * keeps `fn` asynchronous; undefined when `fn` has none.
+ */
+export function unsettledAwait(
+    fn: IrFunction,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    let found: IrExpression | undefined;
+    walkFunction(fn, (expression) => {
+        if (
+            !found &&
+            expression.kind === "await" &&
+            !settledAwait(expression, checker)
+        )
+            found = expression;
+    });
+    return found;
+}
+
+/**
+ * The operation an expression awaits, when it is an engine operation the
+ * runtime completes before it returns: settled, it has the await's type
+ * (the operation's result, not its promise).
+ */
+function settledAwait(
+    expression: IrExpression,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (expression.kind !== "await") return undefined;
+    // An engine operation the runtime completes before it returns, or a
+    // call of a program helper the stage made synchronous (`settledHelpers`).
+    const settled = (value: IrExpression, type: ts.Type | undefined) => {
+        const name = engineCallName(value);
+        const completes =
+            name !== undefined
+                ? engineOperation(name)?.synchronous === true
+                : value.kind === "call" &&
+                  value.callee.kind === "function" &&
+                  settledHelpers.has(value.callee.function);
+        return completes && type !== undefined ? { ...value, type } : undefined;
+    };
+    // `await Promise.all([op, ...])` over operations the runtime completes
+    // before they return: the array of their results, in order; an element
+    // `op.then(fn)` whose reaction runs at once, `fn`'s (`settledReaction`).
+    const all = expression.value;
+    if (
+        all.kind === "call" &&
+        all.callee.kind === "intrinsic" &&
+        all.callee.name === "Promise.all" &&
+        all.callee.receiver === undefined &&
+        all.arguments.length === 1 &&
+        !all.arguments[0]!.spread
+    ) {
+        const list = all.arguments[0]!.value;
+        if (list.kind !== "array") return undefined;
+        const elements: IrArgument[] = [];
+        for (const element of list.elements) {
+            const type = element.spread
+                ? undefined
+                : checker.getAwaitedType(element.value.type);
+            const value = element.spread
+                ? undefined
+                : (settled(element.value, type) ??
+                  settledReaction(element.value, type, checker, settled));
+            if (!value) return undefined;
+            elements.push({ spread: false, value });
+        }
+        return { ...list, type: expression.type, elements };
+    }
+    return settled(expression.value, expression.type);
+}
+
+/**
+ * Per program (by its checker), whether the reactions a `then` call
+ * registers may run at once, ahead of the code after it
+ * (`reactionOrderIsUnobservable`): the stage's
+ * `order`.
+ */
+const reactionsAtOnce = new WeakMap<
+    ts.TypeChecker,
+    (call: ts.CallExpression) => boolean
+>();
+
+/**
+ * `op(...).then(fn)` over an operation the runtime completes before it
+ * returns (`settle`), where its reaction may run at once
+ * (`reactionsAtOnce`), `fn` a function literal neither async nor a
+ * generator: the call of `fn` with what the operation settles, of the
+ * reaction's result `type`.
+ */
+function settledReaction(
+    value: IrExpression,
+    type: ts.Type | undefined,
+    checker: ts.TypeChecker,
+    settle: (
+        value: IrExpression,
+        type: ts.Type | undefined,
+    ) => IrExpression | undefined,
+): IrExpression | undefined {
+    const promise =
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.name === "Promise.prototype.then"
+            ? value.callee.receiver
+            : undefined;
+    const reaction =
+        value.kind === "call" &&
+        value.arguments.length === 1 &&
+        !value.arguments[0]!.spread
+            ? value.arguments[0]!.value
+            : undefined;
+    const fn = reaction && unview(reaction);
+    const settled =
+        promise && settle(promise, checker.getAwaitedType(promise.type));
+    return settled &&
+        type &&
+        reaction &&
+        fn?.kind === "closure" &&
+        !fn.function.async &&
+        !fn.function.generator &&
+        ts.isCallExpression(value.node) &&
+        reactionsAtOnce.get(checker)?.(value.node)
+        ? {
+              node: value.node,
+              type,
+              kind: "call",
+              callee: { kind: "value", value: reaction },
+              arguments: [{ spread: false, value: settled }],
+              optional: false,
+          }
+        : undefined;
+}
+
+/** The async program helpers `settleAwaitedHelpers` made synchronous. */
+const settledHelpers = new WeakSet<IrFunction>();
+
+/**
+ * Makes synchronous each async program function (not the entry) whose every
+ * await settles (`settleAwaits`), every call of which the program awaits
+ * and none takes as a value, or whose every call starts an activation that
+ * may run to its end where it starts (`startedAtOnce`, where the program's
+ * surface canvases allow it outside a realm: `surfaceCanvasesOutsideRealm`),
+ * and none of whose
+ * returns hands back a promise: innermost first, so the awaits of its calls
+ * settle in turn (`settledAwait`). As a synchronous await, nothing else
+ * runs while one is pending. The awaits settled in them.
+ */
+function settleAwaitedHelpers(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    order: ReactionOrderContext | undefined,
+): readonly ts.Node[] {
+    const settled: ts.Node[] = [];
+    // An activation run where it starts may leave the program outside a
+    // realm: only where its surface canvases are read as one spells them.
+    const started =
+        order && surfaceCanvasesOutsideRealm(program) ? order : undefined;
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const fn of program.functions) {
+            if (
+                !fn.async ||
+                fn.generator ||
+                fn === program.entry ||
+                !(
+                    onlyAwaited(program, fn) ||
+                    (started && startedAtOnce(program, fn, started))
+                ) ||
+                returnsPromise(fn, checker)
+            )
+                continue;
+            const awaited = checker.getAwaitedType(fn.returnType);
+            if (!awaited) continue;
+            const inner = settleAwaits(fn, checker);
+            if (!inner) continue;
+            fn.returnType = awaited;
+            settledHelpers.add(fn);
+            settled.push(...inner);
+            changed = true;
+        }
+    }
+    return settled;
+}
+
+/** A store on an engine object (a mesh's material), which the reach records where it knows the object. */
+export function engineStore(expression: IrExpression): boolean {
+    return (
+        expression.kind === "assign" &&
+        expression.target.kind === "property" &&
+        engineHandleKind(unview(expression.target.object).type) !== undefined
+    );
+}
+
+/**
+ * The functions running engine operations: calling one, storing on an
+ * engine object (`engineStore`), or calling or constructing a function
+ * that does.
+ */
+export function functionsRunningEngine(program: IrProgram): Set<IrFunction> {
+    const callees = new Map<IrFunction, Set<IrFunction>>();
+    const running = new Set<IrFunction>();
+    for (const fn of program.functions) {
+        const called = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (
+                engineCallName(expression) !== undefined ||
+                engineStore(expression)
+            )
+                running.add(fn);
+            else if (programCallee(expression))
+                called.add(programCallee(expression)!);
+            else if (expression.kind === "new" && expression.class.construct)
+                called.add(expression.class.construct);
+        });
+        callees.set(fn, called);
+    }
+    for (let grew = true; grew;) {
+        grew = false;
+        for (const [fn, called] of callees)
+            if (
+                !running.has(fn) &&
+                [...called].some((each) => running.has(each))
+            ) {
+                running.add(fn);
+                grew = true;
+            }
+    }
+    return running;
+}
+
+/**
+ * Whether the program calls `fn` by name at one site at least, each awaited,
+ * and takes it as a value nowhere. A call that is an element of an awaited
+ * `Promise.all([...])` is awaited too: that input runs in order, each
+ * element to completion (an ordered setup input).
+ */
+function onlyAwaited(program: IrProgram, fn: IrFunction): boolean {
+    let calls = 0;
+    let awaited = 0;
+    const callsFn = (value: IrExpression): boolean =>
+        value.kind === "call" &&
+        value.callee.kind === "function" &&
+        value.callee.function === fn;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (expression.kind === "closure" && expression.function === fn)
+                calls = Number.POSITIVE_INFINITY;
+            if (callsFn(expression)) calls++;
+            const operand =
+                expression.kind === "await"
+                    ? unview(expression.value)
+                    : undefined;
+            if (operand && callsFn(operand)) awaited++;
+            const list =
+                operand?.kind === "call" &&
+                operand.callee.kind === "intrinsic" &&
+                operand.callee.name === "Promise.all" &&
+                operand.callee.receiver === undefined &&
+                operand.arguments.length === 1 &&
+                !operand.arguments[0]!.spread
+                    ? operand.arguments[0]!.value
+                    : undefined;
+            if (list?.kind === "array")
+                for (const element of list.elements)
+                    if (!element.spread && callsFn(element.value)) awaited++;
+        });
+    return calls > 0 && calls === awaited;
+}
+
+/**
+ * Whether every call of `fn` is a statement (`void f()` included), called
+ * by name or through a local its closure initializes and every read of
+ * which calls it, whose activation may run to its end where it starts
+ * (`activationOrderIsUnobservable`): what it runs
+ * after its first await and what JavaScript runs before that touch
+ * disjoint state.
+ */
+function startedAtOnce(
+    program: IrProgram,
+    fn: IrFunction,
+    order: ReactionOrderContext,
+): boolean {
+    const declaration = fn.declaration;
+    if (!isSupportedFunction(declaration)) return false;
+    // The locals its closure initializes.
+    const holders = new Set<IrLocal>();
+    for (const each of program.functions)
+        rewriteBlocks(each.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const value = unview(statement.initializer);
+            if (
+                value.kind === "closure" &&
+                value.function === fn &&
+                !statement.local.reassigned
+            )
+                holders.add(statement.local);
+            return undefined;
+        });
+    const held = (value: IrExpression): boolean =>
+        value.kind === "local" && holders.has(value.local);
+    const calls = (value: IrExpression): boolean =>
+        value.kind === "call" &&
+        ((value.callee.kind === "function" && value.callee.function === fn) ||
+            (value.callee.kind === "value" &&
+                held(unview(value.callee.value))));
+    // Each statement's call, and the closure and reads the calls and the
+    // holders account for.
+    const started: IrExpression[] = [];
+    const accounted = new Set<IrExpression>();
+    for (const each of program.functions)
+        rewriteBlocks(each.body, (statement) => {
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                holders.has(statement.local)
+            )
+                accounted.add(unview(statement.initializer));
+            if (statement.kind !== "expression") return undefined;
+            const value = unview(statement.value);
+            const call =
+                value.kind === "unary" && value.operator === "void"
+                    ? unview(value.operand)
+                    : value;
+            if (call.kind !== "call" || !calls(call)) return undefined;
+            started.push(call);
+            if (call.callee.kind === "value")
+                accounted.add(unview(call.callee.value));
+            return undefined;
+        });
+    let other = false;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (accounted.has(expression)) return;
+            if (
+                (expression.kind === "closure" && expression.function === fn) ||
+                held(expression) ||
+                (calls(expression) && !started.includes(expression))
+            )
+                other = true;
+        });
+    return (
+        !other &&
+        started.length > 0 &&
+        started.every(
+            (call) =>
+                ts.isCallExpression(call.node) &&
+                activationOrderIsUnobservable(order, call.node, declaration),
+        )
+    );
+}
+
+/** Whether a return of `fn`'s own body hands back a value its awaiter would unwrap. */
+function returnsPromise(fn: IrFunction, checker: ts.TypeChecker): boolean {
+    let promise = false;
+    walker(
+        () => undefined,
+        (statement) => {
+            if (
+                statement.kind === "return" &&
+                statement.value &&
+                checker.getAwaitedType(statement.value.type) !==
+                    statement.value.type
+            )
+                promise = true;
+        },
+    ).block(fn.body);
+    return promise;
+}
+
+/**
+ * Makes `fn` synchronous when every await of its body awaits an engine
+ * operation the runtime completes before it returns, dropping them; the
+ * awaits it settled, or undefined when one does not settle (it stays
+ * async).
+ */
+function settleAwaits(
+    fn: IrFunction,
+    checker: ts.TypeChecker,
+): readonly ts.Node[] | undefined {
+    let awaits = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind === "await") awaits++;
+    });
+    // A frame yield emission places: at the top level of a body that runs
+    // startEngine (`isFrameYieldStatement`).
+    const startsEngine = fn.body.statements.some(isEngineStartStatement);
+    const yields = new Set(startsEngine ? fn.body.statements : []);
+    const settleable: IrExpression[] = [];
+    countBlocks(fn.body, (statement) =>
+        settleStatement(statement, settleable, checker, yields),
+    );
+    if (settleable.length !== awaits) return undefined;
+    const settledAwaits: IrExpression[] = [];
+    rewriteBlocks(fn.body, (statement) =>
+        settleStatement(statement, settledAwaits, checker, yields),
+    );
+    fn.async = false;
+    return settledAwaits.map((expression) => expression.node);
+}
+
+/**
+ * `main().catch(reporter)` at the top level of a program without an
+ * engine, whose reporter only reports (`hasOnlyReportingEffects`: a
+ * dataset error, a diagnostic element, the console): the call alone, the native uncaught-error report
+ * standing in, its reporter's functions gone.
+ */
+function dropEntryReporter(program: IrProgram, checker: ts.TypeChecker): void {
+    const statements = program.entry.body.statements;
+    for (const [index, statement] of statements.entries()) {
+        if (statement.kind !== "expression") continue;
+        const value = statement.value;
+        const promise =
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Promise.prototype.catch"
+                ? value.callee.receiver
+                : undefined;
+        const [handler] = value.kind === "call" ? value.arguments : [];
+        const reporter =
+            handler && !handler.spread ? unview(handler.value) : undefined;
+        if (
+            promise?.kind !== "call" ||
+            promise.callee.kind !== "function" ||
+            !promise.callee.function.async ||
+            value.kind !== "call" ||
+            value.arguments.length !== 1 ||
+            reporter?.kind !== "closure" ||
+            !ts.isExpression(reporter.function.declaration) ||
+            !hasOnlyReportingEffects(checker, reporter.function.declaration, {
+                ownedRejection: true,
+                allowReportingDom: true,
+                isUnobservedWrite: () => false,
+            })
+        )
+            continue;
+        statements[index] = { kind: "expression", value: promise };
+        dropUnreachedFunctions(program, value);
+        return;
+    }
+}
+
+/**
+ * `main().catch(handler)`, `main();` or `void main();` at the top level,
+ * made synchronous when `settle` and its awaits all settle; the entry
+ * may be a helper called with
+ * arguments (`runScene(options).catch(handler)`), none spread.
+ */
+function settleEntryWrapper(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    settle: boolean,
+): { function: IrFunction; settled: readonly ts.Node[] } | undefined {
+    // A top-level call, or the one call of the block a settled test left
+    // (`if (canvas) void scene(canvas);`, the page canvas holding:
+    // `pageCanvasRead`).
+    const sites = program.entry.body.statements.flatMap(
+        (statement, index, statements) =>
+            statement.kind === "block" && statement.body.statements.length === 1
+                ? [{ statements: statement.body.statements, index: 0 }]
+                : [{ statements, index }],
+    );
+    for (const { statements, index } of sites) {
+        const statement = statements[index]!;
+        if (statement.kind !== "expression") continue;
+        const value = statement.value;
+        const voided =
+            value.kind === "unary" && value.operator === "void"
+                ? value.operand
+                : value;
+        const call =
+            voided.kind === "call" &&
+            voided.callee.kind === "intrinsic" &&
+            voided.callee.name === "Promise.prototype.catch"
+                ? voided.callee.receiver
+                : voided;
+        if (
+            !call ||
+            call.kind !== "call" ||
+            call.callee.kind !== "function" ||
+            call.arguments.some((argument) => argument.spread)
+        )
+            continue;
+        const fn = call.callee.function;
+        if (!fn.async || fn.generator || calledElsewhere(program, fn, call))
+            continue;
+        // Every await must settle, or none is: the function stays async,
+        // its call as written (a realm program).
+        const settled = settle ? settleAwaits(fn, checker) : undefined;
+        if (!settled) return { function: fn, settled: [] };
+        // Its call yields what its promise held (`Promise<void>` is `void`).
+        const awaited = checker.getAwaitedType(fn.returnType);
+        if (!awaited)
+            refuse(
+                fn.declaration,
+                "An entry wrapper whose result the checker cannot unwrap.",
+            );
+        fn.returnType = awaited;
+        statements[index] = { kind: "expression", value: call };
+        // The handler reported the wrapper's rejection in the browser; the
+        // native uncaught-error report stands in, so its functions go.
+        if (value !== call) dropUnreachedFunctions(program, value);
+        return { function: fn, settled };
+    }
+    return undefined;
+}
+
+/**
+ * Removes the function declarations nothing calls or reads (a shared
+ * module's export the entry does not use): only a call by name or a read
+ * as a value (`referencedFunctions`) runs a declared function. Every other
+ * function (the entry, a method, an accessor, an arrow) stands for itself,
+ * and keeps what it reaches.
+ */
+export function dropUncalledDeclarations(program: IrProgram): void {
+    const declarations = new Set(
+        program.functions.filter(
+            (fn) =>
+                fn !== program.entry &&
+                ts.isFunctionDeclaration(fn.declaration),
+        ),
+    );
+    // Every other function stands: a method, an accessor or a class member
+    // runs through its object or class, not a call by name.
+    const live = reachedFunctions(
+        program.functions.filter((fn) => !declarations.has(fn)),
+    );
+    if (live.size !== program.functions.length)
+        program.functions = program.functions.filter((fn) => live.has(fn));
+}
+
+/**
+ * Removes the functions `dropped` (an expression or a block the stage took
+ * out of the program) referenced that the entry no longer reaches.
+ */
+export function dropUnreachedFunctions(
+    program: IrProgram,
+    dropped: IrExpression | IrBlock,
+): void {
+    // A class's members run through its instances and its class, which no
+    // call by name reaches: they stand, with what they reach.
+    const kept = reachedFunctions([
+        ...programRoots(program),
+        ...program.functions.filter((fn) => fn.owner !== undefined),
+    ]);
+    const handlers: IrFunction[] = [];
+    const walk = walker((expression) => {
+        handlers.push(...referencedFunctions(expression));
+    });
+    if ("statements" in dropped) walk.block(dropped);
+    else walk.expression(dropped);
+    const gone = reachedFunctions(handlers);
+    program.functions = program.functions.filter(
+        (fn) => kept.has(fn) || !gone.has(fn),
+    );
+}
+
+/** The functions a run starts at: the entry, and the page's startup scripts. */
+export function programRoots(program: IrProgram): IrFunction[] {
+    return [program.entry, ...program.startup];
+}
+
+/**
+ * The functions an expression references: a call by name's, a closure's,
+ * and an object literal's accessor halves (`get k() {}`, which a read of
+ * the object runs).
+ */
+function referencedFunctions(expression: IrExpression): IrFunction[] {
+    if (expression.kind === "closure") return [expression.function];
+    if (expression.kind === "call" && expression.callee.kind === "function")
+        return [expression.callee.function];
+    if (expression.kind === "object-members")
+        return expression.members.flatMap((member) =>
+            member.kind === "accessor"
+                ? [member.get, member.set].filter(
+                      (half): half is IrFunction => half !== undefined,
+                  )
+                : [],
+        );
+    return [];
+}
+
+/**
+ * The functions `roots` reach, themselves included, through the calls by
+ * name and the closures their bodies hold, the expressions `skipped`
+ * answers for aside.
+ */
+export function reachedFunctions(
+    roots: Iterable<IrFunction>,
+    skipped?: (expression: IrExpression) => boolean,
+): Set<IrFunction> {
+    const reached = new Set<IrFunction>();
+    const pending = [...roots];
+    for (let fn = pending.pop(); fn; fn = pending.pop()) {
+        if (reached.has(fn)) continue;
+        reached.add(fn);
+        walkFunction(fn, (expression) => {
+            if (skipped?.(expression)) return;
+            for (const target of referencedFunctions(expression))
+                if (!reached.has(target)) pending.push(target);
+        });
+    }
+    return reached;
+}
+
+/** Whether anything but `call` reaches `fn`: another call, a closure of it. */
+function calledElsewhere(
+    program: IrProgram,
+    fn: IrFunction,
+    call: IrExpression,
+): boolean {
+    let elsewhere = false;
+    for (const each of program.functions)
+        walkFunction(each, (expression) => {
+            if (
+                expression !== call &&
+                ((expression.kind === "closure" &&
+                    expression.function === fn) ||
+                    (expression.kind === "call" &&
+                        expression.callee.kind === "function" &&
+                        expression.callee.function === fn))
+            )
+                elsewhere = true;
+        });
+    return elsewhere;
+}
+
+/**
+ * A statement with the awaits of settled engine operations its value holds
+ * dropped, each await recorded in `settled`; undefined when it holds none.
+ */
+function settleStatement(
+    statement: IrStatement,
+    settled: IrExpression[],
+    checker: ts.TypeChecker,
+    yields: ReadonlySet<IrStatement>,
+): IrStatement | undefined {
+    // `await <frame yield>;` (`isFrameYield`) where emission places it
+    // (`yields`): no value, a frame boundary (`isFrameYieldStatement`).
+    const awaited =
+        statement.kind === "expression" ? unview(statement.value) : undefined;
+    if (
+        yields.has(statement) &&
+        awaited?.kind === "await" &&
+        ts.isExpression(awaited.value.node) &&
+        isFrameYield(
+            awaited.value.node,
+            (expression) => libraryGlobal(checker, expression),
+            unwrapExpression,
+        )
+    ) {
+        settled.push(awaited);
+        frameYields.set(awaited.node, awaited.value);
+        return {
+            kind: "expression",
+            value: {
+                kind: "constant",
+                value: undefined,
+                node: awaited.node,
+                type: checker.getUndefinedType(),
+            },
+        };
+    }
+    if (statement.kind === "expression") {
+        const value = settleIn(statement.value, settled, checker);
+        if (value === statement.value) return undefined;
+        // A discarded `await Promise.all([...])` settles to its elements,
+        // each a statement run in order.
+        const discarded = unview(statement.value).kind === "await";
+        return discarded && value.kind === "array"
+            ? {
+                  kind: "block",
+                  body: {
+                      statements: value.elements.map((element) => ({
+                          kind: "expression",
+                          value: element.value,
+                      })),
+                  },
+              }
+            : { kind: "expression", value };
+    }
+    if (statement.kind === "declare" && statement.initializer) {
+        const initializer = settleIn(statement.initializer, settled, checker);
+        return initializer === statement.initializer
+            ? undefined
+            : { ...statement, initializer };
+    }
+    // `return await op(...)`: the operation's result, returned.
+    if (statement.kind === "return" && statement.value) {
+        const value = settleIn(statement.value, settled, checker);
+        return value === statement.value ? undefined : { ...statement, value };
+    }
+    return undefined;
+}
+
+/**
+ * `expression` with the awaits of settled engine operations dropped, where
+ * it is one, or one is an argument of the calls, a stored value or a view
+ * it is (`addToScene(scene, await loadGltf(engine, url))`); the same
+ * expression when it holds none there.
+ */
+function settleIn(
+    expression: IrExpression,
+    settled: IrExpression[],
+    checker: ts.TypeChecker,
+): IrExpression {
+    const operation = settledAwait(expression, checker);
+    if (operation) {
+        settled.push(expression);
+        return settleIn(operation, settled, checker);
+    }
+    switch (expression.kind) {
+        case "view": {
+            const value = settleIn(expression.value, settled, checker);
+            return value === expression.value
+                ? expression
+                : { ...expression, value };
+        }
+        case "assign": {
+            const value = settleIn(expression.value, settled, checker);
+            return value === expression.value
+                ? expression
+                : { ...expression, value };
+        }
+        case "call": {
+            let changed = false;
+            const args = expression.arguments.map((argument) => {
+                const value = settleIn(argument.value, settled, checker);
+                if (value === argument.value) return argument;
+                changed = true;
+                return { ...argument, value };
+            });
+            return changed ? { ...expression, arguments: args } : expression;
+        }
+        default:
+            return expression;
+    }
+}
+
+/** Whether a rewrite's answer is a list of statements, not one. */
+function isStatementList(
+    answer: IrStatement | readonly IrStatement[],
+): answer is readonly IrStatement[] {
+    return Array.isArray(answer);
+}
+
+/**
+ * Rewrites every statement `rewrite` answers for, in `block` and the
+ * blocks nested in it, in place; the statements it rewrote, as they were.
+ * `null` erases a statement; a list takes its place in the block, its
+ * declarations the block's own.
+ */
+export function rewriteBlocks(
+    block: IrBlock,
+    rewrite: (
+        statement: IrStatement,
+    ) => IrStatement | readonly IrStatement[] | null | undefined,
+): IrStatement[] {
+    const rewrote: IrStatement[] = [];
+    const statements = block.statements;
+    for (let index = 0; index < statements.length;) {
+        const statement = statements[index]!;
+        const rewritten = rewrite(statement);
+        if (rewritten !== undefined) rewrote.push(statement);
+        if (rewritten === null) {
+            statements.splice(index, 1);
+            continue;
+        }
+        const current: readonly IrStatement[] =
+            rewritten === undefined
+                ? [statement]
+                : isStatementList(rewritten)
+                  ? rewritten
+                  : [rewritten];
+        statements.splice(index, 1, ...current);
+        for (const each of current)
+            for (const nested of nestedBlocks(each))
+                rewrote.push(...rewriteBlocks(nested, rewrite));
+        index += current.length;
+    }
+    return rewrote;
+}
+
+/**
+ * A destructured array literal (`const [a, , b] = await Promise.all([...])`
+ * once settled) a slot of which nothing reads: unpacked, each element in
+ * order the initializer of the local that reads it, or a statement where
+ * none does. No tuple then stores a slot nothing reads, which an operation
+ * of no native result (`loadEnvironment`'s) cannot fill.
+ */
+function unpackDestructuredArrays(program: IrProgram): void {
+    for (const fn of program.functions) {
+        const reads = new Map<IrLocal, number>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local")
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+        });
+        const unpack = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) unpack(nested);
+                if (
+                    statement.kind !== "declare" ||
+                    statement.local.captured ||
+                    statement.local.reassigned
+                )
+                    continue;
+                const array = statement.initializer;
+                if (
+                    array?.kind !== "array" ||
+                    array.elements.some((element) => element.spread)
+                )
+                    continue;
+                const slots = new Map<number, IrStatement>();
+                let next = at + 1;
+                for (; next < statements.length; next++) {
+                    const read = statements[next]!;
+                    const index =
+                        read.kind === "declare"
+                            ? constantSlotOf(read.initializer, statement.local)
+                            : undefined;
+                    if (
+                        index === undefined ||
+                        index >= array.elements.length ||
+                        slots.has(index)
+                    )
+                        break;
+                    slots.set(index, read);
+                }
+                if (
+                    slots.size === array.elements.length ||
+                    slots.size !== (reads.get(statement.local) ?? 0)
+                )
+                    continue;
+                const unpacked = array.elements.map(
+                    (element, index): IrStatement => {
+                        const slot = slots.get(index);
+                        return slot?.kind === "declare"
+                            ? { ...slot, initializer: element.value }
+                            : { kind: "expression", value: element.value };
+                    },
+                );
+                statements.splice(at, next - at, ...unpacked);
+                fn.locals.splice(fn.locals.indexOf(statement.local), 1);
+                at += unpacked.length - 1;
+            }
+        };
+        unpack(fn.body);
+    }
+}
+
+/** The components a scene node's vector or quaternion alias is read or written by. */
+const VECTOR_COMPONENTS: readonly string[] = ["x", "y", "z", "w"];
+
+/**
+ * A local that aliases an engine object's property, each read of it the
+ * property read itself:
+ * - `const p = mesh.position` (a scene node's transform vector, which the
+ *   pin hands out live), so `p.x`, `p.x = v` and `p.set(...)` reach the
+ *   engine object's vector as written in place. The node is the one the
+ *   declaration reads (a local of its own where it is not a local), which
+ *   nothing in the declaring block assigns, writes through or mutates, in
+ *   a block that calls nothing but engine operations, engine objects'
+ *   methods and intrinsics on other values.
+ * - `const { rt, rst } = task.config`'s temporary, read only for those
+ *   targets by the declarations right after it (the pattern's own), which
+ *   emission reads off the task (`renderTaskTargetRead`); the config's
+ *   other fields are not reached.
+ * Any other alias stays, and refuses.
+ */
+function inlineEngineAliases(program: IrProgram): void {
+    let nextId = freshLocalId(program);
+    // A local's reads, the ones that read a component or call `set`, and
+    // the ones that read a task config's target.
+    const reads = new Map<IrLocal, number>();
+    const componentReads = new Map<IrLocal, number>();
+    const targetReads = new Map<IrLocal, number>();
+    const count = (counts: Map<IrLocal, number>, local: IrLocal): void => {
+        counts.set(local, (counts.get(local) ?? 0) + 1);
+    };
+    const aliasOf = (value: IrExpression): IrLocal | undefined => {
+        const read = unview(value);
+        return read.kind === "local" ? read.local : undefined;
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local") count(reads, expression.local);
+            const component =
+                expression.kind === "property" &&
+                VECTOR_COMPONENTS.includes(expression.name)
+                    ? aliasOf(expression.object)
+                    : (expression.kind === "assign" ||
+                            expression.kind === "update") &&
+                        expression.target.kind === "property" &&
+                        VECTOR_COMPONENTS.includes(expression.target.name)
+                      ? aliasOf(expression.target.object)
+                      : expression.kind === "call" &&
+                          expression.callee.kind === "method" &&
+                          expression.callee.name === "set"
+                        ? aliasOf(expression.callee.receiver)
+                        : undefined;
+            if (component) count(componentReads, component);
+            const target =
+                expression.kind === "property" &&
+                (expression.name === "rt" || expression.name === "rst")
+                    ? aliasOf(expression.object)
+                    : undefined;
+            if (target) count(targetReads, target);
+        });
+    // Whether the `count` statements after `at` are the declarations that
+    // read `alias`'s targets, one each: a destructuring's.
+    const destructured = (
+        statements: readonly IrStatement[],
+        at: number,
+        alias: IrLocal,
+        count: number,
+    ): boolean =>
+        count > 0 &&
+        statements.slice(at + 1, at + 1 + count).every((statement) => {
+            const read =
+                statement.kind === "declare" && statement.initializer
+                    ? unview(statement.initializer)
+                    : undefined;
+            return read?.kind === "property" && aliasOf(read.object) === alias;
+        });
+    // Whether a value is an engine object's transform vector: a method of
+    // it writes the vector, which changes no object a local holds.
+    const nodeVector = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return (
+            read.kind === "property" &&
+            sceneNodeTransformDescriptor(read.name) !== undefined &&
+            engineHandleKind(unview(read.object).type) !== undefined
+        );
+    };
+    // Whether a program function writes only its own locals and calls only
+    // intrinsics on no receiver and functions as pure (a cycle is not).
+    const purity = new Map<IrFunction, boolean>();
+    const pureFunction = (fn: IrFunction): boolean => {
+        const known = purity.get(fn);
+        if (known !== undefined) return known;
+        purity.set(fn, false);
+        const own = new Set([
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ]);
+        let pure = true;
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete") &&
+                !(
+                    expression.target.kind === "local" &&
+                    own.has(expression.target.local)
+                )
+            )
+                pure = false;
+            if (
+                [
+                    "new",
+                    "new-intrinsic",
+                    "construct",
+                    "await",
+                    "yield",
+                ].includes(expression.kind)
+            )
+                pure = false;
+            if (expression.kind !== "call") return;
+            const callee = expression.callee;
+            if (
+                engineCallName(expression) !== undefined ||
+                !(
+                    (callee.kind === "intrinsic" && !callee.receiver) ||
+                    (callee.kind === "function" &&
+                        pureFunction(callee.function))
+                )
+            )
+                pure = false;
+        });
+        purity.set(fn, pure);
+        return pure;
+    };
+    // Whether a block leaves `locals` and what they hold as they are; a
+    // method of `alias` is the engine object's vector's own.
+    const settled = (
+        block: IrBlock,
+        locals: ReadonlySet<IrLocal>,
+        alias: IrLocal,
+    ): boolean => {
+        const rooted = (value: IrExpression): boolean => {
+            const root = rootObject(value);
+            return root.kind === "local" && locals.has(root.local);
+        };
+        let still = true;
+        walker((expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update" ||
+                    expression.kind === "delete") &&
+                (expression.target.kind === "local"
+                    ? locals.has(expression.target.local)
+                    : expression.target.kind === "property" ||
+                        expression.target.kind === "element"
+                      ? rooted(expression.target.object)
+                      : false)
+            )
+                still = false;
+            if (expression.kind !== "call" || engineCallName(expression))
+                return;
+            const callee = expression.callee;
+            if (!(
+                (callee.kind === "intrinsic" &&
+                    !(callee.receiver && rooted(callee.receiver))) ||
+                (callee.kind === "method" &&
+                    (aliasOf(callee.receiver) === alias ||
+                        engineHandleKind(rootObject(callee.receiver).type) ||
+                        nodeVector(callee.receiver))) ||
+                (callee.kind === "function" && pureFunction(callee.function))
+            ))
+                still = false;
+        }).block(block);
+        return still;
+    };
+    for (const fn of program.functions) {
+        const inline = (block: IrBlock): void => {
+            const statements = block.statements;
+            for (let at = 0; at < statements.length; at++) {
+                const statement = statements[at]!;
+                for (const nested of nestedBlocks(statement)) inline(nested);
+                if (
+                    statement.kind !== "declare" ||
+                    statement.local.reassigned ||
+                    statement.local.captured ||
+                    !statement.initializer
+                )
+                    continue;
+                // A view of the engine object a never reassigned local holds
+                // (`scene as unknown as { _rebuildHook?: unknown }`), read only
+                // for properties emission spells of that object
+                // (`engineAnsweredReads`): each read of the
+                // alias is the view, read through the engine. Another view
+                // (one as another engine object, `node as unknown as Mesh`,
+                // or one read for what the engine does not answer, a
+                // material's `baseColorFactor`) stays the dynamic local the
+                // run answers reads of.
+                const viewed = statement.initializer;
+                const held = unview(viewed);
+                const heldKind =
+                    held.kind === "local"
+                        ? engineHandleKind(held.type)
+                        : undefined;
+                const viewKind = engineHandleKind(viewed.type);
+                if (
+                    viewed.kind === "view" &&
+                    held.kind === "local" &&
+                    !held.local.reassigned &&
+                    heldKind !== undefined &&
+                    (viewKind === undefined || viewKind === heldKind) &&
+                    engineAnsweredReads(
+                        fn,
+                        statement.local,
+                        heldKind,
+                        reads.get(statement.local) ?? 0,
+                    )
+                ) {
+                    const alias = statement.local;
+                    statements.splice(at--, 1);
+                    fn.locals.splice(fn.locals.indexOf(alias), 1);
+                    rewriteFunction(fn, (expression) =>
+                        expression.kind === "local" &&
+                        expression.local === alias
+                            ? viewed
+                            : undefined,
+                    );
+                    continue;
+                }
+                const vector = unview(statement.initializer);
+                if (vector.kind !== "property") continue;
+                const alias = statement.local;
+                const read = reads.get(alias) ?? 0;
+                // What each read of the alias becomes, and the declaration
+                // that takes the alias's place.
+                let aliased: IrExpression = vector;
+                let hoisted: (IrStatement & { kind: "declare" }) | undefined;
+                // The task as written (`scene.defaultRenderTask!`'s non-null view).
+                if (
+                    vector.name === "config" &&
+                    engineHandleKind(vector.object.type) === "task"
+                ) {
+                    if (
+                        read !== (targetReads.get(alias) ?? 0) ||
+                        !destructured(statements, at, alias, read)
+                    )
+                        continue;
+                } else {
+                    if (
+                        !sceneNodeTransformDescriptor(vector.name) ||
+                        !engineHandleKind(unview(vector.object).type)
+                    )
+                        continue;
+                    // A node expression other than a local (`state.root.mesh`):
+                    // the node read once where the declaration reads it, into
+                    // a local of its own, whose vector the alias reads live.
+                    const held = unview(vector.object);
+                    const node: IrLocal | undefined =
+                        held.kind === "local"
+                            ? undefined
+                            : {
+                                  id: nextId++,
+                                  name: "node",
+                                  type: vector.object.type,
+                                  declaration: vector.object.node,
+                                  function: fn,
+                                  captured: false,
+                                  reassigned: false,
+                              };
+                    const local = held.kind === "local" ? held.local : node!;
+                    if (
+                        (local.captured && local.reassigned) ||
+                        read !== (componentReads.get(alias) ?? 0) ||
+                        !settled(block, new Set([local]), alias)
+                    )
+                        continue;
+                    if (node) {
+                        hoisted = {
+                            kind: "declare",
+                            local: node,
+                            initializer: vector.object,
+                        };
+                        aliased = {
+                            ...vector,
+                            object: {
+                                node: vector.object.node,
+                                type: vector.object.type,
+                                kind: "local",
+                                local: node,
+                            },
+                        };
+                    }
+                }
+                // The declaration reads only: it goes with the alias, the
+                // node's own declaration in its place.
+                if (hoisted) {
+                    statements.splice(at, 1, hoisted);
+                    fn.locals.splice(
+                        fn.locals.indexOf(alias),
+                        1,
+                        hoisted.local,
+                    );
+                } else {
+                    statements.splice(at--, 1);
+                    fn.locals.splice(fn.locals.indexOf(alias), 1);
+                }
+                rewriteFunction(fn, (expression) =>
+                    expression.kind === "local" && expression.local === alias
+                        ? aliased
+                        : undefined,
+                );
+            }
+        };
+        inline(fn.body);
+    }
+}
+
+/**
+ * Whether each of `count` reads of `alias` in `fn` is a read of a
+ * property emission spells of an engine object of `kind`: a helper's
+ * engine object (`helperHandleRead`) or data (`helperDataValue`), or a
+ * native field (`fieldLocation`).
+ */
+function engineAnsweredReads(
+    fn: IrFunction,
+    alias: IrLocal,
+    kind: string,
+    count: number,
+): boolean {
+    let answered = 0;
+    walkFunction(fn, (expression) => {
+        if (expression.kind !== "property" || expression.optional) return;
+        const object = unview(expression.object);
+        if (
+            object.kind === "local" &&
+            object.local === alias &&
+            (helperHandleRead(kind, expression.name, "owner", "engine") ??
+                helperDataValue(kind, expression.name, "owner", "engine") ??
+                fieldLocation(kind, expression.name, "owner", "engine"))
+        )
+            answered++;
+    });
+    return count > 0 && answered === count;
+}
+
+/** The object a chain of property and element reads starts from. */
+function rootObject(value: IrExpression): IrExpression {
+    let at = unview(value);
+    while (at.kind === "property" || at.kind === "element")
+        at = unview(at.object);
+    return at;
+}
+
+/** The constant index of `value` when it is `local[index]`. */
+function constantSlotOf(
+    value: IrExpression | undefined,
+    local: IrLocal,
+): number | undefined {
+    if (value?.kind !== "element") return undefined;
+    const object = unview(value.object);
+    const index = unview(value.index);
+    return object.kind === "local" &&
+        object.local === local &&
+        index.kind === "constant" &&
+        typeof index.value === "number" &&
+        Number.isInteger(index.value) &&
+        index.value >= 0
+        ? index.value
+        : undefined;
+}
+
+/** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
+function countBlocks(
+    block: IrBlock,
+    rewrite: (statement: IrStatement) => IrStatement | null | undefined,
+): number {
+    let count = 0;
+    for (const statement of block.statements) {
+        if (rewrite(statement) !== undefined) count++;
+        for (const nested of nestedBlocks(statement))
+            count += countBlocks(nested, rewrite);
+    }
+    return count;
+}
+
+const assignedReadsOf = new WeakMap<
+    IrFunction,
+    ReadonlyMap<IrExpression, IrExpression>
+>();
+
+/**
+ * The value a read of a local no other function reads or writes
+ * (`captured`) reads, where a plain assignment or a declaration in its
+ * block gave it, and no statement between them in that block writes it:
+ * whatever runs between, the read reads that value.
+ */
+export function assignedValueRead(
+    read: IrExpression & { kind: "local" },
+): IrExpression | undefined {
+    const { local } = read;
+    if (local.captured) return undefined;
+    let reads = assignedReadsOf.get(local.function);
+    if (!reads) {
+        const found = new Map<IrExpression, IrExpression>();
+        const block = (body: IrBlock): void => {
+            const facts = new Map<IrLocal, IrExpression>();
+            for (const statement of body.statements) {
+                const written = new Set<IrLocal>();
+                const readsHere: (IrExpression & { kind: "local" })[] = [];
+                walker((value) => {
+                    if (
+                        (value.kind === "assign" || value.kind === "update") &&
+                        value.target.kind === "local"
+                    )
+                        written.add(value.target.local);
+                    if (value.kind === "local") readsHere.push(value);
+                }).block({ statements: [statement] });
+                for (const each of readsHere) {
+                    const fact = facts.get(each.local);
+                    if (fact && !written.has(each.local)) found.set(each, fact);
+                }
+                for (const each of written) facts.delete(each);
+                if (
+                    statement.kind === "expression" &&
+                    statement.value.kind === "assign" &&
+                    statement.value.operator === undefined &&
+                    statement.value.target.kind === "local"
+                )
+                    facts.set(
+                        statement.value.target.local,
+                        statement.value.value,
+                    );
+                else if (statement.kind === "declare" && statement.initializer)
+                    facts.set(statement.local, statement.initializer);
+                for (const nested of nestedBlocks(statement)) block(nested);
+            }
+        };
+        block(local.function.body);
+        reads = found;
+        assignedReadsOf.set(local.function, reads);
+    }
+    return reads.get(read);
+}
+
+/** The blocks a statement holds directly. */
+export function nestedBlocks(statement: IrStatement): IrBlock[] {
+    switch (statement.kind) {
+        case "block":
+        case "labeled":
+        case "loop":
+        case "for-of":
+        case "for-in":
+            return [statement.body];
+        case "if":
+            return statement.otherwise
+                ? [statement.then, statement.otherwise]
+                : [statement.then];
+        case "switch":
+            return statement.cases.map((each) => each.body);
+        case "try":
+            return [
+                statement.body,
+                ...(statement.handler ? [statement.handler] : []),
+                ...(statement.finalizer ? [statement.finalizer] : []),
+            ];
+        case "expression":
+        case "declare":
+        case "break":
+        case "continue":
+        case "return":
+        case "throw":
+            return [];
+    }
+}
+
+/** The library calls browser instrumentation makes, which run nothing of the program's. */
+const INSTRUMENTATION_CALLS: ReadonlySet<string> = new Set([
+    "performance.now",
+    "String",
+]);
+
+/**
+ * The canvas and the instrumentation around it: the canvas's place in an
+ * engine operation becomes `undefined` (the PAL surface stands in), its
+ * `dataset` writes are erased, and so are the canvas and the timings once
+ * nothing reads them. A realm program's engine renders into the window's
+ * canvas, so `createEngine` keeps it there. Returns what the adaptations
+ * count of it (`browser-setup-erasure`): the canvas lookups and the
+ * instrumentation writes it erased.
+ */
+function eraseBrowserHost(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    realm: boolean,
+    canvases: ReadonlySet<IrLocal>,
+): ts.Node[] {
+    if (canvases.size === 0) return [];
+    const expandoReads = globalExpandoReads(program);
+    const datasetRead = readsCanvasDataset(program, canvases);
+    const erased: ts.Node[] = [];
+    // What the erasures dropped, whose functions no longer run.
+    const dropped: IrExpression[] = [];
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind === "expression") {
+                const hook =
+                    realm && windowHook(statement.value, expandoReads, checker);
+                if (hook) return { ...statement, value: hook };
+                if (
+                    isInstrumentationWrite(
+                        statement.value,
+                        canvases,
+                        datasetRead,
+                        realm,
+                    ) ||
+                    isUnreadGlobalExpando(statement.value, expandoReads)
+                ) {
+                    erased.push(statement.value.node);
+                    dropped.push(statement.value);
+                    return null;
+                }
+            }
+            return undefined;
+        });
+    for (const value of dropped.splice(0))
+        dropUnreachedFunctions(program, value);
+    // An engine operation's surface, wherever the operation is (a
+    // statement, an initializer, an argument of a call).
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) =>
+            withoutSurface(expression, canvases, checker, realm),
+        );
+    // The canvas, the timings and the closures, once nothing reads them (an
+    // alias of the canvas's dataset erased first frees the canvas; a
+    // closure only an erased expando held, `displayOffsets`, runs never);
+    // a closure that captured one (for an erased write) captures it no more.
+    const gone = new Set<IrLocal>();
+    const accessors = definesAccessors(program);
+    for (let erasing = true; erasing;) {
+        erasing = false;
+        const reads = localReads(program);
+        for (const fn of program.functions)
+            rewriteBlocks(fn.body, (statement) => {
+                // A test of instrumentation whose branches the erasures
+                // emptied (`if (globalThis.fetch === wrapped) {}`), where
+                // evaluating it runs no code (a read no getter answers).
+                if (
+                    statement.kind === "if" &&
+                    statement.then.statements.length === 0 &&
+                    (statement.otherwise?.statements.length ?? 0) === 0 &&
+                    isInstrumentation(statement.test) &&
+                    !hasEffects(statement.test, accessors)
+                ) {
+                    erasing = true;
+                    return null;
+                }
+                if (statement.kind !== "declare" || reads.has(statement.local))
+                    return undefined;
+                if (canvases.has(statement.local)) {
+                    if (statement.initializer)
+                        erased.push(statement.initializer.node);
+                } else if (
+                    statement.initializer === undefined ||
+                    statement.local.reassigned ||
+                    !(
+                        isInstrumentation(statement.initializer) ||
+                        unview(statement.initializer).kind === "closure"
+                    )
+                )
+                    return undefined;
+                gone.add(statement.local);
+                if (statement.initializer) dropped.push(statement.initializer);
+                erasing = true;
+                return null;
+            });
+        for (const value of dropped.splice(0))
+            dropUnreachedFunctions(program, value);
+    }
+    for (const fn of program.functions) {
+        const kept = fn.captures.filter((local) => !gone.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    return erased;
+}
+
+/**
+ * The canvases that are the engine's surface (`EngineFacts.surfaceCanvases`):
+ * the canvas locals, never reassigned, an engine operation takes as its
+ * surface (`createEngine`'s, `attachControl`'s) or that hold the engine's
+ * own (`engineCanvasRead`), and the parameters, never
+ * reassigned, of a function the program only calls directly, every call
+ * site passing one of them (`directCalls`).
+ */
+function surfaceCanvasLocals(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): Set<IrLocal> {
+    const surfaces = new Set<IrLocal>();
+    // A canvas an additional surface presents into (`createSurface`'s) is
+    // its own element, not the engine's surface, whatever else takes it.
+    const additional = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const name = engineCallName(expression);
+            const operation =
+                name === undefined ? undefined : engineOperation(name);
+            if (!operation || expression.kind !== "call") return;
+            expression.arguments.forEach((argument, index) => {
+                const read = unview(argument.value);
+                if (
+                    !argument.spread &&
+                    read.kind === "local" &&
+                    canvases.has(read.local) &&
+                    !read.local.reassigned
+                ) {
+                    if (name === "createSurface") additional.add(read.local);
+                    else if (operation.parameters[index]?.kind === "surface")
+                        surfaces.add(read.local);
+                }
+            });
+        });
+    for (const local of additional) surfaces.delete(local);
+    for (const local of engineCanvasLocals(program)) surfaces.add(local);
+    return withPassedParameters(program, surfaces);
+}
+
+/**
+ * The locals, never reassigned, holding the engine's own canvas
+ * (`const canvas = engine.canvas`, `engineCanvasRead`) whose every read is
+ * a size read (`canvasSizeAxis`): its surface, in a realm too, where the
+ * page's canvases are retained UI canvases.
+ */
+function engineCanvasLocals(program: IrProgram): Set<IrLocal> {
+    const locals = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            () => undefined,
+            (statement) => {
+                if (
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    statement.initializer &&
+                    engineCanvasRead(statement.initializer)
+                )
+                    locals.add(statement.local);
+            },
+        );
+    const sized = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner =
+                expression.kind === "property" &&
+                canvasSizeAxis(expression.name)
+                    ? unview(expression.object)
+                    : undefined;
+            if (owner?.kind === "local") sized.add(owner);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                locals.has(expression.local) &&
+                !sized.has(expression)
+            )
+                locals.delete(expression.local);
+        });
+    return locals;
+}
+
+/** Whether `value` reads the engine's canvas (`engine.canvas`), its surface. */
+export function engineCanvasRead(value: IrExpression): boolean {
+    const read = unview(value);
+    return (
+        read.kind === "property" &&
+        !read.optional &&
+        read.name === "canvas" &&
+        engineHandleKind(read.object.type) === "engine"
+    );
+}
+
+/**
+ * `locals` and the parameters, never reassigned, of a function the program
+ * only calls directly, every call site passing one of them
+ * (`directCalls`), or of a constructor every construction of its class
+ * passes one, the class never read as a value; and the locals, never
+ * reassigned, declared with a field of a class instance every store to
+ * which stores one of them (`this.canvas = canvas`): each holds what one
+ * of `locals` holds.
+ */
+function withPassedParameters(
+    program: IrProgram,
+    locals: ReadonlySet<IrLocal>,
+): Set<IrLocal> {
+    const held = new Set(locals);
+    const isHeld = (value: IrExpression): boolean => {
+        const read = unview(value);
+        return read.kind === "local" && held.has(read.local);
+    };
+    const calls = directCalls(program);
+    // A class's constructions, where it is never read as a value.
+    const classes = new Map(
+        program.classes.map((each) => [each.declaration as ts.Node, each]),
+    );
+    const instanceClass = (expression: IrExpression): IrClass | undefined => {
+        const declaration =
+            unview(expression).type.getSymbol()?.declarations?.[0];
+        return declaration && classes.get(declaration);
+    };
+    const asValue = new Set<IrClass>();
+    const fieldStores = new Map<string, IrExpression[]>();
+    const fieldLocals: { local: IrLocal; key: string }[] = [];
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "class") asValue.add(expression.class);
+                else if (expression.kind === "new") {
+                    const construct = expression.class.construct;
+                    if (construct)
+                        calls.set(construct, [
+                            ...(calls.get(construct) ?? []),
+                            expression,
+                        ]);
+                } else if (
+                    expression.kind === "assign" &&
+                    expression.target.kind === "property"
+                ) {
+                    const owner = instanceClass(expression.target.object);
+                    // A field's first, undefined value no read sees
+                    // (`overwritten`) is no store.
+                    if (owner && !expression.overwritten) {
+                        const key = `${owner.id}:${expression.target.name}`;
+                        fieldStores.set(key, [
+                            ...(fieldStores.get(key) ?? []),
+                            expression.operator === undefined
+                                ? expression.value
+                                : expression,
+                        ]);
+                    }
+                }
+            },
+            (statement) => {
+                const read =
+                    statement.kind === "declare" &&
+                    !statement.local.reassigned &&
+                    statement.initializer
+                        ? unview(statement.initializer)
+                        : undefined;
+                const owner =
+                    read?.kind === "property"
+                        ? instanceClass(read.object)
+                        : undefined;
+                if (
+                    owner &&
+                    read?.kind === "property" &&
+                    statement.kind === "declare"
+                )
+                    fieldLocals.push({
+                        local: statement.local,
+                        key: `${owner.id}:${read.name}`,
+                    });
+            },
+        );
+    for (const each of asValue)
+        if (each.construct) calls.delete(each.construct);
+    for (let growing = held.size > 0; growing;) {
+        growing = false;
+        for (const { local, key } of fieldLocals)
+            if (
+                !held.has(local) &&
+                (fieldStores.get(key) ?? []).length > 0 &&
+                fieldStores.get(key)!.every(isHeld)
+            ) {
+                held.add(local);
+                growing = true;
+            }
+        for (const [fn, list] of calls)
+            fn.parameters.forEach((parameter, index) => {
+                if (
+                    held.has(parameter.local) ||
+                    parameter.rest ||
+                    parameter.initializer ||
+                    parameter.local.reassigned
+                )
+                    return;
+                const passed = list.every((call) => {
+                    if (call.kind !== "call" && call.kind !== "new")
+                        return false;
+                    const preceding = call.arguments.slice(0, index + 1);
+                    const argument = call.arguments[index];
+                    return (
+                        argument !== undefined &&
+                        preceding.every((each) => !each.spread) &&
+                        isHeld(argument.value)
+                    );
+                });
+                if (passed) {
+                    held.add(parameter.local);
+                    growing = true;
+                }
+            });
+    }
+    return held;
+}
+
+/**
+ * Drops the surface canvas parameters (`surfaceCanvasLocals`) and the
+ * argument each call site passes them; whether any went.
+ */
+function dropSurfaceParameters(
+    program: IrProgram,
+    surfaces: ReadonlySet<IrLocal>,
+): boolean {
+    const dropped = new Map<IrFunction, readonly number[]>();
+    for (const fn of program.functions) {
+        const indices = fn.parameters.flatMap((parameter, index) =>
+            surfaces.has(parameter.local) ? [index] : [],
+        );
+        if (indices.length === 0) continue;
+        dropped.set(fn, indices);
+        const kept = fn.parameters.filter(
+            (parameter) => !surfaces.has(parameter.local),
+        );
+        fn.parameters.splice(0, fn.parameters.length, ...kept);
+    }
+    if (dropped.size === 0) return false;
+    // A call rebuilt here is not entered: a call to a dropping function in
+    // its arguments is rebuilt by the next pass, each call once.
+    const rebuilt = new Set<ts.Node>();
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                if (
+                    expression.kind !== "call" ||
+                    expression.callee.kind !== "function" ||
+                    rebuilt.has(expression.node)
+                )
+                    return undefined;
+                const indices = dropped.get(expression.callee.function);
+                if (!indices) return undefined;
+                rebuilt.add(expression.node);
+                changed = true;
+                return {
+                    ...expression,
+                    arguments: expression.arguments.filter(
+                        (_, index) => !indices.includes(index),
+                    ),
+                };
+            });
+    }
+    return true;
+}
+
+/**
+ * The canvas a size read (`canvasSizeAxis`) or a method emission spells
+ * over the engine (`SURFACE_CANVAS_METHODS`) reads, outside a realm
+ * (`eraseSurfaceCanvases`); undefined for another expression.
+ */
+function surfaceCanvasUse(expression: IrExpression): IrExpression | undefined {
+    return expression.kind === "property" && canvasSizeAxis(expression.name)
+        ? unview(expression.object)
+        : expression.kind === "call" &&
+            expression.callee.kind === "intrinsic" &&
+            SURFACE_CANVAS_METHODS.has(expression.callee.name) &&
+            expression.callee.receiver
+          ? unview(expression.callee.receiver)
+          : undefined;
+}
+
+/**
+ * Whether outside a realm the engine's surface canvases would be read only
+ * as `eraseSurfaceCanvases` spells them, or as an engine operation's
+ * argument or through their `dataset` (which the host's erasure takes):
+ * where the program reads one otherwise, only a realm's document holds it.
+ */
+function surfaceCanvasesOutsideRealm(program: IrProgram): boolean {
+    const surfaces = surfaceCanvasLocals(program, canvasLocals(program));
+    const allowed = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner = surfaceCanvasUse(expression);
+            if (owner) allowed.add(owner);
+            if (expression.kind === "property" && expression.name === "dataset")
+                allowed.add(unview(expression.object));
+            if (
+                engineCallName(expression) !== undefined &&
+                expression.kind === "call"
+            )
+                for (const argument of expression.arguments)
+                    allowed.add(unview(argument.value));
+        });
+    let outside = true;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                surfaces.has(expression.local) &&
+                !allowed.has(expression)
+            )
+                outside = false;
+        });
+    return outside;
+}
+
+/** What emission spells over the engine on its surface canvas outside a realm (`eraseSurfaceCanvases`). */
+const SURFACE_CANVAS_METHODS: ReadonlySet<string> = new Set([
+    "Element.prototype.getBoundingClientRect",
+    "EventTarget.prototype.addEventListener",
+    "EventTarget.prototype.removeEventListener",
+]);
+
+/**
+ * The surface canvases' lookups (`surfaceCanvasLocals`), erased once the
+ * host's erasure ran (`eraseBrowserHost`): what still reads one is a size
+ * read (`canvasSizeAxis`), a measure of its box (`getBoundingClientRect`)
+ * or a listener's target (`addEventListener`, `removeEventListener`),
+ * which emission spells over the engine (its canvas
+ * `DomEventTarget::canvas()`); any other use refuses. Returns the erased
+ * lookups.
+ */
+function eraseSurfaceCanvases(
+    program: IrProgram,
+    surfaces: ReadonlySet<IrLocal>,
+): ts.Node[] {
+    if (surfaces.size === 0) return [];
+    const sized = new Set<IrExpression>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            const owner = surfaceCanvasUse(expression);
+            if (owner?.kind === "local" && surfaces.has(owner.local))
+                sized.add(owner);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "local" &&
+                surfaces.has(expression.local) &&
+                !sized.has(expression)
+            )
+                refuse(
+                    expression.node,
+                    "The canvas that is the engine's surface is read here other than as an engine operation's surface, a dataset instrumentation write, its size, its measured box or a listener's target.",
+                );
+        });
+    const erased: ts.Node[] = [];
+    for (const fn of program.functions) {
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !surfaces.has(statement.local))
+                return undefined;
+            if (statement.initializer) erased.push(statement.initializer.node);
+            return null;
+        });
+        const kept = fn.captures.filter((local) => !surfaces.has(local));
+        fn.captures.splice(0, fn.captures.length, ...kept);
+    }
+    return erased;
+}
+
+/**
+ * A read of a local never reassigned holding the canvas the document looks
+ * up by id (`document.getElementById(id) as HTMLCanvasElement`): the native
+ * window's document creates it on first use (`ui_primary_canvas`), so a
+ * test of it holds.
+ */
+function pageCanvasRead(test: IrExpression): boolean {
+    const read = unview(test);
+    if (
+        read.kind !== "local" ||
+        read.local.reassigned ||
+        libraryName(read.local.type) !== "HTMLCanvasElement"
+    )
+        return false;
+    const initializer = localInitializer(read.local);
+    const lookup = initializer && unview(initializer);
+    return (
+        lookup?.kind === "call" &&
+        lookup.callee.kind === "intrinsic" &&
+        (lookup.callee.name === "document.getElementById" ||
+            lookup.callee.name === "Document.prototype.getElementById")
+    );
+}
+
+/**
+ * A page element looked up by a literal id (`document.getElementById`)
+ * before the function creating the engine creates it: the engine owns the
+ * document its page is, so the lookup runs right after the creation, where
+ * nothing between reads the local it declares (a lookup runs no code).
+ */
+function deferHostLookups(program: IrProgram, engine: IrLocal): void {
+    const statements = engine.function.body.statements;
+    const isLookup = (value: IrExpression): boolean => {
+        const call = unview(value);
+        return (
+            call.kind === "call" &&
+            call.callee.kind === "intrinsic" &&
+            call.callee.name === "document.getElementById" &&
+            call.arguments.length === 1 &&
+            typeof generationValue(call.arguments[0]!.value) === "string"
+        );
+    };
+    const reads = (statement: IrStatement, local: IrLocal): boolean => {
+        let found = false;
+        walker((expression) => {
+            if (expression.kind === "local" && expression.local === local)
+                found = true;
+        }).block({ statements: [statement] });
+        return found;
+    };
+    const created = (): number =>
+        statements.findIndex(
+            (statement) =>
+                statement.kind === "declare" && statement.local === engine,
+        );
+    const deferrable = (
+        statement: IrStatement,
+        between: readonly IrStatement[],
+    ): statement is IrStatement & { kind: "declare" } =>
+        statement.kind === "declare" &&
+        statement.initializer !== undefined &&
+        !statement.local.reassigned &&
+        isLookup(statement.initializer) &&
+        !between.some((later) => reads(later, statement.local));
+    const deferred: IrStatement[] = [];
+    for (let index = created() - 1; index >= 0; index--) {
+        const statement = statements[index]!;
+        if (!deferrable(statement, statements.slice(index + 1, created() + 1)))
+            continue;
+        statements.splice(index, 1);
+        deferred.unshift(statement);
+    }
+    // A module's lookup before its call of the function creating the
+    // engine (\`const input = ...; void run();\`), where nothing before the
+    // creation reads it: the same deferral, into that function.
+    const creator = engine.function;
+    // `run();` or `void run();`: the entry's statement calling it.
+    const callsCreator = (statement: IrStatement): boolean => {
+        if (statement.kind !== "expression") return false;
+        let value = unview(statement.value);
+        if (value.kind === "unary" && value.operator === "void")
+            value = unview(value.operand);
+        return (
+            value.kind === "call" &&
+            value.callee.kind === "function" &&
+            value.callee.function === creator
+        );
+    };
+    if (creator !== program.entry) {
+        const outer = program.entry.body.statements;
+        const call = outer.findIndex(callsCreator);
+        for (let index = call - 1; index >= 0; index--) {
+            const statement = outer[index]!;
+            if (
+                !deferrable(statement, [
+                    ...outer.slice(index + 1, call),
+                    ...statements.slice(0, created() + 1),
+                ])
+            )
+                continue;
+            // The module keeps its binding, declared without its value
+            // (nothing reads it before the creation); the lookup is its
+            // assignment, right after the creation.
+            const { local, initializer } = statement;
+            local.reassigned = true;
+            outer[index] = { kind: "declare", local };
+            deferred.unshift({
+                kind: "expression",
+                value: {
+                    kind: "assign",
+                    target: { kind: "local", local },
+                    value: initializer!,
+                    node: initializer!.node,
+                    type: initializer!.type,
+                },
+            });
+        }
+        // One that stays would look up a document no engine holds yet.
+        for (const statement of outer.slice(0, Math.max(call, 0)))
+            if (
+                statement.kind === "declare" &&
+                statement.initializer &&
+                isLookup(statement.initializer)
+            )
+                refuse(
+                    statement.initializer.node,
+                    "A page element looked up before the function creating the engine runs, and read before the creation, is not reached yet: no engine holds the document yet.",
+                );
+    }
+    if (deferred.length > 0) statements.splice(created() + 1, 0, ...deferred);
+}
+
+/** Whether a binding of `type` holds a canvas: every present member of it is one (`HTMLCanvasElement | null` of a query). */
+function holdsCanvas(type: ts.Type): boolean {
+    const present = presentMembers(type);
+    return (
+        present.length > 0 &&
+        present.every(
+            (member) => libraryName(member.getSymbol()) === "HTMLCanvasElement",
+        )
+    );
+}
+
+/** The program's locals holding a canvas (`holdsCanvas`), its parameters included. */
+function canvasLocals(program: IrProgram): Set<IrLocal> {
+    const canvases = new Set<IrLocal>();
+    for (const fn of program.functions)
+        for (const local of [
+            ...fn.locals,
+            ...fn.parameters.map((parameter) => parameter.local),
+        ])
+            if (holdsCanvas(local.type)) canvases.add(local);
+    return canvases;
+}
+
+/** What `reactionOrderIsUnobservable` reads of a program. */
+type ReactionOrderContext = Parameters<typeof reactionOrderIsUnobservable>[0];
+
+/**
+ * What the reaction order reads of an IR program
+ * (`reactionOrderIsUnobservable`): its files, their symbols and the
+ * program's evaluation order (`EvaluationOrder.ofProgram`), its entry's
+ * options; the IR pipeline takes no host page.
+ */
+export function irReactionOrderContext(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    sourceFile: ts.SourceFile,
+    options: IrEntryOptions,
+): ReactionOrderContext {
+    return {
+        checker,
+        evaluationOrder: EvaluationOrder.ofProgram(
+            checker,
+            new ClassHierarchy(checker, program),
+            engineBodies,
+        ),
+        libraryGlobal: (expression) => libraryGlobal(checker, expression),
+        options,
+        sourceFile,
+        sourceFiles: () => program.getSourceFiles(),
+        symbols: new CompilerSymbols(checker),
+        unwrap: unwrapExpression,
+    };
+}
+
+/** What the engine stage reads of an IR program's canvases: its primary canvas context, and the checked program declaring its pinned typings. */
+export interface IrPrimaryCanvasContext extends PrimaryCanvasContext {
+    readonly program: ts.Program;
+}
+
+/**
+ * What the engine canvas ids read of an IR program (`engineCanvasIds`):
+ * its files and their symbols, and its host page.
+ */
+export function irPrimaryCanvasContext(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    sourceFile: ts.SourceFile,
+    hostPage?: HostPage,
+): IrPrimaryCanvasContext {
+    return {
+        program,
+        checker,
+        sourceFile,
+        sourceFiles: () => program.getSourceFiles(),
+        symbols: new CompilerSymbols(checker),
+        unwrap: unwrapExpression,
+        options: hostPage ? { hostPage } : {},
+    };
+}
+
+/**
+ * Whether the program writes a canvas's `dataset.ready`, through a local or
+ * a parameter holding a canvas (the element is read whatever binding holds
+ * it).
+ */
+function writesCanvasReady(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    const holders = new Set(canvases);
+    for (const fn of program.functions)
+        for (const { local } of fn.parameters)
+            if (holdsCanvas(local.type)) holders.add(local);
+    return someExpression(program, (expression) =>
+        canvasDatasetWrites(expression, holders).some((property) =>
+            opensCanvasReadyGate("canvas", property),
+        ),
+    );
+}
+
+/**
+ * The `dataset` properties an expression writes on a canvas: `key` of
+ * `canvas.dataset.key = value`, the fields of the object literals
+ * `Object.assign(canvas.dataset, {...})` copies.
+ */
+function canvasDatasetWrites(
+    expression: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): string[] {
+    if (expression.kind === "assign")
+        return expression.target.kind === "property" &&
+            isCanvasDataset(expression.target.object, canvases)
+            ? [expression.target.name]
+            : [];
+    if (
+        expression.kind !== "call" ||
+        expression.callee.kind !== "intrinsic" ||
+        expression.callee.name !== "Object.assign" ||
+        expression.callee.receiver !== undefined
+    )
+        return [];
+    const [target, ...sources] = expression.arguments;
+    if (!target || target.spread || !isCanvasDataset(target.value, canvases))
+        return [];
+    return sources.flatMap((source) => {
+        const object = unview(source.value);
+        return !source.spread && object.kind === "object"
+            ? object.layout.fields.map((field) => field.name)
+            : [];
+    });
+}
+
+/**
+ * Whether the program reads a member of a canvas's dataset back: a store is a place, not a read.
+ */
+function readsCanvasDataset(
+    program: IrProgram,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    return someExpression(
+        program,
+        (expression) =>
+            expression.kind === "property" &&
+            isCanvasDataset(expression.object, canvases),
+    );
+}
+
+/**
+ * `canvas.dataset.key = value` or `Object.assign(canvas.dataset, {...})`:
+ * erased where its values are instrumentation, and, as write-only dataset
+ * instrumentation, wherever the program reads no member of a canvas's dataset back (`datasetRead`).
+ * A realm's document keeps its canvas's dataset whole: the ready gate its
+ * capture waits for
+ * (`writesCanvasReady`) and the state a capture settles on.
+ */
+function isInstrumentationWrite(
+    value: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+    datasetRead: boolean,
+    realm: boolean,
+): boolean {
+    if (realm) return false;
+    const erasable = (written: IrExpression): boolean =>
+        !datasetRead || isInstrumentation(written);
+    if (
+        value.kind === "call" &&
+        value.callee.kind === "intrinsic" &&
+        value.callee.name === "Object.assign" &&
+        value.callee.receiver === undefined
+    ) {
+        const [target, ...sources] = value.arguments;
+        return (
+            target !== undefined &&
+            !target.spread &&
+            isCanvasDataset(target.value, canvases) &&
+            sources.every((source) => !source.spread && erasable(source.value))
+        );
+    }
+    if (value.kind !== "assign" || value.operator !== undefined) return false;
+    const target = value.target;
+    return (
+        target.kind === "property" &&
+        isCanvasDataset(target.object, canvases) &&
+        erasable(value.value)
+    );
+}
+
+/** The global object (`window`, `globalThis`) read as a value, through views. */
+function isGlobalObject(expression: IrExpression): boolean {
+    const global = unview(expression);
+    return (
+        global.kind === "global" &&
+        (global.name === "window" || global.name === "globalThis")
+    );
+}
+
+/**
+ * `dispatchEvent(new CustomEvent(type, init))` on the window or the
+ * document: the event the call constructs is the dispatch's own, so the
+ * dispatch takes its type and init (an owned payload).
+ */
+function dispatchCustomEventsWhole(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.arguments.length !== 1 ||
+                expression.arguments[0]!.spread
+            )
+                return undefined;
+            const dispatch = DISPATCH_CUSTOM_EVENTS.get(expression.callee.name);
+            if (!dispatch) return undefined;
+            const event = unview(expression.arguments[0]!.value);
+            if (event.kind !== "new-intrinsic" || event.name !== "CustomEvent")
+                return undefined;
+            return {
+                ...expression,
+                callee: {
+                    kind: "intrinsic",
+                    name: dispatch.name,
+                    optional: false,
+                },
+                arguments: event.arguments,
+            };
+        });
+}
+
+/**
+ * `form.elements.namedItem(name)` as the form's own lookup: the
+ * collection, live over the form's controls, is read for that call only,
+ * so the call takes the form; another read of `elements` stays.
+ */
+function lookUpFormItemsOnTheForm(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.callee.name !== FORM_NAMED_ITEM ||
+                !expression.callee.receiver
+            )
+                return undefined;
+            const collection = unview(expression.callee.receiver);
+            if (
+                collection.kind !== "property" ||
+                collection.name !== "elements" ||
+                libraryName(collection.object.type.getNonNullableType()) !==
+                    "HTMLFormElement"
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: { ...expression.callee, receiver: collection.object },
+            };
+        });
+}
+
+/**
+ * `element.on<type> = listener` on an element held by a local never
+ * reassigned, the handler stored once and never read or cleared: the
+ * element's one listener for `type`, as `addEventListener` adds it.
+ */
+function foldEventHandlerStores(program: IrProgram): void {
+    const handler = (owner: IrExpression, name: string): string | undefined => {
+        const object = unview(owner);
+        const symbol = object.type.getSymbol();
+        return /^on[a-z]+$/.test(name) &&
+            object.kind === "local" &&
+            !object.local.reassigned &&
+            symbol &&
+            isUiElementHandleType(symbol)
+            ? `${object.local.id}:${name}`
+            : undefined;
+    };
+    const stores = new Map<string, number>();
+    const reads = new Set<string>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property"
+            ) {
+                const key = handler(
+                    expression.target.object,
+                    expression.target.name,
+                );
+                if (
+                    key &&
+                    expression.operator === undefined &&
+                    unview(expression.value).kind === "closure"
+                )
+                    stores.set(key, (stores.get(key) ?? 0) + 1);
+                else if (key) reads.add(key);
+            } else if (expression.kind === "property") {
+                const key = handler(expression.object, expression.name);
+                if (key) reads.add(key);
+            }
+        });
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "assign" ||
+                expression.target.kind !== "property"
+            )
+                return undefined;
+            const key = handler(
+                expression.target.object,
+                expression.target.name,
+            );
+            if (!key || stores.get(key) !== 1 || reads.has(key))
+                return undefined;
+            if (unview(expression.value).kind !== "closure") return undefined;
+            const constant = (value: string): IrExpression => ({
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value,
+            });
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "call",
+                callee: {
+                    kind: "intrinsic",
+                    name: "EventTarget.prototype.addEventListener",
+                    receiver: expression.target.object,
+                    optional: false,
+                },
+                arguments: [
+                    {
+                        value: constant(expression.target.name.slice(2)),
+                        spread: false,
+                    },
+                    { value: expression.value, spread: false },
+                ],
+                optional: false,
+            };
+        });
+}
+
+/**
+ * A sprite renderer's target and a texture's GPU texture as the engine
+ * holds them: `setSpriteRendererTarget(renderer, null)` its target
+ * cleared (`clearSpriteRendererTarget`), and `texture.texture.destroy()`
+ * the texture's disposal (`destroyTexture2D`).
+ */
+function foldSpriteRenderTargets(program: IrProgram): void {
+    const engineCall = (
+        expression: IrExpression,
+        name: string,
+        args: readonly IrExpression[],
+    ): IrExpression =>
+        pinnedOperationCall(expression.node, expression.type, name, args);
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (expression.kind !== "call") return undefined;
+            if (
+                engineCallName(expression) === "setSpriteRendererTarget" &&
+                expression.arguments.length === 2 &&
+                !expression.arguments.some((argument) => argument.spread) &&
+                generationValue(expression.arguments[1]!.value) === null
+            )
+                return engineCall(expression, "clearSpriteRendererTarget", [
+                    expression.arguments[0]!.value,
+                ]);
+            const callee = expression.callee;
+            const gpu =
+                (callee.kind === "intrinsic" &&
+                    callee.name === "GPUTexture.prototype.destroy" &&
+                    callee.receiver) ||
+                (callee.kind === "method" && callee.name === "destroy")
+                    ? unview(callee.receiver!)
+                    : undefined;
+            if (
+                gpu?.kind === "property" &&
+                gpu.name === "texture" &&
+                engineHandleKind(unview(gpu.object).type) === "texture"
+            )
+                return engineCall(expression, "destroyTexture2D", [gpu.object]);
+            return undefined;
+        });
+}
+
+/**
+ * A pinned engine operation read as a value (`own(resource,
+ * disposeComputeShader)`): a function of the program calling it with its
+ * parameters, one per operation, as an arrow would, which the engine reach
+ * and emission take as any program function. Its optional parameters past
+ * those the operation requires are the ones a call of a value of its type
+ * passes: one no call passes is the operation's absent argument. A rest
+ * parameter's, or an operation the engine reach does not know, stays as
+ * it is.
+ */
+function wrapPinnedOperationValues(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const wrappers = new Map<string, IrFunction>();
+    let nextId = freshLocalId(program);
+    // The most arguments a call of a function value passes, by the
+    // declaration of its type's one signature; any call of another value
+    // (no signature, or several) may pass every parameter.
+    const passedCounts = new Map<ts.Declaration, number>();
+    let anyArity = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "value"
+            )
+                return;
+            const signatures = checker
+                .getNonNullableType(expression.callee.value.type)
+                .getCallSignatures();
+            const declaration =
+                signatures.length === 1
+                    ? signatures[0]!.getDeclaration()
+                    : undefined;
+            if (
+                !declaration ||
+                expression.arguments.some((argument) => argument.spread)
+            ) {
+                anyArity = true;
+                return;
+            }
+            passedCounts.set(
+                declaration,
+                Math.max(
+                    passedCounts.get(declaration) ?? 0,
+                    expression.arguments.length,
+                ),
+            );
+        });
+    const wrapper = (name: string, type: ts.Type): IrFunction | undefined => {
+        const known = wrappers.get(name);
+        if (known) return known;
+        const signature = type.getCallSignatures()[0];
+        const declaration = signature?.getDeclaration();
+        const operation = name.slice(PINNED_PACKAGE.length + 1);
+        const reached = engineOperation(operation);
+        if (
+            !signature ||
+            !declaration ||
+            !reached ||
+            signature
+                .getParameters()
+                .some(
+                    (parameter) =>
+                        parameter.valueDeclaration &&
+                        ts.isParameter(parameter.valueDeclaration) &&
+                        parameter.valueDeclaration.dotDotDotToken !== undefined,
+                )
+        )
+            return undefined;
+        const fn: IrFunction = {
+            id: program.functions.length,
+            name: operation,
+            declaration,
+            parameters: [],
+            locals: [],
+            captures: [],
+            body: { statements: [] },
+            returnType: signature.getReturnType(),
+            async: false,
+            generator: false,
+        };
+        const parameters = signature.getParameters();
+        const passed = anyArity
+            ? parameters.length
+            : Math.max(reached.required, passedCounts.get(declaration) ?? 0);
+        for (const parameter of parameters.slice(0, passed)) {
+            const at = parameter.valueDeclaration ?? declaration;
+            fn.parameters.push({
+                local: {
+                    id: nextId++,
+                    name: parameter.name,
+                    type: checker.getTypeOfSymbolAtLocation(parameter, at),
+                    declaration: at,
+                    function: fn,
+                    captured: false,
+                    reassigned: false,
+                },
+                rest: false,
+            });
+        }
+        fn.body.statements.push({
+            kind: "return",
+            value: {
+                node: declaration,
+                type: signature.getReturnType(),
+                kind: "call",
+                callee: { kind: "intrinsic", name, optional: false },
+                arguments: fn.parameters.map(({ local }) => ({
+                    value: {
+                        node: local.declaration,
+                        type: local.type,
+                        kind: "local",
+                        local,
+                    },
+                    spread: false,
+                })),
+                optional: false,
+            },
+        });
+        program.functions = [...program.functions, fn];
+        wrappers.set(name, fn);
+        return fn;
+    };
+    for (const fn of [...program.functions])
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "global" ||
+                !expression.name.startsWith(`${PINNED_PACKAGE}#`)
+            )
+                return undefined;
+            const wrapped = wrapper(expression.name, expression.type);
+            return wrapped
+                ? {
+                      node: expression.node,
+                      type: expression.type,
+                      kind: "closure",
+                      function: wrapped,
+                  }
+                : undefined;
+        });
+}
+
+/**
+ * The private Lite physics records a program reads past the public API:
+ * `body._world` and `body._hkBody`,
+ * `world._bodies.includes(body)` and its `length`,
+ * `world._thin?.count(body)`, `world._thin!.instance(body, index)` and
+ * `world._hknp`'s body calls, each the engine operation of its member
+ * chain (`PHYSICS_PRIVATE_OPERATIONS`), `_hknp.ActivationState`'s members
+ * their numbers. Any other use of a private member stays, which emission
+ * refuses.
+ */
+function foldPhysicsPrivateMembers(program: IrProgram): void {
+    const kind = (value: IrExpression) => engineHandleKind(unview(value).type);
+    // The world a read of its member `name` reads it of.
+    const worldOf = (
+        value: IrExpression,
+        name: string,
+    ): IrExpression | undefined => {
+        const read = unview(value);
+        return read.kind === "property" &&
+            read.name === name &&
+            kind(read.object) === "physics-world"
+            ? read.object
+            : undefined;
+    };
+    // A fold's operands may hold another: to a fixpoint.
+    let folded = true;
+    const operation = (
+        site: IrExpression,
+        name: string,
+        args: readonly IrExpression[],
+    ): IrExpression => {
+        folded = true;
+        return pinnedOperationCall(site.node, site.type, name, args);
+    };
+    const states: Readonly<Record<string, number>> =
+        PHYSICS_PRIVATE.activationStates;
+    while (folded) {
+        folded = false;
+        for (const fn of program.functions)
+            rewriteFunction(fn, (expression) => {
+                if (expression.kind === "property") {
+                    if (
+                        kind(expression.object) === "physics-body" &&
+                        (expression.name === "_world" ||
+                            expression.name === "_hkBody")
+                    )
+                        return operation(
+                            expression,
+                            `PhysicsBody.${expression.name}`,
+                            [expression.object],
+                        );
+                    const bodies = worldOf(expression.object, "_bodies");
+                    if (bodies && expression.name === "length")
+                        return operation(
+                            expression,
+                            "PhysicsWorld._bodies.length",
+                            [bodies],
+                        );
+                    const enumeration = unview(expression.object);
+                    return enumeration.kind === "property" &&
+                        enumeration.name === "ActivationState" &&
+                        worldOf(enumeration.object, "_hknp") &&
+                        Object.hasOwn(states, expression.name)
+                        ? {
+                              node: expression.node,
+                              type: expression.type,
+                              kind: "constant",
+                              value: states[expression.name],
+                          }
+                        : undefined;
+                }
+                // `world._thin?.count(body)`, the whole chain.
+                const chain =
+                    expression.kind === "optional-chain"
+                        ? unview(expression.value)
+                        : undefined;
+                const call = chain ?? expression;
+                if (
+                    call.kind !== "call" ||
+                    call.arguments.some((each) => each.spread)
+                )
+                    return undefined;
+                const args = call.arguments.map((each) => each.value);
+                const callee = call.callee;
+                // `includes` of the list, as the array's method or a member call.
+                if (
+                    !chain &&
+                    ((callee.kind === "intrinsic" &&
+                        callee.name === "Array.prototype.includes") ||
+                        (callee.kind === "method" &&
+                            !callee.optional &&
+                            callee.name === "includes")) &&
+                    callee.receiver &&
+                    args.length === 1
+                ) {
+                    const world = worldOf(callee.receiver, "_bodies");
+                    return world
+                        ? operation(
+                              expression,
+                              "PhysicsWorld._bodies.includes",
+                              [world, args[0]!],
+                          )
+                        : undefined;
+                }
+                if (callee.kind !== "method") return undefined;
+                const thin = worldOf(callee.receiver, "_thin");
+                if (thin) {
+                    if (
+                        chain &&
+                        callee.optional &&
+                        callee.receiver.kind === "property" &&
+                        callee.name === "count" &&
+                        args.length === 1
+                    )
+                        return operation(
+                            expression,
+                            "PhysicsWorld._thin?.count",
+                            [thin, ...args],
+                        );
+                    return !chain &&
+                        !callee.optional &&
+                        callee.receiver.kind === "view" &&
+                        callee.name === "instance" &&
+                        args.length === 2
+                        ? operation(
+                              expression,
+                              "PhysicsWorld._thin!.instance",
+                              [thin, ...args],
+                          )
+                        : undefined;
+                }
+                const module = worldOf(callee.receiver, "_hknp");
+                const name = `PhysicsWorld._hknp.${callee.name}`;
+                return module &&
+                    !chain &&
+                    !callee.optional &&
+                    engineOperation(name)?.required === args.length + 1
+                    ? operation(expression, name, [module, ...args])
+                    : undefined;
+            });
+    }
+}
+
+/**
+ * `getContainerMeshes({ entities: [...] })` over scene nodes the program
+ * holds: the walk of
+ * its operation of its own. One cloned entity alone stays: emission holds
+ * that container as the clone's asset (`containerLiteralEntity`).
+ */
+function foldNodeContainerMeshes(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            const [container] =
+                engineCallName(expression) === "getContainerMeshes" &&
+                expression.kind === "call" &&
+                expression.arguments.length === 1
+                    ? expression.arguments
+                    : [];
+            const literal =
+                container && !container.spread
+                    ? unview(container.value)
+                    : undefined;
+            const entities =
+                literal?.kind === "object" &&
+                literal.layout.fields.length === 1 &&
+                literal.layout.fields[0]!.name === "entities"
+                    ? literal.fields[0]
+                    : undefined;
+            const list = entities && unview(entities);
+            if (
+                expression.kind !== "call" ||
+                list?.kind !== "array" ||
+                (list.elements.length === 1 &&
+                    engineCallName(unview(list.elements[0]!.value)) ===
+                        "cloneTransformNode")
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: pinnedOperationCallee(
+                    "getContainerMeshes({ entities })",
+                ),
+                arguments: [{ value: entities!, spread: false }],
+            };
+        });
+}
+
+/**
+ * `setShaderTexture(material, name, getCsmReceiverTexture(generator))`:
+ * the receiver texture's native value is the generator, which the shader
+ * binds at the sampler's slot (`setShaderTexture(getCsmReceiverTexture)`),
+ * as `csmReceiverTexture` sets it. Another use of a
+ * receiver texture stays, which the engine reach refuses.
+ */
+function foldCsmReceiverTextures(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                engineCallName(expression) !== "setShaderTexture" ||
+                expression.kind !== "call" ||
+                expression.arguments.length !== 3 ||
+                expression.arguments.some((each) => each.spread)
+            )
+                return undefined;
+            const [material, name, texture] = expression.arguments;
+            const receiver = unview(texture!.value);
+            const [generator] =
+                engineCallName(receiver) === "getCsmReceiverTexture" &&
+                receiver.kind === "call" &&
+                receiver.arguments.length === 1
+                    ? receiver.arguments
+                    : [];
+            if (!generator || generator.spread) return undefined;
+            return {
+                ...expression,
+                callee: pinnedOperationCallee(
+                    "setShaderTexture(getCsmReceiverTexture)",
+                ),
+                arguments: [material!, name!, generator],
+            };
+        });
+}
+
+/**
+ * `Object.defineProperty(globalThis, key, descriptor)`, the global object
+ * read by one of its names: a definition on the global object
+ * (`GLOBAL_DEFINE_PROPERTY`) of the key and the descriptor, the global
+ * object, which runs no code, never read as a value.
+ */
+function foldGlobalDefinitions(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                expression.callee.name !== "Object.defineProperty" ||
+                expression.arguments.length !== 3 ||
+                expression.arguments.some((argument) => argument.spread)
+            )
+                return undefined;
+            const target = unview(expression.arguments[0]!.value);
+            if (
+                target.kind !== "global" ||
+                !["globalThis", "window", "self"].includes(target.name)
+            )
+                return undefined;
+            return {
+                ...expression,
+                callee: { ...expression.callee, name: GLOBAL_DEFINE_PROPERTY },
+                arguments: expression.arguments.slice(1),
+            };
+        });
+}
+
+/**
+ * An identity comparison of two names of the Window (`window.parent !==
+ * window`), which the native window, a top-level browsing context, always
+ * answers alike (`isTopLevelWindow`): the comparison's answer, folded.
+ */
+function foldTopLevelWindowIdentity(program: IrProgram): void {
+    const windowName = (expression: IrExpression): boolean => {
+        const read = unview(expression);
+        return read.kind === "global" && isTopLevelWindow(read.name);
+    };
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (
+                expression.kind !== "binary" ||
+                !["===", "!==", "==", "!="].includes(expression.operator) ||
+                !windowName(expression.left) ||
+                !windowName(expression.right)
+            )
+                return undefined;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value:
+                    expression.operator === "===" ||
+                    expression.operator === "==",
+            };
+        });
+}
+
+/**
+ * A read of a member of the global object no library declares and the
+ * program never writes (`(globalThis as { __DEMO_ENGINE_KB?: number })
+ * .__DEMO_ENGINE_KB`, a value a browser page injects): natively nothing
+ * defines it, so it reads undefined. A
+ * program handing the global object to a call may define any member: then
+ * none is folded. So is a local declared with the global object
+ * (`const w = window as unknown as Pickers`) whose every read is a member
+ * read: its declaration then holds nothing any read takes. Whether it
+ * folded anything.
+ */
+function foldUnwrittenGlobalExpandos(program: IrProgram): boolean {
+    const memberReads = new Map<IrLocal, number>();
+    for (const fn of program.functions)
+        for (const local of fn.locals) {
+            const initializer = localInitializers.get(local);
+            if (initializer && isGlobalObject(initializer))
+                memberReads.set(local, 0);
+        }
+    const reads = new Map<IrLocal, number>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            // A member read, or a member's call (`w.showSaveFilePicker()`).
+            const object =
+                expression.kind === "property"
+                    ? unview(expression.object)
+                    : expression.kind === "call" &&
+                        expression.callee.kind === "method"
+                      ? unview(expression.callee.receiver)
+                      : undefined;
+            if (object?.kind === "local" && memberReads.has(object.local))
+                memberReads.set(
+                    object.local,
+                    memberReads.get(object.local)! + 1,
+                );
+            if (
+                expression.kind === "local" &&
+                memberReads.has(expression.local)
+            )
+                reads.set(
+                    expression.local,
+                    (reads.get(expression.local) ?? 0) + 1,
+                );
+        });
+    const aliases = new Set(
+        [...memberReads].flatMap(([local, count]) =>
+            count === (reads.get(local) ?? 0) ? [local] : [],
+        ),
+    );
+    const globalObject = (expression: IrExpression): boolean => {
+        const read = unview(expression);
+        return (
+            isGlobalObject(read) ||
+            (read.kind === "local" && aliases.has(read.local))
+        );
+    };
+    const written = new Set<string>();
+    let handedOn = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "property" &&
+                globalObject(expression.target.object)
+            )
+                written.add(expression.target.name);
+            else if (
+                (expression.kind === "call" || expression.kind === "new") &&
+                expression.arguments.some((argument) =>
+                    isGlobalObject(argument.value),
+                )
+            )
+                handedOn = true;
+        });
+    if (handedOn) return false;
+    const declarations = new Set(
+        [...aliases].map((local) => localInitializers.get(local)!),
+    );
+    let folded = false;
+    for (const fn of program.functions)
+        rewriteFunction(fn, (expression) => {
+            if (declarations.has(expression)) {
+                folded = true;
+                return {
+                    node: expression.node,
+                    type: expression.type,
+                    kind: "constant",
+                    value: undefined,
+                };
+            }
+            if (
+                expression.kind !== "property" ||
+                !globalObject(expression.object) ||
+                written.has(expression.name)
+            )
+                return undefined;
+            folded = true;
+            return {
+                node: expression.node,
+                type: expression.type,
+                kind: "constant",
+                value: undefined,
+            };
+        });
+    return folded;
+}
+
+/** The names of the global object's members the program reads (the frontend lowers only expandos). */
+function globalExpandoReads(program: IrProgram): Set<string> {
+    const reads = new Set<string>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "property" &&
+                isGlobalObject(expression.object)
+            )
+                reads.add(expression.name);
+        });
+    return reads;
+}
+
+/**
+ * `(globalThis as T).__dispose = () => ...` in an application realm: a
+ * function the browser exposes to its test harness, which nothing in the
+ * program reads back: the Window's hook of that name (`WINDOW_HOOK` of the
+ * name and the function), which the native harness calls by name.
+ */
+function windowHook(
+    value: IrExpression,
+    reads: ReadonlySet<string>,
+    checker: ts.TypeChecker,
+): IrExpression | undefined {
+    if (
+        !isUnreadGlobalExpando(value, reads) ||
+        value.kind !== "assign" ||
+        value.target.kind !== "property" ||
+        unview(value.value).kind !== "closure"
+    )
+        return undefined;
+    return {
+        node: value.node,
+        type: value.type,
+        kind: "call",
+        callee: { kind: "intrinsic", name: WINDOW_HOOK, optional: false },
+        arguments: [
+            {
+                value: {
+                    node: value.node,
+                    type: checker.getStringType(),
+                    kind: "constant",
+                    value: value.target.name,
+                },
+                spread: false,
+            },
+            { value: value.value, spread: false },
+        ],
+        optional: false,
+    };
+}
+
+/**
+ * `(window as any).__scene = scene`: a handle the browser exposes to its
+ * test harness, which nothing in the program reads back: erased.
+ */
+function isUnreadGlobalExpando(
+    value: IrExpression,
+    reads: ReadonlySet<string>,
+): boolean {
+    return (
+        value.kind === "assign" &&
+        value.operator === undefined &&
+        value.target.kind === "property" &&
+        isGlobalObject(value.target.object) &&
+        !reads.has(value.target.name)
+    );
+}
+
+/**
+ * `(mesh as Mesh & { layerMask?: number }).layerMask = 1`: an own property
+ * stored on an engine object that its pinned type does not declare, which
+ * only a type of the program declares, under a name no read of the program
+ * names, its value running no code. Neither the pin nor the program reads
+ * it: the store is erased. A program reading
+ * an engine object's member under a key generation does not know keeps it.
+ */
+function eraseUnreadHandleExpandos(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+): void {
+    const stores = new Set<IrPlace | IrExpression>();
+    const reads = new Set<string>();
+    let keyedHandleRead = false;
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "assign") stores.add(expression.target);
+        });
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (stores.has(expression)) return;
+            if (expression.kind === "property") reads.add(expression.name);
+            else if (expression.kind === "element") {
+                const key = generationValue(expression.index);
+                if (typeof key === "string") reads.add(key);
+                else if (engineHandleKind(unview(expression.object).type))
+                    keyedHandleRead = true;
+            }
+        });
+    if (keyedHandleRead) return;
+    const accessors = definesAccessors(program);
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "expression") return undefined;
+            const store = statement.value;
+            if (
+                store.kind !== "assign" ||
+                store.operator !== undefined ||
+                store.target.kind !== "property" ||
+                reads.has(store.target.name) ||
+                hasEffects(store.value, accessors)
+            )
+                return undefined;
+            const owner = unview(store.target.object);
+            const viewed = checker.getPropertyOfType(
+                store.target.object.type,
+                store.target.name,
+            );
+            return owner.kind === "local" &&
+                engineHandleKind(owner.type) !== undefined &&
+                !checker.getPropertyOfType(owner.type, store.target.name) &&
+                viewed &&
+                !declaredIn(viewed, "babylon")
+                ? null
+                : undefined;
+        });
+}
+
+/** `canvas.dataset` of a canvas the PAL surface stands in for. */
+function isCanvasDataset(
+    expression: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+): boolean {
+    const dataset = unview(expression);
+    // Through a local never reassigned that holds it (`const data = canvas.dataset`).
+    if (dataset.kind === "local") {
+        const initializer = localInitializers.get(dataset.local);
+        return (
+            initializer !== undefined && isCanvasDataset(initializer, canvases)
+        );
+    }
+    if (dataset.kind !== "property" || dataset.name !== "dataset") return false;
+    const owner = unview(dataset.object);
+    return owner.kind === "local" && canvases.has(owner.local);
+}
+
+/** Whether an expression only reads values and runs instrumentation calls: erasing it changes nothing else. */
+function isInstrumentation(expression: IrExpression): boolean {
+    let pure = true;
+    walker((part) => {
+        switch (part.kind) {
+            case "call":
+                if (
+                    part.callee.kind !== "intrinsic" ||
+                    part.callee.receiver !== undefined ||
+                    !INSTRUMENTATION_CALLS.has(part.callee.name)
+                )
+                    pure = false;
+                return;
+            case "constant":
+            case "local":
+            case "property":
+            case "element":
+            case "binary":
+            case "unary":
+            case "template":
+            case "view":
+            case "object":
+                return;
+            // The global object, or a host property browser loading
+            // instrumentation replaces (`fetch`).
+            case "global":
+                if (
+                    !GLOBAL_OBJECT_NAMES.has(part.name) &&
+                    !isInstrumentationHostGlobal(part.name)
+                )
+                    pure = false;
+                return;
+            default:
+                pure = false;
+        }
+    }).expression(expression);
+    return pure;
+}
+
+/** An engine operation whose canvas argument becomes `undefined`; undefined when `value` is none. */
+function withoutSurface(
+    value: IrExpression,
+    canvases: ReadonlySet<IrLocal>,
+    checker: ts.TypeChecker,
+    realm: boolean,
+): IrExpression | undefined {
+    const call = unview(value);
+    const name = engineCallName(call);
+    const operation = name === undefined ? undefined : engineOperation(name);
+    if (!operation || call.kind !== "call") return undefined;
+    if (realm && name === "createEngine") return undefined;
+    let replaced = false;
+    const args = call.arguments.map((argument, index) => {
+        const read = unview(argument.value);
+        if (
+            operation.parameters[index]?.kind !== "surface" ||
+            argument.spread ||
+            read.kind !== "local" ||
+            !canvases.has(read.local)
+        )
+            return argument;
+        replaced = true;
+        // The surface passes nothing: undefined, typed as what it is.
+        return {
+            spread: false,
+            value: {
+                node: argument.value.node,
+                type: checker.getUndefinedType(),
+                kind: "constant" as const,
+                value: undefined,
+            },
+        };
+    });
+    if (!replaced) return undefined;
+    const rebuilt: IrExpression = { ...call, arguments: args };
+    return call === value
+        ? rebuilt
+        : { ...value, kind: "view", value: rebuilt };
+}
+
+/**
+ * Declares a shader source the pin's `wgsl` tag builds from values
+ * generation knows as its text: the tag runs nothing else
+ * (src/shader/wgsl.ts), so the program declares the string it returns.
+ */
+function foldShaderSources(program: IrProgram): void {
+    for (const fn of program.functions)
+        rewriteBlocks(fn.body, (statement) => {
+            if (statement.kind !== "declare" || !statement.initializer)
+                return undefined;
+            const template = unview(statement.initializer);
+            if (template.kind !== "tagged-template") return undefined;
+            const text = generationValue(template);
+            return typeof text === "string"
+                ? {
+                      ...statement,
+                      initializer: {
+                          node: template.node,
+                          type: template.type,
+                          kind: "constant",
+                          value: text,
+                      },
+                  }
+                : undefined;
+        });
+}
+
+/**
+ * The program function a call calls: its callee's, the function a callee
+ * value is (`callbackFunction`), or the one a parameter's field method
+ * holds (`passedFieldFunction`).
+ */
+export function programCallee(call: IrExpression): IrFunction | undefined {
+    return call.kind !== "call"
+        ? undefined
+        : call.callee.kind === "function"
+          ? call.callee.function
+          : call.callee.kind === "value"
+            ? callbackFunction(call.callee.value)
+            : call.callee.kind === "method"
+              ? passedFieldFunction(call.callee.receiver, call.callee.name)
+              : undefined;
+}
+
+/**
+ * The program function a callback argument is: a function literal, or a
+ * local declared once with one (a named function, `const tick = () => {}`)
+ * or a path holds at one (`returnedValue`'s callback parameter); among
+ * `program`'s functions, a field's (`fieldClosure`).
+ */
+export function callbackFunction(
+    expression: IrExpression,
+    program?: IrProgram,
+): IrFunction | undefined {
+    const value = unview(expression);
+    if (value.kind === "closure") return value.function;
+    // A parameter's field every call site passes one function in, an
+    // object literal's (`passedFieldFunction`).
+    const passed =
+        value.kind === "property"
+            ? passedFieldFunction(value.object, value.name)
+            : undefined;
+    if (passed) return passed;
+    if (value.kind === "property" && program)
+        return fieldClosure(program, value.name, fieldOwner(value.object.type));
+    // A call of a synchronous program helper (a local's closure too) that
+    // ends returning a closure, no other statement returning: the function
+    // each call's closure runs (`onBeforeRender(scene, installSync(camera))`).
+    const helper = programCallee(value);
+    if (helper) {
+        const last =
+            !helper.async && !helper.generator
+                ? returnedLast(helper)
+                : undefined;
+        const made = last && unview(last.returned);
+        let returns = 0;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (statement.kind === "return") returns++;
+            },
+        ).block(helper.body);
+        return made?.kind === "closure" && returns === 1
+            ? made.function
+            : undefined;
+    }
+    const initializer =
+        value.kind === "local"
+            ? (literalBound(value.local) ?? localInitializers.get(value.local))
+            : undefined;
+    // A local declared with a closure, or with a helper's call making one.
+    const closure = initializer && unview(initializer);
+    return closure?.kind === "closure"
+        ? closure.function
+        : closure?.kind === "call"
+          ? callbackFunction(closure, program)
+          : undefined;
+}
+
+/**
+ * The program functions a callback argument may be: its one function
+ * (`callbackFunction`), or, for a local taking each element of a
+ * read-only array literal a loop iterates (`literalElements`), directly
+ * or as one lane of each (a destructured `[id, handler]`), each
+ * element's; for a parameter, those its call sites pass; undefined where
+ * one is not known.
+ */
+export function callbackFunctions(
+    expression: IrExpression,
+    program?: IrProgram,
+): readonly IrFunction[] | undefined {
+    const one = callbackFunction(expression, program);
+    if (one) return [one];
+    const value = unview(expression);
+    // The closure a plain assignment before it in its block gave it.
+    const assigned =
+        value.kind === "local" && value.local.reassigned
+            ? assignedValueRead(value)
+            : undefined;
+    const closure = assigned && callbackFunction(assigned, program);
+    if (closure) return [closure];
+    if (value.kind !== "local" || value.local.reassigned) return undefined;
+    // A parameter: the functions its call sites pass.
+    const passed = parameterArguments.get(value.local);
+    if (passed) {
+        const functions: IrFunction[] = [];
+        for (const argument of passed) {
+            const found = callbackFunction(argument, program);
+            if (!found) return undefined;
+            functions.push(found);
+        }
+        return functions;
+    }
+    const initializer = localInitializers.get(value.local);
+    const lane = initializer && unview(initializer);
+    const index =
+        lane?.kind === "element" ? generationValue(lane.index) : undefined;
+    let element = lane?.kind === "element" ? unview(lane.object) : value;
+    // Through the aliases a destructuring binds (`const tmp = item`).
+    while (element.kind === "local" && !loopIterables.has(element.local)) {
+        const alias = localInitializers.get(element.local);
+        const aliased = alias && unview(alias);
+        if (aliased?.kind !== "local") break;
+        element = aliased;
+    }
+    const iterable =
+        element.kind === "local" && !element.local.reassigned
+            ? loopIterables.get(element.local)
+            : undefined;
+    const elements = iterable && literalElements(iterable);
+    if (!elements || (lane?.kind === "element" && typeof index !== "number"))
+        return undefined;
+    const functions: IrFunction[] = [];
+    for (const each of elements) {
+        const tuple = unview(each);
+        const held =
+            typeof index === "number"
+                ? tuple.kind === "array"
+                    ? tuple.elements[index]
+                    : undefined
+                : { spread: false, value: each };
+        const found =
+            held && !held.spread
+                ? callbackFunction(held.value, program)
+                : undefined;
+        if (!found) return undefined;
+        functions.push(found);
+    }
+    return functions;
+}
+
+/**
+ * The function `object.name` is where `object` is a parameter nothing
+ * reassigns and every call site passes it an object literal whose `name`
+ * field is a closure of that one function; undefined otherwise.
+ */
+function passedFieldFunction(
+    object: IrExpression,
+    name: string,
+): IrFunction | undefined {
+    const owner = unview(object);
+    return owner.kind === "local"
+        ? parameterFieldFunction(owner.local, name)
+        : undefined;
+}
+
+/** `passedFieldFunction` of the parameter `parameter`. */
+function parameterFieldFunction(
+    parameter: IrLocal,
+    name: string,
+): IrFunction | undefined {
+    const held = (passedRecords.get(parameter) ?? []).map((argument) => {
+        const field = objectField(argument, name);
+        const closure = field && unview(field);
+        return closure?.kind === "closure" ? closure.function : undefined;
+    });
+    const [first, ...rest] = held;
+    return first && rest.every((each) => each === first) ? first : undefined;
+}
+
+/**
+ * The arrow functions a parameter's field holds (`passedFieldFunction`)
+ * where the function taking the parameter, which no closure captures,
+ * reads it only for its fields and that field only as a function it calls
+ * (`phases.register()`): those calls, the function's only ones, all direct.
+ */
+export function passedFieldCalledFunctions(
+    program: IrProgram,
+): Map<IrFunction, IrExpression[]> {
+    const called = new Map<IrFunction, IrExpression[]>();
+    for (const fn of program.functions)
+        for (const { local, rest } of fn.parameters) {
+            if (rest || local.reassigned || local.captured) continue;
+            const isParameter = (expression: IrExpression): boolean => {
+                const read = unview(expression);
+                return read.kind === "local" && read.local === local;
+            };
+            // The field a call calls on the parameter, and the read it
+            // calls through where it calls a field's value.
+            const calledField = (
+                expression: IrExpression,
+            ): { name: string; read?: IrExpression } | undefined => {
+                if (expression.kind !== "call") return undefined;
+                const callee = expression.callee;
+                if (callee.kind === "method")
+                    return isParameter(callee.receiver)
+                        ? { name: callee.name }
+                        : undefined;
+                const read =
+                    callee.kind === "value" ? unview(callee.value) : undefined;
+                return read?.kind === "property" && isParameter(read.object)
+                    ? { name: read.name, read }
+                    : undefined;
+            };
+            const calls = new Map<string, IrExpression[]>();
+            const calleeReads = new Set<IrExpression>();
+            walkFunction(fn, (expression) => {
+                const field = calledField(expression);
+                if (!field) return;
+                calls.set(field.name, [
+                    ...(calls.get(field.name) ?? []),
+                    expression,
+                ]);
+                if (field.read) calleeReads.add(field.read);
+            });
+            let reads = 0;
+            let throughFields = 0;
+            const values = new Set<string>();
+            walkFunction(fn, (expression) => {
+                if (expression.kind === "local" && expression.local === local)
+                    reads++;
+                if (
+                    expression.kind === "property" &&
+                    isParameter(expression.object)
+                ) {
+                    throughFields++;
+                    if (!calleeReads.has(expression))
+                        values.add(expression.name);
+                } else if (
+                    expression.kind === "call" &&
+                    expression.callee.kind === "method" &&
+                    isParameter(expression.callee.receiver)
+                )
+                    throughFields++;
+            });
+            if (reads !== throughFields) continue;
+            for (const [name, sites] of calls) {
+                const target = values.has(name)
+                    ? undefined
+                    : parameterFieldFunction(local, name);
+                if (target && ts.isArrowFunction(target.declaration))
+                    called.set(target, [
+                        ...(called.get(target) ?? []),
+                        ...sites,
+                    ]);
+            }
+        }
+    return called;
+}
+
+/** The class a field's object is: its type's, through a class's polymorphic `this`. */
+function fieldOwner(type: ts.Type): ts.Symbol | undefined {
+    const constraint = type.isTypeParameter()
+        ? type.getConstraint()
+        : undefined;
+    return (constraint ?? type).getSymbol();
+}
+
+/**
+ * The function a field holds where every store of a field of that name on
+ * an object of the owner's type (`this` in its class), anywhere in the
+ * program, is a plain store of a closure of that one function
+ * (`this.onKey = (e) => {...}`); undefined otherwise, or with no owner.
+ */
+function fieldClosure(
+    program: IrProgram,
+    name: string,
+    owner: ts.Symbol | undefined,
+): IrFunction | undefined {
+    if (!owner) return undefined;
+    const stored = new Set<IrFunction | undefined>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                (expression.kind === "assign" ||
+                    expression.kind === "update") &&
+                expression.target.kind === "property" &&
+                expression.target.name === name &&
+                fieldOwner(expression.target.object.type) === owner
+            ) {
+                const value =
+                    expression.kind === "assign" &&
+                    expression.operator === undefined
+                        ? unview(expression.value)
+                        : undefined;
+                // A declaration's `undefined`, or a clearing `null`, holds
+                // no function.
+                if (
+                    value?.kind === "constant" &&
+                    (value.value === undefined || value.value === null)
+                )
+                    return;
+                stored.add(
+                    value?.kind === "closure" ? value.function : undefined,
+                );
+            }
+        });
+    const [held, ...others] = stored;
+    return others.length === 0 ? held : undefined;
+}
+
+/**
+ * The program functions passed as a node material's block loader
+ * (`parseNodeMaterialFromSnippet`'s `blockLoader` option): generation
+ * runs them, the engine reach consuming the option (its closed switch's
+ * emitters), and no run calls them.
+ */
+function nodeBlockLoaderFunctions(program: IrProgram): Set<IrFunction> {
+    const loaders = new Set<IrFunction>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                engineCallName(expression) !== "parseNodeMaterialFromSnippet"
+            )
+                return;
+            const options = expression.arguments[2];
+            const loader = options && objectField(options.value, "blockLoader");
+            const called = loader && callbackFunction(loader);
+            if (called) loaders.add(called);
+        });
+    return loaders;
+}
+
+/** The locals the stores in `blocks` reach through (`a.b[i].c = v`: `a`). */
+export function localsStoredThrough(blocks: Iterable<IrBlock>): Set<IrLocal> {
+    const stored = new Set<IrLocal>();
+    const root = (value: IrExpression): void => {
+        const read = unview(value);
+        if (read.kind === "local") stored.add(read.local);
+        else if (read.kind === "property" || read.kind === "element")
+            root(read.object);
+    };
+    const visit = walker((value) => {
+        const place =
+            value.kind === "assign" ||
+            value.kind === "update" ||
+            value.kind === "delete"
+                ? value.target
+                : undefined;
+        if (place?.kind === "property" || place?.kind === "element")
+            root(place.object);
+    });
+    for (const block of blocks) visit.block(block);
+    return stored;
+}
+
+/** `expression` through its views. */
+export function unview(expression: IrExpression): IrExpression {
+    return expression.kind === "view" ? unview(expression.value) : expression;
+}
+
+/** Every local some expression of the program reads. */
+function localReads(program: IrProgram): Set<IrLocal> {
+    const reads = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "local") reads.add(expression.local);
+        });
+    return reads;
+}

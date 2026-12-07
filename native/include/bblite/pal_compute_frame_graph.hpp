@@ -60,6 +60,13 @@ inline void add_task_at_start(Scene& scene, const std::shared_ptr<ComputeTask>& 
     prepend_compute_frame_task(*scene.engine, scene.tasks,
                                retain_compute_frame_task(*scene.engine, task));
 }
+/** A compute task added as a scene's task is (`add_live_task`'s compute arm). */
+inline void add_live_task(Scene& scene, const std::shared_ptr<ComputeTask>& task, bool at_start) {
+    if (at_start)
+        add_task_at_start(scene, task);
+    else
+        add_task(scene, task);
+}
 inline void add_task(FrameGraphContext& graph, const std::shared_ptr<ComputeTask>& task) {
     if (!graph.engine)
         throw std::runtime_error("Frame graph is not associated with an engine.");

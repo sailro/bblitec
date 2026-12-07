@@ -1,6 +1,4 @@
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import type { LoweringServices } from "./lowering-services.js";
-import type { BindingLookup } from "./binding-scopes.js";
 // Asset registration: from a scene URL to a packaged local file.
 //
 // A reached asset URL registers once per (kind, source) pair and maps
@@ -23,29 +21,33 @@ import { findRepositoryRoot, readUpstreamPin } from "../upstream-source.js";
 import { enclosingRepositoryRoot } from "../repository-root.js";
 import { pinnedLabPublicUrl } from "../pinned-lab-public.js";
 import { pinnedLabPublicAsset } from "../pinned-lab-materializers.js";
-import {
-    pixelsAssetSource,
-    spriteAtlasAssetSource,
-} from "../executed-module-assets.js";
 import { dataUrlAssetName, isDataUrl } from "../data-url.js";
 import { hostPageDocumentAsset } from "../host-page.js";
-import { staticJsonValue, type StaticJsonContext } from "./option-helpers.js";
-import { notJson } from "./syntax.js";
-import type { CompileAsset, Feature } from "./types.js";
+import type { CompileAsset, Feature, ResolvedCompileOptions } from "./types.js";
+import type { EntryOptions } from "./entry-options.js";
 import { urlFilePath } from "../asset-source.js";
+import { stringLiteral } from "../cpp-literals.js";
 
-export interface AssetRegistryContext extends Pick<
+/**
+ * What registering an asset reads of its compilation: its records, its
+ * resolved options and its refusal, which the IR pipeline's engine reach
+ * provides.
+ */
+export interface AssetRecordContext extends Pick<
     LoweringServices,
-    | "assets"
-    | "assetOutputs"
-    | "assetPayloads"
-    | "symbols"
-    | "options"
-    | "unwrap"
-    | "compileStringLiteral"
-    | "cppString"
-    | "fail"
-> {}
+    "assets" | "assetOutputs" | "assetPayloads" | "cppString" | "fail"
+> {
+    readonly options: EntryOptions & Pick<ResolvedCompileOptions, "hostPage">;
+}
+
+/** An asset registration that also reads the source naming it. */
+export interface AssetRegistryContext
+    extends AssetRecordContext, Pick<LoweringServices, "symbols" | "unwrap"> {}
+
+/** A packaged asset's path beside the executable, from its output name. */
+export function assetPathCpp(output: string): string {
+    return `bbl::asset_path(${stringLiteral(output)})`;
+}
 
 export function basenameWithoutExtension(name: string): string {
     const dot = name.lastIndexOf(".");
@@ -137,7 +139,7 @@ const SPLAT_CONTAINER_ROWS: readonly SplatContainer[] = [
 export const SPLAT_CONTAINERS: ReadonlyMap<
     CompileAsset["kind"],
     SplatContainer
-> = new EmissionMap(SPLAT_CONTAINER_ROWS.map((row) => [row.kind, row]));
+> = new Map(SPLAT_CONTAINER_ROWS.map((row) => [row.kind, row]));
 
 /**
  * The row one pinned loader's own name selects.
@@ -162,11 +164,13 @@ export function splatContainerByLoader(
  * extension and be missed by all, which is why the set is the container
  * table plus the plain rows rather than a second hand-kept list.
  */
-export const SPLAT_ASSET_KINDS: ReadonlySet<CompileAsset["kind"]> =
-    new EmissionSet(["splat", ...SPLAT_CONTAINERS.keys()]);
+export const SPLAT_ASSET_KINDS: ReadonlySet<CompileAsset["kind"]> = new Set([
+    "splat",
+    ...SPLAT_CONTAINERS.keys(),
+]);
 
 export function registerAsset(
-    context: AssetRegistryContext,
+    context: AssetRecordContext,
     source: string,
     kind: CompileAsset["kind"],
     faceSize?: number,
@@ -244,7 +248,7 @@ export function registerContentAsset(
  * choice while still resolving beside the native executable.
  */
 export function registerUiImageAsset(
-    context: AssetRegistryContext,
+    context: AssetRecordContext,
     source: string,
     logicalPath: string,
 ): CompileAsset {
@@ -284,13 +288,18 @@ export function registerUiImageAsset(
     return asset;
 }
 
+/** What a document-relative asset URL resolves against: the host page, if any. */
+export interface DocumentAssetContext {
+    readonly options: Pick<LoweringServices["options"], "hostPage">;
+}
+
 /**
  * The source a URL of the program's document (markup, style sheets, an img
  * src) names: a host page resolves it as the browser does
  * (`hostPageDocumentAsset`); without one it is the URL as written.
  */
 export function documentAssetSource(
-    context: Pick<LoweringServices, "options">,
+    context: DocumentAssetContext,
     url: string,
 ): string {
     const page = context.options.hostPage;
@@ -319,30 +328,6 @@ function requireUniqueOutput(
  * the source entry-relative makes manifests portable and lets both routes
  * share the same packaged payload and output name.
  */
-let knownSources: Map<string, boolean> | undefined;
-
-/**
- * Runs one compile, while the asset sources on disk do not change: each
- * path's existence is read once.
- */
-export function withStableAssetSources<T>(run: () => T): T {
-    const previous = knownSources;
-    knownSources = new Map();
-    try {
-        return run();
-    } finally {
-        knownSources = previous;
-    }
-}
-
-function sourceExists(path: string): boolean {
-    if (!knownSources) return existsSync(path);
-    let exists = knownSources.get(path);
-    if (exists === undefined)
-        knownSources.set(path, (exists = existsSync(path)));
-    return exists;
-}
-
 export function canonicalLocalAssetSource(
     source: string,
     entryFileName: string,
@@ -357,7 +342,7 @@ export function canonicalLocalAssetSource(
     const absoluteSource = isAbsolute(source)
         ? resolve(source)
         : resolve(entryDirectory, source);
-    if (!sourceExists(absoluteSource)) return source;
+    if (!existsSync(absoluteSource)) return source;
     return relative(entryDirectory, absoluteSource).split(sep).join("/");
 }
 
@@ -456,7 +441,7 @@ export function assetRecord(
  * expression is not a module binding at all, which each caller reads as "not
  * my shape" rather than as an error.
  */
-function executedModuleReference(
+export function executedModuleReference(
     context: ExecutedModuleReferenceContext,
     identifier: ts.Expression,
 ): { module: string; exportName: string } | undefined {
@@ -485,108 +470,6 @@ export interface ExecutedModuleReferenceContext extends Pick<
     "symbols" | "options" | "unwrap" | "fail"
 > {}
 
-/**
- * The asset a zero-argument scene-module call produces, registered under
- * the given kind.
- *
- * Both executed kinds resolve the same way -- the call names the module and
- * the export, and generation runs it -- so the resolution is written once
- * and each caller says which kind it is registering and what to call the
- * thing when it refuses. Returns undefined when the expression is not such
- * a call at all, which the atlas treats as a plain URL.
- */
-function registerExecutedModuleAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-    kind: "sprite-atlas" | "pixels",
-    label: string,
-): { cpp: string; source: string } | undefined {
-    const unwrapped = context.unwrap(expression);
-    if (!ts.isCallExpression(unwrapped)) {
-        return undefined;
-    }
-    const reference = executedModuleReference(context, unwrapped.expression);
-    if (!reference) {
-        return undefined;
-    }
-    if (unwrapped.arguments.length !== 0) {
-        context.fail(unwrapped, `A ${label} factory takes no arguments.`);
-    }
-    const asset = registerAsset(
-        context,
-        kind === "pixels"
-            ? pixelsAssetSource(reference.module, reference.exportName)
-            : spriteAtlasAssetSource(reference.module, reference.exportName),
-        kind,
-    );
-    return { cpp: context.cppString(asset.output), source: asset.source };
-}
-
-/**
- * A sprite atlas that is DRAWN rather than fetched.
- *
- * `getSpriteAtlasDataUrl()` builds its image with canvas2D and returns a
- * data URL, so there is no URL to materialize and no pixels to lower.
- * The call resolves to the module that draws them, and generation runs
- * that module in headless Chromium and bakes the PNG it returns -- the
- * same executable route the pinned GGX prefilter already takes.
- */
-export function registerSpriteAtlasAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-): string {
-    return (
-        registerExecutedModuleAsset(
-            context,
-            expression,
-            "sprite-atlas",
-            "drawn sprite atlas",
-        )?.cpp ??
-        // A plain URL still works: the atlas is an image either way.
-        context.cppString(
-            registerAsset(
-                context,
-                context.compileStringLiteral(expression),
-                "texture",
-            ).output,
-        )
-    );
-}
-
-/**
- * A texture built from bytes a scene module computes.
- *
- * The same shape as a drawn atlas: a zero-argument export whose result is
- * settled at compile time, so it is executed and baked rather than lowered.
- * The reason differs -- these bytes are arithmetic, not a rasterizer's --
- * but this compiler has no `Math.round` to lower them with, and the palette
- * they build sits one ulp from a rounding boundary in three places, so the
- * bytes the golden's own engine produced are the ones that ship.
- */
-/**
- * Returns a bakeable module-produced pixel buffer when the expression has
- * that shape. Runtime Uint8Array expressions deliberately return undefined
- * so the intrinsic can lower their bytes directly instead of manufacturing
- * an asset.
- */
-export function probePixelsAsset(
-    context: AssetRegistryContext,
-    expression: ts.Expression,
-): { cpp: string; source: string } | undefined {
-    const unwrapped = context.unwrap(expression);
-    // A module call with arguments is a runtime producer, not the
-    // zero-argument generation hook. Declining it here lets the intrinsic's
-    // native Uint8Array path compile the call normally.
-    if (ts.isCallExpression(unwrapped) && unwrapped.arguments.length !== 0) {
-        return undefined;
-    }
-    return registerExecutedModuleAsset(
-        context,
-        expression,
-        "pixels",
-        "pixel buffer",
-    );
-}
 export function resolveBundledAsset(
     source: string,
     entryFileName?: string,
@@ -594,9 +477,15 @@ export function resolveBundledAsset(
 ): string {
     // A prior resolution or directory scan may already have produced a local
     // absolute path. On POSIX its leading slash also resembles a public URL.
-    if (isAbsolute(source) && sourceExists(source)) return source;
+    if (isAbsolute(source) && existsSync(source)) return source;
     const deployed = deploymentAssetSource(source, deployment);
-    if (deployed !== undefined) return deployed;
+    // The pinned lab's public directory is committed in part: a file it
+    // lacks resolves as the pinned public files do without a directory.
+    if (
+        deployed !== undefined &&
+        (existsSync(deployed) || deployment.publicUrl !== pinnedLabPublicUrl())
+    )
+        return deployed;
     if (source === "/brdf-lut.png") {
         const pin = readUpstreamPin();
         return `https://raw.githubusercontent.com/BabylonJS/Babylon-Lite/${pin.sourceVersion}/packages/babylon-lite/assets/brdf-lut.png`;
@@ -618,7 +507,7 @@ export function resolveBundledAsset(
     if (source.startsWith("/") && entryFileName) {
         const entryDirectory = dirname(resolve(entryFileName));
         const local = resolve(entryDirectory, `.${source}`);
-        if (sourceExists(local)) {
+        if (existsSync(local)) {
             return relative(entryDirectory, local).split(sep).join("/");
         }
     }
@@ -642,97 +531,4 @@ function hash(value: string): string {
         hash = Math.imul(hash, 0x01000193);
     }
     return (hash >>> 0).toString(16).padStart(8, "0");
-}
-
-/**
- * A serialized graph document the scene hands a pinned parser, resolved the
- * one way this compiler resolves them.
- *
- * Two families take one: a node material's NME document and a node
- * particle's NPE document. The corpus writes each of them both ways, and
- * each way gets the answer it deserves — a module exporting the document
- * outright is read as data, which is the fold and cannot drift, while a
- * module that BUILDS its document at load is code this compiler does not
- * lower, so generation runs it instead. Only the reason for the refusal
- * differs between the families, which is why the label is a parameter.
- *
- * `factory` says whether a module that *computes* the document is accepted:
- * a node particle's is (`createSceneNNNNpeJson()`), and a node material's is
- * not, because the pin's own graph loader is what would have to run.
- */
-interface StaticGraphDocumentContext
-    extends
-        ExecutedModuleReferenceContext,
-        StaticJsonContext,
-        Pick<LoweringServices, "fail"> {
-    readonly bindings: BindingLookup;
-}
-
-type StaticGraphDocument =
-    | { kind: "literal"; graph: Record<string, unknown> }
-    | {
-          kind: "module";
-          module: string;
-          exportName: string;
-          /** The factory's own call, when it was one. */
-          call?: ts.CallExpression;
-      };
-
-export function staticGraphDocument(
-    context: StaticGraphDocumentContext,
-    expression: ts.Expression,
-    label: string,
-    factory: "factory" | "export-only",
-): StaticGraphDocument {
-    const literal = staticJsonValue(context, expression);
-    if (literal !== notJson) {
-        if (
-            typeof literal !== "object" ||
-            literal === null ||
-            Array.isArray(literal)
-        ) {
-            context.fail(expression, `A ${label} graph is a JSON object.`);
-        }
-        return {
-            kind: "literal",
-            graph: literal as Record<string, unknown>,
-        };
-    }
-    const unwrapped = context.unwrap(expression);
-    const carried = ts.isIdentifier(unwrapped)
-        ? context.bindings.lookupOptional(unwrapped)?.staticJson
-        : undefined;
-    if (carried !== undefined) {
-        if (
-            typeof carried !== "object" ||
-            carried === null ||
-            Array.isArray(carried)
-        ) {
-            context.fail(expression, `A ${label} graph is a JSON object.`);
-        }
-        return {
-            kind: "literal",
-            graph: carried as Record<string, unknown>,
-        };
-    }
-    const call =
-        factory === "factory" && ts.isCallExpression(unwrapped)
-            ? unwrapped
-            : undefined;
-    const reference = executedModuleReference(
-        context,
-        call ? call.expression : expression,
-    );
-    if (!reference) {
-        context.fail(
-            expression,
-            `A ${label} graph must be a static JSON literal or a module ` +
-                "export this compiler can run at generation.",
-        );
-    }
-    return {
-        kind: "module",
-        ...reference,
-        ...(call ? { call } : {}),
-    };
 }

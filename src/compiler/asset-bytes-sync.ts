@@ -1,6 +1,6 @@
-// A registered asset's bytes, read synchronously at entry compilation.
+// A registered asset's bytes, read synchronously during compilation.
 //
-// The entry compiler is synchronous by design, and asset materialization
+// Compilation is synchronous by design, and asset materialization
 // normally happens after it — but a handle collection's members are the
 // materialized asset's own animation groups, and `.find` over one resolves
 // at generation, so the document has to be readable while `main.cpp` is
@@ -14,7 +14,6 @@
 // repository's own `downloadCached` — which also warms the cache for the
 // materialization that follows. The child is the cache module, not a
 // second copy of it, so the cache layout stays single-sourced.
-import { EmissionMap } from "./emission-transaction.js";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { localAssetPath } from "../asset-source.js";
@@ -22,7 +21,7 @@ import { parseDataUrl } from "../data-url.js";
 import { runGenerationChild } from "./generation-child.js";
 
 /** Immutable inline and download-cache bytes can be shared across compiles. */
-const bytesBySource = new EmissionMap<string, Uint8Array>();
+const bytesBySource = new Map<string, Uint8Array>();
 
 /** A registered asset's text, its bytes decoded as UTF-8. */
 export function readAssetTextSync(
@@ -66,13 +65,6 @@ export function pngDimensions(
         width: view.getUint32(16, false),
         height: view.getUint32(20, false),
     };
-}
-
-export function readPngDimensionsSync(
-    source: string,
-    entryFileName: string,
-): { width: number; height: number } | undefined {
-    return pngDimensions(readAssetBytesSync(source, entryFileName));
 }
 
 function readUncached(source: string): Uint8Array {

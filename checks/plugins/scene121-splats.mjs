@@ -4,7 +4,8 @@
 // capture's retained sidecar must hold exactly those bytes, with the
 // browser's bounds (float32) and sample rows.
 //
-// options: { assetUrl, translatedRows, translationY }
+// options: { sourceUrl, assetUrl, translatedRows, translationY }: the URL
+// the source loads, and where the same raw bytes download from.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -47,12 +48,14 @@ const LANES = /** @type {const} */ ([0, 1, 2]);
  * @returns {Promise<PluginOutcome>}
  */
 export async function check(context) {
-    const { assetUrl, translatedRows, translationY } = context.options;
+    const { sourceUrl, assetUrl, translatedRows, translationY } =
+        context.options;
     assert(
-        typeof assetUrl === "string" &&
+        typeof sourceUrl === "string" &&
+            typeof assetUrl === "string" &&
             typeof translatedRows === "number" &&
             typeof translationY === "number",
-        "options: { assetUrl: string, translatedRows: number, translationY: number }",
+        "options: { sourceUrl: string, assetUrl: string, translatedRows: number, translationY: number }",
     );
     const observations = requireObservations(context);
     assertObservationProvenance(context, observations);
@@ -66,7 +69,7 @@ export async function check(context) {
         "the browser's retained splat data changed while idle",
     );
     assert(
-        readFileSync(context.scene.source, "utf8").includes(assetUrl),
+        readFileSync(context.scene.source, "utf8").includes(sourceUrl),
         "the source asset URL changed",
     );
     const original = Buffer.from(await downloadCached(assetUrl));

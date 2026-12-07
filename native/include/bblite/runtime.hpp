@@ -13,6 +13,7 @@
 #include <bblite/rendering_contexts.hpp>
 #include <bblite/dom_event_state.hpp>
 #include <bblite/gpu_sampler.hpp>
+#include <bblite/features/standard_diffuse_render_texture.hpp>
 
 #include <algorithm>
 #include <array>
@@ -488,6 +489,8 @@ struct LightHandle {
 
 struct CameraHandle {
     std::uint32_t value = invalid_handle;
+
+    [[nodiscard]] bool operator==(const CameraHandle&) const = default;
 };
 
 struct TransformNodeHandle {
@@ -531,6 +534,7 @@ struct HierarchyInstancePoolHandle {
 
 struct AnimationGroupHandle {
     std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const AnimationGroupHandle&) const = default;
 };
 
 struct RenderTargetHandle {
@@ -746,6 +750,8 @@ struct EffectRendererHandle {
 
 struct SplatMeshHandle {
     std::uint32_t value = invalid_handle;
+
+    [[nodiscard]] bool operator==(const SplatMeshHandle&) const = default;
 };
 
 struct ShadowGeneratorHandle {
@@ -1272,6 +1278,8 @@ struct RenderTextureRef {
      */
     std::optional<TextureSamplerState> record_sampler{};
     std::uint64_t record_sampler_object = 0;
+    /** One texture is one reference: a program value held in a dynamic place keeps its identity. */
+    [[nodiscard]] bool operator==(const RenderTextureRef&) const = default;
 };
 
 /** `enableRenderTaskTransmission`'s raw-mode settings, stored on the render task. */
@@ -2521,6 +2529,13 @@ struct TextureData {
     std::shared_ptr<const std::vector<CompressedTexture>> compressed_alternatives;
     std::shared_ptr<GpuTextureSource> gpu_source;
     std::shared_ptr<RenderTextureData> render_source;
+    // A sprite renderer's target texture held as a file texture
+    // (`createRenderTexture2D`, `bbl::ir::sprite_render_texture`): its
+    // handle, which a grid atlas and a renderer's target take as it is.
+    std::optional<SpriteRenderTextureHandle> sprite_render_source;
+    // A solid texture held as a file texture (`retained_solid_texture`): its
+    // colour, for the bindings that take a solid texture as it is.
+    std::optional<SolidTexture> solid_source;
     // A program-made texture's rgba32float texels (`GpuTextureIdentity`),
     // uploaded as they are: one level, no encoding, sampled unfiltered.
     std::shared_ptr<const GpuTextureTexels> float_texels;
@@ -2696,6 +2711,33 @@ inline bool operator==(const PixelsTexture& left, const PixelsTexture& right) {
 // data records therefore need storage that preserves either a decoded file
 // texture or caller-supplied pixels without changing the source type.
 using StoredTexture = std::variant<FileTexture, PixelsTexture>;
+
+/**
+ * A render target's texture in plain data: the reference its facade
+ * (`retained_render_texture`) keeps, or nullptr for a texture of its own
+ * texels.
+ */
+[[nodiscard]] inline const RenderTextureRef* stored_render_texture(const FileTexture& texture) {
+    return texture.data.render_source ? &texture.data.render_source->reference : nullptr;
+}
+
+[[nodiscard]] inline const RenderTextureRef* stored_render_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file ? stored_render_texture(*file) : nullptr;
+}
+
+/** A solid texture in plain data: the colour its facade (`retained_solid_texture`) keeps, or nullptr. */
+[[nodiscard]] inline const SolidTexture* stored_solid_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file && file->data.solid_source ? &*file->data.solid_source : nullptr;
+}
+
+/** A sprite renderer's target in plain data (`bbl::ir::sprite_render_texture`): its handle, or nullptr. */
+[[nodiscard]] inline const SpriteRenderTextureHandle*
+stored_sprite_render_texture(const StoredTexture& texture) {
+    const auto* file = std::get_if<FileTexture>(&texture);
+    return file && file->data.sprite_render_source ? &*file->data.sprite_render_source : nullptr;
+}
 
 /** The texture record a texture of either storage binds as. */
 inline TextureData stored_texture_data(const StoredTexture& texture) {
@@ -3088,6 +3130,10 @@ struct MeshRecord {
     bool has_bounds_max_override = false;
     Vec3 bounds_min_override{};
     Vec3 bounds_max_override{};
+    // A side scene code assigned an array it may still write: the pinned
+    // Mesh keeps that array, so the bound reads it live where it applies.
+    std::function<Vec3()> bounds_min_source{};
+    std::function<Vec3()> bounds_max_source{};
     /**
      * `IParentable.parent`: the node whose world matrix this mesh composes
      * under. Upstream any entity may parent to any other; the reached
@@ -3321,10 +3367,14 @@ inline bool has_instance_colors(const MeshRecord& mesh) {
 }
 
 inline void apply_mesh_bound_overrides(const MeshRecord& mesh, Vec3& minimum, Vec3& maximum) {
-    if (mesh.has_bounds_min_override) {
+    if (mesh.bounds_min_source) {
+        minimum = mesh.bounds_min_source();
+    } else if (mesh.has_bounds_min_override) {
         minimum = mesh.bounds_min_override;
     }
-    if (mesh.has_bounds_max_override) {
+    if (mesh.bounds_max_source) {
+        maximum = mesh.bounds_max_source();
+    } else if (mesh.has_bounds_max_override) {
         maximum = mesh.bounds_max_override;
     }
 }
@@ -5320,8 +5370,6 @@ struct Engine {
     std::function<void(Engine&)> update_surface_layout;
     /** Internal presentation panes; invalid_handle names the primary surface. */
     std::unordered_map<std::uint32_t, PixelViewport> surface_panes;
-    /** Retained primary-canvas dataset, including the harness readiness handshake. */
-    std::unordered_map<std::string, std::string> canvas_dataset;
     /**
      * `stopEngine`: the pin cancels its animation frame and clears
      * `_renderFn`, so no further frame submits. There is no
@@ -5475,6 +5523,11 @@ struct Engine {
     UiClientRect (*ui_measure_element)(Engine&, UiElementHandle) = nullptr;
     /** The same read of the element's content box. */
     UiContentBox (*ui_measure_content_box)(Engine&, UiElementHandle) = nullptr;
+    /**
+     * A realm host's backing size (`canvas.width`, `canvas.height`) of a canvas
+     * a GPU context renders into (`UiElementRecord::external_gpu_canvas`).
+     */
+    std::pair<double, double> (*ui_gpu_canvas_size)(Engine&, UiElementHandle) = nullptr;
     /** A realm host asks its display what lies at a viewport point (`DomInput::element_at`). */
     std::optional<DomEventTarget> (*ui_element_at)(Engine&, double, double) = nullptr;
     /** A realm host adopts its display's latest `pointer_states` before a selector reads them. */
@@ -6113,7 +6166,6 @@ struct Engine::DeviceRecoveryState {
     std::vector<std::shared_ptr<DeviceRecoveryRegistration>> in_flight;
     std::unordered_map<std::uint64_t, std::vector<std::function<void(const std::string&)>>>
         error_listeners;
-    std::unordered_map<std::string, std::function<void()>> globals;
     std::unordered_map<const SceneState*, GpuTextureIdentity> environments;
     std::unordered_map<const SceneState*, std::size_t> renderable_counts;
     std::vector<GpuTextureIdentity> shadows;
@@ -6201,9 +6253,7 @@ inline RenderTextureRef render_target_color_view(const Engine& engine, RenderTar
  * without the object the pin's read returns.
  */
 inline GpuSampler stored_texture_gpu_sampler(Engine& engine, const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    const RenderTextureRef* reference =
-        file && file->data.render_source ? &file->data.render_source->reference : nullptr;
+    const RenderTextureRef* reference = stored_render_texture(texture);
     if (!reference || !reference->record_sampler)
         throw std::runtime_error(
             "Only a stored Texture2D record over a colour view keeps its sampler object.");
@@ -6334,11 +6384,11 @@ inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine,
 }
 /** `texture.texture` of a stored Texture2D: its render source's (`render_texture_gpu_texture`). */
 inline GpuTextureIdentity render_texture_gpu_texture(Engine& engine, const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    if (!file || !file->data.render_source)
+    const RenderTextureRef* reference = stored_render_texture(texture);
+    if (!reference)
         throw std::runtime_error("Only a render target's Texture2D represents the GPUTexture "
                                  "behind it.");
-    return render_texture_gpu_texture(engine, file->data.render_source->reference);
+    return render_texture_gpu_texture(engine, *reference);
 }
 /**
  * `rt._colorView`: the one view `buildRenderTarget` creates with each
@@ -6390,6 +6440,14 @@ inline void set_render_texture_sampler(Engine& engine, const RenderTextureRef& t
     auto& target = handle_at(engine.render_targets, texture.target);
     (texture.depth_only ? target.depth_sampler : target.sampler) = sampler.state;
 }
+/** The same on a Texture2D in plain data: the render target its facade keeps (`stored_render_texture`). */
+inline void set_render_texture_sampler(Engine& engine, const StoredTexture& texture,
+                                       const GpuSampler& sampler) {
+    const auto* reference = stored_render_texture(texture);
+    if (!reference)
+        throw std::runtime_error("A sampler is set only on a render target's texture.");
+    set_render_texture_sampler(engine, *reference, sampler);
+}
 /** The sampler `texture.sampler` set for a bound render texture, or none. */
 inline const TextureSamplerState* render_texture_sampler(const Engine& engine,
                                                          const RenderTextureRef& texture) {
@@ -6410,10 +6468,6 @@ std::size_t scene_renderable_count(const Scene& scene);
 void add_gpu_error_listener(GpuDeviceIdentity device,
                             std::function<void(const std::string&)> listener);
 void report_gpu_error(Engine& engine, const std::string& error);
-void set_canvas_dataset(Engine& engine, std::string key, std::string value);
-std::string canvas_dataset(const Engine& engine, const std::string& key);
-js::Nullable<std::string> canvas_dataset_value(const Engine& engine, const std::string& key);
-void set_global_callback(Engine& engine, std::string key, std::function<void()> callback);
 std::shared_ptr<DeviceRecoveryRegistration> enable_device_lost_scene_recovery(Engine& engine);
 void disable_device_recovery(const std::shared_ptr<DeviceRecoveryRegistration>& registration);
 void force_device_loss(Engine& engine);
@@ -7431,6 +7485,8 @@ struct SourceMaterialGroupState {
     SourceMaterialOutputs outputs;
     std::vector<MeshHandle> meshes;
     bool rebuild_ready = false;
+    /** Whether the group's own build published its outputs (`complete_scene_material_group`). */
+    bool own_build_published = false;
     /** Empty while `_w` is unset. */
     std::optional<PbrLazyWidening> widening;
 };
@@ -8368,6 +8424,43 @@ MeshData create_cylinder_data(CylinderOptions options);
 void attach_morph_target(Engine& engine, MeshHandle mesh, const std::vector<float>& positions,
                          const std::vector<float>& normals, double vertex_count, float weight);
 void set_morph_target_weights(Engine& engine, MeshHandle mesh, const std::vector<float>& weights);
+
+/**
+ * The pin's `MorphTargetData` (`createMorphTargets`) with one target: its
+ * deltas, its weight and the meshes `mesh.morphTargets` attached it to,
+ * which share its weights as the pin's meshes share its weights buffer.
+ */
+struct MorphTargetData {
+    std::vector<float> positions;
+    std::vector<float> normals;
+    double vertex_count = 0.0;
+    float weight = 0.0f;
+    std::vector<MeshHandle> meshes;
+};
+using MorphTargets = std::shared_ptr<MorphTargetData>;
+
+[[nodiscard]] inline MorphTargets create_morph_targets(std::vector<float> positions,
+                                                       std::vector<float> normals,
+                                                       double vertex_count, float weight) {
+    return std::make_shared<MorphTargetData>(
+        MorphTargetData{std::move(positions), std::move(normals), vertex_count, weight, {}});
+}
+
+/** `mesh.morphTargets = morph`: the mesh deforms by the morph's deltas at its current weight. */
+inline void attach_morph_targets(Engine& engine, MeshHandle mesh, const MorphTargets& morph) {
+    attach_morph_target(engine, mesh, morph->positions, morph->normals, morph->vertex_count,
+                        morph->weight);
+    morph->meshes.push_back(mesh);
+}
+
+/** `setMorphTargetWeights(engine, morph, weights)`: a missing weight is 0, as the pin fills it. */
+inline void set_morph_target_weights(Engine& engine, const MorphTargets& morph,
+                                     const std::vector<float>& weights) {
+    morph->weight = weights.empty() ? 0.0f : weights[0];
+    for (const MeshHandle mesh : morph->meshes)
+        set_morph_target_weights(engine, mesh, weights);
+}
+
 MeshHandle create_torus(Engine& engine, TorusOptions options);
 MeshHandle create_torus_knot(Engine& engine, TorusKnotOptions options);
 MeshHandle create_disc(Engine& engine, DiscOptions options);
@@ -8903,6 +8996,14 @@ void set_standard_diffuse_file_texture(Engine& engine, MaterialHandle material,
                                        const FileTexture& texture);
 inline void set_standard_diffuse_texture(Engine& engine, MaterialHandle material,
                                          const StoredTexture& texture) {
+#if BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE
+    // A render target's texture in plain data is its facade
+    // (`retained_render_texture`): the slot samples the target.
+    if (const auto* target = stored_render_texture(texture)) {
+        set_standard_diffuse_render_texture(engine, material, *target);
+        return;
+    }
+#endif
     std::visit(
         [&](const auto& source) {
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {
@@ -8956,6 +9057,16 @@ void add_material_plugin_file_texture(Engine& engine, MaterialHandle material,
 inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
                                         const StoredTexture& texture, std::string texture_name,
                                         std::string sampler_name) {
+    // A PBR material's plugin bindings sample a render target's texture at
+    // draw time (`pinned_resource_for`); a Standard material's bind texels
+    // of their own only. Generation refuses a render target's texture it
+    // knows of; one held as data (its facade) refuses here.
+    if (stored_render_texture(texture) &&
+        (material.value >= engine.materials.size() ||
+         material_family_bit(handle_at(engine.materials, material)) != material_family_pbr))
+        throw std::runtime_error("MaterialPlugin texture " + texture_name +
+                                 " binds a texture of its own texels; a render target's "
+                                 "texture does not bind there.");
     std::visit(
         [&](const auto& source) {
             if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {
@@ -9038,11 +9149,6 @@ void set_transform_node_rotation_quaternion(Engine& engine, TransformNodeHandle 
 // reversal from the live world determinant, for the meshes the glTF
 // loader's own load-time pass cannot see.
 void enable_mirrored_meshes(Scene& scene);
-// A bounded multi-frame drain: the scene's own condition, which the frame
-// loops consult before they capture. Upstream the wait sits in front of
-// `canvas.dataset.ready`, and the harness screenshots on that flag -- so a
-// capture taken before the condition holds is a different frame.
-void defer_capture_until(Engine& engine, std::function<bool()> ready);
 void set_mesh_transform_parent(Engine& engine, MeshHandle mesh, TransformNodeHandle parent);
 // The same write where the parent lane a MESH holds is the one taken.
 // Upstream `parent` is one nullable SceneNode field; mesh and transform-node

@@ -1,0 +1,3962 @@
+import ts from "typescript";
+import { openEvaluationSite } from "./module-evaluation.js";
+import { declarationEvaluatesNothing } from "../compiler/module-namespaces.js";
+import { dynamicImportSpecifier } from "../typescript-module-specifiers.js";
+import type { NativeHostUi, PageLoaderProgram } from "../compiler/types.js";
+import {
+    PAGE_ENTRY_IMPORT_MISPLACED,
+    PAGE_ENTRY_IMPORT_UNREACHED,
+    pageEntryImportMisplaced,
+    pageLoaderEntryImport,
+} from "../compiler/page-loader.js";
+import {
+    someAnalysisNode,
+    sourceFileNodes,
+} from "../compiler/analysis-walk.js";
+import { isStaticMember } from "../compiler/class-members.js";
+import { bindingReferences } from "../compiler/binding-references.js";
+import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
+import { nativeModuleUrl } from "../compiler/deployment.js";
+import { isImportMetaUrlSyntax } from "../compiler/module-relative-assets.js";
+import {
+    IrRefusal,
+    refusalUnit,
+    skippedUnitOf,
+    type RecordedRefusal,
+} from "./refusal.js";
+import { mathConstantAccess } from "../compiler/math-intrinsics.js";
+import { numberConstant } from "../compiler/number-intrinsics.js";
+import { isProgramSourceFile } from "../compiler/program.js";
+import {
+    pinnedProgramExportNames,
+    pinnedProgramSources,
+} from "../pinned-program-sources.js";
+
+/**
+ * A chain of two or more plain stores (`a.x = b.y = v`), each to a local
+ * or a member reached through locals, `this` and named members (whose
+ * reference reads no code): its places, outermost first, and its value.
+ */
+function assignmentChain(
+    expression: ts.Expression,
+): { targets: ts.Expression[]; value: ts.Expression } | undefined {
+    const reference = (node: ts.Expression): boolean => {
+        const read = withoutParentheses(node);
+        return (
+            ts.isIdentifier(read) ||
+            read.kind === ts.SyntaxKind.ThisKeyword ||
+            (ts.isPropertyAccessExpression(read) &&
+                !read.questionDotToken &&
+                ts.isIdentifier(read.name) &&
+                reference(read.expression))
+        );
+    };
+    const targets: ts.Expression[] = [];
+    let value = expression;
+    for (
+        let store = withoutParentheses(value);
+        ts.isBinaryExpression(store) &&
+        store.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+        store = withoutParentheses(value)
+    ) {
+        if (!reference(store.left)) return undefined;
+        targets.push(store.left);
+        value = store.right;
+    }
+    return targets.length > 1 ? { targets, value } : undefined;
+}
+
+/**
+ * A file the frontend lowers: a program source, or a pinned or vendored
+ * module compiling as program code (`pinned-program-sources.ts`).
+ */
+function loweredSourceFile(file: ts.SourceFile): boolean {
+    return (
+        !file.isDeclarationFile &&
+        (isProgramSourceFile(file) ||
+            pinnedProgramSources().module(file.fileName) !== undefined)
+    );
+}
+import { sharedUpstreamStore } from "../upstream-source.js";
+import { arrayElementType } from "../compiler/type-facts.js";
+import {
+    absentLiteral,
+    computedEnumMember,
+    declarationOrigin,
+    pinnedTypingsModule,
+    isAbsentTypeofIdentifier,
+    enumMemberConstant,
+    staticPropertyKey,
+    symbolPropertyKey,
+    accessedPropertySymbol,
+    aliasChain,
+    isPhysicsEngineModuleImport,
+    physicsEngineModulePackage,
+    declarationInDefaultLibrary,
+    declaredInDefaultLibrary,
+    GLOBAL_OBJECT_NAMES,
+    isTopLevelWindow,
+    declaredSymbol,
+    libraryGlobal,
+    libraryStaticMember,
+    namedMember,
+    resolvedSymbol,
+    valueSymbolOf,
+    isBabylonModule,
+    aliasTarget,
+} from "../compiler/symbols.js";
+import { syntaxKindName } from "../source-location.js";
+import type { Mutable } from "../compiler/writable.js";
+import {
+    bindingNameIdentifiers,
+    classBaseExpression,
+    conditionalExpression,
+    directCallOf,
+    expressionHasEffects,
+    hasDeclareModifier,
+    hasExportModifier,
+    isAssignmentOperator,
+    isAsyncFunction,
+    isBlockScopedVariable,
+    isFunctionWithBody,
+    isGeneratorFunction,
+    isGroupingParentheses,
+    isMemberAccess,
+    type MemberAccess,
+    isSuspensionPoint,
+    isTypeAssertion,
+    isTypeOnlyWrapper,
+    isUpdateExpression,
+    isValueReference,
+    jumpBinding,
+    keyIndex,
+    labeledBody,
+    objectLiteralMembers,
+    ownParameters,
+    patternSlots,
+    propertyKey,
+    refuseProtoSetter,
+    regularExpressionParts,
+    selectionArms,
+    sourceFunctionName,
+    thisMember,
+    unwrapExpression,
+    writeSites,
+    yieldDelegates,
+    updateStep,
+    variableKind,
+    wrappedParent,
+    outermostWrapper,
+    type ObjectMember,
+    type PatternSlot,
+} from "../compiler/syntax.js";
+import { isRuntimeImport } from "../module-imports.js";
+import { BrowserHelperErasure } from "./browser-helpers.js";
+import { walkFunction } from "./walk.js";
+import { overwrittenDefinitions } from "./effects.js";
+import type {
+    IrAccessor,
+    IrArgument,
+    IrBinaryOperator,
+    IrBlock,
+    IrCallee,
+    IrClass,
+    IrExpression,
+    IrField,
+    IrFunction,
+    IrLayout,
+    IrLocal,
+    IrLogicalOperator,
+    IrObjectMember,
+    IrParameter,
+    IrPlace,
+    IrKeyedMethod,
+    IrPrivateName,
+    IrProgram,
+    IrStatement,
+    IrUnaryOperator,
+} from "./model.js";
+
+/**
+ * The frontend of the redesigned compiler
+ * (`.alta/plans/2026-11-29-compiler-redesign.md`): a checked TypeScript
+ * program lowered to the typed IR of `model.ts`. It records what the source
+ * does and decides no storage. Every construct it does not lower refuses
+ * with an {@link IrRefusal} at its site.
+ *
+ * Modules: the entry module's top level is `IrProgram.entry`; every program
+ * module it imports at run time, transitively, runs first, in dependency
+ * order, its top level lowered into the entry function ahead of the
+ * entry's own statements. Their top-level bindings are the entry
+ * function's locals. A host page's markup (`hostUi`) is what its
+ * browser-only helpers may write the canvas of. Its inline module script
+ * (`loader`) runs first, up to its entry import (`IrProgram.loader`).
+ */
+export function lowerProgram(
+    program: ts.Program,
+    checker: ts.TypeChecker,
+    entry: ts.SourceFile,
+    hostUi?: NativeHostUi,
+    startup: readonly ts.SourceFile[] = [],
+    loader?: PageLoaderProgram,
+): IrProgram {
+    return new Frontend(program, checker, hostUi).lower(entry, startup, loader);
+}
+
+type FunctionLike =
+    | ts.FunctionDeclaration
+    | ts.FunctionExpression
+    | ts.ArrowFunction
+    | ts.MethodDeclaration
+    | ts.GetAccessorDeclaration
+    | ts.SetAccessorDeclaration
+    | ts.ConstructorDeclaration;
+
+/** One function whose body is being, or has been, lowered. */
+interface FunctionState {
+    readonly ir: Mutable<IrFunction>;
+    readonly parent: FunctionState | undefined;
+    /** Nested function bodies, lowered once this body is: every local they capture is declared by then. */
+    readonly pending: (() => void)[];
+    /** The local holding `this` for closures nested in a class member, declared on first capture. */
+    thisLocal: IrLocal | undefined;
+    /** Where that local's declaration goes: after a derived constructor's `super(...)`. */
+    thisAt: number;
+}
+
+const BINARY_OPERATORS: readonly IrBinaryOperator[] = [
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "**",
+    "<<",
+    ">>",
+    ">>>",
+    "&",
+    "|",
+    "^",
+    "==",
+    "!=",
+    "===",
+    "!==",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "in",
+    "instanceof",
+];
+
+const LOGICAL_OPERATORS: readonly IrLogicalOperator[] = ["&&", "||", "??"];
+
+/** The operators a compound assignment (`+=`, `??=`) applies before it stores. */
+const COMPOUND_OPERATORS: ReadonlyMap<
+    string,
+    IrBinaryOperator | IrLogicalOperator
+> = new Map(
+    (
+        [
+            "+",
+            "-",
+            "*",
+            "/",
+            "%",
+            "**",
+            "<<",
+            ">>",
+            ">>>",
+            "&",
+            "|",
+            "^",
+            ...LOGICAL_OPERATORS,
+        ] satisfies readonly (IrBinaryOperator | IrLogicalOperator)[]
+    ).map((operator) => [`${operator}=`, operator]),
+);
+
+const UNARY_OPERATORS: readonly IrUnaryOperator[] = ["-", "+", "!", "~"];
+
+/** The library functions that read no receiver: one bound to the Window is itself. */
+const RECEIVERLESS_LIBRARY_FUNCTIONS: ReadonlySet<string> = new Set(["fetch"]);
+
+/** The pinned package, as engine intrinsics name it (`babylon-lite#createEngine`). */
+export const PINNED_PACKAGE = "babylon-lite";
+
+/** The callee of the pinned engine operation `name` (`engineCallName` reads it back). */
+export function pinnedOperationCallee(name: string): IrCallee {
+    return {
+        kind: "intrinsic",
+        name: `${PINNED_PACKAGE}#${name}`,
+        optional: false,
+    };
+}
+
+/** A call of the pinned engine operation `name` at `node`, of `args` none spread. */
+export function pinnedOperationCall(
+    node: ts.Node,
+    type: ts.Type,
+    name: string,
+    args: readonly IrExpression[],
+): IrExpression & { kind: "call" } {
+    return {
+        kind: "call",
+        node,
+        type,
+        callee: pinnedOperationCallee(name),
+        arguments: args.map((value) => ({ value, spread: false })),
+        optional: false,
+    };
+}
+
+/** The library's global numbers (`NaN`, `Infinity`), read as constants. */
+const GLOBAL_NUMBERS: ReadonlyMap<string, number> = new Map([
+    ["NaN", NaN],
+    ["Infinity", Infinity],
+]);
+
+/**
+ * The library interface whose prototype a view's method is: a read-only
+ * view's (`ReadonlyArray.map` is `Array.prototype.map`), and a static
+ * NodeList's, which the IR holds as the array of its elements
+ * (`querySelectorAll`'s, the one NodeList it spells).
+ */
+const PROTOTYPE_VIEWS: ReadonlyMap<string, string> = new Map([
+    ["ReadonlyArray", "Array"],
+    ["ReadonlyMap", "Map"],
+    ["ReadonlySet", "Set"],
+    ["NodeList", "Array"],
+    ["NodeListOf", "Array"],
+]);
+
+/**
+ * The methods EventTarget declares, which the DOM's interfaces declare
+ * again only to type their event maps: a call runs
+ * `EventTarget.prototype.addEventListener` whichever declares its overload.
+ */
+const EVENT_TARGET_METHODS: ReadonlySet<string> = new Set([
+    "addEventListener",
+    "removeEventListener",
+    "dispatchEvent",
+]);
+
+class Frontend {
+    private readonly functions: IrFunction[] = [];
+    private readonly classes: IrClass[] = [];
+    private readonly layouts: IrLayout[] = [];
+    /** Each local by its binding's declaration (`Symbol.valueDeclaration`). */
+    private readonly locals = new Map<ts.Node, IrLocal>();
+    private readonly functionsByDeclaration = new Map<ts.Node, IrFunction>();
+    private readonly classesByDeclaration = new Map<ts.Node, IrClass>();
+    private readonly privatesByDeclaration = new Map<ts.Node, IrPrivateName>();
+    /** The constructors whose parameters are lowered: a derived default constructor forwards them. */
+    private readonly loweredConstructors = new Set<IrFunction>();
+    private readonly staticMethods = new Map<
+        IrClass,
+        Map<string, IrFunction>
+    >();
+    /** The function state whose `this` a class member's `this` is: methods, constructors and instance fields. */
+    private readonly thisStates = new Map<ts.Node, FunctionState>();
+    /** The function declarations a program reads as values, not only calls. */
+    private readonly functionValues = new Set<ts.Node>();
+    /** `let` bindings of `for` heads: one binding per iteration, which a capturing closure would observe. */
+    private readonly loopHeadLocals: { local: IrLocal; node: ts.Node }[] = [];
+    /** The labels a `for` lowered per iteration jumps to: its loop's (break) and its body's (continue). */
+    private readonly jumpRewrites = new Map<
+        ts.Node,
+        { loop: string; body: string }
+    >();
+    private nextLabel = 0;
+    private nextLocal = 0;
+    private current!: FunctionState;
+    /** The browser-only helper calls lowered to nothing. */
+    private browserHelpers!: BrowserHelperErasure;
+
+    public constructor(
+        private readonly program: ts.Program,
+        private readonly checker: ts.TypeChecker,
+        private readonly hostUi: NativeHostUi | undefined,
+    ) {}
+
+    public lower(
+        entry: ts.SourceFile,
+        startupFiles: readonly ts.SourceFile[],
+        loader?: PageLoaderProgram,
+    ): IrProgram {
+        const modules = this.moduleOrder(entry);
+        this.browserHelpers = new BrowserHelperErasure(
+            this.checker,
+            this.program,
+            modules,
+            this.hostUi,
+        );
+        for (const file of modules) this.findFunctionValues(file);
+        const state = this.state(
+            this.shell("entry", entry, {
+                returnType: this.checker.getVoidType(),
+                async: false,
+                generator: false,
+            }),
+            undefined,
+        );
+        let loaded: IrProgram["loader"];
+        this.within(state, entry, () => {
+            const out = state.ir.body.statements;
+            if (loader) {
+                loaded = this.loaderScript(loader);
+                out.push({ kind: "block", body: loaded.body });
+            }
+            for (const file of modules) this.hoistVars(file.statements, out);
+            for (const file of modules)
+                this.hoistFunctions(file.statements, out);
+            for (const file of modules)
+                for (const statement of file.statements)
+                    this.statement(statement, out);
+        });
+        this.finish(state);
+        const startup = startupFiles.map((file) => this.startupScript(file));
+        carryCalleeCaptures(this.functions, this.enclosing);
+        for (const { local, node } of this.loopHeadLocals)
+            if (local.captured && local.reassigned)
+                refusalUnit(
+                    undefined,
+                    () =>
+                        this.fail(
+                            node,
+                            "a closure capturing a per-iteration `for` binding",
+                            local.name,
+                        ),
+                    () => undefined,
+                );
+        return {
+            entry: state.ir,
+            modules,
+            startup,
+            functions: this.functions,
+            classes: this.classes,
+            layouts: this.layouts,
+            erasedBrowser: this.browserHelpers.erased,
+            ...(loaded ? { loader: loaded } : {}),
+        };
+    }
+
+    /** The entry import of the page's inline module script, which lowers to its marker (`IrProgram.loader`). */
+    private loaderImport: ts.ExpressionStatement | undefined;
+
+    /**
+     * The page's inline module script (`PageLoader`): its top level, the
+     * entry import last.
+     */
+    private loaderScript(
+        loader: PageLoaderProgram,
+    ): NonNullable<IrProgram["loader"]> {
+        const entryImport = pageLoaderEntryImport(loader);
+        if (!entryImport)
+            throw new IrRefusal(
+                loader.sourceFile,
+                "a page's inline module script without its entry import",
+                PAGE_ENTRY_IMPORT_UNREACHED,
+            );
+        const misplaced = pageEntryImportMisplaced(entryImport);
+        if (misplaced)
+            throw new IrRefusal(
+                misplaced,
+                "a statement after a page's entry import",
+                PAGE_ENTRY_IMPORT_MISPLACED,
+            );
+        this.loaderImport = entryImport;
+        const body: IrBlock = { statements: [] };
+        const statements = loader.sourceFile.statements;
+        this.hoistVars(statements, body.statements);
+        this.hoistFunctions(statements, body.statements);
+        for (const statement of statements)
+            this.statement(statement, body.statements);
+        return { body, entryImport };
+    }
+
+    /**
+     * A page's classic startup script: its top level as a function with no
+     * parameters. Only expression statements: a declaration there would
+     * bind a global of the window, which the entry may read too.
+     */
+    private startupScript(file: ts.SourceFile): IrFunction {
+        this.findFunctionValues(file);
+        const state = this.state(
+            this.shell("startup", file, {
+                returnType: this.checker.getVoidType(),
+                async: false,
+                generator: false,
+            }),
+            undefined,
+        );
+        this.within(state, file, () => {
+            const out = state.ir.body.statements;
+            for (const statement of file.statements)
+                refusalUnit(
+                    statement,
+                    () => {
+                        if (!ts.isExpressionStatement(statement))
+                            this.fail(
+                                statement,
+                                "a page startup script's top-level statement other than an expression statement",
+                                syntaxName(statement),
+                            );
+                        this.statement(statement, out);
+                    },
+                    () => undefined,
+                );
+        });
+        this.finish(state);
+        return state.ir;
+    }
+
+    // ---- refusals --------------------------------------------------------
+
+    private fail(node: ts.Node, construct: string, detail?: string): never {
+        // In collect mode, a name declared in a skipped unit refuses as that unit's cascade.
+        const skipped = ts.isIdentifier(node)
+            ? this.skippedDeclaration(node)
+            : undefined;
+        if (skipped)
+            throw new IrRefusal(
+                node,
+                "a read of a binding a skipped unit declares",
+                `${node.getText()} is declared in a unit skipped for an earlier refusal.`,
+                skipped,
+            );
+        throw new IrRefusal(
+            node,
+            construct,
+            `${construct}${detail === undefined ? "" : ` (${detail})`} is outside the IR frontend's supported subset.`,
+        );
+    }
+
+    // ---- modules ----------------------------------------------------------
+
+    /** The program modules the entry runs, imports first, the entry last. */
+    private moduleOrder(entry: ts.SourceFile): ts.SourceFile[] {
+        const order: ts.SourceFile[] = [];
+        const seen = new Set<ts.SourceFile>();
+        const visit = (file: ts.SourceFile): void => {
+            if (seen.has(file)) return;
+            seen.add(file);
+            // A module a dynamic import loads, which evaluates closed
+            // (`openEvaluationSite`): with the program's, before this one;
+            // the import a settled promise of its namespace (`namespace`).
+            for (const node of sourceFileNodes(file)) {
+                const specifier = dynamicImportSpecifier(node);
+                const module =
+                    specifier &&
+                    declaredSymbol(this.checker, specifier)?.valueDeclaration;
+                if (
+                    !module ||
+                    !ts.isSourceFile(module) ||
+                    seen.has(module) ||
+                    !loweredSourceFile(module) ||
+                    !this.program.getSourceFile(module.fileName)
+                )
+                    continue;
+                const before = order.length;
+                visit(module);
+                const site = openEvaluationSite(
+                    this.checker,
+                    order.slice(before),
+                );
+                if (site)
+                    refusalUnit(
+                        node,
+                        () =>
+                            this.fail(
+                                site,
+                                "a dynamically imported module whose evaluation reaches the document, the engine or code the program does not declare",
+                            ),
+                        () => undefined,
+                    );
+                for (const exported of this.checker.getExportsOfModule(
+                    declaredSymbol(this.checker, specifier)!,
+                )) {
+                    const declaration = aliasTarget(
+                        this.checker,
+                        exported,
+                    ).valueDeclaration;
+                    if (declaration && ts.isFunctionDeclaration(declaration))
+                        this.functionValues.add(declaration);
+                }
+            }
+            for (const statement of file.statements)
+                if (
+                    (ts.isImportDeclaration(statement) ||
+                        ts.isExportDeclaration(statement)) &&
+                    statement.moduleSpecifier !== undefined &&
+                    isRuntimeImport(this.checker, statement)
+                ) {
+                    const specifier = statement.moduleSpecifier;
+                    const module = refusalUnit(
+                        statement,
+                        () => this.importedModule(specifier),
+                        () => undefined,
+                    );
+                    if (module) visit(module);
+                    else
+                        for (const pinned of this.pinnedProgramModules(
+                            statement,
+                        ))
+                            visit(pinned);
+                }
+            order.push(file);
+        };
+        visit(entry);
+        return order;
+    }
+
+    /**
+     * The program module an import runs, or undefined for the pinned
+     * package: the engine runs natively, nothing of it initializes in the
+     * program, and its exports are engine intrinsics.
+     */
+    private importedModule(
+        specifier: ts.Expression,
+    ): ts.SourceFile | undefined {
+        // The physics engine module is the browser's solver, which a native
+        // build does not load: nothing of it runs (`isPhysicsEngineModuleImport`).
+        if (
+            ts.isStringLiteral(specifier) &&
+            specifier.text === physicsEngineModulePackage
+        )
+            return undefined;
+        const module = declaredSymbol(
+            this.checker,
+            specifier,
+        )?.valueDeclaration;
+        if (!module || !ts.isSourceFile(module))
+            this.fail(specifier, "an import of an unresolved module");
+        if (declarationOrigin(module) === "babylon") return undefined;
+        // A declaration-only module exporting no value evaluates nothing.
+        if (
+            module.isDeclarationFile &&
+            declarationEvaluatesNothing(this.checker, module)
+        )
+            return undefined;
+        if (
+            !loweredSourceFile(module) ||
+            !this.program.getSourceFile(module.fileName)
+        )
+            this.fail(specifier, "an import of a package module");
+        return module;
+    }
+
+    /**
+     * The pinned modules an import of the package runs where it names an
+     * export compiling as program code (`pinned-program-sources.ts`): the
+     * modules declaring those exports, which the program lowers as its own.
+     */
+    private pinnedProgramModules(
+        statement: ts.ImportDeclaration | ts.ExportDeclaration,
+    ): ts.SourceFile[] {
+        const specifier = statement.moduleSpecifier;
+        const bindings = ts.isImportDeclaration(statement)
+            ? statement.importClause?.namedBindings
+            : statement.exportClause;
+        if (
+            !specifier ||
+            !ts.isStringLiteral(specifier) ||
+            !isBabylonModule(specifier.text) ||
+            !bindings ||
+            ts.isNamespaceImport(bindings) ||
+            ts.isNamespaceExport(bindings)
+        )
+            return [];
+        const names = pinnedProgramExportNames();
+        return bindings.elements.flatMap((element) => {
+            if (!names.has((element.propertyName ?? element.name).text))
+                return [];
+            const symbol = this.checker.getSymbolAtLocation(element.name);
+            const target = symbol && aliasTarget(this.checker, symbol);
+            const file = target?.declarations?.[0]?.getSourceFile();
+            return file && loweredSourceFile(file) ? [file] : [];
+        });
+    }
+
+    /**
+     * Whether an expression names a program module's namespace: a namespace
+     * import (`import * as vec3`), or a binding a re-export of one names
+     * (`import { vec3 } from "mathcat"`).
+     */
+    private namespaceImport(expression: ts.Expression): boolean {
+        if (!ts.isIdentifier(expression)) return false;
+        const symbol = this.checker.getSymbolAtLocation(expression);
+        // A module namespace is an import alias of a source file.
+        const module =
+            symbol && aliasTarget(this.checker, symbol).valueDeclaration;
+        return (
+            module !== undefined &&
+            ts.isSourceFile(module) &&
+            loweredSourceFile(module)
+        );
+    }
+
+    /**
+     * The namespace object of the module a dynamic import loads, which the
+     * program evaluates with its own (`moduleOrder`): each value it
+     * exports, read where the import runs; undefined for another import.
+     */
+    private namespace(node: ts.CallExpression): IrExpression | undefined {
+        const specifier = dynamicImportSpecifier(node);
+        const symbol = specifier && declaredSymbol(this.checker, specifier);
+        const module = symbol?.valueDeclaration;
+        if (
+            !symbol ||
+            !module ||
+            !ts.isSourceFile(module) ||
+            !loweredSourceFile(module) ||
+            !this.program.getSourceFile(module.fileName)
+        )
+            return undefined;
+        const fields: IrField[] = [];
+        const values: IrExpression[] = [];
+        for (const exported of this.checker.getExportsOfModule(symbol)) {
+            const target = aliasTarget(this.checker, exported);
+            if (!(target.flags & ts.SymbolFlags.Value)) continue;
+            const name =
+                target.valueDeclaration &&
+                ts.getNameOfDeclaration(target.valueDeclaration);
+            if (!name || !ts.isIdentifier(name))
+                this.fail(
+                    node,
+                    "a module export that is no named binding",
+                    exported.name,
+                );
+            fields.push({
+                name: exported.name,
+                type: this.checker.getTypeOfSymbol(target),
+            });
+            values.push(this.identifier(name));
+        }
+        return this.at(
+            node,
+            {
+                kind: "object",
+                layout: this.literalLayout(node, fields),
+                fields: values,
+            },
+            this.checker.getTypeOfSymbol(symbol),
+        );
+    }
+
+    /** Every function declaration a program file reads as a value (`xs.map(f)`), not only calls. */
+    private findFunctionValues(file: ts.SourceFile): void {
+        for (const node of sourceFileNodes(file)) {
+            // A namespace's member read as a value (`export const clone =
+            // vec4.clone`) reads the function it names.
+            if (
+                ts.isPropertyAccessExpression(node) &&
+                this.namespaceImport(node.expression) &&
+                !directCallOf(node.name)
+            ) {
+                const declaration = resolvedSymbol(
+                    this.checker,
+                    node.name,
+                )?.valueDeclaration;
+                if (declaration && ts.isFunctionDeclaration(declaration))
+                    this.functionValues.add(declaration);
+            }
+            if (
+                !ts.isIdentifier(node) ||
+                !isValueReference(node) ||
+                ts.isExportSpecifier(node.parent) ||
+                directCallOf(node)
+            )
+                continue;
+            const declaration = resolvedSymbol(
+                this.checker,
+                node,
+            )?.valueDeclaration;
+            if (
+                declaration &&
+                ts.isFunctionDeclaration(declaration) &&
+                loweredSourceFile(declaration.getSourceFile())
+            )
+                this.functionValues.add(declaration);
+        }
+    }
+
+    // ---- functions --------------------------------------------------------
+
+    private shell(
+        name: string,
+        declaration: ts.Node,
+        options: {
+            readonly returnType: ts.Type;
+            readonly async: boolean;
+            readonly generator: boolean;
+            readonly owner?: IrClass;
+        },
+    ): Mutable<IrFunction> {
+        const ir: Mutable<IrFunction> = {
+            id: this.functions.length,
+            name,
+            declaration,
+            parameters: [],
+            locals: [],
+            captures: [],
+            body: { statements: [] },
+            returnType: options.returnType,
+            async: options.async,
+            generator: options.generator,
+            ...(options.owner ? { owner: options.owner } : {}),
+        };
+        this.functions.push(ir);
+        this.functionsByDeclaration.set(declaration, ir);
+        return ir;
+    }
+
+    /** Each function's enclosing one, where it has one. */
+    private readonly enclosing = new Map<IrFunction, IrFunction>();
+
+    private state(
+        ir: Mutable<IrFunction>,
+        parent: FunctionState | undefined,
+    ): FunctionState {
+        if (parent) this.enclosing.set(ir, parent.ir);
+        return { ir, parent, pending: [], thisLocal: undefined, thisAt: 0 };
+    }
+
+    /**
+     * Lowers in `state`'s function. A refusal in `unit` (its body) skips
+     * the body in collect mode (`refusalUnit`).
+     */
+    private within(
+        state: FunctionState,
+        unit: ts.Node | undefined,
+        lower: () => void,
+    ): void {
+        const outer = this.current;
+        this.current = state;
+        try {
+            refusalUnit(unit, lower, () => {
+                state.ir.body.statements.length = 0;
+            });
+        } finally {
+            this.current = outer;
+        }
+    }
+
+    /** Lower the bodies nested in a lowered one, each after its enclosing body. */
+    private finish(state: FunctionState): void {
+        for (let index = 0; index < state.pending.length; index++)
+            state.pending[index]!();
+    }
+
+    /**
+     * The IR function of a function literal or declaration, its body
+     * queued to lower once the enclosing body has.
+     */
+    private functionOf(declaration: FunctionLike, owner?: IrClass): IrFunction {
+        const known = this.functionsByDeclaration.get(declaration);
+        if (known) return known;
+        const signature = this.checker.getSignatureFromDeclaration(declaration);
+        const ir = this.shell(
+            sourceFunctionName(declaration) ?? "anonymous",
+            declaration,
+            {
+                returnType: signature
+                    ? this.checker.getReturnTypeOfSignature(signature)
+                    : this.checker.getVoidType(),
+                async: isAsyncFunction(declaration),
+                generator: isGeneratorFunction(declaration),
+                ...(owner ? { owner } : {}),
+            },
+        );
+        const parent = this.current;
+        parent.pending.push(() => {
+            const state = this.state(ir, parent);
+            // A function other than an arrow reads its own `this`: a static
+            // method's is the class it is called on.
+            if (!ts.isArrowFunction(declaration))
+                this.thisStates.set(declaration, state);
+            this.within(state, declaration, () =>
+                this.functionBody(declaration, ir),
+            );
+            this.finish(state);
+        });
+        return ir;
+    }
+
+    private functionBody(
+        declaration: FunctionLike,
+        ir: Mutable<IrFunction>,
+    ): void {
+        const out = ir.body.statements;
+        this.parameters(declaration, ir, out);
+        const body = declaration.body;
+        if (!body) this.fail(declaration, "a function without a body");
+        if (ts.isBlock(body)) this.statementList(body.statements, out, true);
+        else out.push({ kind: "return", value: this.expression(body) });
+    }
+
+    private parameters(
+        declaration: ts.SignatureDeclaration,
+        ir: Mutable<IrFunction>,
+        prologue: IrStatement[],
+    ): void {
+        ownParameters(declaration).forEach((parameter, index) => {
+            const local = ts.isIdentifier(parameter.name)
+                ? this.declareLocal(parameter.name, parameter, true)
+                : this.newLocal(
+                      `param${index}`,
+                      parameter,
+                      this.checker.getTypeAtLocation(parameter),
+                      true,
+                  );
+            if (!ts.isIdentifier(parameter.name))
+                this.bindPattern(
+                    parameter.name,
+                    this.read(local, parameter),
+                    prologue,
+                    true,
+                );
+            ir.parameters.push({
+                local,
+                rest: parameter.dotDotDotToken !== undefined,
+                ...(parameter.initializer
+                    ? { initializer: this.expression(parameter.initializer) }
+                    : {}),
+            } satisfies IrParameter);
+        });
+    }
+
+    // ---- locals -----------------------------------------------------------
+
+    private newLocal(
+        name: string,
+        declaration: ts.Node,
+        type: ts.Type,
+        parameter = false,
+        key?: ts.Node,
+    ): IrLocal {
+        const local: IrLocal = {
+            id: this.nextLocal++,
+            name,
+            type,
+            declaration,
+            function: this.current.ir,
+            captured: false,
+            reassigned: false,
+        };
+        if (!parameter) this.current.ir.locals.push(local);
+        if (key) this.locals.set(key, local);
+        return local;
+    }
+
+    /** The local a declared name binds, keyed by its binding's declaration. */
+    private declareLocal(
+        name: ts.Identifier,
+        declaration: ts.Node,
+        parameter = false,
+    ): IrLocal {
+        const key = declaredSymbol(this.checker, name)?.valueDeclaration;
+        if (!key)
+            this.fail(name, "a declaration the checker binds no symbol to");
+        const known = this.locals.get(key);
+        if (known) return known;
+        return this.newLocal(
+            name.text,
+            declaration,
+            this.checker.getTypeAtLocation(name),
+            parameter,
+            key,
+        );
+    }
+
+    /** The temporaries holding the values an array pattern took off an iteration (`iterated`). */
+    private readonly iteratedSources = new Set<IrLocal>();
+
+    /** A temporary holding a value read more than once (a destructured value). */
+    private temporary(value: IrExpression, out: IrStatement[]): IrLocal {
+        const local = this.newLocal("tmp", value.node, value.type);
+        out.push({ kind: "declare", local, initializer: value });
+        return local;
+    }
+
+    /** A read of a local, recording the closures it crosses. */
+    private read(local: IrLocal, node: ts.Node): IrExpression {
+        this.capture(local);
+        return { node, type: local.type, kind: "local", local };
+    }
+
+    private capture(local: IrLocal): void {
+        if (local.function === this.current.ir) return;
+        local.captured = true;
+        for (
+            let state: FunctionState | undefined = this.current;
+            state && state.ir !== local.function;
+            state = state.parent
+        )
+            if (!state.ir.captures.includes(local))
+                state.ir.captures.push(local);
+    }
+
+    /** `var` bindings are the function's from its start: each declared once, undefined. */
+    private hoistVars(
+        statements: readonly ts.Statement[],
+        out: IrStatement[],
+    ): void {
+        const visit = (node: ts.Node): void => {
+            if (ts.isFunctionLike(node) || ts.isClassLike(node)) return;
+            if (
+                ts.isVariableDeclarationList(node) &&
+                !isBlockScopedVariable(node)
+            ) {
+                if (hasDeclareModifier(node.parent)) return;
+                for (const declaration of node.declarations)
+                    for (const name of bindingNameIdentifiers(
+                        declaration.name,
+                    )) {
+                        const key = declaredSymbol(
+                            this.checker,
+                            name,
+                        )?.valueDeclaration;
+                        if (key && this.locals.has(key)) continue;
+                        if (
+                            ts.isVariableDeclaration(declaration) &&
+                            this.bindsAtDeclaration(declaration)
+                        ) {
+                            this.declaredAtSite.add(declaration);
+                            continue;
+                        }
+                        const local = this.declareLocal(name, name.parent);
+                        out.push({ kind: "declare", local });
+                    }
+            }
+            ts.forEachChild(node, visit);
+        };
+        for (const statement of statements) visit(statement);
+    }
+
+    /** The `var` declarations that bind at their site (`bindsAtDeclaration`). */
+    private readonly declaredAtSite = new Set<ts.VariableDeclaration>();
+
+    /**
+     * Whether a `var` binds at its declaration, as a `let` would: declared
+     * once, with a value, as a statement of its own function's (or file's)
+     * body, written nowhere else, and read only by code that runs after it
+     * (`runsAfter`). Its hoisted `undefined` is then never observed.
+     */
+    private bindsAtDeclaration(declaration: ts.VariableDeclaration): boolean {
+        const statement = declaration.parent.parent;
+        if (
+            !ts.isIdentifier(declaration.name) ||
+            !declaration.initializer ||
+            !ts.isVariableStatement(statement) ||
+            hasExportModifier(statement)
+        )
+            return false;
+        const container = statement.parent;
+        if (
+            !ts.isSourceFile(container) &&
+            !(ts.isBlock(container) && ts.isFunctionLike(container.parent))
+        )
+            return false;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        return (
+            symbol?.declarations?.length === 1 &&
+            this.runsAfter(declaration, declaration, container, new Set())
+        );
+    }
+
+    /**
+     * Whether every use of `binding` within `container` reads it after
+     * `at` ran: it is not written, each reference stands after `at`, and
+     * a function declaration around one (hoisted, so callable earlier) is
+     * itself referenced only after `at`.
+     */
+    private runsAfter(
+        binding: ts.Declaration,
+        at: ts.VariableDeclaration,
+        container: ts.Node,
+        seen: Set<ts.Declaration>,
+    ): boolean {
+        if (seen.has(binding)) return true;
+        seen.add(binding);
+        const names = (node: ts.Node): boolean =>
+            ts.isIdentifier(node) &&
+            valueSymbolOf(this.checker, node)?.valueDeclaration === binding;
+        for (const node of sourceFileNodes(container.getSourceFile())) {
+            if (node.pos < container.pos || node.end > container.end) continue;
+            if (writeSites(node).some((site) => names(site.target)))
+                return false;
+            if (!ts.isIdentifier(node) || !isValueReference(node)) continue;
+            if (!names(node)) continue;
+            if (node.getStart() < at.end) return false;
+            for (let up = node.parent; up !== container; up = up.parent)
+                if (
+                    ts.isFunctionDeclaration(up) &&
+                    (!up.name ||
+                        hasExportModifier(up) ||
+                        !this.runsAfter(up, at, container, seen))
+                )
+                    return false;
+        }
+        return true;
+    }
+
+    /** Function declarations are bound from the start of their scope. */
+    private hoistFunctions(
+        statements: readonly ts.Statement[],
+        out: IrStatement[],
+    ): void {
+        for (const statement of statements) {
+            if (
+                !ts.isFunctionDeclaration(statement) ||
+                !statement.body ||
+                hasDeclareModifier(statement) ||
+                this.browserHelpers.erasesFunction(statement)
+            )
+                continue;
+            const fn = this.functionOf(statement);
+            const key =
+                statement.name &&
+                declaredSymbol(this.checker, statement.name)?.valueDeclaration;
+            if (!statement.name || !key || !this.functionValues.has(key))
+                continue;
+            const local = this.declareLocal(statement.name, statement);
+            out.push({
+                kind: "declare",
+                local,
+                initializer: this.at(statement, {
+                    kind: "closure",
+                    function: fn,
+                }),
+            });
+        }
+    }
+
+    // ---- statements -------------------------------------------------------
+
+    private statementList(
+        statements: readonly ts.Statement[],
+        out: IrStatement[],
+        functionBody = false,
+    ): void {
+        if (functionBody) this.hoistVars(statements, out);
+        this.hoistFunctions(statements, out);
+        for (const statement of statements) this.statement(statement, out);
+    }
+
+    private block(statements: readonly ts.Statement[]): IrBlock {
+        const out: IrStatement[] = [];
+        this.statementList(statements, out);
+        return { statements: out };
+    }
+
+    private blockOf(statement: ts.Statement): IrBlock {
+        return ts.isBlock(statement)
+            ? this.block(statement.statements)
+            : this.block([statement]);
+    }
+
+    private statement(
+        statement: ts.Statement,
+        out: IrStatement[],
+        label?: string,
+    ): void {
+        if (statement === this.loaderImport) {
+            out.push({
+                kind: "expression",
+                value: this.constant(statement, undefined),
+            });
+            return;
+        }
+        const kept = out.length;
+        refusalUnit(
+            statement,
+            () => this.lowerStatement(statement, out, label),
+            () => {
+                // Skipped, its bindings stay declared, unset, for the
+                // statements after it to read.
+                out.length = kept;
+                if (
+                    ts.isVariableStatement(statement) &&
+                    isBlockScopedVariable(statement.declarationList)
+                )
+                    for (const declaration of statement.declarationList
+                        .declarations)
+                        for (const name of bindingNameIdentifiers(
+                            declaration.name,
+                        ))
+                            out.push({
+                                kind: "declare",
+                                local: this.declareLocal(name, declaration),
+                            });
+            },
+        );
+    }
+
+    private lowerStatement(
+        statement: ts.Statement,
+        out: IrStatement[],
+        label?: string,
+    ): void {
+        if (ts.isBlock(statement)) {
+            out.push({ kind: "block", body: this.block(statement.statements) });
+        } else if (ts.isVariableStatement(statement)) {
+            if (!hasDeclareModifier(statement))
+                this.variables(statement.declarationList, out);
+        } else if (ts.isExpressionStatement(statement)) {
+            this.expressionStatement(statement.expression, out);
+        } else if (ts.isIfStatement(statement)) {
+            out.push({
+                kind: "if",
+                test: this.expression(statement.expression),
+                then: this.blockOf(statement.thenStatement),
+                ...(statement.elseStatement
+                    ? { otherwise: this.blockOf(statement.elseStatement) }
+                    : {}),
+            });
+        } else if (
+            ts.isWhileStatement(statement) ||
+            ts.isDoStatement(statement)
+        ) {
+            out.push({
+                kind: "loop",
+                test: this.expression(statement.expression),
+                testAfter: ts.isDoStatement(statement),
+                body: this.blockOf(statement.statement),
+                ...labelled(label),
+            });
+        } else if (ts.isForStatement(statement)) {
+            this.forStatement(statement, out, label);
+        } else if (
+            ts.isForOfStatement(statement) ||
+            ts.isForInStatement(statement)
+        ) {
+            this.forEachStatement(statement, out, label);
+        } else if (ts.isSwitchStatement(statement)) {
+            out.push({
+                kind: "switch",
+                discriminant: this.expression(statement.expression),
+                cases: statement.caseBlock.clauses.map((clause) => ({
+                    ...(ts.isCaseClause(clause)
+                        ? { test: this.expression(clause.expression) }
+                        : {}),
+                    body: this.block(clause.statements),
+                })),
+                ...labelled(label),
+            });
+        } else if (ts.isLabeledStatement(statement)) {
+            this.labeled(statement, out);
+        } else if (
+            ts.isBreakStatement(statement) ||
+            ts.isContinueStatement(statement)
+        ) {
+            out.push(this.jump(statement));
+        } else if (ts.isReturnStatement(statement)) {
+            out.push({
+                kind: "return",
+                ...(statement.expression
+                    ? { value: this.expression(statement.expression) }
+                    : {}),
+            });
+        } else if (ts.isThrowStatement(statement)) {
+            out.push({
+                kind: "throw",
+                value: this.expression(statement.expression),
+            });
+        } else if (ts.isTryStatement(statement)) {
+            this.tryStatement(statement, out);
+        } else if (ts.isClassDeclaration(statement)) {
+            if (!hasDeclareModifier(statement))
+                this.classDeclaration(statement, out);
+        } else if (ts.isEnumDeclaration(statement)) {
+            if (!hasDeclareModifier(statement))
+                this.enumDeclaration(statement, out);
+        } else if (ts.isModuleDeclaration(statement)) {
+            if (!hasDeclareModifier(statement))
+                this.fail(statement, "a namespace");
+        } else if (ts.isExportAssignment(statement)) {
+            this.fail(statement, "an export assignment");
+        } else if (!(
+            ts.isFunctionDeclaration(statement) ||
+            ts.isInterfaceDeclaration(statement) ||
+            ts.isTypeAliasDeclaration(statement) ||
+            ts.isImportDeclaration(statement) ||
+            ts.isExportDeclaration(statement) ||
+            ts.isEmptyStatement(statement)
+        )) {
+            this.fail(statement, syntaxName(statement));
+        }
+    }
+
+    private expressionStatement(
+        expression: ts.Expression,
+        out: IrStatement[],
+    ): void {
+        if (this.browserHelpers.erasesStatement(expression)) return;
+        const assignment = unwrapExpression(expression);
+        if (
+            ts.isBinaryExpression(assignment) &&
+            ts.tokenToString(assignment.operatorToken.kind) === "=" &&
+            isPattern(unwrapExpression(assignment.left))
+        ) {
+            this.assignPattern(
+                assignment.left,
+                this.expression(assignment.right),
+                out,
+            );
+            return;
+        }
+        // A chain of plain stores (`a.x = b.y = v`) to places whose
+        // references read no code: the value held once, then stored
+        // innermost first, as the chain stores it.
+        const chain = assignmentChain(expression);
+        if (chain) {
+            const held = this.temporary(this.expression(chain.value), out);
+            for (const target of chain.targets.reverse())
+                this.assignPattern(target, this.read(held, chain.value), out);
+            return;
+        }
+        out.push({ kind: "expression", value: this.expression(expression) });
+    }
+
+    private variables(
+        list: ts.VariableDeclarationList,
+        out: IrStatement[],
+    ): void {
+        const scoped = isBlockScopedVariable(list);
+        for (const declaration of list.declarations) {
+            if (
+                this.browserHelpers.erasesResult(
+                    declaration,
+                    (node, construct) => this.fail(node, construct),
+                )
+            )
+                continue;
+            const value = declaration.initializer
+                ? (this.boundClass(declaration, out) ??
+                  this.expression(declaration.initializer))
+                : undefined;
+            if (scoped || this.declaredAtSite.has(declaration))
+                this.bindName(declaration.name, value, out, true, declaration);
+            else if (value)
+                this.bindName(declaration.name, value, out, false, declaration);
+        }
+    }
+
+    /**
+     * Bind a declared name or pattern to a value: a `declare` of a new
+     * local, or an assignment of a hoisted `var`. A pattern reads each of
+     * its parts off one temporary.
+     */
+    private bindName(
+        name: ts.BindingName,
+        value: IrExpression | undefined,
+        out: IrStatement[],
+        scoped: boolean,
+        declaration: ts.Node,
+    ): void {
+        if (ts.isIdentifier(name)) {
+            if (scoped) {
+                const local = this.declareLocal(name, declaration);
+                out.push({
+                    kind: "declare",
+                    local,
+                    ...(value ? { initializer: value } : {}),
+                });
+            } else if (value) {
+                const local = this.declareLocal(name, declaration);
+                out.push({
+                    kind: "expression",
+                    value: this.assignLocal(local, name, value),
+                });
+            }
+            return;
+        }
+        if (!value)
+            this.fail(name, "a destructuring declaration without a value");
+        this.bindPattern(name, value, out, scoped);
+    }
+
+    private bindPattern(
+        pattern: ts.BindingPattern,
+        value: IrExpression,
+        out: IrStatement[],
+        scoped: boolean,
+    ): void {
+        const source = this.patternSource(pattern, value, out);
+        for (const slot of patternSlots(pattern)) {
+            const part = this.slotValue(pattern, source, slot, out);
+            this.bindName(slot.target, part, out, scoped, slot.element);
+        }
+    }
+
+    /**
+     * The local a pattern reads its elements off: `value`, or, for an
+     * array pattern over a value that is not statically an array or a
+     * tuple, the values its iteration yields (`iterated`). Those are
+     * taken before any element binds, so a default or a nested or
+     * non-local target, which would run between the iterator's steps,
+     * refuses there.
+     */
+    private patternSource(
+        pattern:
+            | ts.BindingPattern
+            | ts.ObjectLiteralExpression
+            | ts.ArrayLiteralExpression,
+        value: IrExpression,
+        out: IrStatement[],
+    ): IrLocal {
+        if (
+            !(
+                ts.isArrayBindingPattern(pattern) ||
+                ts.isArrayLiteralExpression(pattern)
+            ) ||
+            this.staticallyArray(value.type, value.node)
+        )
+            return this.temporary(value, out);
+        for (const slot of patternSlots(pattern))
+            if (
+                slot.fallback ||
+                !ts.isIdentifier(withoutParentheses(slot.target))
+            )
+                this.fail(
+                    slot.element,
+                    "an array pattern with a default or a nested or non-local target over a value that is not statically an array",
+                );
+        const elements: readonly ts.Node[] = pattern.elements;
+        const rest = elements.some(
+            (element) =>
+                ts.isSpreadElement(element) ||
+                (ts.isBindingElement(element) &&
+                    element.dotDotDotToken !== undefined),
+        );
+        const type = this.checker.isArrayLikeType(value.type)
+            ? value.type
+            : this.checker.getTypeAtLocation(pattern);
+        const source = this.temporary(
+            this.at(
+                pattern,
+                {
+                    kind: "iterated",
+                    value,
+                    count: elements.length - (rest ? 1 : 0),
+                    rest,
+                },
+                type,
+            ),
+            out,
+        );
+        this.iteratedSources.add(source);
+        return source;
+    }
+
+    /**
+     * Whether a value of `type` from `node` is statically an array or a
+     * tuple: its type is one, and no type assertion at `node` made it one
+     * out of another type (a parsed document cast to `string[]` may be a
+     * string).
+     */
+    private staticallyArray(type: ts.Type, node: ts.Node): boolean {
+        if (
+            type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown) ||
+            !this.checker.isArrayLikeType(type)
+        )
+            return false;
+        const unwrapped = withoutParentheses(node);
+        return isTypeAssertion(unwrapped)
+            ? this.staticallyArray(
+                  this.checker.getTypeAtLocation(unwrapped.expression),
+                  unwrapped.expression,
+              )
+            : true;
+    }
+
+    /** Assign a destructuring assignment's target (`[a, b] = [b, a]`). */
+    private assignPattern(
+        target: ts.Expression,
+        value: IrExpression,
+        out: IrStatement[],
+    ): void {
+        const pattern = unwrapExpression(target);
+        if (!isPattern(pattern)) {
+            out.push({
+                kind: "expression",
+                value: this.at(target, {
+                    kind: "assign",
+                    target: this.place(target),
+                    value,
+                }),
+            });
+            return;
+        }
+        const source = this.patternSource(pattern, value, out);
+        for (const slot of patternSlots(pattern))
+            this.assignPattern(
+                slot.target,
+                this.slotValue(pattern, source, slot, out),
+                out,
+            );
+    }
+
+    /** What one pattern element reads off its source, its default applied. */
+    private slotValue(
+        pattern: ts.Node,
+        source: IrLocal,
+        slot: PatternSlot,
+        out: IrStatement[],
+    ): IrExpression {
+        const object = this.read(source, slot.element);
+        const read = slot.read;
+        const array =
+            ts.isArrayBindingPattern(pattern) ||
+            ts.isArrayLiteralExpression(pattern);
+        const iterated = this.iteratedSources.has(source);
+        if (array && !iterated && !this.checker.isArrayLikeType(source.type))
+            this.fail(
+                pattern,
+                "array destructuring of a value that is no array",
+            );
+        let part: IrExpression;
+        if (read.kind === "rest") {
+            if (!read.excluded)
+                this.fail(
+                    slot.element,
+                    "an object rest after a key only the run time knows",
+                );
+            const type = this.checker.getTypeAtLocation(slot.element);
+            part = this.at(
+                slot.element,
+                {
+                    kind: "object-rest",
+                    layout: this.literalLayout(
+                        slot.element,
+                        this.typeFields(type),
+                    ),
+                    value: object,
+                    excluded: read.excluded,
+                },
+                type,
+            );
+        } else if (read.kind === "rest-from")
+            part = this.at(slot.element, {
+                kind: "call",
+                callee: {
+                    kind: "intrinsic",
+                    name: "Array.prototype.slice",
+                    receiver: object,
+                    optional: false,
+                },
+                arguments: [
+                    {
+                        value: this.constant(slot.element, read.index),
+                        spread: false,
+                    },
+                ],
+                optional: false,
+            });
+        else if (read.key === undefined)
+            this.fail(
+                slot.element,
+                "a destructuring element with a computed key",
+            );
+        else {
+            // The member as read, before a default replaces an undefined one.
+            const member = this.checker.getPropertyOfType(
+                source.type,
+                read.key,
+            );
+            const type = member
+                ? this.checker.getTypeOfSymbol(member)
+                : iterated
+                  ? this.checker.getTypeAtLocation(slot.element)
+                  : array
+                    ? arrayElementType(this.checker, source.type)
+                    : undefined;
+            if (!type)
+                this.fail(
+                    slot.element,
+                    "a destructured member its value's type does not name",
+                    read.key,
+                );
+            part = array
+                ? this.at(
+                      slot.element,
+                      {
+                          kind: "element",
+                          object,
+                          index: this.constant(slot.element, Number(read.key)),
+                          optional: false,
+                      },
+                      type,
+                  )
+                : this.at(
+                      slot.element,
+                      {
+                          kind: "property",
+                          object,
+                          name: read.key,
+                          optional: false,
+                      },
+                      type,
+                  );
+        }
+        if (!slot.fallback) return part;
+        const held = this.temporary(part, out);
+        return this.at(slot.element, {
+            kind: "conditional",
+            test: this.at(
+                slot.element,
+                {
+                    kind: "binary",
+                    operator: "===",
+                    left: this.read(held, slot.element),
+                    right: this.constant(slot.element, undefined),
+                },
+                this.checker.getBooleanType(),
+            ),
+            then: this.expression(slot.fallback),
+            otherwise: this.read(held, slot.element),
+        });
+    }
+
+    /**
+     * A break or continue, as written; one to a `for` lowered per iteration
+     * (`perIterationFor`) jumps to its loop's or its body's label.
+     */
+    private jump(
+        statement: ts.BreakStatement | ts.ContinueStatement,
+    ): IrStatement {
+        const binding = jumpBinding(statement);
+        const target =
+            binding && ts.isLabeledStatement(binding)
+                ? labeledBody(binding)
+                : binding;
+        const rewrite = target && this.jumpRewrites.get(target);
+        if (rewrite)
+            return {
+                kind: "break",
+                label: ts.isBreakStatement(statement)
+                    ? rewrite.loop
+                    : rewrite.body,
+            };
+        return {
+            kind: ts.isBreakStatement(statement) ? "break" : "continue",
+            ...labelled(statement.label?.text),
+        };
+    }
+
+    private forStatement(
+        statement: ts.ForStatement,
+        out: IrStatement[],
+        label?: string,
+    ): void {
+        if (this.perIterationFor(statement, out, label)) return;
+        const head: IrStatement[] = [];
+        const initializer = statement.initializer;
+        if (initializer && ts.isVariableDeclarationList(initializer)) {
+            const before = this.current.ir.locals.length;
+            this.variables(initializer, head);
+            if (isBlockScopedVariable(initializer))
+                for (const local of this.current.ir.locals.slice(before))
+                    this.loopHeadLocals.push({ local, node: initializer });
+        } else if (initializer) {
+            this.expressionStatement(initializer, head);
+        }
+        const loop: IrStatement = {
+            kind: "loop",
+            ...(statement.condition
+                ? { test: this.expression(statement.condition) }
+                : {}),
+            testAfter: false,
+            ...(statement.incrementor
+                ? { update: this.expression(statement.incrementor) }
+                : {}),
+            body: this.blockOf(statement.statement),
+            ...labelled(label),
+        };
+        if (head.length === 0) out.push(loop);
+        else out.push({ kind: "block", body: { statements: [...head, loop] } });
+    }
+
+    /**
+     * `for (let i = …; test; update) body` whose `let` bindings a closure in
+     * its test, update or body captures: each iteration has bindings of its
+     * own, copied from the previous one's before the update runs. Lowered
+     * as a loop declaring fresh locals from carried ones:
+     *
+     *     declare i_carried = init; declare first = true
+     *     loop L { declare i = i_carried
+     *              if first { first = false } else { update }
+     *              if !test { break L }
+     *              labeled L_body: { body }   (continue → break L_body)
+     *              i_carried = i }
+     *
+     * False, lowering nothing, for any other `for`.
+     */
+    private perIterationFor(
+        statement: ts.ForStatement,
+        out: IrStatement[],
+        label: string | undefined,
+    ): boolean {
+        const list = statement.initializer;
+        if (
+            !list ||
+            !ts.isVariableDeclarationList(list) ||
+            variableKind(list) !== "let" ||
+            !list.declarations.every((declaration) =>
+                ts.isIdentifier(declaration.name),
+            )
+        )
+            return false;
+        const keys = new Set(
+            list.declarations.map(
+                (declaration) =>
+                    declaredSymbol(this.checker, declaration.name)
+                        ?.valueDeclaration,
+            ),
+        );
+        const captured = [
+            statement.condition,
+            statement.incrementor,
+            statement.statement,
+        ].some(
+            (part) =>
+                part !== undefined &&
+                someAnalysisNode(
+                    part,
+                    (node) =>
+                        ts.isFunctionLike(node) &&
+                        someAnalysisNode(
+                            node,
+                            (inner) =>
+                                ts.isIdentifier(inner) &&
+                                keys.has(
+                                    valueSymbolOf(this.checker, inner)
+                                        ?.valueDeclaration,
+                                ),
+                        ),
+                ),
+        );
+        if (!captured) return false;
+        const node = list;
+        const head: IrStatement[] = [];
+        const carriedLocals: { key: ts.Node; carried: IrLocal }[] = [];
+        for (const declaration of list.declarations) {
+            const name = declaration.name;
+            const key =
+                ts.isIdentifier(name) &&
+                declaredSymbol(this.checker, name)?.valueDeclaration;
+            if (!ts.isIdentifier(name) || !key)
+                this.fail(name, "a declaration the checker binds no symbol to");
+            const type = this.checker.getTypeAtLocation(name);
+            // The head's initializers read the carried bindings.
+            const carried = this.newLocal(
+                name.text,
+                declaration,
+                type,
+                false,
+                key,
+            );
+            head.push({
+                kind: "declare",
+                local: carried,
+                ...(declaration.initializer
+                    ? { initializer: this.expression(declaration.initializer) }
+                    : {}),
+            });
+            carriedLocals.push({ key, carried });
+        }
+        // From here on, closures included, the source's bindings are the fresh ones.
+        const pairs = carriedLocals.map(({ key, carried }) => ({
+            carried,
+            fresh: this.newLocal(
+                carried.name,
+                carried.declaration,
+                carried.type,
+                false,
+                key,
+            ),
+        }));
+        const first = this.newLocal(
+            "first",
+            node,
+            this.checker.getBooleanType(),
+        );
+        head.push({
+            kind: "declare",
+            local: first,
+            initializer: this.constant(node, true),
+        });
+        const loopLabel = label ?? `for_${this.nextLabel++}`;
+        const bodyLabel = `for_body_${this.nextLabel++}`;
+        this.jumpRewrites.set(statement, { loop: loopLabel, body: bodyLabel });
+        const body: IrStatement[] = pairs.map(({ carried, fresh }) => ({
+            kind: "declare",
+            local: fresh,
+            initializer: this.read(carried, node),
+        }));
+        if (statement.incrementor)
+            body.push({
+                kind: "if",
+                test: this.read(first, node),
+                then: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.assignLocal(
+                                first,
+                                node,
+                                this.constant(node, false),
+                            ),
+                        },
+                    ],
+                },
+                otherwise: {
+                    statements: [
+                        {
+                            kind: "expression",
+                            value: this.expression(statement.incrementor),
+                        },
+                    ],
+                },
+            });
+        if (statement.condition)
+            body.push({
+                kind: "if",
+                test: this.at(statement.condition, {
+                    kind: "unary",
+                    operator: "!",
+                    operand: this.expression(statement.condition),
+                }),
+                then: { statements: [{ kind: "break", label: loopLabel }] },
+            });
+        body.push({
+            kind: "labeled",
+            label: bodyLabel,
+            body: this.blockOf(statement.statement),
+        });
+        for (const { carried, fresh } of pairs)
+            body.push({
+                kind: "expression",
+                value: this.assignLocal(carried, node, this.read(fresh, node)),
+            });
+        out.push({
+            kind: "block",
+            body: {
+                statements: [
+                    ...head,
+                    {
+                        kind: "loop",
+                        testAfter: false,
+                        body: { statements: body },
+                        label: loopLabel,
+                    },
+                ],
+            },
+        });
+        return true;
+    }
+
+    private forEachStatement(
+        statement: ts.ForOfStatement | ts.ForInStatement,
+        out: IrStatement[],
+        label?: string,
+    ): void {
+        const collection = this.expression(statement.expression);
+        const head = statement.initializer;
+        const prologue: IrStatement[] = [];
+        let local: IrLocal;
+        const single = ts.isVariableDeclarationList(head)
+            ? head.declarations[0]
+            : undefined;
+        if (
+            single &&
+            ts.isVariableDeclarationList(head) &&
+            isBlockScopedVariable(head) &&
+            ts.isIdentifier(single.name)
+        ) {
+            local = this.declareLocal(single.name, single);
+        } else {
+            local = this.newLocal(
+                "element",
+                head,
+                this.checker.getTypeAtLocation(single ? single.name : head),
+            );
+            const element = this.read(local, head);
+            if (single && ts.isVariableDeclarationList(head))
+                this.bindName(
+                    single.name,
+                    element,
+                    prologue,
+                    isBlockScopedVariable(head),
+                    single,
+                );
+            else if (!ts.isVariableDeclarationList(head))
+                this.assignPattern(head, element, prologue);
+            else this.fail(head, "a loop head without a binding");
+        }
+        const body = this.blockOf(statement.statement);
+        const loop: IrStatement = ts.isForOfStatement(statement)
+            ? {
+                  kind: "for-of",
+                  local,
+                  iterable: collection,
+                  await: isSuspensionPoint(statement),
+                  body: { statements: [...prologue, ...body.statements] },
+                  ...labelled(label),
+              }
+            : {
+                  kind: "for-in",
+                  local,
+                  object: collection,
+                  body: { statements: [...prologue, ...body.statements] },
+                  ...labelled(label),
+              };
+        out.push(loop);
+    }
+
+    private labeled(statement: ts.LabeledStatement, out: IrStatement[]): void {
+        const label = statement.label.text;
+        const body = statement.statement;
+        if (ts.isLabeledStatement(body))
+            this.fail(body, "a statement with two labels");
+        if (ts.isIterationStatement(body, false) || ts.isSwitchStatement(body))
+            this.statement(body, out, label);
+        else out.push({ kind: "labeled", label, body: this.blockOf(body) });
+    }
+
+    private tryStatement(statement: ts.TryStatement, out: IrStatement[]): void {
+        const clause = statement.catchClause;
+        const binding = clause?.variableDeclaration;
+        if (binding && !ts.isIdentifier(binding.name))
+            this.fail(binding, "a destructured catch binding");
+        out.push({
+            kind: "try",
+            body: this.block(statement.tryBlock.statements),
+            ...(binding && ts.isIdentifier(binding.name)
+                ? { catchLocal: this.declareLocal(binding.name, binding) }
+                : {}),
+            ...(clause ? { handler: this.block(clause.block.statements) } : {}),
+            ...(statement.finallyBlock
+                ? { finalizer: this.block(statement.finallyBlock.statements) }
+                : {}),
+        });
+    }
+
+    // ---- classes ----------------------------------------------------------
+
+    /**
+     * `const C = class { … }`: the class declared where the binding is,
+     * the binding holding it (its name the class's when it has none).
+     */
+    private boundClass(
+        declaration: ts.VariableDeclaration,
+        out: IrStatement[],
+    ): IrExpression | undefined {
+        const initializer = declaration.initializer;
+        const literal = initializer && unwrapExpression(initializer);
+        if (
+            !initializer ||
+            !literal ||
+            !ts.isClassExpression(literal) ||
+            !ts.isIdentifier(declaration.name) ||
+            variableKind(declaration) !== "const"
+        )
+            return undefined;
+        const irClass = this.classDeclaration(
+            literal,
+            out,
+            literal.name?.text ?? declaration.name.text,
+        );
+        return this.at(initializer, { kind: "class", class: irClass });
+    }
+
+    private classDeclaration(
+        declaration: ts.ClassLikeDeclaration,
+        out: IrStatement[],
+        name = declaration.name?.text ?? "default",
+    ): IrClass {
+        const heritage = classBaseExpression(declaration);
+        const libraryBase =
+            heritage && libraryGlobal(this.checker, heritage.expression);
+        const base =
+            heritage && libraryBase === undefined
+                ? this.baseClass(heritage)
+                : undefined;
+        const fields: IrField[] = base ? [...base.layout.fields] : [];
+        const addField = (
+            key: ts.PropertyName | ts.BindingName,
+            node: ts.Node,
+        ): void => {
+            const fieldName = this.memberName(key, node);
+            if (!fields.some((field) => field.name === fieldName))
+                fields.push({
+                    name: fieldName,
+                    type: this.checker.getTypeAtLocation(node),
+                });
+        };
+        const constructor = declaration.members.find(
+            (member): member is ts.ConstructorDeclaration =>
+                ts.isConstructorDeclaration(member) &&
+                member.body !== undefined,
+        );
+        const instanceFields = declaration.members.filter(
+            (member): member is ts.PropertyDeclaration =>
+                ts.isPropertyDeclaration(member) &&
+                !isStaticMember(member) &&
+                !hasDeclareModifier(member),
+        );
+        // A private field is no property: the layout holds the public ones.
+        for (const field of instanceFields)
+            if (!ts.isPrivateIdentifier(field.name))
+                addField(field.name, field);
+        const parameterFields = (constructor?.parameters ?? []).filter(
+            (parameter) =>
+                ts.isParameterPropertyDeclaration(parameter, parameter.parent),
+        );
+        for (const parameter of parameterFields)
+            addField(parameter.name, parameter);
+        const layout: Mutable<IrLayout> = {
+            id: this.layouts.length,
+            site: declaration,
+            kind: "class",
+            fields,
+        };
+        this.layouts.push(layout);
+        const methods = new Map<string, IrFunction>();
+        const keyedMethods: IrKeyedMethod[] = [];
+        const accessors = new Map<string, Mutable<IrAccessor>>();
+        const statics = new Map<string, IrLocal>();
+        const irClass: Mutable<IrClass> = {
+            id: this.classes.length,
+            name,
+            declaration,
+            ...(base ? { base } : {}),
+            ...(libraryBase ? { libraryBase } : {}),
+            layout,
+            methods,
+            accessors,
+            statics,
+            privates: [],
+            keyedMethods,
+        };
+        layout.class = irClass;
+        this.classes.push(irClass);
+        this.classesByDeclaration.set(declaration, irClass);
+        irClass.privates = this.privateNames(declaration, irClass);
+        const staticMethods = new Map<string, IrFunction>();
+        this.staticMethods.set(irClass, staticMethods);
+        irClass.construct = this.constructorOf(
+            declaration,
+            irClass,
+            constructor,
+            instanceFields,
+            parameterFields,
+        );
+        for (const member of declaration.members) {
+            if (
+                ts.isClassElement(member) &&
+                member.name &&
+                ts.isPrivateIdentifier(member.name)
+            )
+                continue;
+            if (ts.isMethodDeclaration(member)) {
+                if (!member.body) continue;
+                // A key only the run time knows is computed where the class is declared.
+                if (
+                    ts.isComputedPropertyName(member.name) &&
+                    this.literalKey(member.name) === undefined
+                ) {
+                    const value = this.expression(member.name.expression);
+                    const local = this.newLocal("key", member.name, value.type);
+                    out.push({ kind: "declare", local, initializer: value });
+                    const isStatic = isStaticMember(member);
+                    keyedMethods.push({
+                        key: local,
+                        function: this.functionOf(
+                            member,
+                            isStatic ? undefined : irClass,
+                        ),
+                        static: isStatic,
+                    });
+                    continue;
+                }
+                const key = this.memberName(member.name, member);
+                if (!isStaticMember(member)) {
+                    methods.set(key, this.functionOf(member, irClass));
+                    continue;
+                }
+                // A static method is a static binding holding its function, set when the class is.
+                const fn = this.functionOf(member);
+                staticMethods.set(key, fn);
+                const local = this.newLocal(
+                    `${name}.${key}`,
+                    member,
+                    this.checker.getTypeAtLocation(member),
+                );
+                statics.set(key, local);
+                out.push({
+                    kind: "declare",
+                    local,
+                    initializer: this.at(member, {
+                        kind: "closure",
+                        function: fn,
+                    }),
+                });
+            } else if (
+                ts.isGetAccessorDeclaration(member) ||
+                ts.isSetAccessorDeclaration(member)
+            ) {
+                if (isStaticMember(member))
+                    this.fail(member, "a static class accessor");
+                if (!member.body) continue;
+                const key = this.memberName(member.name, member);
+                const accessor = accessors.get(key) ?? {};
+                accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
+                    this.functionOf(member, irClass);
+                accessors.set(key, accessor);
+            }
+        }
+        // Static fields and blocks run in declaration order, `this` the class.
+        for (const member of declaration.members) {
+            if (ts.isClassStaticBlockDeclaration(member)) {
+                const statements: IrStatement[] = [];
+                this.statementList(member.body.statements, statements, true);
+                out.push({ kind: "block", body: { statements } });
+                continue;
+            }
+            if (
+                !ts.isPropertyDeclaration(member) ||
+                !isStaticMember(member) ||
+                hasDeclareModifier(member)
+            )
+                continue;
+            if (ts.isPrivateIdentifier(member.name)) {
+                out.push({
+                    kind: "expression",
+                    value: this.storePrivate(
+                        member,
+                        this.at(
+                            member,
+                            { kind: "class", class: irClass },
+                            this.checker.getTypeAtLocation(irClass.declaration),
+                        ),
+                        member.name,
+                    ),
+                });
+                continue;
+            }
+            const key = this.memberName(member.name, member);
+            const local = this.newLocal(
+                `${name}.${key}`,
+                member,
+                this.checker.getTypeAtLocation(member),
+            );
+            statics.set(key, local);
+            const initializer = member.initializer;
+            out.push({
+                kind: "declare",
+                local,
+                ...(initializer
+                    ? refusalUnit(
+                          member,
+                          () => ({ initializer: this.expression(initializer) }),
+                          () => ({}),
+                      )
+                    : {}),
+            });
+        }
+        return irClass;
+    }
+
+    /**
+     * A class's private names, in declaration order: a getter and a setter
+     * of one name are one accessor, a static and an instance name two.
+     */
+    private privateNames(
+        declaration: ts.ClassLikeDeclaration,
+        irClass: IrClass,
+    ): IrPrivateName[] {
+        const names: Mutable<IrPrivateName>[] = [];
+        for (const member of declaration.members) {
+            if (
+                !(
+                    ts.isPropertyDeclaration(member) ||
+                    ts.isMethodDeclaration(member) ||
+                    ts.isGetAccessorDeclaration(member) ||
+                    ts.isSetAccessorDeclaration(member)
+                ) ||
+                !ts.isPrivateIdentifier(member.name) ||
+                hasDeclareModifier(member)
+            )
+                continue;
+            const isStatic = isStaticMember(member);
+            const owner = isStatic ? undefined : irClass;
+            const text = member.name.text;
+            let name = names.find(
+                (known) => known.name === text && known.static === isStatic,
+            );
+            if (!name) {
+                name = {
+                    class: irClass,
+                    name: text,
+                    static: isStatic,
+                    member: { kind: "field" },
+                };
+                names.push(name);
+            }
+            this.privatesByDeclaration.set(member, name);
+            if (ts.isMethodDeclaration(member)) {
+                if (!member.body) continue;
+                name.member = {
+                    kind: "method",
+                    function: this.functionOf(member, owner),
+                };
+            } else if (!ts.isPropertyDeclaration(member)) {
+                if (!member.body) continue;
+                const accessor: Mutable<IrAccessor> =
+                    name.member.kind === "accessor" ? { ...name.member } : {};
+                accessor[ts.isGetAccessorDeclaration(member) ? "get" : "set"] =
+                    this.functionOf(member, owner);
+                name.member = { kind: "accessor", ...accessor };
+            }
+        }
+        return names;
+    }
+
+    /** The private name an identifier (`#x`) names: its declaring class's. */
+    private privateName(identifier: ts.PrivateIdentifier): IrPrivateName {
+        const declarations =
+            declaredSymbol(this.checker, identifier)?.declarations ?? [];
+        for (const declaration of declarations) {
+            const name = this.privatesByDeclaration.get(declaration);
+            if (name) return name;
+        }
+        return this.fail(
+            identifier,
+            "a private name of a class the frontend has not declared",
+            identifier.text,
+        );
+    }
+
+    /** `object.#x = value` (a field's initializer, where its class defines it). */
+    private storePrivate(
+        node: ts.PropertyDeclaration,
+        object: IrExpression,
+        identifier: ts.PrivateIdentifier,
+    ): IrExpression {
+        return this.at(node, {
+            kind: "assign",
+            target: {
+                kind: "private",
+                object,
+                name: this.privateName(identifier),
+            },
+            value: node.initializer
+                ? this.expression(node.initializer)
+                : this.constant(node, undefined),
+        });
+    }
+
+    private memberName(
+        name: ts.PropertyName | ts.BindingName,
+        member: ts.Node,
+    ): string {
+        const key =
+            ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)
+                ? undefined
+                : this.literalKey(name);
+        if (key === undefined)
+            this.fail(member, "a class member with a computed name");
+        return key;
+    }
+
+    /**
+     * The key a member name declares where the checker fixes it: as
+     * written, or a computed key's string or number literal type
+     * (`[KEY]` with `const KEY = "a"`) whose expression runs nothing. A
+     * symbol key or one only the run time knows is none.
+     */
+    private literalKey(name: ts.PropertyName): string | undefined {
+        if (!ts.isComputedPropertyName(name)) return propertyKey(name);
+        return symbolPropertyKey(this.checker, name.expression) === undefined &&
+            !expressionHasEffects(name.expression)
+            ? staticPropertyKey(this.checker, name)
+            : undefined;
+    }
+
+    /**
+     * A (non-`const`) enum: a local holding its object, each member's
+     * name keying its value and each numeric value keying its name back.
+     * A `const` enum has no object; every member read folds to its value.
+     */
+    private enumDeclaration(
+        declaration: ts.EnumDeclaration,
+        out: IrStatement[],
+    ): void {
+        const computed = computedEnumMember(this.checker, declaration);
+        if (computed)
+            this.fail(computed, "an enum member whose value is no constant");
+        if (
+            (declaration.modifiers ?? []).some(
+                (modifier) => modifier.kind === ts.SyntaxKind.ConstKeyword,
+            )
+        )
+            return;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        if (
+            (symbol?.declarations ?? []).filter(ts.isEnumDeclaration).length > 1
+        )
+            this.fail(declaration, "an enum declared in several parts");
+        const fields: IrField[] = [];
+        const values: IrExpression[] = [];
+        const set = (
+            name: string,
+            type: ts.Type,
+            value: IrExpression,
+        ): void => {
+            const index = fields.findIndex((field) => field.name === name);
+            if (index >= 0) values[index] = value;
+            else {
+                fields.push({ name, type });
+                values.push(value);
+            }
+        };
+        for (const member of declaration.members) {
+            const name = propertyKey(member.name);
+            const type = this.checker.getTypeAtLocation(member);
+            if (
+                name === undefined ||
+                !(type.isNumberLiteral() || type.isStringLiteral())
+            )
+                this.fail(member, "an enum member whose value is no constant");
+            set(name, type, this.constant(member, type.value));
+            if (type.isNumberLiteral())
+                set(
+                    String(type.value),
+                    this.checker.getStringType(),
+                    this.constant(member, name),
+                );
+        }
+        // The enum object's type (`typeof E`), not its members' (`E`).
+        const type = symbol && this.checker.getTypeOfSymbol(symbol);
+        if (!symbol?.valueDeclaration || !type)
+            this.fail(declaration, "an enum the checker binds no symbol to");
+        const local = this.newLocal(
+            declaration.name.text,
+            declaration,
+            type,
+            false,
+            symbol.valueDeclaration,
+        );
+        out.push({
+            kind: "declare",
+            local,
+            initializer: this.at(
+                declaration,
+                {
+                    kind: "object",
+                    layout: this.literalLayout(declaration, fields),
+                    fields: values,
+                },
+                type,
+            ),
+        });
+    }
+
+    private baseClass(heritage: ts.ExpressionWithTypeArguments): IrClass {
+        const declaration = ts.isIdentifier(heritage.expression)
+            ? resolvedSymbol(this.checker, heritage.expression)
+                  ?.valueDeclaration
+            : undefined;
+        const base = declaration && this.classesByDeclaration.get(declaration);
+        if (!base)
+            this.fail(
+                heritage,
+                "a class extending what is neither a program class declared before it nor a library class",
+                heritage.expression.getText(),
+            );
+        return base;
+    }
+
+    /**
+     * A class's construction: its parameters, then (after `super(...)` in a
+     * derived class) its instance fields' initializers and parameter
+     * properties in declaration order, then the rest of its body.
+     */
+    private constructorOf(
+        declaration: ts.ClassLikeDeclaration,
+        irClass: IrClass,
+        constructor: ts.ConstructorDeclaration | undefined,
+        instanceFields: readonly ts.PropertyDeclaration[],
+        parameterFields: readonly ts.ParameterDeclaration[],
+    ): IrFunction {
+        const site = constructor ?? declaration;
+        const signature = constructor
+            ? this.checker.getSignatureFromDeclaration(constructor)
+            : undefined;
+        const ir = this.shell(`${irClass.name}.constructor`, site, {
+            returnType: signature
+                ? this.checker.getReturnTypeOfSignature(signature)
+                : // A class expression's type is its constructor's; a declaration's its instance's.
+                  (this.checker
+                      .getTypeAtLocation(declaration)
+                      .getConstructSignatures()[0]
+                      ?.getReturnType() ??
+                  this.checker.getTypeAtLocation(declaration)),
+            async: false,
+            generator: false,
+            owner: irClass,
+        });
+        const parent = this.current;
+        parent.pending.push(() => {
+            const state = this.state(ir, parent);
+            this.thisStates.set(site, state);
+            this.loweredConstructors.add(ir);
+            for (const field of instanceFields)
+                this.thisStates.set(field, state);
+            this.within(state, site, () => {
+                const out = ir.body.statements;
+                const initialize = (): void => {
+                    for (const field of instanceFields)
+                        refusalUnit(
+                            field,
+                            () => {
+                                out.push({
+                                    kind: "expression",
+                                    value: ts.isPrivateIdentifier(field.name)
+                                        ? this.storePrivate(
+                                              field,
+                                              this.initializerThis(field),
+                                              field.name,
+                                          )
+                                        : this.storeThis(
+                                              field,
+                                              this.memberName(
+                                                  field.name,
+                                                  field,
+                                              ),
+                                              field.initializer
+                                                  ? this.expression(
+                                                        field.initializer,
+                                                    )
+                                                  : this.constant(
+                                                        field,
+                                                        undefined,
+                                                    ),
+                                          ),
+                                });
+                            },
+                            () => undefined,
+                        );
+                    for (const parameter of parameterFields)
+                        if (ts.isIdentifier(parameter.name))
+                            out.push({
+                                kind: "expression",
+                                value: this.storeThis(
+                                    parameter,
+                                    parameter.name.text,
+                                    this.read(
+                                        this.declareLocal(
+                                            parameter.name,
+                                            parameter,
+                                            true,
+                                        ),
+                                        parameter,
+                                    ),
+                                ),
+                            });
+                };
+                if (!constructor) {
+                    const superCallee = this.superConstructor(irClass);
+                    if (superCallee) {
+                        // `constructor(...args) { super(...args); }`, with the
+                        // base constructor's own parameters: it observes no
+                        // argument past them.
+                        for (const forwarded of this.baseParameters(
+                            irClass,
+                            declaration,
+                        ))
+                            ir.parameters.push({
+                                local: this.newLocal(
+                                    forwarded.name,
+                                    declaration,
+                                    forwarded.type,
+                                    true,
+                                ),
+                                rest: forwarded.rest,
+                            });
+                        out.push({
+                            kind: "expression",
+                            value: this.at(declaration, {
+                                kind: "call",
+                                callee: superCallee,
+                                arguments: ir.parameters.map((parameter) => ({
+                                    value: this.read(
+                                        parameter.local,
+                                        declaration,
+                                    ),
+                                    spread: parameter.rest,
+                                })),
+                                optional: false,
+                            }),
+                        });
+                    }
+                    state.thisAt = out.length;
+                    initialize();
+                    return;
+                }
+                this.parameters(constructor, ir, out);
+                const body = constructor.body!.statements;
+                this.hoistVars(body, out);
+                this.hoistFunctions(body, out);
+                if (!this.superConstructor(irClass)) {
+                    state.thisAt = out.length;
+                    initialize();
+                    for (const statement of body)
+                        this.statement(statement, out);
+                    return;
+                }
+                const superIndex = body.findIndex(
+                    (statement) =>
+                        ts.isExpressionStatement(statement) &&
+                        ts.isCallExpression(statement.expression) &&
+                        statement.expression.expression.kind ===
+                            ts.SyntaxKind.SuperKeyword,
+                );
+                if (superIndex < 0)
+                    this.fail(
+                        constructor,
+                        "a derived constructor whose `super(...)` call is no statement of its body",
+                    );
+                body.forEach((statement, index) => {
+                    this.statement(statement, out);
+                    if (index === superIndex) {
+                        state.thisAt = out.length;
+                        initialize();
+                    }
+                });
+            });
+            // The fields' first values the constructor stores over.
+            for (const store of overwrittenDefinitions(
+                ir.body.statements.slice(state.thisAt),
+                irClass,
+            ))
+                (store as Mutable<typeof store>).overwritten = true;
+            this.finish(state);
+        });
+        return ir;
+    }
+
+    private storeThis(
+        node: ts.Node,
+        name: string,
+        value: IrExpression,
+    ): IrExpression {
+        const target: IrPlace = {
+            kind: "property",
+            object: this.initializerThis(node),
+            name,
+        };
+        // A store's value is what it stores: a field defined without an
+        // initializer stores undefined, whatever type the field declares.
+        return this.at(node, { kind: "assign", target, value }, value.type);
+    }
+
+    /**
+     * The receiver a field's definition stores to: the class's instance,
+     * whatever value `node` (a field, its initializer, a parameter
+     * property) has.
+     */
+    private initializerThis(node: ts.Node): IrExpression {
+        return this.at(
+            node,
+            { kind: "this" },
+            this.checker.getTypeAtLocation(
+                ts.findAncestor(node, ts.isClassLike) ?? node,
+            ),
+        );
+    }
+
+    /** The class a static initializer's or static block's `this` (or `super`) is, if it is in one. */
+    private staticThisClass(node: ts.Node): IrClass | undefined {
+        const member = thisMember(node);
+        if (
+            !member ||
+            !ts.isClassLike(member.parent) ||
+            !(
+                ts.isClassStaticBlockDeclaration(member) ||
+                (ts.isPropertyDeclaration(member) && isStaticMember(member))
+            )
+        )
+            return undefined;
+        const irClass = this.classesByDeclaration.get(member.parent);
+        if (!irClass) this.fail(node, "a class used before its declaration");
+        return irClass;
+    }
+
+    /** The program class an expression names (`Point` in `Point.origin`), if it names one. */
+    private namedClass(expression: ts.Expression): IrClass | undefined {
+        const node = unwrapExpression(expression);
+        if (node.kind === ts.SyntaxKind.ThisKeyword)
+            return this.staticThisClass(node);
+        if (!ts.isIdentifier(node)) return undefined;
+        const declaration = resolvedSymbol(
+            this.checker,
+            node,
+        )?.valueDeclaration;
+        // `const C = class { … }` names its class too.
+        const initializer =
+            declaration &&
+            ts.isVariableDeclaration(declaration) &&
+            variableKind(declaration) === "const" &&
+            declaration.initializer
+                ? unwrapExpression(declaration.initializer)
+                : undefined;
+        const site =
+            initializer && ts.isClassExpression(initializer)
+                ? initializer
+                : declaration;
+        if (!site || !ts.isClassLike(site)) return undefined;
+        const irClass = this.classesByDeclaration.get(site);
+        if (!irClass)
+            this.fail(node, "a class used before its declaration", node.text);
+        return irClass;
+    }
+
+    private staticMember(
+        irClass: IrClass,
+        name: string,
+    ): { local: IrLocal; method?: IrFunction } | undefined {
+        for (
+            let owner: IrClass | undefined = irClass;
+            owner;
+            owner = owner.base
+        ) {
+            const local = owner.statics.get(name);
+            const method = this.staticMethods.get(owner)?.get(name);
+            if (local) return { local, ...(method ? { method } : {}) };
+        }
+        return undefined;
+    }
+
+    // ---- expressions ------------------------------------------------------
+
+    private at(
+        node: ts.Node,
+        body: DistributiveOmit<IrExpression, "node" | "type">,
+        type: ts.Type = this.checker.getTypeAtLocation(node),
+    ): IrExpression {
+        return { node, type, ...body };
+    }
+
+    /**
+     * A constant at `node`, typed as its value is: `node` may be what it
+     * stands in for (a destructuring's element, an enum member's reverse
+     * mapping), whose type is not the constant's.
+     */
+    private constant(
+        node: ts.Node,
+        value: number | string | boolean | bigint | null | undefined,
+    ): IrExpression {
+        const checker = this.checker;
+        const type =
+            value === undefined
+                ? checker.getUndefinedType()
+                : value === null
+                  ? checker.getNullType()
+                  : typeof value === "number"
+                    ? checker.getNumberType()
+                    : typeof value === "string"
+                      ? checker.getStringType()
+                      : typeof value === "boolean"
+                        ? checker.getBooleanType()
+                        : checker.getBigIntType();
+        return this.at(node, { kind: "constant", value }, type);
+    }
+
+    private expression(node: ts.Expression): IrExpression {
+        // The outermost link of an optional chain ends it: `(a?.b).c` ends at `a?.b`.
+        if (
+            ts.isOptionalChain(node) &&
+            !(
+                ts.isOptionalChain(node.parent) &&
+                node.parent.expression === node
+            )
+        )
+            return this.at(node, {
+                kind: "optional-chain",
+                value: this.link(node),
+            });
+        return this.link(node);
+    }
+
+    /** An expression, an optional chain's link included. */
+    private link(node: ts.Expression): IrExpression {
+        if (isGroupingParentheses(node))
+            return this.expression(node.expression);
+        if (isTypeOnlyWrapper(node))
+            return this.at(node, {
+                kind: "view",
+                value: this.expression(node.expression),
+            });
+        if (ts.isNumericLiteral(node))
+            return this.constant(node, Number(node.text));
+        if (ts.isBigIntLiteral(node))
+            return this.constant(node, BigInt(node.text.slice(0, -1)));
+        if (ts.isStringLiteralLike(node)) return this.constant(node, node.text);
+        switch (node.kind) {
+            case ts.SyntaxKind.TrueKeyword:
+                return this.constant(node, true);
+            case ts.SyntaxKind.FalseKeyword:
+                return this.constant(node, false);
+            case ts.SyntaxKind.NullKeyword:
+                return this.constant(node, null);
+            case ts.SyntaxKind.ThisKeyword:
+                return this.thisExpression(node);
+            default:
+                break;
+        }
+        if (ts.isIdentifier(node)) return this.identifier(node);
+        if (ts.isTemplateExpression(node))
+            return this.at(node, {
+                kind: "template",
+                strings: [
+                    node.head.text,
+                    ...node.templateSpans.map((span) => span.literal.text),
+                ],
+                values: node.templateSpans.map((span) =>
+                    this.expression(span.expression),
+                ),
+            });
+        if (ts.isArrayLiteralExpression(node))
+            return this.at(node, {
+                kind: "array",
+                elements: this.arguments(node.elements),
+            });
+        if (ts.isObjectLiteralExpression(node)) return this.objectLiteral(node);
+        if (isMemberAccess(node)) return this.access(node);
+        if (ts.isCallExpression(node)) return this.call(node);
+        if (ts.isNewExpression(node)) return this.construction(node);
+        if (ts.isArrowFunction(node) || ts.isFunctionExpression(node))
+            return this.at(node, {
+                kind: "closure",
+                function: this.functionOf(node),
+            });
+        if (isUpdateExpression(node))
+            return this.at(node, {
+                kind: "update",
+                target: this.place(node.operand),
+                operator: updateStep(node) === 1 ? "++" : "--",
+                prefix: ts.isPrefixUnaryExpression(node),
+            });
+        if (ts.isPrefixUnaryExpression(node)) {
+            const text = ts.tokenToString(node.operator);
+            const operator = UNARY_OPERATORS.find(
+                (candidate) => candidate === text,
+            );
+            if (!operator) this.fail(node, "a unary operator", text);
+            return this.at(node, {
+                kind: "unary",
+                operator,
+                operand: this.expression(node.operand),
+            });
+        }
+        // `typeof X` of a global nothing provides is "undefined", not a throw.
+        if (ts.isTypeOfExpression(node)) {
+            const operand = unwrapExpression(node.expression);
+            if (
+                ts.isIdentifier(operand) &&
+                isAbsentTypeofIdentifier(this.checker, operand)
+            )
+                return this.constant(node, "undefined");
+        }
+        if (ts.isTypeOfExpression(node) || ts.isVoidExpression(node))
+            return this.at(node, {
+                kind: "unary",
+                operator: ts.isTypeOfExpression(node) ? "typeof" : "void",
+                operand: this.expression(node.expression),
+            });
+        if (ts.isBinaryExpression(node)) return this.binary(node);
+        const selection = conditionalExpression(node);
+        if (selection) {
+            const [then, otherwise] = selectionArms(selection);
+            return this.at(node, {
+                kind: "conditional",
+                test: this.expression(selection.condition),
+                then: this.expression(then),
+                otherwise: this.expression(otherwise),
+            });
+        }
+        if (ts.isAwaitExpression(node)) {
+            // The physics engine module's load reaches nothing, its await
+            // included: no event loop is needed for it.
+            if (this.physicsEngineModuleCall(node.expression))
+                return this.expression(node.expression);
+            if (this.current.ir.declaration.kind === ts.SyntaxKind.SourceFile)
+                this.current.ir.async = true;
+            return this.at(node, {
+                kind: "await",
+                value: this.expression(node.expression),
+            });
+        }
+        if (ts.isClassExpression(node)) this.fail(node, "a class expression");
+        if (ts.isRegularExpressionLiteral(node)) {
+            const parts = regularExpressionParts(node);
+            if (!parts) this.fail(node, "a regular expression it cannot read");
+            return this.at(node, { kind: "regexp", ...parts });
+        }
+        if (ts.isTaggedTemplateExpression(node))
+            return this.taggedTemplate(node);
+        if (ts.isYieldExpression(node))
+            return this.at(node, {
+                kind: "yield",
+                ...(node.expression
+                    ? { value: this.expression(node.expression) }
+                    : {}),
+                delegate: yieldDelegates(node),
+            });
+        const removed = writeSites(node).find((site) => site.kind === "delete");
+        if (removed) {
+            const target = this.place(removed.target);
+            if (target.kind !== "property" && target.kind !== "element")
+                this.fail(node, "a delete of what is no object property");
+            return this.at(node, { kind: "delete", target });
+        }
+        return this.fail(node, syntaxName(node));
+    }
+
+    /**
+     * A library global read as a value: the Window's own properties
+     * (`ownProperties`) where every use of a Window read reaches only
+     * members no library declares, directly or through a `const` alias.
+     */
+    private globalRead(
+        node: ts.Identifier,
+        name: string,
+    ): DistributiveOmit<IrExpression & { kind: "global" }, "node" | "type"> {
+        if (!isTopLevelWindow(name)) return { kind: "global", name };
+        const ownMember = (read: ts.Node): boolean => {
+            const outer = outermostWrapper(read);
+            return (
+                ts.isPropertyAccessExpression(outer.parent) &&
+                outer.parent.expression === outer &&
+                !declaredInDefaultLibrary(
+                    accessedPropertySymbol(this.checker, outer.parent),
+                )
+            );
+        };
+        const outer = outermostWrapper(node);
+        const alias = outer.parent;
+        const own =
+            ownMember(node) ||
+            (ts.isVariableDeclaration(alias) &&
+                alias.initializer === outer &&
+                ts.isIdentifier(alias.name) &&
+                (ts.getCombinedNodeFlags(alias) & ts.NodeFlags.Const) !== 0 &&
+                bindingReferences(
+                    this.program,
+                    this.checker,
+                    declaredSymbol(this.checker, alias.name)!,
+                ).every(ownMember));
+        return own
+            ? { kind: "global", name, ownProperties: true }
+            : { kind: "global", name };
+    }
+
+    private identifier(node: ts.Identifier): IrExpression {
+        if (this.browserHelpers.readsErasedResult(node))
+            this.fail(node, "a read of an erased browser helper's result");
+        if (absentLiteral(this.checker, node) === "undefined")
+            return this.constant(node, undefined);
+        const symbol = valueSymbolOf(this.checker, node);
+        const declaration = symbol?.valueDeclaration;
+        const local = declaration && this.locals.get(declaration);
+        if (local) {
+            // A read in the source has the checker's type there, narrowing included.
+            this.capture(local);
+            return this.at(node, { kind: "local", local });
+        }
+        // A pinned engine export read as a value (a function passed on, a constant table).
+        const engine = symbol && pinnedApiName(symbol);
+        if (engine !== undefined)
+            return this.at(node, { kind: "global", name: engine });
+        if (declaredInDefaultLibrary(symbol)) {
+            const number = GLOBAL_NUMBERS.get(
+                libraryGlobal(this.checker, node) ?? "",
+            );
+            if (number !== undefined) return this.constant(node, number);
+            const name = libraryGlobal(this.checker, node);
+            if (name === undefined)
+                this.fail(
+                    node,
+                    "a library binding that is no global",
+                    node.text,
+                );
+            return this.at(node, this.globalRead(node, name));
+        }
+        const irClass = this.namedClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
+        if (declaration && ts.isSourceFile(declaration))
+            this.fail(node, "a namespace import", node.text);
+        if (declaration && ts.isEnumDeclaration(declaration))
+            this.fail(node, "a const enum read as a value", node.text);
+        if (declaration && ts.isFunctionExpression(declaration))
+            this.fail(
+                node,
+                "a named function expression read by its own name",
+                node.text,
+            );
+        // The checker's own `arguments` binding declares nothing.
+        if (!symbol?.declarations?.length && node.text === "arguments")
+            this.fail(node, "the arguments object");
+        // So does its `globalThis`: the global object.
+        if (!symbol?.declarations?.length && node.text === "globalThis")
+            return this.at(node, this.globalRead(node, "globalThis"));
+        // An ambient declaration nothing provides: its read throws.
+        if (isAbsentTypeofIdentifier(this.checker, node))
+            return this.at(node, { kind: "unbound", name: node.text });
+        return this.fail(
+            node,
+            "a read of a binding no program declaration lowers",
+            node.text,
+        );
+    }
+
+    /**
+     * In collect mode, the recorded refusal whose skipped unit declares
+     * the binding `node` reads, through each import or export alias.
+     */
+    private skippedDeclaration(
+        node: ts.Identifier,
+    ): RecordedRefusal | undefined {
+        for (const symbol of aliasChain(
+            this.checker,
+            declaredSymbol(this.checker, node),
+        ))
+            for (const declaration of symbol.declarations ?? []) {
+                const skipped = skippedUnitOf(declaration);
+                if (skipped) return skipped;
+            }
+        return undefined;
+    }
+
+    private thisExpression(node: ts.Node): IrExpression {
+        const member = thisMember(node);
+        if (!member) this.fail(node, "`this` at a module's top level");
+        const irClass = this.staticThisClass(node);
+        if (irClass) return this.at(node, { kind: "class", class: irClass });
+        const owner = this.thisStates.get(member);
+        if (!owner) this.fail(node, "`this` in a static method");
+        if (owner === this.current) return this.at(node, { kind: "this" });
+        if (!owner.thisLocal) {
+            const local: IrLocal = {
+                id: this.nextLocal++,
+                name: "this",
+                type: this.checker.getTypeAtLocation(node),
+                declaration: owner.ir.declaration,
+                function: owner.ir,
+                captured: false,
+                reassigned: false,
+            };
+            owner.ir.locals.push(local);
+            owner.ir.body.statements.splice(owner.thisAt, 0, {
+                kind: "declare",
+                local,
+                initializer: this.at(node, { kind: "this" }),
+            });
+            owner.thisLocal = local;
+        }
+        return this.read(owner.thisLocal, node);
+    }
+
+    private arguments(elements: readonly ts.Expression[]): IrArgument[] {
+        return elements.map((element) => {
+            if (ts.isOmittedExpression(element))
+                this.fail(element, "an array hole");
+            return ts.isSpreadElement(element)
+                ? { value: this.expression(element.expression), spread: true }
+                : { value: this.expression(element), spread: false };
+        });
+    }
+
+    /**
+     * One layout per literal site. A literal of named data members only is
+     * an `object`, its fields in creation order; one with spreads or
+     * accessors sets its members in order (`object-members`), its layout
+     * the properties its type names.
+     */
+    private objectLiteral(node: ts.ObjectLiteralExpression): IrExpression {
+        const literalType = this.checker.getTypeAtLocation(node);
+        const members = objectLiteralMembers(node, (name) =>
+            this.literalKey(name),
+        );
+        for (const member of members)
+            if (member.kind === "proto")
+                refuseProtoSetter(member.node, (at, message) =>
+                    this.fail(at, "a literal's prototype setter", message),
+                );
+        const fieldType = (key: string, at: ts.Node): ts.Type => {
+            // A name the checker keys otherwise (`1n`) is its own symbol.
+            const property =
+                this.checker.getPropertyOfType(literalType, key) ??
+                (ts.isPropertyAssignment(at)
+                    ? declaredSymbol(this.checker, at.name)
+                    : undefined);
+            if (!property)
+                this.fail(at, "a literal member its type does not name", key);
+            return this.checker.getTypeOfSymbol(property);
+        };
+        const value = (
+            member: Exclude<ObjectMember, { kind: "spread" | "proto" }>,
+        ): IrExpression =>
+            member.kind === "property"
+                ? this.expression(member.value)
+                : member.kind === "shorthand"
+                  ? this.identifier(member.value)
+                  : this.at(member.node, {
+                        kind: "closure",
+                        function: this.functionOf(member.node),
+                    });
+        const keyOf = (member: ObjectMember): string => {
+            if (member.key === undefined)
+                this.fail(member.node, "a computed key that is no literal");
+            return member.key;
+        };
+        if (
+            !members.some(
+                (member) =>
+                    member.kind === "spread" ||
+                    member.kind === "accessor" ||
+                    (member.kind !== "proto" && member.key === undefined),
+            )
+        ) {
+            const fields: IrField[] = [];
+            const values: IrExpression[] = [];
+            for (const member of members) {
+                if (member.kind === "proto" || member.kind === "spread")
+                    continue;
+                const key = keyOf(member);
+                if (fields.some((field) => field.name === key))
+                    this.fail(
+                        member.node,
+                        "an object literal writing one key twice",
+                        key,
+                    );
+                fields.push({ name: key, type: fieldType(key, member.node) });
+                values.push(value(member));
+            }
+            const layout = this.literalLayout(node, fields);
+            return this.at(node, { kind: "object", layout, fields: values });
+        }
+        const layout = this.literalLayout(node, this.typeFields(literalType));
+        const fieldIndex = (key: string, at: ts.Node): number => {
+            const index = layout.fields.findIndex(
+                (field) => field.name === key,
+            );
+            if (index < 0)
+                this.fail(at, "a literal member its type does not name", key);
+            return index;
+        };
+        const result: IrObjectMember[] = [];
+        const accessors = new Map<
+            string,
+            Mutable<IrObjectMember & { kind: "accessor" }>
+        >();
+        for (const member of members) {
+            if (member.kind === "proto") continue;
+            if (member.kind === "spread") {
+                result.push({
+                    kind: "spread",
+                    value: this.expression(member.node.expression),
+                });
+                continue;
+            }
+            // A key only the run time knows sets what its value names.
+            if (
+                member.key === undefined &&
+                member.kind !== "accessor" &&
+                ts.isComputedPropertyName(member.node.name)
+            ) {
+                result.push({
+                    kind: "keyed",
+                    key: this.expression(member.node.name.expression),
+                    value: value(member),
+                });
+                continue;
+            }
+            const key = keyOf(member);
+            const field = fieldIndex(key, member.node);
+            if (member.kind !== "accessor") {
+                result.push({ kind: "field", field, value: value(member) });
+                continue;
+            }
+            const accessor = this.functionOf(member.node);
+            const half = ts.isGetAccessorDeclaration(member.node)
+                ? "get"
+                : "set";
+            const known = accessors.get(key);
+            if (known) known[half] = accessor;
+            else {
+                const created: Mutable<IrObjectMember & { kind: "accessor" }> =
+                    {
+                        kind: "accessor",
+                        field,
+                        [half]: accessor,
+                    };
+                accessors.set(key, created);
+                result.push(created);
+            }
+        }
+        return this.at(node, {
+            kind: "object-members",
+            layout,
+            members: result,
+        });
+    }
+
+    /** A new literal layout of `fields`, created at `site`. */
+    private literalLayout(site: ts.Node, fields: IrField[]): IrLayout {
+        const layout: IrLayout = {
+            id: this.layouts.length,
+            site,
+            kind: "literal",
+            fields,
+        };
+        this.layouts.push(layout);
+        return layout;
+    }
+
+    /** The properties a type names, in the checker's order, as layout fields. */
+    private typeFields(type: ts.Type): IrField[] {
+        return this.checker.getPropertiesOfType(type).map((property) => ({
+            name: property.name,
+            type: this.checker.getTypeOfSymbol(property),
+        }));
+    }
+
+    private access(
+        node: ts.PropertyAccessExpression | ts.ElementAccessExpression,
+    ): IrExpression {
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isPrivateIdentifier(node.name)
+        )
+            return this.at(node, {
+                kind: "private",
+                object: this.expression(node.expression),
+                name: this.privateName(node.name),
+                optional: node.questionDotToken !== undefined,
+            });
+        if (node.expression.kind === ts.SyntaxKind.SuperKeyword) {
+            const { owner, name } = this.superMember(node);
+            return this.at(node, {
+                kind: "super-property",
+                class: owner,
+                name,
+                receiver: this.thisExpression(node.expression),
+            });
+        }
+        // A RegExp match's index, input and groups, which the IR's match
+        // (`regexp_exec`, a list of its captures) does not hold.
+        const match = this.checker
+            .getNonNullableType(this.checker.getTypeAtLocation(node.expression))
+            .getSymbol();
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ["index", "input", "groups", "indices"].includes(node.name.text) &&
+            (match?.name === "RegExpExecArray" ||
+                match?.name === "RegExpMatchArray") &&
+            declaredInDefaultLibrary(match)
+        )
+            this.fail(
+                node,
+                "a RegExp match's index, input or groups",
+                node.name.text,
+            );
+        // A namespace import's member is the binding it names.
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isIdentifier(node.name) &&
+            this.namespaceImport(node.expression)
+        )
+            return this.identifier(node.name);
+        const globals = (expression: ts.Expression): string | undefined =>
+            libraryGlobal(this.checker, expression);
+        const members = (at: ts.Node) => namedMember(this.checker, at);
+        const enumValue = enumMemberConstant(this.checker, node);
+        if (enumValue !== undefined) return this.constant(node, enumValue);
+        // `import.meta.url`: natively a module's URL is the package's public
+        // root (`nativeModuleUrl`).
+        if (isImportMetaUrlSyntax(node))
+            return this.constant(node, nativeModuleUrl);
+        const math = mathConstantAccess(node, globals, members);
+        if (math) return this.constant(node, math.value);
+        const number = numberConstant(node, globals);
+        if (number !== undefined) return this.constant(node, number);
+        const library = libraryStaticMember(this.checker, node);
+        // A member of the global object no library declares (one a type of
+        // the program names, a value a browser page injects) is the global
+        // object's own property.
+        const expando =
+            library &&
+            GLOBAL_OBJECT_NAMES.has(library.owner) &&
+            ts.isPropertyAccessExpression(node) &&
+            !declaredInDefaultLibrary(
+                accessedPropertySymbol(this.checker, node),
+            );
+        if (library && !expando)
+            return this.at(node, {
+                kind: "global",
+                // A member of the global object is the global it names.
+                name: globals(node) ?? `${library.owner}.${library.name}`,
+            });
+        const member = members(node);
+        const irClass = this.namedClass(node.expression);
+        // A static the class declares; any other member (`prototype`, `name`)
+        // is the class value's own.
+        const found =
+            irClass && member && this.staticMember(irClass, member.name);
+        if (found) return this.read(found.local, node);
+        const object = this.expression(node.expression);
+        const optional = node.questionDotToken !== undefined;
+        if (member && keyIndex(member.name) === undefined)
+            return this.at(node, {
+                kind: "property",
+                object,
+                name: member.name,
+                optional,
+            });
+        if (!ts.isElementAccessExpression(node))
+            this.fail(node, "a property access the frontend cannot name");
+        return this.at(node, {
+            kind: "element",
+            object,
+            index: this.expression(node.argumentExpression),
+            optional,
+        });
+    }
+
+    /** Where an assignment, a compound assignment or an update stores. */
+    private place(target: ts.Expression): IrPlace {
+        const node = unwrapExpression(target);
+        if (ts.isOptionalChain(node))
+            this.fail(node, "an optional chain as a target");
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            ts.isPrivateIdentifier(node.name)
+        )
+            return {
+                kind: "private",
+                object: this.expression(node.expression),
+                name: this.privateName(node.name),
+            };
+        if (ts.isIdentifier(node)) {
+            const declaration = valueSymbolOf(
+                this.checker,
+                node,
+            )?.valueDeclaration;
+            const local = declaration && this.locals.get(declaration);
+            if (!local)
+                this.fail(
+                    node,
+                    "an assignment to a binding no program declaration lowers",
+                    node.text,
+                );
+            this.capture(local);
+            local.reassigned = true;
+            return { kind: "local", local };
+        }
+        if (isMemberAccess(node)) {
+            if (node.expression.kind === ts.SyntaxKind.SuperKeyword)
+                this.fail(node, "a `super` member access");
+            const member = namedMember(this.checker, node);
+            const irClass = this.namedClass(node.expression);
+            const found =
+                irClass && member && this.staticMember(irClass, member.name);
+            if (found) {
+                if (found.method)
+                    this.fail(node, "an assignment to a static method");
+                found.local.reassigned = true;
+                this.capture(found.local);
+                return { kind: "static", local: found.local };
+            }
+            const object = this.expression(node.expression);
+            if (member && keyIndex(member.name) === undefined)
+                return { kind: "property", object, name: member.name };
+            if (!ts.isElementAccessExpression(node))
+                this.fail(node, "a property access the frontend cannot name");
+            return {
+                kind: "element",
+                object,
+                index: this.expression(node.argumentExpression),
+            };
+        }
+        return this.fail(node, "an assignment target", syntaxName(node));
+    }
+
+    private assignLocal(
+        local: IrLocal,
+        node: ts.Node,
+        value: IrExpression,
+    ): IrExpression {
+        this.capture(local);
+        local.reassigned = true;
+        return this.at(node, {
+            kind: "assign",
+            target: { kind: "local", local },
+            value,
+        });
+    }
+
+    private binary(node: ts.BinaryExpression): IrExpression {
+        const kind = node.operatorToken.kind;
+        const text = ts.tokenToString(kind) ?? syntaxName(node.operatorToken);
+        if (isAssignmentOperator(kind)) {
+            if (text !== "=") {
+                const operator = COMPOUND_OPERATORS.get(text);
+                if (!operator) this.fail(node, "an assignment operator", text);
+                return this.at(node, {
+                    kind: "assign",
+                    target: this.place(node.left),
+                    operator,
+                    value: this.expression(node.right),
+                });
+            }
+            if (isPattern(unwrapExpression(node.left)))
+                this.fail(node, "a destructuring assignment used as a value");
+            const target = this.place(node.left);
+            return this.at(node, {
+                kind: "assign",
+                target,
+                value: this.expression(node.right),
+            });
+        }
+        // `#x in o`: a brand check, not a property key.
+        if (text === "in" && ts.isPrivateIdentifier(node.left))
+            return this.at(node, {
+                kind: "has-private",
+                name: this.privateName(node.left),
+                object: this.expression(node.right),
+            });
+        if (text === ",")
+            return this.at(node, {
+                kind: "sequence",
+                expressions: [
+                    this.expression(node.left),
+                    this.expression(node.right),
+                ],
+            });
+        const logical = LOGICAL_OPERATORS.find((operator) => operator === text);
+        if (logical)
+            return this.at(node, {
+                kind: "logical",
+                operator: logical,
+                left: this.expression(node.left),
+                right: this.expression(node.right),
+            });
+        const operator = BINARY_OPERATORS.find(
+            (candidate) => candidate === text,
+        );
+        if (!operator) this.fail(node, "a binary operator", text);
+        return this.at(node, {
+            kind: "binary",
+            operator,
+            left: this.expression(node.left),
+            right: this.expression(node.right),
+        });
+    }
+
+    // ---- calls ------------------------------------------------------------
+
+    private call(node: ts.CallExpression): IrExpression {
+        const callee = unwrapExpression(node.expression);
+        // `fetch.bind(globalThis)`: a library function reading no receiver,
+        // bound to the Window, is the function itself.
+        const [bound, ...more] = node.arguments;
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            callee.name.text === "bind" &&
+            bound &&
+            more.length === 0 &&
+            RECEIVERLESS_LIBRARY_FUNCTIONS.has(
+                libraryGlobal(this.checker, callee.expression) ?? "",
+            ) &&
+            isTopLevelWindow(libraryGlobal(this.checker, bound) ?? "")
+        )
+            return this.expression(callee.expression);
+        if (callee.kind === ts.SyntaxKind.SuperKeyword) {
+            const owner = this.current.ir.owner;
+            const superCallee = owner && this.superConstructor(owner);
+            if (!superCallee)
+                this.fail(
+                    node,
+                    "a `super(...)` call outside a derived constructor",
+                );
+            return this.at(node, {
+                kind: "call",
+                callee: superCallee,
+                arguments: this.arguments(node.arguments),
+                optional: false,
+            });
+        }
+        if (callee.kind === ts.SyntaxKind.ImportKeyword) {
+            const [specifier, ...options] = node.arguments;
+            if (!specifier || options.length > 0)
+                this.fail(node, "a dynamic import with import options");
+            const namespace = this.namespace(node);
+            if (namespace)
+                return this.at(node, {
+                    kind: "call",
+                    callee: {
+                        kind: "intrinsic",
+                        name: "Promise.resolve",
+                        optional: false,
+                    },
+                    arguments: [{ value: namespace, spread: false }],
+                    optional: false,
+                });
+            return this.at(node, {
+                kind: "dynamic-import",
+                specifier: this.expression(specifier),
+            });
+        }
+        // `HavokPhysics(...)`: a native build reaches its solver through the
+        // PAL, so the call reaches nothing and its value is undefined.
+        if (this.physicsEngineModuleCall(node))
+            return this.constant(node, undefined);
+        const lightPush = this.sceneLightPush(node, callee);
+        if (lightPush) return lightPush;
+        const target = this.callee(node, callee);
+        return this.at(node, {
+            kind: "call",
+            callee: target.callee,
+            arguments: this.arguments(node.arguments),
+            optional: target.optional,
+        });
+    }
+
+    /**
+     * `scene.lights.push(light)`, which is what the pin's `addToScene`
+     * does with a light:
+     * that engine call, the push's length unread; undefined for another
+     * call.
+     */
+    private sceneLightPush(
+        node: ts.CallExpression,
+        callee: ts.Expression,
+    ): IrExpression | undefined {
+        if (
+            !ts.isPropertyAccessExpression(callee) ||
+            callee.name.text !== "push"
+        )
+            return undefined;
+        const lights = unwrapExpression(callee.expression);
+        if (
+            !ts.isPropertyAccessExpression(lights) ||
+            lights.name.text !== "lights" ||
+            pinnedHandleKind(
+                this.checker.getTypeAtLocation(lights.expression),
+            ) !== "scene"
+        )
+            return undefined;
+        if (callee.questionDotToken || lights.questionDotToken)
+            this.fail(node, "an optional push to a scene's lights");
+        if (node.arguments.length !== 1)
+            this.fail(
+                node,
+                "a push to a scene's lights of other than one light",
+            );
+        if (!ts.isExpressionStatement(wrappedParent(node)))
+            this.fail(node, "a push to a scene's lights whose length is read");
+        return this.at(node, {
+            kind: "call",
+            callee: pinnedOperationCallee("addToScene"),
+            arguments: this.arguments([lights.expression, ...node.arguments]),
+            optional: false,
+        });
+    }
+
+    /** Whether an expression calls the physics engine module's import (`isPhysicsEngineModuleImport`). */
+    private physicsEngineModuleCall(node: ts.Expression): boolean {
+        const call = unwrapExpression(node);
+        if (!ts.isCallExpression(call)) return false;
+        const callee = unwrapExpression(call.expression);
+        return (
+            ts.isIdentifier(callee) &&
+            isPhysicsEngineModuleImport(this.checker, callee)
+        );
+    }
+
+    /**
+     * What a call calls, and whether the call is `?.()`: skipped where the
+     * function it calls is null or undefined. A method's or a library
+     * method's own `optional` is its receiver link's `?.` (`o?.m()`). A
+     * function the program declares, a static method and a library static
+     * are never absent.
+     */
+    private callee(
+        call: ts.CallExpression,
+        callee: ts.Expression,
+    ): { callee: IrCallee; optional: boolean } {
+        const optional = call.questionDotToken !== undefined;
+        // A namespace import's member (`vec3.create()`) is the binding it names.
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            this.namespaceImport(callee.expression)
+        )
+            return this.callee(call, callee.name);
+        if (ts.isIdentifier(callee)) {
+            const symbol = resolvedSymbol(this.checker, callee);
+            const engine = symbol && pinnedApiName(symbol);
+            if (engine !== undefined)
+                return {
+                    callee: {
+                        kind: "intrinsic",
+                        name: engine,
+                        optional: false,
+                    },
+                    optional,
+                };
+            if (declaredInDefaultLibrary(symbol))
+                return {
+                    callee: {
+                        kind: "intrinsic",
+                        name: callee.text,
+                        optional: false,
+                    },
+                    optional: false,
+                };
+            const declaration = symbol?.declarations?.find(
+                (candidate) =>
+                    (ts.isFunctionDeclaration(candidate) ||
+                        ts.isFunctionExpression(candidate)) &&
+                    isFunctionWithBody(candidate),
+            );
+            const fn =
+                declaration && this.functionsByDeclaration.get(declaration);
+            if (fn)
+                return {
+                    callee: { kind: "function", function: fn },
+                    optional: false,
+                };
+        }
+        if (!isMemberAccess(callee))
+            return {
+                callee: {
+                    kind: "value",
+                    value: this.expression(call.expression),
+                },
+                optional,
+            };
+        if (callee.expression.kind === ts.SyntaxKind.SuperKeyword)
+            return { callee: this.superMethod(callee), optional };
+        const receiverOptional = callee.questionDotToken !== undefined;
+        if (
+            ts.isPropertyAccessExpression(callee) &&
+            ts.isPrivateIdentifier(callee.name)
+        )
+            return {
+                callee: {
+                    kind: "private",
+                    receiver: this.expression(callee.expression),
+                    name: this.privateName(callee.name),
+                    optional: receiverOptional,
+                },
+                optional,
+            };
+        const statics = libraryStaticMember(this.checker, callee);
+        if (statics)
+            return {
+                callee: {
+                    kind: "intrinsic",
+                    // A member of the global object (`window.setTimeout`)
+                    // is the global it names (`libraryGlobal`).
+                    name:
+                        libraryGlobal(this.checker, callee) ??
+                        `${statics.owner}.${statics.name}`,
+                    optional: false,
+                },
+                optional: false,
+            };
+        const member = namedMember(this.checker, callee);
+        if (!member) {
+            if (!ts.isElementAccessExpression(callee))
+                this.fail(
+                    callee,
+                    "a call through a key only the run time knows",
+                );
+            return {
+                callee: {
+                    kind: "keyed-method",
+                    receiver: this.expression(callee.expression),
+                    key: this.expression(callee.argumentExpression),
+                    optional: receiverOptional,
+                },
+                optional,
+            };
+        }
+        const declarations =
+            accessedPropertySymbol(this.checker, callee)?.declarations ?? [];
+        const library = declarations.filter(declarationInDefaultLibrary);
+        if (library.length > 0) {
+            // A declaration file beside the library's only types more of its
+            // calls (`@webgpu/types`' `getContext("webgpu")` overload): the
+            // member the call runs is still the library's.
+            const typings = declarations.filter(
+                (declaration) =>
+                    !declarationInDefaultLibrary(declaration) &&
+                    declaration.getSourceFile().isDeclarationFile,
+            );
+            if (library.length + typings.length !== declarations.length)
+                this.fail(
+                    callee,
+                    "a call of a member both the library and the program declare",
+                    member.name,
+                );
+            return {
+                callee: {
+                    kind: "intrinsic",
+                    name: this.prototypeMethod(
+                        callee,
+                        library[0]!,
+                        member.name,
+                    ),
+                    receiver: this.expression(callee.expression),
+                    optional: receiverOptional,
+                },
+                optional,
+            };
+        }
+        const irClass = this.namedClass(callee.expression);
+        const found = irClass && this.staticMember(irClass, member.name);
+        if (irClass && found) {
+            return found.method
+                ? {
+                      callee: {
+                          kind: "function",
+                          function: found.method,
+                          // A static method reading `this` reads the class it is called on.
+                          ...(readsOwnThis(found.method.declaration)
+                              ? {
+                                    receiver: this.at(callee.expression, {
+                                        kind: "class",
+                                        class: irClass,
+                                    }),
+                                }
+                              : {}),
+                      },
+                      optional: false,
+                  }
+                : {
+                      callee: {
+                          kind: "value",
+                          value: this.read(found.local, callee),
+                      },
+                      optional,
+                  };
+        }
+        return {
+            callee: {
+                kind: "method",
+                receiver: this.expression(callee.expression),
+                name: member.name,
+                optional: receiverOptional,
+            },
+            optional,
+        };
+    }
+
+    /** `super.m` called in an instance member: its class's base's `m`, on `this`. */
+    private superMethod(callee: MemberAccess): IrCallee {
+        const { owner, name } = this.superMember(callee);
+        return {
+            kind: "super-method",
+            class: owner,
+            name,
+            receiver: this.thisExpression(callee.expression),
+        };
+    }
+
+    /** The base class and key a `super.name` in an instance member reads. */
+    private superMember(access: MemberAccess): {
+        owner: IrClass;
+        name: string;
+    } {
+        const member = thisMember(access);
+        const owner =
+            member &&
+            ts.isClassLike(member.parent) &&
+            !(ts.isClassElement(member) && isStaticMember(member))
+                ? this.classesByDeclaration.get(member.parent)?.base
+                : undefined;
+        if (!owner)
+            this.fail(
+                access,
+                "a `super` member outside an instance member of a class extending a program class",
+            );
+        const name = namedMember(this.checker, access)?.name;
+        if (name === undefined)
+            this.fail(
+                access,
+                "a `super` member read by a key only the run time knows",
+            );
+        return { owner, name };
+    }
+
+    /**
+     * The parameters of the constructor `super(...)` runs: a program base's
+     * (its own constructor, lowered before its derived classes'), or a
+     * library base's longest construct signature's.
+     */
+    private baseParameters(
+        irClass: IrClass,
+        declaration: ts.ClassLikeDeclaration,
+    ): { name: string; type: ts.Type; rest: boolean }[] {
+        if (irClass.base) {
+            const construct = irClass.base.construct;
+            if (!construct || !this.loweredConstructors.has(construct))
+                this.fail(
+                    declaration,
+                    "a base class whose constructor is not lowered before its derived class's",
+                );
+            return construct.parameters.map((parameter) => ({
+                name: parameter.local.name,
+                type: parameter.local.type,
+                rest: parameter.rest,
+            }));
+        }
+        const heritage = classBaseExpression(declaration);
+        if (!heritage)
+            this.fail(declaration, "a library base the class does not name");
+        const signatures = this.checker
+            .getTypeAtLocation(heritage.expression)
+            .getConstructSignatures();
+        const longest = signatures.reduce<ts.Signature | undefined>(
+            (best, signature) =>
+                !best || signature.parameters.length > best.parameters.length
+                    ? signature
+                    : best,
+            undefined,
+        );
+        if (!longest)
+            this.fail(heritage, "a library base without a construct signature");
+        return longest.parameters.map((parameter) => {
+            const declared = parameter.valueDeclaration;
+            return {
+                name: parameter.name,
+                type: this.checker.getTypeOfSymbol(parameter),
+                rest:
+                    declared !== undefined &&
+                    ts.isParameter(declared) &&
+                    declared.dotDotDotToken !== undefined,
+            };
+        });
+    }
+
+    /** What `super(...)` runs in a class's constructor: its program base's or its library base's. */
+    private superConstructor(irClass: IrClass): IrCallee | undefined {
+        if (irClass.base) return { kind: "super", class: irClass.base };
+        return irClass.libraryBase === undefined
+            ? undefined
+            : { kind: "super-library", name: irClass.libraryBase };
+    }
+
+    /**
+     * A tagged template: the tag's call with the site's strings and the
+     * values. A member tag is called on its object, a library static
+     * (`String.raw`) is its intrinsic.
+     */
+    private taggedTemplate(node: ts.TaggedTemplateExpression): IrExpression {
+        const template = node.template;
+        const spans = ts.isNoSubstitutionTemplateLiteral(template)
+            ? []
+            : template.templateSpans;
+        const head = ts.isNoSubstitutionTemplateLiteral(template)
+            ? template
+            : template.head;
+        const literals = [head, ...spans.map((span) => span.literal)];
+        const tag = unwrapExpression(node.tag);
+        const library = libraryStaticMember(this.checker, tag);
+        const member = isMemberAccess(tag)
+            ? namedMember(this.checker, tag)
+            : undefined;
+        const callee: IrCallee = library
+            ? {
+                  kind: "intrinsic",
+                  name: `${library.owner}.${library.name}`,
+                  optional: false,
+              }
+            : member
+              ? {
+                    kind: "method",
+                    receiver: this.expression(member.expression),
+                    name: member.name,
+                    optional: false,
+                }
+              : { kind: "value", value: this.expression(node.tag) };
+        return this.at(node, {
+            kind: "tagged-template",
+            callee,
+            strings: literals.map((literal) => literal.text),
+            raw: literals.map((literal) => literal.rawText ?? literal.text),
+            values: spans.map((span) => this.expression(span.expression)),
+        });
+    }
+
+    /** `Array.prototype.push`: the library prototype method a call on a value runs. */
+    private prototypeMethod(
+        callee: ts.Node,
+        declaration: ts.Node,
+        name: string,
+    ): string {
+        const owner = declaration.parent;
+        if (!ts.isInterfaceDeclaration(owner))
+            this.fail(
+                callee,
+                "a library member call the frontend cannot name",
+                name,
+            );
+        const interfaceName = owner.name.text;
+        if (interfaceName.endsWith("Constructor"))
+            this.fail(
+                callee,
+                "a library constructor's member called on a value",
+                `${interfaceName}.${name}`,
+            );
+        if (EVENT_TARGET_METHODS.has(name))
+            return `EventTarget.prototype.${name}`;
+        return `${PROTOTYPE_VIEWS.get(interfaceName) ?? interfaceName}.prototype.${name}`;
+    }
+
+    private construction(node: ts.NewExpression): IrExpression {
+        const target = unwrapExpression(node.expression);
+        const args = this.arguments(node.arguments ?? []);
+        // A library global's constructor, or a library namespace's
+        // (`Intl.NumberFormat`).
+        const global = libraryGlobal(this.checker, target);
+        const member =
+            global === undefined
+                ? libraryStaticMember(this.checker, target)
+                : undefined;
+        const library = global ?? (member && `${member.owner}.${member.name}`);
+        if (library !== undefined)
+            return this.at(node, {
+                kind: "new-intrinsic",
+                name: library,
+                arguments: args,
+            });
+        const irClass = this.namedClass(target);
+        if (!irClass)
+            return this.at(node, {
+                kind: "construct",
+                target: this.expression(node.expression),
+                arguments: args,
+            });
+        return this.at(node, { kind: "new", class: irClass, arguments: args });
+    }
+}
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown
+    ? Omit<T, K>
+    : never;
+
+/**
+ * A direct call of a declared function builds the callee's environment
+ * where it is called, and a closure where it is created: so a function
+ * captures what each function it calls or creates captures from its own
+ * enclosing functions, until no function adds one. A local of a function
+ * not enclosing the caller stays uncaptured (emission refuses that call).
+ */
+function carryCalleeCaptures(
+    functions: readonly IrFunction[],
+    parent: ReadonlyMap<IrFunction, IrFunction>,
+): void {
+    const reached = new Map<IrFunction, Set<IrFunction>>();
+    for (const fn of functions) {
+        const targets = new Set<IrFunction>();
+        walkFunction(fn, (expression) => {
+            if (expression.kind === "closure") targets.add(expression.function);
+            else if (
+                expression.kind === "call" &&
+                expression.callee.kind === "function"
+            )
+                targets.add(expression.callee.function);
+        });
+        reached.set(fn, targets);
+    }
+    const encloses = (outer: IrFunction, inner: IrFunction): boolean => {
+        for (let at = parent.get(inner); at; at = parent.get(at))
+            if (at === outer) return true;
+        return false;
+    };
+    for (let changed = true; changed;) {
+        changed = false;
+        for (const [fn, targets] of reached)
+            for (const target of targets)
+                for (const local of target.captures)
+                    if (
+                        local.function !== fn &&
+                        !fn.captures.includes(local) &&
+                        encloses(local.function, fn)
+                    ) {
+                        fn.captures.push(local);
+                        changed = true;
+                    }
+    }
+}
+
+function labelled(label: string | undefined): { label?: string } {
+    return label === undefined ? {} : { label };
+}
+
+/** `node` without the parentheses around it. */
+function withoutParentheses(node: ts.Node): ts.Node {
+    return isGroupingParentheses(node)
+        ? withoutParentheses(node.expression)
+        : node;
+}
+
+function isPattern(
+    node: ts.Expression,
+): node is ts.ObjectLiteralExpression | ts.ArrayLiteralExpression {
+    return (
+        ts.isObjectLiteralExpression(node) || ts.isArrayLiteralExpression(node)
+    );
+}
+
+/** Whether a function's body reads its own `this` (an arrow's in it included). */
+function readsOwnThis(declaration: ts.Node): boolean {
+    return someAnalysisNode(
+        declaration,
+        (node) =>
+            node.kind === ts.SyntaxKind.ThisKeyword &&
+            thisMember(node) === declaration,
+    );
+}
+
+/**
+ * The engine API a symbol of the pinned package names, by its pinned
+ * declaration: `babylon-lite#createSphere` for the package entry's
+ * exports, and for a subpath module's export the entry re-exports as the
+ * same binding (`findPublicExport`); `<module>#<name>` for another subpath
+ * export. Undefined for any other symbol: a program's own `createSphere`
+ * is a program function.
+ */
+function pinnedApiName(symbol: ts.Symbol): string | undefined {
+    const declaration = symbol.declarations?.[0];
+    if (!declaration || declarationOrigin(declaration) !== "babylon")
+        return undefined;
+    const module = pinnedTypingsModule(declaration.getSourceFile().fileName);
+    const entry =
+        module === undefined
+            ? undefined
+            : sharedUpstreamStore().findPublicExport(symbol.name);
+    return module === undefined ||
+        (entry?.modulePath === module && entry.importedName === symbol.name)
+        ? `${PINNED_PACKAGE}#${symbol.name}`
+        : `${module}#${symbol.name}`;
+}
+
+function syntaxName(node: ts.Node): string {
+    return `syntax ${syntaxKindName(node.kind)}`;
+}

@@ -6,6 +6,7 @@ import { asObject, asRecords } from "./json-fields.js";
 import { packageBabylonMeshWalks } from "./babylon-mesh-walks.js";
 import type { CompiledMeshWalk } from "./gltf-mesh-walks.js";
 import { urlFilePath } from "./asset-source.js";
+import { CUBE_FACE_SUFFIXES } from "./cube-face-suffixes.js";
 
 const textureFields = [
     "diffuseTexture",
@@ -76,14 +77,7 @@ export async function packageBabylon(
                 : resolve(baseDirectory, dirname(source), texture.name);
             if (texture.isCube === true) {
                 const outputBase = `textures/${safeTextureName(resourceSource)}`;
-                for (const suffix of [
-                    "_px",
-                    "_nx",
-                    "_py",
-                    "_ny",
-                    "_pz",
-                    "_nz",
-                ]) {
+                for (const suffix of CUBE_FACE_SUFFIXES) {
                     addResource(
                         `${resourceSource}${suffix}.jpg`,
                         `${outputBase}${suffix}.jpg`,

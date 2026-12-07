@@ -86,17 +86,8 @@ export const SSAO_PRUNING_MODULE =
 export const SSAO_MOTION_MASK_MODULE =
     "src/post-process/ssao/ssao-motion-mask-wgsl.ts";
 
-/** The pinned public entry points of the family, by the module that exports them. */
-export const SSAO_INTRINSICS: ReadonlyMap<string, string> = new Map([
-    ["createSsaoTask", SSAO_MODULE],
-    ["resetSsaoTemporal", SSAO_TEMPORAL_MODULE],
-    ["enableSsaoHalfResolution", SSAO_HALF_MODULE],
-    ["enablePbrSsao", SSAO_PBR_MODULE],
-    ["enableSsaoMotionPruning", SSAO_PRUNING_MODULE],
-]);
-
 /** What generation knows about one reached `createSsaoTask` call. */
-export interface SsaoCompositionRequest {
+interface SsaoCompositionRequest {
     /** The scene reaches enableOrthographicCamera (its projector changes the WGSL). */
     orthographicCamera?: boolean;
     /** The settings the scene wrote (radius, intensity, quality, normalSpace, temporal). */
@@ -1711,7 +1702,7 @@ function pinnedQualities(): string[] {
  * adapter is reached) for every value of each live setting the program
  * writes, the scene's own value of every other.
  */
-export async function composeSsaoTask(
+async function composeSsaoTask(
     request: SsaoCompositionRequest,
 ): Promise<ComposedSsaoTask> {
     const motionMask = await importPinnedModule<PinnedMotionMaskModule>(

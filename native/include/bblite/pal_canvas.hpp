@@ -268,6 +268,16 @@ public:
             context_ = js::make_gc_shared<OffscreenCanvas>(width_, height_, endpoint_);
         return context_->rendering_context();
     }
+    /** `canvas.width`: its rendering context's backing store where it has one. */
+    [[nodiscard]] std::uint64_t width() const {
+        require_owner();
+        return context_ ? context_->width() : width_;
+    }
+    /** `canvas.height`: its rendering context's backing store where it has one. */
+    [[nodiscard]] std::uint64_t height() const {
+        require_owner();
+        return context_ ? context_->height() : height_;
+    }
     void resize_layout(std::uint32_t width, std::uint32_t height) {
         require_owner();
         if (placeholder_)

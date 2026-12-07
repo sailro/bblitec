@@ -1,4 +1,8 @@
-import { LAB_ROOT, LAB_PUBLIC_ROOT } from "./pinned-lab-public.js";
+import {
+    LAB_ROOT,
+    LAB_PUBLIC_ROOT,
+    pinnedLabPublicUrl,
+} from "./pinned-lab-public.js";
 
 /** A canvas dataset state a capture waits on (`SceneParityDefinition.referenceSettle`). */
 export interface ReferenceSettle {
@@ -100,8 +104,6 @@ export interface SceneDefinition {
     output: string;
     title: string;
     buildDirectory: string;
-    /** Compile registered missing APIs the source reaches as throwing boundaries (docs/features.md). */
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     /** The bundler conditions the program builds under (`babylon-lite-rh` for a right-handed twin). */
     conditions?: readonly string[];
     /**
@@ -164,7 +166,12 @@ export function sceneReferencePage(scene: SceneDefinition): {
     };
 }
 
-/** Registry generation options, including the runtime Window's live startup. */
+/**
+ * Registry generation options: what a scene's build compiles with, its
+ * host page with the runtime Window's live startup included, its assets on
+ * the lab's public URL and its public directory; not its import conditions,
+ * which the compiling process builds under (`buildConditionsEnvironment`).
+ */
 export function registrySceneCompileOptions(
     scene: SceneDefinition,
 ): CompileOptions {
@@ -179,6 +186,10 @@ export function registrySceneCompileOptions(
         title: scene.title,
         search: scene.parity?.referenceSearch ?? "",
         initialSearch: "",
+        publicUrl: pinnedLabPublicUrl(),
+        ...(scene.publicDir === undefined
+            ? {}
+            : { publicDir: scene.publicDir }),
     };
 }
 
@@ -5802,9 +5813,6 @@ const authoredInputs: readonly SceneInput[] = [
         ...labDemo("trogir-streaming"),
         sourceOrigin: "babylon-lite-application",
         title: "Babylon Lite Native - Trogir Gaussian Splat Streaming",
-        // The HUD's point-sampling toggle reaches the pin's Gaussian point
-        // splatting, which the demo catches to keep classic rendering.
-        deferredCapabilities: "runtime-throw",
         parity: {
             neutralityPartition: {
                 width: 1280,

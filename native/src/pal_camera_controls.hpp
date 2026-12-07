@@ -267,17 +267,31 @@ inline void handle_camera_pointer_event(const SDL_Event& event, CameraRecord& ca
     }
 }
 
-// `primary` is the scene's active camera, null when it has none.
+// `primary` is the scene's active camera, null when it has none. `pane` is
+// the canvas a Window realm's event is over: a control takes it where its
+// scene draws there (an attached surface's scene on that surface, any other
+// on the engine's own canvas), or while a press it took holds it.
 inline void dispatch_surface_camera_pointer([[maybe_unused]] Engine& engine, const SDL_Event& event,
                                             CameraRecord* primary,
                                             CameraPointerState& primary_state,
-                                            SurfaceCameraPointerState& surfaces) {
+                                            SurfaceCameraPointerState& surfaces,
+                                            std::optional<UiElementHandle> pane = std::nullopt) {
     const auto owned = engine.camera_control_bindings
                            ? engine.camera_control_bindings->entries
                            : std::vector<std::shared_ptr<CameraControlAttachment>>{};
     for (const auto& control : owned) {
         if (control->listeners.empty())
             continue;
+        const bool captured = control->dragging || control->panning || control->buttons != 0 ||
+                              !control->touches.empty();
+        if (pane && !captured) {
+            const auto attached_scene = control->scene.lock();
+            const bool over = attached_scene && attached_scene->surface_canvas
+                                  ? attached_scene->surface_canvas->value == pane->value
+                                  : !engine.surface_panes.contains(pane->value);
+            if (!over)
+                continue;
+        }
 #if BBLITE_HAS_UI
         if (engine.surface_canvas) {
             const auto attached_scene = control->scene.lock();
@@ -304,8 +318,6 @@ inline void dispatch_surface_camera_pointer([[maybe_unused]] Engine& engine, con
                 y = event.tfinger.y * engine.canvas_client_height;
                 position = true;
             }
-            const bool captured = control->dragging || control->panning || control->buttons != 0 ||
-                                  !control->touches.empty();
             if (position && !captured &&
                 (x < rect.left || y < rect.top || x >= rect.left + rect.width ||
                  y >= rect.top + rect.height))

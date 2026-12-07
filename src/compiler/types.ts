@@ -1,40 +1,8 @@
-import {
-    metadataFieldsForKind,
-    spelledMetadataFields,
-    type ValueMetadataKey,
-} from "./values/metadata.js";
+import { type ValueMetadataKey } from "./values/metadata.js";
 import type { Value } from "./values/model.js";
-export type { Value } from "./values/model.js";
-export {
-    nativeDataMetadata,
-    objectTruthinessCpp,
-    optionalPresentCpp,
-    optionalValueCpp,
-    contextCanvas,
-    isAbsentValue,
-    isPresentValue,
-    hasLiteralStringCpp,
-    hasScalarFacts,
-    keepsStaticMember,
-    presenceCpp,
-    presenceFlagCpp,
-    readsNativeStorage,
-    representedStorage,
-    scalarFacts,
-    snapshotReadCpp,
-    statedTruthinessCpp,
-    valueForKind,
-    withNativeMetadata,
-} from "./values/model.js";
-import { EmissionSet } from "./emission-transaction.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
-import type { EmissionMark } from "./lowering-services.js";
-import type {
-    NativeCaptureBinding,
-    NativeCompanionKey,
-    NativeExpression,
-} from "./closure-captures.js";
+import type { NativeExpression } from "./closure-captures.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type {
@@ -53,18 +21,18 @@ import type { MaterialPluginManifest } from "../pinned-material-plugins.js";
 import type { PinnedStandardMaterialInput } from "../pinned-standard-variants.js";
 import type {
     ShaderCreation,
-    ShaderCreationLedger,
     ShaderRecipeLookup,
 } from "./shader-derivations.js";
 import type { ShaderMaterialView } from "./shader-material-views.js";
-import type { DataType, TypedArrayKind } from "./data-types.js";
+import type { DataType } from "./data-types.js";
 import type { RegExpLayout } from "./regexp-grammar.js";
 import type { SceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
 import type { LocalCubemapPlan } from "../pinned-local-cubemap.js";
 import type { DeploymentOptions } from "./deployment.js";
-import { knownCondition, shaderVariantsOf } from "./values/model.js";
+export type { Value } from "./values/model.js";
+export { optionalPresentCpp } from "./values/model.js";
 
 /** A static host-page element projected beside scene-created retained UI. */
 export interface NativeHostUiElement {
@@ -182,15 +150,6 @@ export interface RefusalSite {
 export interface CompileOptions extends DeploymentOptions {
     /** Generation supplies resource bytes for source-derived loader feature discovery. */
     readAssetBytes?: (source: string, entryFileName: string) => Uint8Array;
-    /** Told one line per lowering attempt a replay ends: a long compile says how it goes. */
-    compileProgress?: (line: string) => void;
-    /**
-     * Before strict lowering, converge storage in at most `passes` survey
-     * passes of the entry's own lowering (`lowerSourceApplication`).
-     */
-    convergeStorage?: { readonly passes: number };
-    /** Emit explicit typed runtime failures for registered missing capabilities. */
-    deferredCapabilities?: "runtime-throw";
     fileName?: string;
     hostPage?: HostPage;
     title?: string;
@@ -200,12 +159,9 @@ export interface CompileOptions extends DeploymentOptions {
     search?: string;
     /** Initial query for a runtime Window; defaults to the generation query. */
     initialSearch?: string;
-    /** Source functions whose native bodies open a CPU profile scope (`--source-profile`). */
-    sourceProfile?: readonly string[];
 }
 
 export interface CompileManifest {
-    deferredCapabilities?: readonly import("./deferred-capabilities.js").DeferredCapabilitySite[];
     assetDecoders?: AssetDecoderConfiguration;
     source: string;
     /**
@@ -1224,12 +1180,6 @@ export interface CompiledNodeParticles extends Omit<
 export interface HandleCollectionInfo {
     /** The property name as the source writes it (`animationGroups`). */
     property: string;
-    /** The generated temporary's label, so emitted names stay stable. */
-    temporaryLabel: string;
-    /** The native vector expression the runtime loop iterates. */
-    containerCpp: string;
-    /** The element handle kind an iteration binds. */
-    elementKind: ValueKind;
     /** The element's native type (`bbl::AnimationGroupHandle`). */
     elementCppType: string;
     engineCpp: string;
@@ -1660,8 +1610,6 @@ export interface CompileResult {
      * a reader of the tree actually wants.
      */
     nodeParticles?: CompiledNodeParticles;
-    /** The `--source-profile` names whose native bodies carry a timing scope. */
-    sourceProfileScopes?: readonly string[];
 }
 
 /** What `manifest.json` records about a node-particle program. */
@@ -1897,6 +1845,13 @@ export type ValueKind =
      * row read below.
      */
     | "vat-clip-map"
+    /**
+     * An SSAO task's settings record as the IR holds it (`task.temporal`,
+     * the enablers'): a reference naming its task.
+     */
+    | "ssao-temporal"
+    | "ssao-half-resolution"
+    | "ssao-motion-pruning"
     | "node-particle-graph"
     | "node-particle-set"
     | "node-particle-system"
@@ -1974,6 +1929,8 @@ export type ValueKind =
     | "scene"
     | "surface"
     | "frame-graph-context"
+    /** A frame-graph context its engine holds, as the IR holds one (`resourceValues`). */
+    | "frame-graph-context-handle"
     /** `getFrameGraph(scene)`: the scene's live task list, held by its scene. */
     | "frame-graph"
     | "sprite-atlas"
@@ -2125,120 +2082,6 @@ export interface ClusteredContainerState {
     readonly frozen: boolean;
 }
 
-export function isCompileTimeOnlyValue(kind: ValueKind): boolean {
-    return (
-        kind === "text-font" ||
-        kind === "tuple" ||
-        kind === "record" ||
-        // A worker-global alias resolves to the current realm; it has no copyable
-        // native object and must not become a closure capture.
-        kind === "worker-scope" ||
-        kind === "static-fetch-response" ||
-        kind === "json-null" ||
-        kind === "morph-targets" ||
-        // The clip row map names the bake; the row itself is a native read.
-        kind === "vat-clip-map" ||
-        // A handle collection binds a name to the container the loader
-        // already owns; nothing native is declared for the binding itself.
-        kind === "handle-collection" ||
-        // A custom-shader descriptor is compile-time data: the program it
-        // names is composed at generation and the layer it is passed to
-        // carries only that it has one.
-        kind === "sprite-custom-shader" ||
-        kind === "billboard-custom-shader" ||
-        // A splat shader plugin is WGSL the pin splices at generation.
-        kind === "splat-fragment" ||
-        // The mask a group is about to be given: names and a mode, both
-        // known at generation.
-        kind === "animation-group-mask" ||
-        kind === "typed-array-constructor" ||
-        // A BSP solid. It never reaches the runtime: `createMeshFromCsg`
-        // replays the plan it carries against the pin's own modules and
-        // bakes the geometry, so the binding declares nothing native.
-        kind === "csg-solid" ||
-        kind === "csg2-solid" ||
-        // The solver module a physics scene loads. The pin hands it to
-        // `createHavokWorld`; a native build reaches its solver through
-        // the PAL, so the binding exists for that call to accept.
-        kind === "physics-engine-module" ||
-        // A part of plain data generation cannot read: it passes on with
-        // the data holding it, and a read of it refuses.
-        kind === "unreadable" ||
-        isNodeParticleValue(kind)
-    );
-}
-
-/**
- * The node-particle values are compile-time records: a graph, the set built
- * from it and one of its systems name entries in the scene's own particle
- * program, and nothing native holds them -- the simulation is baked at
- * generation. Both binding paths ask the same question, so they ask it here.
- */
-function isNodeParticleValue(kind: ValueKind): boolean {
-    return (
-        kind === "node-particle-graph" ||
-        kind === "node-particle-set" ||
-        kind === "node-particle-system" ||
-        kind === "node-particle-buffer" ||
-        kind === "node-particle-column"
-    );
-}
-
-/**
- * Whether two compiled values name the same thing.
- *
- * A compile-time record is its property table -- the same object travels
- * through every alias of one record -- and everything else is its native
- * spelling, which is what makes two reads of one local, one handle or one
- * shared object equal.
- */
-export function sameCompiledValue(left: Value, right: Value): boolean {
-    if (left === right) return true;
-    if (left.kind !== right.kind) return false;
-    if (left.kind === "text-font") return left.textFont === right.textFont;
-    if (left.recordProperties || right.recordProperties) {
-        return left.recordProperties === right.recordProperties;
-    }
-    return left.cpp === right.cpp;
-}
-
-/**
- * What a native callback entry passes its callback. `delta` is the frame
- * delta as the native frame hooks pass it, a `float`; `double-delta` is a
- * delta a native entry passes at the pin's own double precision (a
- * SpriteRenderer's `_beforeUpdate` hooks); `timestamp` is a double time;
- * `interval` and `void` pass nothing.
- */
-export type FrameCallbackSignature =
-    "delta" | "double-delta" | "timestamp" | "interval" | "void";
-
-/** The native type of a frame callback's number parameter. */
-export function frameCallbackParameterType(
-    signature: FrameCallbackSignature,
-): "float" | "double" {
-    return signature === "delta" ? "float" : "double";
-}
-
-/** One symbol binding in the compiler's lexical scope stack. */
-export interface VariableBinding {
-    name: string;
-    value: Value;
-    /**
-     * Set where a nested callback pointed this handle at something else.
-     *
-     * The storage is shared, so after such a rebind this binding's `value`
-     * describes an identity the storage may no longer hold -- it depends on
-     * whether the callback ran. Reading it out here is refused rather than
-     * guessed.
-     */
-    reboundInNestedScope?: true;
-    /**
-     * A hoisted `var` whose storage cannot hold undefined, not yet assigned
-     * on the walk to here: a read that may run now refuses.
-     */
-    unassignedVar?: true;
-}
-
 /**
  * Generation-time identity and topology state for one light handle.
  *
@@ -2273,22 +2116,13 @@ interface SceneTopologyState {
 
 /**
  * Collection size is independent of whether generation can name its
- * elements. Compiler state: written in place only through `writable()`; its
- * sets are journaled.
+ * elements. Compiler state: written in place only through `writable()`.
  */
 export interface CollectionCardinality {
     readonly kind: "array" | "keyed";
     readonly count: number | undefined;
     readonly keys?: Set<string | number | boolean>;
-    readonly createdIn: readonly object[];
     readonly varyingIn: Set<object>;
-    /** An untracked alias can mutate this collection without visiting its cell. */
-    readonly untrackedAliases?: true;
-    /**
-     * Where a block-scoped declaration created it: a mutation at the same
-     * site runs whenever the creation did.
-     */
-    readonly createdAt?: CollectionSite;
 }
 
 /**
@@ -2303,292 +2137,8 @@ export interface StaticListItem {
     readonly within: <T>(read: () => T) => T;
 }
 
-/** A point of the source walk by the run-time regions around it. */
-export interface CollectionSite {
-    readonly control: number;
-    readonly iteration: number;
-    readonly callback: number;
-    /** The innermost native function body. */
-    readonly frame: object | undefined;
-}
-
-export interface DefaultRenderTaskEmission {
-    sceneCpp: string;
-    setup: string;
-}
-
-/** A runtime mesh element carries capabilities, never a prototype's identity. */
-export function runtimeMeshValue(value: Value): Value {
-    if (value.kind !== "mesh") return value;
-    return {
-        kind: "mesh",
-        cpp: value.cpp,
-        ...(value.engineCpp !== undefined
-            ? { engineCpp: value.engineCpp }
-            : {}),
-        ...(value.dataType ? { dataType: value.dataType } : {}),
-        ...(value.dataType?.kind === "handle" && value.dataType.ownedEngine
-            ? {
-                  ...(value.resourceStorageCpp
-                      ? { resourceStorageCpp: value.resourceStorageCpp }
-                      : {}),
-                  ...(value.ownedCpp ? { ownedCpp: value.ownedCpp } : {}),
-                  ...(value.nativeCaptures
-                      ? { nativeCaptures: value.nativeCaptures }
-                      : {}),
-                  ...(value.nativeCompanionCaptures
-                      ? {
-                            nativeCompanionCaptures:
-                                value.nativeCompanionCaptures,
-                        }
-                      : {}),
-              }
-            : {}),
-        ...(value.runtimeIteration ? { runtimeIteration: true } : {}),
-        ...(value.runtimeMeshStreams
-            ? { runtimeMeshStreams: value.runtimeMeshStreams }
-            : {}),
-        ...(value.sceneMeshProfileIndex !== undefined
-            ? { sceneMeshProfileIndex: value.sceneMeshProfileIndex }
-            : {}),
-        ...(value.directMorphCompatible ? { directMorphCompatible: true } : {}),
-    };
-}
-
 interface AssetRootState {
-    readonly reparented: boolean;
     readonly alternatives?: readonly AssetRootState[];
-}
-
-export function assetRootMutationStates(
-    value: Value,
-): readonly AssetRootState[] {
-    const states = new Set<AssetRootState>();
-    const visit = (state: AssetRootState): void => {
-        if (states.has(state)) return;
-        states.add(state);
-        state.alternatives?.forEach(visit);
-    };
-    if (value.assetRootState) visit(value.assetRootState);
-    return [...states];
-}
-
-/** A generation-known string as a value: its C++ literal beside its text. */
-export function staticStringValue(
-    text: string,
-    cppString: (text: string) => string,
-): Value {
-    return { kind: "string", cpp: cppString(text), staticString: text };
-}
-
-/** A record's own function member as a value: a call through it resolves as the record's method does. */
-export function recordMethodValue(
-    owner: Value,
-    method: NonNullable<Value["recordMethods"]>[string],
-): Value {
-    return {
-        kind: "callback",
-        cpp: "",
-        callbackDeclaration: method,
-        callbackRecordOwner: owner,
-    };
-}
-
-/** A string as the program sees it: a plain string value or a data leaf typed string. */
-export function isStringValue(value: Value): boolean {
-    return (
-        value.kind === "string" ||
-        (value.kind === "data" && value.dataType?.kind === "string")
-    );
-}
-
-/** A boolean as the program sees it: a boolean value or one stored as boolean data. */
-export function isBooleanValue(value: Value): boolean {
-    return value.kind === "boolean" || value.dataType?.kind === "boolean";
-}
-
-/** A boolean-kinded value; a literal `true`/`false` spelling is static. */
-export function booleanValue(cpp: string): Value {
-    const known = knownCondition(cpp);
-    return {
-        kind: "boolean",
-        cpp,
-        ...(known === undefined ? {} : { staticBoolean: known }),
-        dataType: { kind: "boolean" },
-    };
-}
-
-/** A runtime choice retains only facts shared by every possible resource. */
-export function commonResourceValue(
-    value: Value,
-    candidates: readonly Value[],
-): Value {
-    const common = { ...value };
-    const first = candidates[0];
-    if (
-        candidates.some(
-            (candidate) =>
-                candidate.engineOwnerIdentity !== value.engineOwnerIdentity,
-        )
-    )
-        delete common.engineOwnerIdentity;
-    for (const key of ["ownedCpp", "resourceStorageCpp"] as const) {
-        if (
-            (value.dataType?.kind === "handle" &&
-                !value.dataType.ownedEngine) ||
-            candidates.some((candidate) => candidate[key] !== value[key])
-        ) {
-            delete common[key];
-            if (
-                key === "resourceStorageCpp" &&
-                common.nativeCompanionCaptures
-            ) {
-                common.nativeCompanionCaptures = {
-                    ...common.nativeCompanionCaptures,
-                };
-                delete common.nativeCompanionCaptures.resourceStorageCpp;
-            }
-        }
-    }
-    if (
-        value.kind !== "engine" &&
-        first?.engineCpp &&
-        candidates.every((candidate) => candidate.engineCpp === first.engineCpp)
-    ) {
-        common.engineCpp = first.engineCpp;
-        common.nativeCompanionCaptures = {
-            ...common.nativeCompanionCaptures,
-        };
-        const captures = first.nativeCompanionCaptures?.engineCpp;
-        if (captures) common.nativeCompanionCaptures.engineCpp = captures;
-        else delete common.nativeCompanionCaptures.engineCpp;
-        delete common.engineCarriersDisagree;
-    } else if (value.kind !== "engine") {
-        delete common.engineCpp;
-        // Carriers that each name an engine spell aliases of the entry
-        // point's one engine; a carrier without one proves nothing.
-        if (
-            value.engineCarriersDisagree ||
-            candidates.some((candidate) => candidate.engineCarriersDisagree) ||
-            (candidates.length > 0 &&
-                candidates.every((candidate) => candidate.engineCpp))
-        )
-            common.engineCarriersDisagree = true;
-        else delete common.engineCarriersDisagree;
-        if (common.nativeCompanionCaptures) {
-            common.nativeCompanionCaptures = {
-                ...common.nativeCompanionCaptures,
-            };
-            delete common.nativeCompanionCaptures.engineCpp;
-        }
-    }
-    for (const key of metadataFieldsForKind(value.kind)) {
-        if (candidates.some((candidate) => candidate[key] !== value[key]))
-            delete common[key];
-    }
-    if (
-        common.kind === "asset" ||
-        common.kind === "asset-root" ||
-        common.kind === "asset-entity" ||
-        common.kind === "splat-mesh"
-    ) {
-        const kind = value.asset?.kind ?? value.assetKind;
-        if (
-            kind &&
-            candidates.every(
-                (candidate) =>
-                    (candidate.asset?.kind ?? candidate.assetKind) === kind,
-            )
-        )
-            common.assetKind = kind;
-        if (
-            !common.assetRootState &&
-            candidates.every((candidate) => candidate.assetRootState)
-        ) {
-            common.assetRootState = {
-                reparented: false,
-                alternatives: [
-                    ...new Set(candidates.flatMap(assetRootMutationStates)),
-                ],
-            };
-        }
-    }
-    if (
-        (common.kind === "mesh" ||
-            common.kind === "transform-node" ||
-            common.kind === "scene-node") &&
-        candidates.some((candidate) => candidate.runtimeMeshStreams)
-    )
-        common.runtimeMeshStreams = true;
-    if (!candidates.every((candidate) => candidate.directMorphCompatible))
-        delete common.directMorphCompatible;
-    if (value.kind === "mesh") {
-        const profiles = candidates.map((candidate) => {
-            const profile =
-                candidate.sceneMeshIndex ?? candidate.sceneMeshProfileIndex;
-            return profile === undefined
-                ? candidate.possibleSceneMeshProfiles
-                : [profile];
-        });
-        if (profiles.length > 0 && profiles.every((indices) => indices?.length))
-            common.possibleSceneMeshProfiles = [
-                ...new Set(profiles.flatMap((indices) => indices ?? [])),
-            ].sort((left, right) => left - right);
-        else delete common.possibleSceneMeshProfiles;
-    }
-    if (value.kind === "material") {
-        const variants = candidates.map(shaderVariantsOf);
-        if (variants.length > 0 && variants.every((names) => names?.length))
-            common.possibleSceneShaderVariants = [
-                ...new EmissionSet(variants.flatMap((names) => names ?? [])),
-            ].sort();
-        else delete common.possibleSceneShaderVariants;
-    }
-    return common;
-}
-
-/** Restore common resource facts without replacing the selected native storage. */
-export function withCommonResourceMetadata(
-    value: Value,
-    candidates: readonly Value[],
-): Value {
-    const first = candidates[0];
-    if (!first) return value;
-    const facts = commonResourceValue(first, candidates);
-    const result = { ...value };
-    for (const key of metadataFieldsForKind(value.kind)) {
-        const metadata = facts[key];
-        if (metadata !== undefined) Object.assign(result, { [key]: metadata });
-    }
-    return result;
-}
-
-/**
- * `value` with the plain generation facts (numbers, booleans and named
- * strings) of its kind that `source` holds. Spelled facts name the source's
- * own storage and do not follow the value into other storage.
- */
-export function withKindValueFacts(value: Value, source: Value): Value {
-    const result = { ...value };
-    for (const key of metadataFieldsForKind(source.kind)) {
-        const fact: unknown = source[key];
-        if (
-            typeof fact === "number" ||
-            typeof fact === "boolean" ||
-            (typeof fact === "string" && !spelledMetadataFields.has(key))
-        )
-            Object.assign(result, { [key]: fact });
-    }
-    return result;
-}
-
-/** A nullable resource's native payload, including an engine owner when stored. */
-export interface NullableResourceType {
-    kind: ValueKind;
-    cppType: string;
-    dataType?: DataType<"handle">;
-    /** Facts the declared type proves for every value the name holds. */
-    implied?: Pick<Value, "renderTask">;
 }
 
 /** Storage, capture and expression facts shared by value kinds. */
@@ -2596,10 +2146,6 @@ export type ValueBase = Omit<ValueFields, ValueMetadataKey>;
 
 /** Field types for payloads; producers use the discriminated Value type. */
 export interface ValueFields {
-    /** Awaited void may hide a value erased by a source callback annotation. */
-    erasedVoidCompletion?: true;
-    /** Exact immutable packaged response bytes retained by a text result. */
-    packagedBodySource?: string;
     /** Closed packaged candidates of a generation-time Response. */
     packagedSources?: readonly string[];
     /** A fresh response read; only that exact expression proves unchanged bytes. */
@@ -2612,31 +2158,9 @@ export interface ValueFields {
     storedEngineCpp?: string;
     /** Stored engine/handle pair; cpp reads its raw handle member. */
     resourceStorageCpp?: string;
-    /** Stored event reference (`EventRef`, `BaseEventRef`); cpp reads its payload. */
-    eventStorageCpp?: string;
-    /** Stored parameter whose reached owner use can request an owning carrier. */
-    engineOwnerParameter?: ts.ParameterDeclaration;
-    /** Joined from resources of different engine carriers; its engine is the one unambiguous engine context. */
-    engineCarriersDisagree?: true;
     /** One bound engine value; aliases and owning snapshots retain this identity. */
     engineIdentity?: symbol;
-    /** Proven immutable captured engine owning this resource, independent of its carrier. */
-    engineOwnerIdentity?: symbol;
     cpp: string;
-    /** Owning materialization of a borrowed lookup result at a retained sink. */
-    ownedCpp?: string;
-    /** Immutable storage whose present value this expression borrows. */
-    stableOwnerCpp?: string;
-    /** A by-value native expression whose wrapper is owned until this full expression ends. */
-    nativeOwnedRvalue?: true;
-    /** Owning cell for a mutable captured binding; cpp reads its current value. */
-    sharedStorageCpp?: string;
-    /** Native bindings still read by this value and its companion expressions. */
-    nativeCaptures?: readonly NativeCaptureBinding[];
-    /** Dependencies of delayed companion expressions, replaced with that field. */
-    nativeCompanionCaptures?: Partial<
-        Record<NativeCompanionKey, readonly NativeCaptureBinding[]>
-    >;
     /** Generation-known tag for scene-created retained DOM elements. */
     uiTag?: string;
     /** Host-page lookup whose native storage is initialized after engine creation. */
@@ -2656,9 +2180,6 @@ export interface ValueFields {
     };
     /** The live DOMStringMap view returned by an element's `dataset`. */
     uiDataset?: true;
-    uiStyle?: true;
-    /** The read-only CSSStyleDeclaration `getComputedStyle` returns for an element. */
-    uiComputedStyle?: true;
     /**
      * Generation-known identity for one retained element construction site.
      * Runtime loops may evaluate the site more than once, but every resulting
@@ -2679,8 +2200,6 @@ export interface ValueFields {
     uiLinkHref?: true;
     /** A retained anchor whose source assigned a `download` name. */
     uiDownload?: true;
-    /** The FileReader bound here has started a read. */
-    fileReaderStarted?: true;
     /**
      * Exact members held by a native array at this point in the source walk.
      * Runtime storage preserves JavaScript array semantics while this complete
@@ -2695,83 +2214,12 @@ export interface ValueFields {
         readonly emitter: readonly [number, number, number];
         readonly textureBaseUrl?: string;
     };
-    /** Root binding whose static element snapshot this parameter alias shares. */
-    staticElementsOwner?: Value;
-    /** Fixed native slot whose scalar facts belong to staticElementsOwner. */
-    staticElementIndex?: number;
     /** Shared by aliases even after their generation-known elements are withdrawn. */
     collectionCardinality?: CollectionCardinality;
-    /** Representative metadata for a handle read from a runtime container: an array's elements, or an optional's present handle. */
-    runtimeElementTemplate?: Value;
-    /**
-     * Keep this lookup nullable when it initializes a local even if
-     * TypeScript reports the binding itself as non-nullable.
-     *
-     * An open `Record<string | number, T>` has that checker shape, but an
-     * arbitrary JavaScript property can still be absent. Retaining the
-     * native nullable lets a later `!== undefined` test observe the miss
-     * before any use dereferences the value.
-     */
-    preserveUncheckedLookup?: true;
-    /**
-     * A reached user function was inlined and left this value as its
-     * result. If its call is used as a statement, C++ needs an explicit
-     * discard instead of a bare value expression.
-     */
-    requiresExplicitDiscard?: boolean;
     dataType?: DataType;
-    /** The expression returns existing mutable storage, not a JS value copy. */
-    borrowedData?: true;
-    /** The C++ spelling is an lvalue that can bind to a mutable reference. */
-    nativeLvalue?: true;
-    /** The data expression is already a native std::vector, not a JS Array. */
-    nativeVectorData?: true;
-    /** Native collection wrapper when its iteration type differs from the data model. */
-    nativeCollectionCppType?: string;
-    /** The expression creates an owning data container at this read. */
-    freshData?: true;
-    /**
-     * No JavaScript reference but this value holds the object it yields
-     * (`unaliasedValue`): `elements` for an array whose elements nothing
-     * else holds either.
-     */
-    unaliased?: "object" | "elements";
-    dataStore?: TypedArrayKind | "numberindex";
-    /**
-     * A typed-array element's store through a slot that does not own the
-     * named array, for an assignment whose right-hand side writes no storage
-     * (`bbl::js::BorrowedTypedArraySlot`).
-     */
-    borrowedStoreCpp?: string;
-    /**
-     * Set on a value read out of a container of const elements (a span,
-     * including a materialized constant table). It cannot be bound by
-     * reference, and the source language would not let it be written
-     * through either.
-     */
-    readOnly?: boolean;
-    /**
-     * A compile-time record or tuple member whose expression reads storage
-     * code can change (or repeats an effect): the expression it was built
-     * from and the `cpp` that expression compiled to. That `cpp` is the
-     * value only in the statement that built it; the member is read into a
-     * temporary once the aggregate outlives that statement
-     * (`BindingScopes.settleBuiltValue`). A member whose `cpp` is no longer
-     * the built one was already moved into storage of its own.
-     */
-    builtFrom?: { readonly node: ts.Expression; readonly cpp: string };
-    /**
-     * A compile-time record member only one arm of a conditional wrote
-     * (`...(c ? { a } : {})`): an own key exactly while its value is present.
-     */
-    conditionalOwnKey?: true;
     /** A pinned function retained as a compile-time alias of its intrinsic. */
     intrinsicName?: string;
     hostFunction?: "fetch" | "clipboard-write" | "gpu-request-adapter";
-    /** Platform receiver brand; copying one of its methods does not copy the receiver. */
-    nativeGpu?: true;
-    /** Reading this host capability requires realm-owned native service state. */
-    requiresApplicationRealm?: true;
     /** A RegExp's known flags and captures; absent when storage erased its grammar. */
     regexpLayout?: RegExpLayout;
     callbackDeclaration?:
@@ -2789,18 +2237,8 @@ export interface ValueFields {
     nativeCallbackStaticArguments?: readonly (Value | undefined)[];
     /** Undefined is also the native void return type. */
     nativeCallbackReturnType?: DataType;
-    /** An owned promise's resolving function; cpp names its retained settlement state. */
-    nativePromiseSettlement?: {
-        readonly mode: "resolve" | "reject";
-        readonly type: string;
-        readonly result: Value;
-    };
     /** Scope-carrying record a function-valued property was read from. */
     callbackRecordOwner?: Value;
-    /** The function/object expression is re-evaluated by emitted native code. */
-    repeatedCallbackEvaluation?: true;
-    /** Distinguishes one statically emitted evaluation of a function expression. */
-    callbackEvaluationIdentity?: object;
     /** The runtime identity of a function evaluation or its owned callback storage. */
     runtimeCallbackIdentityCpp?: string;
     /** JavaScript function identity retained by a materialized native callback. */
@@ -2826,26 +2264,6 @@ export interface ValueFields {
      * `Part[]` and `new Workspace<Other>()` does not collide with it.
      */
     classTypeArguments?: ReadonlyMap<ts.Symbol, ts.Type>;
-    /**
-     * The expression names a slot inside a shared class instance rather than
-     * a binding of its own.
-     *
-     * Construction uses it to tell the fields its layout stores from the ones
-     * it hoisted, and the hoisting proof reads the same mark. It names the
-     * slot as `Struct.field`.
-     */
-    classStoredField?: string;
-    /**
-     * The one constructor assignment the hoisting proof selected, already
-     * performed from the constructor argument the caller evaluated.
-     *
-     * The node itself is the mark, not a boolean: the field binding outlives
-     * the construction -- a method inlined on a stored instance reads it back
-     * out of the proven hoisted map -- so a boolean would make every later
-     * `this.x = ...` look like the write that already happened. Only this
-     * exact assignment is the one that did.
-     */
-    classHoistedAssignment?: ts.BinaryExpression;
     /** The concrete native texture record produced by a texture factory. */
     textureStorage?: "file" | "pixels" | "solid" | "render" | "stored";
     /** Borrowed 2D-array depth view returned by getCsmReceiverTexture: its native value is the generator. */
@@ -2964,19 +2382,6 @@ export interface ValueFields {
      */
     shadowGeneratorIndex?: number;
     /**
-     * Set on a read whose value can differ between two evaluations of the
-     * same expression -- a clock, not a constant.
-     *
-     * `collectStaticConstants` registers every `const` initializer so a
-     * later use folds back to it, which is right for a literal and wrong
-     * for `ctx.currentTime`: `const now = ctx.currentTime` followed by two
-     * uses would call the clock twice and schedule against two different
-     * instants, where the source asked for one. A declaration bound to an
-     * impure value therefore stops being a static constant and its uses
-     * read the native local.
-     */
-    impure?: true;
-    /**
      * The materialized asset an `asset` value was loaded from.
      * `selectVariant` needs it the way the pin's own setter reaches
      * `container.materialVariants`: through the object, not by name.
@@ -3006,8 +2411,6 @@ export interface ValueFields {
      * the container-level animation/camera wiring a second time.
      */
     assetRootClone?: true;
-    /** A glTF root proven to be the container's only entity (no punctual lights). */
-    soleAssetEntity?: true;
     /** A clone with a widened node type; asset projection must check its concrete handle. */
     sceneNodeClone?: true;
     /**
@@ -3068,12 +2471,6 @@ export interface ValueFields {
      */
     optionalFoundCpp?: string;
     /**
-     * Set on a value no run makes `null` or `undefined`, whatever its
-     * storage could hold: `x ?? fallback` with a fallback that is never
-     * nullish. A test of it against either is constant.
-     */
-    neverNullish?: true;
-    /**
      * Whether the value was read from a slot that exists: a key `Map.get`
      * found, the owner an optional chain reached, the element `pop()` or
      * `shift()` removed, an index within the array. The value's own absence
@@ -3088,24 +2485,6 @@ export interface ValueFields {
      * whose awaited type joins the call's short-circuit `undefined`.
      */
     absence?: "undefined" | "null";
-    /**
-     * The tagged storage (`DataType<"tagged">`) a value was read from, whose
-     * `cpp` is a const view of the value: a store into the slot writes the
-     * value and its defined state together through this.
-     */
-    absenceTagStorageCpp?: string;
-    absenceTagType?: DataType<"tagged">;
-    /**
-     * The declarations of the record slot a value was read from: the
-     * storage a use the slot's representation cannot serve demands retyped
-     * (tagged absence, growable tuple lanes).
-     */
-    slotDeclarations?: readonly ts.Declaration[];
-    /**
-     * A tuple stored into a record field declared only as a read-only array
-     * view (`ArrayLike`, `readonly T[]`): no array grows through that field.
-     */
-    readonlyArraySlot?: true;
     /** JavaScript truthiness when it differs from mere optional presence. */
     truthinessCpp?: string;
     /** An Error delivered by native device recovery, with the Error message contract. */
@@ -3120,28 +2499,14 @@ export interface ValueFields {
     platformEventBase?: true;
     /** Native pointer token carrying JavaScript identity for a data object. */
     objectIdentityCpp?: string;
-    /** Native DOM target discriminator for a represented global identity. */
-    domEventTargetCpp?: string;
     /**
      * For a `handle-collection` value: where the collection lives and, when
      * it is asset-derived, which materialized asset decides its members.
      */
     handleCollection?: HandleCollectionInfo;
-    /**
-     * A generation-time identity for a handle whose collection slot is
-     * known — `<asset source>#animationGroups[<index>]`. Two values carrying
-     * identities compare by them, which is what lets `group === sadPose`
-     * fold per unrolled iteration; a value without one compares its native
-     * `.value` at run time instead.
-     */
-    handleIdentity?: string;
     engineCpp?: string;
     /** A text vector alias retains the shared renderable, not copied components. */
     textTransform?: import("./text-surface.js").TextTransform;
-    /** A direct GPU readback belongs to the entry's single engine, including
-     * its lexical aliases. Data-transported results have a checked runtime
-     * owner instead and deliberately do not carry this compile-time fact. */
-    pickingEngineKnown?: true;
     /** A node's observable transform object retains its owning handle. */
     sceneNodeVector?: {
         readonly owner: Value & { engineCpp: string };
@@ -3287,47 +2652,9 @@ export interface ValueFields {
     /** Static property paths carried from a property-animation clip. */
     animationPaths?: readonly string[];
     staticNumber?: number;
-    /**
-     * The number JavaScript's own `Math` computes for an approximated member
-     * over known arguments (`Math.tan(0.3)`): generation formats it into
-     * source text (`toFixed`) as JavaScript does, while a native expression
-     * still computes it, so it is no `staticNumber`. A binding assigned
-     * again forgets it, as it forgets `staticNumber`.
-     */
-    formattedNumber?: number;
     /** Generation-known boolean retained across readonly scalar bindings. */
     staticBoolean?: boolean;
-    /** Materialized mutable parameter; static caller facts cannot fold branches. */
-    parameterBinding?: boolean;
-    /** A local the emitter materialized as a native variable; reads go through it. */
-    nativeBinding?: true;
-    /**
-     * The native 64-bit counter a counted loop reads as this number. Only a
-     * read of the counter carries it: storing the value elsewhere drops it.
-     */
-    integerCounterCpp?: string;
-    /** A value bound by a native runtime iteration, not a static unroll. */
-    runtimeIteration?: true;
     staticString?: string;
-    /** The strings a value generation knows only at run time can be: a typeof answer's tags. */
-    possibleStrings?: readonly string[];
-    /**
-     * A URLSearchParams object no deployment fold reads: one the program
-     * constructs, or a URL's own. A mutation of it changes it alone.
-     */
-    ownedQuery?: true;
-    /**
-     * Strings generation knows a run-time string never is (an event's
-     * `type` is no name of a listener family that receives another kind of
-     * event): a comparison with one of them is settled.
-     */
-    excludedStrings?: ReadonlySet<string>;
-    /** Local text whose standalone writes update its generation-known value. */
-    orderedTextDeclaration?: ts.VariableDeclaration;
-    /** Runtime control-flow depth at that declaration: deeper writes may not run. */
-    orderedTextControlDepth?: number;
-    /** A retained const initializer's text; reading its lexical home may still throw. */
-    lexicalStaticString?: string;
     /**
      * The generation-known contents of a `string[]`, carried on the value the
      * way `staticString` carries one string.
@@ -3366,19 +2693,6 @@ export interface ValueFields {
      * of a `const`'s literal, read where no write replaces that field.
      */
     recordLiteral?: ts.ObjectLiteralExpression;
-    /**
-     * The native array a record holds whose only writers are the record's
-     * views: its literal's own array literal, which no other reference held
-     * when the record took it, or an `unwrittenConstantArray`, which every
-     * other reference holds as a readonly array.
-     */
-    recordLiteralArray?: true;
-    /**
-     * The array a `const` binding's literal created, which no write in the
-     * program reaches (`constantArrayWriteObservation`): a holder storing
-     * it keeps its elements' facts.
-     */
-    unwrittenConstantArray?: true;
     /** Module namespace exports are live bindings and cannot be written through this record. */
     moduleNamespace?: true;
     /** Fields alias an already-retained native object; escaping must preserve those field references. */
@@ -3410,25 +2724,8 @@ export interface ValueFields {
     recordSetters?: Readonly<Record<string, ts.SetAccessorDeclaration>>;
     /** Native map materialized for a runtime-valued record in one emitted scope. */
     runtimeRecordCpp?: string;
-    /**
-     * Where `runtimeRecordCpp` was declared (`emissionMark`): generated
-     * locals neither cross its emission scope nor outlive its block.
-     */
-    runtimeRecordMark?: EmissionMark;
-    /** Heap scalar shared by every closure that captures an escaping record. */
-    sharedRecordScalar?: true;
     /** Heap container retained by an escaping compile-time record. */
     sharedRecordContainer?: true;
-    /**
-     * The scope chain in force where a record carrying methods or
-     * getters was built. A record can outlive the scope its state
-     * lives in -- a factory returns it, and the frame loop calls it --
-     * so that scope travels with it and is restored while a method or
-     * getter of the record runs. This is the closure the source wrote.
-     */
-    recordScopes?: ReadonlyArray<Map<ts.Symbol, VariableBinding>>;
-    /** Generic substitutions captured alongside a callable's lexical variables. */
-    recordTypeArguments?: ReadonlyMap<ts.Symbol, ts.Type>;
     /** Shared across compiler aliases of one native scene. */
     sceneEnvironmentState?: {
         readonly rotationSet: boolean;
@@ -3450,8 +2747,6 @@ export interface ValueFields {
     /** The layer an `addSprite2D` handle lives in, which its animation
      *  target names beside the sprite's own id. */
     spriteLayerCpp?: string;
-    /** A synchronous application error event; its native payload cannot escape dispatch. */
-    nativeErrorEvent?: true;
     browserValue?:
         | { readonly kind: "boolean"; readonly value: boolean }
         | { readonly kind: "number"; readonly value: number }
@@ -3489,6 +2784,9 @@ export interface ValueFields {
 export type Feature =
     | "platform:http"
     | "platform:packaged-fetch"
+    // The web platform objects an IR program holds as dynamic values
+    // (`ir_runtime.hpp`'s HostObject, `ir_web*.hpp`).
+    | "platform:web-objects"
     | "platform:compression"
     | "platform:meshopt"
     | "platform:web-platform"
@@ -3528,7 +2826,6 @@ export type Feature =
     | "engine:screenshot"
     // Per-source-function CPU scopes and allocation counters, reached only by
     // the `--source-profile` generation option (docs/debugging.md).
-    | "profile:source"
     | "compute:storage-texture"
     | "compute:texture-mipmaps"
     | "compute:binding-decl"
@@ -3731,6 +3028,8 @@ export type Feature =
     | "physics:thin-instances"
     | "scene:remove"
     | "scene:node-transforms"
+    // A loaded node hierarchy the program reads but never moves.
+    | "scene:node-hierarchy"
     // `src/scene/overlay-scene.ts`: scenes that composite over a base scene.
     | "scene:overlay"
     // `src/math/normalize-vec3.ts`, which a scene calls directly and the
@@ -3916,6 +3215,12 @@ export type Feature =
      * never writes or reads a document links nothing for it.
      */
     | "data:json"
+    /**
+     * An IR program's `JSON.stringify` of a value whose type declares
+     * `toJSON` (or does not say): the IR runtime serializes an object as
+     * what its `toJSON` returns (BBLITE_JSON_TO_JSON).
+     */
+    | "data:json-to-json"
     | "data:locale"
     /** BigInt values and BigInt64/BigUint64 arrays: brings js_bigint.hpp. */
     | "data:bigint"
@@ -3943,24 +3248,15 @@ export interface ResolvedCompileOptions extends DeploymentOptions {
     readAssetBytes?: CompileOptions["readAssetBytes"];
     /** An authored page replaces the default host, including its implicit canvas. */
     hostPage?: HostPage;
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     workers?: WorkerCompilation;
-    /** Reached query mutation requires native identities throughout this realm. */
-    runtimeSearchParams?: boolean;
     /** Reached navigation makes location.search observable across reloads. */
     runtimeLocationSearch?: boolean;
     /** A reached constructed promise can end a synchronous activation at its await. */
     pendingActivations?: boolean;
-    /** The shader material creations a previous attempt reached, for run-time variant splits. */
-    shaderCreations?: ShaderCreationLedger;
     fileName: string;
-    /** The page's inline module script in the program, and the import of the entry it ends with. */
-    pageLoader?: PageLoaderProgram;
-    pageStartup?: readonly ts.SourceFile[];
     title: string;
     width: number;
     height: number;
     search: string;
     initialSearch?: string;
-    sourceProfile?: readonly string[];
 }

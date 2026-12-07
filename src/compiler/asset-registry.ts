@@ -1,32 +1,36 @@
-import { assetRootMutationStates } from "./types.js";
-import {
-    emissionArray,
-    EmissionMap,
-    journaled,
-    writable,
-} from "./emission-transaction.js";
+import { writable } from "./writable.js";
 import ts from "typescript";
 import {
+    documentAssetSource,
     registerAsset,
     registerContentAsset,
+    registerUiImageAsset,
     resolveBundledAsset,
-    type AssetRegistryContext,
+    type AssetRecordContext,
 } from "./assets.js";
+import { readablePackagedAsset } from "./static-fetch.js";
 import { readAssetBytesSync } from "./asset-bytes-sync.js";
 import { isKtx2 } from "../compressed-texture-package.js";
 import { contentKey } from "../content-key.js";
 import { isZip, packagedFiles, ZIP_MINIMUM_BYTES } from "../zip-archive.js";
-import { localAssetPath, readFilePrefix } from "../asset-source.js";
+import {
+    localAssetPath,
+    readFilePrefix,
+    urlFilePath,
+} from "../asset-source.js";
 import { statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
-import type { CompileAsset, Feature, Value } from "./types.js";
+import type { CompileAsset, Feature } from "./types.js";
 import type { LoweringServices } from "./lowering-services.js";
 
-/** What the asset registry reads of the compiler. */
-interface AssetRegistryOwnerContext
+/**
+ * What the asset registry reads of its compilation, the IR pipeline's
+ * engine reach.
+ */
+export interface AssetRegistryOwnerContext
     extends
-        AssetRegistryContext,
+        AssetRecordContext,
         Pick<
             LoweringServices,
             | "hasFeature"
@@ -34,12 +38,7 @@ interface AssetRegistryOwnerContext
             | "reachFeature"
             | "sceneManifest"
         > {
-    definiteCollectionMutation(): boolean;
     readonly features: ReadonlySet<Feature>;
-    /** How many frame callbacks enclose the current emission. */
-    readonly frameCallbackDepth: number;
-    /** How many runtime control-flow constructs enclose it. */
-    readonly runtimeControlFlowDepth: number;
 }
 
 /**
@@ -55,7 +54,7 @@ interface ContentImage {
 }
 
 /**
- * @unjournaled The KTX2 images each packaged source holds, with the local
+ * The KTX2 images each packaged source holds, with the local
  * file's modification time and size they were read at: pure functions of
  * those bytes, kept across compiles.
  */
@@ -106,20 +105,16 @@ function contentImages(
 export class AssetRegistry {
     constructor(private readonly context: AssetRegistryOwnerContext) {}
 
-    public readonly assetDecoders = new EmissionMap<
-        "configuration",
-        AssetDecoderConfiguration
-    >();
-    public readonly decoderBootstrapDepths: number[] = emissionArray([]);
+    /** The decoder configuration the program set (`setAssetDecoderConfiguration`). */
+    private assetDecoders: AssetDecoderConfiguration | undefined;
     /** The source-keyed record for the most recent `loadGltf` call. */
-    @journaled private accessor lastGltfContainerAsset:
-        CompileAsset | undefined;
+    private lastGltfContainerAsset: CompileAsset | undefined;
 
     public setAssetDecoderConfiguration(
         configuration: AssetDecoderConfiguration,
         node: ts.Node,
     ): void {
-        const current = this.assetDecoders.get("configuration");
+        const current = this.assetDecoders;
         if (
             Object.entries(configuration).every(
                 ([key, value]) =>
@@ -130,9 +125,7 @@ export class AssetRegistry {
         )
             return;
         if (
-            (this.context.isInRuntimeControlFlow() &&
-                this.decoderBootstrapDepths.at(-1) !==
-                    this.context.runtimeControlFlowDepth) ||
+            this.context.isInRuntimeControlFlow() ||
             [...this.context.assets.values()].some(
                 (asset) =>
                     asset.kind === "gltf" ||
@@ -144,10 +137,7 @@ export class AssetRegistry {
                 node,
                 "Asset decoder configuration requires definite setup before compressed asset loads.",
             );
-        this.assetDecoders.set("configuration", {
-            ...current,
-            ...configuration,
-        });
+        this.assetDecoders = { ...current, ...configuration };
     }
 
     public registerAsset(
@@ -156,14 +146,33 @@ export class AssetRegistry {
         faceSize?: number,
     ): CompileAsset {
         const asset = registerAsset(this.context, source, kind, faceSize);
-        const decoders = this.assetDecoders.get("configuration");
+        const decoders = this.assetDecoders;
         if ((kind === "gltf" || kind === "ktx2") && decoders)
             writable(asset).assetDecoders = decoders;
         return asset;
     }
 
+    /**
+     * A generation-known img source packages its file; a source no file
+     * holds packages nothing and fails to load, as the browser's does.
+     */
+    public registerImageSource(source: string): void {
+        if (
+            source &&
+            readablePackagedAsset(
+                this.context,
+                resolveBundledAsset(
+                    documentAssetSource(this.context, urlFilePath(source)),
+                    this.context.options.fileName,
+                    this.context.options,
+                ),
+            )
+        )
+            registerUiImageAsset(this.context, source, source);
+    }
+
     /** A loader selects a packaged image by the bytes behind an object URL. */
-    @journaled private accessor contentImages = false;
+    private contentImages = false;
 
     /**
      * `loadKtx2Texture2D` of an object URL: the bytes the program holds
@@ -181,7 +190,7 @@ export class AssetRegistry {
      */
     public registerContentImages(): void {
         if (!this.contentImages) return;
-        const decoders = this.assetDecoders.get("configuration");
+        const decoders = this.assetDecoders;
         for (const asset of [...this.context.assets.values()]) {
             if (asset.kind !== "binary") continue;
             for (const image of contentImages(
@@ -199,44 +208,7 @@ export class AssetRegistry {
         }
     }
 
-    /**
-     * Records that `setParent` transferred this imported root's hierarchy.
-     * The token follows aliases of this handle, rather than the source-keyed
-     * asset record shared by repeated loads.
-     */
-    public markAssetRootReparented(root: Value, node: ts.Node): void {
-        if (!root.assetRootState) {
-            this.context.fail(
-                node,
-                "An imported root is missing its compile-time handle identity.",
-            );
-        }
-        for (const state of assetRootMutationStates(root))
-            writable(state).reparented = true;
-    }
-
-    /**
-     * The current root setters address the asset's outer transform. After
-     * `setParent`, the hierarchy follows the new TransformNode instead, so a
-     * later write through the old root handle would mutate stale state.
-     */
-    public assertAssetRootWritable(root: Value, node: ts.Node): void {
-        if (assetRootMutationStates(root).some((state) => state.reparented)) {
-            this.context.fail(
-                node,
-                "Writing an imported root after setParent is not lowered; " +
-                    "the hierarchy now follows its new TransformNode parent.",
-            );
-        }
-    }
-
     public enableGltfCameras(node: ts.Node): void {
-        if (!this.context.definiteCollectionMutation()) {
-            this.context.fail(
-                node,
-                "glTF camera activation requires a definite setup call; runtime activation order is not represented by packaged assets.",
-            );
-        }
         this.context.reachFeature("loader:gltf-cameras", node);
         this.context.reachFeature("camera:free", node);
     }
@@ -268,10 +240,9 @@ export class AssetRegistry {
             writable(asset).gltfCameras = true;
         this.lastGltfContainerAsset = asset;
         // A load in runtime control flow can run any number of times.
-        return this.context.runtimeControlFlowDepth === 0 &&
-            this.context.definiteCollectionMutation()
-            ? asset.containerCount! - 1
-            : undefined;
+        return this.context.isInRuntimeControlFlow()
+            ? undefined
+            : asset.containerCount! - 1;
     }
 
     /**
@@ -290,14 +261,6 @@ export class AssetRegistry {
         variantName: string,
         node: ts.Node,
     ): void {
-        if (this.context.frameCallbackDepth > 0) {
-            this.context.fail(
-                node,
-                "selectVariant is folded to one selection for the whole run, " +
-                    "so it cannot be called from a frame callback; that " +
-                    "would need the pin's run-time variant table.",
-            );
-        }
         if (
             asset.selectedVariant !== undefined &&
             asset.selectedVariant !== variantName

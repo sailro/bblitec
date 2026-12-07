@@ -9,6 +9,14 @@
 #include <bblite/js_case.hpp>
 #include <bblite/dom_event_state.hpp>
 
+// A function kept out of line (a cold path, or one its inlined callers only
+// call): MSVC's spelling, else the GNU attribute clang and GCC read.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE __declspec(noinline)
+#else
+#define BBLITE_NOINLINE [[gnu::noinline]]
+#endif
+
 // Plain-data JavaScript runtime support for compiled scene logic: dynamic
 // arrays, nullable objects, readonly views, all-number tuples, JavaScript
 // Math semantics, and the deterministic seeded Math.random replacement.
@@ -150,6 +158,14 @@ template <typename Values> void typed_array_write(Values& values, double index, 
         return;
     values.store(static_cast<std::size_t>(index),
                  numeric_store_value<typename Values::value_type>(value));
+}
+
+[[nodiscard]] inline std::size_t accepted_index(double index);
+
+/** The same for a numeric typed array: its integer index test, no trunc call. */
+template <typename T> void typed_array_write(TypedArray<T>& values, double index, double value) {
+    if (array_has_index(values, index))
+        values.store(accepted_index(index), numeric_store_value<T>(value));
 }
 
 /** Runs a JavaScript finally block on every exit from its native scope. */
@@ -344,13 +360,14 @@ public:
         view_ = std::make_shared<BufferView>(buffer, offset, count.value_or(available / sizeof(T)));
     }
 
+    // Owned elements are reached inline; a buffer view's out-of-line paths
+    // keep every element access small enough to inline.
+
     /** A view of a detached buffer is out of bounds and reads empty. */
     [[nodiscard]] std::size_t size() const {
-        if (!view_)
+        if (!view_) [[likely]]
             return values_->size();
-        return view_->offset + view_->length * sizeof(T) > view_->buffer.byte_length()
-                   ? 0
-                   : view_->length;
+        return view_size();
     }
     [[nodiscard]] bool empty() const { return size() == 0; }
     [[nodiscard]] ArrayBuffer buffer() const {
@@ -372,22 +389,16 @@ public:
     }
 
     [[nodiscard]] T load(std::size_t index) const {
-        if (!view_)
+        if (!view_) [[likely]]
             return (*values_)[index];
-        if (index >= size())
-            throw std::runtime_error("TypedArray view read exceeds its length.");
-        T result;
-        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
-        return result;
+        return view_load(index);
     }
     void store(std::size_t index, T value) {
-        if (!view_) {
+        if (!view_) [[likely]] {
             (*values_)[index] = value;
             return;
         }
-        if (index >= size())
-            throw std::runtime_error("TypedArray view write exceeds its length.");
-        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
+        view_store(index, value);
     }
     [[nodiscard]] TypedArraySlot<TypedArray> slot(std::size_t index);
 
@@ -443,6 +454,23 @@ private:
                 "Numeric TypedArray buffer views do not support this contiguous native access or method.");
         }
         return *values_;
+    }
+    [[nodiscard]] BBLITE_NOINLINE std::size_t view_size() const {
+        return view_->offset + view_->length * sizeof(T) > view_->buffer.byte_length()
+                   ? 0
+                   : view_->length;
+    }
+    [[nodiscard]] BBLITE_NOINLINE T view_load(std::size_t index) const {
+        if (index >= size())
+            throw std::runtime_error("TypedArray view read exceeds its length.");
+        T result;
+        std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
+        return result;
+    }
+    BBLITE_NOINLINE void view_store(std::size_t index, T value) {
+        if (index >= size())
+            throw std::runtime_error("TypedArray view write exceeds its length.");
+        std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
     }
     std::shared_ptr<std::vector<T>> values_;
     std::shared_ptr<BufferView> view_;
@@ -1436,6 +1464,14 @@ template <typename T, typename Iterable, typename Transform>
 
 template <typename T, typename Iterable>
 inline void array_append(Array<T>& target, const Iterable& values) {
+    // A spread of itself appends the elements it held before.
+    if constexpr (std::is_same_v<Iterable, Array<T>>) {
+        if (target.identity() == values.identity()) {
+            const std::vector<T> copied(values.begin(), values.end());
+            target.insert(target.end(), copied.begin(), copied.end());
+            return;
+        }
+    }
     if constexpr (std::is_same_v<decltype(values.begin()), decltype(values.end())>) {
         target.insert(target.end(), values.begin(), values.end());
     } else {
@@ -3495,6 +3531,9 @@ private:
 };
 
 template <typename T> struct GeneratorPromise {
+    // Not an aggregate: a coroutine's promise is then default-constructed,
+    // never initialized from the coroutine's parameters.
+    GeneratorPromise() = default;
     Nullable<T> value;
     std::exception_ptr error;
     bool closing = false;
@@ -4191,6 +4230,42 @@ private:
     }
     result += exponent < 0 ? "e-" : "e+";
     result += std::to_string(exponent < 0 ? -exponent : exponent);
+    return result;
+}
+
+// Runtime Number.prototype.toPrecision with a precision: the `precision`
+// significant digits toExponential rounds, spelled in fixed notation where
+// their exponent e is -6 <= e < precision, in exponential notation otherwise.
+[[nodiscard]] inline std::string number_to_precision(double value, double precision) {
+    if (!std::isfinite(value))
+        return number_to_string(value);
+    const double integer = std::isnan(precision) ? 0.0 : std::trunc(precision);
+    if (integer < 1 || integer > 100)
+        throw std::range_error("Number.toPrecision precision must be between 1 and 100");
+    const int digits = static_cast<int>(integer);
+    const std::string exponential = number_to_exponential(value, digits - 1);
+    const auto marker = exponential.find('e');
+    const int exponent = std::stoi(exponential.substr(marker + 1));
+    if (exponent < -6 || exponent >= digits)
+        return exponential;
+    const bool negative = exponential.front() == '-';
+    std::string significand;
+    for (std::size_t index = negative ? 1 : 0; index < marker; ++index)
+        if (exponential[index] != '.')
+            significand += exponential[index];
+    std::string result = negative ? "-" : "";
+    if (exponent >= 0) {
+        const auto whole = static_cast<std::size_t>(exponent) + 1;
+        result.append(significand, 0, whole);
+        if (whole < significand.size()) {
+            result += '.';
+            result.append(significand, whole);
+        }
+    } else {
+        result += "0.";
+        result.append(static_cast<std::size_t>(-exponent - 1), '0');
+        result += significand;
+    }
     return result;
 }
 
@@ -5786,8 +5861,9 @@ template <typename T, std::size_t N>
                                           : missing_array_value_readonly<T>();
 }
 
-[[noreturn]] inline void throw_index_error(const char* site, const char* operation, double index,
-                                           std::size_t size) {
+// Cold: kept out of the reads and stores that call it, so they inline.
+[[noreturn]] BBLITE_NOINLINE inline void throw_index_error(const char* site, const char* operation,
+                                                           double index, std::size_t size) {
     throw std::runtime_error(std::string(site) + ": array " + operation + " index " +
                              number_to_string(index) + " is out of bounds for length " +
                              number_to_string(static_cast<double>(size)) + ".");
@@ -6605,8 +6681,8 @@ template <bool Maximum, std::floating_point Number>
  * comparator. The result is one of the operands, that infinity or NaN, so it
  * is exact at the width it is computed in.
  */
-template <bool Maximum, typename Number, typename Range>
-[[nodiscard]] inline Number math_extreme_in(const Range& values) {
+template <bool Maximum, typename Number, typename Range, typename Projection>
+[[nodiscard]] inline Number math_extreme_in(const Range& values, Projection number_of) {
     auto value = std::begin(values);
     const auto end = std::end(values);
     if (value == end) {
@@ -6615,11 +6691,18 @@ template <bool Maximum, typename Number, typename Range>
     }
     // Seeded with the first operand rather than the empty list's infinity,
     // which would cost every call one more step.
-    Number result = static_cast<Number>(*value);
+    Number result = number_of(*value);
     while (++value != end) {
-        result = math_extreme_step<Maximum>(result, static_cast<Number>(*value));
+        result = math_extreme_step<Maximum>(result, number_of(*value));
     }
     return result;
+}
+
+/** Over operands that are numbers already, each at the width `Number`. */
+template <bool Maximum, typename Number, typename Range>
+[[nodiscard]] inline Number math_extreme_in(const Range& values) {
+    return math_extreme_in<Maximum, Number>(
+        values, [](const auto& value) { return static_cast<Number>(value); });
 }
 
 /** Over a range of JavaScript numbers: a rest array or a spread source. */

@@ -11,11 +11,8 @@ import type { LoweringServices } from "../lowering-services.js";
 
 export interface IntrinsicCallContext extends Pick<
     LoweringServices,
-    | "expectArgumentCount"
     | "compileValue"
-    | "expectKind"
     | "reachFeature"
     | "sceneManifest"
     | "isRuntimeResourceConstruction"
-    | "objectProperties"
 > {}

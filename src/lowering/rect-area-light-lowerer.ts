@@ -62,7 +62,7 @@ export function rectAreaLightDefaultIntensity(
  * scene snapshot's `validateAreaLightImage` throws for the unprocessed
  * texture.
  */
-export function rectAreaEmissionRefusalMessage(
+function rectAreaEmissionRefusalMessage(
     context: LoweringContext,
     processed: boolean,
 ): string {
@@ -118,9 +118,7 @@ export function rectAreaEmissionRefusalMessage(
  * rejects a node graph reading the lights block in a scene holding an
  * area light, rather than shading type 4 as a point light.
  */
-export function rectAreaNodeLightingRefusalMessage(
-    context: LoweringContext,
-): string {
+function rectAreaNodeLightingRefusalMessage(context: LoweringContext): string {
     const { declaration } = context.functionDeclaration(
         enableModule,
         "enableRectAreaLights",

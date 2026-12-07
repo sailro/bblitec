@@ -1,7 +1,6 @@
 // DOM-compatible application events shared by every SDL-backed frame loop.
 #pragma once
 
-#include <bblite/features/device_recovery.hpp>
 #include <bblite/features/has_browser_file.hpp>
 #include <bblite/features/has_gamepad.hpp>
 #include <bblite/features/workers.hpp>
@@ -17,6 +16,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -361,8 +361,10 @@ inline SDL_Scancode keyboard_scancode(std::string_view code);
  * `WindowClose` queues the host close request.
  * The engine owns the tape position and held buttons so a scene replacement
  * resumes the same recording instead of replaying it from the beginning.
- * Recovery builds also accept `Dataset@key=value`, `GlobalCall@name`, and
- * `DeviceLoss` for the source's dataset handshake, retained hooks, and loss API.
+ * A Window realm's document also answers `Dataset@key=value` (its primary
+ * canvas's data attribute), `GlobalCall@name` (a function the program
+ * hung on the Window, `define_window_hook`) and, in recovery builds,
+ * `DeviceLoss` (its primary canvas's engine's forced loss).
  */
 class PlatformInputReplay {
 public:
@@ -382,6 +384,25 @@ public:
             codes_.clear();
     }
 
+    /**
+     * The Window realm's own entries (`is_document_entry`): its document
+     * answers them, on its own thread.
+     */
+    void forward_document_entries(std::function<void(const std::string&)> forward) {
+        document_entries_ = std::move(forward);
+    }
+
+    /** The Window realm's own entries' prefixes and names (`answer_replay_entry`). */
+    static constexpr std::string_view dataset_prefix = "Dataset@";
+    static constexpr std::string_view global_call_prefix = "GlobalCall@";
+    static constexpr std::string_view device_loss_entry = "DeviceLoss";
+
+    /** `Dataset@key=value`, `GlobalCall@name` and `DeviceLoss`. */
+    static bool is_document_entry(std::string_view code) {
+        return code.starts_with(dataset_prefix) || code.starts_with(global_call_prefix) ||
+               code == device_loss_entry;
+    }
+
     void dispatch(long frame, SDL_Window* window, Engine& engine) {
 #if BBLITE_WORKERS
         if (OffscreenRun::current())
@@ -397,26 +418,13 @@ public:
         const std::string& code = codes_[index];
         if (code.empty() || code == "-" || code.starts_with("UiIdle@"))
             return;
-        if (code.starts_with("Dataset@")) {
-            const auto equal = code.find('=', 8);
-            if (equal == std::string::npos || equal == 8)
-                throw std::runtime_error("Dataset replay requires a key and value.");
-            set_canvas_dataset(engine, code.substr(8, equal - 8), code.substr(equal + 1));
+        if (is_document_entry(code)) {
+            if (!document_entries_)
+                throw std::runtime_error("The input replay entry " + code +
+                                         " needs a Window realm's document.");
+            document_entries_(code);
             return;
         }
-#if BBLITE_DEVICE_RECOVERY
-        if (code.starts_with("GlobalCall@")) {
-            if (!engine.device_recovery)
-                throw std::runtime_error("Global replay callback is not registered.");
-            const auto callback = engine.device_recovery->globals.at(code.substr(11));
-            callback();
-            return;
-        }
-        if (code == "DeviceLoss") {
-            force_device_loss(engine);
-            return;
-        }
-#endif
         if (code == "UiWheelUp" || code == "UiWheelDown") {
             const auto [x, y] = canvas_center(engine);
             SDL_Event wheel{};
@@ -613,6 +621,7 @@ private:
     std::vector<std::string> codes_;
     std::string replay_text_;
     long last_frame_ = -1;
+    std::function<void(const std::string&)> document_entries_;
 };
 
 inline bool is_replayed_ui_event(const SDL_Event& event) {
@@ -1269,12 +1278,17 @@ inline void trace_pointer_motion(const Engine& engine, const SDL_MouseMotionEven
     }
 }
 
+/** A change of the window's size or pixel density, after which its page lays out again. */
+inline bool is_window_resize_event(const SDL_Event& event) {
+    return event.type == SDL_EVENT_WINDOW_RESIZED ||
+           event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
+           event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+}
+
 /** The engine callbacks of a window or pointer event; the frame loops dispatch keys themselves
  * (`poll_platform_events`). */
 inline void handle_platform_event(const SDL_Event& event, Engine& engine, bool include_dom = true) {
-    if (event.type == SDL_EVENT_WINDOW_RESIZED ||
-        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED) {
+    if (is_window_resize_event(event)) {
         if (sync_engine_canvas_size(SDL_GetWindowFromID(event.window.windowID), engine)) {
             engine.window_resize_callbacks.dispatch();
         }
@@ -1390,9 +1404,7 @@ inline std::shared_ptr<DomEventBatch> prepare_dom_platform_input(Engine& engine,
         static_cast<void>(dom_input(engine));
     if (!engine.dom_input)
         return {};
-    const bool resize = event.type == SDL_EVENT_WINDOW_RESIZED ||
-                        event.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED ||
-                        event.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED;
+    const bool resize = is_window_resize_event(event);
     const auto previous_width = engine.options.width, previous_height = engine.options.height;
     if (resize)
         handle_platform_event(event, engine, false);

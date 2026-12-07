@@ -25,8 +25,15 @@ import type { Value } from "./types.js";
 
 interface CanvasReadbackContext extends Pick<
     LoweringServices,
-    "checker" | "options" | "userFunctions" | "canvasReadbackFunctions" | "fail"
-> {}
+    "checker" | "options" | "canvasReadbackFunctions" | "fail"
+> {
+    /** The one call a producer's bake runs, and its arguments. */
+    readonly userFunctions: {
+        invocationFor(
+            declaration: ts.FunctionDeclaration,
+        ): { call: ts.CallExpression; arguments: readonly Value[] } | undefined;
+    };
+}
 
 interface ReadbackImage {
     source: string;

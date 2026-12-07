@@ -1,0 +1,120 @@
+import { sharedPinnedContext } from "../lowering/context.js";
+import {
+    nativeDepthCompare,
+    pinnedReverseDepthCompare,
+} from "../lowering/pinned-depth-state.js";
+import { nativeTextureFormats } from "../native-texture-format.js";
+import type { OptionTable, TableOption } from "./table-options.js";
+import type { Feature } from "./types.js";
+
+/**
+ * A render target's descriptor (`RenderTargetOptions`): the options a call may name, their pinned tables, and the
+ * native initializer from their spellings.
+ */
+
+/**
+ * What a producer of a render target's texture reaches (`createRenderTargetTexture`,
+ * a transmission grab's texture): its texture may enter a Texture2D's
+ * storage as the facade a Standard diffuse slot samples through its
+ * render-texture setter (`BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE`).
+ */
+export const RENDER_TARGET_FACADE_FEATURE: Feature =
+    "material:standard-diffuse-render-texture";
+
+/** The options a render target's descriptor may name. */
+export const RENDER_TARGET_OPTION_NAMES: readonly string[] = [
+    "lbl",
+    "format",
+    "dFormat",
+    "samples",
+    "size",
+    "depthCompare",
+    "depthClearValue",
+];
+
+export const RENDER_TARGET_OPTIONS_REFUSAL =
+    "Reached render targets support lbl, format, dFormat, samples, size, and the pinned default depthCompare/depthClearValue.";
+
+const spelled = (
+    entries: Iterable<readonly [string, string]>,
+    prefix: string,
+): OptionTable =>
+    Object.fromEntries(
+        [...entries].map(([pin, native]) => [pin, prefix + native]),
+    );
+
+export const renderTargetColorFormat: TableOption = {
+    table: spelled(nativeTextureFormats, "bbl::TextureFormatClass::"),
+    refusal: (format) => `Unsupported render target color format '${format}'.`,
+    name: "render target color format",
+    label: "color_format",
+};
+
+export const renderTargetDepthFormat: TableOption = {
+    table: spelled(
+        [
+            ["depth16unorm", "depth16_unorm"],
+            ["depth24plus", "depth24_plus"],
+            ["depth24plus-stencil8", "depth24_plus_stencil8"],
+            ["depth32float", "depth32_float"],
+        ],
+        "bbl::DepthTextureFormat::",
+    ),
+    refusal: (format) => `Unsupported render target depth format '${format}'.`,
+    name: "render target depth format",
+    label: "depth_format",
+};
+
+/** A render target accepts the pin's own default comparison only. */
+export function renderTargetDepthCompare(): TableOption {
+    return {
+        table: {
+            [pinnedReverseDepthCompare(sharedPinnedContext())]:
+                `bbl::DepthCompare::${nativeDepthCompare(pinnedReverseDepthCompare(sharedPinnedContext()))}`,
+        },
+        refusal: "Render targets require the pinned default depthCompare.",
+        name: "render target depth compare",
+        label: "depth_compare",
+    };
+}
+
+/** A descriptor's parts, each spelled: what `renderTargetOptionsCpp` assembles. */
+export interface RenderTargetOptionSpellings {
+    readonly samples: string;
+    readonly hasColor: boolean;
+    readonly hasDepth: boolean;
+    readonly width: string;
+    readonly height: string;
+    readonly depthCompare?: string | undefined;
+    readonly colorFormat?: string | undefined;
+    readonly depthFormat?: string | undefined;
+    /** Statements on `options` sizing it after its surface. */
+    readonly sizing?: string | undefined;
+}
+
+/** A render-target texture's depth sampling (`withSampledDepthTexture`). */
+export const RENDER_TARGET_DEPTH_SAMPLING = {
+    provider:
+        "Render-target depth sampling requires withSampledDepthTexture or an absent provider.",
+    singleSample:
+        "withSampledDepthTexture requires a single-sample depth attachment.",
+    colorless:
+        "A colorless render-target texture requires withSampledDepthTexture.",
+    /** The options `cpp` spells, their depth attachment sampled. */
+    cpp: (cpp: string): string =>
+        `[&]() { auto options = ${cpp}; options.sampled_depth = true; return options; }()`,
+} as const;
+
+/** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
+export function renderTargetOptionsCpp(
+    parts: RenderTargetOptionSpellings,
+): string {
+    let cpp = `bbl::RenderTargetOptions{${parts.samples}, ${parts.hasColor ? "true" : "false"}, ${parts.hasDepth ? "true" : "false"}, false, ${parts.width}, ${parts.height}}`;
+    if (parts.depthCompare)
+        cpp = `[&]() { auto options = ${cpp}; options.depth_compare = ${parts.depthCompare}; return options; }()`;
+    if (parts.colorFormat || parts.depthFormat)
+        cpp = `[&]() { auto options = ${cpp}; ${parts.colorFormat ? `options.format = ${parts.colorFormat}; options.has_format = true;` : ""} ${parts.depthFormat ? `options.depth_format = ${parts.depthFormat};` : ""} return options; }()`;
+    if (parts.sizing)
+        cpp = `[&]() { auto options = ${cpp}; ${parts.sizing} return options; }()`;
+    return cpp;
+}

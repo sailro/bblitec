@@ -37,23 +37,3 @@ interface GenerationValuePayloads {
 }
 
 export type ValuePayloads = GenerationValuePayloads & ValueMetadataPayloads;
-
-export const generationPayloadFields = {
-    void: ["abruptCompletion", "coroutineResult"],
-    promise: ["promiseResult", "promiseType"],
-    "text-font": ["textFont"],
-    "csg-solid": ["csgSolid"],
-    "csg2-solid": ["csg2Solid"],
-    "executed-url": ["executedUrl"],
-    "animation-group-mask": ["animationGroupMask"],
-    "typed-array-constructor": ["typedArrayConstructor"],
-    unreadable: ["unreadableRefusal"],
-} as const satisfies {
-    [
-        K in keyof GenerationValuePayloads
-    ]: readonly (keyof GenerationValuePayloads[K])[];
-};
-
-export type GenerationPayloadKey = {
-    [K in keyof GenerationValuePayloads]: keyof GenerationValuePayloads[K];
-}[keyof GenerationValuePayloads];

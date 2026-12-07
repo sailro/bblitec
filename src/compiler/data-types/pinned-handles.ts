@@ -7,6 +7,7 @@ import ts from "typescript";
 import { isPinnedSource } from "../../pinned-program.js";
 import { declaredIn } from "../symbols.js";
 import type { HandleKind } from "./model.js";
+import { pinnedResourceKind, type ResourceKind } from "./handles.js";
 
 /** The pinned type name each handle kind is declared as. */
 const pinnedHandleTypes: Record<string, HandleKind> = {
@@ -44,6 +45,8 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     PickingInfo: "picking-info",
     Mesh: "mesh",
     EffectWrapper: "effect-wrapper",
+    // `createUniformEffectWrapper`'s: the same native wrapper, one uniform binding.
+    UniformEffectWrapper: "effect-wrapper",
     AnimationGroup: "animation-group",
     VatBakeResult: "vat-bake",
     // A container's declared KHR_interactivity graphs and the runtimes
@@ -54,6 +57,7 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     BillboardSpriteSystem: "billboard-system",
     Camera: "camera",
     BankedFreeCamera: "camera",
+    OrthographicBounds: "camera-ortho",
     UtilityLayer: "utility-layer",
     PointerDrag: "pointer-drag",
     SceneContext: "scene",
@@ -101,6 +105,8 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
     ShaderMaterial: "material",
     Sprite2DLayer: "sprite-layer",
     SpriteAtlas: "sprite-atlas",
+    BillboardCustomShader: "billboard-custom-shader",
+    Sprite2DCustomShader: "sprite-custom-shader",
     // A cloud is a SceneNode upstream like a Mesh is, and a container's
     // `_gaussianSplats` is the one place its type is read through the data
     // model rather than produced by an intrinsic.
@@ -121,25 +127,6 @@ const pinnedHandleTypes: Record<string, HandleKind> = {
  */
 export function pinnedHandleKind(type: ts.Type): HandleKind | undefined {
     return pinnedHandle(type, false);
-}
-
-/** Whether `type` is one of the pin's engine object types (`pinnedHandleKind`). */
-export function isPinnedHandleType(type: ts.Type): boolean {
-    return pinnedHandleKind(type) !== undefined;
-}
-
-/**
- * The kinds of the engine objects the pinned package declares. The package
- * makes each as an object literal (or `Object.create` of one) and declares
- * no class of its own (`test/pinned-engine-objects.test.ts`).
- */
-const pinnedEngineObjectKinds: ReadonlySet<string> = new Set(
-    Object.values(pinnedHandleTypes),
-);
-
-/** Whether a value of `kind` is an engine object the pinned package makes. */
-export function isPinnedEngineObjectKind(kind: string): boolean {
-    return pinnedEngineObjectKinds.has(kind);
 }
 
 /** Effect analysis also reads the exact implementation files registered by the pin. */
@@ -166,11 +153,16 @@ function pinnedHandle(
         : undefined;
 }
 
-/** The pinned type names whose values are `kind` handles. */
-export function pinnedHandleTypeNames(kind: HandleKind): readonly string[] {
-    return Object.entries(pinnedHandleTypes).flatMap(([name, handle]) =>
-        handle === kind ? [name] : [],
-    );
+/**
+ * The resource value kind of a pinned type (`pinnedResourceKind`), gated on
+ * the pinned typings as `pinnedHandleKind` is.
+ */
+export function pinnedResourceValueKind(
+    type: ts.Type,
+): ResourceKind | undefined {
+    const symbol = type.aliasSymbol ?? type.symbol;
+    const kind = symbol ? pinnedResourceKind(symbol.name) : undefined;
+    return kind && declaredIn(symbol, "babylon") ? kind : undefined;
 }
 
 /** The handle kind a lowered library's record of this pinned name is held as. */

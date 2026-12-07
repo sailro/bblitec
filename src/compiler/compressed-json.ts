@@ -1,9 +1,6 @@
-import type { LoweringServices } from "./lowering-services.js";
 import {
-    declaredInDefaultLibrary,
     isGlobalUndefined,
     libraryGlobal,
-    resolvedSymbol,
     namedMember,
     type NamedMember,
 } from "./symbols.js";
@@ -16,24 +13,9 @@ import {
 // carry the parsed JSON through the compiler's existing record/tuple values.
 // The match is structural so this is a format capability rather than a scene
 // or export-name special case.
-// Generation-time lowering for source-owned compressed JSON documents.
-//
-// Babylon Lite keeps large NME graphs out of its browser bundles by storing
-// gzip/base64 text in a scene-adjacent module.  The module's decoder uses the
-// browser Compression Streams surface, but its result is immutable input to a
-// generated graph, not runtime scene state.  Recognize that source shape and
-// carry the parsed JSON through the compiler's existing record/tuple values.
-// The match is structural so this is a format capability rather than a scene
-// or export-name special case.
 import { gunzipSync } from "node:zlib";
 import ts from "typescript";
 
-import { doubleLiteral } from "../cpp-literals.js";
-import { jsonToValue, type JsonValuePolicy } from "./json-value.js";
-import type { Value } from "./types.js";
-import { promiseReactionOf } from "./promises.js";
-import { moduleReachesPackage } from "../executed-module-graph.js";
-import { tryModuleJsonDocument } from "./module-json-sync.js";
 import {
     argumentAt,
     identifierText,
@@ -43,21 +25,6 @@ import {
     isSuspensionPoint,
     variableKind,
 } from "./syntax.js";
-
-interface CompressedJsonContext extends Pick<
-    LoweringServices,
-    "checker" | "compileStringLiteral" | "compileValue" | "cppString" | "fail"
-> {}
-
-function functionDeclaration(
-    checker: ts.TypeChecker,
-    identifier: ts.Identifier,
-): ts.FunctionDeclaration | undefined {
-    return resolvedSymbol(checker, identifier)?.declarations?.find(
-        (candidate): candidate is ts.FunctionDeclaration =>
-            ts.isFunctionDeclaration(candidate) && candidate.body !== undefined,
-    );
-}
 
 function identifierIs(
     expression: ts.Expression | undefined,
@@ -260,7 +227,7 @@ function forOfBinding(
 }
 
 /** The browser decoder's exact observable operations, independent of names. */
-function isGzipBase64JsonDecoder(
+export function isGzipBase64JsonDecoder(
     checker: ts.TypeChecker,
     declaration: ts.FunctionDeclaration,
 ): boolean {
@@ -465,7 +432,7 @@ function isInputAliasLoop(
 }
 
 /** The compatibility pass the compressed NME modules apply after decoding. */
-function isInputNameAliasRestorer(
+export function isInputNameAliasRestorer(
     checker: ts.TypeChecker,
     declaration: ts.FunctionDeclaration,
 ): boolean {
@@ -509,29 +476,8 @@ function isInputNameAliasRestorer(
     );
 }
 
-/**
- * This lane's whole policy for the shared converter: graph documents keep
- * full static metadata for the generation-known passes downstream, and
- * their numbers are stored double because they feed pinned double
- * arithmetic. No finite guard — the value arrives from JSON.parse.
- */
-const compressedJsonPolicy: JsonValuePolicy = {
-    numberLiteral: doubleLiteral,
-    nullCpp: "std::nullopt",
-    staticMetadata: true,
-    unsupportedMessage:
-        "Compressed JSON contains a value JSON cannot represent.",
-};
-
-function jsonValue(
-    context: CompressedJsonContext,
-    json: unknown,
-    node: ts.Node,
-): Value {
-    return jsonToValue(context, compressedJsonPolicy, json, node);
-}
-
-function restoreInputNameAliases(json: unknown): unknown {
+/** The input-name alias restorer's effect (`isInputNameAliasRestorer`), on a copy. */
+export function restoreInputNameAliases(json: unknown): unknown {
     const clone = structuredClone(json);
     if (!clone || typeof clone !== "object" || Array.isArray(clone)) {
         return clone;
@@ -556,181 +502,9 @@ function restoreInputNameAliases(json: unknown): unknown {
     return clone;
 }
 
-/** Decode one proven gzip/base64 JSON argument without building Value twice. */
-function decodeCompressedJson(
-    context: CompressedJsonContext,
-    expression: ts.Expression,
-): unknown {
-    const encoded = context.compileStringLiteral(expression);
-    try {
-        return JSON.parse(
-            gunzipSync(Buffer.from(encoded, "base64")).toString("utf8"),
-        );
-    } catch (error) {
-        context.fail(
-            expression,
-            `Unable to decode the static gzip/base64 JSON: ${String(error)}`,
-        );
-    }
-}
-
-/**
- * Run a named JSON->JSON pass on generation-known arguments.
- *
- * Declines unless the declaration lives outside the entry file (so it is a
- * shared module rather than scene-local control flow), takes only
- * generation-known JSON, and is annotated as returning a JSON object. The
- * annotation is the cheapest honest proof that the result is a document:
- * a function returning void or a handle is doing something this route has
- * no business folding.
- */
-function derivedJsonPass(
-    context: CompressedJsonContext,
-    call: ts.CallExpression,
-    declaration: ts.FunctionDeclaration,
-): { value: unknown } | undefined {
-    const returnType = declaration.type;
-    // The library's `Record`, however the file names it.
-    const record =
-        returnType && ts.isTypeReferenceNode(returnType)
-            ? resolvedSymbol(context.checker, returnType.typeName)
-            : undefined;
-    if (record?.name !== "Record" || !declaredInDefaultLibrary(record)) {
-        return undefined;
-    }
-    const modulePath = declaration.getSourceFile().fileName;
-    if (modulePath === call.getSourceFile().fileName) return undefined;
-    const argumentsJson: unknown[] = [];
-    for (const argument of call.arguments) {
-        const value = context.compileValue(argument);
-        if (value.staticJson === undefined) return undefined;
-        argumentsJson.push(value.staticJson);
-    }
-    // A module that reaches a package cannot execute; decline without a child.
-    if (moduleReachesPackage(declaration.getSourceFile())) return undefined;
-    return tryModuleJsonDocument(
-        modulePath,
-        declaration.name?.text ?? "",
-        argumentsJson,
-    );
-}
-
-/** Compile a reached compressed-JSON utility call, or decline another call. */
-export function compileCompressedJsonCall(
-    context: CompressedJsonContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    const declaration = functionDeclaration(context.checker, callee);
-    if (!declaration) return undefined;
-
-    if (isGzipBase64JsonDecoder(context.checker, declaration)) {
-        if (call.arguments.length !== 1) {
-            context.fail(call, "A gzip/base64 JSON decoder takes one string.");
-        }
-        return jsonValue(
-            context,
-            decodeCompressedJson(context, argumentAt(call, 0)),
-            call,
-        );
-    }
-
-    // A scene's own pure JSON pass over values generation already knows.
-    //
-    // The two recognizers below are STRUCTURAL: each proves one known
-    // shape and then re-applies it here, which is what lets a compressed
-    // graph module share a restorer without opening the door to arbitrary
-    // named callbacks. This third route cannot prove a shape it has never
-    // seen, so it proves something else instead -- that every input is
-    // generation-known JSON and the declaration returns a JSON document --
-    // and then runs the scene's OWN function rather than restating it.
-    // Scene 140 derives its caster graph from scene 66's receiver graph by
-    // wiring in an alpha discard, 36 lines of corpus TypeScript that a
-    // port-side copy would silently outlive.
-    //
-    // What keeps it narrow is the argument gate: a call whose inputs are
-    // all static JSON has no runtime behaviour left to preserve, so
-    // folding it is a statement about a document rather than about the
-    // scene's control flow. One whose inputs are not falls straight
-    // through to the ordinary call path.
-    const derived = derivedJsonPass(context, call, declaration);
-    if (derived !== undefined) {
-        return jsonValue(context, derived.value, call);
-    }
-
-    if (isInputNameAliasRestorer(context.checker, declaration)) {
-        if (call.arguments.length !== 1) {
-            context.fail(
-                call,
-                "An input-name alias restorer takes one JSON value.",
-            );
-        }
-        const value = context.compileValue(argumentAt(call, 0));
-        if (value.staticJson === undefined) {
-            context.fail(
-                argumentAt(call, 0),
-                "Input-name aliases can be restored only on generation-known JSON.",
-            );
-        }
-        return jsonValue(
-            context,
-            restoreInputNameAliases(value.staticJson),
-            call,
-        );
-    }
-
-    return undefined;
-}
-
-/**
- * Apply a named, structurally recognized JSON compatibility pass to the
- * immediate result of the static gzip decoder.
- *
- * The ordinary immediate-Promise lowerer deliberately accepts only inline
- * callbacks.  This narrower source-shape boundary proves both named
- * functions before evaluating either one, so arbitrary named callbacks keep
- * that refusal while compressed graph modules can share their pure restorer.
- */
-export function compileCompressedJsonPromiseThen(
-    context: CompressedJsonContext,
-    call: ts.CallExpression,
-): Value | undefined {
-    const then = promiseReactionOf(call.expression, context.checker);
-    const callback = call.arguments[0];
-    if (
-        then?.reaction !== "then" ||
-        call.arguments.length !== 1 ||
-        !callback ||
-        !ts.isIdentifier(callback) ||
-        !ts.isCallExpression(then.expression) ||
-        !ts.isIdentifier(then.expression.expression)
-    ) {
-        return undefined;
-    }
-    const decoder = functionDeclaration(
-        context.checker,
-        then.expression.expression,
-    );
-    const restorer = functionDeclaration(context.checker, callback);
-    if (
-        !decoder ||
-        !restorer ||
-        !isGzipBase64JsonDecoder(context.checker, decoder) ||
-        !isInputNameAliasRestorer(context.checker, restorer)
-    ) {
-        return undefined;
-    }
-    if (then.expression.arguments.length !== 1) {
-        context.fail(
-            then.expression,
-            "A gzip/base64 JSON decoder takes one string.",
-        );
-    }
-    return jsonValue(
-        context,
-        restoreInputNameAliases(
-            decodeCompressedJson(context, argumentAt(then.expression, 0)),
-        ),
-        call,
+/** The gzip/base64 JSON decoder's result (`isGzipBase64JsonDecoder`); throws on bad input. */
+export function decodedGzipBase64Json(encoded: string): unknown {
+    return JSON.parse(
+        gunzipSync(Buffer.from(encoded, "base64")).toString("utf8"),
     );
 }

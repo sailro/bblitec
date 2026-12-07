@@ -17,9 +17,6 @@ namespace bbl::pal {
 double performance_milliseconds() { return 16.0; }
 double monotonic_milliseconds() { return 16.0; }
 void advance_performance_milliseconds(double) {}
-namespace {
-void begin_profiled_frame() {}
-} // namespace
 #include "dispatch.hpp"
 } // namespace bbl::pal
 

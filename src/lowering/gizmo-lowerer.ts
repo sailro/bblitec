@@ -43,6 +43,8 @@
  */
 import ts from "typescript";
 import { LoweredSource, LoweringContext } from "./context.js";
+import { COMPOSITE_GIZMOS, EDIT_GIZMOS } from "../gizmo-shapes.js";
+import { snakeCase } from "../cpp-literals.js";
 import {
     vec3MemberBindings,
     lowerObjectComponents,
@@ -144,45 +146,24 @@ interface EditModule {
     options: readonly string[];
 }
 
-/** The four editing widgets' modules and their factory names. */
-const EDIT_MODULES: readonly EditModule[] = [
-    {
-        modulePath: AXIS_DRAG_MODULE,
-        factory: "createAxisDragGizmo",
-        axis: "dragAxis",
-        attach: "attachAxisDragGizmoToNode",
-        feature: "gizmo:axis-drag",
-        cppFactory: "create_axis_drag_gizmo",
-        options: ["color", "thickness"],
-    },
-    {
-        modulePath: AXIS_SCALE_MODULE,
-        factory: "createAxisScaleGizmo",
-        axis: "dragAxis",
-        attach: "attachAxisScaleGizmoToNode",
-        feature: "gizmo:axis-scale",
-        cppFactory: "create_axis_scale_gizmo",
-        options: ["color", "thickness", "uniformScaling"],
-    },
-    {
-        modulePath: PLANE_DRAG_MODULE,
-        factory: "createPlaneDragGizmo",
-        axis: "dragPlaneNormal",
-        attach: "attachPlaneDragGizmoToNode",
-        feature: "gizmo:plane-drag",
-        cppFactory: "create_plane_drag_gizmo",
-        options: ["color"],
-    },
-    {
-        modulePath: PLANE_ROTATION_MODULE,
-        factory: "createPlaneRotationGizmo",
-        axis: "planeNormal",
-        attach: "attachPlaneRotationGizmoToNode",
-        feature: "gizmo:plane-rotation",
-        cppFactory: "create_plane_rotation_gizmo",
-        options: ["color", "tessellation", "thickness"],
-    },
-];
+/** Each editing widget's pinned module, by its factory. */
+const EDIT_MODULE_PATHS: Readonly<Record<string, string>> = {
+    createAxisDragGizmo: AXIS_DRAG_MODULE,
+    createAxisScaleGizmo: AXIS_SCALE_MODULE,
+    createPlaneDragGizmo: PLANE_DRAG_MODULE,
+    createPlaneRotationGizmo: PLANE_ROTATION_MODULE,
+};
+
+/** The four editing widgets' modules and their factory names (`EDIT_GIZMOS`). */
+const EDIT_MODULES: readonly EditModule[] = EDIT_GIZMOS.map((gizmo) => ({
+    modulePath: EDIT_MODULE_PATHS[gizmo.factory]!,
+    factory: gizmo.factory,
+    axis: gizmo.axis,
+    attach: gizmo.attach,
+    feature: gizmo.feature,
+    cppFactory: gizmo.cppFactory.replace(/^bbl::/, ""),
+    options: gizmo.options.map((option) => option.name),
+}));
 
 /** One composite gizmo's factory and the fan-outs the pin declares beside it. */
 interface CompositeModule {
@@ -201,38 +182,20 @@ interface CompositeModule {
     options: readonly { pinned: string; cpp: string }[];
 }
 
-const COMPOSITE_MODULES: readonly CompositeModule[] = [
-    {
-        factory: "createPositionGizmo",
-        cppFactory: "create_position_gizmo",
-        feature: "gizmo:position",
-        setLocal: "setPositionGizmoLocalCoordinates",
-        attach: "attachPositionGizmoToNode",
-        options: [
-            { pinned: "planarEnabled", cpp: "planar_enabled" },
-            { pinned: "thickness", cpp: "thickness" },
-        ],
-    },
-    {
-        factory: "createRotationGizmo",
-        cppFactory: "create_rotation_gizmo",
-        feature: "gizmo:rotation",
-        setLocal: "setRotationGizmoLocalCoordinates",
-        attach: "attachRotationGizmoToNode",
-        options: [
-            { pinned: "tessellation", cpp: "tessellation" },
-            { pinned: "thickness", cpp: "thickness" },
-        ],
-    },
-    {
-        factory: "createScaleGizmo",
-        cppFactory: "create_scale_gizmo",
-        feature: "gizmo:scale",
-        setLocal: "setScaleGizmoLocalCoordinates",
-        attach: "attachScaleGizmoToNode",
-        options: [{ pinned: "thickness", cpp: "thickness" }],
-    },
-];
+/** The composite gizmos' factories and fan-outs (`COMPOSITE_GIZMOS`). */
+const COMPOSITE_MODULES: readonly CompositeModule[] = COMPOSITE_GIZMOS.map(
+    (gizmo) => ({
+        factory: gizmo.factory,
+        cppFactory: gizmo.cppFactory.replace(/^bbl::/, ""),
+        feature: gizmo.feature,
+        setLocal: gizmo.setLocal,
+        attach: gizmo.attach,
+        options: gizmo.options.map((option) => ({
+            pinned: option.name,
+            cpp: snakeCase(option.name),
+        })),
+    }),
+);
 
 /** One pinned mesh-factory call, as the emitted tree needs to see it. */
 interface PinnedFactoryCall {

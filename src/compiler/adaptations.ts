@@ -3,29 +3,34 @@ import type { LoweringServices } from "./lowering-services.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import { pixelsSourcePrefix } from "../executed-module-assets.js";
 import type { Feature } from "./types.js";
-import type { UiProjection } from "./ui-projection.js";
 
-interface AdaptationContext extends Pick<
+/**
+ * What the adaptations read of their compilation, the IR pipeline's engine
+ * reach.
+ */
+export interface AdaptationContext extends Pick<
     LoweringServices,
     | "hasMainEntry"
     | "erasedBrowserExpressions"
-    | "erasedBrowserInstrumentation"
     | "unwrappedAwaitExpressions"
-    | "jsDataReached"
     | "fileReaderReached"
-    | "options"
     | "jsRandomReached"
     | "browserTextureFunctions"
     | "executedVideoFunctions"
     | "canvasReadbackFunctions"
-    | "assets"
-    | "sceneManifest"
-    | "defaultRenderTaskAdapted"
 > {
-    readonly ui: Pick<
-        UiProjection,
-        "uiDegradedStyleProperties" | "uiScopedSheetSelectors"
+    readonly options: Pick<LoweringServices["options"], "pendingActivations">;
+    readonly assets: Pick<LoweringServices["assets"], "size" | "values">;
+    readonly sceneManifest: Pick<
+        LoweringServices["sceneManifest"],
+        "reachedShaderPrograms" | "geometryOutputTasks"
     >;
+    readonly ui: {
+        readonly styles: {
+            readonly uiDegradedStyleProperties: ReadonlySet<string>;
+            readonly uiScopedSheetSelectors: ReadonlySet<string>;
+        };
+    };
 }
 
 /**
@@ -213,9 +218,7 @@ export function compileAdaptations(
             ],
         });
     }
-    const erasedBrowserCount =
-        context.erasedBrowserExpressions.size +
-        context.erasedBrowserInstrumentation.size;
+    const erasedBrowserCount = context.erasedBrowserExpressions.size;
     if (erasedBrowserCount > 0) {
         adaptations.push({
             id: "browser-setup-erasure",
@@ -418,21 +421,6 @@ export function compileAdaptations(
                 "native loopback HTTP request, response, redirect, body-consumption and rejection checks",
             ],
         });
-    if (context.jsDataReached) {
-        adaptations.push({
-            id: "plain-data-value-model",
-            category: "language",
-            sourceSemantics:
-                "JavaScript objects and arrays are heap references with garbage collection; sparse arrays read undefined.",
-            nativeSemantics:
-                "Plain-data values compile to native structs and identity-preserving containers. Arrays, maps, sets, recursive/stored records, const composite aliases, and composite function parameters retain shared or referenced storage; PAL-owned typed-array data is exposed as a borrowed span. Mutable aliases that cannot be represented safely reject writes. New Array elements zero-initialize, and resizing a container invalidates tracked element references so later use is a compile error rather than a dangling read.",
-            risk: "medium",
-            validation: [
-                "compiler data-model tests",
-                "differential logic parity gates",
-            ],
-        });
-    }
     if (context.jsRandomReached) {
         adaptations.push({
             id: "deterministic-seeded-random",
@@ -877,21 +865,6 @@ export function compileAdaptations(
             ],
         });
     }
-    if (context.defaultRenderTaskAdapted) {
-        adaptations.push({
-            id: "readable-default-render-task",
-            category: "rendering",
-            sourceSemantics:
-                "Babylon Lite creates a default scene render task that resolves directly to the swapchain.",
-            nativeSemantics:
-                "The compiler creates an equivalent readable MSAA target, resolves it to a single-sample target, then presents it so SDL_GPU screenshot capture never reads the swapchain.",
-            risk: "medium",
-            validation: [
-                "default render-task compiler test",
-                "scene 116 exact-source parity",
-            ],
-        });
-    }
     return adaptations;
 }
 
@@ -1069,8 +1042,10 @@ function appendUiAdaptations(
     adaptations: CompileAdaptation[],
 ): void {
     if (features.includes("ui:rml")) {
-        const degraded = [...context.ui.uiDegradedStyleProperties].sort();
-        const scoped = [...context.ui.uiScopedSheetSelectors].sort();
+        const degraded = [
+            ...context.ui.styles.uiDegradedStyleProperties,
+        ].sort();
+        const scoped = [...context.ui.styles.uiScopedSheetSelectors].sort();
         adaptations.push({
             id: "substituted-ui-runtime",
             category: "platform",

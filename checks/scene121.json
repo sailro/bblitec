@@ -23,7 +23,7 @@
     { "kind": "image-mad", "phase": "idle", "vs": "canonical", "max": 0.5, "notes": "idle image stability; byte and scene state stability stay exact" },
     { "kind": "camera-delta", "phase": "orbit", "vs": "canonical", "key": "alpha", "min": 0.1, "notes": "authored camera input turns the camera" },
     { "kind": "image-mad", "phase": "orbit", "vs": "canonical", "min": 0.05, "notes": "the orbit changes the rendered splats" },
-    { "kind": "plugin", "module": "checks/plugins/scene121-splats.mjs", "options": { "assetUrl": "https://cdn.jsdelivr.net/gh/CedricGuillemet/dump@master/Halo_Believe.splat", "translatedRows": 30000, "translationY": -2 } }
+    { "kind": "plugin", "module": "checks/plugins/scene121-splats.mjs", "options": { "sourceUrl": "/splats/Halo_Believe.splat", "assetUrl": "https://cdn.jsdelivr.net/gh/CedricGuillemet/dump@master/Halo_Believe.splat", "translatedRows": 30000, "translationY": -2 } }
   ],
   "observe": {
     "golden": false,

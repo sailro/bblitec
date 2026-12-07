@@ -47,11 +47,6 @@ const toneMappingModules: Readonly<Record<string, string>> = {
 /** The pin's own default, which an unset `toneMapping` resolves to. */
 export const defaultToneMappingName = "StandardToneMapping";
 
-/** Whether an imported name is one of the pin's tone-mapping records. */
-export function isToneMappingExport(importedName: string): boolean {
-    return Object.hasOwn(toneMappingModules, importedName);
-}
-
 /** The names a scene may select, for a refusal that lists them. */
 export function toneMappingExportNames(): readonly string[] {
     return Object.keys(toneMappingModules);

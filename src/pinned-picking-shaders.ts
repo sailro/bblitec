@@ -59,14 +59,13 @@ const detailedPipelineModule = "picking/picking-detailed-pipeline.js";
 
 /**
  * One vertex projection's shader half, as `picking-advanced-shader.ts`
- * declares it. Only the regular arm is read here: the thin arm belongs to
- * a thin-instanced candidate, which the detailed pipeline refuses.
+ * declares it: opaque here, handed from the pin's projection builder to its
+ * shader builders. Its thin arm belongs to a thin-instanced candidate, which
+ * the detailed pipeline refuses.
  */
-interface PickingVertexProjectionShader {
-    regularDeclarations: string;
-    regularInputs: string;
-    regularBody: string;
-}
+type PickingVertexProjectionShader = {
+    readonly __pickingVertexProjectionShader?: never;
+};
 
 /** What the pin's pick shader builders read of a `PickDiscardRule`. */
 interface PickDiscardShaderRule {

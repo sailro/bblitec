@@ -37,7 +37,7 @@ interface AliasReads {
     readonly exports: readonly ts.ExportSpecifier[];
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const aliasReads = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.SourceFile, AliasReads>

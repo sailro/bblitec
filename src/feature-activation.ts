@@ -320,13 +320,6 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/engine/screenshot-readback.ts",
         consumers: CMAKE,
     },
-    "profile:source": {
-        provenance:
-            "native-architecture: the --source-profile diagnostic's function scopes " +
-            "and allocation counters (pal_source_profile.cpp); upstream code runs " +
-            "under the browser's own profiler",
-        consumers: CMAKE,
-    },
     "engine:dispose": {
         provenance: "src/engine/engine-dispose.ts",
         consumers: CMAKE,
@@ -1128,6 +1121,10 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
         provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
         consumers: CMAKE,
     },
+    "scene:node-hierarchy": {
+        provenance: "src/scene/scene-node.ts + src/scene/transform-node.ts",
+        consumers: CMAKE,
+    },
     // Overlay scenes and the registration that keeps each after its base.
     "scene:overlay": {
         provenance: "src/scene/overlay-scene.ts",
@@ -1891,6 +1888,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "owned fetch responses from the closed packaged asset manifest, without network transport",
         consumers: INVENTORY,
     },
+    "platform:web-objects": {
+        provenance:
+            "the web platform objects an IR program holds as dynamic values (DataView, TextDecoder, Blob, streams, Response, object URLs): the IR runtime's HostObject slot",
+        consumers: CMAKE,
+    },
     "platform:compression": {
         provenance:
             "the Compression Streams CompressionStream and DecompressionStream transforms through zlib",
@@ -1967,6 +1969,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "the ECMAScript JSON object -- no pinned module declares it, so the " +
             "bridge is the generic writer/parser plus the codecs generated " +
             "beside the records a scene's own stringify reaches",
+        consumers: CMAKE,
+    },
+    "data:json-to-json": {
+        provenance:
+            "the ECMAScript SerializeJSONProperty's toJSON step, in the IR runtime's JSON.stringify",
         consumers: CMAKE,
     },
     "data:bigint": {

@@ -1,4 +1,3 @@
-import { EmissionMap, EmissionSet } from "./emission-transaction.js";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
@@ -13,9 +12,6 @@ import { featureOrder, projectFeatures } from "./output-projection.js";
 import { libraryGlobal } from "./symbols.js";
 import { commonSourceDirectory, sourceUnitStem } from "./source-units.js";
 import { propertyKey } from "./syntax.js";
-
-/** Replay a reached async API with an application scheduler and owned engines. */
-export class ApplicationRealmRequired extends Error {}
 
 /** Discovery follows resolved browser constructors. Library APIs activate on reach. */
 export function usesWorkers(frontend: CompilerProgram): boolean {
@@ -43,7 +39,7 @@ export function compileWorkerApplication(
     ) => CompileResult,
     fail: (node: ts.Node, message: string) => never,
 ): CompileResult {
-    const modules = new EmissionMap<string, Module>();
+    const modules = new Map<string, Module>();
     const configuration = (
         owner: CompilerProgram,
         namespace?: string,
@@ -164,7 +160,7 @@ export function compileWorkerApplication(
             );
         }
     }
-    const assets = new EmissionMap<string, CompileManifest["assets"][number]>();
+    const assets = new Map<string, CompileManifest["assets"][number]>();
     for (const result of results)
         for (const asset of result.manifest.assets) {
             // Retained UI paths and hashed texture paths can package the same
@@ -184,7 +180,7 @@ export function compileWorkerApplication(
         Object.assign(featureSites, result.manifest.featureSites);
     // One audio library serves every realm: the functions any realm calls.
     const audioLibraryRoots = [
-        ...new EmissionSet(
+        ...new Set(
             results.flatMap(
                 (result) => result.manifest.audioLibraryRoots ?? [],
             ),
@@ -218,9 +214,6 @@ export function compileWorkerApplication(
         features,
         sourceUnits.map(({ path }) => path),
     );
-    const sourceProfileScopes = new EmissionSet(
-        results.flatMap((result) => result.sourceProfileScopes ?? []),
-    );
     // Capture readiness belongs to the Window, even when a worker owns
     // the rendering tables selected for the combined program.
     const { canvasReadyGate, ...renderingManifest } = rendering.manifest;
@@ -229,14 +222,11 @@ export function compileWorkerApplication(
         cpp: results.map((result) => result.cpp).join("\n"),
         cppFiles,
         cmake,
-        assetPayloads: new EmissionMap(
+        assetPayloads: new Map(
             results.flatMap((result) => [...result.assetPayloads]),
         ),
         ...(rendering.nodeParticles
             ? { nodeParticles: rendering.nodeParticles }
-            : {}),
-        ...(sourceProfileScopes.size > 0
-            ? { sourceProfileScopes: [...sourceProfileScopes] }
             : {}),
         manifest: {
             ...renderingManifest,
@@ -244,25 +234,13 @@ export function compileWorkerApplication(
                 ? { canvasReadyGate: true as const }
                 : {}),
             source: application.manifest.source,
-            ...(results.some(
-                (result) => result.manifest.deferredCapabilities?.length,
-            )
-                ? {
-                      deferredCapabilities: results.flatMap(
-                          (result) =>
-                              result.manifest.deferredCapabilities ?? [],
-                      ),
-                  }
-                : {}),
             ...(audioLibraryRoots.length > 0 ? { audioLibraryRoots } : {}),
             assets: [...assets.values()],
             adaptations: results.flatMap(
                 (result) => result.manifest.adaptations,
             ),
             inputs: [
-                ...new EmissionSet(
-                    results.flatMap((result) => result.manifest.inputs),
-                ),
+                ...new Set(results.flatMap((result) => result.manifest.inputs)),
             ].sort(),
             features,
             runtimeSources,
@@ -286,7 +264,6 @@ function renderingProduct(manifest: CompileManifest): string {
         adaptations,
         assetDecoders,
         canvasReadyGate,
-        deferredCapabilities,
         audioLibraryRoots,
         ...products
     } = manifest;
@@ -301,7 +278,6 @@ function renderingProduct(manifest: CompileManifest): string {
     void adaptations;
     void assetDecoders;
     void canvasReadyGate;
-    void deferredCapabilities;
     void audioLibraryRoots;
     return JSON.stringify(products);
 }

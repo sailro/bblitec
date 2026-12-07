@@ -10,23 +10,15 @@
  * spelling needs.
  *
  * `Math.max`/`Math.min` are deliberately absent: they are n-ary and lower a
- * spread over a numeric container as a loop, so `DataLowerer.compileMathCall`
- * owns them as one arm rather than this table pretending they are one call.
- * That arm spells an argument list through `mathExtremeCall`, the spelling
- * pinned bodies lower `Math.max`/`Math.min` through too.
+ * spread over a numeric container as a loop: `mathExtremeCall` spells their
+ * argument list, for programs and pinned bodies alike.
  */
-import { EmissionMap } from "./emission-transaction.js";
 import ts from "typescript";
-import type { LoweringServices } from "./lowering-services.js";
 import {
-    namedMember,
     type LibraryGlobal,
     type MemberReader,
     type NamedMember,
 } from "./symbols.js";
-import type { Value } from "./types.js";
-import type { DataType } from "./data-types.js";
-import { nativeFunctionValue } from "./native-function-values.js";
 import { exponentiationCall } from "../lowering/pinned-operators.js";
 
 interface MathMember {
@@ -93,7 +85,7 @@ function mathExtremeCall(
     return mathExtremeCpp(method, `{${args.join(", ")}}`);
 }
 
-export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new EmissionMap<
+export const MATH_MEMBERS: ReadonlyMap<string, MathMember> = new Map<
     string,
     MathMember
 >([
@@ -273,17 +265,19 @@ interface MathConstant {
 }
 
 /** Every `Math` constant: a numeric reader folds it, and a float sink spells it. */
-export const MATH_CONSTANTS: ReadonlyMap<string, MathConstant> =
-    new EmissionMap<string, MathConstant>([
-        ["PI", { value: Math.PI, floatCpp: "bbl::pi" }],
-        ["E", { value: Math.E }],
-        ["LN2", { value: Math.LN2 }],
-        ["LN10", { value: Math.LN10 }],
-        ["LOG2E", { value: Math.LOG2E }],
-        ["LOG10E", { value: Math.LOG10E }],
-        ["SQRT2", { value: Math.SQRT2, floatCpp: "std::sqrt(2.0f)" }],
-        ["SQRT1_2", { value: Math.SQRT1_2, floatCpp: "std::sqrt(0.5f)" }],
-    ]);
+export const MATH_CONSTANTS: ReadonlyMap<string, MathConstant> = new Map<
+    string,
+    MathConstant
+>([
+    ["PI", { value: Math.PI, floatCpp: "bbl::pi" }],
+    ["E", { value: Math.E }],
+    ["LN2", { value: Math.LN2 }],
+    ["LN10", { value: Math.LN10 }],
+    ["LOG2E", { value: Math.LOG2E }],
+    ["LOG10E", { value: Math.LOG10E }],
+    ["SQRT2", { value: Math.SQRT2, floatCpp: "std::sqrt(2.0f)" }],
+    ["SQRT1_2", { value: Math.SQRT1_2, floatCpp: "std::sqrt(0.5f)" }],
+]);
 
 /** `Math.<constant>` where `Math` is the library's object, or undefined. */
 export function mathConstantAccess(
@@ -312,7 +306,7 @@ export function mathMemberAccess(
 }
 
 /** A call of one such member, with the member's name. */
-export function mathMemberCall(
+function mathMemberCall(
     expression: ts.Expression,
     libraryGlobal: LibraryGlobal,
     member: MemberReader,
@@ -334,45 +328,4 @@ export function spelledMathCall(
 ): ReturnType<typeof mathMemberCall> {
     const math = mathMemberCall(expression, libraryGlobal, member);
     return math && MATH_MEMBERS.has(math.name) ? math : undefined;
-}
-
-/** Math callbacks use the native numeric helpers and owned rest-array convention. */
-export function mathFunctionValue(
-    context: Pick<
-        LoweringServices,
-        | "checker"
-        | "libraryGlobal"
-        | "dataLowerer"
-        | "dataTypes"
-        | "callbackIdentity"
-        | "reachJsData"
-        | "reachJsRandom"
-        | "fail"
-    >,
-    expression: ts.Expression,
-): Value | undefined {
-    const access = mathMemberAccess(
-        expression,
-        (candidate) => context.libraryGlobal(candidate),
-        (node) => namedMember(context.checker, node),
-    );
-    if (!access) return undefined;
-    const member = MATH_MEMBERS.get(access.name);
-    if (!member) return undefined;
-    const type: DataType<"function"> = {
-        kind: "function",
-        parameters: member.variadic
-            ? [{ kind: "vector", element: { kind: "number" } }]
-            : Array.from({ length: member.arity }, () => ({ kind: "number" })),
-        ...(member.variadic ? { restParameter: 0 } : {}),
-        result: { kind: "number" },
-        identity: true,
-    };
-    const parameters = type.parameters.map((_, index) => `argument_${index}`);
-    if (member.reach === "js-random") context.reachJsRandom();
-    const body =
-        member.variadic && member.rangeCpp
-            ? member.rangeCpp("argument_0")
-            : member.cpp(parameters);
-    return nativeFunctionValue(context, access.access, type, `return ${body};`);
 }

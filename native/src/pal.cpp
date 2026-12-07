@@ -2,6 +2,7 @@
 #include <bblite/features/physics_viewer.hpp>
 #include <bblite/features/workers.hpp>
 
+#include <bblite/capture_run.hpp>
 #include <bblite/pal.hpp>
 #include "pal_file_io.hpp"
 #include "pal_input_capabilities.hpp"
@@ -231,6 +232,9 @@ double set_interval(Engine& engine, std::function<void()> callback, double perio
 }
 
 void clear_interval(Engine& engine, double id) {
+    if (!std::isfinite(id) || id < 0.0) {
+        return;
+    }
     const std::uint64_t numeric_id = static_cast<std::uint64_t>(id);
     for (Engine::IntervalCallback& interval : engine.interval_callbacks) {
         if (interval.id == numeric_id) {
@@ -269,8 +273,6 @@ void run_interval_callbacks(Engine& engine) {
 } // namespace bbl
 
 namespace bbl::pal {
-
-std::string environment_variable(const char* name);
 
 // Every scene reaches the engine through here, so this is where the
 // executable reports which sources it was built from. bblitec sets
@@ -347,6 +349,21 @@ std::string parent_path(const std::string& path) {
     return std::filesystem::path(path).parent_path().string();
 }
 
+std::string environment_variable(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || !value)
+        return {};
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+
 std::string executable_directory() {
 #if defined(__ANDROID__)
     const char* base_path = SDL_GetAndroidInternalStoragePath();
@@ -360,22 +377,6 @@ std::string executable_directory() {
         throw std::runtime_error("SDL_GetBasePath failed.");
     }
     return std::filesystem::path(base_path).lexically_normal().string();
-#endif
-}
-
-std::string environment_variable(const char* name) {
-#if defined(_MSC_VER)
-    char* value = nullptr;
-    std::size_t length = 0;
-    if (_dupenv_s(&value, &length, name) != 0 || !value) {
-        return {};
-    }
-    std::string result(value);
-    std::free(value);
-    return result;
-#else
-    const char* value = std::getenv(name);
-    return value ? value : "";
 #endif
 }
 

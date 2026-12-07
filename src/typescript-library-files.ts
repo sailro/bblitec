@@ -1,6 +1,5 @@
 import { resolve, sep } from "node:path";
 import ts from "typescript";
-import { EmissionMap } from "./compiler/emission-transaction.js";
 
 let libraryFiles: Map<string, ts.SourceFile> | undefined;
 
@@ -23,7 +22,7 @@ export function libraryTypingFile(
     path: string,
     load: () => ts.SourceFile | undefined,
 ): ts.SourceFile | undefined {
-    libraryFiles ??= new EmissionMap();
+    libraryFiles ??= new Map();
     const key = resolve(path);
     const cached = libraryFiles.get(key);
     if (cached) {

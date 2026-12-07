@@ -14,24 +14,13 @@ import {
     isFunctionWithBody,
     type FunctionWithBody,
     variableKind,
-    writeSites,
     isMemberAccess,
     type MemberAccess,
     isConstDeclaration,
     isParsedSource,
-    encloses,
 } from "./syntax.js";
-import {
-    firstNodeFrom,
-    forEachAnalysisNode,
-    someAnalysisNode,
-} from "./analysis-walk.js";
-import {
-    admitsUndefined,
-    boundedTupleElements,
-    callSignatures,
-    nullability,
-} from "./type-facts.js";
+import { forEachAnalysisNode, someAnalysisNode } from "./analysis-walk.js";
+import { boundedTupleElements } from "./type-facts.js";
 import { numberFormatOf } from "./number-intrinsics.js";
 
 /** The two names a scene spells the pinned package with. */
@@ -149,20 +138,6 @@ export function pinnedInterfaceType(
     return type;
 }
 
-/** The global type `name` declares (`Window`), or undefined where no declaration names it. */
-export function libraryInterfaceType(
-    checker: ts.TypeChecker,
-    name: string,
-): ts.Type | undefined {
-    const symbol = checker.resolveName(
-        name,
-        undefined,
-        ts.SymbolFlags.Type,
-        false,
-    );
-    return symbol && checker.getDeclaredTypeOfSymbol(symbol);
-}
-
 /** See {@link DeclarationOrigin}. */
 export function declarationOrigin(declaration: ts.Node): DeclarationOrigin {
     const file = declaration.getSourceFile();
@@ -172,68 +147,6 @@ export function declarationOrigin(declaration: ts.Node): DeclarationOrigin {
         sourceFileOrigins.set(file, origin);
     }
     return origin;
-}
-
-/**
- * The API a declaration names: `Interface.member` for an interface or class
- * member, `Global.member` for a member of a declared global object's type
- * literal (`MediaRecorder.isTypeSupported`), and a global function by name.
- */
-export function declarationApi(
-    declaration: ts.Declaration,
-): string | undefined {
-    const name = ts.getNameOfDeclaration(declaration);
-    if (!name || !ts.isIdentifier(name)) return undefined;
-    const parent = declaration.parent;
-    if (
-        ts.isTypeLiteralNode(parent) &&
-        ts.isVariableDeclaration(parent.parent) &&
-        ts.isIdentifier(parent.parent.name)
-    )
-        return `${parent.parent.name.text}.${name.text}`;
-    if (ts.isInterfaceDeclaration(parent) || ts.isClassLike(parent))
-        return `${parent.name?.text}.${name.text}`;
-    return name.text;
-}
-
-/** The DOM API a call resolves to ({@link declarationApi}); undefined for any other callee. */
-export function resolvedDomApi(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-): string | undefined {
-    const declaration = calledDeclaration(checker, call);
-    return declaration && declarationOrigin(declaration) === "dom"
-        ? declarationApi(declaration)
-        : undefined;
-}
-
-/**
- * A storage declaration a replay can retype: a variable or parameter named
- * by an identifier, a record property or a method signature, in one of the
- * program's own sources (a declaration file describes storage its producer
- * owns).
- */
-type RetypableDeclaration =
-    | ts.VariableDeclaration
-    | ts.ParameterDeclaration
-    | ts.PropertySignature
-    | ts.PropertyDeclaration
-    | ts.MethodSignature;
-
-/** See {@link RetypableDeclaration}. */
-export function isRetypableDeclaration(
-    declaration: ts.Node | undefined,
-): declaration is RetypableDeclaration {
-    return (
-        declaration !== undefined &&
-        !declaration.getSourceFile().isDeclarationFile &&
-        (((ts.isVariableDeclaration(declaration) ||
-            ts.isParameter(declaration)) &&
-            ts.isIdentifier(declaration.name)) ||
-            ts.isPropertySignature(declaration) ||
-            ts.isPropertyDeclaration(declaration) ||
-            ts.isMethodSignature(declaration))
-    );
 }
 
 /**
@@ -248,41 +161,6 @@ export function declaredIn(
     return (symbol?.declarations ?? []).some((declaration) =>
         origins.includes(declarationOrigin(declaration)),
     );
-}
-
-/**
- * `typeof` of a global only the `origins` library files declare (the
- * ECMAScript library by default, whose intrinsics every realm has): the
- * declared value's kind. A callable or constructible value is a function, a
- * number a number, a namespace or any other value an object.
- */
-export function declaredGlobalTypeof(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-    origins: readonly DeclarationOrigin[] = ["default-lib"],
-): "function" | "number" | "object" | undefined {
-    const node = unwrapExpression(expression);
-    if (!ts.isIdentifier(node)) return undefined;
-    const symbol = resolvedSymbol(checker, node);
-    const declarations = symbol?.declarations ?? [];
-    if (
-        declarations.length === 0 ||
-        declarations.some(
-            (declaration) => !origins.includes(declarationOrigin(declaration)),
-        ) ||
-        (symbol!.flags &
-            (ts.SymbolFlags.Value | ts.SymbolFlags.ValueModule)) ===
-            0
-    )
-        return undefined;
-    if ((symbol!.flags & ts.SymbolFlags.Variable) === 0) return "object";
-    const type = checker.getTypeOfSymbolAtLocation(symbol!, node);
-    if (
-        callSignatures(checker, type, "exact").length ||
-        type.getConstructSignatures().length
-    )
-        return "function";
-    return type.flags & ts.TypeFlags.NumberLike ? "number" : "object";
 }
 
 /** Whether a symbol is declared by the browser document's library files. */
@@ -352,62 +230,6 @@ export function pinnedTypingsModule(path: string): string | undefined {
 }
 
 /**
- * The first name a file imports or re-exports by name from the pinned
- * package, its entry or a subpath, that the module it names does not
- * export. TypeScript binds such a name to an error type, which no storage
- * decision may read as the program's; a subpath naming no pinned module
- * exports nothing.
- */
-export function missingPinnedExport(
-    checker: ts.TypeChecker,
-    file: ts.SourceFile,
-):
-    | {
-          readonly node: ts.ImportSpecifier | ts.ExportSpecifier;
-          readonly name: string;
-          readonly specifier: string;
-      }
-    | undefined {
-    for (const statement of file.statements) {
-        if (
-            !ts.isImportDeclaration(statement) &&
-            !ts.isExportDeclaration(statement)
-        )
-            continue;
-        const module = statement.moduleSpecifier;
-        if (
-            !module ||
-            !ts.isStringLiteral(module) ||
-            !isBabylonModule(module.text)
-        )
-            continue;
-        const bindings = ts.isImportDeclaration(statement)
-            ? statement.importClause?.namedBindings
-            : statement.exportClause;
-        if (
-            !bindings ||
-            ts.isNamespaceImport(bindings) ||
-            ts.isNamespaceExport(bindings)
-        )
-            continue;
-        const moduleSymbol = checker.getSymbolAtLocation(module);
-        const exported = new Set(
-            moduleSymbol
-                ? checker
-                      .getExportsOfModule(moduleSymbol)
-                      .map(({ name }) => name)
-                : [],
-        );
-        for (const node of bindings.elements) {
-            const name = specifierSourceName(node);
-            if (!exported.has(name))
-                return { node, name, specifier: module.text };
-        }
-    }
-    return undefined;
-}
-
-/**
  * The package a scene loads the physics solver's WASM module from.
  *
  * The pin takes that module as a parameter (`createHavokWorld(scene, hknp)`)
@@ -418,6 +240,67 @@ export function missingPinnedExport(
  * all (`docs/fidelity.md#physics-contract`).
  */
 export const physicsEngineModulePackage = "@babylonjs/havok";
+
+/** How a name is imported: its module's specifier, and its import's form. */
+export interface ImportedName {
+    readonly specifier: string;
+    readonly named?: ts.ImportSpecifier;
+    readonly nonNamed?: true;
+    readonly typeOnly?: true;
+}
+
+/**
+ * The module an identifier was imported from, or undefined when it is
+ * not an import. Both spellings resolve here: a NAMED import, whose
+ * specifier nests three levels under the declaration, and a DEFAULT
+ * import, whose clause is the declaration's direct child.
+ */
+export function importedName(
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+): ImportedName | undefined {
+    const declarations = declaredSymbol(checker, identifier)?.declarations;
+    const named = declarations?.find(ts.isImportSpecifier);
+    const namespace = declarations?.find(ts.isNamespaceImport);
+    const clause =
+        declarations?.find(ts.isImportClause) ??
+        named?.parent.parent ??
+        namespace?.parent;
+    const importDeclaration = named
+        ? named.parent.parent.parent
+        : clause?.parent;
+    if (
+        !importDeclaration ||
+        !ts.isImportDeclaration(importDeclaration) ||
+        !ts.isStringLiteral(importDeclaration.moduleSpecifier)
+    ) {
+        return undefined;
+    }
+    return {
+        specifier: importDeclaration.moduleSpecifier.text,
+        ...(named ? { named } : {}),
+        ...(!named ? { nonNamed: true as const } : {}),
+        ...(named?.isTypeOnly || clause?.isTypeOnly
+            ? { typeOnly: true as const }
+            : {}),
+    };
+}
+
+/**
+ * Whether a name is the physics engine module's import (`HavokPhysics`):
+ * the browser's own solver module, fetched while the page loads, which a
+ * native build does not load. Its call reaches nothing: the native solver
+ * is the PAL's (the `physics-engine-module` value).
+ */
+export function isPhysicsEngineModuleImport(
+    checker: ts.TypeChecker,
+    identifier: ts.Identifier,
+): boolean {
+    return (
+        importedName(checker, identifier)?.specifier ===
+        physicsEngineModulePackage
+    );
+}
 
 /**
  * Whether a symbol is declared in one of TypeScript's own library files,
@@ -513,7 +396,7 @@ interface TypeAnswer {
     settled: boolean;
 }
 
-/** @unjournaled Checkers whose type answers are kept (`programChecker`). */
+/** Checkers whose type answers are kept (`programChecker`). */
 const settledCheckers = new WeakSet<ts.TypeChecker>();
 
 /**
@@ -531,7 +414,7 @@ export function programChecker(program: ts.Program): ts.TypeChecker {
     if (settledCheckers.has(checker)) return checker;
     settledCheckers.add(checker);
     const ask = checker.getTypeAtLocation.bind(checker);
-    /** @unjournaled Parsed source is immutable for a checker: settled answers hold for every replay. */
+    /** Parsed source is immutable for a checker: settled answers hold. */
     const answers = new WeakMap<ts.Node, TypeAnswer>();
     checker.getTypeAtLocation = (node: ts.Node): ts.Type => {
         if (!isParsedSource(node)) return ask(node);
@@ -597,6 +480,27 @@ export function aliasTarget(
 }
 
 /**
+ * A symbol and each alias it stands for in turn, through every import and
+ * re-export to the binding: the declarations a use passes on its way.
+ */
+export function aliasChain(
+    checker: ts.TypeChecker,
+    symbol: ts.Symbol | undefined,
+): ts.Symbol[] {
+    const chain: ts.Symbol[] = [];
+    for (
+        let each = symbol;
+        each && !chain.includes(each);
+        each =
+            (each.flags & ts.SymbolFlags.Alias) !== 0
+                ? checker.getImmediateAliasedSymbol(each)
+                : undefined
+    )
+        chain.push(each);
+    return chain;
+}
+
+/**
  * The symbol a name resolves to: {@link declaredSymbol} with an import
  * alias followed to the binding it imports, and a property access read as
  * its member. The one resolver for a checker-only reader;
@@ -654,7 +558,7 @@ export function valueSymbolOf(
  * How a walk reads names: the symbol it compares a name by, and each
  * parsed file's names by that same symbol.
  */
-export interface SymbolNames {
+interface SymbolNames {
     valueSymbol(identifier: ts.Identifier): ts.Symbol | undefined;
     valueSymbolNames(
         file: ts.SourceFile,
@@ -666,7 +570,7 @@ type NameResolver = (
     identifier: ts.Identifier,
 ) => ts.Symbol | undefined;
 
-/** @unjournaled Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
+/** Parsed source is immutable for a checker: each file's names by symbol, per resolver, kept. */
 const fileSymbolNames = new WeakMap<
     NameResolver,
     WeakMap<
@@ -709,35 +613,6 @@ export function valueSymbolNames(
     file: ts.SourceFile,
 ): ReadonlyMap<ts.Symbol, readonly ts.Identifier[]> {
     return namesBySymbol(checker, file, valueSymbolOf);
-}
-
-/** Names compared by {@link declaredSymbol}: an import alias stays itself. */
-export function declaredSymbolNames(checker: ts.TypeChecker): SymbolNames {
-    return {
-        valueSymbol: (identifier) => declaredSymbol(checker, identifier),
-        valueSymbolNames: (file) =>
-            namesBySymbol(checker, file, declaredSymbol),
-    };
-}
-
-/**
- * Whether one of `names` (in source order, as {@link SymbolNames} keeps
- * them) sits in `node`'s subtree: one a walk of `node` visits.
- */
-export function namesWithin(
-    names: readonly ts.Identifier[] | undefined,
-    node: ts.Node,
-): boolean {
-    if (!names) return false;
-    for (
-        let index = firstNodeFrom(names, node.pos);
-        index < names.length && names[index]!.pos <= node.end;
-        index++
-    ) {
-        const name = names[index]!;
-        if (name === node || encloses(node, name)) return true;
-    }
-    return false;
 }
 
 /**
@@ -788,28 +663,6 @@ export function calledFunction(
         : undefined;
 }
 
-/** The signature a call, construction or tag resolves to, its type arguments instantiated. */
-export function calledSignature(
-    checker: ts.TypeChecker,
-    call: ts.CallLikeExpression,
-): ts.Signature | undefined {
-    return checker.getResolvedSignature(call);
-}
-
-/**
- * The type a call gives the parameter at `index` of the signature it
- * resolves to, its type arguments instantiated; undefined past its
- * parameters.
- */
-export function calledParameterType(
-    checker: ts.TypeChecker,
-    call: ts.CallLikeExpression,
-    index: number,
-): ts.Type | undefined {
-    const parameter = calledSignature(checker, call)?.parameters[index];
-    return parameter && checker.getTypeOfSymbol(parameter);
-}
-
 /** The member a dotted access or a literal-typed computed key names. */
 export function accessedPropertySymbol(
     checker: ts.TypeChecker,
@@ -858,45 +711,6 @@ export function sameReference(
             sameReference(checker, a.expression, b.expression)
         );
     }
-    return false;
-}
-
-/**
- * Whether two expressions compute one value from the same references: the
- * same operators over {@link sameReference} operands and equal literals. A
- * call computes a new value each time, so it is never the same.
- */
-export function sameExpression(
-    checker: ts.TypeChecker,
-    left: ts.Expression,
-    right: ts.Expression,
-): boolean {
-    const a = unwrapExpression(left);
-    const b = unwrapExpression(right);
-    if (sameReference(checker, a, b)) return true;
-    if (a.kind !== b.kind) return false;
-    if (ts.isLiteralExpression(a) && ts.isLiteralExpression(b))
-        return a.text === b.text;
-    if (
-        a.kind === ts.SyntaxKind.TrueKeyword ||
-        a.kind === ts.SyntaxKind.FalseKeyword ||
-        a.kind === ts.SyntaxKind.NullKeyword
-    )
-        return true;
-    if (ts.isBinaryExpression(a) && ts.isBinaryExpression(b))
-        return (
-            a.operatorToken.kind === b.operatorToken.kind &&
-            sameExpression(checker, a.left, b.left) &&
-            sameExpression(checker, a.right, b.right)
-        );
-    if (ts.isPrefixUnaryExpression(a) && ts.isPrefixUnaryExpression(b))
-        return (
-            a.operator === b.operator &&
-            writeSites(a).length === 0 &&
-            sameExpression(checker, a.operand, b.operand)
-        );
-    if (ts.isTypeOfExpression(a) && ts.isTypeOfExpression(b))
-        return sameExpression(checker, a.expression, b.expression);
     return false;
 }
 
@@ -1114,7 +928,7 @@ export function namedMember(
     return member;
 }
 
-/** @unjournaled Pure functions of the checked source: each keyed access's member. */
+/** Pure functions of the checked source: each keyed access's member. */
 const keyedMembers = new WeakMap<
     ts.TypeChecker,
     WeakMap<ts.ElementAccessExpression, NamedMember | null>
@@ -1199,32 +1013,6 @@ export function forwardedCallShape(
         : undefined;
 }
 
-/**
- * A library prototype's method a forwarded call runs on another receiver
- * (`Array.prototype.push.call(xs, v)`), or undefined.
- */
-export function borrowedPrototypeMethod(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression,
-):
-    | {
-          readonly owner: string;
-          readonly method: string;
-          readonly invoke: string;
-      }
-    | undefined {
-    const shape = forwardedCallShape(checker, call);
-    if (!shape || shape.method === "bind") return undefined;
-    const method = namedMember(checker, unwrapExpression(shape.target));
-    const prototype =
-        method && namedMember(checker, unwrapExpression(method.expression));
-    if (!method || prototype?.name !== "prototype") return undefined;
-    const owner = libraryGlobal(checker, prototype.expression);
-    return owner === undefined
-        ? undefined
-        : { owner, method: method.name, invoke: shape.method };
-}
-
 /** Whether a callee names the library static `owner.name` ({@link libraryStaticMember}). */
 export function isLibraryStatic(
     checker: ts.TypeChecker,
@@ -1234,21 +1022,6 @@ export function isLibraryStatic(
 ): boolean {
     const member = libraryStaticMember(checker, callee);
     return member?.owner === owner && member.name === name;
-}
-
-/**
- * The member an access names on an array-like receiver: an index key
- * (`xs[0]`, `xs["0"]`) reads an element and names none.
- */
-export function arrayMemberName(
-    checker: ts.TypeChecker,
-    access: MemberAccess,
-): string | undefined {
-    const name = namedMember(checker, access)?.name;
-    return name === undefined ||
-        (ts.isElementAccessExpression(access) && String(Number(name)) === name)
-        ? undefined
-        : name;
 }
 
 /** A reader's view of {@link namedMember}, bound to its program. */
@@ -1266,35 +1039,6 @@ function keyMayRunCode(checker: ts.TypeChecker, key: ts.Expression): boolean {
             { functions: "skip", types: "skip" },
         )
     );
-}
-
-/**
- * Whether a value can carry `key` as its type knows it: a declared property,
- * an index signature, or a type that names no members (`any`, `unknown`).
- */
-export function typeMayHoldKey(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-    key: string,
-): boolean {
-    const type = checker.getNonNullableType(
-        checker.getTypeAtLocation(expression),
-    );
-    return (
-        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0 ||
-        checker.getPropertyOfType(type, key) !== undefined ||
-        checker.getIndexInfosOfType(type).length > 0
-    );
-}
-
-/** Whether a property key is a symbol's: no string-keyed enumeration lists it. */
-export function isSymbolPropertyKey(key: string): boolean {
-    return key.startsWith("__@");
-}
-
-/** A symbol-keyed struct field's C++ name. */
-export function symbolFieldName(key: string): string {
-    return `symbol_${key.slice(3)}`;
 }
 
 /** The names the library binds the global object itself to. */
@@ -1469,19 +1213,6 @@ export interface NullishComparison {
     readonly negated: boolean;
 }
 
-/** Whether an expression's type admits the nullish value `literal`. */
-export function typeMayHoldNullish(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-    literal: "null" | "undefined",
-): boolean {
-    const type = checker.getTypeAtLocation(expression);
-    return literal === "undefined"
-        ? admitsUndefined(type)
-        : nullability(type).null ||
-              (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) !== 0;
-}
-
 export function nullishComparison(
     checker: ts.TypeChecker,
     expression: ts.Expression,
@@ -1595,11 +1326,6 @@ export class CompilerSymbols implements SymbolNames {
         return libraryGlobal(this.checker, expression);
     }
 
-    /** See {@link isGlobalUndefined}. */
-    public isGlobalUndefined(expression: ts.Expression): boolean {
-        return isGlobalUndefined(this.checker, expression);
-    }
-
     public isNullishLiteral(expression: ts.Expression): boolean {
         return isNullishLiteral(this.checker, expression);
     }
@@ -1668,48 +1394,10 @@ export class CompilerSymbols implements SymbolNames {
         return undefined;
     }
 
-    /**
-     * The module an identifier was imported from, or undefined when it is
-     * not an import. Both spellings resolve here: a NAMED import, whose
-     * specifier nests three levels under the declaration, and a DEFAULT
-     * import, whose clause is the declaration's direct child.
-     */
-    private importModuleSpecifier(identifier: ts.Identifier):
-        | {
-              specifier: string;
-              named?: ts.ImportSpecifier;
-              nonNamed?: true;
-              typeOnly?: true;
-          }
-        | undefined {
-        const declarations = declaredSymbol(
-            this.checker,
-            identifier,
-        )?.declarations;
-        const named = declarations?.find(ts.isImportSpecifier);
-        const namespace = declarations?.find(ts.isNamespaceImport);
-        const clause =
-            declarations?.find(ts.isImportClause) ??
-            named?.parent.parent ??
-            namespace?.parent;
-        const importDeclaration = named
-            ? named.parent.parent.parent
-            : clause?.parent;
-        if (
-            !importDeclaration ||
-            !ts.isImportDeclaration(importDeclaration) ||
-            !ts.isStringLiteral(importDeclaration.moduleSpecifier)
-        ) {
-            return undefined;
-        }
-        return {
-            specifier: importDeclaration.moduleSpecifier.text,
-            ...(named ? { named } : {}),
-            ...(!named ? { nonNamed: true as const } : {}),
-            ...(named?.isTypeOnly || clause?.isTypeOnly
-                ? { typeOnly: true as const }
-                : {}),
-        };
+    private importModuleSpecifier(
+        identifier: ts.Identifier,
+    ): ImportedName | undefined {
+        return importedName(this.checker, identifier);
     }
 
     /**
@@ -1766,14 +1454,6 @@ export class CompilerSymbols implements SymbolNames {
             symbol = this.checker.getImmediateAliasedSymbol(symbol);
         }
         return undefined;
-    }
-
-    /** See {@link physicsEngineModulePackage}. */
-    public isPhysicsEngineModule(identifier: ts.Identifier): boolean {
-        return (
-            this.importModuleSpecifier(identifier)?.specifier ===
-            physicsEngineModulePackage
-        );
     }
 
     public importedName(

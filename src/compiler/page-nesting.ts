@@ -61,19 +61,19 @@ const NODE_CREATIONS: ReadonlySet<string> = new Set([
  * element anywhere.
  */
 export class PageNesting {
-    /** @unjournaled Each host element's id, with the ids of the host elements around it. */
+    /** Each host element's id, with the ids of the host elements around it. */
     private readonly markup = new Map<string, readonly string[]>();
-    /** @unjournaled Ids the markup repeats or the program assigns: any element may hold them. */
+    /** Ids the markup repeats or the program assigns: any element may hold them. */
     private readonly ambiguous = new Set<string>();
-    /** @unjournaled Ids of the document's own elements (`<html>`, `<body>`): they hold every element. */
+    /** Ids of the document's own elements (`<html>`, `<body>`): they hold every element. */
     private readonly roots = new Set<string>();
-    /** @unjournaled Where each node may be inserted. */
+    /** Where each node may be inserted. */
     private readonly placements = new Map<PageNode, Set<PageNode>>();
-    /** @unjournaled Nodes that may be inserted where the analysis cannot follow. */
+    /** Nodes that may be inserted where the analysis cannot follow. */
     private readonly anywhere = new Set<PageNode>();
-    /** @unjournaled Nodes the program may insert unknown nodes under. */
+    /** Nodes the program may insert unknown nodes under. */
     private readonly unknownUnder = new Set<PageNode>();
-    /** @unjournaled An insertion the analysis cannot place at all. */
+    /** An insertion the analysis cannot place at all. */
     private everything = false;
 
     public constructor(

@@ -35,6 +35,10 @@ import {
     renderFeatureMacroHeaders,
     type FeatureMacroReach,
 } from "../src/feature-macros.js";
+import {
+    emitUpstreamGenerated,
+    type UpstreamEmitOptions,
+} from "../src/upstream-lower.js";
 import { developmentVcpkgInstall } from "../src/vcpkg-install.js";
 import { sceneAggregateSources } from "../src/native-scene-sources.js";
 import {
@@ -91,38 +95,6 @@ export function nativeFixtureLibrary(
     fixtureLibraries.set(library, installed ? directory : undefined);
     return fixtureLibraries.get(library);
 }
-
-/** A mono 16-bit 48 kHz WAVE file of `seconds`, holding `level` (at each time). */
-export function wave(
-    seconds: number,
-    level: number | ((time: number) => number),
-): Buffer {
-    const frames = Math.round(seconds * 48000);
-    const data = Buffer.alloc(frames * 2);
-    for (let index = 0; index < frames; index++) {
-        const value = typeof level === "number" ? level : level(index / 48000);
-        data.writeInt16LE(Math.round(value * 32767), index * 2);
-    }
-    const header = Buffer.alloc(44);
-    header.write("RIFF", 0);
-    header.writeUInt32LE(36 + data.length, 4);
-    header.write("WAVE", 8);
-    header.write("fmt ", 12);
-    header.writeUInt32LE(16, 16);
-    header.writeUInt16LE(1, 20);
-    header.writeUInt16LE(1, 22);
-    header.writeUInt32LE(48000, 24);
-    header.writeUInt32LE(96000, 28);
-    header.writeUInt16LE(2, 32);
-    header.writeUInt16LE(16, 34);
-    header.write("data", 36);
-    header.writeUInt32LE(data.length, 40);
-    return Buffer.concat([header, data]);
-}
-
-/** Application source that adds a style sheet of `css` to the document head. */
-export const styleSheetSource = (css: string): string =>
-    `const sheet=document.createElement('style');sheet.textContent=${JSON.stringify(css)};document.head.appendChild(sheet);`;
 
 /** Isolate contiguous emitted helpers, refusing a missing or reversed boundary. */
 export function cppSection(
@@ -974,6 +946,14 @@ export function runLabSoundFixture(options: {
     });
 }
 
+/**
+ * The IR test fixtures' observation of console calls: the runtime prints
+ * them (`console_erased`), which a product build never does.
+ */
+export const OBSERVE_CONSOLE_FLAGS: readonly string[] = [
+    "/DBBL_IR_OBSERVE_CONSOLE=1",
+];
+
 export interface GeneratedProgramOptions {
     flags?: readonly string[];
     timeoutMs?: number;
@@ -1040,6 +1020,91 @@ export function writeFixtureHeaders(
 }
 
 /**
+ * The feature macros `features` turn on, as fixture flags, as a scene
+ * build's macro headers define them; `macros`, when given, keeps only those.
+ */
+export function featureMacroFlags(
+    features: readonly string[],
+    macros?: readonly string[],
+): string[] {
+    return featureMacros
+        .filter(
+            (row) =>
+                (macros === undefined || macros.includes(row.macro)) &&
+                featureMacroValue(row, { features, imageCodecs: [] }),
+        )
+        .map((row) => `/D${row.macro}=1`);
+}
+
+/** The feature macros the IR runtime reads (`ir_runtime.hpp` includes their headers). */
+const IR_RUNTIME_MACROS: readonly string[] = [
+    "BBLITE_WEB_OBJECTS",
+    "BBLITE_JSON_TO_JSON",
+];
+
+/**
+ * A generated IR program's runtime macros its manifest's features reach,
+ * as fixture flags: the HostObject slot where it holds a web platform
+ * object (platform:web-objects), JSON.stringify's toJSON step
+ * (data:json-to-json).
+ */
+export function irRuntimeMacroFlags(features: readonly string[]): string[] {
+    return featureMacroFlags(features, IR_RUNTIME_MACROS);
+}
+
+/** The defines a program run in `headlessRealmHost` builds with. */
+export const HEADLESS_REALM_FLAGS: readonly string[] = [
+    "/DBBLITE_WORKERS=1",
+    "/DBBLITE_HAS_UI=1",
+];
+
+export interface IrNativeBuildOptions {
+    /** Flags beside the features' IR runtime macros: a realm's `HEADLESS_REALM_FLAGS`. */
+    readonly flags?: readonly string[];
+    /** What the upstream tree is emitted with; `DEFAULT_UPSTREAM_EMIT_OPTIONS` otherwise. */
+    readonly emit?: UpstreamEmitOptions;
+    /** Runs on the folder once its upstream tree is emitted, before the build. */
+    readonly prepare?: (directory: string) => void;
+}
+
+/**
+ * A generated IR program's C++ built natively (`/Zs`) in `artifacts/<name>`
+ * against the upstream tree its features emit, with their IR runtime macros
+ * and the options' flags, where a native compiler is available. Returns the
+ * compiler and the folder, for a further build against the same tree.
+ */
+export function buildIrNative(
+    t: TestContext,
+    name: string,
+    cpp: string,
+    features: string[],
+    options: IrNativeBuildOptions = {},
+): { tools: WindowsBuildTools; directory: string } | undefined {
+    const tools = optionalNativeFixtureTools(false);
+    if (!tools) {
+        t.diagnostic("Native compiler unavailable: the C++ is not built.");
+        return undefined;
+    }
+    const directory = resolve("artifacts", name);
+    mkdirSync(directory, { recursive: true });
+    emitUpstreamGenerated(directory, features, options.emit);
+    options.prepare?.(directory);
+    const file = resolve(directory, "main.cpp");
+    writeFileSync(file, cpp);
+    runNativeFixtureCompiler(tools, [
+        ...new Set([
+            ...(options.flags ?? []),
+            ...irRuntimeMacroFlags(features),
+        ]),
+        "/Zs",
+        "/I",
+        resolve(directory, "upstream/include"),
+        file,
+    ]);
+    return { tools, directory };
+}
+
+/**
  * An application realm on the native event loop, without a display; the
  * options are `windowApplicationHost`'s.
  */
@@ -1061,7 +1126,7 @@ ${windowApplicationHost(options)}
  * failing the run, `timeoutMs` closes a loop that does not finish, and
  * `devicePixelRatio` is the Window's.
  */
-export function windowApplicationHost(
+function windowApplicationHost(
     options: {
         errors?: boolean;
         timeoutMs?: number;

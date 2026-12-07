@@ -219,73 +219,6 @@ export function parseUiSelectorSequence(
     return steps.length ? steps : undefined;
 }
 
-/** One quoted attribute value of a selector template, in source order. */
-export interface UiSelectorTemplateValue {
-    /** The value as parsed, its runtime texts marked. */
-    marked: string;
-    quote: '"' | "'";
-    /** Static text, or the index of a runtime text. */
-    parts: Array<string | number>;
-}
-
-/** Private-use marks around a runtime text's index; admitted selectors never spell them. */
-const UI_SELECTOR_MARK = /(\d+)/g;
-
-/**
- * A selector list with runtime texts between static `texts`, parsed by the
- * same grammar as a literal selector with each runtime text marked. Each
- * runtime text must lie inside one quoted attribute value, where its
- * characters can be checked at runtime without changing the parse. A
- * string is the refusal.
- */
-export function parseUiSelectorTemplate(
-    texts: readonly string[],
-):
-    | { sequences: UiSelectorStep[][]; values: UiSelectorTemplateValue[] }
-    | string {
-    if (texts.some((text) => /[]/.test(text)))
-        return "its static text holds private-use characters U+E000/U+E001";
-    const join = (hole: (index: number) => string): string =>
-        texts.reduce((source, text, index) =>
-            index === 0 ? text : source + hole(index - 1) + text,
-        );
-    const parse = (source: string): UiSelectorStep[][] | undefined => {
-        const sequences = splitUiSelectorList(source).map((part) =>
-            parseUiSelectorSequence(part, {
-                preserveNames: true,
-                quotes: true,
-            }),
-        );
-        return sequences.length &&
-            sequences.every((sequence) => sequence !== undefined)
-            ? sequences
-            : undefined;
-    };
-    const sequences = parse(join((index) => `${index}`));
-    if (!sequences)
-        return parse(join(() => "x"))
-            ? "runtime text is admitted only inside a quoted attribute value"
-            : "it is not admitted by the retained selector grammar";
-    const values: UiSelectorTemplateValue[] = [];
-    for (const sequence of sequences)
-        for (const test of uiSelectorSequenceTests(sequence)) {
-            if (/[]/.test(test.name))
-                return "runtime text is admitted only inside a quoted attribute value";
-            if (!/[]/.test(test.value)) continue;
-            if (test.kind !== "equals" || !test.quote)
-                return "runtime text is admitted only inside a quoted attribute value";
-            values.push({
-                marked: test.value,
-                quote: test.quote,
-                parts: test.value
-                    .split(UI_SELECTOR_MARK)
-                    .map((part, index) => (index % 2 ? Number(part) : part))
-                    .filter((part) => part !== ""),
-            });
-        }
-    return { sequences, values };
-}
-
 /** The id a selector names when it is one ID selector (`"#id"`). */
 export function uiSelectorId(selector: string): string | undefined {
     const steps = parseUiSelectorSequence(selector);
@@ -494,4 +427,34 @@ export function uiSelectorSequenceCpp(
     return locals.length
         ? `[${capturing ? "&" : ""}] { ${locals.join(" ")} return std::vector<bbl::UiSelectorStep>${top}; }()`
         : top;
+}
+
+/**
+ * A retained query's literal selector list, each selector parsed as
+ * queries parse them (names preserved), or why it is not lowered.
+ */
+export function uiQuerySelectorList(
+    source: string,
+): UiSelectorStep[][] | { readonly refusal: string } {
+    const sequences: UiSelectorStep[][] = [];
+    for (const part of splitUiSelectorList(source)) {
+        const sequence = parseUiSelectorSequence(part, { preserveNames: true });
+        if (!sequence)
+            return {
+                refusal: `Retained DOM query selector '${part}' is not lowered.`,
+            };
+        sequences.push(sequence);
+    }
+    return sequences.length
+        ? sequences
+        : { refusal: "Retained DOM query requires a selector." };
+}
+
+/** A selector list as the C++ a query takes (`std::vector<std::vector<UiSelectorStep>>`). */
+export function uiSelectorListCpp(
+    sequences: readonly (readonly UiSelectorStep[])[],
+    quote: (value: string) => string,
+    capturing = false,
+): string {
+    return `{${sequences.map((sequence) => uiSelectorSequenceCpp(sequence, quote, capturing)).join(", ")}}`;
 }

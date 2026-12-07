@@ -53,6 +53,51 @@ export function deploymentUrl(options: DeploymentOptions): URL {
     return url;
 }
 
+/** The page's search and whether the program reads it at run time. */
+export interface PageSearchOptions {
+    readonly search: string;
+    /** Reached navigation makes location.search observable across reloads. */
+    readonly runtimeLocationSearch?: boolean;
+}
+
+/** The `location` properties generation knows: the deployment URL's. */
+const LOCATION_PROPERTIES = [
+    "origin",
+    "href",
+    "pathname",
+    "search",
+    "hash",
+    "host",
+    "hostname",
+    "port",
+    "protocol",
+] as const;
+export type LocationProperty = (typeof LOCATION_PROPERTIES)[number];
+
+/** The `location` property a name is, or undefined. */
+export function locationProperty(name: string): LocationProperty | undefined {
+    return LOCATION_PROPERTIES.find((property) => property === name);
+}
+
+/**
+ * `location[property]` at generation: the deployment URL with the page's
+ * search; undefined for the search and the href where the program reads
+ * its search at run time (`runtimeLocationSearch`).
+ */
+export function deploymentLocation(
+    options: DeploymentOptions & PageSearchOptions,
+    property: LocationProperty,
+): string | undefined {
+    if (
+        options.runtimeLocationSearch &&
+        (property === "search" || property === "href")
+    )
+        return undefined;
+    const url = deploymentUrl(options);
+    url.search = options.search;
+    return url[property];
+}
+
 /**
  * A module's own URL in the native package: its public root. Native
  * packaging resolves a module-relative asset as the logical public-root path,
@@ -60,7 +105,7 @@ export function deploymentUrl(options: DeploymentOptions): URL {
  * (`new URL(path, import.meta.url)`) is read against this root.
  */
 export const nativeModuleUrl = "https://bblite.invalid/";
-export const nativeModuleOrigin = new URL(nativeModuleUrl).origin;
+const nativeModuleOrigin = new URL(nativeModuleUrl).origin;
 
 /**
  * `new URL(path, import.meta.url)` as the package resolves it: the
@@ -80,6 +125,17 @@ export function moduleRelativeUrl(
     return url.origin === nativeModuleOrigin
         ? `${url.pathname}${url.search}${url.hash}`
         : url.href;
+}
+
+/**
+ * A URL a run at generation built against a module's own
+ * (`nativeModuleUrl`), as the package names it (`moduleRelativeUrl`);
+ * another string is itself.
+ */
+export function packagedModuleUrl(url: string): string {
+    return url.startsWith(nativeModuleUrl)
+        ? (moduleRelativeUrl(url) ?? url)
+        : url;
 }
 
 /**

@@ -1,18 +1,6 @@
-import { EmissionMap } from "./emission-transaction.js";
-import { cppTokens } from "./cpp-identifiers.js";
-import type { NativeDeclaration } from "./native-declarations.js";
 import type { Feature } from "./types.js";
 import { reachesShadowGenerator } from "../shadow-capabilities.js";
 import { reachedGeneratedSources } from "../generated-sources.js";
-import {
-    renderSourceUnits,
-    sceneDeclarations,
-    type UnitDeclaration,
-    type ApplicationCpp,
-    type NativeDefinition,
-    type NativeFunctionDefinition,
-    type DataPreamble,
-} from "./source-units.js";
 
 /**
  * The output projection: the feature→sources authority and the renders
@@ -43,6 +31,7 @@ export const featureSources: Record<Feature, string[]> = {
     "platform:workers": [],
     "platform:http": ["src/pal_http.cpp"],
     "platform:packaged-fetch": [],
+    "platform:web-objects": [],
     "platform:compression": ["src/pal_compression.cpp"],
     "platform:meshopt": ["src/pal_meshopt.cpp"],
     "platform:web-platform": ["src/pal_web_platform.cpp"],
@@ -60,7 +49,6 @@ export const featureSources: Record<Feature, string[]> = {
     "engine:webgpu-device": ["src/pal_sdl_gpu_webgpu_device.cpp"],
     "engine:gpu-task-timing": [],
     "engine:screenshot": [],
-    "profile:source": ["src/pal_source_profile.cpp"],
     "compute:storage-texture": [],
     "compute:texture-mipmaps": [],
     "compute:storage-buffer": [],
@@ -254,6 +242,7 @@ export const featureSources: Record<Feature, string[]> = {
     "gizmo:bounding-box": [],
     "scene:remove": [],
     "scene:node-transforms": [],
+    "scene:node-hierarchy": [],
     "scene:overlay": [],
     "shadow:esm": [],
     "shadow:pcf": [],
@@ -411,6 +400,8 @@ export const featureSources: Record<Feature, string[]> = {
     // and the codecs generated beside the records they serialize. What the
     // feature brings is the parser library CMake links behind it.
     "data:json": [],
+    // The IR runtime's toJSON step is header-only (BBLITE_JSON_TO_JSON).
+    "data:json-to-json": [],
     "data:locale": ["src/pal_locale.cpp"],
     // Header-only value families: a scene includes each header only when
     // its lowering reaches the family.
@@ -544,9 +535,11 @@ const featureImplications: Partial<Record<Feature, readonly Feature[]>> = {
         "compute:uniform-buffer",
     ],
     "compute:one-shot": ["compute:task", "engine:frame-post-submit"],
-    // A scene that writes SceneNode transforms loads each glTF asset with
-    // its node hierarchy, which the transform-node records carry.
+    // A scene that writes SceneNode transforms, or reads a loaded node
+    // hierarchy, loads each glTF asset with its node hierarchy, which the
+    // transform-node records carry.
     "scene:node-transforms": ["mesh:transform-node"],
+    "scene:node-hierarchy": ["mesh:transform-node"],
 };
 
 export function impliedFeatures(feature: Feature): readonly Feature[] {
@@ -560,6 +553,25 @@ export function impliedFeatures(feature: Feature): readonly Feature[] {
             : []),
         ...(featureImplications[feature] ?? []),
     ];
+}
+
+/**
+ * What a feature list asks of each glTF load's node hierarchy: SceneNode
+ * transforms the scene writes (`scene:node-transforms`), or a loaded
+ * hierarchy it only reads (`scene:node-hierarchy`); either retains it.
+ */
+export function nodeHierarchyFeatures(features: readonly string[]): {
+    nodeTransforms: boolean;
+    nodeHierarchy: boolean;
+    retained: boolean;
+} {
+    const nodeTransforms = features.includes("scene:node-transforms");
+    const nodeHierarchy = features.includes("scene:node-hierarchy");
+    return {
+        nodeTransforms,
+        nodeHierarchy,
+        retained: nodeTransforms || nodeHierarchy,
+    };
 }
 
 /**
@@ -630,177 +642,6 @@ ${applicationSources.map((source) => `    "\${BBLITE_GENERATED_DIR}/${source}"`)
 `;
 }
 
-function nativeIdentifierCounts(body: readonly string[]): Map<string, number> {
-    const counts = new EmissionMap<string, number>();
-    for (const token of cppTokens(body.join("\n"))) {
-        if (token.kind === "identifier")
-            counts.set(token.text, (counts.get(token.text) ?? 0) + 1);
-    }
-    return counts;
-}
-
-interface NativeDeclarationSpan {
-    readonly start: number;
-    readonly end: number;
-    readonly lineStart: number;
-    readonly declaration: NativeDeclaration;
-}
-
-interface NativeDeclarationPattern {
-    readonly code: string;
-    readonly declaration: NativeDeclaration;
-    readonly tokens: readonly {
-        readonly kind: string;
-        readonly text: string;
-    }[];
-    readonly nameToken: number;
-}
-
-/** How to find each native declaration in emitted code, by declared name. */
-export type NativeDeclarationPatterns = ReadonlyMap<
-    string,
-    readonly NativeDeclarationPattern[]
->;
-
-/**
- * The patterns of `declarations`, tokenized once: a projection reads them
- * for its body and for every native function it renders.
- */
-export function nativeDeclarationPatterns(
-    declarations: ReadonlyMap<string, NativeDeclaration> | undefined,
-): NativeDeclarationPatterns {
-    const patterns = new Map<string, NativeDeclarationPattern[]>();
-    for (const [code, declaration] of declarations ?? []) {
-        const tokens = [...cppTokens(code)];
-        const nameToken = tokens.findIndex(
-            (token) =>
-                token.kind === "identifier" && token.text === declaration.name,
-        );
-        if (nameToken < 0) continue;
-        const pattern = {
-            code,
-            declaration,
-            tokens,
-            nameToken,
-        };
-        const candidates = patterns.get(declaration.name) ?? [];
-        candidates.push(pattern);
-        patterns.set(declaration.name, candidates);
-    }
-    return patterns;
-}
-
-function declarationSpans(
-    block: string,
-    patterns: NativeDeclarationPatterns,
-): NativeDeclarationSpan[] {
-    const tokens = [...cppTokens(block)];
-    const spans: NativeDeclarationSpan[] = [];
-    const matches = (
-        pattern: NativeDeclarationPattern,
-        nameIndex: number,
-    ): boolean => {
-        const start = nameIndex - pattern.nameToken;
-        if (start < 0 || start + pattern.tokens.length > tokens.length)
-            return false;
-        const tokenStart = tokens[start]!;
-        const lineStart = block.lastIndexOf("\n", tokenStart.start - 1) + 1;
-        const prefix = block.slice(lineStart, tokenStart.start);
-        if (prefix.trim() !== "" && prefix.trim() !== "[[maybe_unused]]")
-            return false;
-        if (block.startsWith(pattern.code, tokenStart.start)) return true;
-        for (const [offset, token] of pattern.tokens.entries()) {
-            const actual = tokens[start + offset]!;
-            if (actual.kind !== token.kind || actual.text !== token.text)
-                return false;
-        }
-        return true;
-    };
-    for (const [nameIndex, token] of tokens.entries()) {
-        if (token.kind !== "identifier") continue;
-        for (const pattern of patterns.get(token.text) ?? []) {
-            if (!matches(pattern, nameIndex)) continue;
-            const start = nameIndex - pattern.nameToken;
-            const first = tokens[start]!;
-            const last = tokens[start + pattern.tokens.length - 1]!;
-            spans.push({
-                start: first.start,
-                end: last.end,
-                lineStart: block.lastIndexOf("\n", first.start - 1) + 1,
-                declaration: pattern.declaration,
-            });
-        }
-    }
-    return spans
-        .sort((left, right) => left.start - right.start)
-        .filter(
-            (span, index, all) =>
-                index === 0 || span.start !== all[index - 1]!.start,
-        );
-}
-
-function projectNativeDeclarations(
-    body: string[],
-    patterns: NativeDeclarationPatterns,
-    project: (block: string, span: NativeDeclarationSpan) => string,
-): void {
-    if (patterns.size === 0) return;
-    for (const [index, block] of body.entries()) {
-        const spans = declarationSpans(block, patterns);
-        for (let spanIndex = spans.length - 1; spanIndex >= 0; spanIndex--)
-            body[index] = project(body[index]!, spans[spanIndex]!);
-    }
-}
-
-/** Instrumentation erasure can leave a pure, unread performance.now initializer.
- * A live clock read remains in the entry and the PAL stage guard rejects it. */
-export function constructorEntryBody(
-    body: readonly string[],
-    patterns: NativeDeclarationPatterns,
-): string[] {
-    const result = [...body];
-    const counts = nativeIdentifierCounts(body);
-    projectNativeDeclarations(result, patterns, (current, span) =>
-        span.declaration.discardIfUnused &&
-        counts.get(span.declaration.name) === 1
-            ? current.slice(0, span.lineStart) + current.slice(span.end)
-            : current,
-    );
-    return result;
-}
-
-export function markUnreferencedLocals(
-    body: string[],
-    patterns: NativeDeclarationPatterns,
-): void {
-    // Initialized locals, and the empty `std::optional<...>` storage a
-    // materialized module predeclares for a nullable resource: a browser-only
-    // element whose writers the bake erased is declared and never read.
-    //
-    // `static` is part of the declaration because a local the entry body
-    // binds AFTER `startEngine` is hoisted to static storage for the
-    // deferred continuation that reads it — and a binding whose only later
-    // reader is a barrier (`await splat.firstSortReady`) is exactly the
-    // shape this pass exists for. Attributes precede the specifier, so the
-    // insertion point is the same one.
-    const counts = nativeIdentifierCounts(body);
-    projectNativeDeclarations(body, patterns, (block, span) => {
-        if (counts.get(span.declaration.name) !== 1) return block;
-        if (span.declaration.discardIfUnused)
-            return block.slice(0, span.lineStart) + block.slice(span.end);
-        if (
-            span.declaration.attributes?.includes("[[maybe_unused]]") ||
-            block.slice(span.lineStart, span.start).includes("[[maybe_unused]]")
-        )
-            return block;
-        return (
-            block.slice(0, span.start) +
-            "[[maybe_unused]] " +
-            block.slice(span.start)
-        );
-    });
-}
-
 /**
  * The web platform headers a program includes, once each: those its reached
  * features call into, then those its stored kinds name (`stored`, in table
@@ -842,7 +683,6 @@ interface MainCppProjection {
     };
     features: readonly Feature[];
     jsDataReached: boolean;
-    deferredCapabilitiesReached?: boolean;
     windowStorageReached?: boolean;
     responseStorageReached?: boolean;
     /** Header-only web platform storage the program reaches (`bblite/<name>.hpp`). */
@@ -851,29 +691,53 @@ interface MainCppProjection {
     imageDecodeReached: boolean;
     runtimeMeshProfiles?: boolean;
     jsRandomReached: boolean;
-    audioSessionReached?: boolean;
     continuationStorageReached?: boolean;
     /** A reached constructed promise can end a synchronous activation at its await. */
     pendingActivations?: boolean;
     throwReached: boolean;
     postProcessCompositeCount: number;
     screenSpaceTaskCount: number;
-    renderDataPreamble: () => DataPreamble;
-    /**
-     * The PBR plugin list algebra and the derived shader variants, over the
-     * signatures and recipes the whole program reaches.
-     */
-    renderMaterialFunctions?: () => string;
-    nativeFunctions: readonly NativeFunctionDefinition[];
-    staticNativeDeclarations: readonly string[];
     /** The emitted entry-body lines; the render marks unused locals in place. */
     body: string[];
-    /** The admitted entry statements before the sole top-level startEngine. */
-    physicsDebugConstructionBody?: readonly string[];
-    nativeDeclarations?: ReadonlyMap<string, NativeDeclaration>;
 }
 
-export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
+/** What main.cpp's includes depend on. */
+export type MainIncludeProjection = Pick<
+    MainCppProjection,
+    | "features"
+    | "workers"
+    | "jsDataReached"
+    | "windowStorageReached"
+    | "responseStorageReached"
+    | "webPlatformHeaders"
+    | "imageDecodeReached"
+    | "runtimeMeshProfiles"
+    | "jsRandomReached"
+    | "continuationStorageReached"
+    | "pendingActivations"
+    | "throwReached"
+    | "postProcessCompositeCount"
+    | "screenSpaceTaskCount"
+>;
+
+/**
+ * The runtime mesh profiles' begin without a renderer, where no draw reads
+ * composition profiles: it does nothing. Empty where the renderer's plan
+ * header declares it, or where nothing begins one.
+ */
+export function meshProfileFallbackCpp(
+    projection: Pick<MainCppProjection, "features" | "runtimeMeshProfiles">,
+): string {
+    return projection.runtimeMeshProfiles &&
+        !projection.features.includes("renderer:scene")
+        ? `namespace bbl::upstream {
+inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {}
+}`
+        : "";
+}
+
+/** main.cpp's includes: the runtime, the PAL, and the headers its features and reached storage need. */
+export function renderMainIncludes(projection: MainIncludeProjection): string {
     const {
         features,
         jsDataReached,
@@ -882,27 +746,7 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
         throwReached,
         postProcessCompositeCount,
         screenSpaceTaskCount,
-        renderDataPreamble,
-        staticNativeDeclarations,
     } = projection;
-    // The body is finished, so a local nothing referenced is now
-    // decidable — mark those, and only those.
-    const patterns = nativeDeclarationPatterns(projection.nativeDeclarations);
-    markUnreferencedLocals(projection.body, patterns);
-    const body = projection.body;
-    const nativeFunctions: readonly NativeFunctionDefinition[] =
-        projection.nativeFunctions.map((fn) => {
-            const lines = [...fn.lines];
-            markUnreferencedLocals(lines, patterns);
-            return { ...fn, lines };
-        });
-    const nativeFunctionPrototypes = nativeFunctions.flatMap((fn) =>
-        fn.prototype === undefined ? [] : [fn.prototype],
-    );
-    const nativeFunctionDefinitions = nativeFunctions.flatMap(({ lines }) => [
-        ...lines,
-        "",
-    ]);
     // Scene code names a blend descriptor and a layer at the call
     // site, so the factories the sprite lowerer emits have to be visible
     // to main.cpp.
@@ -1087,9 +931,6 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
             : "") +
         (projection.windowStorageReached
             ? "#include <bblite/pal_window_objects.hpp>\n"
-            : "") +
-        (features.includes("profile:source")
-            ? "#include <bblite/source_profile.hpp>\n"
             : "");
     // A composite's factory is generated, so the scene calls it by a name
     // only its own generated header declares; a screen-space task's is the
@@ -1107,46 +948,6 @@ export function renderMainCpp(projection: MainCppProjection): ApplicationCpp {
         (features.includes("renderer:geometry-velocity")
             ? "#include <bblite/upstream/geometry_velocity.hpp>\n"
             : "");
-    const preambleSections: string[] = [];
-    if (staticNativeDeclarations.length > 0) {
-        preambleSections.push(staticNativeDeclarations.join("\n"));
-    }
-    const dataPreamble = renderDataPreamble();
-    // Without a renderer no draw reads composition profiles.
-    const meshProfileFallback =
-        projection.runtimeMeshProfiles && !features.includes("renderer:scene")
-            ? `namespace bbl::upstream {
-inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {}
-}`
-            : "";
-    if (meshProfileFallback) preambleSections.push(meshProfileFallback);
-    if (dataPreamble.standalone.length > 0) {
-        preambleSections.push(dataPreamble.standalone);
-    }
-    const materialFunctions = projection.renderMaterialFunctions?.() ?? "";
-    if (materialFunctions.length > 0) preambleSections.push(materialFunctions);
-    if (
-        nativeFunctionPrototypes.length > 0 ||
-        nativeFunctionDefinitions.length > 0
-    ) {
-        preambleSections.push(
-            [
-                "namespace bblscene {",
-                "",
-                ...nativeFunctionPrototypes,
-                ...(nativeFunctionPrototypes.length > 0 ? [""] : []),
-                ...nativeFunctionDefinitions,
-                "}  // namespace bblscene",
-            ].join("\n"),
-        );
-    }
-    const preamble =
-        preambleSections.length > 0
-            ? `\n${preambleSections.join("\n\n")}\n`
-            : "";
-    const seedRandom = jsRandomReached
-        ? "        bbl::js::seed_random(1u);\n"
-        : "";
     const workerInclude = projection.workers
         ? "#include <bblite/pal_worker.hpp>\n#include <bblite/js_promise_all.hpp>\n#include <bblite/pal_canvas.hpp>\n" +
           (features.includes("platform:window")
@@ -1159,24 +960,7 @@ inline void begin_scene_mesh_profile(Engine&, std::uint32_t) {}
               ? "#include <bblite/pal_async_engine.hpp>\n"
               : "")
         : "";
-    const workerNamespace = projection.workers?.namespace;
-    // A module's initialization returns before timers and native completions.
-    // Its direct audio contexts live until the owning realm is torn down.
-    const audioSession = projection.audioSessionReached
-        ? "        auto bbl_audio_session = std::make_shared<bbl::pal::AudioSession>();\n" +
-          (projection.workers
-              ? "        bbl::pal::EventLoop::current().defer_cleanup([bbl_audio_session] { static_cast<void>(bbl_audio_session); });\n"
-              : "")
-        : "";
-    const entryBody = `${audioSession}${seedRandom}${body.join("\n")}`;
-    const workerEntry = workerNamespace
-        ? `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entryBody}\n}\n`
-        : projection.workers?.windowOptions
-          ? `int main() {\n    return bbl::pal::run_window_application([]([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${projection.workers.waitForCanvasReady ? "        bbl::pal::window_defer_capture_until_canvas_ready();\n" : ""}${entryBody}\n    }, ${projection.workers.windowOptions});\n}\n`
-          : projection.workers
-            ? `int main() {\n    try {\n        const bbl::js::RealmScope state;\n        bbl::pal::EventLoop loop;\n        bbl::pal::WorkerRealm realm(loop);\n        loop.run([&] {\n${entryBody}\n        });\n        return 0;\n    } catch (...) {\n        return bbl::report_uncaught_error(std::current_exception());\n    }\n}\n`
-            : undefined;
-    const includes = `// Generated by bblitec. Do not edit.
+    return `// Generated by bblitec. Do not edit.
 #include <bblite/runtime.hpp>
 ${(
     [
@@ -1209,92 +993,57 @@ ${(
     .join("")}\
 ${projection.continuationStorageReached ? "#include <bblite/continuation_storage.hpp>\n" : ""}${projection.pendingActivations ? "#include <bblite/js_synchronous_promise.hpp>\n" : ""}#include <bblite/pal.hpp>
 ${features.includes("input:dom") ? "#include <bblite/pal_dom_events.hpp>\n" : ""}${workerInclude}${textInclude}${jsDataInclude}${cameraMathInclude}${cameraGeospatialInclude}${cameraProjectionInclude}${clusteredInclude}${normalizeVec3Include}${lookDirectionInclude}${mat4InvertInclude}${spriteInclude}${billboardInclude}${spriteAnimationInclude}${nodeParticleInclude}${physicsInclude}${navigationInclude}${audioInclude}${imageInclude}${bakedMeshInclude}${uiInclude}${shadowInclude}${postProcessInclude}
-${projection.deferredCapabilitiesReached ? "#include <bblite/deferred_capability.hpp>\n" : ""}#include <bblite/uncaught_error.hpp>
+#include <bblite/uncaught_error.hpp>
 #include <cmath>
 #include <exception>
 #include <iostream>${throwReached ? "\n#include <stdexcept>" : ""}
 `;
-    const finish = (entry: string): ApplicationCpp => {
-        const declarations = projection.workers?.declarations ?? "";
-        const standaloneBody = `${preamble}${entry}`;
-        const cpp =
-            includes +
-            declarations +
-            (workerNamespace
-                ? `\nnamespace ${workerNamespace} {\n${standaloneBody}\n}\n`
-                : standaloneBody);
-        const definitions: NativeDefinition[] = [...dataPreamble.definitions];
-        for (const fn of nativeFunctions) {
-            if (fn.kind === "function")
-                definitions.push({
-                    source: fn.source,
-                    definition: fn.lines.join("\n"),
-                });
-        }
-        const shared: UnitDeclaration[] = [
-            ...staticNativeDeclarations.map((declaration) => ({
-                scene: false,
-                text: `inline ${declaration}`,
-            })),
-            ...(meshProfileFallback
-                ? [{ scene: false, text: meshProfileFallback }]
-                : []),
-            ...sceneDeclarations(dataPreamble.shared),
-            ...sceneDeclarations(materialFunctions),
-            ...nativeFunctionPrototypes.map((prototype) => ({
-                scene: true,
-                text: prototype,
-            })),
-        ];
-        return renderSourceUnits({
-            source: projection.source,
-            realm: workerNamespace,
-            includes: includes + declarations + "\n",
-            declarations: shared,
-            definitions,
-            templates: nativeFunctions.flatMap((fn) =>
-                fn.kind === "template"
-                    ? [{ name: fn.name, definition: fn.lines.join("\n") }]
-                    : [],
-            ),
-            entry,
-            cpp,
-        });
-    };
-    if (workerEntry) return finish(`\n${workerEntry}`);
-    let extraction = "";
-    if (projection.physicsDebugConstructionBody) {
-        const construction = constructorEntryBody(
-            projection.physicsDebugConstructionBody,
-            patterns,
-        );
-        markUnreferencedLocals(construction, patterns);
-        extraction = `\n#include <bblite/pal_physics_debug.hpp>\n#include <string_view>\n
-static void extract_physics_constructor_inputs(const char* output_path) {
-    bbl::pal::PhysicsDebugExtractionScope extraction;
-    {
-${seedRandom}${construction.join("\n")}
-    }
-    extraction.write(output_path);
-}\n`;
-    }
-    return finish(`${extraction}
-int main(${extraction ? "int argc, char** argv" : ""}) {
+}
+
+/**
+ * A standalone entry's native `main()`: `body` (its statements, each line
+ * indented and ended) in the uncaught-error frame, which collects managed
+ * cycles on exit; `extraction` adds the physics constructor-input mode.
+ */
+export function standaloneMainCpp(options: {
+    readonly body: string;
+    readonly extraction?: boolean;
+    readonly pendingActivations?: boolean;
+}): string {
+    return `
+int main(${options.extraction ? "int argc, char** argv" : ""}) {
     const bbl::js::CollectOnExit collect_on_exit;
     try {
 ${
-    extraction
+    options.extraction
         ? `        if (argc == 3 && std::string_view(argv[1]) == "--physics-constructor-inputs") {
             extract_physics_constructor_inputs(argv[2]);
             return 0;
         }\n`
         : ""
 }\
-${projection.audioSessionReached ? "        auto bbl_audio_session = std::make_shared<bbl::pal::AudioSession>();\n" : ""}${seedRandom}${body.join("\n")}
+${options.body}
         return 0;
-    }${projection.pendingActivations ? ' catch (const bbl::js::PendingActivation&) {\n        std::cerr << "Babylon Lite native error: the entry awaited a constructed promise still pending, which the synchronous lowering cannot resume.\\n";\n        return 1;\n    }' : ""} catch (...) {
+    }${options.pendingActivations ? ' catch (const bbl::js::PendingActivation&) {\n        std::cerr << "Babylon Lite native error: the entry awaited a constructed promise still pending, which the synchronous lowering cannot resume.\\n";\n        return 1;\n    }' : ""} catch (...) {
         return bbl::report_uncaught_error(std::current_exception());
     }
 }
-`);
+`;
 }
+
+/**
+ * A window realm application's `main()`: `body` (its statements, each line
+ * indented and ended) is the realm's initialization, in the window
+ * `windowOptions` opens; with `waitForCanvasReady`, capture waits for the
+ * canvas.
+ */
+export function windowApplicationMainCpp(options: {
+    readonly body: string;
+    readonly windowOptions: string;
+    readonly waitForCanvasReady?: boolean | undefined;
+}): string {
+    return `int main() {\n    return bbl::pal::run_window_application([]([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${options.waitForCanvasReady ? "        bbl::pal::window_defer_capture_until_canvas_ready();\n" : ""}${options.body}\n    }, ${options.windowOptions});\n}\n`;
+}
+
+/** The seed of the JS generator a program drawing from it starts with (`jsRandomReached`). */
+export const JS_RANDOM_SEED_CPP = "bbl::js::seed_random(1u);";

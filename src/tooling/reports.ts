@@ -24,7 +24,6 @@ interface ReportProvenance {
     tool: string;
     backend?: string;
     generatedStamp?: string;
-    writtenAt: string;
 }
 
 export function writeReport(

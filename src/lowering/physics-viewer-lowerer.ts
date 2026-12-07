@@ -1,7 +1,7 @@
 import type { LoweringContext } from "./context.js";
 import { recordAt } from "../compiler/record-access.js";
 
-export const physicsViewerModule = "src/physics/physics-viewer.ts";
+const physicsViewerModule = "src/physics/physics-viewer.ts";
 
 /** Body overlays retain the pin's membership and before-render lifecycle. */
 export function lowerPhysicsViewer(context: LoweringContext): {

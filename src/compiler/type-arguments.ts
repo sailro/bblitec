@@ -1,14 +1,6 @@
 import ts from "typescript";
-import {
-    isTypeReference,
-    callSignatures,
-    unionMembers,
-    valueKinds,
-} from "./type-facts.js";
-import { requiredParameterCount } from "./syntax.js";
+import { isTypeReference, callSignatures, unionMembers } from "./type-facts.js";
 import { calledDeclaration } from "./symbols.js";
-
-type Fail = (node: ts.Node, message: string) => never;
 
 /**
  * A function's type parameters: those it declares, else those of the generic
@@ -35,77 +27,6 @@ function typeParameterDeclarations(
         );
         return node ? [node] : [];
     });
-}
-
-/**
- * What a generic function's type parameters stand for at one call.
- *
- * The checker has already instantiated the call's signature; what this
- * recovers is the binding of each declared type parameter, read off by
- * matching the declaration's parameter and return types against the
- * resolved signature's. Explicit type arguments bind first. A parameter
- * that no argument determines refuses, because a body lowered under it
- * would have no type to give its values.
- */
-export function callTypeArguments(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    declaration: ts.SignatureDeclaration,
-    fail: Fail,
-): ReadonlyMap<ts.Symbol, ts.Type> | undefined {
-    const parameters = typeParameterDeclarations(checker, declaration);
-    if (parameters.length === 0) {
-        return undefined;
-    }
-    const bindings = determinedTypeArguments(checker, call, declaration);
-    for (const parameter of parameters)
-        if (!bindings.has(checker.getTypeAtLocation(parameter).symbol))
-            fail(
-                call,
-                `Type parameter '${parameter.name.text}' is not determined by this call's arguments; spell it explicitly.`,
-            );
-    return bindings;
-}
-
-/**
- * Whether a parameter of type `type` accepts `void` (`place(context: C)`
- * with `C = void`), which TypeScript lets a call omit like an optional
- * one; `resolve` reads the type parameters in force.
- */
-export function acceptsOmittedVoid(
-    type: ts.Type,
-    resolve: (type: ts.Type) => ts.Type,
-): boolean {
-    return valueKinds(resolve(type)).has("void");
-}
-
-/**
- * How many arguments a call must pass, as TypeScript counts them: the
- * declaration's required parameters, less the trailing ones whose type at
- * this call accepts `void` (`acceptsOmittedVoid`).
- */
-export function requiredArgumentCount(
-    checker: ts.TypeChecker,
-    call: ts.CallExpression | ts.NewExpression,
-    parameters: readonly ts.ParameterDeclaration[],
-    resolve: (type: ts.Type) => ts.Type,
-): number {
-    let count = requiredParameterCount(parameters);
-    const resolved = checker.getResolvedSignature(call);
-    if (!resolved) return count;
-    while (count > 0) {
-        const parameter = resolved.parameters[count - 1];
-        if (
-            !parameter ||
-            !acceptsOmittedVoid(
-                checker.getTypeOfSymbolAtLocation(parameter, call),
-                resolve,
-            )
-        )
-            break;
-        count--;
-    }
-    return count;
 }
 
 /**
@@ -243,7 +164,7 @@ function referenceTarget(type: ts.Type): ts.Type | undefined {
 class TypeUnifier {
     /**
      * The (pattern, actual) pairs already matched, by type identity.
-     * @unjournaled Scratch of one unification, discarded with it.
+     * Scratch of one unification, discarded with it.
      */
     private readonly visited = new Map<ts.Type, Set<ts.Type>>();
 

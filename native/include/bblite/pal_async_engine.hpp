@@ -48,6 +48,9 @@ std::shared_ptr<Engine> create_realm_engine(EngineOptions options,
     auto engine = std::make_shared<Engine>(bbl::create_engine(std::move(options)));
     engine->realm_owner = engine;
     engine->offscreen_run = std::move(context);
+    // The render capture waits for the canvas readiness the Window's screenshot waits for.
+    engine->capture_ready.push_back(
+        [run = engine->offscreen_run] { return run->capture_ready_now(); });
     engine->source_gpu_device =
         std::shared_ptr<OffscreenDevice>(engine->offscreen_run, &engine->offscreen_run->device());
 #if BBLITE_ENGINE_WEBGPU
@@ -169,9 +172,11 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, std::s
 
 /**
  * The promise `load` returns; a failure it throws before returning one
- * rejects the promise, as the pin's loaders report every failure.
+ * rejects the promise, as the pin's loaders report every failure. Not
+ * inlined: clang-cl's optimizer crashes (jump threading) on its handler
+ * inlined into a coroutine that awaits the promise in the same expression.
  */
-template <typename Load> auto rejecting_load(Load&& load) -> decltype(load()) {
+template <typename Load> BBLITE_NOINLINE auto rejecting_load(Load&& load) -> decltype(load()) {
     try {
         return load();
     } catch (const WorkerTerminated&) {

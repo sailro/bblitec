@@ -40,8 +40,11 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_SCREENSHOT_CAPTURE", anyOf: ["engine:screenshot"] },
     { macro: "BBLITE_GPU_RETIREMENT", anyOf: ["engine:gpu-retirement"] },
     { macro: "BBLITE_THIN_INSTANCES", anyOf: ["mesh:thin-instances"] },
+    {
+        macro: "BBLITE_SCENE_NODE_TRANSFORMS",
+        anyOf: ["scene:node-transforms", "scene:node-hierarchy"],
+    },
     { macro: "BBLITE_MESH_OPACITY", anyOf: ["mesh:opacity"] },
-    { macro: "BBLITE_SOURCE_PROFILE", anyOf: ["profile:source"] },
     { macro: "BBLITE_COMPUTE_TEXTURES", anyOf: ["compute:storage-texture"] },
     { macro: "BBLITE_COMPUTE_MIPMAPS", anyOf: ["compute:texture-mipmaps"] },
     {
@@ -54,6 +57,10 @@ export const featureMacros: readonly FeatureMacro[] = [
     { macro: "BBLITE_COMPUTE_BINDINGS", anyOf: ["compute:bindings"] },
     { macro: "BBLITE_HAS_ENGINE", anyOf: ["backend:sdl"] },
     { macro: "BBLITE_WORKERS", anyOf: ["platform:workers"] },
+    // The IR runtime's HostObject slot (`ir_runtime.hpp`, `ir_web*.hpp`).
+    { macro: "BBLITE_WEB_OBJECTS", anyOf: ["platform:web-objects"] },
+    // The IR runtime's JSON.stringify toJSON step (`ir_runtime.hpp`).
+    { macro: "BBLITE_JSON_TO_JSON", anyOf: ["data:json-to-json"] },
     { macro: "BBLITE_OFFSCREEN_SURFACES", anyOf: ["platform:window"] },
     {
         macro: "BBLITE_MESH_ATTRIBUTE_UPDATE",
@@ -77,6 +84,11 @@ export const featureMacros: readonly FeatureMacro[] = [
     // SVG text draws and measures faces through the plugin's LunaSVG/plutovg.
     { macro: "BBLITE_UI_INLINE_SVG", anyOf: ["ui:inline-svg"] },
     { macro: "BBLITE_HAS_PBR_RENDERER", anyOf: ["renderer:scene"] },
+    // The stored diffuse setter's arm for a render target's facade.
+    {
+        macro: "BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE",
+        anyOf: ["material:standard-diffuse-render-texture"],
+    },
     { macro: "BBLITE_HAS_SPRITE_RENDERER", anyOf: ["renderer:sprite"] },
     {
         macro: "BBLITE_HAS_SPRITES",
@@ -193,6 +205,7 @@ export const featureMacros: readonly FeatureMacro[] = [
     },
     { macro: "BBLITE_PHYSICS_VIEWER", anyOf: ["physics:viewer"] },
     { macro: "BBLITE_HAS_PHYSICS_QUERIES", anyOf: ["physics:queries"] },
+    { macro: "BBLITE_HAS_NODE_PARTICLES", anyOf: ["particle:node"] },
     { macro: "BBLITE_HAS_PHYSICS_CONSTRAINTS", anyOf: ["physics:constraints"] },
     { macro: "BBLITE_HAS_PHYSICS_TRIGGER", anyOf: ["physics:trigger"] },
     { macro: "BBLITE_HAS_PHYSICS_HEIGHTFIELD", anyOf: ["physics:heightfield"] },

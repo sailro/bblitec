@@ -24,6 +24,11 @@ import {
     lowerShaderUniformSnapshot,
 } from "../shader-uniforms.js";
 import { unwrapExpression } from "../../compiler/syntax.js";
+import {
+    renderTargetTextureRefusal,
+    STANDARD_BUMP_SLOT,
+} from "../../compiler/pbr-texture-slots.js";
+import { stringLiteral } from "../../cpp-literals.js";
 
 /**
  * The `SolidTexture` to `TextureData` normalization, emitted once per
@@ -65,6 +70,7 @@ const solidTextureDataFunction = `
 [[maybe_unused]] static FileTexture retained_solid_texture(const SolidTexture& texture) {
     FileTexture normalized;
     normalized.data = solid_texture_data(texture);
+    normalized.data.solid_source = texture;
     normalized.width = 1;
     normalized.height = 1;
     normalized.identity = texture.identity;
@@ -999,8 +1005,8 @@ void set_shader_texture(
     std::uint32_t slot,
     FileTexture texture) {
     // A stored render texture keeps its target: the slot binds it per draw.
-    if (texture.data.render_source) {
-        set_shader_render_texture(engine, material, slot, texture.data.render_source->reference);
+    if (const auto* target = stored_render_texture(texture)) {
+        set_shader_render_texture(engine, material, slot, *target);
         return;
     }
     MaterialRecord& record = shader_material(engine, material);
@@ -2246,9 +2252,12 @@ void set_standard_lightmap_texture(Engine& engine, MaterialHandle material, cons
                     ? `
 // set-std-bump.ts: the normal-map slot the .babylon loader fills, from a
 // loaded image or null. Generation performs the extension registration.
+// Generation refuses a render target's texture it knows of; one held as
+// data (its facade) refuses here.
 void set_standard_bump_texture(Engine& engine, MaterialHandle material, const StoredTexture& texture) {
     auto& record = standard_slot_material(engine, material);
     if (!record.standard_material) throw std::runtime_error("Standard bump texture requires a Standard material.");
+    if (stored_render_texture(texture)) throw std::runtime_error(${stringLiteral(renderTargetTextureRefusal(STANDARD_BUMP_SLOT))});
     record.bump_texture = stored_texture_data(texture);
 }
 `

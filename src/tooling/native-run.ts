@@ -404,7 +404,12 @@ export function runMeasured(
         mkdirSync(resolve(path, ".."), { recursive: true });
         rmSync(resolve(path), { force: true });
     }
-    const environment = measuredRunEnvironment(options, stampPath);
+    const environment = {
+        ...measuredRunEnvironment(options, stampPath),
+        // SDL reads its hints from the environment: a desktop run's windows
+        // show without taking the user's focus.
+        SDL_WINDOW_ACTIVATE_WHEN_SHOWN: "0",
+    };
     const timeoutMs = measuredRunTimeout(options);
     const log = spawnNativeMeasured(executable, environment, {
         dropVariables: [

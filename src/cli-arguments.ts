@@ -2,22 +2,10 @@
  * The compiler command line. Parsing it loads nothing of the compiler, so
  * `bblitec` reads the conditions a run builds under before starting it.
  */
-import type { CompileOptions } from "./compiler/types.js";
-
-/** What a run produces: a generated tree, or a survey's census in its place. */
-export type CliTarget =
-    | { kind: "generate"; output: string }
-    | {
-          kind: "survey";
-          census: string;
-          passes?: number;
-          /** Only the entry's own lowering, without roots (`SurveySettings.roots`). */
-          entryOnly?: true;
-      };
-
 export interface CliOptions {
     input: string;
-    target: CliTarget;
+    /** The generated tree's directory. */
+    output: string;
     title?: string;
     width?: number;
     height?: number;
@@ -33,10 +21,6 @@ export interface CliOptions {
     /** The module an HTML page's module script loads in place of its URL. */
     pageEntry?: string;
     idDiagnostics: boolean;
-    sourceProfile?: string[];
-    coverage?: string;
-    convergeStorage?: CompileOptions["convergeStorage"];
-    deferredCapabilities?: CompileOptions["deferredCapabilities"];
     /** The bundler conditions the run builds under (`compiler-node-flags.ts`). */
     conditions: string[];
 }
@@ -46,10 +30,6 @@ export interface CliOptions {
  * usage text is generated from this table, and a test holds the table and
  * the parser's cases to the same set, so neither can grow alone.
  */
-const TARGET_FLAGS = [
-    { flag: "--out", value: "<directory>" },
-    { flag: "--survey", value: "<census.json>" },
-] as const;
 const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--title", value: "<text>" },
     { flag: "--width", value: "<pixels>" },
@@ -64,12 +44,6 @@ const OPTION_FLAGS: ReadonlyArray<{ flag: string; value?: string }> = [
     { flag: "--site-public-dir", value: "<directory>" },
     { flag: "--page-entry", value: "<module.ts>" },
     { flag: "--id-diagnostics" },
-    { flag: "--source-profile", value: "<function,...>" },
-    { flag: "--coverage", value: "<coverage.json>" },
-    { flag: "--survey-passes", value: "<count>" },
-    { flag: "--survey-entry-only" },
-    { flag: "--converge-storage", value: "<passes>" },
-    { flag: "--deferred-capabilities", value: "runtime-throw" },
     { flag: "--condition", value: "<name>" },
 ];
 
@@ -79,7 +53,7 @@ function usage(): never {
             ? option.flag
             : `${option.flag} ${option.value}`;
     console.error(
-        `Usage: bblitec <entry.ts | page.html> (${TARGET_FLAGS.map(spell).join(" | ")}) ` +
+        "Usage: bblitec <entry.ts | page.html> --out <directory> " +
             OPTION_FLAGS.map((option) => `[${spell(option)}]`).join(" "),
     );
     process.exit(2);
@@ -100,7 +74,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     }
 
     let output: string | undefined;
-    let survey: string | undefined;
     let title: string | undefined;
     let width: number | undefined;
     let height: number | undefined;
@@ -114,12 +87,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
     let sitePublicDir: string | undefined;
     let pageEntry: string | undefined;
     let idDiagnostics = false;
-    let sourceProfile: string[] | undefined;
-    let coverage: string | undefined;
-    let surveyPasses: number | undefined;
-    let surveyEntryOnly = false;
-    let convergePasses: number | undefined;
-    let deferredCapabilities: CompileOptions["deferredCapabilities"];
     const conditions: string[] = [];
 
     for (let index = 1; index < arguments_.length; index += 1) {
@@ -129,35 +96,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
             case "--out":
                 if (!value) usage();
                 output = value;
-                index += 1;
-                break;
-            case "--survey":
-                if (!value) usage();
-                survey = value;
-                index += 1;
-                break;
-            case "--coverage":
-                if (!value || value.startsWith("--")) usage();
-                coverage = value;
-                index += 1;
-                break;
-            case "--survey-passes":
-                surveyPasses = parsePositiveInteger(value, flag);
-                index += 1;
-                break;
-            case "--survey-entry-only":
-                surveyEntryOnly = true;
-                break;
-            case "--converge-storage":
-                convergePasses = parsePositiveInteger(value, flag);
-                index += 1;
-                break;
-            case "--deferred-capabilities":
-                if (value !== "runtime-throw")
-                    throw new Error(
-                        "--deferred-capabilities expects runtime-throw.",
-                    );
-                deferredCapabilities = value;
                 index += 1;
                 break;
             case "--title":
@@ -232,38 +170,16 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
             case "--id-diagnostics":
                 idDiagnostics = true;
                 break;
-            case "--source-profile": {
-                const names = value
-                    ?.split(",")
-                    .map((name) => name.trim())
-                    .filter(Boolean);
-                if (!names?.length)
-                    throw new Error(
-                        "--source-profile expects comma-separated source function names.",
-                    );
-                sourceProfile = names;
-                index += 1;
-                break;
-            }
             default:
                 throw new Error(`Unknown argument '${flag}'.`);
         }
     }
 
-    const target: CliTarget = survey
-        ? {
-              kind: "survey",
-              census: survey,
-              ...(surveyPasses ? { passes: surveyPasses } : {}),
-              ...(surveyEntryOnly ? { entryOnly: true as const } : {}),
-          }
-        : output
-          ? { kind: "generate", output }
-          : usage();
+    if (!output) usage();
 
     return {
         input,
-        target,
+        output,
         idDiagnostics,
         environment: Object.fromEntries(environment),
         ...(title ? { title } : {}),
@@ -277,12 +193,6 @@ export function parseArguments(arguments_: readonly string[]): CliOptions {
         ...(siteRoot ? { siteRoot } : {}),
         ...(sitePublicDir ? { sitePublicDir } : {}),
         ...(pageEntry ? { pageEntry } : {}),
-        ...(sourceProfile ? { sourceProfile } : {}),
-        ...(coverage ? { coverage } : {}),
-        ...(convergePasses
-            ? { convergeStorage: { passes: convergePasses } }
-            : {}),
-        ...(deferredCapabilities ? { deferredCapabilities } : {}),
         conditions,
     };
 }

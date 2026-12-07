@@ -41,10 +41,6 @@ import {
     mathArityAccepts,
     mathMemberAccess,
 } from "../compiler/math-intrinsics.js";
-import {
-    pinnedTranslationObserved,
-    TranslationActivity,
-} from "./translation-trace.js";
 import { cppIdentifier } from "../cpp-literals.js";
 import { isPinnedErrorCall } from "./pinned-error.js";
 import {
@@ -858,9 +854,6 @@ export interface PinnedIteration {
 
 export class PinnedNumericLowerer {
     private caughtSymbol: ts.Symbol | undefined;
-    readonly translationActivity = pinnedTranslationObserved()
-        ? new TranslationActivity()
-        : undefined;
     public constructor(
         private readonly file: ts.SourceFile,
         private readonly scope: PinnedNumericScope,
@@ -963,16 +956,8 @@ export class PinnedNumericLowerer {
 
     public statement(statement: ts.Statement, indent: string): string[] {
         this.sourceBindings.enter(statement);
-        this.translationActivity?.node(statement);
         const adapted = this.scope.statement?.(statement, this, indent);
-        if (adapted !== undefined) {
-            this.translationActivity?.request(
-                "statement",
-                statement,
-                this.file,
-            );
-            return [...adapted];
-        }
+        if (adapted !== undefined) return [...adapted];
         if (ts.isTryStatement(statement))
             return this.tryStatement(statement, indent);
         if (ts.isContinueStatement(statement) && !statement.label) {
@@ -3923,7 +3908,6 @@ export class PinnedNumericLowerer {
 
     public renderExpression(expression: ts.Expression): RenderedCpp {
         this.sourceBindings.enter(expression);
-        this.translationActivity?.node(expression);
         if (
             this.scope.expressionSpelling?.parentheses === "source" &&
             ts.isNonNullExpression(expression)
@@ -3938,8 +3922,6 @@ export class PinnedNumericLowerer {
         }
         const node = unwrapExpression(expression);
         const adapted = this.scope.expression?.(node, this);
-        if (adapted !== undefined)
-            this.translationActivity?.request("expression", node, this.file);
         const domain = adapted ?? this.expressionDomain(node);
         if (domain !== undefined)
             return typeof domain === "string" ? cppPrimary(domain) : domain;
@@ -4963,11 +4945,7 @@ export class PinnedNumericLowerer {
         // scratch it was specialized over. Only the caller can give that
         // spelling, so it is keyed by the call rather than the callee.
         const site = sourceEntry(this.scope.calls, node);
-        if (site) {
-            const result = site(args);
-            this.translationActivity?.request("call", node, this.file);
-            return result;
-        }
+        if (site) return site(args);
         const indexed = unwrapExpression(callee);
         const helper =
             this.helpers.size > 0 && ts.isIdentifier(indexed)
@@ -4976,7 +4954,6 @@ export class PinnedNumericLowerer {
         if (helper?.lambda !== undefined) {
             if (helper.arrow.parameters.length !== node.arguments.length)
                 this.fail(node, "value helper arity");
-            this.translationActivity?.request("call", node, this.file);
             return `${helper.lambda}(${args.join(", ")})`;
         }
         // `steps[s]!(i)` -- a call through a bound function list.
@@ -5085,11 +5062,7 @@ export class PinnedNumericLowerer {
         if (ts.isPropertyAccessExpression(callee)) {
             const method = this.scope.methods?.get(callee.name.text);
             const receiver = this.binding(callee.expression);
-            if (method && receiver) {
-                const result = method(receiver.cpp, args, receiver);
-                this.translationActivity?.request("method", node, this.file);
-                return result;
-            }
+            if (method && receiver) return method(receiver.cpp, args, receiver);
             // `edges[ei]!.place(...)` -- the receiver is an ELEMENT of a
             // bound list rather than a name. The element resolves through
             // the same owner lookup a read does, so a method on one
@@ -5104,11 +5077,6 @@ export class PinnedNumericLowerer {
                         args,
                         owner,
                     );
-                    this.translationActivity?.request(
-                        "method",
-                        node,
-                        this.file,
-                    );
                     return result;
                 }
             }
@@ -5120,11 +5088,7 @@ export class PinnedNumericLowerer {
               : undefined;
         if (!name) this.fail(node, "call target");
         const spelling = this.scope.calls.get(name);
-        if (spelling) {
-            const result = spelling(args);
-            this.translationActivity?.request("call", node, this.file);
-            return result;
-        }
+        if (spelling) return spelling(args);
         const member = ts.isPropertyAccessExpression(callee)
             ? callee
             : undefined;
@@ -5138,7 +5102,6 @@ export class PinnedNumericLowerer {
             if (args.length !== builtin.arity) {
                 this.fail(node, `'${name}' arity`);
             }
-            this.translationActivity?.request("call", node, this.file);
             return builtin.spell(args);
         }
         const math = mathMemberAccess(

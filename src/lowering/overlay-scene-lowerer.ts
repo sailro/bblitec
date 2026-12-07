@@ -25,7 +25,7 @@ const RENDERING_CONTEXTS = "engine.rendering_contexts";
  * The overlay shapes a native layer does not stand for, refused at
  * generation where the source shows them and at run time otherwise.
  */
-export const overlayRefusals = {
+const overlayRefusals = {
     auxiliarySurface:
         "An overlay of a scene on an auxiliary surface is not supported: that scene presents through its own frame graph.",
 } as const;

@@ -1,5 +1,3 @@
-// Closed video producers execute in Chromium; the bake records the video's frame as WebGPU imports it.
-import { dirname, resolve } from "node:path";
 import ts from "typescript";
 import { cachedBakeSync, moduleIdentity, type BakeKey } from "../bake-cache.js";
 import {
@@ -7,7 +5,6 @@ import {
     screenshotCaptureBrowserArgs,
 } from "../browser-harness.js";
 import type { ClosureModule } from "../executed-module-graph.js";
-import { findRepositoryRoot } from "../upstream-source.js";
 import { forEachAnalysisNode } from "./analysis-walk.js";
 import {
     browserTextureTargetExport,
@@ -19,12 +16,8 @@ import {
     sameFileClosure,
     singleReturnedExpression,
 } from "./browser-texture-function.js";
-import { EmissionWeakMap } from "./emission-transaction.js";
 import { evaluateInSharedPage } from "./generation-child.js";
-import type { LoweringServices } from "./lowering-services.js";
 import { resolvedSymbol } from "./symbols.js";
-import type { Value } from "./types.js";
-import { tryResolveFunctionDeclaration } from "./user-functions.js";
 import { isValueReference, functionKind } from "./syntax.js";
 
 /** The source shape a call site matched, before anything is executed. */
@@ -392,7 +385,7 @@ export function bakeExecutedVideoFunction(
 }
 
 /** The driver's JSON, validated into the typed bake the compiler consumes. */
-export function decodeExecutedVideoBake(
+function decodeExecutedVideoBake(
     shape: ExecutedVideoFunctionShape,
     text: string,
 ): ExecutedVideoBake {
@@ -421,20 +414,24 @@ export function decodeExecutedVideoBake(
 
 // ── Lowering ─────────────────────────────────────────────────────────────────
 
-interface ExecutedVideoCallContext extends Pick<
-    LoweringServices,
-    | "checker"
-    | "options"
-    | "executedVideoFunctions"
-    | "assetRegistry"
-    | "allocateTemporaryCppName"
-    | "cppString"
-    | "reachFeature"
-    | "emit"
-    | "fail"
-> {}
+/** A baked video's native creation and its method's readyState write. */
+export const BAKED_VIDEO = {
+    createCpp: (
+        asset: string,
+        video: Pick<
+            ExecutedVideoBake["video"],
+            "width" | "height" | "readyState"
+        >,
+    ): string =>
+        `bbl::create_baked_video(${asset}, ${video.width}u, ${video.height}u, ${video.readyState})`,
+    readyStateCpp: (video: string, readyState: number | string): string =>
+        `${video}->ready_state = ${readyState}`,
+    /** The frame's packaged asset source: the RGBA8 texels as WebGPU's import yields them. */
+    frameSource: (frame: Uint8Array): string =>
+        `data:application/octet-stream;base64,${Buffer.from(frame).toString("base64")}`,
+} as const;
 
-/** @unjournaled A pure function of the checked program (`programBakesVideos`). */
+/** A pure function of the checked program (`programBakesVideos`). */
 const bakingPrograms = new WeakMap<ts.Program, boolean>();
 
 /**
@@ -464,116 +461,4 @@ export function programBakesVideos(
         bakingPrograms.set(program, bakes);
     }
     return bakes;
-}
-
-/**
- * Whether `node` lies in the same-file closure of a bounded video producer:
- * the video element it creates is the one generation bakes.
- */
-export function inVideoProducer(
-    checker: ts.TypeChecker,
-    node: ts.Node,
-): boolean {
-    return node
-        .getSourceFile()
-        .statements.some(
-            (statement) =>
-                ts.isFunctionDeclaration(statement) &&
-                executedVideoFunctionShape(checker, statement) !== undefined &&
-                (sameFileClosure(checker, statement, () => false) ?? []).some(
-                    (member) =>
-                        member.pos <= node.pos && node.end <= member.end,
-                ),
-        );
-}
-
-const producerShapes = new EmissionWeakMap<
-    ts.Node,
-    ExecutedVideoFunctionShape | null
->();
-
-/**
- * Lower `await f()` when `f` is a bounded video producer.
- *
- * Returns undefined when the call is not that shape, so ordinary inlining
- * owns it. Once the shape matches, every later refusal fails: the source
- * produces a video, and a driver that could not reproduce it is a
- * generation error, not a fallback.
- */
-export function compileExecutedVideoFunctionCall(
-    context: ExecutedVideoCallContext,
-    call: ts.CallExpression,
-    callee: ts.Identifier,
-): Value | undefined {
-    const declaration = tryResolveFunctionDeclaration(context.checker, callee);
-    if (!declaration) return undefined;
-    let shape = producerShapes.get(declaration);
-    if (shape === undefined) {
-        shape =
-            executedVideoFunctionShape(context.checker, declaration) ?? null;
-        producerShapes.set(declaration, shape);
-    }
-    if (!shape) return undefined;
-    if (shape.refusal) context.fail(call, shape.refusal);
-    if (call.arguments.length !== 0) {
-        context.fail(
-            call,
-            `'${shape.name}' produces its video in the browser at generation and takes no arguments.`,
-        );
-    }
-    let bake: ExecutedVideoBake;
-    try {
-        bake = bakeExecutedVideoFunction(
-            shape,
-            findRepositoryRoot(dirname(resolve(context.options.fileName))),
-        );
-    } catch (error) {
-        context.fail(call, (error as Error).message);
-    }
-    context.executedVideoFunctions.add(shape.name);
-    context.reachFeature("material:shader-external-texture", call);
-    const frame = context.assetRegistry.registerAsset(
-        `data:application/octet-stream;base64,${Buffer.from(
-            bake.video.frame,
-        ).toString("base64")}`,
-        "pixels",
-    );
-    const cpp = context.allocateTemporaryCppName(`${shape.name}_video`);
-    context.emit({
-        kind: "declaration",
-        type: "const bbl::VideoHandle",
-        name: cpp,
-        initializer: `bbl::create_baked_video(bbl::asset_path(${context.cppString(frame.output)}), ${bake.video.width}u, ${bake.video.height}u, ${bake.video.readyState})`,
-    });
-    const video: Value = {
-        kind: "video",
-        dataType: { kind: "handle", handle: "video" },
-        cpp,
-    };
-    if (shape.member === undefined) return video;
-    const recordProperties: Record<string, Value> = { [shape.member]: video };
-    if (shape.method !== undefined) {
-        // The method writes the readyState generation measured it to leave;
-        // the bake refuses one that changes the frame, so the frame needs
-        // nothing.
-        const method = context.allocateTemporaryCppName(
-            `${shape.name}_${shape.method}`,
-        );
-        context.emit({
-            kind: "declaration",
-            type: "const bbl::js::Callback<void()>",
-            name: method,
-            initializer: `[${cpp}]() { ${cpp}->ready_state = ${bake.methodReadyState}; }`,
-        });
-        recordProperties[shape.method] = {
-            kind: "data",
-            cpp: method,
-            dataType: {
-                kind: "function",
-                parameters: [],
-                undefinedCompletion: true,
-            },
-        };
-    }
-    return { kind: "record", cpp: "", recordProperties };
 }

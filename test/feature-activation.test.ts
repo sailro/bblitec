@@ -1164,14 +1164,21 @@ test("every claimed reader of a runtime feature reads it", () => {
         .map((file) => readFileSync(file, "utf8"))
         .join("\n");
     const adaptations = readFileSync("src/compiler/adaptations.ts", "utf8");
-    // Past the compiler's own walk: the pipeline, the join, the lowerers and
-    // the composition read the finished feature list. The compiler's reach
-    // sites and this inventory are what the claim is about, not readers.
+    // Past the compilers' own walks: the pipeline, the join, the lowerers and
+    // the composition read the finished feature list. The reach sites (the
+    // IR and the operation tables) and this inventory are what the claim is
+    // about, not readers.
+    const reachSites = [
+        join("src", "feature-activation.ts"),
+        join("src", "engine-operations.ts"),
+        join("src", "pbr-layer-setters.ts"),
+    ];
     const readers = sourceFiles("src", [".ts"])
         .filter(
             (file) =>
                 !file.startsWith(join("src", "compiler")) &&
-                file !== join("src", "feature-activation.ts"),
+                !file.startsWith(join("src", "ir")) &&
+                !reachSites.includes(file),
         )
         .map((file) => readFileSync(file, "utf8"))
         .join("\n");

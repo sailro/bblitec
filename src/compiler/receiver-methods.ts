@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { EmissionSet } from "./emission-transaction.js";
 import {
     declarationInDefaultLibrary,
     declaredInDomLibrary,
@@ -8,12 +7,7 @@ import {
     calledDeclaration,
     namedMember,
 } from "./symbols.js";
-import {
-    callableParameterCount,
-    PRIMITIVE_KINDS,
-    unionMembers,
-    valueKindOf,
-} from "./type-facts.js";
+import { PRIMITIVE_KINDS, unionMembers, valueKindOf } from "./type-facts.js";
 import { unwrapExpression } from "./syntax.js";
 import {
     BIGINT_ARRAY_KINDS,
@@ -29,7 +23,7 @@ import {
  */
 
 /** Array methods that can change its length and invalidate element aliases. */
-export const resizingArrayMethods: ReadonlySet<string> = new EmissionSet([
+const resizingArrayMethods: ReadonlySet<string> = new Set([
     "push",
     "pop",
     "shift",
@@ -38,7 +32,7 @@ export const resizingArrayMethods: ReadonlySet<string> = new EmissionSet([
 ]);
 
 /** Array methods that mutate the receiver even when its length is unchanged. */
-export const mutatingArrayMethods: ReadonlySet<string> = new EmissionSet([
+export const mutatingArrayMethods: ReadonlySet<string> = new Set([
     ...resizingArrayMethods,
     "copyWithin",
     "fill",
@@ -47,15 +41,14 @@ export const mutatingArrayMethods: ReadonlySet<string> = new EmissionSet([
 ]);
 
 /** Array methods that change the receiver in place, keep its length and return it. */
-export const lengthPreservingArrayMethods: ReadonlySet<string> =
-    new EmissionSet(
-        [...mutatingArrayMethods].filter(
-            (method) => !resizingArrayMethods.has(method),
-        ),
-    );
+export const lengthPreservingArrayMethods: ReadonlySet<string> = new Set(
+    [...mutatingArrayMethods].filter(
+        (method) => !resizingArrayMethods.has(method),
+    ),
+);
 
 /** Map, Set, WeakMap and WeakSet methods that change the collection. */
-const collectionWritingMethods: ReadonlySet<string> = new EmissionSet([
+const collectionWritingMethods: ReadonlySet<string> = new Set([
     "add",
     "clear",
     "delete",
@@ -85,7 +78,7 @@ export const keyedCollectionKeyMethods: ReadonlySet<string> = new Set([
 ]);
 
 /** Typed array methods that change the array in place. */
-const typedArrayWritingMethods: ReadonlySet<string> = new EmissionSet([
+const typedArrayWritingMethods: ReadonlySet<string> = new Set([
     ...lengthPreservingArrayMethods,
     "set",
 ]);
@@ -159,7 +152,7 @@ export function libraryMethodWritesReceiver(
 }
 
 /** Data-container methods whose receiver is not mutated. */
-export const readOnlyDataMethods: ReadonlySet<string> = new EmissionSet([
+export const readOnlyDataMethods: ReadonlySet<string> = new Set([
     "at",
     "concat",
     "entries",
@@ -190,26 +183,8 @@ export const readOnlyDataMethods: ReadonlySet<string> = new EmissionSet([
     "with",
 ]);
 
-/**
- * Whether an array method's callback takes the receiver itself: the third
- * parameter of `(value, index, array)`, `reduce`'s fourth. A callback that
- * does reaches the receiver under a name of its own.
- */
-export function callbackTakesReceiver(
-    checker: ts.TypeChecker,
-    method: string,
-    callback: ts.Expression | undefined,
-): callback is ts.Expression {
-    const receiverParameter =
-        method === "reduce" || method === "reduceRight" ? 3 : 2;
-    return (
-        callback !== undefined &&
-        callableParameterCount(checker, callback) > receiverParameter
-    );
-}
-
 /** Library methods that call the function they are handed before returning. */
-const synchronousCallbackMethods: ReadonlySet<string> = new EmissionSet([
+const synchronousCallbackMethods: ReadonlySet<string> = new Set([
     "every",
     "filter",
     "find",
@@ -272,7 +247,7 @@ export function isListenerRegistration(
 }
 
 /** Methods that retain argument identity without mutating the argument itself. */
-export const storingDataMethods: ReadonlySet<string> = new EmissionSet([
+export const storingDataMethods: ReadonlySet<string> = new Set([
     "add",
     "concat",
     "fill",

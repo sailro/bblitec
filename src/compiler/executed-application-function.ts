@@ -48,7 +48,7 @@ import {
     hasDeclareModifier,
     isDeclaredInside,
 } from "./syntax.js";
-import { typeCanCarryReference, unionMembers } from "./type-facts.js";
+import { typeCanCarryReference } from "./type-facts.js";
 import { writesThroughTrackedRoot } from "./user-functions.js";
 import { writtenOnlyInDeadFunctions } from "./string-domain.js";
 import { pinnedModuleBinding } from "../lowering/pinned-shader-builders.js";
@@ -61,7 +61,7 @@ import { GenerationBlob } from "./generation-blob.js";
 import { isStaticMember } from "./class-members.js";
 
 /** A value generation hands the function or binds to a name it closes over. */
-export type ExecutedScalar = string | number | boolean;
+type ExecutedScalar = string | number | boolean;
 
 /** Fresh literal data passed into the closed generation realm. */
 export type ExecutedArgument =
@@ -129,6 +129,12 @@ export interface ExecutedFunctionContext {
      * value instead of evaluating it.
      */
     opaque?(identifier: ts.Identifier): boolean;
+    /**
+     * Whether the run may not write through its arguments: each crosses
+     * deep-frozen, so a write throws in the run's strict code and the run
+     * refuses (a pass over a document the program still holds).
+     */
+    readonly readOnlyArguments?: boolean;
     readonly unreadNumbers?: ReadonlyMap<
         number,
         {
@@ -225,7 +231,7 @@ export interface ExecutedResult {
  * or call's value (no arguments), with the realm's own JSON parser.
  * `label` names the target in refusals.
  */
-export function runApplicationFunction(
+function runApplicationFunction(
     context: ExecutedFunctionContext,
     target: ExecutedTarget,
     args: readonly (ExecutedArgument | undefined)[],
@@ -296,10 +302,15 @@ export function runApplicationFunction(
         "(value, lane, message) => { let owner = value; for (const key of lane.slice(0, -1)) owner = owner[key]; Object.defineProperty(owner, lane[lane.length - 1], { get() { throw new Error(message); }, enumerable: true }); }",
         realm,
     );
+    const freeze: unknown = vm.runInContext(
+        "(function freeze(value) { if (typeof value === 'object' && value !== null) { Object.freeze(value); for (const key of Object.keys(value)) freeze(value[key]); } return value; })",
+        realm,
+    );
     if (
         typeof parse !== "function" ||
         typeof plain !== "function" ||
-        typeof unread !== "function"
+        typeof unread !== "function" ||
+        typeof freeze !== "function"
     ) {
         throw new Error("A generation function realm has no JSON.parse.");
     }
@@ -312,7 +323,9 @@ export function runApplicationFunction(
         value: ExecutedArgument | undefined,
         index: number,
     ): unknown => {
-        const crossed = inRealm(value);
+        const crossed: unknown = context.readOnlyArguments
+            ? Reflect.apply(freeze, undefined, [inRealm(value)])
+            : inRealm(value);
         const numbers = context.unreadNumbers?.get(index);
         if (numbers)
             for (const lane of numbers.lanes)
@@ -589,29 +602,29 @@ function declaredNames(statement: ts.Statement): string[] {
 /** The analysis of one execution: what runs, and the text that runs it. */
 class ExecutedClosure {
     private readonly symbols: CompilerSymbols;
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly parts = new Map<ts.SourceFile, FilePart>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly enclosing = new Map<
         string,
         { declaration: ts.Declaration; value: ExecutedArgument }
     >();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly opaque = new Map<string, ts.Declaration>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly opaquePinned = new Set<string>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly heldPinned = new Set<string>();
     /**
-     * @unjournaled Scratch of one execution's analysis, discarded with it:
+     * Scratch of one execution's analysis, discarded with it:
      * the expressions writing module-scope state, each run after reporting
      * where it writes (`program`'s `written`), which refuses the run.
      */
     private readonly guardedWrites = new Set<ts.Node>();
-    /** @unjournaled Scratch of one execution's analysis, discarded with it. */
+    /** Scratch of one execution's analysis, discarded with it. */
     private readonly queue: Array<{ root: ts.Node; file: ts.SourceFile }> = [];
     /**
-     * @unjournaled Scratch of one execution's analysis, discarded with it:
+     * Scratch of one execution's analysis, discarded with it:
      * the deployment constants it reads, which run as their literals.
      */
     private readonly deployed = new Map<ts.Node, string | boolean | null>();
@@ -1331,27 +1344,6 @@ function opaqueValue(name: string): unknown {
         setPrototypeOf: () => refuse("changes"),
         apply: () => opaqueValue(`${name}()`),
         construct: () => opaqueValue(`new ${name}`) as object,
-    });
-}
-
-/**
- * Whether every value a name's type admits is an object the engine or the
- * host platform declares (a context, a mesh, a canvas): what a model run
- * holds opaque.
- */
-export function holdsEngineValue(
-    checker: ts.TypeChecker,
-    identifier: ts.Identifier,
-): boolean {
-    const type = checker.getNonNullableType(
-        checker.getTypeAtLocation(identifier),
-    );
-    const members = unionMembers(type);
-    return members.every((member) => {
-        const declaration = (member.aliasSymbol ?? member.getSymbol())
-            ?.declarations?.[0];
-        const origin = declaration && declarationOrigin(declaration);
-        return origin === "babylon" || origin === "dom" || origin === "webgpu";
     });
 }
 

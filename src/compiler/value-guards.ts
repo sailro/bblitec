@@ -82,12 +82,6 @@ export function writeGuardRejects(
     return false;
 }
 
-/**
- * The value a guard reads in a slot holding a record: an object, neither
- * an array nor a function.
- */
-export const HELD_RECORD: unknown = Object.freeze({});
-
 /** The key a slot access names: a property's name, a literal key, or the symbol of a key variable. */
 function slotKey(
     checker: ts.TypeChecker,

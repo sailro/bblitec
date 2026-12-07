@@ -15,12 +15,6 @@ import ts from "typescript";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { prepareAssetDecoders, type AssetDecoders } from "./asset-decoders.js";
 import {
-    CompileAsset,
-    CompileError,
-    surveySource,
-    compileSource,
-} from "./compiler.js";
-import {
     composeBillboardPickingShader,
     composeCloudPickingShader,
     composeDeformPickingShaders,
@@ -30,14 +24,13 @@ import {
     composeMeshPickingShader,
     composeThinInstancePickingShader,
 } from "./pinned-picking-shaders.js";
-import type { CompiledShaderProgram } from "./compiler.js";
 import type {
+    CompileAsset,
     CompileOptions,
     CompileResult,
     CompiledNodeParticles,
+    CompiledShaderProgram,
 } from "./compiler/types.js";
-import { SourceCoverage } from "./compiler/source-coverage.js";
-import { writeJsonRecord } from "./tooling/records.js";
 import {
     emitUpstreamGenerated,
     readPinnedMaxLights,
@@ -98,7 +91,11 @@ import {
     repositoryRelativePath,
 } from "./upstream-source.js";
 import { GeneratedTree } from "./generated-tree.js";
-import { asFeatures, projectFeatures } from "./compiler/output-projection.js";
+import {
+    asFeatures,
+    nodeHierarchyFeatures,
+    projectFeatures,
+} from "./compiler/output-projection.js";
 import { downloadCached } from "./asset-download-cache.js";
 import { readAssetBytesSync } from "./compiler/asset-bytes-sync.js";
 import { specifierSourceName } from "./compiler/syntax.js";
@@ -128,6 +125,7 @@ import {
     pinnedBuildConditions,
 } from "./compiler-node-flags.js";
 import { parseArguments } from "./cli-arguments.js";
+import { compileIrSource } from "./ir/compile.js";
 import {
     composeSplatModule,
     composeSplatShModule,
@@ -188,7 +186,7 @@ async function materializeAsset(
     outputPath: string,
     assetPayloads: ReadonlyMap<string, string>,
     sourceTextureReads = false,
-    nodeTransforms = false,
+    nodes = { nodeTransforms: false, nodeHierarchy: false },
     meshWalks: NonNullable<CompileResult["manifest"]["meshWalks"]> = [],
     decoders: AssetDecoders = {},
     boneControl = false,
@@ -299,7 +297,8 @@ async function materializeAsset(
                 source,
                 {
                     cameras: asset.gltfCameras === true,
-                    nodeTransforms,
+                    nodeTransforms: nodes.nodeTransforms,
+                    nodeHierarchy: nodes.nodeHierarchy,
                     boneControl,
                     cpuGeometry,
                     cpuTangents,
@@ -416,7 +415,8 @@ async function materializeAsset(
                   source,
                   {
                       cameras: asset.gltfCameras === true,
-                      nodeTransforms,
+                      nodeTransforms: nodes.nodeTransforms,
+                      nodeHierarchy: nodes.nodeHierarchy,
                       boneControl,
                       cpuGeometry,
                       cpuTangents,
@@ -695,76 +695,6 @@ async function bakeNodeParticleSystems(
     };
 }
 
-/**
- * `--survey`: lower the entry past every refusal and write the census in
- * place of a tree. The exit status reports whether the survey ran to the
- * end, not whether the entry generates.
- */
-function writeSurvey(
-    censusPath: string,
-    source: string,
-    compileOptions: CompileOptions,
-    { passes, entryOnly }: { passes?: number; entryOnly?: true },
-    leaveCoverage: () => void,
-): void {
-    // A survey of a large entry says where it is and leaves its census as
-    // it goes, and its far larger coverage every ten minutes: one stopped
-    // early is still read.
-    let coverageLeftAt = Date.now();
-    const { report } = surveySource(source, compileOptions, {
-        progress: {
-            report: (line) => console.error(line),
-            intervalMs: 60 * 1000,
-            census: (census) => {
-                writeJsonRecord(censusPath, census);
-                if (Date.now() - coverageLeftAt < 10 * 60 * 1000) return;
-                coverageLeftAt = Date.now();
-                leaveCoverage();
-            },
-        },
-        ...(passes ? { passLimit: passes } : {}),
-        ...(entryOnly ? { roots: false } : {}),
-    });
-    writeJsonRecord(censusPath, report);
-    console.log(
-        `Survey: ${report.statements.attempted} statement lowerings (${report.statements.rooted} in roots), ${report.statements.refused} refused ` +
-            `(${report.refusals.length} sites, ${report.classes.length} classes) -> ${censusPath}`,
-    );
-    for (const entry of report.classes.slice(0, 12)) {
-        const cascades =
-            entry.cascades > 0 ? `, ${entry.cascades} cascade(s)` : "";
-        console.log(
-            `  ${entry.sites} site(s)${cascades}, ${entry.occurrences} lowering(s), ${entry.rootOccurrences} in roots: ${entry.class}`,
-        );
-    }
-    if (!report.complete) {
-        console.error(`Survey incomplete: ${report.terminal}`);
-        for (const frame of report.terminalStack ?? [])
-            console.error(`    ${frame}`);
-        process.exitCode = 1;
-    }
-}
-
-/**
- * Runs `lower` under `--coverage`, writing what it observed when it ends.
- * `leave` writes what stands so far: a survey and a long compile call it
- * as they go, so one stopped early still leaves its furthest attempt's
- * coverage.
- */
-function withCoverage<T>(
-    path: string | undefined,
-    lower: (leave: () => void) => T,
-): T {
-    if (!path) return lower(() => {});
-    const coverage = new SourceCoverage();
-    const leave = (): void => writeJsonRecord(resolve(path), coverage.report());
-    try {
-        return coverage.run(() => lower(leave));
-    } finally {
-        leave();
-    }
-}
-
 async function main(): Promise<void> {
     const options = parseArguments(process.argv.slice(2));
     // The pin is read as the modules load, under the process's conditions;
@@ -798,9 +728,6 @@ async function main(): Promise<void> {
     const inputPath = evaluatedEntryPath(resolve(page?.entry ?? options.input));
     const source = readFileSync(inputPath, "utf8");
     const compileOptions: CompileOptions = {
-        ...(options.deferredCapabilities
-            ? { deferredCapabilities: options.deferredCapabilities }
-            : {}),
         fileName: inputPath,
         environment: options.environment,
         ...(page ? hostPageCompileOptions(page) : {}),
@@ -814,36 +741,11 @@ async function main(): Promise<void> {
         ...(options.publicDir ? { publicDir: options.publicDir } : {}),
         ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
         ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
-        ...(options.sourceProfile
-            ? { sourceProfile: options.sourceProfile }
-            : {}),
-        ...(options.convergeStorage
-            ? { convergeStorage: options.convergeStorage }
-            : {}),
     };
-    if (options.target.kind === "survey") {
-        const census = resolve(options.target.census);
-        const target = options.target;
-        withCoverage(options.coverage, (leave) =>
-            writeSurvey(census, source, compileOptions, target, leave),
-        );
-        return;
-    }
-    const outputPath = resolve(options.target.output);
-    // A long compile leaves its furthest attempt's coverage every ten minutes,
-    // between attempts, as a survey does: one stopped early is still read.
-    const result = withCoverage(options.coverage, (leave) => {
-        let coverageLeftAt = Date.now();
-        return compileSource(source, {
-            ...compileOptions,
-            readAssetBytes: readAssetBytesSync,
-            compileProgress: (line) => {
-                console.error(line);
-                if (Date.now() - coverageLeftAt < 10 * 60 * 1000) return;
-                coverageLeftAt = Date.now();
-                leave();
-            },
-        });
+    const outputPath = resolve(options.output);
+    const result = compileIrSource(source, {
+        ...compileOptions,
+        readAssetBytes: readAssetBytesSync,
     });
 
     // The frozen node-particle bake is a Chromium run that nothing between
@@ -889,7 +791,7 @@ async function main(): Promise<void> {
                 result.manifest.features.includes(
                     "material:source-texture-read",
                 ),
-                result.manifest.features.includes("scene:node-transforms"),
+                nodeHierarchyFeatures(result.manifest.features),
                 result.manifest.meshWalks,
                 decodersFor(asset),
                 result.manifest.features.includes("loader:gltf-bone-control"),
@@ -1185,7 +1087,7 @@ async function main(): Promise<void> {
                 result.manifest.features.includes(
                     "material:source-texture-read",
                 ),
-                result.manifest.features.includes("scene:node-transforms"),
+                nodeHierarchyFeatures(result.manifest.features),
                 result.manifest.meshWalks,
                 {},
                 result.manifest.features.includes("loader:gltf-bone-control"),
@@ -1838,7 +1740,7 @@ ${imageCodecLines || '    ""'}
 }
 
 main().catch((error: unknown) => {
-    if (error instanceof CompileError || error instanceof Error) {
+    if (error instanceof Error) {
         console.error(error.message);
     } else {
         console.error(String(error));

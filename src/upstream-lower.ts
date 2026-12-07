@@ -10,6 +10,7 @@ import {
 } from "./pinned-picking-shaders.js";
 import { CppDefinitions, type CppModule } from "./cpp-definitions.js";
 import { renderLoweredSourceUnits } from "./compiler/lowered-source-units.js";
+import { nodeHierarchyFeatures } from "./compiler/output-projection.js";
 import { createHash } from "node:crypto";
 import type { ComposedEsmShadow } from "./pinned-esm-shadow.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
@@ -409,7 +410,7 @@ import type {
     CompiledShaderProgram,
     GeometryOutputTaskManifest,
     PostProcessTaskManifest,
-} from "./compiler.js";
+} from "./compiler/types.js";
 import { blitVertexWgsl } from "./shader-builtins-utility.js";
 import {
     pinnedMipBlitModule,
@@ -807,7 +808,7 @@ interface SpriteProgramPermutation {
 }
 
 /** The independently reached pure-2D/depth and base/UV-scroll rows. */
-export function spritePermutations(options: {
+function spritePermutations(options: {
     pure: boolean;
     depthHosted: boolean;
     uvScroll: boolean;
@@ -840,7 +841,7 @@ export function spritePermutations(options: {
  * 1-based index), under a permutation. `sprite_program_stem`
  * (pal_gpu_sprites.hpp) names the same file from a layer's record.
  */
-export function spriteProgramStem(
+function spriteProgramStem(
     program: number,
     permutation: SpriteProgramPermutation,
 ): string {
@@ -853,7 +854,7 @@ export function spriteProgramStem(
     return `${base}${permutation.suffix}`;
 }
 /** Extra pinned origins implemented by the consolidated sprite_2d.cpp. */
-export const spriteCoreAdditionalProvenance = [
+const spriteCoreAdditionalProvenance = [
     {
         modulePath: "src/sprite/sprite-scene.ts",
         symbolName: "addDepthHostedSpriteLayerToScene",
@@ -1454,7 +1455,7 @@ ${lowerThinInstanceSync(context)}
                     features.includes("animation:managed-groups") ||
                     features.includes("animation:property"),
                 transformNodes: features.includes("mesh:transform-node"),
-                sceneNodeTransforms: features.includes("scene:node-transforms"),
+                sceneNodeTransforms: nodeHierarchyFeatures(features).retained,
                 mirroredMeshes: features.includes("mesh:mirrored"),
                 worldMatrixProviders: features.includes(
                     "mesh:world-matrix-provider",
@@ -2644,7 +2645,7 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
                     ),
                     pinnedSkeletonPalette:
                         options.pinnedSkeletonPalette ?? false,
-                    nodeTransforms: features.includes("scene:node-transforms"),
+                    nodeTransforms: nodeHierarchyFeatures(features).retained,
                     nonTrianglePrimitives: options.nonTrianglePrimitives,
                     gaussianSplats: options.gaussianSplats,
                     compressedImages: options.compressedImages,

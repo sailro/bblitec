@@ -347,6 +347,8 @@ public:
     std::optional<double> animation_frame_timestamp() const { return animation_frame_timestamp_; }
     std::uint64_t capture_frame_count() const { return surface_.capture_frame_count_; }
     bool last_frame_capture_ready() const { return last_frame_capture_ready_; }
+    /** Whether the canvas's capture readiness holds now (`OffscreenSurface::capture_ready_now`). */
+    bool capture_ready_now() const { return surface_.capture_ready_now(); }
 
     class Binding {
     public:

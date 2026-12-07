@@ -11,6 +11,9 @@ SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine, SpriteRenderTextureHa
                                            GridSpriteAtlasOptions options);
 inline SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine, const StoredTexture& texture,
                                                   GridSpriteAtlasOptions options) {
+    // A sprite render target held as a file texture: its own atlas.
+    if (const auto* target = stored_sprite_render_texture(texture))
+        return create_grid_sprite_atlas(engine, *target, options);
     return std::visit(
         [&](const auto& stored) { return create_grid_sprite_atlas(engine, stored, options); },
         texture);

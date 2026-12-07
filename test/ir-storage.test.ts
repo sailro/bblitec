@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { resolve } from "node:path";
+import test from "node:test";
+import ts from "typescript";
+import { createCompilerProgram } from "../src/compiler/program.js";
+import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
+import { lowerProgram } from "../src/ir/frontend.js";
+import { analyzeStorage, representationOf } from "../src/ir/storage.js";
+import { walkFunction } from "../src/ir/walk.js";
+
+/** A checked program, and the type of the first node its text names. */
+function checked(source: string) {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker } = createCompilerProgram(source, fileName);
+    const file = program.getSourceFile(fileName)!;
+    const find = (text: string): ts.Node => {
+        let found: ts.Node | undefined;
+        const visit = (node: ts.Node): void => {
+            if (!found && node.getText(file) === text) found = node;
+            else ts.forEachChild(node, visit);
+        };
+        visit(file);
+        assert.ok(found, text);
+        return found;
+    };
+    return {
+        checker,
+        type: (text: string) => checker.getTypeAtLocation(find(text)),
+    };
+}
+
+test("layouts flow through parameters, fields, array elements and callbacks", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Point { x: number }
+function read(at: Point): number { return at.x; }
+const a = { x: 1 };
+const b = { x: 2, y: 3 };
+read(a); read(b);
+const holder = { at: a };
+holder.at;
+[a].map((each: Point) => each.x);
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const layout = (text: string): IrLayout => {
+        const found = ir.layouts.find(
+            (each) => each.site.getText(sourceFile) === text,
+        );
+        assert.ok(found, text);
+        return found;
+    };
+    const parameter = (name: string): IrLocal => {
+        const found = ir.functions
+            .flatMap((fn) => fn.parameters)
+            .find((each) => each.local.name === name);
+        assert.ok(found, name);
+        return found.local;
+    };
+    const layoutA = layout("{ x: 1 }");
+    const layoutB = layout("{ x: 2, y: 3 }");
+    const layoutHolder = layout("{ at: a }");
+    const heldReads: IrExpression[] = [];
+    walkFunction(ir.entry, (expression) => {
+        if (expression.kind === "property" && expression.name === "at")
+            heldReads.push(expression);
+    });
+    assert.equal(heldReads.length, 1);
+    const at = parameter("at");
+    const ids = (layouts: readonly IrLayout[]): number[] =>
+        layouts.map((each) => each.id);
+    assert.deepEqual(ids(storage.layouts(at)), [layoutA.id, layoutB.id]);
+    assert.deepEqual(ids(storage.layouts(parameter("each"))), [layoutA.id]);
+    assert.deepEqual(ids(storage.layouts(heldReads[0]!)), [layoutA.id]);
+    assert.deepEqual(
+        ids(
+            storage.layouts({
+                layout: layoutHolder,
+                field: layoutHolder.fields[0]!,
+            }),
+        ),
+        [layoutA.id],
+    );
+    // Literals of different keys held together are one native struct.
+    assert.deepEqual(storage.representation(at), {
+        kind: "struct",
+        id: layoutA.id,
+        absent: "none",
+    });
+    assert.deepEqual(representationOf(checker, checker.getNumberType()), {
+        kind: "number",
+    });
+});
+
+test("a value whose type mixes kinds is dynamic; a nullable object keeps its absence", () => {
+    const { checker, type } = checked(`
+        declare const mixed: string | number;
+        declare const maybe: { x: number } | undefined;
+        declare const list: number[] | null;
+        declare const callback: (value: number) => string;
+        console.log(mixed, maybe, list, callback);
+    `);
+    assert.deepEqual(representationOf(checker, type("mixed")), {
+        kind: "dynamic",
+    });
+    assert.deepEqual(representationOf(checker, type("maybe")), {
+        kind: "object",
+        absent: "undefined",
+    });
+    assert.deepEqual(representationOf(checker, type("list")), {
+        kind: "array",
+        element: { kind: "number" },
+        absent: "null",
+    });
+    assert.deepEqual(representationOf(checker, type("callback")), {
+        kind: "function",
+        parameters: [{ kind: "number" }],
+        result: { kind: "string" },
+        absent: "none",
+    });
+});
+test("a store of an undefined constant is held dynamic, whatever its place's type", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `class Counter {
+    readonly id: number;
+    constructor() { this.id = 1; }
+}
+new Counter();
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const stores: string[] = [];
+    for (const fn of ir.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.value.kind === "constant" &&
+                expression.value.value === undefined
+            )
+                stores.push(storage.representation(expression).kind);
+        });
+    // The declared field's first value, before the constructor stores 1.
+    assert.deepEqual(stores, ["dynamic"]);
+});
+
+test("holds natively what the program keeps to itself: literals, arrays, maps, typed arrays and class instances", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Point { x: number; y: number }
+class Grid {
+    readonly cells = new Uint8Array(16);
+    readonly names = new Map<string, Point>();
+    at(index: number): number { return this.cells[index]!; }
+}
+const points: Point[] = [{ x: 1, y: 2 }];
+const grid = new Grid();
+grid.names.set("a", points[0]!);
+const shown = { label: "points" };
+console.log(grid.at(1), points.length, shown);
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const held = (name: string) => {
+        const found = ir.entry.locals.find((each) => each.name === name);
+        assert.ok(found, name);
+        return storage.representation(found);
+    };
+    const grid = ir.classes.find((cls) => cls.name === "Grid")!;
+    const instances = storage.instances(grid);
+    assert.equal(instances.kind, "struct");
+    // Its fields: a typed array of bytes, a map of strings to the points.
+    const fields =
+        instances.kind === "struct"
+            ? storage
+                  .nativeStructs()
+                  .find((struct) => struct.id === instances.id)!
+                  .fields.map((field) => field.representation.kind)
+            : [];
+    assert.deepEqual(fields, ["typed-numbers", "typed-map"]);
+    const points = held("points");
+    assert.equal(points.kind, "typed-array");
+    assert.equal(
+        points.kind === "typed-array" ? points.element.kind : undefined,
+        "struct",
+    );
+    // A literal a library operation reads is a dynamic object.
+    assert.notEqual(held("shown").kind, "struct");
+});
+
+test("holds a closure only called and handed on as its cells; others are boxed", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `function visit(n: number, at: (i: number) => number): number {
+    let total = 0;
+    for (let i = 0; i < n; i++) total += at(i);
+    return total;
+}
+function either(f: (i: number) => number): number {
+    return f(1);
+}
+function factorial(n: number): number {
+    const step = (k: number): number => (k <= 1 ? 1 : k * step(k - 1));
+    return step(n);
+}
+const scale = 3;
+const at = (i: number) => i * scale;
+const shown = (i: number) => i + 1;
+console.log(visit(4, at), either(shown), either((i) => i), shown, factorial(3));
+`,
+        fileName,
+    );
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const parameter = (name: string) =>
+        storage.representation(
+            ir.functions.find((fn) => fn.name === name)!.parameters.at(-1)!
+                .local,
+        ).kind;
+    // One closure, only called and handed on: its cells, called directly.
+    assert.equal(parameter("visit"), "closure");
+    const step = ir.functions
+        .find((fn) => fn.name === "factorial")!
+        .locals.find((local) => local.name === "step")!;
+    // A closure its own cell holds has no type of its own.
+    assert.notEqual(storage.representation(step).kind, "closure");
+    // Two closures reach one parameter, and one is read as a value.
+    assert.notEqual(parameter("either"), "closure");
+});
+
+test("reports why storage holds each value dynamically", () => {
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `type Spec = (number | string)[];
+const specs: Spec[] = [[1, "a"], [2, "b"]];
+const label: string | number = Math.random() > 0.5 ? "x" : 1;
+const point = { x: 1 };
+console.log(specs.length, label, point.x, point);
+`,
+        fileName,
+    );
+    const report = analyzeStorage(
+        lowerProgram(program, checker, sourceFile),
+        checker,
+    ).report();
+    const shown = report.join("\n");
+    // A tuple's elements, of no one native kind, decide its array.
+    assert.match(
+        shown,
+        /^allocation\tarray at ir-storage\.ts:2:24\tits elements are of no one native kind$/m,
+    );
+    // A local's type mixing kinds.
+    assert.match(
+        shown,
+        /^local\tlabel at ir-storage\.ts:3:7\tits type, string \| number$/m,
+    );
+    // An object given to a use native code does not spell.
+    assert.match(
+        shown,
+        /^allocation\tobject literal at ir-storage\.ts:4:15\ta use native code does not spell: local in CallExpression console\.log at ir-storage\.ts:5:\d+$/m,
+    );
+});

@@ -46,7 +46,8 @@ bool is_file(const std::string& path);
 std::string join_path(const std::string& root, const std::string& relative_path);
 std::string parent_path(const std::string& path);
 std::string executable_directory();
-std::string environment_variable(const char* name);
+/** A process environment variable's value, empty when it is not set (defined in pal.cpp; test fixtures stub it). */
+[[nodiscard]] std::string environment_variable(const char* name);
 /**
  * Durable per-user key/value storage: the platform service behind Web
  * Storage. The root is the host's own preference directory

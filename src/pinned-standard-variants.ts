@@ -1622,7 +1622,7 @@ export interface PinnedStandardExtensionWriter {
  * the textured one once `processAreaLightTexture` is. Another extension
  * with a writer has no lowering here and refuses.
  */
-export async function standardExtensionWriters(
+async function standardExtensionWriters(
     lightings: readonly RectAreaLightingMode[] | undefined,
 ): Promise<readonly PinnedStandardExtensionWriter[]> {
     await registerStandardExtensions();

@@ -28,7 +28,7 @@ import { RendererFidelityManifest } from "../fidelity.js";
 import type {
     CompiledShaderProgram,
     GeometryOutputTaskManifest,
-} from "../compiler.js";
+} from "../compiler/types.js";
 import { emitNativeWgslProgram } from "../shader-wgsl-emitter.js";
 import {
     pinnedShaderDefineText,

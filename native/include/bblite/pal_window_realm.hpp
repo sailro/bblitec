@@ -13,6 +13,11 @@ namespace bbl::pal {
  * consumes immutable snapshots and never accesses these objects or callbacks. */
 Engine& window_document_engine();
 const void* window_document_identity();
+/**
+ * `globalThis[name] = hook`, a function the program hangs on the Window for its test
+ * harness and never reads back: the input replay's `GlobalCall@name` calls it.
+ */
+void define_window_hook(std::string name, js::Callback<void()> hook);
 js::Promise<js::PromiseVoid> window_clipboard_write(std::string text);
 /**
  * `alert(message)` (`confirm` false) and `confirm(message)`: a modal SDL message box on the

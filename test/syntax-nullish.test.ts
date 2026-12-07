@@ -6,7 +6,6 @@ import {
     isNullishLiteral,
     nullishComparison,
     nullishLiteral,
-    typeMayHoldNullish,
 } from "../src/compiler/symbols.js";
 import {
     equalityOperator,
@@ -85,9 +84,6 @@ test("a nullish comparison names the tested side and its strictness", () => {
             undefined,
         ],
     );
-    const tested = comparisons[0]!.tested;
-    assert.ok(typeMayHoldNullish(checker, tested, "null"));
-    assert.ok(!typeMayHoldNullish(checker, tested, "undefined"));
 });
 
 test("a test of truthiness passes no reference on", () => {

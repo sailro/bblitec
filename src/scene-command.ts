@@ -315,9 +315,6 @@ function compilerArguments(scene: SceneDefinition): string[] {
         arguments_.push("--search", scene.parity.referenceSearch);
         arguments_.push("--initial-search", "");
     }
-    if (scene.deferredCapabilities !== undefined) {
-        arguments_.push("--deferred-capabilities", scene.deferredCapabilities);
-    }
     for (const condition of scene.conditions ?? [])
         arguments_.push("--condition", condition);
     if (
@@ -326,9 +323,6 @@ function compilerArguments(scene: SceneDefinition): string[] {
     ) {
         arguments_.push("--id-diagnostics");
     }
-    // Diagnostic CPU scopes for the named source functions (docs/debugging.md).
-    const sourceProfile = process.env.BBLITE_SOURCE_PROFILE;
-    if (sourceProfile) arguments_.push("--source-profile", sourceProfile);
     return arguments_;
 }
 
@@ -344,6 +338,11 @@ async function compile(idOrSource: string): Promise<void> {
     );
 }
 
+/**
+ * Generates each stale scene, then specializes the physics debug geometry
+ * of each one a physics viewer reaches from its own build's construction
+ * (`specializePhysicsDebugGeometry`).
+ */
 async function compileScenes(
     selected: readonly SceneDefinition[],
 ): Promise<void> {
@@ -2577,15 +2576,11 @@ async function runCapture(
 
 /**
  * `scene -- survey <entry.ts>`: how far an external entry is from
- * compiling, before any work on it. Two readings into
- * `artifacts/survey/<directory>-<stem>/`: the compile census (`census.json`:
- * every refusal the lowering reaches, with its site, message and cascades,
- * from `bblitec --survey`; no tree is written) and the API readiness
- * (`api/report.html`: the pinned declarations the entry references, credited
- * by the collected evidence). The census exits nonzero when the survey ran
- * incomplete; the readiness report still follows.
+ * compiling, before any work on it: its API readiness
+ * (`artifacts/survey/<directory>-<stem>/api/report.html`: the pinned
+ * declarations the entry references, credited by the collected evidence).
  */
-async function runSurvey(entry: string): Promise<boolean> {
+async function runSurvey(entry: string): Promise<void> {
     const entryPath = resolve(entry);
     if (!existsSync(entryPath) || !statSync(entryPath).isFile()) {
         throw new Error(
@@ -2599,20 +2594,6 @@ async function runSurvey(entry: string): Promise<boolean> {
         ),
     );
     mkdirSync(directory, { recursive: true });
-    const census = join(directory, "census.json");
-    let completed = true;
-    try {
-        run(process.execPath, [
-            ...COMPILER_NODE_FLAGS,
-            join(compilerDistSource(), "cli.js"),
-            entryPath,
-            "--survey",
-            census,
-        ]);
-    } catch (error) {
-        completed = false;
-        console.error(`survey: census incomplete: ${(error as Error).message}`);
-    }
     const { writeProjectApiReport } = await import("./api-command.js");
     // A page's readiness is its entry's, whatever the page holds.
     const { isHostPagePath, readHostPageEntry } =
@@ -2622,7 +2603,6 @@ async function runSurvey(entry: string): Promise<boolean> {
         : entryPath;
     await writeProjectApiReport(apiEntry, join(directory, "api"));
     console.log(`Survey: ${directory}`);
-    return completed;
 }
 
 /**
@@ -3158,7 +3138,10 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "compile",
         argument: SCENE_OR_ALL_ARGUMENT,
-        flags: { value: AD_HOC_SOURCE_FLAGS, boolean: ["--cold"] },
+        flags: {
+            value: [...AD_HOC_SOURCE_FLAGS],
+            boolean: ["--cold"],
+        },
         summary: "generate C++, WGSL, assets and manifests",
         lock: true,
     },
@@ -3308,7 +3291,7 @@ const COMMANDS: readonly CommandSpec[] = [
         argument: "<entry.ts|page.html>",
         flags: {},
         summary:
-            "compile census and API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
+            "API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
         lock: true,
     },
 ];
@@ -3521,7 +3504,7 @@ async function main(): Promise<void> {
             if (!runNeutralityReport(id!).neutral) process.exitCode = 1;
             return;
         case "survey":
-            if (!(await runSurvey(id!))) process.exitCode = 1;
+            await runSurvey(id!);
             return;
         default:
             throw new Error(`Unknown command '${command}'.\n\n${usage()}`);

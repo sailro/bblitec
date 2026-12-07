@@ -18,33 +18,7 @@
  * only at a function-like whose return is its own.
  */
 import ts from "typescript";
-import {
-    findAnalysisNode,
-    findAnalysisNodeWithState,
-} from "./analysis-walk.js";
-import { unwrapExpression } from "./syntax.js";
-import { calledDeclaration } from "./symbols.js";
-
-/**
- * Emit one body until its lowered control flow leaves (true) or, given
- * `staticIterationCompleted`, a static unrolled iteration completes (false):
- * what follows either is unreachable in this emission.
- */
-export function emitReachableStatements(
-    context: {
-        emitStatement(statement: ts.Statement): void;
-        statementTerminatesAfterLowering(statement: ts.Statement): boolean;
-        staticIterationCompleted?(): boolean;
-    },
-    statements: readonly ts.Statement[],
-): boolean {
-    for (const statement of statements) {
-        context.emitStatement(statement);
-        if (context.statementTerminatesAfterLowering(statement)) return true;
-        if (context.staticIterationCompleted?.()) return false;
-    }
-    return false;
-}
+import { findAnalysisNodeWithState } from "./analysis-walk.js";
 
 interface LoopControlQuery {
     /** Count `break` (default true). */
@@ -107,11 +81,6 @@ export function forEachReturn(
         );
 }
 
-interface ReturnQuery {
-    /** Count only a `return` that carries a value (default: any `return`). */
-    readonly valued?: boolean;
-}
-
 /** The `return` a block body ends with, or undefined (a concise body, another statement). */
 export function finalReturn(
     body: ts.Node | undefined,
@@ -119,53 +88,4 @@ export function finalReturn(
     if (!body || !ts.isBlock(body)) return undefined;
     const last = body.statements.at(-1);
     return last && ts.isReturnStatement(last) ? last : undefined;
-}
-
-/** The first `return` below the roots, in source order, or undefined. */
-export function firstReturn(
-    roots: readonly ts.Node[],
-    query: ReturnQuery = {},
-): ts.ReturnStatement | undefined {
-    for (const root of roots) {
-        const found = findAnalysisNode(
-            root,
-            (node): node is ts.ReturnStatement =>
-                ts.isReturnStatement(node) &&
-                (!query.valued || !!node.expression),
-            { functions: "skip" },
-        );
-        if (found) return found;
-    }
-    return undefined;
-}
-
-/**
- * A call that cannot return: TypeScript's own rule, a callee whose declared
- * return type is written `never`. A call typed never only because an argument
- * narrowed to never (`appendChild<T>(node: T)` over a narrowed `T`) still
- * returns: that narrowing assumes property reads that run time can change.
- */
-export function callsNever(
-    checker: ts.TypeChecker,
-    expression: ts.Expression,
-): boolean {
-    const call = unwrapExpression(expression, { await: true });
-    if (!ts.isCallExpression(call)) return false;
-    const declaration = calledDeclaration(checker, call);
-    return (
-        declaration !== undefined &&
-        "type" in declaration &&
-        declaration.type?.kind === ts.SyntaxKind.NeverKeyword
-    );
-}
-
-/** A `return` of a never-typed call: it throws where it stands. */
-export function returnsNever(
-    checker: ts.TypeChecker,
-    statement: ts.ReturnStatement,
-): boolean {
-    return (
-        statement.expression !== undefined &&
-        callsNever(checker, statement.expression)
-    );
 }

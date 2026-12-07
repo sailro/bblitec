@@ -1,6 +1,5 @@
 #pragma once
 
-#include <bblite/deferred_capability.hpp>
 #include <bblite/js_data.hpp>
 #include <bblite/js_error.hpp>
 

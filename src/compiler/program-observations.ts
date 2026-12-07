@@ -280,7 +280,7 @@ function isCollectionSite(node: ts.Node): node is CollectionSite {
               namesCollection(node.type);
 }
 
-/** @unjournaled A pure function of the checked program, kept across replays. */
+/** A pure function of the checked program. */
 const observations = new WeakMap<ts.Program, ProgramObservations>();
 
 /** The `Object` statics whose result or target has a prototype of the caller's choosing, or none. */
@@ -293,11 +293,7 @@ const FOREIGN_PROTOTYPE_STATICS = new Set([
 const MATCH_RESULTS = new Set(["RegExpMatchArray", "RegExpExecArray"]);
 
 /** The array methods that compare their argument with elements by identity. */
-export const IDENTITY_SEARCHES = new Set([
-    "includes",
-    "indexOf",
-    "lastIndexOf",
-]);
+const IDENTITY_SEARCHES = new Set(["includes", "indexOf", "lastIndexOf"]);
 const ENUMERATING_STATICS = new Set([
     "keys",
     "values",
@@ -1217,7 +1213,7 @@ export interface CollectionView {
     readonly site: ts.Node;
 }
 
-/** @unjournaled A pure function of the checked program, kept across replays. */
+/** A pure function of the checked program. */
 const views = new WeakMap<
     ts.Program,
     ReadonlyMap<ts.Type, readonly CollectionView[]>

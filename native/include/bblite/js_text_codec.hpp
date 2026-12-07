@@ -27,6 +27,24 @@ using TextDecoder = Ref<TextDecoderOptions>;
 struct TextEncoderTag {};
 using TextEncoder = Ref<TextEncoderTag>;
 
+/**
+ * Whether an encoding label names UTF-8, the one encoding the decoder decodes:
+ * the Encoding Standard's labels, after ASCII whitespace is trimmed, in any case.
+ */
+[[nodiscard]] inline bool is_utf8_label(std::string_view label) {
+    constexpr std::string_view whitespace = " \t\n\f\r";
+    const auto first = label.find_first_not_of(whitespace);
+    if (first == std::string_view::npos)
+        return false;
+    const auto name = string_lower(
+        std::string(label.substr(first, label.find_last_not_of(whitespace) - first + 1)));
+    for (const std::string_view utf8 : {"unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8",
+                                        "utf-8", "utf8", "x-unicode20utf8"})
+        if (name == utf8)
+            return true;
+    return false;
+}
+
 [[nodiscard]] inline TextDecoder make_text_decoder(bool fatal, bool ignore_bom) {
     TextDecoderOptions options;
     options.fatal = fatal;

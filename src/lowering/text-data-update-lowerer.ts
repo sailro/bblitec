@@ -1,3 +1,4 @@
+import { assetPathCpp } from "../compiler/assets.js";
 import { doubleLiteral, stringLiteral } from "../cpp-literals.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
 import { LoweringContext } from "./context.js";
@@ -48,7 +49,7 @@ export function compiledTextDataSource(
 ): string {
     const model = textRecordModel(context);
     const asset = (output: string): string =>
-        `bbl::pal::read_binary_file(bbl::asset_path(${stringLiteral(output)}))`;
+        `bbl::pal::read_binary_file(${assetPathCpp(output)})`;
     const staticRows = rows.filter((row) => row.data);
     const liveRows = rows.filter((row) => row.repertoire);
     const compiled = staticRows.map(

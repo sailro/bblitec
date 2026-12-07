@@ -45,11 +45,8 @@ import {
     accessedPropertySymbol,
 } from "./symbols.js";
 import { collectionViews } from "./program-observations.js";
-import { doubleCpp } from "../cpp-literals.js";
 import { foldNumericBinary } from "../lowering/pinned-operators.js";
 import { numberFormatOf } from "./number-intrinsics.js";
-import type { LoweringServices } from "./lowering-services.js";
-import { readsNativeStorage, snapshotReadCpp, type Value } from "./types.js";
 import { isRebound } from "./binding-rebinds.js";
 import {
     evaluationContainer,
@@ -682,7 +679,7 @@ function freshValue(
     );
 }
 
-/** @unjournaled Pure functions of the checked source, kept across replays. */
+/** Pure functions of the checked source. */
 const ownedObjects = new WeakMap<ts.Node, ReadonlySet<ts.Symbol>>();
 
 /**
@@ -983,29 +980,27 @@ const pinnedOrders = new WeakMap<EngineBodies, EvaluationOrder>();
 const programOrders = new WeakMap<ts.TypeChecker, EvaluationOrder>();
 
 export class EvaluationOrder {
-    /** @unjournaled A cache of one unit's own accesses, from its source alone. */
+    /** A cache of one unit's own accesses, from its source alone. */
     private readonly direct = new Map<Unit, DirectAccess>();
-    /** @unjournaled A cache of one unit's reachable accesses, from source alone. */
+    /** A cache of one unit's reachable accesses, from source alone. */
     private readonly summaries = new Map<Unit, Access>();
-    /** @unjournaled `summaries` as the order question sees them, from source alone. */
+    /** `summaries` as the order question sees them, from source alone. */
     private readonly orderSummaries = new Map<Unit, Access>();
-    /** @unjournaled A cache of one region's footprint, from source alone. */
+    /** A cache of one region's footprint, from source alone. */
     private readonly regions = new WeakMap<ts.Node, Access>();
-    /** @unjournaled A cache of one node's reachable accesses, from source alone. */
+    /** A cache of one node's reachable accesses, from source alone. */
     private readonly accesses = new WeakMap<ts.Node, Access>();
-    /** @unjournaled A cache of whether one unit answers from its arguments alone. */
-    private readonly deterministic = new Map<Unit, boolean>();
-    /** @unjournaled Module effects depend only on checked source bodies, one map per `ModuleEffectMode`. */
+    /** Module effects depend only on checked source bodies, one map per `ModuleEffectMode`. */
     private readonly moduleEffects = {
         abrupt: new WeakMap<ts.Node, boolean>(),
         completing: new WeakMap<ts.Node, boolean>(),
     };
-    /** @unjournaled Different initializers share the effects of their checked callees, one map per `ModuleEffectMode`. */
+    /** Different initializers share the effects of their checked callees, one map per `ModuleEffectMode`. */
     private readonly moduleUnitEffects = {
         abrupt: new WeakMap<Unit, boolean>(),
         completing: new WeakMap<Unit, boolean>(),
     };
-    /** @unjournaled The library's `any[]` (`mayHoldArray`), null without one. */
+    /** The library's `any[]` (`mayHoldArray`), null without one. */
     private anyArray: ts.Type | null | undefined;
 
     public constructor(
@@ -1031,11 +1026,6 @@ export class EvaluationOrder {
             programOrders.set(checker, order);
         }
         return order;
-    }
-
-    /** Whether a call into the engine reads its pinned bodies: an answer kept by program depends on it. */
-    public get readsEngineBodies(): boolean {
-        return this.engine !== undefined;
     }
 
     /**
@@ -1066,76 +1056,6 @@ export class EvaluationOrder {
     public touchesStorage(node: ts.Node): boolean {
         const access = this.access(node);
         return touchesAnything(access.reads) || touchesAnything(access.writes);
-    }
-
-    /** Whether evaluating `node` can write any variable or object state. */
-    public writesStorage(node: ts.Node): boolean {
-        return touchesAnything(this.access(node).writes);
-    }
-
-    /** Whether evaluation can change any array's elements or membership. */
-    public mayWriteArray(node: ts.Node): boolean {
-        const writes = this.access(node).writes;
-        return writes.any || writes.arrays;
-    }
-
-    /**
-     * Whether calling the function `callback` denotes can write an array or
-     * `variable`: a function literal or a named function answers from its
-     * body and everything it reaches, a function of the language's library
-     * writes neither, and any other function value may write anything. A
-     * write to an object no array can be (a record's field, a Map) is no
-     * array's.
-     */
-    public callbackMayWrite(
-        callback: ts.Expression,
-        variable: ts.Symbol | undefined,
-    ): boolean {
-        const expression = unwrapExpression(callback);
-        const unit =
-            ts.isArrowFunction(expression) ||
-            ts.isFunctionExpression(expression)
-                ? expression
-                : this.namedFunction(expression);
-        if (!unit)
-            return !declaredInDefaultLibrary(
-                resolvedSymbol(this.checker, expression),
-            );
-        const writes = this.summary(unit).writes;
-        return (
-            writes.any ||
-            writes.arrays ||
-            (variable !== undefined && writes.variables.has(variable))
-        );
-    }
-
-    /**
-     * Whether running `unit` touches no storage outside its own frame, with
-     * everything it calls, and asks nothing of the host: its result is a
-     * function of its arguments alone.
-     */
-    public isPure(unit: ts.FunctionLikeDeclaration): boolean {
-        const summary = this.summary(unit);
-        return (
-            !touchesAnything(summary.reads) &&
-            !touchesAnything(summary.writes) &&
-            this.answersFromArguments(unit)
-        );
-    }
-
-    /**
-     * `isPure`'s rule for an expression: evaluating `node` earlier or later
-     * gives the same value and no effect. It touches no storage, and each
-     * call it makes, with everything that call reaches, answers from its
-     * arguments.
-     */
-    public isPureExpression(node: ts.Node): boolean {
-        return (
-            !this.touchesStorage(node) &&
-            this.callsAnswer([node], (units) =>
-                units.every((unit) => this.answersFromArguments(unit)),
-            )
-        );
     }
 
     /**
@@ -1463,76 +1383,6 @@ export class EvaluationOrder {
         return true;
     }
 
-    /**
-     * Whether every call `unit` makes, with the functions and accessors it
-     * reaches, answers from its arguments. The storage model above treats a
-     * library call on a global (`Date.now()`, `performance.now()`,
-     * `localStorage.getItem`) as touching no program state, which orders
-     * operands correctly but says nothing of the clock, the page or the
-     * network behind it. So only the library functions known to answer
-     * from their arguments qualify: `Math`'s but `random`, the primitive
-     * conversions, and a primitive receiver's own methods other than the
-     * locale-dependent ones. An engine call, a construction of a library
-     * class, a callback handed to the library, and a call the analysis
-     * cannot follow do not. The units checked are the ones `summary`
-     * reaches, getters and setters included.
-     */
-    private answersFromArguments(unit: Unit): boolean {
-        const known = this.deterministic.get(unit);
-        if (known !== undefined) return known;
-        const reached = new Set<Unit>([unit]);
-        const pending: Unit[] = [unit];
-        let answers = true;
-        for (let next = pending.pop(); next && answers; next = pending.pop()) {
-            answers = this.callsAnswerFromArguments(next);
-            this.directAccess(next).callees.forEach((callee) => {
-                if (reached.has(callee)) return;
-                reached.add(callee);
-                pending.push(callee);
-            });
-        }
-        this.deterministic.set(unit, answers);
-        return answers;
-    }
-
-    /** Whether each call `unit` makes itself is to a reachable unit or answers from its arguments. */
-    private callsAnswerFromArguments(unit: Unit): boolean {
-        const roots = unitRoots(unit);
-        // A unit's own calls are checked where `answersFromArguments`
-        // reaches it.
-        return this.callsAnswer(roots, () => true);
-    }
-
-    /**
-     * Whether each call or construction under `roots` answers from its
-     * arguments: a library call one `answersFromArguments` trusts, a call
-     * into code the analysis follows as `units` judges its callees.
-     */
-    private callsAnswer(
-        roots: readonly ts.Node[],
-        units: (callees: readonly Unit[]) => boolean,
-    ): boolean {
-        let answers = true;
-        const visit = (current: ts.Node): "skip" | void => {
-            if (!answers) return "skip";
-            if (!ts.isCallExpression(current) && !ts.isNewExpression(current))
-                return;
-            const callees = this.callUnits(current);
-            answers =
-                callees === "library"
-                    ? this.libraryAnswersFromArguments(current)
-                    : !!callees && units(callees);
-        };
-        roots.forEach((root) =>
-            forEachAnalysisNode(root, visit, {
-                functions: "skip",
-                types: "skip",
-                names: "references",
-            }),
-        );
-        return answers;
-    }
-
     /** Whether a library call is one `answersFromArguments` trusts. */
     private libraryAnswersFromArguments(
         call: ts.CallExpression | ts.NewExpression,
@@ -1618,52 +1468,11 @@ export class EvaluationOrder {
         return footprint;
     }
 
-    /**
-     * The program code evaluating `node` runs, transitively: the function
-     * bodies of its calls and constructions (every override a method
-     * dispatches to, a class's field initializers), the accessors its
-     * property reads and writes run, and the callbacks it hands library
-     * functions. `opaque` when it runs program code the analysis cannot
-     * follow (a function value it cannot name, an overridable accessor, an
-     * `await`), which may write anything. An engine call is not followed:
-     * what it writes of the program's objects is what it is handed.
-     */
-    public reachedCode(node: ts.Node): {
-        readonly units: ReadonlySet<ts.Node>;
-        readonly opaque: boolean;
-    } {
-        const direct = this.walk([node], undefined);
-        let opaque = direct.opaque || direct.suspends;
-        const units = new Set<ts.Node>();
-        const pending = [...direct.callees];
-        for (let next = pending.pop(); next; next = pending.pop()) {
-            if (units.has(next)) continue;
-            units.add(next);
-            const access = this.directAccess(next);
-            opaque ||= access.opaque || access.suspends;
-            pending.push(...access.callees);
-        }
-        return { units, opaque };
-    }
-
     /** The calls that may run a class's method ({@link ClassHierarchy.methodCallers}). */
     public methodCallers(
         method: ts.MethodDeclaration,
     ): readonly ts.CallExpression[] | undefined {
         return this.hierarchy.methodCallers(method);
-    }
-
-    /**
-     * Whether a value built from `built` must be read before a call to
-     * `callee` runs, rather than where the callee reads it: building it has
-     * an effect, or the callee (with everything it reaches) writes storage
-     * the value reads.
-     */
-    public calleeChanges(built: ts.Node, callee: ts.Node): boolean {
-        const access = this.access(built);
-        if (touchesAnything(access.writes)) return true;
-        const units = this.declarationUnits(callee);
-        return !units || touches(this.bodyAccess(units).writes, access.reads);
     }
 
     /**
@@ -2217,24 +2026,6 @@ export class EvaluationOrder {
     }
 
     /**
-     * The function bodies a call runs (`callees` without a construction's
-     * field initializers), "library" for a declaration file's function, or
-     * undefined when they cannot be named.
-     */
-    public callBodies(
-        call: ts.CallExpression,
-    ): readonly ts.FunctionLikeDeclaration[] | "library" | undefined {
-        const units = this.callUnits(call);
-        if (units === "library" || units === undefined) return units;
-        return units.every(
-            (unit): unit is ts.FunctionLikeDeclaration =>
-                !ts.isPropertyDeclaration(unit),
-        )
-            ? units
-            : undefined;
-    }
-
-    /**
      * The code a call or construction runs: the function bodies it can
      * reach -- every implementation an overridden method can dispatch to, a
      * class chain's constructors with its field initializers -- "library"
@@ -2431,105 +2222,6 @@ export class EvaluationOrder {
         const file = symbol.valueDeclaration?.getSourceFile();
         return file !== undefined && isRebound(this.checker, [file], symbol);
     }
-}
-
-/** `cpp` evaluated here, in source order, into a temporary named after `label`. */
-export function pinCpp(
-    context: Pick<LoweringServices, "allocateTemporaryCppName" | "emit">,
-    cpp: string,
-    label: string,
-    type = "const auto",
-): string {
-    const name = context.allocateTemporaryCppName(label);
-    context.emit({ kind: "declaration", type, name, initializer: cpp });
-    return name;
-}
-
-/**
- * An operand read where JavaScript reads it: a value the compiler already
- * knows is that value's literal, anything else a temporary.
- */
-export function pinOperand(
-    context: Pick<LoweringServices, "bindings"> & ScalarReadContext,
-    value: Value,
-    node: ts.Expression,
-    label: string,
-): Value {
-    return (
-        readScalarOperand(context, value, label) ??
-        context.bindings.pinValueToTemporary(value, label, node)
-    );
-}
-
-type ScalarReadContext = Pick<
-    LoweringServices,
-    | "cppString"
-    | "dataTypes"
-    | "allocateTemporaryCppName"
-    | "emit"
-    | "registerNativeConstBinding"
-    | "registerNativeBindingType"
-    | "reachJsData"
->;
-
-/**
- * A scalar operand read where it stands: its literal when generation knows
- * it, otherwise a constant temporary. Undefined for any other value.
- */
-export function readScalarOperand(
-    context: ScalarReadContext,
-    value: Value,
-    label: string,
-): Value | undefined {
-    // A known payload does not replace its optional or union container:
-    // later consumers still inspect that storage's presence or active arm.
-    const representation = value.dataType?.kind ?? value.kind;
-    if (representation === "number" && value.staticNumber !== undefined)
-        return { ...value, cpp: doubleCpp(value.staticNumber) };
-    if (representation === "boolean" && value.staticBoolean !== undefined)
-        return { ...value, cpp: value.staticBoolean ? "true" : "false" };
-    if (representation === "string" && value.staticString !== undefined)
-        return { ...value, cpp: context.cppString(value.staticString) };
-    // A scalar is copied where it stands. Its variable may be written by
-    // the later operand, so its binding's own stability cannot stand in
-    // for the read.
-    const type =
-        value.kind === "number"
-            ? "double"
-            : value.kind === "boolean"
-              ? "bool"
-              : value.kind === "string"
-                ? "std::string"
-                : value.kind === "data" &&
-                    value.dataType &&
-                    [
-                        "number",
-                        "boolean",
-                        "string",
-                        "enum",
-                        "bigint",
-                        "symbol",
-                    ].includes(value.dataType.kind)
-                  ? context.dataTypes.cppType(value.dataType)
-                  : undefined;
-    if (!type) return undefined;
-    const name = context.allocateTemporaryCppName(label);
-    const snapshot = type === "std::string" && readsNativeStorage(value);
-    if (snapshot) context.reachJsData();
-    context.emit({
-        kind: "declaration",
-        type: `const ${type}`,
-        name,
-        initializer: snapshot ? snapshotReadCpp(value) : value.cpp,
-        attributes: "[[maybe_unused]] ",
-    });
-    context.registerNativeBindingType(name, `const ${type}`);
-    return {
-        ...value,
-        cpp: name,
-        nativeCaptures: [context.registerNativeConstBinding(name)],
-        nativeBinding: true,
-    };
 }
 
 /** A number literal, or arithmetic over number literals, folded. */

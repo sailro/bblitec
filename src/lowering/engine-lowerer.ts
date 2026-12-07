@@ -3,7 +3,6 @@ import ts from "typescript";
 import { lowerThinInstanceDisposal } from "./thin-instance-lowerer.js";
 import { LoweredSource, LoweringContext } from "./context.js";
 
-import { canvasDatasetSource } from "./canvas-dataset.js";
 import {
     meshCompositionRowsCpp,
     type MeshProfileTable,
@@ -122,16 +121,6 @@ ${this.lowerFrameRetirementFlush()}
 ${lowerThinInstanceDisposal(this.context)}
 ${workers ? this.lowerSurfaceSize() : ""}
 
-// The native reading of a bounded multi-frame drain: the scene's own
-// condition, recorded for the frame loops to consult before they capture.
-// Upstream the wait sits in front of the canvas ready flag, which is what
-// the harness screenshots on.
-void defer_capture_until(
-    Engine& engine,
-    std::function<bool()> ready) {
-    engine.capture_ready.push_back(std::move(ready));
-}
-
 std::string asset_path(const std::string& relative_path) {
     const std::string override = pal::environment_variable("BBLITE_ASSET_DIR");
     const std::string root = override.empty()
@@ -143,7 +132,6 @@ std::string asset_path(const std::string& relative_path) {
 }
 
 } // namespace bbl
-${canvasDatasetSource}
 `,
         };
     }

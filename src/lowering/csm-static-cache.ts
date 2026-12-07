@@ -79,7 +79,7 @@ const gateRecords: readonly RecordSpec[] = [
  * lowered whole from the pin, after the native caster view they read.
  * `includes` are the headers the lowered bodies use.
  */
-export function csmRefitLibrary(context: LoweringContext): {
+function csmRefitLibrary(context: LoweringContext): {
     includes: readonly string[];
     source: string;
 } {

@@ -9,7 +9,6 @@ import {
     outermostWrapper,
     unwrapExpression,
     unwrapTypePreserving,
-    wrappersAround,
     wrappersUnder,
 } from "../src/compiler/syntax.js";
 
@@ -69,29 +68,13 @@ test("assertions retype, satisfies and parentheses keep the type", () => {
     assert.ok(!isTypeOnlyWrapper(initializer("(x)")));
 });
 
-test("wrapper chains list what lies under and around an expression", () => {
+test("a wrapper chain lists what lies under an expression", () => {
     assert.deepEqual(wrappersUnder(initializer("((x as T)!)")).map(kind), [
         "ParenthesizedExpression",
         "NonNullExpression",
         "ParenthesizedExpression",
         "AsExpression",
     ]);
-    const file = parse("use(((x satisfies T) as U)!);");
-    assert.deepEqual(wrappersAround(identifier(file, "x")).map(kind), [
-        "SatisfiesExpression",
-        "ParenthesizedExpression",
-        "AsExpression",
-        "ParenthesizedExpression",
-        "NonNullExpression",
-    ]);
-    // The outermost assertion is the type the value is read as.
-    assert.equal(
-        wrappersAround(identifier(file, "x"))
-            .filter(isTypeAssertion)
-            .at(-1)
-            ?.getText(),
-        "(x satisfies T) as U",
-    );
 });
 
 test("climbing reaches the consumer, past await only when asked", () => {

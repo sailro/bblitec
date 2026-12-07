@@ -8,13 +8,3 @@ export function knownEngineSampleCount(
         ? undefined
         : (value.msaaSamples ?? 4);
 }
-
-/** The primary engine surface may select its sample count at runtime. */
-export function engineSampleCountCpp(
-    value: Pick<Value, "cpp" | "engineCpp" | "msaaSamples">,
-): string {
-    const count = knownEngineSampleCount(value);
-    return count === undefined
-        ? `${value.engineCpp ?? value.cpp}.options.msaa_samples`
-        : `${count}u`;
-}

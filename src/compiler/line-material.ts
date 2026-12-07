@@ -42,10 +42,31 @@ export type ReachedLineMaterial = Omit<LineMaterialOptions, "color"> & {
 };
 
 /** A line material's colour: the call's, or the pin's default. */
-export function resolvedLineColor(
+function resolvedLineColor(
     color: readonly [number, number, number, number] | undefined,
 ): readonly [number, number, number, number] {
     return color ?? lineLowerer().defaultColor();
+}
+
+/**
+ * The colour a line material sets on its own where its variant's program
+ * registered another: each pinned material holds its own `lineColor`
+ * uniform. Undefined where the registered colour is the material's.
+ */
+export function lineMaterialOwnColor(
+    context: Pick<ShaderMaterialContext, "sceneManifest">,
+    variant: string,
+    node: ts.Node,
+    color: readonly [number, number, number, number] | undefined,
+): readonly [number, number, number, number] | undefined {
+    const registered = context.sceneManifest
+        .reachedShaderProgram(variant, node)
+        .uniformDefaults.find(({ name }) => name === "lineColor");
+    const resolved = resolvedLineColor(color);
+    return registered !== undefined &&
+        registered.values.some((value, index) => value !== resolved[index])
+        ? resolved
+        : undefined;
 }
 
 /** What a registered line variant settled, by the flags that named it. */
@@ -55,7 +76,7 @@ export interface LineMaterialPermutation {
 }
 
 export function reachLineMaterialProgram(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest" | "fail">,
     node: ts.Node,
     options: ReachedLineMaterial,
 ): { name: string; id: number } {
@@ -85,7 +106,7 @@ export function reachLineMaterialProgram(
  * shader material the line factory did not build.
  */
 export function lineMaterialPermutation(
-    context: ShaderMaterialContext,
+    context: Pick<ShaderMaterialContext, "sceneManifest">,
     name: string,
     node: ts.Node,
 ): LineMaterialPermutation | undefined {

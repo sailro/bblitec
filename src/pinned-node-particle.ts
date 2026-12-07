@@ -415,7 +415,7 @@ interface NodeParticleBake {
 /** The pinned package path the served driver imports. */
 const pinnedPackage = pinnedBrowserEntryUrl;
 
-export function nodeParticleGraphExpression(
+function nodeParticleGraphExpression(
     graph: NodeParticleGraphSource,
     setIndex: number,
 ): string {

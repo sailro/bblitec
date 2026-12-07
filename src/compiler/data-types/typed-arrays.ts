@@ -3,9 +3,8 @@ import {
     jsToUint32Call,
 } from "../../lowering/pinned-operators.js";
 import { float32Literal } from "../../cpp-literals.js";
-import { EmissionMap } from "../emission-transaction.js";
 import { TYPED_ARRAY_CLASSES } from "../../typed-array-classes.js";
-import type { DataType, TypedArrayKind } from "./model.js";
+import type { TypedArrayKind } from "./model.js";
 
 interface TypedArrayRecord {
     readonly stem: string;
@@ -88,25 +87,24 @@ const TYPED_ARRAYS: Readonly<Record<TypedArrayKind, TypedArrayRecord>> = {
     },
 };
 
-export const TYPED_ARRAY_KINDS: ReadonlyMap<string, TypedArrayKind> =
-    new EmissionMap(
-        (
-            Object.entries(TYPED_ARRAY_CLASSES) as [
-                TypedArrayKind,
-                (typeof TYPED_ARRAY_CLASSES)[TypedArrayKind],
-            ][]
-        ).map(([kind, type]) => [type.name, kind]),
-    );
+export const TYPED_ARRAY_KINDS: ReadonlyMap<string, TypedArrayKind> = new Map(
+    (
+        Object.entries(TYPED_ARRAY_CLASSES) as [
+            TypedArrayKind,
+            (typeof TYPED_ARRAY_CLASSES)[TypedArrayKind],
+        ][]
+    ).map(([kind, type]) => [type.name, kind]),
+);
 
 /** BigInt64Array and BigUint64Array, by constructor name. */
 export const BIGINT_ARRAY_KINDS: ReadonlyMap<string, "i64array" | "u64array"> =
-    new EmissionMap([
+    new Map([
         ["BigInt64Array", "i64array"],
         ["BigUint64Array", "u64array"],
     ]);
 
 /** `BYTES_PER_ELEMENT` of a typed-array kind, the BigInt kinds included. */
-export function typedArrayBytesPerElement(
+function typedArrayBytesPerElement(
     kind: TypedArrayKind | "i64array" | "u64array",
 ): number {
     return kind === "i64array" || kind === "u64array"
@@ -128,65 +126,15 @@ export function typedArrayClassBytesPerElement(
 export const BUFFER_VIEW_KINDS: ReadonlyMap<
     string,
     "arraybuffer" | "dataview"
-> = new EmissionMap([
+> = new Map([
     ["ArrayBuffer", "arraybuffer"],
     ["DataView", "dataview"],
 ]);
 
-export function isTypedArrayType(
-    dataType: DataType | undefined,
-): dataType is DataType & { kind: TypedArrayKind } {
-    return (
-        dataType !== undefined &&
-        Object.prototype.hasOwnProperty.call(TYPED_ARRAYS, dataType.kind)
-    );
-}
-
-/** A union every member of which is a typed array. */
-export function isTypedArrayUnion(
-    type: DataType | undefined,
-): type is DataType<"union"> {
-    return type?.kind === "union" && type.members.every(isTypedArrayType);
-}
-
-/**
- * A sequence of numbers a typed array is built or filled from, read
- * element by element: a typed array, a number array or a numeric tuple.
- */
-export function isNumericSequenceType(dataType: DataType): boolean {
-    return (
-        isTypedArrayType(dataType) ||
-        dataType.kind === "tuple" ||
-        ((dataType.kind === "vector" || dataType.kind === "span") &&
-            dataType.element.kind === "number")
-    );
-}
-
-/** An ArrayBuffer, a DataView, an ArrayBufferView or a typed array. */
-export function isBinaryDataType(
-    dataType: DataType | undefined,
-): dataType is DataType<
-    "arraybuffer" | "dataview" | "bufferview" | TypedArrayKind
-> {
-    return (
-        dataType?.kind === "arraybuffer" ||
-        dataType?.kind === "dataview" ||
-        dataType?.kind === "bufferview" ||
-        isTypedArrayType(dataType)
-    );
-}
-
-/** The global constructor of a typed-array kind: `Float32Array`, ... */
-export function typedArrayConstructorName(kind: TypedArrayKind): string {
-    return TYPED_ARRAY_CLASSES[kind].name;
-}
-
-export function typedArrayStem(kind: TypedArrayKind): string {
-    return TYPED_ARRAYS[kind].stem;
-}
-
-export function typedArrayCppType(kind: TypedArrayKind): string {
-    return TYPED_ARRAYS[kind].cppType;
+/** The C++ element type of the typed array class `name` (`Float32Array`'s `float`); undefined for another. */
+export function typedArrayClassElementCpp(name: string): string | undefined {
+    const kind = TYPED_ARRAY_KINDS.get(name);
+    return kind && TYPED_ARRAYS[kind].elementCppType;
 }
 
 /** What a constant table of the kind stores for each element. */
@@ -196,18 +144,11 @@ export function typedArrayElement(
     return TYPED_ARRAYS[kind];
 }
 
-export function typedArrayStoreExpression(
-    kind: TypedArrayKind | "numberindex",
-    value: string,
-): string {
-    return kind === "numberindex" ? value : TYPED_ARRAYS[kind].store(value);
-}
-
 /**
  * The shortest `float` literal that a C++ compiler reads back as exactly
  * the float32 `value`, or undefined where no finite float names it.
  */
-export function float32TableLiteral(value: number): string | undefined {
+function float32TableLiteral(value: number): string | undefined {
     return Number.isFinite(Math.fround(value))
         ? float32Literal(value)
         : undefined;

@@ -53,7 +53,9 @@ export type HandleKind =
     | "audio-element"
     | "audio-context"
     | "camera"
+    | "camera-ortho"
     | "property-animation-group"
+    | "morph-targets"
     | "ui-element"
     | "utility-layer"
     | "pointer-drag"
@@ -104,6 +106,8 @@ export type HandleKind =
     | "billboard-system"
     | "sprite-layer"
     | "sprite-atlas"
+    | "sprite-custom-shader"
+    | "billboard-custom-shader"
     | "splat-mesh"
     | "texture"
     | "transform-node"
@@ -115,7 +119,7 @@ type AudioHandleKind =
     "audio-node" | "audio-param" | "media-stream" | "media-stream-track";
 export type { TypedArrayKind } from "../../typed-array-classes.js";
 /** DOM interfaces with no native instance (`bblite/pal_media_stream.hpp`). */
-export const UNINHABITED_DOM_OBJECTS = ["MediaRecorder", "BlobEvent"] as const;
+const UNINHABITED_DOM_OBJECTS = ["MediaRecorder", "BlobEvent"] as const;
 
 interface DataKinds {
     "module-namespace": { kind: "module-namespace"; module: string };

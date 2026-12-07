@@ -152,7 +152,7 @@ export interface EffectFactoryOptions {
  * so the pass clears the whole target either way. The rectangle is the
  * `setScissorRect` arguments as WebGPU integer coordinates (`gpu_size`).
  */
-export function lowerEffectTaskScissor(context: LoweringContext): string {
+function lowerEffectTaskScissor(context: LoweringContext): string {
     const { file, declaration: execute } = context.propertyFunction(
         effectModule,
         "createEffectRenderTask",
@@ -482,9 +482,14 @@ void set_effect_texture(
     EffectWrapperHandle effect,
     const EffectBindingKey& key,
     const StoredTexture& texture) {
-    // A render-target facade that passed through plain data keeps its owner.
-    if (const auto* file = std::get_if<FileTexture>(&texture); file && file->data.render_source) {
-        set_effect_texture(engine, effect, key, file->data.render_source->reference);
+    // A render-target or solid texture facade that passed through plain
+    // data keeps its source.
+    if (const auto* target = stored_render_texture(texture)) {
+        set_effect_texture(engine, effect, key, *target);
+        return;
+    }
+    if (const auto* solid = stored_solid_texture(texture)) {
+        set_effect_texture(engine, effect, key, *solid);
         return;
     }
     const auto* pixels = std::get_if<PixelsTexture>(&texture);
