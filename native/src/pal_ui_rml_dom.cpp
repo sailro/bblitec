@@ -4,6 +4,43 @@
 
 namespace bbl {
 
+namespace {
+
+bool inner_rml_can_match(const std::string& markup,
+                         const std::vector<std::vector<UiSelectorStep>>& selectors) {
+    const std::string lower_markup = js::string_lower(markup);
+    for (const auto& sequence : selectors) {
+        if (sequence.empty())
+            return true;
+        bool sequence_possible = true;
+        for (const auto& test : sequence.back().tests) {
+            if (test.kind == UiSelectorTestKind::Tag) {
+                if (lower_markup.find('<' + js::string_lower(test.name)) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            } else if (test.kind == UiSelectorTestKind::Id ||
+                       test.kind == UiSelectorTestKind::Class) {
+                if (markup.find(test.name) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            } else if (test.kind == UiSelectorTestKind::Attribute ||
+                       test.kind == UiSelectorTestKind::Equals) {
+                if (lower_markup.find(js::string_lower(test.name)) == std::string::npos) {
+                    sequence_possible = false;
+                    break;
+                }
+            }
+        }
+        if (sequence_possible)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
 js::Array<UiElementHandle>
 ui_query_elements(Engine& engine, UiElementHandle root,
                   const std::vector<std::vector<UiSelectorStep>>& selectors, UiQueryMode mode) {
@@ -46,6 +83,11 @@ ui_query_elements(Engine& engine, UiElementHandle root,
         }
     } else {
         const auto visit = [&](const auto& self, UiElementHandle parent) -> bool {
+            if (parent != RetainedUiSelectorTree::document) {
+                const auto& record = ui_element(engine, parent);
+                if (!record.inner_rml.empty() && !inner_rml_can_match(record.inner_rml, selectors))
+                    return false;
+            }
             for (std::size_t index = 0; index < tree.child_count(parent); ++index) {
                 const auto candidate = tree.child(parent, index);
                 if (accept(candidate) || self(self, candidate))

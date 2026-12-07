@@ -48,6 +48,10 @@ import {
     engineOperation,
     type EngineOperation,
 } from "../engine-operations.js";
+import {
+    postProcessComposite,
+    postProcessEffect,
+} from "../post-process-effects.js";
 import { selectsPerCallSite } from "./case-split.js";
 import {
     ENGINE_MEMBER_DISPATCH,
@@ -2620,6 +2624,17 @@ function outOfOrderReach(
         (name === "registerNodeParticleSet" &&
             nativeParticleSet(state, argument(call, 1)) &&
             runsOnceInPlace(state, call)) ||
+        // Frame-graph task creation and attachment under an in-place `if`
+        // outside any loop runs at most once, recording that branch's task.
+        ((name === "createGeometryRendererTask" ||
+            name === "createSsaoTask" ||
+            name === "enablePbrSsao" ||
+            name === "createCopyToTextureTask" ||
+            name === "addTask" ||
+            name === "addTaskAtStart" ||
+            postProcessEffect(name) !== undefined ||
+            postProcessComposite(name) !== undefined) &&
+            runsOnceInPlace(state, call)) ||
         (walk !== undefined &&
             iteratesSceneMeshes(walk, (identifier) =>
                 holdsScene(state, identifier),
@@ -3084,7 +3099,9 @@ function runtimeValue(
         const recorded = state.atRunTime.get(read);
         if (recorded?.kind === "engine") return recorded;
         const opts = argument(read, 1);
-        const samples = opts ? engineOptions(opts).samples : undefined;
+        const samples = opts
+            ? engineOptions(opts, state.facts.realm).samples
+            : undefined;
         return {
             kind: "engine",
             ...(samples !== undefined ? { samples } : {}),

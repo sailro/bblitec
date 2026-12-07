@@ -1385,6 +1385,14 @@ struct RenderTaskMesh {
     mutable ThinMaterialBindingOwner thin_binding{};
 };
 
+struct GeometryTaaSample {
+    bool active = false;
+    std::uint64_t frame = 0;
+    TaskHandle taa{};
+    double x = 0.0;
+    double y = 0.0;
+};
+
 struct GeometryTaskOptions {
     std::string name;
     std::uint32_t shader_index = 0;
@@ -1395,6 +1403,8 @@ struct GeometryTaskOptions {
     Color4 target_clear_color{};
     /** `enableGeometryVelocity`'s contract: present once enabled, its previous-depth flag. */
     std::optional<bool> velocity_previous_depth;
+    /** `_applyTaaGeometryProjection`'s per-frame TAA sample (`geometry._taaSample`). */
+    GeometryTaaSample taa_sample{};
 };
 
 struct CopyTaskOptions {
@@ -1795,6 +1805,13 @@ struct SsaoTaskState {
     SsaoTemporalOwner owner{};
     /** `enableSsaoHalfResolution`'s `active`. */
     bool half_active = false;
+    /** `enableSsaoTaa`'s per-frame NDC jitter state. */
+    double taa_x = 0.0;
+    double taa_y = 0.0;
+    double taa_prev_x = 0.0;
+    double taa_prev_y = 0.0;
+    double taa_saved_offset_x = 0.0;
+    double taa_saved_offset_y = 0.0;
 };
 
 /**
@@ -1833,6 +1850,9 @@ struct SsaoTaskOptions {
     /** `enablePbrSsao`'s scene, by identity, and the materials it appended its plugin to. */
     const SceneState* pbr_scene = nullptr;
     std::vector<MaterialHandle> pbr_materials{};
+    /** `enableSsaoTaa`'s linked geometry and TAA tasks (invalid handles when unlinked). */
+    TaskHandle taa_geometry{};
+    TaskHandle taa_task{};
 };
 
 /**
@@ -5469,6 +5489,8 @@ struct Engine {
     std::uint64_t published_gpu_objects = 0;
     bool device_disposed = false;
     std::uint64_t draw_call_count = 0;
+    /** Monotonic per-frame encoder identity, matching `engine._currentEncoder`. */
+    std::uint64_t frame_encoder_id = 0;
     OwnerLifetime lifetime;
     DomTargetState dom_targets;
     /** One type-erased property table attached to this engine's objects (`engine_object_property`). */

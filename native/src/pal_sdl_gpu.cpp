@@ -1553,6 +1553,7 @@ public:
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
         state.node_capture.capture.begin_frame(static_cast<std::uint64_t>(frame));
 #endif
+        ++engine.frame_encoder_id;
         if (!prepare_scene_frame_events(
                 engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
                 [&] { return active_camera(); }, pointer_state, surface_pointer_state,
@@ -2460,8 +2461,10 @@ public:
                                 const MaterialRecord* material =
                                     handle_find(engine.materials, draw_item.material);
 #if BBLITE_HAS_TAA
-                                if (deferred && draw_item.material_kind !=
-                                                    upstream::RenderMaterialKind::standard) {
+                                if (deferred &&
+                                    draw_item.material_kind !=
+                                        upstream::RenderMaterialKind::standard &&
+                                    draw_item.material_kind != upstream::RenderMaterialKind::pbr) {
                                     throw std::runtime_error(
                                         "Deferred temporal rendering requires a prepared material draw adapter.");
                                 }
@@ -2509,7 +2512,12 @@ public:
                                         task_samples, shader_target, &draw_pass_matrices,
                                         geometry_task && pass_task
                                             ? &handle_at(state.geometry_tasks, *pass_task)
-                                            : nullptr);
+                                            : nullptr
+#if BBLITE_HAS_TAA
+                                        ,
+                                        deferred, deferred_scene
+#endif
+                                    );
                                     continue;
                                 }
 #endif
@@ -2836,6 +2844,8 @@ public:
 #if BBLITE_HAS_TAA
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
+                            task.kind != FrameTaskKind::geometry &&
+                            task.kind != FrameTaskKind::ssao &&
                             task.kind != FrameTaskKind::copy) {
                             throw std::runtime_error(
                                 "Temporal submission requires a prepared frame-task encoding adapter.");
@@ -2899,7 +2909,8 @@ public:
                                 task_camera_pass.view_projection;
                             [[maybe_unused]] const std::array<float, 16>& task_view =
                                 task_camera_pass.view;
-                            const ShaderPassMatrices task_pass_matrices = task_camera_pass.pass();
+                            ShaderPassMatrices task_pass_matrices = task_camera_pass.pass();
+                            task_pass_matrices.task = handle;
                             if (!shadow_task) {
                                 SdlGpuWriteDevice{}.write_vertex_uniform(
                                     command, 0, task_matrix.data(), sizeof(task_matrix));
@@ -3333,8 +3344,33 @@ public:
                             upstream::validate_geometry_velocity_camera(task.geometry,
                                                                         *geometry_pass.camera);
 #endif
+                            PassCamera task_geometry_pass = geometry_pass;
+#if BBLITE_HAS_TAA
+                            const double geometry_aspect = upstream::effective_aspect_ratio(
+                                *task_geometry_pass.camera, graph_extent.width,
+                                graph_extent.height);
+                            apply_taa_geometry_projection(
+                                engine, graph_scene, handle, task.geometry,
+                                task_geometry_pass.matrices.view_projection,
+                                *task_geometry_pass.camera, geometry_aspect,
+                                [&](const FrameTaskRecord& color_task)
+                                    -> std::pair<std::uint32_t, std::uint32_t> {
+                                    const auto color_user = pal::task_target_user(color_task);
+                                    if (color_task.render.canvas_size ||
+                                        pal::resolve_render_target(engine, color_task.render.target,
+                                                                   color_user)
+                                            .swapchain) {
+                                        return {static_cast<std::uint32_t>(graph_extent.width),
+                                                static_cast<std::uint32_t>(graph_extent.height)};
+                                    }
+                                    const auto& color_target = pal::resolve_gpu_target(
+                                        engine, state.render_targets, color_task.render.target,
+                                        color_user);
+                                    return {color_target.width, color_target.height};
+                                });
+#endif
                             const std::array<float, 16>& geometry_matrix =
-                                geometry_pass.matrices.view_projection;
+                                task_geometry_pass.matrices.view_projection;
                             GpuGeometryTask& geometry = handle_at(state.geometry_tasks, handle);
                             const SDL_GPUSampleCount task_samples =
                                 task_sample_count(state, task.geometry.samples);
@@ -3447,9 +3483,10 @@ public:
                                 handle_at(task_draw_lists, handle).transparent, engine,
                                 geometry_pass.camera);
                             draw_scene(graph_scene, graph_meshes, task_pass, {}, {},
-                                       geometry_matrix, geometry_pass.camera, geometry_pass.pass(),
-                                       handle, handle_at(task_draw_lists, handle), &task,
-                                       &geometry_params, geometry.params, &geometry.velocity);
+                                       geometry_matrix, task_geometry_pass.camera,
+                                       task_geometry_pass.pass(), handle,
+                                       handle_at(task_draw_lists, handle), &task, &geometry_params,
+                                       geometry.params, &geometry.velocity);
 #if BBLITE_GEOMETRY_TASK_FAMILIES
                             // The previous view-projection is a property of the
                             // TASK, tracked only when a composed family reads it.

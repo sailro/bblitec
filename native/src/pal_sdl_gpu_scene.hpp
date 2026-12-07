@@ -1794,7 +1794,13 @@ void draw_pinned_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPU
                          // The pass's camera and extent, for a pass-dependent plugin texture.
                          const ShaderPassMatrices* pass_matrices = nullptr,
                          // The geometry task's own state, whose velocity a velocity view binds.
-                         GpuGeometryTask* geometry_state = nullptr);
+                         GpuGeometryTask* geometry_state = nullptr
+#if BBLITE_HAS_TAA
+                         ,
+                         std::vector<PreparedSdlDraw>* deferred = nullptr,
+                         const std::shared_ptr<PersistentSceneUniforms>& deferred_scene = {}
+#endif
+);
 #endif
 
 #if BBLITE_NODE_VARIANTS > 0

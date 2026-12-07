@@ -1552,6 +1552,7 @@ public:
         state.node_capture.capture.begin_frame(static_cast<std::uint64_t>(frame));
 #endif
         ++state.material_upload_frame;
+        ++engine.frame_encoder_id;
         if (!prepare_scene_frame_events(
                 engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
                 [&] { return active_camera(); }, pointer_state, surface_pointer_state,
@@ -1994,12 +1995,14 @@ public:
         pass_scene = &scene;
         pass_meshes = &state.meshes;
 
-        // A temporal frame writes its tasks' blocks as their passes run.
-        if (scenes_run_frame_graphs(data_.active_registered_scenes)
+        // A temporal frame writes its render tasks' blocks as their passes run;
+        // geometry tasks still write their prologue blocks here so their
+        // jittered view-projection and bindings are ready before SSAO runs.
+        if (scenes_run_frame_graphs(data_.active_registered_scenes)) {
 #if BBLITE_HAS_TAA
-            && !frame_has_temporal_task(engine, data_.active_registered_scenes)
+            const bool temporal_frame =
+                frame_has_temporal_task(engine, data_.active_registered_scenes);
 #endif
-        ) {
             for (std::size_t graph_layer = 0; graph_layer < data_.active_registered_scenes.size();
                  ++graph_layer) {
                 const Scene& graph_scene = *data_.active_registered_scenes[graph_layer];
@@ -2013,7 +2016,7 @@ public:
                     graph_lights = state.overlay_frames[graph_layer - 1].lights_uniforms;
 #endif
                 for (const TaskHandle handle : graph_scene.frame_passes()) {
-                    const FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
+                    FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
                     if (!frame_task_executes(task))
                         continue;
                     if (task.kind == FrameTaskKind::geometry) {
@@ -2021,9 +2024,32 @@ public:
                         if (upstream::geometry_task_skips(
                                 geometry_pass_camera(engine, graph_scene)))
                             continue;
-                        const PassCamera geometry_pass = build_pass_camera(
+                        PassCamera geometry_pass = build_pass_camera(
                             graph_scene, engine, geometry_pass_camera(engine, graph_scene),
                             graph_extent.width, graph_extent.height);
+#if BBLITE_HAS_TAA
+                        const double geometry_aspect = upstream::effective_aspect_ratio(
+                            *geometry_pass.camera, graph_extent.width, graph_extent.height);
+                        apply_taa_geometry_projection(
+                            engine, graph_scene, handle, task.geometry,
+                            geometry_pass.matrices.view_projection, *geometry_pass.camera,
+                            geometry_aspect,
+                            [&](const FrameTaskRecord& color_task)
+                                -> std::pair<std::uint32_t, std::uint32_t> {
+                                const auto color_user = pal::task_target_user(color_task);
+                                if (color_task.render.canvas_size ||
+                                    pal::resolve_render_target(engine, color_task.render.target,
+                                                               color_user)
+                                        .swapchain) {
+                                    return {static_cast<std::uint32_t>(graph_extent.width),
+                                            static_cast<std::uint32_t>(graph_extent.height)};
+                                }
+                                const auto& color_target = pal::resolve_gpu_target(
+                                    engine, state.render_targets, color_task.render.target,
+                                    color_user);
+                                return {color_target.width, color_target.height};
+                            });
+#endif
 #if BBLITE_GEOMETRY_VELOCITY
                         upstream::validate_geometry_velocity_camera(task.geometry,
                                                                     *geometry_pass.camera);
@@ -2086,6 +2112,10 @@ public:
                     }
                     if (task.kind != FrameTaskKind::render)
                         continue;
+#if BBLITE_HAS_TAA
+                    if (temporal_frame)
+                        continue;
+#endif
                     DawnRenderTask& render_task = handle_at(state.render_tasks, handle);
                     const DawnRenderTarget& target =
                         pal::resolve_gpu_target(engine, state.render_targets, task.render.target,
@@ -2921,9 +2951,12 @@ public:
                         }
 #endif
 #if BBLITE_HAS_TAA
-                        // A copy writes no block, so it encodes in task order.
+                        // Geometry and SSAO run inline ahead of temporal passes;
+                        // a copy writes no block, so it encodes in task order.
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
+                            task.kind != FrameTaskKind::geometry &&
+                            task.kind != FrameTaskKind::ssao &&
                             task.kind != FrameTaskKind::copy) {
                             throw std::runtime_error(
                                 "Temporal submission requires an admitted frame-task execution adapter.");
@@ -2955,11 +2988,13 @@ public:
                                                             : static_cast<double>(target.height),
                                     data_.pass_blocks.task(handle));
                                 if (task.render.shadow_generator.value == invalid_handle) {
+                                    ShaderPassMatrices pass_matrices = binding_camera->pass();
+                                    pass_matrices.task = handle;
                                     write_material_uniforms(render_task.draw_lists.opaque,
-                                                            binding_camera->pass(), false,
+                                                            pass_matrices, false,
                                                             render_task.view_projection);
                                     write_material_uniforms(render_task.draw_lists.transparent,
-                                                            binding_camera->pass(), false,
+                                                            pass_matrices, false,
                                                             render_task.view_projection);
                                 }
                             }
@@ -3008,7 +3043,8 @@ public:
                                                   : static_cast<double>(target.width),
                                     canvas_extent ? graph_extent.height
                                                   : static_cast<double>(target.height));
-                                const ShaderPassMatrices matrices = task_camera_pass.pass();
+                                ShaderPassMatrices matrices = task_camera_pass.pass();
+                                matrices.task = handle;
                                 DawnGpuDevice{state.queue}.write_buffer(
                                     render_task.view_projection, 0,
                                     task_camera_pass.view_projection.data(),

@@ -80,6 +80,7 @@ export interface SceneManifestContext extends Pick<
 interface SsaoTaskReach {
     halfResolution: boolean;
     motionPruning: boolean;
+    taa: boolean;
     /** The program-selecting settings it writes, in first-write order. */
     live: readonly SsaoLiveSetting[];
     /** A later `normalTexture` write's attachment, for a task created without one. */
@@ -293,6 +294,7 @@ export class SceneManifestRecorder {
                         : {}),
                     halfResolution: reach.halfResolution,
                     motionPruning: reach.motionPruning,
+                    ...(reach.taa ? { taa: true } : {}),
                     live: SSAO_LIVE_SETTINGS.filter((setting) =>
                         reach.live.includes(setting),
                     ),
@@ -1648,6 +1650,7 @@ export class SceneManifestRecorder {
             this.ssaoReach.get(manifest.taskIndex) ?? {
                 halfResolution: false,
                 motionPruning: false,
+                taa: false,
                 live: [],
             }
         );
@@ -1666,14 +1669,16 @@ export class SceneManifestRecorder {
 
     /** An SSAO enabler the program reached for one task. */
     public recordSsaoEnabler(
-        enabler: "half-resolution" | "motion-pruning",
+        enabler: "half-resolution" | "motion-pruning" | "taa",
         manifest: SsaoTaskManifest,
     ): void {
         this.reachSsaoTask(
             manifest,
             enabler === "half-resolution"
                 ? { halfResolution: true }
-                : { motionPruning: true },
+                : enabler === "motion-pruning"
+                  ? { motionPruning: true }
+                  : { taa: true },
         );
     }
 

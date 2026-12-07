@@ -332,7 +332,10 @@ function shadowOptionsKey(options: ShadowGeneratorOptions): PreparedKeyValue {
  * undefined member requesting nothing; limits generation does not know
  * are read at run time (`IrEngineCreation.limitsAtRunTime`).
  */
-export function engineOptions(options: IrExpression): {
+export function engineOptions(
+    options: IrExpression,
+    realm = false,
+): {
     precision: ReturnType<typeof enginePrecisionPolicy>;
     samples: 1 | 4 | undefined;
     creation: IrEngineCreation;
@@ -385,11 +388,13 @@ export function engineOptions(options: IrExpression): {
                   refuse(options.node, message),
               );
     const cap = number(options, "maxDevicePixelRatio", "maxDevicePixelRatio");
-    const pixelRatioCap = windowPixelRatioCapCpp(cap);
+    const pixelRatioCap = windowPixelRatioCapCpp(cap, realm);
     if (cap !== undefined && pixelRatioCap === undefined)
         refuse(
             options.node,
-            "createEngine's maxDevicePixelRatio below 1 is applied by an application realm's DOM canvas, which the IR does not reach yet.",
+            realm
+                ? "createEngine's maxDevicePixelRatio must be positive."
+                : "createEngine's maxDevicePixelRatio below 1 is applied by an application realm's DOM canvas, which the IR does not reach yet.",
         );
     const limits = objectField(options, "requiredLimits");
     const limitsObject = limits && unview(limits);
@@ -847,7 +852,7 @@ export function reachRenderOperation(
             let samples: 1 | 4 | undefined;
             const options = argument(call, 1);
             if (options) {
-                const reached = engineOptions(options);
+                const reached = engineOptions(options, state.facts.realm);
                 for (const feature of enginePrecisionFeatures(
                     reached.precision,
                 ))
@@ -4439,6 +4444,16 @@ export function reachRenderOperation(
                 kind: `ssao-${record}`,
                 manifest: task.manifest,
             };
+        }
+        case "enableSsaoTaa": {
+            const [task] = args;
+            if (task?.kind !== "ssao-task")
+                return refuse(
+                    call.node,
+                    "enableSsaoTaa requires a createSsaoTask task.",
+                );
+            state.sceneManifest.recordSsaoEnabler("taa", task.manifest);
+            return undefined;
         }
         case "resetSsaoTemporal":
             if (args[0]?.kind !== "ssao-temporal")

@@ -9944,6 +9944,15 @@ export const ENGINE_OPERATIONS = operations({
         result: "ssao-motion-pruning",
         synchronous: true,
     },
+    /** Links PBR SSAO to TAA projection jitter (`SSAO_CALLS.taa`). */
+    enableSsaoTaa: {
+        features: [],
+        parameters: [handle("task"), handle("task"), handle("task")],
+        required: 3,
+        spell: (engine, [ao, geometry, taa]) =>
+            SSAO_CALLS.taa(engine, ao ?? "", geometry ?? "", taa ?? ""),
+        synchronous: true,
+    },
     resetSsaoTemporal: {
         features: [],
         parameters: [handle("ssao-temporal")],

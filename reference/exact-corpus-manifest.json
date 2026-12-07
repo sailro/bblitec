@@ -2159,6 +2159,16 @@
             "capturedAt": "2026-12-07T19:44:17.240Z"
         },
         {
+            "id": "scene367",
+            "sourceSha256": "e3fa64301d4991e8a8ec0f7e4fe4d3aec586697777df8bc2ed4a2e1b80ad407d",
+            "reference": "reference/scene367/babylon-lite-golden.png",
+            "referenceSha256": "42969b09bc7a4c6bdaac4a1b6e135de6213b496b48eda98b69b8ce779bfb7278",
+            "moduleSha256": "83c1bba375222ecd93ff0c35f016a2e8e111112ccd0f81cd9e852e37a2905877",
+            "referenceHostPage": "corpus/babylon-lite/lab/lite/scene367.html",
+            "referenceHostPageSha256": "cf38f314df315e9785b0f52963e332e0c1e1e6e01384f766a6d473c5588ab4c7",
+            "capturedAt": "2026-12-07T20:16:54.815Z"
+        },
+        {
             "id": "scene372",
             "sourceSha256": "136e0c4b9efea0865690fc25702203cec9dd5757a2e586a6054a4b23e43e5605",
             "reference": "reference/scene372/babylon-lite-golden.png",

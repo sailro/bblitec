@@ -928,6 +928,12 @@ public:
 
     void canvas_painted(UiElementHandle canvas);
 
+#if BBLITE_WORKERS
+    void set_nearest_external_canvases(std::unordered_set<std::uint32_t> canvases) {
+        nearest_external_canvases = std::move(canvases);
+    }
+#endif
+
     /**
      * Appends the full-frame composite quad both scene renderers draw to
      * blend their resolved transparent UI layer over the frame. Recorded
@@ -1080,6 +1086,9 @@ private:
     std::uint64_t next_texture_id = 1;
     bool scissor_enabled = false;
     bool nearest_sampling = false;
+#if BBLITE_WORKERS
+    std::unordered_set<std::uint32_t> nearest_external_canvases;
+#endif
     struct BackdropLayer {
         Rml::Rectanglei region{};
         float sigma = 0;

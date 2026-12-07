@@ -592,6 +592,13 @@ SsaoPbrSampling ssao_pbr_sampling(const Engine& engine, const MaterialRecord& ma
     if (!handle || handle->value >= tasks.size())
         return {};
     const SsaoTaskOptions& task = handle_at(engine.frame_tasks, *handle).ssao;
+    if (task.taa_task.value != invalid_handle) {
+        const FrameTaskRecord& taa_record = handle_at(engine.frame_tasks, task.taa_task);
+        if (frame_task_executes(taa_record) &&
+            (taa_record.post_process.source_tasks.empty() ||
+             pass->task != taa_record.post_process.source_tasks[0]))
+            return {};
+    }
     const CameraRecord& camera = handle_at(engine.cameras, task.camera);
     const SsaoTaskTracking& tracking = tasks[handle->value].tracking;
     if (tracking.allocation == 0)

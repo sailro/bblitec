@@ -4422,6 +4422,27 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene367",
+        name: "Scene 367 - SSAO + TAA",
+        ...labScene("scene367"),
+        title: "Babylon Lite Native - SSAO + TAA",
+        parity: {
+            referenceSettle: loaderOverlaySettle,
+            // The scene stops its own engine on frame 160 (`accumulationFrames`)
+            // and marks itself ready on the next RAF.
+            nativeEnvironment: {
+                BBLITE_SCREENSHOT_FRAME: "160",
+            },
+            // MEASURED 0.291/0.291 on both backends (0.000/0.000 canvas-only):
+            // the `#controls` bar's font/checkbox metrics; the canvases match exactly.
+            maxFullMad: 0.35,
+            maxForegroundMad: 0.35,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene372",
         name: "Scene 372 - NPE Lifecycle and Core Updates",
         source: "corpus/babylon-lite/lab/lite/src/lite/scene372.ts",

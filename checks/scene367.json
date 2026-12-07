@@ -1,0 +1,13 @@
+{
+  "scene": "scene367",
+  "notes": "Frozen SSAO + TAA convergence scene: accumulates 160 frames with jittered geometry/SSAO/color passes and stops the engine. Verifies the first ready frame is frame 160, matches the golden on both backends, and stays bit-identical at frame 160.",
+  "base": "adhoc",
+  "phases": [
+    { "id": "ready", "frame": 0 },
+    { "id": "converged", "frame": 160 }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "*", "max": 0.35, "foregroundMax": 0.35 },
+    { "kind": "image-mad", "phase": "converged", "vs": "ready", "maxDiff": 0 }
+  ]
+}

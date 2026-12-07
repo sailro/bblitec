@@ -1533,6 +1533,8 @@ export interface SsaoTaskManifest {
     halfResolution: boolean;
     /** `enableSsaoMotionPruning` reaches the task. */
     motionPruning: boolean;
+    /** `enableSsaoTaa` reaches the task. */
+    taa?: boolean;
     /** The program-selecting settings the program writes after creation. */
     live: SsaoLiveSetting[];
 }

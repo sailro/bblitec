@@ -5,6 +5,7 @@
 
 #include <bblite/js_promise.hpp>
 #include <bblite/runtime.hpp>
+#include <bblite/upstream/render_capabilities.hpp>
 
 #include <algorithm>
 #include <optional>
@@ -187,6 +188,50 @@ inline SsaoMotionPruningRef enable_ssao_motion_pruning(Engine& engine, TaskHandl
         throw std::runtime_error(
             "SSAO motion pruning requires an object velocity texture in createSsaoTask.");
     return install_ssao_settings<&SsaoTaskOptions::pruning>(record, task);
+}
+
+/**
+ * `enableSsaoTaa(ao, geometry, taa)` (`ssao-taa.ts`): links PBR SSAO to the
+ * TAA projection jitter of its geometry depth producer.
+ */
+inline void enable_ssao_taa(Engine& engine, TaskHandle ao, TaskHandle geometry, TaskHandle taa) {
+    SsaoTaskOptions& record = ssao_task_record(engine, ao);
+    const FrameTaskRecord& geom_record = handle_at(engine.frame_tasks, geometry);
+    const FrameTaskRecord& taa_record = handle_at(engine.frame_tasks, taa);
+    if (geom_record.kind != FrameTaskKind::geometry ||
+        taa_record.kind != FrameTaskKind::post_process || !taa_record.post_process.taa ||
+        taa_record.post_process.source_tasks.empty())
+        throw std::runtime_error("#1447");
+    if (record.taa_task.value != invalid_handle)
+        throw std::runtime_error("#1448");
+#if BBLITE_FLOATING_ORIGIN
+    throw std::runtime_error("#1449");
+#endif
+    if (!record.pbr_scene)
+        throw std::runtime_error("#1452");
+    const TaskHandle color = taa_record.post_process.source_tasks[0];
+    const auto find_index = [](const std::vector<TaskHandle>& tasks, TaskHandle target) -> int {
+        for (std::size_t i = 0; i < tasks.size(); ++i)
+            if (tasks[i] == target)
+                return static_cast<int>(i);
+        return -1;
+    };
+    const int g = find_index(record.pbr_scene->tasks, geometry);
+    const int a = find_index(record.pbr_scene->tasks, ao);
+    const int c = find_index(record.pbr_scene->tasks, color);
+    const int t = find_index(record.pbr_scene->tasks, taa);
+    if (g < 0 || g >= a || a >= c || c >= t)
+        throw std::runtime_error("#1450");
+    if (record.depth.source != RenderTextureSource::geometry_depth ||
+        record.depth.task != geometry)
+        throw std::runtime_error("#1451");
+    if (record.velocity &&
+        (record.velocity->source != RenderTextureSource::geometry ||
+         record.velocity->task != geometry ||
+         record.velocity->geometry_type != GeometryTextureType::linear_velocity))
+        throw std::runtime_error("#1451");
+    record.taa_geometry = geometry;
+    record.taa_task = taa;
 }
 
 } // namespace bbl

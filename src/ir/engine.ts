@@ -4259,9 +4259,7 @@ function particleSetSystemCount(
         document = JSON.parse(document);
     }
     if (typeof document !== "object" || document === null) return undefined;
-    return parseNodeParticleSource(
-        document as Parameters<typeof parseNodeParticleSource>[0],
-    ).systemBlockIds.length;
+    return parseNodeParticleSource(document).systemBlockIds.length;
 }
 
 /**
