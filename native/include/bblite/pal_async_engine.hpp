@@ -176,7 +176,7 @@ inline js::Promise<StoredTexture> load_realm_file_texture(Engine& engine, std::s
  * inlined: clang-cl's optimizer crashes (jump threading) on its handler
  * inlined into a coroutine that awaits the promise in the same expression.
  */
-template <typename Load> [[gnu::noinline]] auto rejecting_load(Load&& load) -> decltype(load()) {
+template <typename Load> BBLITE_NOINLINE auto rejecting_load(Load&& load) -> decltype(load()) {
     try {
         return load();
     } catch (const WorkerTerminated&) {

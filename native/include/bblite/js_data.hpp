@@ -9,6 +9,14 @@
 #include <bblite/js_case.hpp>
 #include <bblite/dom_event_state.hpp>
 
+// A function kept out of line (a cold path, or one its inlined callers only
+// call): MSVC's spelling, else the GNU attribute clang and GCC read.
+#if defined(_MSC_VER) && !defined(__clang__)
+#define BBLITE_NOINLINE __declspec(noinline)
+#else
+#define BBLITE_NOINLINE [[gnu::noinline]]
+#endif
+
 // Plain-data JavaScript runtime support for compiled scene logic: dynamic
 // arrays, nullable objects, readonly views, all-number tuples, JavaScript
 // Math semantics, and the deterministic seeded Math.random replacement.
@@ -447,19 +455,19 @@ private:
         }
         return *values_;
     }
-    [[gnu::noinline]] [[nodiscard]] std::size_t view_size() const {
+    [[nodiscard]] BBLITE_NOINLINE std::size_t view_size() const {
         return view_->offset + view_->length * sizeof(T) > view_->buffer.byte_length()
                    ? 0
                    : view_->length;
     }
-    [[gnu::noinline]] [[nodiscard]] T view_load(std::size_t index) const {
+    [[nodiscard]] BBLITE_NOINLINE T view_load(std::size_t index) const {
         if (index >= size())
             throw std::runtime_error("TypedArray view read exceeds its length.");
         T result;
         std::memcpy(&result, view_->buffer.data() + view_->offset + index * sizeof(T), sizeof(T));
         return result;
     }
-    [[gnu::noinline]] void view_store(std::size_t index, T value) {
+    BBLITE_NOINLINE void view_store(std::size_t index, T value) {
         if (index >= size())
             throw std::runtime_error("TypedArray view write exceeds its length.");
         std::memcpy(view_->buffer.data() + view_->offset + index * sizeof(T), &value, sizeof(T));
@@ -5854,8 +5862,8 @@ template <typename T, std::size_t N>
 }
 
 // Cold: kept out of the reads and stores that call it, so they inline.
-[[noreturn, gnu::noinline]] inline void throw_index_error(const char* site, const char* operation,
-                                                          double index, std::size_t size) {
+[[noreturn]] BBLITE_NOINLINE inline void throw_index_error(const char* site, const char* operation,
+                                                           double index, std::size_t size) {
     throw std::runtime_error(std::string(site) + ": array " + operation + " index " +
                              number_to_string(index) + " is out of bounds for length " +
                              number_to_string(static_cast<double>(size)) + ".");

@@ -349,6 +349,21 @@ std::string parent_path(const std::string& path) {
     return std::filesystem::path(path).parent_path().string();
 }
 
+std::string environment_variable(const char* name) {
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || !value)
+        return {};
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+
 std::string executable_directory() {
 #if defined(__ANDROID__)
     const char* base_path = SDL_GetAndroidInternalStoragePath();

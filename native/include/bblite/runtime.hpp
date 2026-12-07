@@ -7485,6 +7485,8 @@ struct SourceMaterialGroupState {
     SourceMaterialOutputs outputs;
     std::vector<MeshHandle> meshes;
     bool rebuild_ready = false;
+    /** Whether the group's own build published its outputs (`complete_scene_material_group`). */
+    bool own_build_published = false;
     /** Empty while `_w` is unset. */
     std::optional<PbrLazyWidening> widening;
 };

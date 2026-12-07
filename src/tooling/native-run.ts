@@ -347,9 +347,6 @@ export function measuredRunEnvironment(
         ...environment,
         ...(options.backend === "dawn" ? { BBLITE_GPU_BACKEND: "dawn" } : {}),
         BBLITE_TEST_PASS: options.testPass === false ? "0" : "1",
-        // SDL reads its hints from the environment: a measured run's
-        // windows show without taking the user's focus.
-        SDL_WINDOW_ACTIVATE_WHEN_SHOWN: "0",
         ...frameWindow,
         ...(options.screenshot !== undefined
             ? { BBLITE_SCREENSHOT: resolve(options.screenshot) }
@@ -407,7 +404,12 @@ export function runMeasured(
         mkdirSync(resolve(path, ".."), { recursive: true });
         rmSync(resolve(path), { force: true });
     }
-    const environment = measuredRunEnvironment(options, stampPath);
+    const environment = {
+        ...measuredRunEnvironment(options, stampPath),
+        // SDL reads its hints from the environment: a desktop run's windows
+        // show without taking the user's focus.
+        SDL_WINDOW_ACTIVATE_WHEN_SHOWN: "0",
+    };
     const timeoutMs = measuredRunTimeout(options);
     const log = spawnNativeMeasured(executable, environment, {
         dropVariables: [

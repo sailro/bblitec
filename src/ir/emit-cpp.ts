@@ -4761,7 +4761,8 @@ class ProgramEmitter {
         const iterable = this.heldOf(statement.iterable);
         const elements = elementsOf(iterable);
         if (elements) {
-            // A native array's elements by index, to its live length.
+            // A native array's elements by index, to its live length, each
+            // copied as read (`read_now`): the body may change the array.
             const values = this.temporary();
             const index = this.temporary();
             const local = statement.local;
@@ -4774,7 +4775,7 @@ class ProgramEmitter {
                         this.declaration(
                             local,
                             this.convert(
-                                `${values}[${index}]`,
+                                `bbl::ir::read_now(${values}[${index}])`,
                                 elements,
                                 this.localHeld(local),
                                 local.declaration,
