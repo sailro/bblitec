@@ -60,8 +60,8 @@ inline void retain_mesh_geometry_snapshot(Engine& engine, MeshHandle mesh,
                                            streams.uvs2, streams.tangents, streams.colors);
     geometry.indices = streams.indices.copy();
     record.has_bounds = minimum.has_value() && maximum.has_value();
-    record.has_bounds_min_override = false;
-    record.has_bounds_max_override = false;
+    record.bounds_min_override = {};
+    record.bounds_max_override = {};
     if (minimum)
         geometry.bounds_min = {static_cast<float>((*minimum)[0]), static_cast<float>((*minimum)[1]),
                                static_cast<float>((*minimum)[2])};

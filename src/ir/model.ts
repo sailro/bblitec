@@ -1,10 +1,11 @@
 import type ts from "typescript";
 import type { HandleKind } from "../compiler/data-types/model.js";
 import type { ResourceKind } from "../compiler/data-types/handles.js";
+import { babylonPackages } from "../compiler/symbols.js";
+import { PINNED_SUBPATH_OPERATIONS } from "../engine-operations.js";
 
 /**
- * The typed IR the redesigned compiler lowers a program to
- * (`.alta/plans/2026-11-29-compiler-redesign.md`). It records what the
+ * The typed IR the compiler lowers a program to. It records what the
  * program does, never how a value is stored: storage is decided for the
  * whole program afterwards (`src/ir/storage.ts`) and spelled by emission.
  *
@@ -930,4 +931,44 @@ export type IrObjectMember =
 export interface IrArgument {
     readonly value: IrExpression;
     readonly spread: boolean;
+}
+
+/** `expression` through its views. */
+export function unview(expression: IrExpression): IrExpression {
+    return expression.kind === "view" ? unview(expression.value) : expression;
+}
+
+/**
+ * The initializers of the locals the program never reassigns after
+ * their declaration (`const MODEL_URL = "..."`): a read of one holding a
+ * primitive has its initializer's value at generation.
+ */
+const localInitializers = new WeakMap<IrLocal, IrExpression>();
+
+/** The initializer of a local the program never reassigns after its declaration (`localInitializers`). */
+export function localInitializer(local: IrLocal): IrExpression | undefined {
+    return localInitializers.get(local);
+}
+
+/** Records the declaration initializer of a never-reassigned local (`localInitializers`). */
+export function recordLocalInitializer(
+    local: IrLocal,
+    initializer: IrExpression,
+): void {
+    localInitializers.set(local, initializer);
+}
+
+/**
+ * The pinned export an engine call calls (`createSphere`): the package
+ * entry's, or a subpath module's the operations table names
+ * (`PINNED_SUBPATH_OPERATIONS`); undefined for any other expression.
+ */
+export function engineCallName(expression: IrExpression): string | undefined {
+    if (expression.kind !== "call" || expression.callee.kind !== "intrinsic")
+        return undefined;
+    const [module, name] = expression.callee.name.split("#");
+    return module === babylonPackages[0] ||
+        PINNED_SUBPATH_OPERATIONS.has(expression.callee.name)
+        ? name
+        : undefined;
 }

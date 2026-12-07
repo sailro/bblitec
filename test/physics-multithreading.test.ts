@@ -6,6 +6,7 @@ import test from "node:test";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -26,6 +27,7 @@ test("parallel physics preserves bounded contacts, worker ownership, sums and fa
         `/Fo:${directory}\\`,
         `/Fe:${executable}`,
         "test/fixtures/physics-multithreading-check.cpp",
+        ...physicsBulletSiblingSources,
         "/link",
         `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
         "BulletDynamics.lib",

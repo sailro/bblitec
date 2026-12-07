@@ -38,9 +38,11 @@ import {
 import { plannedLayoutEntryCpp } from "../recording-engine.js";
 import { geometryAttachmentDefaultFormat } from "../pinned-shader-composer.js";
 import type { ComposedShader } from "../upstream-lower.js";
+import { MATH_CONSTANTS } from "../compiler/math-intrinsics.js";
 import {
     isOneOfSources,
     sameSource,
+    sameSyntaxWithSubstitutions,
     truthinessSelection,
 } from "../compiler/syntax.js";
 import type { LoweredSource, LoweringContext } from "./context.js";
@@ -1692,15 +1694,22 @@ ${body}
             SSAO_XEGTAO_GPU_MODULE,
             "createXegtaoTemporalGpu",
         );
-        context.assertExpressionShape(
-            context.declaredVariable(temporal.declaration.body!, "mips")
-                .initializer,
-            mips.initializer
-                .getText(file)
-                .replace(/\bwidth\b/g, "owner.width")
-                .replace(/\bheight\b/g, "owner.height"),
-            "The temporal convolution chain",
+        const temporalMips = context.declaredVariable(
+            temporal.declaration.body!,
+            "mips",
         );
+        if (
+            !sameSyntaxWithSubstitutions(
+                temporalMips.initializer,
+                mips.initializer,
+                { width: "owner.width", height: "owner.height" },
+            )
+        ) {
+            context.contractError(
+                temporalMips.initializer,
+                `The temporal convolution chain changed; found '${temporalMips.initializer.getText(temporal.file)}'.`,
+            );
+        }
         const lowerer = new PinnedNumericLowerer(file, {
             bindings: new Map<string, PinnedBinding>([
                 ["width", { cpp: "width", type: "scalar" }],
@@ -2274,7 +2283,13 @@ bool ssao_installs_transport(const SsaoTaskOptions& task) {
                     ] as const,
             ),
             ...this.parameterBindings(),
-            ["Math.PI", { cpp: "3.141592653589793", type: "scalar" }],
+            [
+                "Math.PI",
+                {
+                    cpp: doubleLiteral(MATH_CONSTANTS.get("PI")!.value),
+                    type: "scalar",
+                },
+            ],
         ]);
         const statement = (
             node: ts.Statement,

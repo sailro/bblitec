@@ -219,7 +219,7 @@ endfunction()
 # trimmed SDL for the variants this platform needs, LabSound and RmlUi for the
 # variants they record.
 function(bblite_verify_dependency_artifacts)
-    if(BBLITE_BACKEND_DAWN)
+    if(BBLITE_BACKEND_DAWN AND BBLITE_DAWN_SOURCES)
         set(dawn_variants "")
         if(ANDROID)
             list(APPEND dawn_variants android)

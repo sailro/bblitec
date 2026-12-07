@@ -405,7 +405,7 @@ export async function composeScenePipeline({
     // one field: a `.babylon` document's own per-light mesh lists, and
     // scene code writing `light.includedOnlyMeshIds`.
     const perMeshLightLists =
-        result.manifest.assets.some((entry) => entry.kind === "babylon") ||
+        assetJoin.standardLightLists ||
         result.manifest.features.includes("light:included-meshes");
     // Runtime material/mesh handles advance on every load, including a
     // second load of the same compiled asset. Compose one row set per
@@ -433,16 +433,18 @@ export async function composeScenePipeline({
     >();
     // Tone mapping is loader state, not an alias for IBL. The upstream .env
     // loader and EXT_lights_image_based enable it, whereas HDR explicitly
-    // disables it and DDS leaves the scene default (off) in place. Preserve
-    // every state reachable when loader kinds are mixed; an explicit scene
-    // assignment makes both states reachable regardless of asset presence.
+    // disables it and DDS / procedural sky leave the scene default (off) in
+    // place. Preserve every state reachable when loader kinds are mixed; an
+    // explicit scene assignment makes both states reachable regardless of
+    // asset presence.
     const loaderEnablesToneMapping =
         result.manifest.features.includes("environment:env") ||
         assetJoin.imageBasedLight;
     const loaderLeavesToneMappingOff =
         !hasEnvironment ||
         result.manifest.features.includes("environment:hdr") ||
-        result.manifest.features.includes("environment:dds");
+        result.manifest.features.includes("environment:dds") ||
+        result.manifest.features.includes("environment:procedural-sky");
     const toneMappingStates = [
         ...(loaderLeavesToneMappingOff ||
         result.manifest.mutableToneMappingEnabled

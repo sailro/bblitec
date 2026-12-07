@@ -10,6 +10,7 @@ import {
     valueConsumer,
     type MemberAccess,
 } from "../compiler/syntax.js";
+import { isSceneNodeHandle } from "./engine-dispatch.js";
 import { unview } from "./engine.js";
 import { mutatingArrayMethods } from "../compiler/receiver-methods.js";
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
@@ -95,13 +96,6 @@ const TESTED_KEYS: ReadonlySet<string> = new Set([
     "lightType",
 ]);
 
-/** The handle kinds a `bbl::SceneNodeHandle` holds, whose `in` tests the IR runtime answers. */
-const SCENE_NODE_HANDLES: readonly EngineObjectKind[] = [
-    "mesh",
-    "transform-node",
-    "scene-node",
-];
-
 /**
  * Whether `key in node` on a scene node held as its handle is one the IR
  * runtime answers (`bbl::ir::scene_node_in`): `key` a string generation
@@ -112,8 +106,7 @@ export function answersSceneNodeIn(
     key: unknown,
 ): key is string {
     return (
-        handle !== undefined &&
-        SCENE_NODE_HANDLES.includes(handle) &&
+        isSceneNodeHandle(handle) &&
         typeof key === "string" &&
         TESTED_KEYS.has(key)
     );

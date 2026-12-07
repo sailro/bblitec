@@ -44,8 +44,6 @@ export function storageValue(cpp: string): Value {
         kind: "record",
         cpp,
         dataType: { kind: "storage" },
-        truthinessCpp: `static_cast<bool>(${cpp})`,
-        objectIdentityCpp: `(${cpp}).get()`,
         recordProperties: {
             getItem: method("get_item", [stringType], {
                 kind: "optional",

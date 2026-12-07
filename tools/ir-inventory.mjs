@@ -29,40 +29,59 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDeepStrictEqual, parseArgs } from "node:util";
+import { isDeepStrictEqual } from "node:util";
 import { readAssetBytesSync } from "../dist/src/compiler/asset-bytes-sync.js";
 import {
     buildConditionsEnvironment,
     pinnedBuildConditions,
 } from "../dist/src/compiler-node-flags.js";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import { compileIrSource, IrRefusals } from "../dist/src/ir/compile.js";
 import {
     registrySceneCompileOptions,
     scenes,
 } from "../dist/src/scene-registry.js";
 import { RefusalInventory } from "../dist/src/ir/inventory.js";
+import { artifactDirectory } from "../dist/src/tooling/artifacts.js";
+import {
+    hasHelpFlag,
+    parseFlags,
+    usageFromSpec,
+} from "../dist/src/tooling/flags.js";
+import { writeJsonRecord } from "../dist/src/tooling/records.js";
+import { writeReport } from "../dist/src/tooling/reports.js";
 
-const { values, positionals } = parseArgs({
-    options: {
-        out: { type: "string", default: "artifacts/inventory" },
-        root: { type: "string", default: "." },
-        previous: { type: "string" },
-        registry: { type: "boolean", default: false },
-        // A child's share of the registry: these scene ids, written to --part-out.
-        part: { type: "string" },
-        "part-out": { type: "string" },
-    },
-    allowPositionals: true,
-});
-if ((positionals.length === 0) === !values.registry)
-    throw new Error(
-        "Usage: node tools/ir-inventory.mjs [--out <dir>] [--root <dir>] (<entry.ts>... | --registry)",
-    );
-const out = resolve(values.out);
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = {
+    // `--part` / `--part-out`: a child's share of the registry under another condition set.
+    value: ["--out", "--root", "--previous", "--part", "--part-out"],
+    boolean: ["--registry"],
+    positionals: Number.MAX_SAFE_INTEGER,
+};
+const USAGE = `Usage: node tools/ir-inventory.mjs ${usageFromSpec(FLAGS)} (<entry.ts>... | --registry)`;
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "ir-inventory");
+const positionals = parsed.positionals;
+const registry = parsed.flags.has("--registry");
+if ((positionals.length === 0) === !registry) {
+    throw new Error(USAGE);
+}
+holdDistLock("ir-inventory");
+const outDir = parsed.values.get("--out") ?? artifactDirectory("inventory");
+const rootDir = parsed.values.get("--root") ?? ".";
+const previousPath = parsed.values.get("--previous");
+const partValue = parsed.values.get("--part");
+const partOutPath = parsed.values.get("--part-out");
+const out = resolve(outDir);
 /** @typedef {{ construct: string, group: string, occurrences: number, weight: number }} PreviousClass */
 /** @type {{ lines: { skipped: number }, classes: PreviousClass[] } | undefined} */
-const previous = values.previous
-    ? JSON.parse(readFileSync(values.previous, "utf8"))
+const previous = previousPath
+    ? JSON.parse(readFileSync(previousPath, "utf8"))
     : undefined;
 /** @type {Map<string, PreviousClass & { rank: number }>} */
 const before = new Map(
@@ -70,7 +89,7 @@ const before = new Map(
         .filter((each) => each.group !== "cascade")
         .map((each, index) => [each.construct, { ...each, rank: index + 1 }]),
 );
-const inventory = new RefusalInventory(resolve(values.root));
+const inventory = new RefusalInventory(resolve(rootDir));
 
 /**
  * An entry to compile: its name, its source file, the compile options it
@@ -78,9 +97,9 @@ const inventory = new RefusalInventory(resolve(values.root));
  * @typedef {{ entry: string, file: string, options: () => import("../dist/src/compiler/types.js").CompileOptions, conditions: readonly string[] }} Target
  */
 const part =
-    values.part === undefined ? undefined : new Set(values.part.split(","));
+    partValue === undefined ? undefined : new Set(partValue.split(","));
 /** @type {Target[]} */
-const targets = values.registry
+const targets = registry
     ? scenes
           .filter((scene) => !part || part.has(scene.id))
           .map((scene) => ({
@@ -95,7 +114,7 @@ const targets = values.registry
     : positionals.map((path) => {
           const file = resolve(path);
           return {
-              entry: relative(resolve(values.root), file).replace(/\\/g, "/"),
+              entry: relative(resolve(rootDir), file).replace(/\\/g, "/"),
               file,
               options: () => ({
                   fileName: file,
@@ -132,7 +151,7 @@ const parts = [...others].map(([key, group]) => {
             fileURLToPath(import.meta.url),
             "--registry",
             "--root",
-            values.root,
+            rootDir,
             "--part",
             group.map((target) => target.entry).join(","),
             "--part-out",
@@ -165,11 +184,8 @@ for (const target of own) results.set(target.entry, compileTarget(target));
 for (const written of await Promise.all(parts))
     for (const [entry, result] of Object.entries(written))
         results.set(entry, result);
-if (values["part-out"] !== undefined) {
-    writeFileSync(
-        values["part-out"],
-        JSON.stringify(Object.fromEntries(results)),
-    );
+if (partOutPath !== undefined) {
+    writeJsonRecord(partOutPath, Object.fromEntries(results));
     process.exit(0);
 }
 // Tallied in the targets' order, wherever each compiled.
@@ -247,9 +263,10 @@ const measured = {
     runs,
 };
 mkdirSync(out, { recursive: true });
-writeFileSync(
+writeReport(
     join(out, "inventory.json"),
-    JSON.stringify({ measured, ...report }, null, 1),
+    { tool: "ir-inventory" },
+    { measured, ...report },
 );
 writeFileSync(join(out, "inventory.md"), markdown());
 console.log(
@@ -302,7 +319,7 @@ function markdown() {
     const ranked = report.classes
         .filter((each) => each.group !== "cascade")
         .sort((a, b) =>
-            values.registry
+            registry
                 ? b.blocks - a.blocks ||
                   b.entries - a.entries ||
                   b.weight - a.weight
@@ -315,7 +332,7 @@ function markdown() {
     return [
         "# IR refusal inventory",
         "",
-        values.registry
+        registry
             ? `Registry scenes: ${runs.length} (${outcomes.join(", ")}). ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`
             : `Entries: ${positionals.join(", ")}. ${measured.seconds.toFixed(0)} s, peak RSS ${measured.peakRssMiB.toFixed(0)} MiB.`,
         "",
@@ -344,7 +361,7 @@ function markdown() {
                 `| ${group} | ${tally.classes} | ${tally.occurrences} | ${tally.weight} |`,
         ),
         "",
-        values.registry
+        registry
             ? "## Classes, ranked by the entries they block"
             : "## Classes, ranked by weight",
         "",
@@ -352,7 +369,7 @@ function markdown() {
         "",
         ...(previous
             ? [
-                  `Changes since ${values.previous}: skipped lines ${delta(report.lines.skipped, previous.lines.skipped).slice(3)}.`,
+                  `Changes since ${previousPath}: skipped lines ${delta(report.lines.skipped, previous.lines.skipped).slice(3)}.`,
                   "",
                   "| # | Was | Construct | Group | Blocks | Entries | Occurrences | Δ | Sites | Weight | Δ |",
                   "| ---: | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",

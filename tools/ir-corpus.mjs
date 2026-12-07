@@ -13,12 +13,24 @@
 //   crash       the pipeline threw something other than a refusal
 // A program failing in Node reports node-failed, apart from these stages.
 // Usage, from the repository root after `npm run build`:
-//   node tools/ir-corpus.mjs [name-filter | @previous-report.json] [out.json]
+//   node tools/ir-corpus.mjs [--out <report.json>] [name-filter | @previous-report.json] [out.json]
 // `@report.json` reruns the programs that report neither passed nor refused.
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { CompileError } from "../dist/src/compiler/compile-error.js";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import { compileIrSource } from "../dist/src/ir/compile.js";
+import {
+    compilerProcessBudget,
+    runConcurrently,
+} from "../dist/src/run-concurrently.js";
+import { artifactDirectory } from "../dist/src/tooling/artifacts.js";
+import {
+    hasHelpFlag,
+    parseFlags,
+    usageFromSpec,
+} from "../dist/src/tooling/flags.js";
+import { writeReport } from "../dist/src/tooling/reports.js";
 import {
     irCorpusPrograms,
     nodeScript,
@@ -27,15 +39,38 @@ import {
     HEADLESS_REALM_FLAGS,
     headlessRealmHost,
     optionalNativeFixtureTools,
-    runGeneratedProgram,
+    runGeneratedProgramAsync,
     irRuntimeMacroFlags,
 } from "../dist/test/native-fixture.js";
 
 /** @typedef {"passed" | "refused" | "cpp-error" | "run-failed" | "crash" | "node-failed"} Stage */
 /** @typedef {{ name: string, stage: Stage, detail?: string }} Result */
 
-const [filter, outPath = "artifacts/refonte/ir-corpus.json"] =
-    process.argv.slice(2);
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = {
+    value: ["--out"],
+    positionals: 2,
+};
+const USAGE = `Usage: node tools/ir-corpus.mjs ${usageFromSpec(FLAGS)} [name-filter | @previous-report.json] [out.json]`;
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "ir-corpus");
+const [filter, positionalOut] = parsed.positionals;
+const flagOut = parsed.values.get("--out");
+if (flagOut !== undefined && positionalOut !== undefined) {
+    throw new Error(
+        "ir-corpus: pass output either via --out or as the second positional argument, not both.",
+    );
+}
+const outPath =
+    flagOut ??
+    positionalOut ??
+    artifactDirectory("ir-corpus", "ir-corpus.json");
+holdDistLock("ir-corpus");
 const tools = optionalNativeFixtureTools(false);
 if (!tools) throw new Error("The native fixture tools are not available.");
 
@@ -65,14 +100,14 @@ const message = (error) =>
     error instanceof Error ? (error.stack ?? error.message) : String(error);
 
 /**
- * A failed native step's stage: a failed run reports "check.exe failed"
+ * A failed native step's stage: a failed run reports "check[.exe] failed"
  * (its stderr carries the uncaught error); a failed compile reports the
  * compiler's diagnostics.
  * @param {string} text
  * @returns {Result}
  */
 function nativeFailure(text) {
-    if (/check\.exe failed/.test(text)) {
+    if (/check(?:\.exe)? failed/.test(text)) {
         // The failure's status line (an exit code, a timeout), then its stderr.
         const stderr = text.indexOf("stderr:");
         return {
@@ -229,17 +264,34 @@ async function nodeFailure(source) {
     return failure;
 }
 
-/** @type {Result[]} */
-const results = [];
+/** @typedef {{ index: number, name: string, cpp: string, flags: string[] }} NativeJob */
+
+/** @type {Array<Result | undefined>} */
+const rawResults = new Array(programs.length);
+/** @type {NativeJob[]} */
+const nativeJobs = [];
 const started = Date.now();
-for (const { name, source } of programs) {
+let completed = 0;
+const reportProgress = () => {
+    completed += 1;
+    if (completed % 50 === 0)
+        console.error(
+            `${completed}/${programs.length} (${Math.round((Date.now() - started) / 1000)} s)`,
+        );
+};
+
+// `nodeFailure` listens on `process` for unhandled rejections, so Node checks
+// stay sequential; IR lowering runs beside them and hands off C++ jobs to the
+// concurrent native compile/run pool below.
+for (const [index, { name, source }] of programs.entries()) {
     const inNode = await nodeFailure(source);
     if (inNode !== undefined) {
-        results.push({
+        rawResults[index] = {
             name,
             stage: "node-failed",
             detail: inNode.slice(0, 300),
-        });
+        };
+        reportProgress();
         continue;
     }
     /** @type {ReturnType<typeof compileIrSource>} */
@@ -247,7 +299,7 @@ for (const { name, source } of programs) {
     try {
         compiled = compileIrSource(source, { fileName: `${name}.ts` });
     } catch (error) {
-        results.push(
+        rawResults[index] =
             error instanceof CompileError
                 ? {
                       name,
@@ -258,37 +310,62 @@ for (const { name, source } of programs) {
                       name,
                       stage: "crash",
                       detail: message(error).slice(0, 600),
-                  },
-        );
+                  };
+        reportProgress();
         continue;
     }
-    try {
-        // A window application runs in a realm without a display, as the
-        // entry compiler's self-checking programs do.
-        const realm = compiled.manifest.features.includes("platform:window");
-        runGeneratedProgram(
-            tools,
-            `ir-corpus/${name}`,
-            realm ? compiled.cpp + headlessRealmHost() : compiled.cpp,
-            {
-                timeoutMs: 30000,
-                // The runtime's macros the program's features reach, as a
-                // scene build defines them.
-                flags: [
-                    ...(realm ? HEADLESS_REALM_FLAGS : []),
-                    ...irRuntimeMacroFlags(compiled.manifest.features),
-                ],
-            },
-        );
-        results.push({ name, stage: "passed" });
-    } catch (error) {
-        results.push({ ...nativeFailure(message(error)), name });
-    }
-    if (results.length % 50 === 0)
-        console.error(
-            `${results.length}/${programs.length} (${Math.round((Date.now() - started) / 1000)} s)`,
-        );
+    // A window application runs in a realm without a display, as the
+    // entry compiler's self-checking programs do.
+    const realm = compiled.manifest.features.includes("platform:window");
+    nativeJobs.push({
+        index,
+        name,
+        cpp: realm ? compiled.cpp + headlessRealmHost() : compiled.cpp,
+        // The runtime's macros the program's features reach, as a
+        // scene build defines them.
+        flags: [
+            ...(realm ? HEADLESS_REALM_FLAGS : []),
+            ...irRuntimeMacroFlags(compiled.manifest.features),
+        ],
+    });
 }
+
+if (nativeJobs.length > 0) {
+    await runConcurrently(
+        nativeJobs,
+        compilerProcessBudget(),
+        (job) => job.name,
+        async (job) => {
+            try {
+                await runGeneratedProgramAsync(
+                    tools,
+                    `ir-corpus/${job.name}`,
+                    job.cpp,
+                    {
+                        timeoutMs: 30000,
+                        flags: job.flags,
+                    },
+                );
+                rawResults[job.index] = { name: job.name, stage: "passed" };
+            } catch (error) {
+                rawResults[job.index] = {
+                    ...nativeFailure(message(error)),
+                    name: job.name,
+                };
+            }
+            reportProgress();
+        },
+    );
+}
+
+/** @type {Result[]} */
+const results = rawResults.map((result, index) => {
+    if (result === undefined)
+        throw new Error(
+            `ir-corpus: missing result for ${programs[index]?.name ?? String(index)}.`,
+        );
+    return result;
+});
 
 /** @type {Record<Exclude<Stage, "node-failed">, number>} */
 const tally = {
@@ -302,18 +379,15 @@ let nodeFailed = 0;
 for (const result of results)
     if (result.stage === "node-failed") nodeFailed++;
     else tally[result.stage]++;
-writeFileSync(
+writeReport(
     outPath,
-    JSON.stringify(
-        {
-            programs: programs.length,
-            tally,
-            nodeFailed,
-            seconds: Math.round((Date.now() - started) / 1000),
-            results,
-        },
-        null,
-        1,
-    ),
+    { tool: "ir-corpus" },
+    {
+        programs: programs.length,
+        tally,
+        nodeFailed,
+        seconds: Math.round((Date.now() - started) / 1000),
+        results,
+    },
 );
 console.log(JSON.stringify({ programs: programs.length, tally, nodeFailed }));

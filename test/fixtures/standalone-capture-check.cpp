@@ -318,6 +318,7 @@ DawnSurfaceCapture begin_dawn_surface_capture(WGPUDevice, WGPUCommandEncoder, WG
 }
 void finish_dawn_surface_capture(DawnDevice&, DawnSurfaceCapture&, std::uint32_t, std::uint32_t,
                                  const std::string&) {}
+#include "dawn-present.hpp"
 
 struct Context {
     Engine engine;

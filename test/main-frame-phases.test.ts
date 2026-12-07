@@ -23,14 +23,19 @@ test("main renderers acquire surfaces, restart changed scenes and grow task reso
     const directory = resolve("artifacts/test-main-frame-phases");
     mkdirSync(directory, { recursive: true });
     const shared = sharedGpuSource();
+    const sceneLoop = readFileSync("native/src/pal_gpu_scene_loop.hpp", "utf8");
     writeFileSync(
         join(directory, "scene-restart.hpp"),
         [
-            "bool registered_scene_set_changed(",
-            "bool request_renderer_restart_if_scene_set_changed(",
-        ]
-            .map((signature) => cppFunction(shared, signature))
-            .join("\n"),
+            ...[
+                "bool registered_scene_set_changed(",
+                "bool request_renderer_restart_if_scene_set_changed(",
+            ].map((signature) => cppFunction(shared, signature)),
+            cppFunction(
+                sceneLoop,
+                "template <class Frame, class AfterTiming, class OnUiUpdate>",
+            ),
+        ].join("\n"),
     );
     // Both drivers record a task's draw lists through the shared step.
     writeFileSync(

@@ -3,7 +3,7 @@ param(
     [string]$Sdk = $env:ANDROID_HOME,
     [string]$Ndk = $env:ANDROID_NDK_HOME,
     [ValidateSet('arm64-v8a', 'x86_64')][string]$Abi = 'arm64-v8a',
-    [ValidateSet('SDL_GPU', 'DAWN', 'BOTH')][string]$Backend = 'SDL_GPU',
+    [string]$Backend = 'SDL_GPU',
     [string]$DawnDirectory,
     [string]$Device,
     [ValidatePattern('^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$')][string]$ApplicationId = 'org.bblite.prototype',
@@ -17,7 +17,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot 'bblite-tools.psm1') -Force
 $root = Get-RepositoryRoot
-$Backend = $Backend.ToUpperInvariant()
+$Backend = Resolve-BackendName $Backend -AllowBoth
 if ($env:BBLITE_ANDROID_INPUTS_PREPARED -eq '1' -and -not $SkipGenerate) {
     throw 'Prepared Android sweep inputs must not be regenerated.'
 }
@@ -90,18 +90,21 @@ try {
             Build-DependencyArtifact 'RmlUi Android' $rmlui $dependencyIdentity ($dependencyInputs + $inputs) @('lib/librmlui.a', 'lib/cmake/RmlUi/RmlUiConfig.cmake', 'bblite-rmlui-features.cmake', 'include/RmlUi/Core.h', 'Backends/RmlUi_Platform_SDL.cpp', 'RmlUi-LICENSE.txt') {
                 & "$PSScriptRoot/build-rmlui.ps1" -AndroidAbi $Abi -AndroidNdk $Ndk -FreetypeRoot "$root/artifacts/android-vcpkg/$triplet" -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity rmlui $rmlui @() $cmake
         }
         if ('audio:engine' -in $runtimeFeatures) {
             $inputs = Get-DependencyInputs labsound
             Build-DependencyArtifact 'LabSound Android' $labsound $dependencyIdentity ($dependencyInputs + $inputs) @('lib/libLabSound.a', 'lib/liblibnyquist.a', 'include/LabSound/LabSound.h', 'include/libnyquist/Decoders.h', 'bblite-labsound-features.cmake', 'LabSound-LICENSE.txt', 'LabSound-COPYING.txt', 'libnyquist-LICENSE.txt', 'libnyquist-COPYING.txt') {
                 & "$PSScriptRoot/build-labsound.ps1" -AndroidAbi $Abi -AndroidNdk $Ndk -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity labsound $labsound @() $cmake
         }
         if ($Backend -ne 'SDL_GPU') {
             $inputs = Get-DependencyInputs dawn @('android')
             Build-DependencyArtifact 'Dawn Android' $dawn $dependencyIdentity (@("$Ndk/source.properties") + $inputs) @('lib/libwebgpu_dawn.a', 'lib/cmake/Dawn/DawnConfig.cmake', 'include/webgpu/webgpu.h', 'bblite-dawn-features.cmake', 'provenance.json', 'LICENSE.txt') {
                 & "$PSScriptRoot/build-dawn.ps1" -AndroidAbi $Abi -AndroidNdk $Ndk -OutputDirectory $dawn -Jobs $Jobs -CMake $cmake
             }
+            Assert-PatchIdentity dawn $dawn @('android') $cmake
         }
     }
     $sceneFeatures = (Get-Content "$generated/manifest.json" -Raw | ConvertFrom-Json).features

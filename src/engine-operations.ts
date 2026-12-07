@@ -62,13 +62,25 @@ import {
     billboardSystemDefaults,
     sprite2DLayerDefaults,
 } from "./lowering/pinned-factory-defaults.js";
-import { doubleLiteral, floatLiteral, stringLiteral } from "./cpp-literals.js";
+import ts from "typescript";
+import {
+    doubleLiteral,
+    floatLiteral,
+    snakeCase,
+    stringLiteral,
+} from "./cpp-literals.js";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import {
     pooledSamplerCpp,
     pooledSamplerStateCpp,
 } from "./compiler/intrinsics/sampler.js";
 import { sharedPinnedContext } from "./lowering/context.js";
+import {
+    lowerObjectComponents,
+    lowerPinnedFunctionParts,
+    vec3MemberBindings,
+    type PinnedFunctionParameter,
+} from "./lowering/pinned-function-lowerer.js";
 import { loweredLibraryOperation } from "./lowered-library-operations.js";
 import { clusteredOptionFields } from "./lowering/clustered-light-lowerer.js";
 import { pinnedTransmissionGrabSize } from "./lowering/pinned-texture.js";
@@ -830,51 +842,6 @@ const ADDITIONAL_SURFACE = {
     readonly cpp: (engine: string, canvas: string) => string;
 };
 
-/**
- * The pinned Vec3 math (src/math: add-vec3.ts, vec3-ref.ts and the rest)
- * over `bbl::Vec3d` operands `a`, `b`, `v`: each
- * result's lanes, or its number, in the pin's own arithmetic.
- */
-const VEC3_MATH = {
-    add: (a: string, b: string): [string, string, string] => [
-        `${a}.x + ${b}.x`,
-        `${a}.y + ${b}.y`,
-        `${a}.z + ${b}.z`,
-    ],
-    subtract: (a: string, b: string): [string, string, string] => [
-        `${a}.x - ${b}.x`,
-        `${a}.y - ${b}.y`,
-        `${a}.z - ${b}.z`,
-    ],
-    cross: (a: string, b: string): [string, string, string] => [
-        `${a}.y * ${b}.z - ${a}.z * ${b}.y`,
-        `${a}.z * ${b}.x - ${a}.x * ${b}.z`,
-        `${a}.x * ${b}.y - ${a}.y * ${b}.x`,
-    ],
-    scale: (v: string, s: string): [string, string, string] => [
-        `${v}.x * ${s}`,
-        `${v}.y * ${s}`,
-        `${v}.z * ${s}`,
-    ],
-    lerp: (a: string, b: string, t: string): [string, string, string] => [
-        `${a}.x + (${b}.x - ${a}.x) * ${t}`,
-        `${a}.y + (${b}.y - ${a}.y) * ${t}`,
-        `${a}.z + (${b}.z - ${a}.z) * ${t}`,
-    ],
-    dot: (a: string, b: string): string =>
-        `${a}.x * ${b}.x + ${a}.y * ${b}.y + ${a}.z * ${b}.z`,
-    /** `Math.sqrt` of the squares' sum, as the pin's `lengthVec3`. */
-    length: (v: string): string =>
-        `std::sqrt(${v}.x * ${v}.x + ${v}.y * ${v}.y + ${v}.z * ${v}.z)`,
-    /** `normalizeVec3ToRef`'s length (`Math.hypot`) and its default epsilon. */
-    hypot: (v: string): string => `std::hypot(${v}.x, ${v}.y, ${v}.z)`,
-    normalizeEpsilon: "1e-10",
-    /** `normalizeVec3`: the generated pinned body (its own length and zero vector). */
-    normalizeFeature: "math:normalize-vec3",
-    normalize: (v: string): string =>
-        `bbl::upstream::normalize_vec3_object(${v})`,
-} as const;
-
 /** A physics raycast's filter arguments: each mask a uint32 (ToUint32), every group and no trigger by default. */
 function physicsRaycastFilter(
     membership?: string,
@@ -949,12 +916,12 @@ function physicsBodyVelocityRow(which: "linear" | "angular"): EngineOperation {
 type PhysicsShapeQueryName = "shapeProximity" | "shapeCast";
 
 /**
- * `shapeProximity(world, query)` and `shapeCast(world, query)` as both
- * pipelines spell them: the generated query (`lowerPhysicsQueries`) over
- * the query record's fields, each spelled natively (the shape, a point a
- * `bbl::Vec3d`, the rotation four lanes, a scalar a double), triggers missed
- * and no body excluded where the record names neither. Its result's scalar
- * is the proximity's `distance` or the cast's `fraction`.
+ * `shapeProximity(world, query)` and `shapeCast(world, query)`: the generated
+ * query (`lowerPhysicsQueries`) over the query record's fields, each spelled
+ * natively (the shape, a point a `bbl::Vec3d`, the rotation four lanes, a
+ * scalar a double), triggers missed and no body excluded where the record
+ * names neither. Its result's scalar is the proximity's `distance` or the
+ * cast's `fraction`.
  */
 const PHYSICS_SHAPE_QUERY = {
     fields: {
@@ -1080,70 +1047,143 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
     };
 }
 
+/** The child handle kinds whose `.parent = ...` store `PARENT_STORE` owns. */
+export type ParentStoreChildKind = "mesh" | "transform-node" | "scene-node";
+
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
-export type ParentStoreKind = "mesh" | "transform-node" | "light";
+type ParentStoreKind = "mesh" | "transform-node" | "light";
+
+/** One `(child, parents, writer, features)` row of `PARENT_STORE`. */
+export interface ParentStoreRow {
+    readonly child: ParentStoreChildKind;
+    /** The parent handle kind(s) this row accepts (`null` for clearing the parent). */
+    readonly parents: readonly (ParentStoreKind | "scene-node" | null)[];
+    /** The native writer in `bbl::`. */
+    readonly writer: string;
+    /** The features this store reaches, in order. */
+    readonly features: readonly Feature[];
+    /** Whether both handles are wrapped in `bbl::SceneNodeHandle(...)`. */
+    readonly union?: true;
+}
+
+const PARENT_STORE_ROWS = [
+    {
+        child: "mesh",
+        parents: ["mesh"],
+        writer: "set_mesh_transform_parent",
+        features: ["mesh:parenting"],
+    },
+    {
+        child: "mesh",
+        parents: ["transform-node"],
+        writer: "set_mesh_transform_parent",
+        features: [],
+    },
+    {
+        child: "mesh",
+        parents: ["light"],
+        writer: "set_mesh_light_parent",
+        features: ["light:hierarchy", "mesh:parenting"],
+    },
+    {
+        child: "mesh",
+        parents: [null],
+        writer: "set_mesh_transform_parent",
+        features: ["mesh:transform-node"],
+    },
+    {
+        child: "transform-node",
+        parents: ["transform-node"],
+        writer: "set_transform_node_parent",
+        features: [],
+    },
+    {
+        child: "transform-node",
+        parents: [null],
+        writer: "set_transform_node_parent",
+        features: ["mesh:transform-node"],
+    },
+    {
+        child: "scene-node",
+        parents: ["mesh", "transform-node", "scene-node"],
+        writer: "set_scene_node_parent",
+        features: ["scene:node-transforms"],
+        union: true,
+    },
+] as const satisfies readonly ParentStoreRow[];
+
+const PARENT_STORE_REFUSAL: Readonly<Record<ParentStoreChildKind, string>> = {
+    mesh: "A mesh's parent other than a mesh, a transform node, a light or null is not spelled.",
+    "transform-node":
+        "A transform node's parent other than a transform node or null is not spelled.",
+    "scene-node": "A SceneNode's parent is a scene node natively.",
+};
+
+function parentWriterFor(child: "mesh" | "transform-node"): string {
+    const row = PARENT_STORE_ROWS.find(
+        (entry) =>
+            entry.child === child &&
+            entry.parents.some((allowed) => allowed === "transform-node"),
+    );
+    if (!row) throw new Error(`Missing parent store row for ${child}.`);
+    return row.writer;
+}
 
 /** The native writer of a node parent link, by the child's kind (`PARENT_STORE`). */
 export const PARENT_WRITERS = {
-    mesh: "set_mesh_transform_parent",
-    "transform-node": "set_transform_node_parent",
+    mesh: parentWriterFor("mesh"),
+    "transform-node": parentWriterFor("transform-node"),
 } as const;
 
 /**
- * `child.parent = node` on a mesh or a transform node: `IParentable.parent`, the link alone. Upstream the write
- * leaves `children` alone (the traversal list is pushed separately) and
- * the world composes through the link lazily. A mesh takes a mesh, a
- * transform node, a light (whose world its record composes live) or null;
- * a transform node a transform node or null (`parent` undefined for null).
+ * `child.parent = node` on a mesh, a transform node, or the SceneNode union:
+ * `IParentable.parent`, the link alone. Upstream the write leaves `children`
+ * alone (the traversal list is pushed separately) and the world composes
+ * through the link lazily. One row table (`rows`) owns every allowed
+ * `(child, parent)` pair, its features, and its native writer.
  */
 export const PARENT_STORE = {
-    /** The features a store of a parent of `kind` (undefined for null) reaches, in order. */
-    features: (kind: ParentStoreKind | undefined): readonly Feature[] =>
-        kind === undefined
-            ? ["mesh:transform-node"]
-            : kind === "mesh"
-              ? ["mesh:parenting"]
-              : kind === "light"
-                ? ["light:hierarchy", "mesh:parenting"]
-                : [],
-    /** The parent kinds a child of `child`'s kind takes. */
-    takes: (child: "mesh" | "transform-node"): readonly ParentStoreKind[] =>
-        child === "mesh"
-            ? ["mesh", "transform-node", "light"]
-            : ["transform-node"],
+    rows: PARENT_STORE_ROWS,
+    /** Whether `kind` is a child handle kind owned by `PARENT_STORE`. */
+    isChild: (
+        kind: EngineObjectKind | undefined,
+    ): kind is ParentStoreChildKind =>
+        kind === "mesh" || kind === "transform-node" || kind === "scene-node",
+    /** The row claiming `(child, parent)` (`null` for clearing the parent); undefined when unsupported. */
+    row: (
+        child: ParentStoreChildKind,
+        parent: EngineObjectKind | null | undefined,
+    ): ParentStoreRow | undefined =>
+        parent === undefined
+            ? undefined
+            : PARENT_STORE_ROWS.find(
+                  (entry) =>
+                      entry.child === child &&
+                      entry.parents.some((allowed) => allowed === parent),
+              ),
+    /** Refusal message when `child.parent = ...` receives an unsupported parent. */
+    refusal: (child: ParentStoreChildKind): string =>
+        PARENT_STORE_REFUSAL[child],
+    /** Spells `row`'s native parent-store statement (`parentCpp` undefined for null). */
     cpp: (
+        row: ParentStoreRow,
         engine: string,
-        child: "mesh" | "transform-node",
         childCpp: string,
-        parent:
-            | { readonly kind: ParentStoreKind; readonly cpp: string }
-            | undefined,
+        parentCpp: string | undefined,
     ): string =>
-        parent?.kind === "light"
-            ? `bbl::set_mesh_light_parent(${engine}, ${childCpp}, ${parent.cpp});`
-            : `bbl::${PARENT_WRITERS[child]}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
-    /**
-     * `child.parent = node` where either side is read as the SceneNode
-     * union (a clone, an imported root): the union's own write, which
-     * links a node to the parent it hangs under (`set_scene_node_parent`),
-     * a scene node natively on both sides.
-     */
-    union: {
-        features: ["scene:node-transforms"] as readonly Feature[],
-        refusal: "A SceneNode's parent is a scene node natively.",
-        cpp: (engine: string, childCpp: string, parentCpp: string): string =>
-            `bbl::set_scene_node_parent(${engine}, bbl::SceneNodeHandle(${childCpp}), bbl::SceneNodeHandle(${parentCpp}));`,
-    },
+        row.union
+            ? `bbl::${row.writer}(${engine}, bbl::SceneNodeHandle(${childCpp}), bbl::SceneNodeHandle(${parentCpp}));`
+            : `bbl::${row.writer}(${engine}, ${childCpp}, ${parentCpp ?? `${engineObjectCppType("transform-node")}{}`});`,
 } as const;
 
 /**
- * `node.children.push(child)` on a mesh or a transform node, as both
- * pipelines spell it: the traversal half of a reparent, on the node's own
- * list (the pin's `parent` store leaves `children` alone). A mesh's list
- * (`MeshRecord::children`, which the visibility cascade walks) takes
- * meshes; a transform node's, the pin's mixed list, meshes and transform
- * nodes. A scene node only the run knows the kind of (a clone,
- * `clone_scene_node`'s) is pushed as the one it is, checked at run time.
+ * `node.children.push(child)` on a mesh or a transform node: the traversal
+ * half of a reparent, on the node's own list (the pin's `parent` store
+ * leaves `children` alone). A mesh's list (`MeshRecord::children`, which
+ * the visibility cascade walks) takes meshes; a transform node's, the
+ * pin's mixed list, meshes and transform nodes. A scene node only the run
+ * knows the kind of (a clone, `clone_scene_node`'s) is pushed as the one
+ * it is, checked at run time.
  */
 export const CHILD_PUSH = {
     /** The child kinds a node of `node`'s kind takes. */
@@ -1185,7 +1225,7 @@ export const CHILD_PUSH = {
  * `mesh.morphTargets` store attaching it, over the native
  * `bbl::MorphTargets`, which holds one target.
  */
-export const MORPH_TARGETS = {
+const MORPH_TARGETS = {
     feature: "mesh:morph-targets",
     target: (targets: SpelledField): string => {
         const elements =
@@ -1229,10 +1269,9 @@ export const MORPH_TARGETS = {
 } as const;
 
 /**
- * `removeFromScene(scene, resource)` (src/scene/scene-core.ts) as both
- * pipelines spell it: a mesh, a light or a scene node, which the native
- * removal dispatches by handle; a transform node or an imported root also
- * reaches the node transforms.
+ * `removeFromScene(scene, resource)` (src/scene/scene-core.ts): a mesh, a
+ * light or a scene node, which the native removal dispatches by handle; a
+ * transform node or an imported root also reaches the node transforms.
  */
 export const SCENE_REMOVAL = {
     feature: "scene:remove",
@@ -1244,10 +1283,10 @@ export const SCENE_REMOVAL = {
 } as const;
 
 /**
- * GPU picking (src/picking/gpu-picker.ts, detailed-picking.ts) as both
- * pipelines spell it: the picker a scene owns, a pick (ready when it
- * returns: the readback waits on submitted work), the detailed pipeline's
- * arming and its features, the picker's release.
+ * GPU picking (src/picking/gpu-picker.ts, detailed-picking.ts): the picker
+ * a scene owns, a pick (ready when it returns: the readback waits on
+ * submitted work), the detailed pipeline's arming and its features, the
+ * picker's release.
  */
 export const GPU_PICKING = {
     feature: "picking:gpu",
@@ -1299,7 +1338,7 @@ const NORMALIZE_VEC3 = {
  * and weight streams and its bone palette, snapshotted at each call (the
  * pin uploads at exactly those calls), its attachment to a scene mesh.
  */
-export const SCENE_SKELETON = {
+const SCENE_SKELETON = {
     feature: "mesh:skeleton",
     create: (
         engine: string,
@@ -1667,6 +1706,8 @@ export interface EngineOperation {
     readonly spellOperands?: PreparedCall;
     /** The features a call reaches, in order (`reachFeatureIn`). */
     readonly features: readonly Feature[];
+    /** The IR runtime header (`bblite/<header>`) a call needs included in the entry. */
+    readonly irHeader?: string;
     /**
      * Whether a call is a root of the pin's lowered audio family, which
      * joins the program's library header (`recordAudioLibraryRoot`).
@@ -3711,12 +3752,6 @@ function billboardPropsFromBag(
     });
 }
 
-/**
- * What the engine reach prepared for a `prepared` argument: its spelling,
- * or one over the C++ naming the engine, which emission knows.
- */
-export type PreparedSpelling = string | ((engine: string) => string);
-
 /** `enableThinInstanceGpuCulling`'s `enabled`, the pin's parameter default. */
 export function thinInstanceGpuCullingDefault(): boolean {
     return pinnedParameterFlag(
@@ -5123,51 +5158,146 @@ function gizmoOptionsFromBag(
 
 /** A Vec3 math operand as a row takes it, and as its lambda binds it. */
 const VEC3_OPERAND = {
-    vec3: {
-        parameter: { kind: "vec3", precision: "double" },
-        type: "const bbl::Vec3d&",
-    },
-    number: {
-        parameter: { kind: "number", precision: "double" },
-        type: "double",
-    },
+    vec3: { kind: "vec3", precision: "double" },
+    number: { kind: "number", precision: "double" },
     /** The `out` record a `...ToRef` writes, the program's value. */
     out: {
-        parameter: {
-            kind: "bag",
-            spell: (out) =>
-                out.boxed?.() ??
-                out.fail("A Vec3 operation's out is not held as a value here."),
-        },
-        type: "const bbl::ir::Value&",
+        kind: "bag",
+        spell: (out) =>
+            out.boxed?.() ??
+            out.fail("A Vec3 operation's out is not held as a value here."),
     },
-} as const satisfies Record<
-    string,
-    { readonly parameter: EngineArgument; readonly type: string }
->;
+} as const satisfies Record<string, EngineArgument>;
 
 /**
- * A pinned Vec3 math function (\`VEC3_MATH\`) as a row: each operand named
- * and bound once, as the pin evaluates its arguments before its body, and
- * \`result\` over the names: a fresh \`{ x, y, z }\` (\`bbl::ir::vec3_value\`),
- * a number, or the \`out\` a \`...ToRef\` wrote (\`bbl::ir::set_vec3\`).
+ * A pinned Vec3 math function (`src/math/*.ts`) lowered directly from the
+ * pin via `lowerPinnedFunctionParts` and emitted once as a `NativeDefinition`
+ * in `bbl_program`:
+ * - `"vec3"`: lowers a returned `{ x, y, z }` literal into `bbl::ir::vec3_value(bbl::Vec3d{...})`
+ * - `"number"`: lowers a returned scalar into `bbl::ir::Value(...)`
+ * - `"out"`: lowers a `...ToRef` body writing `out.{x,y,z}` through a local
+ *   `bbl::Vec3d out_vec` and commits via `bbl::ir::set_vec3(out, out_vec.x, out_vec.y, out_vec.z)`.
  */
-function vec3Operation(
+function pinnedVec3Operation(
+    modulePath: string,
+    symbolName: string,
     operands: readonly (readonly [string, keyof typeof VEC3_OPERAND])[],
-    result: string,
+    resultKind: "vec3" | "number" | "out",
     options: {
         readonly required?: number;
-        readonly features?: readonly Feature[];
-        /** An omitted operand's spelling (the pin's parameter default). */
-        readonly defaults?: readonly (string | undefined)[];
+        readonly pinnedDefaultParam?: string;
     } = {},
 ): EngineOperation {
+    const nativeName = `bbl_${snakeCase(symbolName)}`;
+    const parameters: PinnedFunctionParameter[] = operands.map(
+        ([name, kind]) => {
+            if (kind === "vec3") {
+                return { pinned: name, kind: "vec3", cpp: name };
+            }
+            if (kind === "number") {
+                return {
+                    pinned: name,
+                    kind: "number",
+                    cpp: name,
+                    ...(options.pinnedDefaultParam === name
+                        ? { pinnedDefault: true }
+                        : {}),
+                };
+            }
+            return {
+                pinned: name,
+                kind: "record",
+                cpp: name,
+                cppType: "bbl::ir::Value",
+                annotation: "Vec3",
+            };
+        },
+    );
+    const outParam = operands.find(([, kind]) => kind === "out")?.[0];
+    let lowered:
+        | { readonly prototype: string; readonly lines: readonly string[] }
+        | undefined;
     return {
-        features: options.features ?? [],
-        parameters: operands.map(([, kind]) => VEC3_OPERAND[kind].parameter),
+        features: [],
+        parameters: operands.map(([, kind]) => VEC3_OPERAND[kind]),
         required: options.required ?? operands.length,
         spell: (_engine, args) =>
-            `[](${operands.map(([name, kind]) => `${VEC3_OPERAND[kind].type} ${name}`).join(", ")}) { return ${result}; }(${operands.map((_, index) => args[index] ?? options.defaults?.[index] ?? "").join(", ")})`,
+            `${nativeName}(${args.filter((arg): arg is string => arg !== undefined).join(", ")})`,
+        native: {
+            name: nativeName,
+            lower: () => {
+                if (lowered) return lowered;
+                const context = sharedPinnedContext();
+                const parts = lowerPinnedFunctionParts(
+                    context,
+                    modulePath,
+                    symbolName,
+                    parameters,
+                    {
+                        cppName: nativeName,
+                        ...(outParam
+                            ? {
+                                  memberBindings: new Map(
+                                      vec3MemberBindings(outParam, "out_vec"),
+                                  ),
+                              }
+                            : {}),
+                        returns: {
+                            type: "bbl::ir::Value",
+                            value: (lowerer, expression) => {
+                                if (!expression) {
+                                    return context.contractError(
+                                        context.sourceFile(modulePath),
+                                        `Expected pinned ${symbolName} to return a value.`,
+                                    );
+                                }
+                                if (resultKind === "vec3") {
+                                    const [x, y, z] = lowerObjectComponents(
+                                        context,
+                                        lowerer,
+                                        expression,
+                                        ["x", "y", "z"],
+                                    );
+                                    return `bbl::ir::vec3_value(bbl::Vec3d{${x}, ${y}, ${z}})`;
+                                }
+                                if (resultKind === "number") {
+                                    return `bbl::ir::Value(${lowerer.expression(expression)})`;
+                                }
+                                if (
+                                    !ts.isIdentifier(expression) ||
+                                    expression.text !== outParam
+                                ) {
+                                    return context.contractError(
+                                        expression,
+                                        `Expected pinned ${symbolName} to return '${outParam}'.`,
+                                    );
+                                }
+                                return `bbl::ir::set_vec3(${outParam}, out_vec.x, out_vec.y, out_vec.z)`;
+                            },
+                        },
+                    },
+                );
+                // C++ forbids repeating a prototype's default argument on the
+                // matching definition.
+                const definitionHead = parts.declaration.replace(
+                    / = [^,)]+/g,
+                    "",
+                );
+                const bodyLines = [
+                    ...(outParam ? ["    bbl::Vec3d out_vec{};"] : []),
+                    ...parts.body.split("\n"),
+                ];
+                return (lowered = {
+                    prototype: `${parts.declaration};`,
+                    lines: [
+                        `// ${parts.provenance}`,
+                        `${definitionHead} {`,
+                        ...bodyLines,
+                        "}",
+                    ],
+                });
+            },
+        },
         value: true,
         synchronous: true,
     };
@@ -5290,7 +5420,7 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
 }
 
 /** The native disposal of what an audio engine holds (`lowerEngineSoundsDisposal`), which engine emission defines. */
-export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
+const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
 
 /** `disposeSoundSource`: the source's nodes released. */
 function soundSourceDisposalCpp(source: string): string {
@@ -5904,8 +6034,8 @@ function textWeightSetterValueCpp(): string {
 }
 
 /**
- * A render target's texture entering a Texture2D's storage: the file facade
- * that keeps its identity (`bbl::retained_render_texture`).
+ * A render target's texture entering a Texture2D's storage: the render-texture
+ * facade that keeps its identity (`bbl::retained_render_texture`).
  */
 export function retainedRenderTextureCpp(
     engine: string,
@@ -5971,8 +6101,7 @@ export const PINNED_SUBPATH_OPERATIONS: ReadonlySet<string> = new Set([
 
 /**
  * `texture.sampler = sampler` on a render target's texture or depth
- * facade: the sampler a material binds it through from then on, as both
- * pipelines spell it.
+ * facade: the sampler a material binds it through from then on.
  */
 export function renderTextureSamplerCpp(
     engine: string,
@@ -6108,9 +6237,8 @@ function physicsBodyInstanceCountCpp(body: string): string {
 
 /**
  * The private Lite physics records a program reads past the public API
- * (`body._world`, `world._bodies`, `world._thin`, `world._hknp`), as both
- * pipelines spell them over the native world: typed transports across
- * the solver boundary.
+ * (`body._world`, `world._bodies`, `world._thin`, `world._hknp`) over the
+ * native world: typed transports across the solver boundary.
  */
 export const PHYSICS_PRIVATE = {
     bodyWorld: (body: string): string =>
@@ -6670,6 +6798,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     getRenderTaskGpuTimings: {
         features: ["backend:sdl", "engine:gpu-task-timing"],
+        irHeader: "ir_gpu_task_timing.hpp",
         parameters: [handle("engine")],
         required: 1,
         spell: (_engine, [engine]) =>
@@ -7076,102 +7205,130 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
-    addVec3: vec3Operation(
+    addVec3: pinnedVec3Operation(
+        "src/math/add-vec3.ts",
+        "addVec3",
         [
             ["a", "vec3"],
             ["b", "vec3"],
         ],
-        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.add("a", "b").join(", ")}})`,
+        "vec3",
     ),
-    subtractVec3: vec3Operation(
+    subtractVec3: pinnedVec3Operation(
+        "src/math/subtract-vec3.ts",
+        "subtractVec3",
         [
             ["a", "vec3"],
             ["b", "vec3"],
         ],
-        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.subtract("a", "b").join(", ")}})`,
+        "vec3",
     ),
-    crossVec3: vec3Operation(
+    crossVec3: pinnedVec3Operation(
+        "src/math/cross-vec3.ts",
+        "crossVec3",
         [
             ["a", "vec3"],
             ["b", "vec3"],
         ],
-        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.cross("a", "b").join(", ")}})`,
+        "vec3",
     ),
-    scaleVec3: vec3Operation(
+    scaleVec3: pinnedVec3Operation(
+        "src/math/scale-vec3.ts",
+        "scaleVec3",
         [
             ["v", "vec3"],
             ["s", "number"],
         ],
-        `bbl::ir::vec3_value(bbl::Vec3d{${VEC3_MATH.scale("v", "s").join(", ")}})`,
+        "vec3",
     ),
-    dotVec3: vec3Operation(
+    dotVec3: pinnedVec3Operation(
+        "src/math/dot-vec3.ts",
+        "dotVec3",
         [
             ["a", "vec3"],
             ["b", "vec3"],
         ],
-        `bbl::ir::Value(${VEC3_MATH.dot("a", "b")})`,
+        "number",
     ),
-    lengthVec3: vec3Operation(
+    lengthVec3: pinnedVec3Operation(
+        "src/math/length-vec3.ts",
+        "lengthVec3",
         [["v", "vec3"]],
-        `bbl::ir::Value(${VEC3_MATH.length("v")})`,
+        "number",
     ),
-    normalizeVec3: vec3Operation(
-        [["v", "vec3"]],
-        `bbl::ir::vec3_value(${VEC3_MATH.normalize("v")})`,
-        { features: [VEC3_MATH.normalizeFeature] },
-    ),
-    addVec3ToRef: vec3Operation(
+    normalizeVec3: {
+        features: ["math:normalize-vec3"],
+        parameters: [VEC3_OPERAND.vec3],
+        required: 1,
+        spell: (_engine, [v]) =>
+            `bbl::ir::vec3_value(bbl::upstream::normalize_vec3_object(${v ?? ""}))`,
+        value: true,
+        synchronous: true,
+    },
+    addVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "addVec3ToRef",
         [
             ["a", "vec3"],
             ["b", "vec3"],
             ["out", "out"],
         ],
-        `bbl::ir::set_vec3(out, ${VEC3_MATH.add("a", "b").join(", ")})`,
+        "out",
     ),
-    subtractVec3ToRef: vec3Operation(
+    subtractVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "subtractVec3ToRef",
         [
             ["a", "vec3"],
             ["b", "vec3"],
             ["out", "out"],
         ],
-        `bbl::ir::set_vec3(out, ${VEC3_MATH.subtract("a", "b").join(", ")})`,
+        "out",
     ),
-    crossVec3ToRef: vec3Operation(
+    crossVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "crossVec3ToRef",
         [
             ["a", "vec3"],
             ["b", "vec3"],
             ["out", "out"],
         ],
-        `bbl::ir::set_vec3(out, ${VEC3_MATH.cross("a", "b").join(", ")})`,
+        "out",
     ),
-    scaleVec3ToRef: vec3Operation(
+    scaleVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "scaleVec3ToRef",
         [
             ["v", "vec3"],
             ["s", "number"],
             ["out", "out"],
         ],
-        `bbl::ir::set_vec3(out, ${VEC3_MATH.scale("v", "s").join(", ")})`,
+        "out",
     ),
-    lerpVec3ToRef: vec3Operation(
+    lerpVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "lerpVec3ToRef",
         [
             ["a", "vec3"],
             ["b", "vec3"],
             ["t", "number"],
             ["out", "out"],
         ],
-        `bbl::ir::set_vec3(out, ${VEC3_MATH.lerp("a", "b", "t").join(", ")})`,
+        "out",
     ),
     /** Zero within `epsilon` (the pin's default), else each lane times the inverse length. */
-    normalizeVec3ToRef: vec3Operation(
+    normalizeVec3ToRef: pinnedVec3Operation(
+        "src/math/vec3-ref.ts",
+        "normalizeVec3ToRef",
         [
             ["v", "vec3"],
             ["out", "out"],
             ["epsilon", "number"],
         ],
-        `[&] { const double length = ${VEC3_MATH.hypot("v")}; if (length <= epsilon) return bbl::ir::set_vec3(out, 0.0, 0.0, 0.0); const double inverse = 1.0 / length; return bbl::ir::set_vec3(out, ${VEC3_MATH.scale("v", "inverse").join(", ")}); }()`,
+        "out",
         {
             required: 2,
-            defaults: [undefined, undefined, VEC3_MATH.normalizeEpsilon],
+            pinnedDefaultParam: "epsilon",
         },
     ),
     shapeProximity: physicsShapeQueryRow("shapeProximity"),
@@ -7670,6 +7827,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createVatBakeResults: {
         features: ["mesh:vat", "mesh:vat-prepared"],
+        irHeader: "ir_vat.hpp",
         parameters: [handle("engine"), { kind: "absorbed" }],
         required: 2,
         spell: () => "",
@@ -7683,6 +7841,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     withNodeParticleEmitterProvider: {
         features: ["particle:node"],
+        irHeader: "ir_node_particles.hpp",
         parameters: [{ kind: "absorbed" }, { kind: "absorbed" }],
         required: 1,
         spell: () => "",
@@ -11124,6 +11283,7 @@ export const ENGINE_OPERATIONS = operations({
     /** A probe set: the packet the engine reach packs over its probes' environments (`localCubemapPacket`). */
     createPbrLocalEnvironmentProbeSet: {
         features: [],
+        irHeader: "ir_local_cubemap.hpp",
         parameters: [handle("scene"), { kind: "prepared" }],
         required: 2,
         spell: (_engine, [, packet]) => packet ?? "",
@@ -11133,6 +11293,7 @@ export const ENGINE_OPERATIONS = operations({
     /** A material's environment override: the packet the engine reach packs over the environment. */
     setPbrEnvironment: {
         features: [],
+        irHeader: "ir_local_cubemap.hpp",
         parameters: [handle("material"), { kind: "prepared" }],
         required: 2,
         spell: (engine, [material, packet]) =>
@@ -11142,6 +11303,7 @@ export const ENGINE_OPERATIONS = operations({
     /** A material's local environment: the packet of the environment and its options. */
     setPbrLocalEnvironment: {
         features: [],
+        irHeader: "ir_local_cubemap.hpp",
         parameters: [
             handle("material"),
             { kind: "prepared" },
@@ -11731,6 +11893,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createComputeStorageTexture: {
         features: [COMPUTE_STORAGE_TEXTURE.feature],
+        irHeader: "ir_compute.hpp",
         parameters: [handle("engine"), { kind: "prepared", anywhere: true }],
         required: 2,
         spell: (_engine, [engine, options]) =>
@@ -12377,6 +12540,7 @@ export const ENGINE_OPERATIONS = operations({
      */
     createFrameGraphContext: {
         features: [FRAME_GRAPH_CONTEXT.feature],
+        irHeader: "ir_frame_graph_context.hpp",
         parameters: [
             handle("engine"),
             {

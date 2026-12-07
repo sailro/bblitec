@@ -53,6 +53,7 @@ export const ARTIFACT_ROOTS = [
     { name: "ios", owner: "tools/ios.ps1" },
     { name: "ios-vcpkg", owner: "tools/ios.ps1 dependency install" },
     { name: "ios-vcpkg-min-", owner: "tools/ios.ps1 trimmed installs" },
+    { name: "ir-corpus", owner: "tools/ir-corpus.mjs" },
     { name: "memory", owner: "scene -- memory" },
     {
         name: "native-cache",
@@ -67,7 +68,7 @@ export const ARTIFACT_ROOTS = [
     { name: "parity-attribution", owner: "scene -- parity --attribute" },
     { name: "parity-canvas", owner: "canvas-only parity lane" },
     { name: "physics-constructor-inputs", owner: "physics-viewer generation" },
-    { name: "refonte", owner: "tools/ir-corpus.mjs, compiler design notes" },
+    { name: "refonte", owner: "compiler design notes" },
     { name: "releases", owner: "demos:release, package:demo" },
     { name: "reviews", owner: "simplify evidence (src/verify-simplify.ts)" },
     { name: "scene149-reference", owner: "input of check scene149-transport" },

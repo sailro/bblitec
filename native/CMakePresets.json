@@ -74,6 +74,53 @@
                 "BBLITE_BACKEND": "DAWN",
                 "BBLITE_DAWN_DIR": "${sourceDir}/../artifacts/tools/dawn-min"
             }
+        },
+        {
+            "name": "dev-asan-ubsan-posix",
+            "displayName": "Development, ASan + UBSan (POSIX)",
+            "description": "AddressSanitizer and UndefinedBehaviorSanitizer preset for Linux and macOS.",
+            "inherits": "dev",
+            "condition": {
+                "type": "notEquals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
+                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
+            }
+        },
+        {
+            "name": "dev-tsan-posix",
+            "displayName": "Development, TSan (POSIX)",
+            "description": "ThreadSanitizer preset for Linux and macOS.",
+            "inherits": "dev",
+            "condition": {
+                "type": "notEquals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
+                "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread"
+            }
+        },
+        {
+            "name": "dev-asan-win",
+            "displayName": "Development, ASan (Windows)",
+            "description": "AddressSanitizer preset for Windows (MSVC cl or clang-cl).",
+            "inherits": "dev",
+            "condition": {
+                "type": "equals",
+                "lhs": "${hostSystemName}",
+                "rhs": "Windows"
+            },
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_CXX_FLAGS": "/fsanitize=address /Zi"
+            }
         }
     ],
     "buildPresets": [
@@ -82,6 +129,9 @@
         { "name": "dev-dawn", "configurePreset": "dev-dawn" },
         { "name": "min-sdl", "configurePreset": "min-sdl" },
         { "name": "min-sdl-audio-gamepad", "configurePreset": "min-sdl-audio-gamepad" },
-        { "name": "min-dawn", "configurePreset": "min-dawn" }
+        { "name": "min-dawn", "configurePreset": "min-dawn" },
+        { "name": "dev-asan-ubsan-posix", "configurePreset": "dev-asan-ubsan-posix" },
+        { "name": "dev-tsan-posix", "configurePreset": "dev-tsan-posix" },
+        { "name": "dev-asan-win", "configurePreset": "dev-asan-win" }
     ]
 }

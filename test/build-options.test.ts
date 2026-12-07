@@ -35,6 +35,7 @@ import {
     runGeneratedProgram,
     sceneBackendFiles,
     sceneBackendSource,
+    uiRmlSource,
 } from "./native-fixture.js";
 
 test("compiled backends have independent build and deployment directories", () => {
@@ -101,6 +102,7 @@ test("the repository manifest automatically feeds the full dev set", () => {
             "http",
             "indexeddb",
             "jpeg",
+            "json",
             "locale",
             "meshopt",
             "navigation",
@@ -119,7 +121,7 @@ test("the repository manifest automatically feeds the full dev set", () => {
 
 test("keeps RmlUi recording backend-neutral and realizes it in scene and sprite renderers", () => {
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
-    const projection = readFileSync("native/src/pal_ui_rml.cpp", "utf8");
+    const projection = uiRmlSource();
     const systemFonts = readFileSync("native/src/pal_system_fonts.cpp", "utf8");
     const systemFontsHeader = readFileSync(
         "native/include/bblite/pal_system_fonts.hpp",
@@ -206,7 +208,7 @@ test("keeps RmlUi recording backend-neutral and realizes it in scene and sprite 
 });
 
 test("normalizes retained CSS cascade keywords and measures width resets", () => {
-    const projection = readFileSync("native/src/pal_ui_rml.cpp", "utf8");
+    const projection = uiRmlSource();
     const declarations = projection.slice(
         projection.indexOf("std::string take_css_declaration"),
         projection.indexOf("bool is_private_ui_declaration"),
@@ -259,7 +261,7 @@ test("the retained cascade keeps the greater importance, then specificity, then 
         t.skip("A native fixture compiler is required.");
         return;
     }
-    const projection = readFileSync("native/src/pal_ui_rml.cpp", "utf8");
+    const projection = uiRmlSource();
     const lengthMath = readFileSync(
         "native/src/pal_ui_length_math.hpp",
         "utf8",
@@ -559,6 +561,14 @@ test("the scene-invariant PAL units compile in their own object library", () => 
         "pal_file",
         "pal_storage",
         "pal_text_layout",
+        "pal_http",
+        "pal_compression",
+        "pal_meshopt",
+        "pal_locale",
+        "pal_indexed_db",
+        "pal_media_query",
+        "pal_web_platform",
+        "pal_library_textures",
     ]) {
         assert.match(`/src/${unit}.cpp`, selector, `${unit} is not PAL-common`);
         assert.ok(
@@ -590,16 +600,25 @@ test("the scene-invariant PAL units compile in their own object library", () => 
         cmake,
         /target_link_libraries\(bblite_native PRIVATE bblite_features bblite_pal_common\)/,
     );
-    // Each backend's scene renderer compiles as one checked-in translation
-    // unit that includes its family files and its driver by name (CMake's
-    // UNITY_BUILD writes absolute paths into the source it generates, which
-    // would enter the object cache's key); no family file compiles alone.
-    assert.ok(
-        readFileSync("native/backend-sources.cmake", "utf8").includes(
-            'list(TRANSFORM BBLITE_RUNTIME_SOURCES REPLACE "/src/pal_sdl_gpu\\\\.cpp$" "/src/pal_sdl_gpu_scene_all.cpp")',
-        ),
-        "the feature table's scene driver compiles through its unity unit",
-    );
+    // Each backend's scene renderer splits into core units plus feature-gated
+    // optional stages (shadows, post-process, SSAO, picking) in
+    // native/backend-sources.cmake so scenes only compile the stages they reach.
+    const backendSources = readFileSync("native/backend-sources.cmake", "utf8");
+    for (const stage of [
+        "pal_sdl_gpu_scene_meshes.cpp",
+        "pal_sdl_gpu_scene_variants.cpp",
+        "pal_sdl_gpu_scene_textures.cpp",
+        "pal_sdl_gpu_scene_targets.cpp",
+        "pal_sdl_gpu_scene_shadows.cpp",
+        "pal_sdl_gpu_scene_post_process.cpp",
+        "pal_sdl_gpu_scene_ssao.cpp",
+        "pal_sdl_gpu_scene_picking.cpp",
+    ]) {
+        assert.ok(
+            backendSources.includes(stage),
+            `backend-sources.cmake selects ${stage}`,
+        );
+    }
     assert.doesNotMatch(
         cmake,
         /_scene_(?:meshes|variants|shadows|textures|targets|post_process|picking)/,

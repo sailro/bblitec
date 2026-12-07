@@ -26,6 +26,8 @@ export interface GltfMeshDeformation {
         index: number;
         joints: number;
         weights: number;
+        joints1?: number;
+        weights1?: number;
         boneCount: number;
         matrices: number;
     };
@@ -85,11 +87,33 @@ export function packageMeshDeformation(
         );
         if (bytes.some((value, index) => value !== upload.bytes[index]))
             throw new Error("glTF bone CPU/GPU initial matrices disagree.");
+        const hasJoints1 = skin.joints1Buffer !== null;
+        const hasWeights1 = skin.weights1Buffer !== null;
+        if (hasJoints1 !== hasWeights1)
+            throw new Error(
+                "Invalid constructed glTF second skin influence pair.",
+            );
         result.skin = {
             index: skinIndex,
             boneCount: skin.boneCount,
             joints: packer.accessor(skin.jointsBuffer, vertexCount, 4, 5125),
             weights: packer.accessor(skin.weightsBuffer, vertexCount, 4, 5126),
+            ...(skin.joints1Buffer && skin.weights1Buffer
+                ? {
+                      joints1: packer.accessor(
+                          skin.joints1Buffer,
+                          vertexCount,
+                          4,
+                          5125,
+                      ),
+                      weights1: packer.accessor(
+                          skin.weights1Buffer,
+                          vertexCount,
+                          4,
+                          5126,
+                      ),
+                  }
+                : {}),
             matrices: packer.float32(matrices, 4),
         };
     }
@@ -181,6 +205,10 @@ export function readMeshDeformation(
             weights = asIndex(skin?.weights),
             boneCount = asIndex(skin?.boneCount),
             matrices = asIndex(skin?.matrices);
+        const hasJoints1 = skin?.joints1 !== undefined;
+        const hasWeights1 = skin?.weights1 !== undefined;
+        const joints1 = hasJoints1 ? asIndex(skin.joints1) : undefined;
+        const weights1 = hasWeights1 ? asIndex(skin.weights1) : undefined;
         if (
             index === undefined ||
             index >= skinCount ||
@@ -190,10 +218,25 @@ export function readMeshDeformation(
             weights >= accessorCount ||
             boneCount === undefined ||
             matrices === undefined ||
-            matrices >= accessorCount
+            matrices >= accessorCount ||
+            hasJoints1 !== hasWeights1 ||
+            (hasJoints1 &&
+                (joints1 === undefined ||
+                    joints1 >= accessorCount ||
+                    weights1 === undefined ||
+                    weights1 >= accessorCount))
         )
             throw new Error("Invalid packaged glTF skeleton.");
-        result.skin = { index, joints, weights, boneCount, matrices };
+        result.skin = {
+            index,
+            joints,
+            weights,
+            ...(joints1 !== undefined && weights1 !== undefined
+                ? { joints1, weights1 }
+                : {}),
+            boneCount,
+            matrices,
+        };
     }
     if (mesh.morph !== undefined) {
         const morph = asObject(mesh.morph);

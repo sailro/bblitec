@@ -100,3 +100,46 @@ ${durations.map((duration) => `    std::printf("%.17g\\n", vat_clip_frames(${con
         assert.deepEqual(output.trim().split(/\s+/).map(Number), expected);
     }
 });
+
+test("VAT handle play/update and standalone helpers lower directly from pinned AST", () => {
+    const lowerVat = (context: LoweringContext): string =>
+        new VatLowerer(context).lower({
+            instances: true,
+            baked: true,
+            time: true,
+            instanceStorage: true,
+        }).source;
+    const baseline = lowerVat(new LoweringContext());
+    for (const [before, after, expected] of [
+        [
+            "ubo[1] = c.fromRow + c.frameCount - 1;",
+            "ubo[1] = c.fromRow + c.frameCount - 2;",
+            /- 2\.0/,
+        ],
+        [
+            "ubo[2] = opts?.offset ?? 0;",
+            "ubo[2] = opts?.offset ?? 1.5;",
+            /1\.5/,
+        ],
+        ["time += dt;", "time += dt * 2;", /\* 2\.0/],
+        [
+            "engine._device.queue.writeBuffer(vat.settingsBuffer, 16, time);",
+            "engine._device.queue.writeBuffer(vat.settingsBuffer, 20, time);",
+            /20\.0/,
+        ],
+        [
+            "if (!vat) {\n        ThrowLiteError(1091);\n    }",
+            "if (!vat) {\n        ThrowLiteError(1092);\n    }",
+            /set_vat_time[\s\S]*1092/,
+        ],
+        [
+            "if (buffer && (buffer._destroyed || buffer._engine !== engine || !engine._storageBuffers?.has(buffer))) {",
+            "if (buffer && (buffer._destroyed || !engine._storageBuffers?.has(buffer))) {",
+            /set_vat_instance_storage/,
+        ],
+    ] as const) {
+        const changed = lowerVat(doctoredContext(modulePath, before, after));
+        assert.notEqual(changed, baseline);
+        assert.match(changed, expected);
+    }
+});

@@ -3,6 +3,7 @@
 #include <bblite/js_data.hpp>
 #include <bblite/js_encoding.hpp>
 #include <bblite/js_error.hpp>
+#include <bblite/shared_tables.hpp>
 
 #include <cstring>
 #include <string>
@@ -36,13 +37,16 @@ using TextEncoder = Ref<TextEncoderTag>;
     const auto first = label.find_first_not_of(whitespace);
     if (first == std::string_view::npos)
         return false;
-    const auto name = string_lower(
-        std::string(label.substr(first, label.find_last_not_of(whitespace) - first + 1)));
-    for (const std::string_view utf8 : {"unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8",
-                                        "utf-8", "utf8", "x-unicode20utf8"})
-        if (name == utf8)
-            return true;
-    return false;
+    const auto trimmed = label.substr(first, label.find_last_not_of(whitespace) - first + 1);
+    constexpr std::size_t max_utf8_label_length = 17; // "unicode-1-1-utf-8"
+    if (trimmed.size() > max_utf8_label_length)
+        return false;
+    char lower[max_utf8_label_length + 1];
+    for (std::size_t i = 0; i < trimmed.size(); ++i) {
+        const char ch = trimmed[i];
+        lower[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    }
+    return shared::is_utf8_label_normalized(std::string_view{lower, trimmed.size()});
 }
 
 [[nodiscard]] inline TextDecoder make_text_decoder(bool fatal, bool ignore_bom) {

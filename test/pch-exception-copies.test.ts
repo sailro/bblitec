@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { discoverWindowsBuildTools } from "../src/development-tools.js";
-import { runNativeFixtureCompiler } from "./native-fixture.js";
+import {
+    nativeFixtureVcpkgRoot,
+    runNativeFixtureCompiler,
+} from "./native-fixture.js";
 
 /**
  * Clang on the Microsoft C++ ABI names a thrown class's copy constructor in
@@ -15,9 +18,10 @@ import { runNativeFixtureCompiler } from "./native-fixture.js";
  * reading one emits the bitwise form for every class a PCH header throws, and
  * std::current_exception, std::make_exception_ptr and std::rethrow_exception
  * copy those exceptions without their copy constructors (double-freed strings,
- * shared pointers released twice). native/CMakeLists.txt therefore gives that
- * compiler a PCH of C headers only; the fixture harness's precompiled
- * preambles have each unit check a throw of every class they throw
+ * shared pointers released twice). native/CMakeLists.txt therefore keeps the
+ * full C++20 STL + runtime.hpp PCH for clang-cl and force-includes a tiny
+ * exception throw record (`BBLITE_PCH_EXCEPTION_TYPES`) per consumer unit,
+ * just as the fixture harness's precompiled preambles do
  * (native-fixture.ts, `exceptionRecord`).
  */
 
@@ -160,34 +164,61 @@ test("clang-cl records a thrown class's copy constructor only when the unit itse
     );
 });
 
-test("the clang-cl precompiled header holds C headers only, and errors keep their copy semantics through it", (t) => {
+test("the clang-cl precompiled header carries C++20 STL and runtime headers, and the forced-include record keeps exception copy semantics", (t) => {
     const tools = clangTools();
     if (!tools) return t.skip("clang-cl is unavailable.");
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
-    const list =
-        /if\(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"\)\s*set\(BBLITE_PCH_HEADERS ([^)]*)\)/.exec(
-            cmake,
-        );
+    const list = /set\(\s*BBLITE_PCH_HEADERS\s+(<[^>]+>[^)]*)\)/.exec(cmake);
     assert.ok(
         list,
-        "native/CMakeLists.txt spells the clang-cl PCH headers as this test reads them",
+        "native/CMakeLists.txt spells BBLITE_PCH_HEADERS as this test reads them",
+    );
+    const exceptionMatch =
+        /set\(\s*BBLITE_PCH_EXCEPTION_TYPES\s+(bbl::[^)]*)\)/.exec(cmake);
+    assert.ok(
+        exceptionMatch,
+        "native/CMakeLists.txt spells BBLITE_PCH_EXCEPTION_TYPES for clang-cl",
     );
     const backendHeaders = [
-        ...cmake.matchAll(/list\(APPEND BBLITE_PCH_HEADERS (<[^>]+>)\)/g),
+        ...cmake.matchAll(
+            /list\((?:APPEND|PREPEND) BBLITE_PCH_HEADERS (<[^>]+>)\)/g,
+        ),
     ].map((match) => match[1]!);
     const headers = [...list[1]!.trim().split(/\s+/), ...backendHeaders];
-    // C headers throw nothing: SDL's and WebGPU's.
-    for (const header of headers)
-        assert.match(
-            header,
-            /^<(?:SDL3|webgpu)\/[\w.]+\.h>$/,
-            `${header} is a C header`,
+    const exceptionTypes = exceptionMatch[1]!.trim().split(/\s+/);
+    assert.ok(
+        headers.includes("<bblite/runtime.hpp>"),
+        "clang-cl PCH precompiles <bblite/runtime.hpp>",
+    );
+    assert.ok(
+        headers.includes("<filesystem>"),
+        "clang-cl PCH precompiles C++20 STL headers",
+    );
+    for (const required of ["bbl::js::NamedError", "bbl::js::ObjectError"])
+        assert.ok(
+            exceptionTypes.includes(required),
+            `BBLITE_PCH_EXCEPTION_TYPES includes ${required}`,
         );
     const directory = resolve("artifacts/test-pch-exception-copies/product");
+    if (!existsSync(join(nativeFixtureVcpkgRoot, "include", "SDL3", "SDL.h"))) {
+        return t.skip(
+            `Installed development vcpkg SDL3 headers not found at ${nativeFixtureVcpkgRoot}.`,
+        );
+    }
     mkdirSync(directory, { recursive: true });
     writeFileSync(
         join(directory, "pch.cxx"),
         headers.map((header) => `#include ${header}\n`).join(""),
+    );
+    const record = join(directory, "bblite_pch_exceptions.hpp");
+    writeFileSync(
+        record,
+        exceptionTypes
+            .map(
+                (type, index) =>
+                    `inline void bblite_pch_thrown_${index}(const ${type}& value) { throw value; }\n`,
+            )
+            .join(""),
     );
     writeFileSync(
         join(directory, "main.cpp"),
@@ -257,6 +288,7 @@ int main() {
         "-include-pch",
         "-Xclang",
         pch,
+        `/FI${record}`,
         ...external,
         "/c",
         join(directory, "main.cpp"),

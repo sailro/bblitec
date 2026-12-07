@@ -41,7 +41,7 @@ export const mutatingArrayMethods: ReadonlySet<string> = new Set([
 ]);
 
 /** Array methods that change the receiver in place, keep its length and return it. */
-export const lengthPreservingArrayMethods: ReadonlySet<string> = new Set(
+const lengthPreservingArrayMethods: ReadonlySet<string> = new Set(
     [...mutatingArrayMethods].filter(
         (method) => !resizingArrayMethods.has(method),
     ),

@@ -40,10 +40,15 @@
 #include <typeinfo>
 #include <vector>
 
+#if __has_include(<nlohmann/json.hpp>)
 #ifndef JSON_USE_IMPLICIT_CONVERSIONS
 #define JSON_USE_IMPLICIT_CONVERSIONS 0
 #endif
 #include <nlohmann/json.hpp>
+#define BBLITE_HAS_NLOHMANN_JSON 1
+#else
+#define BBLITE_HAS_NLOHMANN_JSON 0
+#endif
 
 namespace bbl::js {
 
@@ -1829,6 +1834,7 @@ inline void json_write(JsonWriter& writer, const JsonValue& value) {
     return json_value(indent > 0 ? json_stringify(value, indent) : json_stringify(value));
 }
 
+#if BBLITE_HAS_NLOHMANN_JSON
 class JsonValueParser {
     struct Frame {
         bool object;
@@ -1897,6 +1903,7 @@ public:
     }
     [[nodiscard]] JsonValue take_result() { return std::move(result_); }
 };
+#endif
 
 /**
  * `JSON.parse(text)`. nlohmann owns the grammar; a malformed document throws
@@ -1904,9 +1911,14 @@ public:
  * surrounding `try`/`catch` in the source sees it exactly where it would there.
  */
 [[nodiscard]] inline JsonValue json_parse(const std::string& text) {
+#if BBLITE_HAS_NLOHMANN_JSON
     JsonValueParser parser;
     nlohmann::json::sax_parse(text, &parser);
     return parser.take_result();
+#else
+    static_cast<void>(text);
+    throw std::logic_error("JSON.parse requires the json dependency feature.");
+#endif
 }
 
 /**

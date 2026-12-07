@@ -57,6 +57,17 @@ inline double skin_joint(const std::vector<ModelVertex>& vertices, double slot) 
     const auto index = static_cast<std::size_t>(slot);
     return static_cast<double>(vertices[index / 4u].joints[index % 4u]);
 }
+/** \`skeleton.weights1[slot]\` and \`skeleton.joints1[slot]\`, four per vertex row. */
+inline double skin_weight1(const std::vector<ModelVertex>& vertices, double slot) {
+    const auto index = static_cast<std::size_t>(slot);
+    const Vec4& weights = vertices[index / 4u].weights1;
+    const std::size_t lane = index % 4u;
+    return static_cast<double>(lane == 0u ? weights.x : lane == 1u ? weights.y : lane == 2u ? weights.z : weights.w);
+}
+inline double skin_joint1(const std::vector<ModelVertex>& vertices, double slot) {
+    const auto index = static_cast<std::size_t>(slot);
+    return static_cast<double>(vertices[index / 4u].joints1[index % 4u]);
+}
 /** \`skeleton.boneMatrices[offset]\`: the live palette, sixteen per bone. */
 inline double bone_component(const MeshRecord& record, double offset) {
     if (!flat_slot(offset, record.bone_matrices.size(), 16u)) return std::numeric_limits<double>::quiet_NaN();
@@ -115,7 +126,7 @@ function localNamed(
  * geometry's retained vertices, the morph state its target rows with the
  * live weights the renderer uploads, and `mesh.skeleton` the record's skin
  * flag (`attachVat` clears it) over its live palette. Native vertices carry
- * four joints, so `joints1`/`weights1` are absent. The scratch is the pin's
+ * both influence pairs (`joints`/`weights` and `joints1`/`weights1`). The scratch is the pin's
  * Float32Array, so each stage rounds where the pin stores; the bone
  * transform's scratch is a plain array, accumulated in double.
  */
@@ -175,14 +186,21 @@ export function lowerDeformedVertex(context: LoweringContext): string {
             inline: true,
         },
     );
-    // `weights[base + i] ?? 0` and `joints[base + i] ?? 0`: a slot of the
-    // vertex rows, absent off an integer or past the end.
+    // `weights[base + i] ?? 0`, `joints[base + i] ?? 0`, and the second
+    // influence pair `weights1`/`joints1`: a slot of the vertex rows, absent
+    // off an integer or past the end.
+    const skinSlotHelpers: Readonly<Record<string, string>> = {
+        weights: "skin_weight",
+        joints: "skin_joint",
+        weights1: "skin_weight1",
+        joints1: "skin_joint1",
+    };
     const skinSlots = new Map(
-        (["weights", "joints"] as const).map((array) => [
-            array as string,
+        Object.entries(skinSlotHelpers).map(([array, helper]) => [
+            array,
             (slot: string) => ({
                 present: `deformed_vertex_detail::flat_slot(${slot}, geometry.vertices.size(), 4u)`,
-                read: `deformed_vertex_detail::skin_${array === "weights" ? "weight" : "joint"}(geometry.vertices, ${slot})`,
+                read: `deformed_vertex_detail::${helper}(geometry.vertices, ${slot})`,
             }),
         ]),
     );
@@ -220,17 +238,27 @@ export function lowerDeformedVertex(context: LoweringContext): string {
                 pinned: "joints1",
                 kind: "record",
                 annotation: "Uint16Array | Uint8Array | null",
-                cpp: "joints1",
+                cpp: "geometry",
+                cppType: "ModelGeometry",
                 specialized: true,
-                binding: absentBinding("null"),
+                binding: {
+                    cpp: "geometry",
+                    type: "opaque",
+                    absentCpp: "geometry.vertices.empty()",
+                },
             },
             {
                 pinned: "weights1",
                 kind: "record",
                 annotation: "Float32Array | null",
-                cpp: "weights1",
+                cpp: "geometry",
+                cppType: "ModelGeometry",
                 specialized: true,
-                binding: absentBinding("null"),
+                binding: {
+                    cpp: "geometry",
+                    type: "opaque",
+                    absentCpp: "geometry.vertices.empty()",
+                },
             },
             { pinned: "vertexIndex", kind: "number", cpp: "vertexIndex" },
             { pinned: "x", kind: "number", cpp: "x" },
@@ -468,9 +496,22 @@ export function lowerDeformedVertex(context: LoweringContext): string {
                 ["skeleton.boneMatrices", { cpp: "record", type: "opaque" }],
                 ["skeleton.joints", { cpp: "geometry", type: "opaque" }],
                 ["skeleton.weights", { cpp: "geometry", type: "opaque" }],
-                // Native vertices carry four joints.
-                ["skeleton.joints1", absentBinding("null")],
-                ["skeleton.weights1", absentBinding("null")],
+                [
+                    "skeleton.joints1",
+                    {
+                        cpp: "geometry",
+                        type: "opaque",
+                        absentCpp: "geometry.vertices.empty()",
+                    },
+                ],
+                [
+                    "skeleton.weights1",
+                    {
+                        cpp: "geometry",
+                        type: "opaque",
+                        absentCpp: "geometry.vertices.empty()",
+                    },
+                ],
             ]),
             // No caller captured a pose: its weights are absent, which
             // add_morph_delta's absent override already is.

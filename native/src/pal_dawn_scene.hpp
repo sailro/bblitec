@@ -1,8 +1,8 @@
 // The Dawn scene renderer's state and the declarations its sources share:
 // the scene driver (pal_dawn.cpp) and one file per feature family, each
 // paired with its SDL_GPU twin (pal_sdl_gpu_scene_<family>.cpp), compiled as
-// one translation unit (pal_dawn_scene_all.cpp). Dawn renders generated WGSL
-// directly through the Tint-pinned WebGPU runtime.
+// separate translation units selected by backend-sources.cmake. Dawn renders
+// generated WGSL directly through the Tint-pinned WebGPU runtime.
 #pragma once
 
 #include <bblite/features/device_recovery.hpp>
@@ -138,13 +138,10 @@ struct ShaderPassMatrices;
 
 inline namespace dawn_scene {
 
-/** A mesh's groups for the ID-diagnostic program; group 3 is the pass's own. */
+/** A mesh's groups for the ID-diagnostic program; groups 0 and 3 are the pass's own. */
 struct DawnMeshBindings {
     DawnBindGroup scene{};
     DawnBindGroup textures{};
-#if BBLITE_GPU_MORPH_STORAGE
-    DawnBindGroup morph{};
-#endif
 };
 
 /** Bind groups whose shapes come from one generated ShaderMaterial variant. */
@@ -676,6 +673,7 @@ struct DawnRenderTarget {
      * textures by (`ScreenSpaceFrameInputs`). Zero until first created.
      */
     std::uint32_t allocation = 0;
+    std::uint32_t record_generation = 0;
 };
 
 struct DawnRenderTask {
@@ -1525,7 +1523,9 @@ struct DawnState : DawnDevice {
         for (std::size_t index = 0; index < render_targets.size(); ++index) {
             if (preserve && index < preserve->render_targets.size() &&
                 preserve->render_targets[index].lifecycle &&
-                !preserve->render_targets[index].retired)
+                !preserve->render_targets[index].retired &&
+                render_targets[index].record_generation ==
+                    preserve->render_targets[index].generation)
                 continue;
             render_targets[index] = {};
         }
@@ -1628,9 +1628,6 @@ struct DawnState : DawnDevice {
         // a leak/lifetime nicety -- it can dereference freed metadata.
         mesh.diagnostic_bindings.scene.reset();
         mesh.diagnostic_bindings.textures.reset();
-#if BBLITE_GPU_MORPH_STORAGE
-        mesh.diagnostic_bindings.morph.reset();
-#endif
         for (auto& [key, binding] : mesh.shader_bindings) {
             (void)key;
             release_dawn_shader_bindings(binding);
@@ -2482,14 +2479,14 @@ void create_frame_graph_textures(DawnState& state, const Engine& engine, std::ui
                                  std::uint32_t height);
 
 #if BBLITE_GPU_DEFORMATION
-constexpr std::uint32_t base_vertex_attribute_count = 14;
+constexpr std::uint32_t base_vertex_attribute_count = 10;
 #else
 constexpr std::uint32_t base_vertex_attribute_count = 6;
 #endif
 
-// The GpuVertex attribute table the shared material stage's `VertexInput`
-// declares, at its locations; deformation appends joints/weights/morph
-// deltas at locations 8-15 exactly like the SDL backend.
+// The GpuVertex attribute table the shared diagnostic/shader vertex layout
+// binds, at its locations; deformation appends integer joints/weights and
+// joints1/weights1 at locations 8-11 exactly like the SDL backend.
 void fill_base_vertex_attributes(WGPUVertexAttribute* attributes);
 
 struct PipelineKindTraits {
@@ -3113,7 +3110,7 @@ WGPUPipelineLayout pinned_pipeline_layout_for(DawnState& state, std::size_t vari
  * diagnostic fragments, which declare the same groups.
  */
 constexpr std::array<DawnLayoutStage, 3> diagnostic_stages{{
-    {"pbr.vert", WGPUShaderStage_Vertex},
+    {"diagnostic.vert", WGPUShaderStage_Vertex},
     {"diagnostic-id.frag", WGPUShaderStage_Fragment},
     {"diagnostic-cluster.frag", WGPUShaderStage_Fragment},
 }};

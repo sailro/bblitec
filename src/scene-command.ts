@@ -35,6 +35,7 @@ import {
     type DifferentialReportSummary,
     MEMORY_FLAGS,
     PARITY_FLAGS,
+    PARITY_MODE_SPECS,
     type ParityArguments,
     type ParityReportSummary,
     memoryArgumentsFrom,
@@ -50,7 +51,10 @@ import {
     AD_HOC_SOURCE_FLAGS,
     MEASURE_FLAGS,
     flagNumber,
+    flagsOutsideSpec,
+    hasHelpFlag,
     isMainModule,
+    mergeFlagSpecs,
     parseFlags,
     parseRgbTriple,
     usageFromSpec,
@@ -139,7 +143,9 @@ import { compareImages } from "./parity.js";
 import {
     applicationScenes,
     configureAdHocScenes,
+    isRegisteredScene,
     resolveScene,
+    sceneIdDiagnostics,
     scenes,
     type SceneDefinition,
 } from "./scene-registry.js";
@@ -172,6 +178,7 @@ import { checkPatchInventory } from "./patch-inventory.js";
 import {
     developmentVcpkgInstall,
     installVcpkgManifest,
+    vcpkgInstallDirectory,
     type VcpkgManifestInstall,
 } from "./vcpkg-install.js";
 import { compilerProcessBudget, runConcurrently } from "./run-concurrently.js";
@@ -286,9 +293,14 @@ async function runBuffered(
     }
 }
 
-/** The bblitec invocation for a scene: its entry, its output and the
- *  options its registry entry declares. */
+/** The bblitec invocation for a scene: `--scene <id>` for a registry entry
+ *  (whose CompileOptions the compiler reads from the registry directly), or
+ *  explicit flags for an ad-hoc source or derived scene (`twinScene`,
+ *  `attributionScene`). */
 function compilerArguments(scene: SceneDefinition): string[] {
+    if (isRegisteredScene(scene)) {
+        return [join(compilerDistSource(), "cli.js"), "--scene", scene.id];
+    }
     const arguments_ = [
         join(compilerDistSource(), "cli.js"),
         ...(scene.page
@@ -317,10 +329,7 @@ function compilerArguments(scene: SceneDefinition): string[] {
     }
     for (const condition of scene.conditions ?? [])
         arguments_.push("--condition", condition);
-    if (
-        scene.parity?.attribution?.drawIds ||
-        scene.parity?.attribution?.triangleClusters
-    ) {
+    if (sceneIdDiagnostics(scene)) {
         arguments_.push("--id-diagnostics");
     }
     return arguments_;
@@ -961,9 +970,9 @@ async function withColdBuild(
     await withEnvironment("BBLITE_COLD_BUILD", "1", body);
 }
 
-/** Build/process flags which shape the compiled tree, not the runtime. */
+/** Build/process/validate flags which shape the compiled tree, not the runtime. */
 async function withBuildOptions(
-    command: "build" | "process",
+    command: "build" | "process" | "validate",
     parsed: ParsedFlags,
     body: () => Promise<void>,
 ): Promise<void> {
@@ -1775,7 +1784,6 @@ async function runRenderDiff(
             generatedDirectory: resolve(scene.output),
         },
         report,
-        1,
     );
     console.log(formatRenderDiff(report));
     console.log("");
@@ -1842,6 +1850,33 @@ async function runUniforms(
 /** The three readings of one capture directory `diff` offers. */
 type DiffView = "pair" | "uniforms" | "compose";
 
+const DIFF_MODE_SPECS = {
+    pair: {
+        value: [...MEASURE_FLAGS.value, "--capture"],
+        boolean: [...MEASURE_FLAGS.boolean, "--recapture"],
+    },
+    uniforms: {
+        value: [
+            "--seek",
+            ...AD_HOC_SOURCE_FLAGS,
+            "--capture",
+            "--size",
+            "--module",
+        ],
+        boolean: ["--recapture", "--uniforms"],
+    },
+    compose: {
+        value: ["--seek", ...AD_HOC_SOURCE_FLAGS, "--capture"],
+        boolean: ["--compose"],
+    },
+} as const satisfies Record<DiffView, FlagSpec>;
+
+const DIFF_FLAGS: FlagSpec = mergeFlagSpecs([
+    DIFF_MODE_SPECS.pair,
+    DIFF_MODE_SPECS.uniforms,
+    DIFF_MODE_SPECS.compose,
+]);
+
 /**
  * Which reading a `diff` invocation asks for, refusing flags that belong
  * to another one: the pairing (default) needs both halves, `--uniforms`
@@ -1856,29 +1891,29 @@ function diffView(idOrSource: string, parsed: ParsedFlags): DiffView {
             "diff: --uniforms and --compose are separate readings; run them separately.",
         );
     }
-    const refuse = (view: string, flags: readonly string[]): void => {
-        const present = flags.filter(
-            (flag) => parsed.values.has(flag) || parsed.flags.has(flag),
-        );
+    const refuseOutside = (view: string, spec: FlagSpec): void => {
+        const present = flagsOutsideSpec(parsed, spec);
         if (present.length > 0) {
             throw new Error(
                 `diff: ${present.join(", ")} does not apply to ${view}.`,
             );
         }
     };
-    if (!uniforms)
-        refuse("this reading (it rides --uniforms)", ["--size", "--module"]);
-    if (uniforms)
-        refuse("--uniforms, which reads the browser half only", [
-            "--backend",
-            "--gpu-debug",
-        ]);
-    if (compose) {
-        refuse("--compose, which reads the browser fragments only", [
-            "--backend",
-            "--gpu-debug",
-            "--recapture",
-        ]);
+    if (uniforms) {
+        refuseOutside(
+            "--uniforms, which reads the browser half only",
+            DIFF_MODE_SPECS.uniforms,
+        );
+    } else if (compose) {
+        refuseOutside(
+            "--compose, which reads the browser fragments only",
+            DIFF_MODE_SPECS.compose,
+        );
+    } else {
+        refuseOutside(
+            "this reading (it rides --uniforms)",
+            DIFF_MODE_SPECS.pair,
+        );
     }
     if (idOrSource === "all" && !compose) {
         throw new Error("diff: 'all' applies to --compose only.");
@@ -2014,10 +2049,10 @@ async function runProbe(
     parsed: ParsedFlags,
 ): Promise<void> {
     const scene = resolveScene(idOrSource);
-    const shader = parsed.values.get("--shader");
+    const shader = parsed.values.get("--wgsl");
     if (shader === undefined) {
         throw new Error(
-            "probe: --shader names the deployed shader to probe " +
+            "probe: --wgsl names the deployed shader to probe " +
                 "(a *.native.wgsl file in the scene's build shaders directory, " +
                 "with or without the suffix).",
         );
@@ -2242,17 +2277,25 @@ async function runProbe(
  * preserving every artifact the completed stages wrote. The parity stage
  * measures every compiled backend (`measuredBackends`), both by default.
  */
-async function runValidate(idOrSource: string): Promise<void> {
+async function runValidate(
+    idOrSource: string,
+    parsed: ParsedFlags,
+): Promise<void> {
     // Resolve the selection (and the backend story) before any stage
     // spends time on an id that cannot mean anything.
     const scene = idOrSource === "all" ? undefined : resolveScene(idOrSource);
+    const requestedBackend = parsed.values.get("--backend");
     requireDevelopmentPreflight({
         browser: true,
-        labSound: idOrSource === "all",
-        rmlUi: idOrSource === "all",
+        labSound:
+            scene === undefined ||
+            sceneUsesNativeFeature(scene, "audio:engine"),
+        rmlUi: scene === undefined || sceneUsesNativeFeature(scene, "ui:rml"),
         shaders: true,
     });
     const selectedScenes = scene ? [scene] : scenes;
+    const parityRest =
+        requestedBackend !== undefined ? ["--backend", requestedBackend] : [];
     const stages: Stage[] = [
         // Generation keeps its own per-scene records and `compile` skips a
         // current scene itself, so the stage carries no checkpoint.
@@ -2260,15 +2303,17 @@ async function runValidate(idOrSource: string): Promise<void> {
         shaderStage(selectedScenes),
         {
             name: "build",
-            body: () => buildScenes(scene ? [scene] : scenes),
+            body: () => build(idOrSource),
         },
         {
-            name: `parity (${measuredBackends(undefined, "validate").join(", ")})`,
+            name: `parity (${measuredBackends(requestedBackend, "validate").join(", ")})`,
             body: () =>
                 parity(
                     idOrSource,
-                    parityArgumentsFrom(parseFlags([], PARITY_FLAGS, "parity")),
-                    [],
+                    parityArgumentsFrom(
+                        parseFlags(parityRest, PARITY_FLAGS, "parity"),
+                    ),
+                    parityRest,
                 ),
         },
         {
@@ -2505,6 +2550,29 @@ function parityVerdict(
     }
 }
 
+const CAPTURE_MODE_SPECS = {
+    browser: {
+        value: ["--seek", ...AD_HOC_SOURCE_FLAGS, "--skip-draw", "--capture"],
+        alias: { "--out": "--capture" },
+    },
+    native: {
+        value: [...MEASURE_FLAGS.value, "--capture"],
+        boolean: [...MEASURE_FLAGS.boolean, "--native"],
+        alias: { "--out": "--capture" },
+    },
+    seekBracket: {
+        value: ["--seek", ...AD_HOC_SOURCE_FLAGS, "--capture"],
+        boolean: ["--seek-bracket"],
+        alias: { "--out": "--capture" },
+    },
+} as const satisfies Record<string, FlagSpec>;
+
+const CAPTURE_FLAGS: FlagSpec = mergeFlagSpecs([
+    CAPTURE_MODE_SPECS.native,
+    CAPTURE_MODE_SPECS.browser,
+    CAPTURE_MODE_SPECS.seekBracket,
+]);
+
 /** `scene -- capture <id>`: the instrumented browser capture, the native
  *  render capture (`--native`), or the ±1-frame bracket. */
 async function runCapture(
@@ -2522,19 +2590,26 @@ async function runCapture(
                 "capture: --seek-bracket brackets the browser capture; the native pose is what gets judged against the three, so it does not compose with --native.",
             );
         }
-        if (skipDraw !== undefined) {
+        const disallowed = flagsOutsideSpec(
+            parsed,
+            CAPTURE_MODE_SPECS.seekBracket,
+        );
+        if (disallowed.length > 0) {
             throw new Error(
-                "capture: --seek-bracket does not compose with --skip-draw; a filtered capture cannot serve as the motion baseline.",
+                `capture: --seek-bracket does not compose with ${disallowed.join(", ")}.`,
             );
         }
+        await runSeekBracketCapture(idOrSource, seek, output);
+        return;
     }
     // `--native` asks the same question of our renderer that the browser
     // hooks ask of Babylon Lite's, so the two captures land in one
     // directory and `diff` can pair them.
     if (native) {
-        if (skipDraw !== undefined) {
+        const disallowed = flagsOutsideSpec(parsed, CAPTURE_MODE_SPECS.native);
+        if (disallowed.length > 0) {
             throw new Error(
-                "capture: --skip-draw filters the browser capture and does not compose with --native.",
+                `capture: ${disallowed.join(", ")} filters the browser capture and does not compose with --native.`,
             );
         }
         const backend = resolveBackend(
@@ -2551,19 +2626,11 @@ async function runCapture(
         );
         return;
     }
-    for (const [flag, present] of [
-        ["--backend", parsed.values.has("--backend")],
-        ["--gpu-debug", parsed.flags.has("--gpu-debug")],
-    ] as const) {
-        if (present) {
-            throw new Error(
-                `capture: ${flag} selects the native renderer and needs --native beside it.`,
-            );
-        }
-    }
-    if (seekBracket) {
-        await runSeekBracketCapture(idOrSource, seek, output);
-        return;
+    const disallowed = flagsOutsideSpec(parsed, CAPTURE_MODE_SPECS.browser);
+    if (disallowed.length > 0) {
+        throw new Error(
+            `capture: ${disallowed.join(", ")} selects the native renderer and needs --native beside it.`,
+        );
     }
     const { runInstrumentedCapture } =
         await import("./capture-instrumented.js");
@@ -2580,7 +2647,7 @@ async function runCapture(
  * (`artifacts/survey/<directory>-<stem>/api/report.html`: the pinned
  * declarations the entry references, credited by the collected evidence).
  */
-async function runSurvey(entry: string): Promise<void> {
+async function runSurvey(entry: string, parsed: ParsedFlags): Promise<void> {
     const entryPath = resolve(entry);
     if (!existsSync(entryPath) || !statSync(entryPath).isFile()) {
         throw new Error(
@@ -2598,8 +2665,14 @@ async function runSurvey(entry: string): Promise<void> {
     // A page's readiness is its entry's, whatever the page holds.
     const { isHostPagePath, readHostPageEntry } =
         await import("./host-page.js");
+    const siteRoot = parsed.values.get("--site-root");
+    const publicDir = parsed.values.get("--public-dir");
     const apiEntry = isHostPagePath(entryPath)
-        ? readHostPageEntry({ path: entryPath })
+        ? readHostPageEntry({
+              path: entryPath,
+              ...(siteRoot !== undefined ? { root: siteRoot } : {}),
+              ...(publicDir !== undefined ? { publicDir } : {}),
+          })
         : entryPath;
     await writeProjectApiReport(apiEntry, join(directory, "api"));
     console.log(`Survey: ${directory}`);
@@ -2726,6 +2799,96 @@ const isPchFile = (name: string): boolean =>
 const isDllFile = (name: string): boolean =>
     name.toLowerCase().endsWith(".dll");
 
+const VCPKG_HASHED_DIRECTORY = /^.+-([0-9a-f]{12})$/;
+
+/**
+ * Whether `treePath` under `nativeRoot` belongs to a registered scene:
+ * either directly listed in `ownedBuilds` (desktop default, check twin,
+ * shipping, or per-backend suffix) or an active Android/iOS cross-build
+ * (`native/build-<id>-android-<variant>`, `native/build-<id>-ios-<variant>`).
+ */
+export function isOwnedBuildTree(
+    treePath: string,
+    nativeRoot: string,
+    ownedBuilds: ReadonlySet<string>,
+    sceneIds: readonly string[],
+): boolean {
+    const resolvedTree = resolve(treePath);
+    if (ownedBuilds.has(resolvedTree)) return true;
+    if (dirname(resolvedTree) !== resolve(nativeRoot)) return false;
+    const name = basename(resolvedTree);
+    return sceneIds.some(
+        (sceneId) =>
+            (name.startsWith(`build-${sceneId}-android-`) &&
+                name.length > `build-${sceneId}-android-`.length) ||
+            (name.startsWith(`build-${sceneId}-ios-`) &&
+                name.length > `build-${sceneId}-ios-`.length),
+    );
+}
+
+/**
+ * Top-level `dist-*` directories left behind by interrupted or alternate
+ * builds. Never includes `dist` itself, links/junctions, or any tree
+ * containing the currently running script.
+ */
+export function strayDistDirectories(
+    repoRoot = resolve("."),
+    activeScript = process.argv[1],
+): string[] {
+    const resolvedRoot = resolve(repoRoot);
+    if (!existsSync(resolvedRoot)) return [];
+    const resolvedScript =
+        activeScript !== undefined ? resolve(activeScript) : undefined;
+    const found: string[] = [];
+    for (const entry of readdirSync(resolvedRoot, { withFileTypes: true })) {
+        if (
+            !entry.isDirectory() ||
+            entry.isSymbolicLink() ||
+            !entry.name.startsWith("dist-")
+        ) {
+            continue;
+        }
+        const fullPath = resolve(resolvedRoot, entry.name);
+        if (isLink(fullPath)) continue;
+        if (
+            resolvedScript !== undefined &&
+            (resolvedScript === fullPath ||
+                resolvedScript.startsWith(`${fullPath}\\`) ||
+                resolvedScript.startsWith(`${fullPath}/`))
+        ) {
+            continue;
+        }
+        found.push(fullPath);
+    }
+    return found.sort();
+}
+
+/**
+ * Superseded manifest-hash directories under `vcpkgInstalledRoot`.
+ * Leaves links/junctions (shared worktree installs), non-hashed entries,
+ * and every directory matching `activeHash` untouched.
+ */
+export function supersededVcpkgInstalls(
+    vcpkgInstalledRoot: string,
+    activeHash: string,
+): string[] {
+    if (!existsSync(vcpkgInstalledRoot) || isLink(vcpkgInstalledRoot)) {
+        return [];
+    }
+    const superseded: string[] = [];
+    for (const entry of readdirSync(vcpkgInstalledRoot, {
+        withFileTypes: true,
+    })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+        const match = VCPKG_HASHED_DIRECTORY.exec(entry.name);
+        if (match === null || match[1] === activeHash) continue;
+        const fullPath = resolve(vcpkgInstalledRoot, entry.name);
+        if (isLink(fullPath)) continue;
+        superseded.push(fullPath);
+    }
+    return superseded.sort();
+}
+
 function runClean(options: CleanOptions): void {
     const nativeCacheRoot = resolve("artifacts", "native-cache");
     const resultCacheRoots = [
@@ -2743,10 +2906,10 @@ function runClean(options: CleanOptions): void {
         !options.artifacts
     ) {
         throw new Error(
-            "clean: pass --report (list sizes, delete nothing), --orphans (delete build trees and generated/ entries " +
-                "no registry entry owns), --all (also delete every owned build tree; owned generated/ directories always stay), " +
+            "clean: pass --report (list sizes, delete nothing), --orphans (delete build trees, generated/ entries, " +
+                "and stray dist-* directories no registry entry owns), --all (also delete every owned build tree; owned generated/ directories always stay), " +
                 "--pch / --dlls (delete the precompiled headers / DLL copies inside native/build-*; the next build restores them), " +
-                "and/or --artifacts (delete unowned artifacts). --orphans, --all and --artifacts also prune native support inputs and the clang-tidy and fixture result caches unused for --cache-days (default 30).",
+                "and/or --artifacts (delete unowned artifacts). --orphans, --all and --artifacts also prune superseded artifacts/vcpkg-installed/* installs, native support inputs, and result caches unused for --cache-days (default 30).",
         );
     }
     let removed = 0;
@@ -2761,6 +2924,7 @@ function runClean(options: CleanOptions): void {
         removed += 1;
     };
     const nativeRoot = resolve("native");
+    const sceneIds = scenes.map((scene) => scene.id);
     const ownedBuilds = new Set(
         scenes.map((scene) => resolve(scene.buildDirectory)),
     );
@@ -2781,6 +2945,8 @@ function runClean(options: CleanOptions): void {
             );
         }
     }
+    const ownsBuildTree = (tree: string): boolean =>
+        isOwnedBuildTree(tree, nativeRoot, ownedBuilds, sceneIds);
     const generatedRoot = resolve("generated");
     const ownedGenerated = new Set(
         scenes.map((scene) => resolve(scene.output)),
@@ -2798,6 +2964,17 @@ function runClean(options: CleanOptions): void {
               )
               .map((entry) => resolve(artifactsRoot, entry.name))
         : [];
+    const strayDists = strayDistDirectories();
+    const vcpkgInstalledRoot = resolve(artifactDirectory("vcpkg-installed"));
+    const activeVcpkgHash = existsSync(resolve("native", "vcpkg.json"))
+        ? basename(vcpkgInstallDirectory(vcpkgInstalledRoot, "active")).slice(
+              "active-".length,
+          )
+        : undefined;
+    const supersededVcpkg =
+        activeVcpkgHash !== undefined
+            ? supersededVcpkgInstalls(vcpkgInstalledRoot, activeVcpkgHash)
+            : [];
 
     if (options.report) {
         const oldCache = oldNativeCacheEntries(
@@ -2813,7 +2990,7 @@ function runClean(options: CleanOptions): void {
         let dllFiles = 0;
         for (const tree of trees) {
             const size = directorySize(tree);
-            if (ownedBuilds.has(tree)) owned += size;
+            if (ownsBuildTree(tree)) owned += size;
             else orphan += size;
             for (const file of findFiles(tree, isPchFile)) {
                 pchFiles += 1;
@@ -2836,7 +3013,7 @@ function runClean(options: CleanOptions): void {
         }
         console.log(
             `  native/build-*: ${trees.length} tree(s), ${gigabytes(owned + orphan)} ` +
-                `(owned ${gigabytes(owned)}, orphan ${gigabytes(orphan)} in ${trees.filter((tree) => !ownedBuilds.has(tree)).length})`,
+                `(owned ${gigabytes(owned)}, orphan ${gigabytes(orphan)} in ${trees.filter((tree) => !ownsBuildTree(tree)).length})`,
         );
         console.log(
             `    precompiled headers: ${pchFiles} file(s), ${gigabytes(pchBytes)} (--pch)`,
@@ -2844,7 +3021,7 @@ function runClean(options: CleanOptions): void {
         console.log(
             `    DLL copies: ${dllFiles} file(s), ${gigabytes(dllBytes)} (--dlls)`,
         );
-        for (const tree of trees.filter((tree) => !ownedBuilds.has(tree))) {
+        for (const tree of trees.filter((tree) => !ownsBuildTree(tree))) {
             console.log(
                 `    orphan: ${tree} (${gigabytes(directorySize(tree))})`,
             );
@@ -2860,6 +3037,13 @@ function runClean(options: CleanOptions): void {
         for (const stray of strays)
             console.log(
                 `    stray: ${stray} (${gigabytes(directorySize(stray))})`,
+            );
+        console.log(
+            `  dist-*: ${strayDists.length} stray director${strayDists.length === 1 ? "y" : "ies"} (--orphans)`,
+        );
+        for (const entry of strayDists)
+            console.log(
+                `    stray: ${entry} (${gigabytes(directorySize(entry))})`,
             );
         for (const root of worktreeNativeRoots()) {
             const worktreeTrees = buildTreesUnder(root);
@@ -2879,10 +3063,18 @@ function runClean(options: CleanOptions): void {
                 `    unowned: ${entry} (${gigabytes(directorySize(entry))})`,
             );
         }
+        console.log(
+            `  artifacts/vcpkg-installed/: ${supersededVcpkg.length} superseded install${supersededVcpkg.length === 1 ? "" : "s"} (--orphans/--all/--artifacts)`,
+        );
+        for (const entry of supersededVcpkg) {
+            console.log(
+                `    superseded: ${entry} (${gigabytes(directorySize(entry))})`,
+            );
+        }
     }
     if (options.orphans || options.all) {
         for (const tree of buildTreesUnder(nativeRoot)) {
-            if (ownedBuilds.has(tree)) {
+            if (ownsBuildTree(tree)) {
                 if (options.all) removeTree(tree, "owned build tree");
                 continue;
             }
@@ -2895,6 +3087,11 @@ function runClean(options: CleanOptions): void {
                 const path = resolve(generatedRoot, entry.name);
                 if (entry.isDirectory() && ownedGenerated.has(path)) continue;
                 removeTree(path, "stray generated entry");
+            }
+        }
+        if (options.orphans) {
+            for (const entry of strayDists) {
+                removeTree(entry, "stray dist directory");
             }
         }
     }
@@ -2921,6 +3118,12 @@ function runClean(options: CleanOptions): void {
             removeTree(entry, "unowned artifacts entry");
     }
     if (options.orphans || options.all || options.artifacts) {
+        for (const entry of supersededVcpkg) {
+            // Drop the install stamp first so a partial removal cannot be
+            // trusted by a later configure.
+            rmSync(join(entry, ".bblite-install-stamp"), { force: true });
+            removeTree(entry, "superseded vcpkg install");
+        }
         const pruned = pruneNativeCache(nativeCacheRoot, options.cacheDays);
         removed += pruned.length;
         if (pruned.length > 0)
@@ -2984,7 +3187,21 @@ function runShow(idOrSource: string, parsed: ParsedFlags): void {
  * bytes, so no window opens; `--run` renders one frame under the
  * measured-run identity gate as well.
  */
-function runStatus(idOrSource: string, run: boolean): boolean {
+function runStatus(idOrSource: string, parsed: ParsedFlags): boolean {
+    const run = parsed.flags.has("--run");
+    const backend = optionalBackend(parsed, "status");
+    const gpuDebug = parsed.flags.has("--gpu-debug");
+    if (!run) {
+        const runOnly = [
+            ...(backend !== undefined ? ["--backend"] : []),
+            ...(gpuDebug ? ["--gpu-debug"] : []),
+        ];
+        if (runOnly.length > 0) {
+            throw new Error(`status: ${runOnly.join(", ")} requires --run.`);
+        }
+    } else {
+        holdDistLock(`status ${idOrSource}`);
+    }
     const scene = resolveScene(idOrSource);
     const executable = resolveNativeExecutable(undefined, scene.buildDirectory);
     const status = readSceneStatus(
@@ -3000,6 +3217,7 @@ function runStatus(idOrSource: string, run: boolean): boolean {
         );
         runMeasured(executable, {
             generatedDirectory: scene.output,
+            ...(backend !== undefined ? { backend } : {}),
             ...(scene.parity?.nativeEnvironment !== undefined
                 ? { environment: scene.parity.nativeEnvironment }
                 : {}),
@@ -3013,6 +3231,21 @@ function runStatus(idOrSource: string, run: boolean): boolean {
     return status.current;
 }
 
+const CHECK_MODE_SPECS = {
+    native: {
+        value: ["--backend", "--phase"],
+        boolean: ["--keep"],
+    },
+    observe: {
+        boolean: ["--observe", "--headed"],
+    },
+} as const satisfies Record<string, FlagSpec>;
+
+const CHECK_FLAGS: FlagSpec = mergeFlagSpecs([
+    CHECK_MODE_SPECS.native,
+    CHECK_MODE_SPECS.observe,
+]);
+
 /**
  * `scene -- check <check-id>`: the declared interaction check, against
  * the scene's own tree or — for a check declaring `twin: true` — the
@@ -3024,19 +3257,20 @@ async function runDeclaredCheck(
     parsed: ParsedFlags,
 ): Promise<boolean> {
     if (parsed.flags.has("--observe")) {
-        const native = ["--backend", "--phase", "--keep"].filter(
-            (flag) => parsed.values.has(flag) || parsed.flags.has(flag),
-        );
-        if (native.length > 0) {
+        const disallowed = flagsOutsideSpec(parsed, CHECK_MODE_SPECS.observe);
+        if (disallowed.length > 0) {
             throw new Error(
-                `check: ${native.join(", ")} selects native phases and does not compose with --observe.`,
+                `check: ${disallowed.join(", ")} selects native phases and does not compose with --observe.`,
             );
         }
         await runDeclaredObserve(checkId, parsed);
         return true;
     }
-    if (parsed.flags.has("--headed")) {
-        throw new Error("check: --headed shows the browser of --observe.");
+    const disallowed = flagsOutsideSpec(parsed, CHECK_MODE_SPECS.native);
+    if (disallowed.length > 0) {
+        throw new Error(
+            `check: ${disallowed.join(", ")} shows the browser of --observe.`,
+        );
     }
     const spec = readCheckSpec(checkId);
     const scene = resolveScene(spec.scene);
@@ -3078,13 +3312,23 @@ async function runDeclaredObserve(
     });
 }
 
+/** One mode of a multi-mode command, shown indented under its usage entry. */
+interface CommandMode {
+    name: string;
+    /** Mode-selecting flag for scoped `<command> <trigger> --help` output. */
+    trigger?: string;
+    flags: FlagSpec;
+    summary: string;
+}
+
 /** One dispatcher command: its bare argument, flags, one-line summary,
- *  and whether it runs out of `dist/` long enough to hold the lock. */
+ *  optional mode breakdown, and whether it holds the dist lock. */
 interface CommandSpec {
     name: string;
     argument?: string;
     flags: FlagSpec;
     summary: string;
+    modes?: readonly CommandMode[];
     lock: boolean;
 }
 
@@ -3122,7 +3366,10 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "show",
         argument: SCENE_ARGUMENT,
-        flags: { boolean: ["--activation", "--adaptations", "--provenance"] },
+        flags: {
+            value: [...AD_HOC_SOURCE_FLAGS],
+            boolean: ["--activation", "--adaptations", "--provenance"],
+        },
         summary:
             "the registry entry; --activation (active features and why), --adaptations (by risk), --provenance (lowered pinned symbols) read the generated tree",
         lock: false,
@@ -3130,7 +3377,10 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "status",
         argument: SCENE_ARGUMENT,
-        flags: { value: AD_HOC_SOURCE_FLAGS, boolean: ["--run"] },
+        flags: {
+            value: ["--backend", ...AD_HOC_SOURCE_FLAGS],
+            boolean: ["--run", "--gpu-debug"],
+        },
         summary:
             "generation record current, payload deployed, binary carries the tree's stamp (from its bytes); --run renders one frame under the identity gate",
         lock: false,
@@ -3175,7 +3425,10 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "validate",
         argument: SCENE_OR_ALL_ARGUMENT,
-        flags: { boolean: ["--cold"] },
+        flags: {
+            value: ["--backend", ...AD_HOC_SOURCE_FLAGS],
+            boolean: ["--cold", "--gpu-debug"],
+        },
         summary:
             "compile, shaders, build, parity on every compiled backend and the published-status check",
         lock: true,
@@ -3194,7 +3447,7 @@ const COMMANDS: readonly CommandSpec[] = [
             ],
         },
         summary:
-            "disk hygiene: --report sizes; --orphans unowned trees; --all owned build trees; --pch/--dlls duplicated payloads; --artifacts unowned artifacts; --orphans/--all/--artifacts prune native cache inputs and result caches older than --cache-days (30)",
+            "disk hygiene: --report sizes; --orphans unowned trees and stray dist-*; --all owned build trees; --pch/--dlls duplicated payloads; --artifacts unowned artifacts; --orphans/--all/--artifacts prune superseded vcpkg installs and caches older than --cache-days (30)",
         lock: true,
     },
     {
@@ -3203,6 +3456,33 @@ const COMMANDS: readonly CommandSpec[] = [
         flags: PARITY_FLAGS,
         summary:
             "golden vs native MAD gate on both backends (--backend one) plus their differential; --seek measures another pose against its own browser capture; --runs N re-renders N times (--single-sample at one sample); --geometry the impostor copy tasks; --attribute the draw-id twin",
+        modes: [
+            {
+                name: "gate (default)",
+                flags: PARITY_MODE_SPECS.gate,
+                summary:
+                    "golden vs native MAD gate and backend differential (--without ground|background, --actual <png>)",
+            },
+            {
+                name: "--runs",
+                trigger: "--runs",
+                flags: PARITY_MODE_SPECS.runs,
+                summary:
+                    "re-render native N times for wobble stability (--single-sample)",
+            },
+            {
+                name: "--geometry",
+                trigger: "--geometry",
+                flags: PARITY_MODE_SPECS.geometry,
+                summary: "render and compare the impostor copy tasks",
+            },
+            {
+                name: "--attribute",
+                trigger: "--attribute",
+                flags: PARITY_MODE_SPECS.attribute,
+                summary: "render the draw-id attribution twin",
+            },
+        ],
         lock: true,
     },
     {
@@ -3216,29 +3496,56 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "capture",
         argument: SCENE_ARGUMENT,
-        flags: {
-            value: [...MEASURE_FLAGS.value, "--skip-draw", "--capture"],
-            boolean: [...MEASURE_FLAGS.boolean, "--native", "--seek-bracket"],
-            alias: { "--out": "--capture" },
-        },
+        flags: CAPTURE_FLAGS,
         summary:
             "instrumented browser capture (--native: the native render capture; --seek-bracket: +-1 frame)",
+        modes: [
+            {
+                name: "browser (default)",
+                flags: CAPTURE_MODE_SPECS.browser,
+                summary: "instrumented browser capture",
+            },
+            {
+                name: "--native",
+                trigger: "--native",
+                flags: CAPTURE_MODE_SPECS.native,
+                summary: "native render capture for diff pairing",
+            },
+            {
+                name: "--seek-bracket",
+                trigger: "--seek-bracket",
+                flags: CAPTURE_MODE_SPECS.seekBracket,
+                summary: "exact seek plus -1/+1 display-frame motion bracket",
+            },
+        ],
         lock: true,
     },
     {
         name: "diff",
         argument: SCENE_OR_ALL_ARGUMENT,
-        flags: {
-            value: [...MEASURE_FLAGS.value, "--capture", "--size", "--module"],
-            boolean: [
-                ...MEASURE_FLAGS.boolean,
-                "--recapture",
-                "--uniforms",
-                "--compose",
-            ],
-        },
+        flags: DIFF_FLAGS,
         summary:
             "pair the browser and native captures: values, draws, shaders, palettes; --uniforms decodes browser uniform buffers (--size N, --module text); --compose composes every glTF material through the pin (all accepted)",
+        modes: [
+            {
+                name: "pair (default)",
+                flags: DIFF_MODE_SPECS.pair,
+                summary: "pair browser and native captures",
+            },
+            {
+                name: "--uniforms",
+                trigger: "--uniforms",
+                flags: DIFF_MODE_SPECS.uniforms,
+                summary: "decode browser uniform buffers by WGSL struct size",
+            },
+            {
+                name: "--compose",
+                trigger: "--compose",
+                flags: DIFF_MODE_SPECS.compose,
+                summary:
+                    "compose glTF materials through the pin against captured fragments (all accepted)",
+            },
+        ],
         lock: true,
     },
     {
@@ -3251,12 +3558,22 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "check",
         argument: "<check-id>",
-        flags: {
-            value: ["--backend", "--phase"],
-            boolean: ["--keep", "--observe", "--headed"],
-        },
+        flags: CHECK_FLAGS,
         summary:
             "the declared interaction check (checks/<check-id>.json) on both backends; --keep reuses current phase outputs; --observe runs its browser observation instead (--headed shows it)",
+        modes: [
+            {
+                name: "native (default)",
+                flags: CHECK_MODE_SPECS.native,
+                summary: "run declared native phases on measured backends",
+            },
+            {
+                name: "--observe",
+                trigger: "--observe",
+                flags: CHECK_MODE_SPECS.observe,
+                summary: "run the check's browser observation (--headed)",
+            },
+        ],
         lock: true,
     },
     {
@@ -3271,7 +3588,14 @@ const COMMANDS: readonly CommandSpec[] = [
         name: "probe",
         argument: SCENE_ARGUMENT,
         flags: {
-            value: ["--shader", "--term", "--with", "--replace-file", "--seek"],
+            value: [
+                "--wgsl",
+                "--term",
+                "--with",
+                "--replace-file",
+                "--seek",
+                ...AD_HOC_SOURCE_FLAGS,
+            ],
             boolean: ["--gpu-debug"],
         },
         summary:
@@ -3289,15 +3613,15 @@ const COMMANDS: readonly CommandSpec[] = [
     {
         name: "survey",
         argument: "<entry.ts|page.html>",
-        flags: {},
+        flags: { value: [...AD_HOC_SOURCE_FLAGS] },
         summary:
             "API readiness of an external entry into artifacts/survey/<directory>-<stem>/",
         lock: true,
     },
 ];
 
-/** One command's usage entry: its invocation, then what it does. */
-function commandUsage(command: CommandSpec): string {
+/** One command's usage entry: its invocation, summary, and any mode breakdown. */
+function commandUsage(command: CommandSpec, modeFilter?: CommandMode): string {
     const invocation = [
         command.name,
         command.argument,
@@ -3305,7 +3629,19 @@ function commandUsage(command: CommandSpec): string {
     ]
         .filter((part) => part !== undefined && part !== "")
         .join(" ");
-    return `  ${invocation}\n      ${command.summary}`;
+    const lines = [`  ${invocation}`, `      ${command.summary}`];
+    const modes =
+        modeFilter !== undefined ? [modeFilter] : (command.modes ?? []);
+    if (modes.length > 0) {
+        lines.push("      modes:");
+        for (const mode of modes) {
+            const flags = usageFromSpec(mode.flags);
+            lines.push(
+                `        ${mode.name}: ${flags !== "" ? `${flags} — ` : ""}${mode.summary}`,
+            );
+        }
+    }
+    return lines.join("\n");
 }
 
 /** The usage text, generated from the command table so it cannot drift
@@ -3335,13 +3671,22 @@ async function main(): Promise<void> {
         command === "--help" ||
         command === "-h"
     ) {
-        const topic = command === "help" ? arguments_[0] : undefined;
+        const topic =
+            command === "help" &&
+            arguments_[0] !== "--help" &&
+            arguments_[0] !== "-h"
+                ? arguments_[0]
+                : undefined;
         console.log(topic === undefined ? usage() : commandUsage(find(topic)));
         return;
     }
     const spec = find(command);
-    if (arguments_[0] === "--help" || arguments_[0] === "-h") {
-        console.log(commandUsage(spec));
+    if (hasHelpFlag(arguments_, spec.flags)) {
+        const activeMode = spec.modes?.find(
+            (mode) =>
+                mode.trigger !== undefined && arguments_.includes(mode.trigger),
+        );
+        console.log(commandUsage(spec, activeMode));
         return;
     }
     // Every `npm run scene` runs `npm run build` first, so any build started
@@ -3396,8 +3741,7 @@ async function main(): Promise<void> {
             runShow(id!, parsed);
             return;
         case "status":
-            if (!runStatus(id!, parsed.flags.has("--run")))
-                process.exitCode = 1;
+            if (!runStatus(id!, parsed)) process.exitCode = 1;
             return;
         case "compile":
             await withColdBuild(parsed, () => compile(id!));
@@ -3409,7 +3753,9 @@ async function main(): Promise<void> {
             await withBuildOptions("process", parsed, () => processScene(id!));
             return;
         case "validate":
-            await withColdBuild(parsed, () => runValidate(id!));
+            await withBuildOptions("validate", parsed, () =>
+                runValidate(id!, parsed),
+            );
             return;
         case "clean":
             runClean({
@@ -3504,7 +3850,7 @@ async function main(): Promise<void> {
             if (!runNeutralityReport(id!).neutral) process.exitCode = 1;
             return;
         case "survey":
-            await runSurvey(id!);
+            await runSurvey(id!, parsed);
             return;
         default:
             throw new Error(`Unknown command '${command}'.\n\n${usage()}`);

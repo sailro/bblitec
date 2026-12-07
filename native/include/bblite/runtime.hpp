@@ -13,7 +13,6 @@
 #include <bblite/rendering_contexts.hpp>
 #include <bblite/dom_event_state.hpp>
 #include <bblite/gpu_sampler.hpp>
-#include <bblite/features/standard_diffuse_render_texture.hpp>
 
 #include <algorithm>
 #include <array>
@@ -279,6 +278,7 @@ struct PlatformMouseEvent : PlatformEventFlags, PlatformModifierKeys {
  */
 struct UiElementHandle {
     std::uint32_t value = invalid_handle;
+    std::uint32_t generation = 0;
     [[nodiscard]] bool operator==(const UiElementHandle&) const = default;
 };
 
@@ -445,6 +445,7 @@ using MeshName = std::shared_ptr<const MeshNameLease>;
 
 struct MaterialHandle {
     std::uint32_t value = invalid_handle;
+    std::uint32_t generation = 0;
 
     [[nodiscard]] bool operator==(const MaterialHandle&) const = default;
 };
@@ -453,9 +454,10 @@ struct MaterialHandle {
 struct StorageBufferHandle {
     std::uint32_t value = invalid_handle;
     std::weak_ptr<Engine> engine{};
+    std::uint32_t generation = 0;
     [[nodiscard]] bool operator==(const StorageBufferHandle& other) const {
-        return value == other.value && !engine.owner_before(other.engine) &&
-               !other.engine.owner_before(engine);
+        return value == other.value && generation == other.generation &&
+               !engine.owner_before(other.engine) && !other.engine.owner_before(engine);
     }
 };
 
@@ -539,11 +541,13 @@ struct AnimationGroupHandle {
 
 struct RenderTargetHandle {
     std::uint32_t value = invalid_handle;
+    std::uint32_t generation = 0;
     [[nodiscard]] bool operator==(const RenderTargetHandle&) const = default;
 };
 
 struct TaskHandle {
     std::uint32_t value = invalid_handle;
+    std::uint32_t generation = 0;
     [[nodiscard]] bool operator==(const TaskHandle&) const = default;
 };
 
@@ -2008,6 +2012,7 @@ struct RenderTargetRecord {
     std::optional<DepthCompare> depth_compare{};
     /** A retired internal target keeps its handle slot without retaining attachments. */
     bool retired = false;
+    std::uint32_t generation = 0;
     /** The CSM static cache copies this depth into another target, or out of one. */
     bool copy_source = false;
     bool copy_destination = false;
@@ -2110,6 +2115,8 @@ struct FrameTaskRecord {
      * next record restores.
      */
     bool disposed = false;
+    bool slot_retired = false;
+    std::uint32_t generation = 0;
     mutable double shader_packet_scene_version = -1;
     mutable bool shader_packet_rebuild_pending = false;
     GeometryTaskOptions geometry;
@@ -2156,6 +2163,28 @@ struct RenderTargetTexture {
 };
 
 /**
+ * The pin's `Texture2D` transform properties (`texture-2d.ts`).
+ *
+ * Upstream these are plain fields on the one `Texture2D` every loader and
+ * factory returns, read by `writeUvTransformData` when a material marked by
+ * `enableMaterialUvTransform` builds its renderable. A texture nothing marks
+ * never has them read, which is why the defaults are the identity rather than
+ * a "has transform" flag: the pin has no such flag either.
+ */
+struct TextureUvTransform {
+    // Plain JavaScript numbers upstream, which `writeUvTransformData` reads
+    // into a rotation and a scale before its single float32 store -- so they
+    // are doubles here for the same reason `CameraRecord`'s scalars are.
+    // Rounding them on the record would round one step early.
+    double u_scale = 1.0;
+    double v_scale = 1.0;
+    double u_offset = 0.0;
+    double v_offset = 0.0;
+    double u_ang = 0.0;
+    bool operator==(const TextureUvTransform&) const = default;
+};
+
+/**
  * A 1x1 texture `createSolidTexture2D` built.
  *
  * The pin writes `Math.round(channel * 255)` into an `rgba8unorm` texel
@@ -2168,8 +2197,12 @@ struct RenderTargetTexture {
 struct SolidTexture {
     Color4 color{};
     std::array<std::uint8_t, 4> texel{};
-    // Solid textures enter StoredTexture's FileTexture arm; share its ID space.
+    /** JavaScript Texture2D object identity for array search and aliases. */
     std::uint64_t identity = 0;
+    std::uint32_t width = 1;
+    std::uint32_t height = 1;
+    TextureUvTransform uv_transform{};
+    bool uv_invert_y = false;
 };
 
 // No initialisers: generation writes every field (`createPbrMaterial` as a
@@ -2213,28 +2246,6 @@ struct PbrMaterialOptions {
     bool use_physical_light_falloff;
     // Generation profile identity is independent of the runtime handle count.
     std::uint32_t composition_profile;
-};
-
-/**
- * The pin's `Texture2D` transform properties (`texture-2d.ts`).
- *
- * Upstream these are plain fields on the one `Texture2D` every loader and
- * factory returns, read by `writeUvTransformData` when a material marked by
- * `enableMaterialUvTransform` builds its renderable. A texture nothing marks
- * never has them read, which is why the defaults are the identity rather than
- * a "has transform" flag: the pin has no such flag either.
- */
-struct TextureUvTransform {
-    // Plain JavaScript numbers upstream, which `writeUvTransformData` reads
-    // into a rotation and a scale before its single float32 store -- so they
-    // are doubles here for the same reason `CameraRecord`'s scalars are.
-    // Rounding them on the record would round one step early.
-    double u_scale = 1.0;
-    double v_scale = 1.0;
-    double u_offset = 0.0;
-    double v_offset = 0.0;
-    double u_ang = 0.0;
-    bool operator==(const TextureUvTransform&) const = default;
 };
 
 /** The pinned compressed upload's byte layout and block-padded copy extent. */
@@ -2529,13 +2540,6 @@ struct TextureData {
     std::shared_ptr<const std::vector<CompressedTexture>> compressed_alternatives;
     std::shared_ptr<GpuTextureSource> gpu_source;
     std::shared_ptr<RenderTextureData> render_source;
-    // A sprite renderer's target texture held as a file texture
-    // (`createRenderTexture2D`, `bbl::ir::sprite_render_texture`): its
-    // handle, which a grid atlas and a renderer's target take as it is.
-    std::optional<SpriteRenderTextureHandle> sprite_render_source;
-    // A solid texture held as a file texture (`retained_solid_texture`): its
-    // colour, for the bindings that take a solid texture as it is.
-    std::optional<SolidTexture> solid_source;
     // A program-made texture's rgba32float texels (`GpuTextureIdentity`),
     // uploaded as they are: one level, no encoding, sampled unfiltered.
     std::shared_ptr<const GpuTextureTexels> float_texels;
@@ -2699,6 +2703,64 @@ inline TextureData pixels_texture_data(const PixelsTexture& texture) {
     return pixels_texture_image(texture);
 }
 
+/**
+ * A render-target texture facade entering Texture2D plain-data storage
+ * (`retained_render_texture`).
+ */
+struct RenderTexture {
+    std::shared_ptr<RenderTextureData> source;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    /** JavaScript Texture2D object identity for array search and aliases. */
+    std::uint64_t identity = 0;
+    TextureUvTransform uv_transform{};
+    bool uv_invert_y = false;
+};
+
+/**
+ * A sprite renderer's target texture entering Texture2D plain-data storage
+ * (`createRenderTexture2D`, `bbl::ir::sprite_render_texture`).
+ */
+struct SpriteRenderTexture {
+    SpriteRenderTextureHandle handle{};
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    /** JavaScript Texture2D object identity for array search and aliases. */
+    std::uint64_t identity = 0;
+    TextureUvTransform uv_transform{};
+    bool uv_invert_y = false;
+};
+
+/**
+ * The 1x1 rgba8unorm texture record a `SolidTexture` uploads as: four rounded
+ * channels sampled through `getBilinearSampler` (linear min/mag, no mipmap,
+ * clamp-to-edge).
+ */
+inline TextureData solid_texture_data(const SolidTexture& texture) {
+    TextureData data;
+    data.bytes.assign(texture.texel.begin(), texture.texel.end());
+    data.rgba_width = 1;
+    data.rgba_height = 1;
+    data.sampler.min_filter = TextureFilter::linear;
+    data.sampler.mag_filter = TextureFilter::linear;
+    data.sampler.mipmap_mode = TextureMipmapMode::nearest;
+    data.sampler.address_u = TextureAddressMode::clamp;
+    data.sampler.address_v = TextureAddressMode::clamp;
+    data.sampler.max_lod = 0.0f;
+    data.uv_transform = texture.uv_transform;
+    data.uv_invert_y = texture.uv_invert_y;
+    return data;
+}
+
+/** The texture record a `RenderTexture` facade binds as. */
+inline TextureData render_texture_data(const RenderTexture& texture) {
+    TextureData data;
+    data.render_source = texture.source;
+    data.uv_transform = texture.uv_transform;
+    data.uv_invert_y = texture.uv_invert_y;
+    return data;
+}
+
 inline bool operator==(const FileTexture& left, const FileTexture& right) {
     return left.identity == right.identity;
 }
@@ -2707,46 +2769,86 @@ inline bool operator==(const PixelsTexture& left, const PixelsTexture& right) {
     return left.identity == right.identity;
 }
 
+inline bool operator==(const SolidTexture& left, const SolidTexture& right) {
+    return left.identity == right.identity;
+}
+
+inline bool operator==(const RenderTexture& left, const RenderTexture& right) {
+    return left.identity == right.identity;
+}
+
+inline bool operator==(const SpriteRenderTexture& left, const SpriteRenderTexture& right) {
+    return left.identity == right.identity;
+}
+
 // Texture2D is one upstream interface with multiple reached producers. Plain
-// data records therefore need storage that preserves either a decoded file
-// texture or caller-supplied pixels without changing the source type.
-using StoredTexture = std::variant<FileTexture, PixelsTexture>;
+// data records therefore keep each source as its own alternative without
+// changing the source type.
+using StoredTexture =
+    std::variant<FileTexture, PixelsTexture, SolidTexture, RenderTexture, SpriteRenderTexture>;
 
 /**
  * A render target's texture in plain data: the reference its facade
- * (`retained_render_texture`) keeps, or nullptr for a texture of its own
- * texels.
+ * (`retained_render_texture`) keeps, or nullptr for a texture of another
+ * source.
  */
-[[nodiscard]] inline const RenderTextureRef* stored_render_texture(const FileTexture& texture) {
-    return texture.data.render_source ? &texture.data.render_source->reference : nullptr;
-}
-
 [[nodiscard]] inline const RenderTextureRef* stored_render_texture(const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    return file ? stored_render_texture(*file) : nullptr;
+    const auto* render = std::get_if<RenderTexture>(&texture);
+    return render && render->source ? &render->source->reference : nullptr;
 }
 
-/** A solid texture in plain data: the colour its facade (`retained_solid_texture`) keeps, or nullptr. */
+/** A solid texture in plain data (`createSolidTexture2D`), or nullptr. */
 [[nodiscard]] inline const SolidTexture* stored_solid_texture(const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    return file && file->data.solid_source ? &*file->data.solid_source : nullptr;
+    return std::get_if<SolidTexture>(&texture);
 }
 
 /** A sprite renderer's target in plain data (`bbl::ir::sprite_render_texture`): its handle, or nullptr. */
 [[nodiscard]] inline const SpriteRenderTextureHandle*
 stored_sprite_render_texture(const StoredTexture& texture) {
-    const auto* file = std::get_if<FileTexture>(&texture);
-    return file && file->data.sprite_render_source ? &*file->data.sprite_render_source : nullptr;
+    const auto* target = std::get_if<SpriteRenderTexture>(&texture);
+    return target ? &target->handle : nullptr;
 }
 
-/** The texture record a texture of either storage binds as. */
+/** Normalizes a `SolidTexture` to its 1x1 `FileTexture` upload record with identity preserved. */
+[[nodiscard]] inline FileTexture solid_file_texture(const SolidTexture& solid) {
+    FileTexture normalized;
+    normalized.data = solid_texture_data(solid);
+    normalized.width = solid.width;
+    normalized.height = solid.height;
+    normalized.identity = solid.identity;
+    return normalized;
+}
+
+/**
+ * The `FileTexture` payload of a file- or solid-storage `StoredTexture`: a
+ * loaded `FileTexture` as it is, or a `SolidTexture` normalized to its 1x1
+ * upload record with its identity preserved.
+ */
+[[nodiscard]] inline FileTexture stored_file_texture(const StoredTexture& texture) {
+    if (const auto* file = std::get_if<FileTexture>(&texture))
+        return *file;
+    if (const auto* solid = std::get_if<SolidTexture>(&texture))
+        return solid_file_texture(*solid);
+    throw std::bad_variant_access();
+}
+
+/** The texture record a texture of any storage binds as. */
 inline TextureData stored_texture_data(const StoredTexture& texture) {
     return std::visit(
         [](const auto& stored) -> TextureData {
-            if constexpr (std::is_same_v<std::decay_t<decltype(stored)>, PixelsTexture>)
-                return pixels_texture_data(stored);
-            else
+            using T = std::decay_t<decltype(stored)>;
+            if constexpr (std::is_same_v<T, FileTexture>) {
                 return stored.data;
+            } else if constexpr (std::is_same_v<T, PixelsTexture>) {
+                return pixels_texture_data(stored);
+            } else if constexpr (std::is_same_v<T, SolidTexture>) {
+                return solid_texture_data(stored);
+            } else if constexpr (std::is_same_v<T, RenderTexture>) {
+                return render_texture_data(stored);
+            } else {
+                throw std::runtime_error(
+                    "Sprite render textures bind to sprite atlases and renderers, not material slots.");
+            }
         },
         texture);
 }
@@ -2797,6 +2899,8 @@ struct ModelVertex {
     Vec4 color{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<std::uint16_t, 4> joints{};
     Vec4 weights{};
+    std::array<std::uint16_t, 4> joints1{};
+    Vec4 weights1{};
 };
 
 // The flattened line-system geometry `createLineSystemData` produces: the
@@ -3080,6 +3184,13 @@ namespace upstream {
 struct ShadowBoundsCache;
 }
 
+/**
+ * One side of a mesh's object-local bound override: unset, a fixed vector
+ * (`mesh.boundMin = [...]` or a retired mesh's retained geometry box), or a
+ * live reader over an array scene code may still mutate.
+ */
+using MeshBoundOverride = std::variant<std::monostate, Vec3, std::function<Vec3()>>;
+
 struct MeshRecord {
     mutable std::shared_ptr<upstream::ShadowBoundsCache> shadow_bounds_cache;
     std::shared_ptr<MeshCpuStreams> cpu_streams;
@@ -3123,17 +3234,12 @@ struct MeshRecord {
     bool receives_shadows = false;
     // Scene-code boundMin/boundMax replace the corresponding object-local
     // bound carried by the pinned Mesh. Keep each side optional because the
-    // public object permits either property to be assigned independently.
-    // Retirement releases the geometry but not the Mesh's own bounds, so it
-    // moves the geometry's box here (`retire_mesh_record`).
-    bool has_bounds_min_override = false;
-    bool has_bounds_max_override = false;
-    Vec3 bounds_min_override{};
-    Vec3 bounds_max_override{};
-    // A side scene code assigned an array it may still write: the pinned
-    // Mesh keeps that array, so the bound reads it live where it applies.
-    std::function<Vec3()> bounds_min_source{};
-    std::function<Vec3()> bounds_max_source{};
+    // public object permits either property to be assigned independently:
+    // absent, a fixed vector, or a live reader over an array scene code may
+    // still write. Retirement releases the geometry but not the Mesh's own
+    // bounds, so it moves the geometry's box here (`retire_mesh_record`).
+    MeshBoundOverride bounds_min_override{};
+    MeshBoundOverride bounds_max_override{};
     /**
      * `IParentable.parent`: the node whose world matrix this mesh composes
      * under. Upstream any entity may parent to any other; the reached
@@ -3366,17 +3472,19 @@ inline bool has_instance_colors(const MeshRecord& mesh) {
     return mesh.thin_instances && mesh.thin_instances->colors.has_value();
 }
 
+[[nodiscard]] inline std::optional<Vec3> read_mesh_bound_override(const MeshBoundOverride& side) {
+    if (const auto* value = std::get_if<Vec3>(&side))
+        return *value;
+    if (const auto* source = std::get_if<std::function<Vec3()>>(&side))
+        return *source ? std::optional<Vec3>{(*source)()} : std::nullopt;
+    return std::nullopt;
+}
+
 inline void apply_mesh_bound_overrides(const MeshRecord& mesh, Vec3& minimum, Vec3& maximum) {
-    if (mesh.bounds_min_source) {
-        minimum = mesh.bounds_min_source();
-    } else if (mesh.has_bounds_min_override) {
-        minimum = mesh.bounds_min_override;
-    }
-    if (mesh.bounds_max_source) {
-        maximum = mesh.bounds_max_source();
-    } else if (mesh.has_bounds_max_override) {
-        maximum = mesh.bounds_max_override;
-    }
+    if (const auto override_min = read_mesh_bound_override(mesh.bounds_min_override))
+        minimum = *override_min;
+    if (const auto override_max = read_mesh_bound_override(mesh.bounds_max_override))
+        maximum = *override_max;
 }
 
 // ---------------------------------------------------------------------------
@@ -3589,6 +3697,8 @@ struct ShaderSlotRead {
 };
 
 struct MaterialRecord {
+    std::uint32_t generation = 0;
+    bool retired = false;
     std::uint64_t ubo_version = 0;
     std::shared_ptr<LocalCubemapRecord> local_environment;
     /** Material.name, copied from the authored asset when one exists. */
@@ -4770,6 +4880,8 @@ using UiEventListeners = PlatformEventListeners<void(const PlatformMouseEvent&)>
  * allowing another backend to consume the same tree later.
  */
 struct UiElementRecord {
+    bool retired = false;
+    std::uint32_t generation = 0;
     /** Readiness belongs to the application realm, not the rendered snapshot. */
     std::shared_ptr<UiImageRequest> image_request;
     /** A video element's media state (`ui_video_*`), created by its first media operation. */
@@ -5187,6 +5299,8 @@ public:
             token = std::make_shared<const int>(0);
         return token;
     }
+    bool erase(std::uint64_t id) noexcept { return tokens_.erase(id) > 0; }
+    [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
     [[nodiscard]] bool empty() const noexcept { return tokens_.empty(); }
     void clear() noexcept { tokens_.clear(); }
 
@@ -5213,8 +5327,6 @@ struct DomTargetState {
     ObjectIdentityTokens identities;
     /** Ref/Callback cells root their values until deletion or document teardown. */
     std::unordered_map<const void*, std::shared_ptr<void>> properties;
-
-private:
     void clear() {
         identities.clear();
         properties.clear();
@@ -5343,8 +5455,16 @@ struct Engine {
     std::uint64_t draw_call_count = 0;
     OwnerLifetime lifetime;
     DomTargetState dom_targets;
-    /** The properties a program adds to this engine's objects (`engine_object_property`). */
-    std::unordered_map<const void*, std::shared_ptr<void>> object_properties;
+    /** One type-erased property table attached to this engine's objects (`engine_object_property`). */
+    struct ObjectPropertyTable {
+        std::shared_ptr<void> storage;
+        void (*erase)(void*, std::uint64_t) = nullptr;
+    };
+    std::unordered_map<const void*, ObjectPropertyTable> object_properties;
+    /** The canvas element a realm engine was created on (`ir::remember_engine_canvas`). */
+    mutable std::optional<UiElementHandle> ir_realm_canvas;
+    /** Per-engine tables owned by `ir_engine.hpp` (data sprite atlases, VAT clips, proxy drag dispatchers). */
+    std::unordered_map<const void*, std::shared_ptr<void>> ir_tables;
     std::shared_ptr<pal::OffscreenRun> offscreen_run;
     /** Generated subsystem state; callbacks hold weak references back to it. */
     std::vector<std::shared_ptr<void>> native_resource_owners;
@@ -5483,6 +5603,8 @@ struct Engine {
     bool document_hidden = false;
     /** Scene-created DOM after compiler lowering, independent of RmlUi. */
     std::vector<UiElementRecord> ui_elements;
+    /** Retired UI element slots `store_ui_element_record` reuses. */
+    std::vector<std::uint32_t> free_ui_element_slots;
     /** The primary 2D canvas, when this engine is only a platform host. */
     UiElementHandle primary_canvas{};
     /** Retained canvas of the engine's primary GPU surface, when hosted in a page. */
@@ -5609,6 +5731,8 @@ struct Engine {
      */
     std::uint64_t source_output_identity = 0;
     std::vector<MaterialRecord> materials;
+    /** Retired material slots `store_material_record` reuses. */
+    std::vector<std::uint32_t> free_material_slots;
     /** The ShaderMaterial slot objects the program read and still holds (`register_shader_slot_read`). */
     std::vector<ShaderSlotRead> shader_slot_reads;
     /** Source materials `enableMaterialTracking` installed observable colors on. */
@@ -5625,9 +5749,12 @@ struct Engine {
         bool registered = true;
         std::uint64_t version = 1;
         bool disposed = false;
+        std::uint32_t generation = 0;
         std::string label;
     };
     std::vector<StorageBufferRecord> storage_buffers;
+    /** Retired CPU storage-buffer slots `create_storage_buffer` reuses. */
+    std::vector<std::uint32_t> free_storage_buffer_slots;
     std::function<void(Engine&)> dispose_storage_buffers;
     /** The pin's `_getStorageBufferHandle` checks of one record; installed with the first allocation. */
     void (*assert_storage_buffer_handle)(const Engine&, std::uint32_t) = nullptr;
@@ -5669,8 +5796,12 @@ struct Engine {
     std::vector<SceneSkeletonRecord> scene_skeletons;
     std::vector<BoneRecord> bones;
     std::vector<RenderTargetRecord> render_targets;
+    /** Retired render-target slots `store_render_target_record` reuses. */
+    std::vector<std::uint32_t> free_render_target_slots;
     std::uint64_t render_targets_version = 0;
     std::vector<FrameTaskRecord> frame_tasks;
+    /** Retired frame-task slots `append_frame_task` reuses. */
+    std::vector<std::uint32_t> free_frame_task_slots;
     std::shared_ptr<pal::ComputeCommandEncoder> current_compute_encoder;
     js::Callback<void(std::shared_ptr<pal::ComputeCommandEncoder>, bool)> gpu_task_timer_resolve;
     js::Callback<void(std::shared_ptr<pal::ComputeCommandEncoder>, bool)> gpu_timer_resolve;
@@ -5810,7 +5941,7 @@ struct Engine {
     std::vector<std::shared_ptr<FileTextureLoad>> file_texture_loads;
     /** Settled loads' texels, released at the next frame boundary (pal_texture_texels.hpp). */
     std::vector<std::shared_ptr<pal::LoadedTexels>> unread_loaded_texels;
-    std::vector<FileTexture> render_texture_facades;
+    std::vector<RenderTexture> render_texture_facades;
 };
 
 /**
@@ -5824,10 +5955,41 @@ template <typename Value> using EngineObjectProperty = std::unordered_map<std::u
 /** The property a generated accessor names by `key`, made empty on first use. */
 template <typename Value>
 EngineObjectProperty<Value>& engine_object_property(Engine& engine, const void* key) {
-    auto& storage = engine.object_properties[key];
+    auto& entry = engine.object_properties[key];
+    if (!entry.storage) {
+        entry.storage = std::make_shared<EngineObjectProperty<Value>>();
+        entry.erase = [](void* table, std::uint64_t object) {
+            static_cast<EngineObjectProperty<Value>*>(table)->erase(object);
+        };
+    }
+    return *static_cast<EngineObjectProperty<Value>*>(entry.storage.get());
+}
+
+/** Evicts every dynamic property entry recorded against a retired engine object identity. */
+inline void evict_engine_object_properties(Engine& engine, std::uint64_t object) noexcept {
+    for (auto& [key, entry] : engine.object_properties) {
+        static_cast<void>(key);
+        if (entry.storage && entry.erase)
+            entry.erase(entry.storage.get(), object);
+    }
+}
+
+/** Per-engine table owned by IR runtime helpers; cleared with the engine. */
+template <typename Table> [[nodiscard]] Table& engine_ir_table(Engine& engine) {
+    static const int key = 0;
+    auto& storage = engine.ir_tables[&key];
     if (!storage)
-        storage = std::make_shared<EngineObjectProperty<Value>>();
-    return *static_cast<EngineObjectProperty<Value>*>(storage.get());
+        storage = std::make_shared<Table>();
+    return *static_cast<Table*>(storage.get());
+}
+
+/** Clears dynamic per-engine property, identity, and IR caches on engine disposal. */
+inline void evict_engine_disposed_state(Engine& engine) {
+    engine.object_properties.clear();
+    engine.dom_targets.clear();
+    engine.mesh_identities.clear();
+    engine.ir_tables.clear();
+    engine.ir_realm_canvas.reset();
 }
 
 /** The value an object holds, or the absent value where it has no such property. */
@@ -5838,9 +6000,9 @@ template <typename Value>
     return found == values.end() ? Value{} : found->second;
 }
 
-/** A material slot is never reused, so its index is the object's identity. */
+/** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MaterialHandle material) noexcept {
-    return material.value;
+    return (std::uint64_t{material.generation} << 32) | material.value;
 }
 /** A reused slot takes the next generation, so the pair names one object. */
 [[nodiscard]] constexpr std::uint64_t engine_object_identity(MeshHandle mesh) noexcept {
@@ -5850,13 +6012,152 @@ template <typename Value>
 engine_object_identity(const TransformNodeHandle& node) noexcept {
     return (std::uint64_t{node.generation} << 32) | node.value;
 }
+/** A reused slot takes the next generation, so the pair names one object. */
+[[nodiscard]] constexpr std::uint64_t engine_object_identity(UiElementHandle element) noexcept {
+    return (std::uint64_t{element.generation} << 32) | element.value;
+}
 
-/** A new frame task's handle; handles are never reused. */
+/** Reconstructs the live generational handle for a UI element slot, or an invalid handle if absent/retired. */
+[[nodiscard]] inline UiElementHandle ui_element_handle_at(const Engine& engine,
+                                                          std::uint32_t index) noexcept {
+    if (index >= engine.ui_elements.size() || engine.ui_elements[index].retired)
+        return {};
+    return UiElementHandle{index, engine.ui_elements[index].generation};
+}
+
+namespace detail {
+
+struct GenerationalSlot {
+    std::uint32_t index = invalid_handle;
+    std::uint32_t generation = 0;
+};
+
+template <typename Record, typename OnReuse>
+[[nodiscard]] inline GenerationalSlot
+allocate_generational_slot(std::vector<Record>& records, std::vector<std::uint32_t>& free_slots,
+                           Record record, const char* exhausted_message, OnReuse&& on_reuse) {
+    if (!free_slots.empty()) {
+        const std::uint32_t slot = free_slots.back();
+        free_slots.pop_back();
+        Record& existing = records[slot];
+        record.generation = existing.generation + 1;
+        on_reuse(record, existing);
+        existing = std::move(record);
+        return {slot, existing.generation};
+    }
+    if (records.size() >= invalid_handle)
+        throw std::runtime_error(exhausted_message);
+    record.generation = 0;
+    const std::uint32_t slot = static_cast<std::uint32_t>(records.size());
+    records.push_back(std::move(record));
+    return {slot, 0};
+}
+
+template <typename Record>
+[[nodiscard]] inline GenerationalSlot
+allocate_generational_slot(std::vector<Record>& records, std::vector<std::uint32_t>& free_slots,
+                           Record record, const char* exhausted_message) {
+    return allocate_generational_slot(records, free_slots, std::move(record), exhausted_message,
+                                      [](Record&, const Record&) {});
+}
+
+} // namespace detail
+
+/** Stores a new frame task in a retired slot (at the next generation) or appends one. */
 inline TaskHandle append_frame_task(Engine& engine, FrameTaskRecord task) {
-    if (engine.frame_tasks.size() >= invalid_handle)
-        throw std::runtime_error("Native frame task handle space exhausted.");
-    engine.frame_tasks.push_back(std::move(task));
-    return TaskHandle{static_cast<std::uint32_t>(engine.frame_tasks.size() - 1)};
+    task.slot_retired = false;
+    const auto slot = detail::allocate_generational_slot(
+        engine.frame_tasks, engine.free_frame_task_slots, std::move(task),
+        "Native frame task handle space exhausted.");
+    return TaskHandle{slot.index, slot.generation};
+}
+
+/** Retires a frame task record, releasing its retained state and offering its slot for reuse. */
+inline void retire_frame_task(Engine& engine, TaskHandle handle) {
+    FrameTaskRecord* found = handle_find(engine.frame_tasks, handle);
+    if (!found || found->slot_retired)
+        return;
+    const std::uint32_t generation = found->generation;
+    *found = FrameTaskRecord{};
+    found->generation = generation;
+    found->disposed = true;
+    found->slot_retired = true;
+    if (has_next_generation(generation))
+        engine.free_frame_task_slots.push_back(handle.value);
+}
+
+/** Stores a material record in a retired slot (at the next generation) or appends one. */
+inline MaterialHandle store_material_record(Engine& engine, MaterialRecord record) {
+    record.retired = false;
+    const auto slot = detail::allocate_generational_slot(
+        engine.materials, engine.free_material_slots, std::move(record),
+        "Native material handle space exhausted.");
+    return MaterialHandle{slot.index, slot.generation};
+}
+
+/** Retires a material record, evicting its dynamic properties and offering its slot for reuse. */
+inline void retire_material_record(Engine& engine, MaterialHandle handle) {
+    MaterialRecord* found = handle_find(engine.materials, handle);
+    if (!found || found->retired)
+        return;
+    const std::uint32_t generation = found->generation;
+    evict_engine_object_properties(engine, engine_object_identity(handle));
+    *found = MaterialRecord{};
+    found->generation = generation;
+    found->retired = true;
+    if (has_next_generation(generation))
+        engine.free_material_slots.push_back(handle.value);
+}
+
+/** Stores a render target record in a retired slot (at the next generation) or appends one. */
+inline RenderTargetHandle store_render_target_record(Engine& engine, RenderTargetRecord record) {
+    record.retired = false;
+    const auto slot = detail::allocate_generational_slot(
+        engine.render_targets, engine.free_render_target_slots, std::move(record),
+        "Native render target handle space exhausted.");
+    ++engine.render_targets_version;
+    return RenderTargetHandle{slot.index, slot.generation};
+}
+
+/** Retires a non-swapchain render target record and offers its slot for reuse. */
+inline void retire_render_target_record(Engine& engine, RenderTargetHandle handle) {
+    RenderTargetRecord* found = handle_find(engine.render_targets, handle);
+    if (!found || found->swapchain || found->retired)
+        return;
+    const std::uint32_t generation = found->generation;
+    auto lifecycle = std::move(found->lifecycle);
+    *found = RenderTargetRecord{};
+    found->generation = generation;
+    found->lifecycle = std::move(lifecycle);
+    found->retired = true;
+    ++engine.render_targets_version;
+    if (has_next_generation(generation))
+        engine.free_render_target_slots.push_back(handle.value);
+}
+
+/** Stores a UI element record in a retired slot (at the next generation) or appends one. */
+inline UiElementHandle store_ui_element_record(Engine& engine, UiElementRecord record) {
+    record.retired = false;
+    const auto slot = detail::allocate_generational_slot(
+        engine.ui_elements, engine.free_ui_element_slots, std::move(record),
+        "Native UI element handle space exhausted.");
+    return UiElementHandle{slot.index, slot.generation};
+}
+
+/** Retires a detached UI element record, evicting its DOM identity token and dynamic properties. */
+inline void retire_ui_element_record(Engine& engine, UiElementHandle handle) {
+    UiElementRecord* found = handle_find(engine.ui_elements, handle);
+    if (!found || found->retired)
+        return;
+    const std::uint32_t generation = found->generation;
+    evict_engine_object_properties(engine, engine_object_identity(handle));
+    engine.dom_targets.identities.erase(
+        dom_target_identity_key(DomEventTargetKind::Element, handle.value));
+    *found = UiElementRecord{};
+    found->generation = generation;
+    found->retired = true;
+    if (has_next_generation(generation))
+        engine.free_ui_element_slots.push_back(handle.value);
 }
 
 /** Engine identity in source data. Realm engines retain their actual owner;
@@ -5906,6 +6207,38 @@ private:
     Engine* pointer_ = nullptr;
     std::weak_ptr<const int> lifetime_;
     std::shared_ptr<Engine> owner_;
+};
+
+/**
+ * Non-owning, lifetime-checked reference to an `Engine`. Used inside closures
+ * and wrappers that may outlive or be stored on the engine without forming an
+ * uncollectable strong ownership cycle back to `Engine`.
+ */
+class WeakEngine {
+public:
+    WeakEngine() = default;
+    explicit WeakEngine(Engine& engine) noexcept
+        : pointer_(&engine), lifetime_(engine.lifetime.token()) {}
+    explicit WeakEngine(const StoredEngine& stored) : WeakEngine(*stored) {}
+
+    [[nodiscard]] bool live() const noexcept { return pointer_ != nullptr && !lifetime_.expired(); }
+    explicit operator bool() const noexcept { return live(); }
+    [[nodiscard]] Engine* try_get() const noexcept { return live() ? pointer_ : nullptr; }
+    [[nodiscard]] Engine& operator*() const {
+        if (!pointer_ || lifetime_.expired())
+            throw std::runtime_error("Stored engine context is no longer live.");
+        return *pointer_;
+    }
+    [[nodiscard]] Engine* operator->() const { return &**this; }
+    [[nodiscard]] const void* identity() const noexcept { return pointer_; }
+    [[nodiscard]] bool operator==(const WeakEngine& other) const noexcept {
+        return pointer_ == other.pointer_ && !lifetime_.owner_before(other.lifetime_) &&
+               !other.lifetime_.owner_before(lifetime_);
+    }
+
+private:
+    Engine* pointer_ = nullptr;
+    std::weak_ptr<const int> lifetime_;
 };
 
 /** The node a retained element ascends to: its parent, else a markup node's owner; none at a
@@ -5976,7 +6309,7 @@ inline void sync_transmission_geometry_depth(const Engine& engine, const FrameTa
 }
 
 /** Preserve the Texture2D identity when a render-target facade enters plain data. */
-inline FileTexture retained_render_texture(Engine& engine, RenderTextureRef reference) {
+inline RenderTexture retained_render_texture(Engine& engine, RenderTextureRef reference) {
     const bool transmission = reference.source == RenderTextureSource::transmission_color ||
                               reference.source == RenderTextureSource::transmission_depth;
     if (reference.source != RenderTextureSource::render_target && !transmission)
@@ -5994,15 +6327,14 @@ inline FileTexture retained_render_texture(Engine& engine, RenderTextureRef refe
     if (!transmission && !target.has_color)
         reference.depth_only = true;
     for (const auto& facade : engine.render_texture_facades) {
-        const auto& previous = facade.data.render_source->reference;
-        if (previous.source == reference.source && previous.task.value == reference.task.value &&
-            previous.target.value == reference.target.value &&
-            previous.depth_only == reference.depth_only &&
+        const auto& previous = facade.source->reference;
+        if (previous.source == reference.source && previous.task == reference.task &&
+            previous.target == reference.target && previous.depth_only == reference.depth_only &&
             previous.record_sampler == reference.record_sampler &&
             previous.record_sampler_object == reference.record_sampler_object)
             return facade;
     }
-    FileTexture facade;
+    RenderTexture facade;
     facade.identity = engine.next_file_texture_identity++;
     facade.width = target.width;
     facade.height = target.height;
@@ -6024,9 +6356,9 @@ inline FileTexture retained_render_texture(Engine& engine, RenderTextureRef refe
     }
     // A record over the colour view states no `invertY`; the target's own
     // colour facade states `invertY: true`.
-    facade.data.uv_invert_y =
+    facade.uv_invert_y =
         !transmission && target.has_color && !reference.depth_only && !reference.record_sampler;
-    facade.data.render_source = std::make_shared<RenderTextureData>(
+    facade.source = std::make_shared<RenderTextureData>(
         RenderTextureData{&engine, engine.lifetime.token(), reference, target.lifecycle});
     engine.render_texture_facades.push_back(facade);
     return facade;
@@ -6688,6 +7020,7 @@ inline void reclaim_transform_nodes(Engine& engine) {
         record.children = {};
         record.parented_nodes = {};
         std::string().swap(record.name);
+        evict_engine_object_properties(engine, (std::uint64_t{generation} << 32) | slot);
         if (has_next_generation(generation))
             engine.free_transform_node_slots.push_back(slot);
     }
@@ -6823,6 +7156,10 @@ inline MeshHandle store_mesh_record(Engine& engine, MeshRecord record) {
         const std::uint32_t slot = engine.free_mesh_slots.back();
         engine.free_mesh_slots.pop_back();
         MeshRecord& retired = engine.meshes[slot];
+        const std::uint64_t retired_identity =
+            (static_cast<std::uint64_t>(retired.generation) << 32) | slot;
+        engine.mesh_identities.erase(retired_identity);
+        evict_engine_object_properties(engine, retired_identity);
         record.generation = retired.generation + 1;
         retired = std::move(record);
         engine.mesh_material_scenes.erase(slot);
@@ -6853,13 +7190,11 @@ inline void retire_mesh_record(
     const std::uint32_t geometry = std::exchange(record.geometry, invalid_handle);
     if (geometry < engine.geometries.size()) {
         ModelGeometry& shared = engine.geometries[geometry];
-        if (!record.has_bounds_min_override) {
+        if (std::holds_alternative<std::monostate>(record.bounds_min_override)) {
             record.bounds_min_override = shared.bounds_min;
-            record.has_bounds_min_override = true;
         }
-        if (!record.has_bounds_max_override) {
+        if (std::holds_alternative<std::monostate>(record.bounds_max_override)) {
             record.bounds_max_override = shared.bounds_max;
-            record.has_bounds_max_override = true;
         }
         if (shared.owners > 1) {
             --shared.owners;
@@ -6974,9 +7309,13 @@ template <typename Data>
         std::memcpy(record.bytes.data(), bytes.data(), byte_length);
     }
     record.label = std::move(label);
-    const StorageBufferHandle handle{static_cast<std::uint32_t>(engine.storage_buffers.size())};
-    engine.storage_buffers.push_back(std::move(record));
-    return handle;
+    const auto slot = detail::allocate_generational_slot(
+        engine.storage_buffers, engine.free_storage_buffer_slots, std::move(record),
+        "Native storage buffer handle space exhausted.",
+        [](Engine::StorageBufferRecord& next, const Engine::StorageBufferRecord& existing) {
+            next.version = existing.version + 1;
+        });
+    return StorageBufferHandle{slot.index, {}, slot.generation};
 }
 
 /** Apply a typed-array byte range update with WebGPU-style bounds checks. */
@@ -7021,8 +7360,11 @@ inline void dispose_storage_buffer(Engine& engine, StorageBufferHandle handle) {
         return;
     record.disposed = true;
     record.registered = false;
-    record.bytes.clear();
+    release_storage(record.bytes);
+    std::string().swap(record.label);
     ++record.version;
+    if (has_next_generation(record.generation))
+        engine.free_storage_buffer_slots.push_back(handle.value);
 }
 
 /** Subscribe to the bytes produced by the CSM receiver's own packer. */
@@ -7399,27 +7741,18 @@ struct EnvironmentState {
     bool has_solid_skybox = false;
     bool background_enabled_by_default = false;
     bool skybox_uses_environment = false;
-    // `enableNoise`, which both background builders take and default to
-    // true: the pin composes WGSL_DITHER or WGSL_NO_DITHER in front of the
-    // same ground and DDS-skybox fragment bodies and keys its pipeline
-    // cache on the flag, so it selects between the two generated variants
-    // here. `loadEnvironment` never passes it; only
-    // `addDdsEnvironmentBackground` does.
-    bool enable_noise = true;
-    // computeSceneSize's results, kept at the width the pin computes and
-    // hands the background builders in: the geometry and mesh-block writers
-    // round each once, at their own typed-array stores.
-    double ground_size = 15.0;
-    double skybox_size = 20.0;
+    // Lowered from pinned background/environment loaders into generated
+    // `upstream/environment_defaults.hpp` and applied when an environment
+    // loader runs; kept zero/default-initialized here for non-environment TUs.
+    bool enable_noise = false;
+    double ground_size = 0.0;
+    double skybox_size = 0.0;
     std::uint32_t skybox_width = 0;
     std::uint32_t skybox_mip_count = 0;
     std::uint32_t skybox_data_offset = 0;
     Vec3d ground_position{};
     Vec3d skybox_position{};
-    // The pin's own environmentPrimaryColor default literals
-    // (load-env.ts: 0.08697355964132344, ..., 0.2122208331110881), stored
-    // at the float32 precision the shader uniforms carry.
-    Color3 primary_color{0.08697356f, 0.08697356f, 0.21222083f};
+    Color3 primary_color{};
 };
 
 /**
@@ -8935,7 +9268,9 @@ void set_pbr_subsurface(Engine& engine, MaterialHandle material, float intensity
                         Color3 diffusion_distance, float minimum_thickness, float maximum_thickness,
                         FileTexture thickness_texture);
 SolidTexture create_solid_texture(Engine& engine, float r, float g, float b, float a = 1.0f);
-FileTexture solid_texture_file(const SolidTexture& texture);
+inline StoredTexture solid_texture_file(const SolidTexture& texture) {
+    return StoredTexture{texture};
+}
 FileTexture load_file_texture(Engine& engine, const TextureImageSource& source,
                               TextureSamplerState sampler, bool invert_y, bool srgb,
                               bool premultiply_alpha = false);
@@ -8994,26 +9329,8 @@ void set_standard_diffuse_solid_texture(Engine& engine, MaterialHandle material,
                                         const SolidTexture& texture);
 void set_standard_diffuse_file_texture(Engine& engine, MaterialHandle material,
                                        const FileTexture& texture);
-inline void set_standard_diffuse_texture(Engine& engine, MaterialHandle material,
-                                         const StoredTexture& texture) {
-#if BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE
-    // A render target's texture in plain data is its facade
-    // (`retained_render_texture`): the slot samples the target.
-    if (const auto* target = stored_render_texture(texture)) {
-        set_standard_diffuse_render_texture(engine, material, *target);
-        return;
-    }
-#endif
-    std::visit(
-        [&](const auto& source) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {
-                set_standard_diffuse_file_texture(engine, material, source);
-            } else {
-                set_standard_diffuse_pixels_texture(engine, material, source);
-            }
-        },
-        texture);
-}
+void set_standard_diffuse_texture(Engine& engine, MaterialHandle material,
+                                  const StoredTexture& texture);
 void enable_material_uv_transform(Engine& engine, MaterialHandle material);
 void set_material_plugins(Engine& engine, MaterialHandle material, std::uint8_t signature_index);
 void set_material_plugin_signature(Engine& engine, MaterialHandle material,
@@ -9039,8 +9356,7 @@ inline MaterialHandle clone_material(Engine& engine, MaterialHandle source) {
                 *copy.plugin_uniform_writers);
     copy.plugin_uniform_states.clear();
     copy.shader_uniform_upload.reset();
-    engine.materials.push_back(std::move(copy));
-    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(copy));
 }
 void add_material_plugin_uniform_writer(Engine& engine, MaterialHandle material,
                                         MaterialRecord::PluginUniformWriter writer);
@@ -9061,20 +9377,38 @@ inline void add_material_plugin_texture(Engine& engine, MaterialHandle material,
     // draw time (`pinned_resource_for`); a Standard material's bind texels
     // of their own only. Generation refuses a render target's texture it
     // knows of; one held as data (its facade) refuses here.
-    if (stored_render_texture(texture) &&
-        (material.value >= engine.materials.size() ||
+    if (std::holds_alternative<RenderTexture>(texture) &&
+        (!handle_names_record(engine.materials, material) ||
          material_family_bit(handle_at(engine.materials, material)) != material_family_pbr))
         throw std::runtime_error("MaterialPlugin texture " + texture_name +
                                  " binds a texture of its own texels; a render target's "
                                  "texture does not bind there.");
     std::visit(
         [&](const auto& source) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(source)>, FileTexture>) {
-                add_material_plugin_file_texture(engine, material, source, texture_name,
-                                                 sampler_name);
+            using T = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<T, FileTexture>) {
+                add_material_plugin_file_texture(engine, material, source, std::move(texture_name),
+                                                 std::move(sampler_name));
+            } else if constexpr (std::is_same_v<T, PixelsTexture>) {
+                add_material_plugin_pixels_texture(
+                    engine, material, source, std::move(texture_name), std::move(sampler_name));
+            } else if constexpr (std::is_same_v<T, SolidTexture>) {
+                add_material_plugin_file_texture(engine, material, solid_file_texture(source),
+                                                 std::move(texture_name), std::move(sampler_name));
+            } else if constexpr (std::is_same_v<T, RenderTexture>) {
+                if (!source.source)
+                    throw std::runtime_error(
+                        "Stored render textures require a render-target owner.");
+                FileTexture facade;
+                facade.data = render_texture_data(source);
+                facade.width = source.width;
+                facade.height = source.height;
+                facade.identity = source.identity;
+                add_material_plugin_file_texture(engine, material, facade, std::move(texture_name),
+                                                 std::move(sampler_name));
             } else {
-                add_material_plugin_pixels_texture(engine, material, source, texture_name,
-                                                   sampler_name);
+                throw std::runtime_error("MaterialPlugin texture " + texture_name +
+                                         " does not accept a sprite render texture.");
             }
         },
         texture);
@@ -9769,6 +10103,23 @@ SplatMeshHandle load_sog(Scene& scene, const std::string& path);
 // resets its TRS. Defined by the generated splat bake, which a scene reaches
 // through `bakeCurrentTransformIntoVertices`.
 void bake_current_transform_into_vertices(Engine& engine, SplatMeshHandle splat);
+SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine, const FileTexture& texture,
+                                           GridSpriteAtlasOptions options);
+SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine, SpriteRenderTextureHandle texture,
+                                           GridSpriteAtlasOptions options);
+inline SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine, const SolidTexture& texture,
+                                                  GridSpriteAtlasOptions options) {
+    return create_grid_sprite_atlas(engine, solid_file_texture(texture), options);
+}
+inline SpriteAtlasHandle create_grid_sprite_atlas(Engine&, const RenderTexture&,
+                                                  GridSpriteAtlasOptions) {
+    throw std::runtime_error("Render-target textures do not bind as sprite grid atlases.");
+}
+inline SpriteAtlasHandle create_grid_sprite_atlas(Engine& engine,
+                                                  const SpriteRenderTexture& texture,
+                                                  GridSpriteAtlasOptions options) {
+    return create_grid_sprite_atlas(engine, texture.handle, options);
+}
 #include <bblite/runtime/sprite-api.hpp>
 
 /**
@@ -10108,6 +10459,24 @@ template <> struct std::hash<bbl::FileTexture> {
 
 template <> struct std::hash<bbl::PixelsTexture> {
     [[nodiscard]] std::size_t operator()(const bbl::PixelsTexture& texture) const noexcept {
+        return std::hash<std::uint64_t>{}(texture.identity);
+    }
+};
+
+template <> struct std::hash<bbl::SolidTexture> {
+    [[nodiscard]] std::size_t operator()(const bbl::SolidTexture& texture) const noexcept {
+        return std::hash<std::uint64_t>{}(texture.identity);
+    }
+};
+
+template <> struct std::hash<bbl::RenderTexture> {
+    [[nodiscard]] std::size_t operator()(const bbl::RenderTexture& texture) const noexcept {
+        return std::hash<std::uint64_t>{}(texture.identity);
+    }
+};
+
+template <> struct std::hash<bbl::SpriteRenderTexture> {
+    [[nodiscard]] std::size_t operator()(const bbl::SpriteRenderTexture& texture) const noexcept {
         return std::hash<std::uint64_t>{}(texture.identity);
     }
 };

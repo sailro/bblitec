@@ -1,0 +1,692 @@
+import ts from "typescript";
+import { site } from "./print.js";
+import {
+    arrayElementType,
+    inheritsFrom,
+    callSignatures,
+    nullability,
+    presentMembers,
+    valueKindOf,
+} from "../compiler/type-facts.js";
+import {
+    type IrBinaryOperator,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrLogicalOperator,
+    type IrProgram,
+    type IrRepresentation,
+    localInitializer,
+    unview,
+} from "./model.js";
+// Read at call time only: intrinsics.ts reaches storage.ts through its imports.
+import {
+    NATIVE_MAP_INTRINSICS,
+    nativeArrayCallbackIndex,
+} from "./intrinsics.js";
+import {
+    pinnedHandleKind,
+    pinnedResourceValueKind,
+} from "../compiler/data-types/pinned-handles.js";
+import type { HandleKind } from "../compiler/data-types/model.js";
+import type { EngineObjectKind } from "../compiler/data-types/handles.js";
+import {
+    DOM_PLATFORM_HANDLES,
+    SCENE_NODE_HANDLES,
+} from "../compiler/data-types/handles.js";
+import { helperHandleRead } from "../compiler/properties.js";
+import {
+    declaredIn,
+    declaredInDomLibrary,
+    libraryName,
+} from "../compiler/symbols.js";
+import { isUiElementHandleType } from "../compiler/data-types/dom-handles.js";
+import {
+    domAudioHandleKind,
+    platformHandleKind,
+} from "../compiler/data-types.js";
+
+export type Absent = "none" | "null" | "undefined" | "both";
+
+/**
+ * What a value can be, as the analysis tracks it: an object of a layout, a
+ * function the program defines, or an array created at a site.
+ */
+export type Allocation =
+    | IrLayout
+    | IrFunction
+    | ArraySite
+    | MapSite
+    | SetSite
+    | DictionarySite
+    | TypedSite;
+
+/** What a native array or map holds: one primitive kind, or one native group's values. */
+export type NativeElement =
+    | { readonly kind: "held"; readonly representation: IrRepresentation }
+    | { readonly kind: "group"; readonly group: Allocation };
+
+/**
+ * A native struct's field: a native group's value, a value held as its
+ * stores hold it (`fieldHeldKey`), or a dynamic value.
+ */
+export type NativeField =
+    | {
+          readonly name: string;
+          readonly kind: "value";
+          /** What its stores give, by `fieldHeldKey` (`IrStorage.report`). */
+          readonly stores: readonly string[];
+      }
+    | {
+          readonly name: string;
+          readonly kind: "held";
+          readonly representation: IrRepresentation;
+      }
+    | {
+          readonly name: string;
+          readonly kind: "group";
+          readonly group: Allocation;
+      };
+
+/**
+ * The allocations native code holds (`analyzeNativeAllocations`): each one's
+ * group (the struct or the typed array it shares), each array group's
+ * elements, each struct group's fields.
+ */
+export interface NativeGroups {
+    readonly groups: ReadonlyMap<Allocation, Allocation>;
+    readonly elements: ReadonlyMap<ElementSite, NativeElement>;
+    readonly structFields: ReadonlyMap<IrLayout, readonly NativeField[]>;
+    /** A struct group's absent value, where a place may hold none. */
+    readonly absents: ReadonlyMap<IrLayout, "null" | "undefined">;
+    /** A map group's keys, or a set group's members: all strings, or all numbers. */
+    readonly keys: ReadonlyMap<MapSite | SetSite, "string" | "number">;
+    /** The locals holding a closure every read calls directly. */
+    readonly calledLocals: ReadonlySet<import("./model.js").IrLocal>;
+    /** Why each allocation held dynamically is: the rule and the site that decided it. */
+    readonly dynamic: ReadonlyMap<Allocation, string>;
+    /** Each tuple group's struct, one field per index (`tupleOf`). */
+    readonly tuples: ReadonlyMap<ArraySite, IrLayout>;
+}
+
+/** The `type` of a binary view site that is a DataView, not a typed array. */
+export const DATA_VIEW = "DataView";
+
+/**
+ * A binary view the program creates: a typed array of C++ elements
+ * `type`, or a DataView (`type` `DATA_VIEW`).
+ */
+export interface TypedSite {
+    readonly kind: "typed-site";
+    readonly node: ts.Node;
+    readonly type: string;
+    readonly element: FlowNode;
+}
+
+/** A `Map` the program creates empty (`new Map()`): `element` its values. */
+export interface MapSite {
+    readonly kind: "map-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/**
+ * A `Set` the program creates, empty or of an array (`new Set(values)`):
+ * its members are primitives of the one kind its type names (`Set<string>`).
+ */
+export interface SetSite {
+    readonly kind: "set-site";
+    readonly node: ts.Node;
+}
+
+/**
+ * An empty object literal its type keys by strings (`Record<string, V>`,
+ * an index signature): a dictionary of its own properties, `element` their
+ * values.
+ */
+export interface DictionarySite {
+    readonly kind: "dictionary-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/** A container whose elements the analysis follows: an array, a map's values, a dictionary's. */
+export type ElementSite = ArraySite | MapSite | DictionarySite;
+
+/** An array the program creates: a literal, or an intrinsic's result. */
+export interface ArraySite {
+    readonly kind: "array-site";
+    readonly node: ts.Node;
+    readonly element: FlowNode;
+}
+
+/**
+ * A set of allocations that flow into one place, and the constraints that
+ * fire when it grows: copies into other nodes, and the property, element and
+ * call rules that read what the set holds.
+ */
+export class FlowNode {
+    readonly values = new Set<Allocation>();
+    readonly targets = new Set<FlowNode>();
+    readonly rules: ((value: Allocation) => void)[] = [];
+}
+
+export const isLayout = (value: Allocation): value is IrLayout =>
+    "fields" in value;
+
+export const isFunction = (value: Allocation): value is IrFunction =>
+    "body" in value;
+
+export const isArraySite = (value: Allocation): value is ArraySite =>
+    "kind" in value && value.kind === "array-site";
+
+export const isMapSite = (value: Allocation): value is MapSite =>
+    "kind" in value && value.kind === "map-site";
+
+export const isTypedSite = (value: Allocation): value is TypedSite =>
+    "kind" in value && value.kind === "typed-site";
+
+export const isSetSite = (value: Allocation): value is SetSite =>
+    "kind" in value && value.kind === "set-site";
+
+export const isDictionarySite = (value: Allocation): value is DictionarySite =>
+    "kind" in value && value.kind === "dictionary-site";
+
+export const isElementSite = (value: Allocation): value is ElementSite =>
+    isArraySite(value) || isMapSite(value) || isDictionarySite(value);
+
+/** An allocation and where the program makes it (`IrStorage.report`). */
+export function describeAllocation(value: Allocation): string {
+    return isLayout(value)
+        ? `${value.class ? `class ${value.class.name}` : "object literal"} at ${site(value.site)}`
+        : isFunction(value)
+          ? `closure ${value.name || "(anonymous)"} at ${site(value.declaration)}`
+          : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
+}
+
+/**
+ * The engine object a property rule's helper reads off an engine object
+ * (`engine._device`), through a local bound once to such a read.
+ */
+export function helperReadHandle(
+    value: IrExpression,
+): EngineObjectKind | undefined {
+    const read = unview(value);
+    if (read.kind === "local") {
+        const initializer = read.local.reassigned
+            ? undefined
+            : localInitializer(read.local);
+        return initializer && helperReadHandle(initializer);
+    }
+    const owner =
+        read.kind === "property"
+            ? engineHandleKind(read.object.type)
+            : undefined;
+    return owner && read.kind === "property"
+        ? helperHandleRead(owner, read.name, "", "")?.handle
+        : undefined;
+}
+
+/**
+ * The closure a call's callee is where it is called directly: a local of
+ * the calling function nothing reassigns, declared holding the closure.
+ */
+export function localClosure(
+    callee: IrExpression,
+    caller: IrFunction,
+): IrFunction | undefined {
+    const read = unview(callee);
+    if (
+        read.kind !== "local" ||
+        read.local.function !== caller ||
+        read.local.reassigned
+    )
+        return undefined;
+    const initializer = localInitializer(read.local);
+    const created = initializer && unview(initializer);
+    return created?.kind === "closure" ? created.function : undefined;
+}
+
+/** The program function a value is: a closure, or a binding nothing reassigns holding one. */
+export function calledFunction(value: IrExpression): IrFunction | undefined {
+    const read = unview(value);
+    if (read.kind === "closure") return read.function;
+    if (read.kind === "local" && !read.local.reassigned) {
+        const initializer = localInitializer(read.local);
+        return initializer && calledFunction(initializer);
+    }
+    return undefined;
+}
+
+/** A call's `Map.prototype` method name and receiver, where it may be one. */
+export function mapMethodCall(
+    call: IrExpression & { kind: "call" },
+): { readonly name: string; readonly receiver: IrExpression } | undefined {
+    const callee = call.callee;
+    if (callee.kind === "intrinsic" && callee.receiver)
+        return callee.name.startsWith("Map.prototype.")
+            ? {
+                  name: callee.name.slice("Map.prototype.".length),
+                  receiver: callee.receiver,
+              }
+            : undefined;
+    return callee.kind === "method"
+        ? { name: callee.name, receiver: callee.receiver }
+        : undefined;
+}
+
+/**
+ * A `for...of` iterable that is a map's `keys()` or `values()` (`for (const
+ * v of map.values())`): the map, and which of its entries' parts each step
+ * gives.
+ */
+export function mapIteration(
+    iterable: IrExpression,
+):
+    | { readonly receiver: IrExpression; readonly part: "keys" | "values" }
+    | undefined {
+    const call = unview(iterable);
+    if (
+        call.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !call.callee.receiver ||
+        call.arguments.length > 0
+    )
+        return undefined;
+    const part =
+        call.callee.name === "Map.prototype.keys"
+            ? "keys"
+            : call.callee.name === "Map.prototype.values"
+              ? "values"
+              : undefined;
+    return part && { receiver: call.callee.receiver, part };
+}
+
+/** Whether native code spells a `Map.prototype` method of this name over a native map. */
+export function nativeMapMethod(name: string): boolean {
+    return NATIVE_MAP_INTRINSICS.has(`Map.prototype.${name}`);
+}
+
+/**
+ * The function a native array operation calls directly with each element
+ * (its index second): a closure the call creates, of at most two plain
+ * parameters, passed to an array method, or to `Array.from({ length }, f)`.
+ */
+export function directCallback(
+    call: IrExpression & { kind: "call" },
+): IrFunction | undefined {
+    const callee = call.callee;
+    if (callee.kind !== "intrinsic") return undefined;
+    const lengthOnly = (value: IrExpression | undefined): boolean => {
+        const read = value && unview(value);
+        return (
+            read?.kind === "object" &&
+            read.layout.fields.length === 1 &&
+            read.layout.fields[0]!.name === "length"
+        );
+    };
+    const index =
+        callee.name === "Array.from" &&
+        call.arguments.length === 2 &&
+        lengthOnly(call.arguments[0]?.value)
+            ? 1
+            : callee.receiver
+              ? nativeArrayCallbackIndex(callee.name)
+              : undefined;
+    const argument = index === undefined ? undefined : call.arguments[index];
+    const read =
+        argument && !argument.spread ? unview(argument.value) : undefined;
+    // A closure the call creates; or a module's function, read through its
+    // binding nothing reassigns, capturing module bindings alone.
+    const fn =
+        read?.kind === "closure"
+            ? read.function
+            : read?.kind === "local" &&
+                ts.isSourceFile(read.local.function.declaration)
+              ? calledFunction(read)
+              : undefined;
+    if (
+        !fn ||
+        (read?.kind === "local" &&
+            !fn.captures.every(
+                (local) => local.function === read.local.function,
+            ))
+    )
+        return undefined;
+    return !fn.async &&
+        !fn.generator &&
+        fn.parameters.length <= 2 &&
+        fn.parameters.every(
+            (parameter) => !parameter.rest && !parameter.initializer,
+        )
+        ? fn
+        : undefined;
+}
+
+/**
+ * The value type of the string index signature (`Record<string, V>`) an
+ * object literal's contextual type gives it, if one.
+ */
+export function dictionaryValueType(
+    checker: ts.TypeChecker,
+    node: ts.Node,
+): ts.Type | undefined {
+    if (!ts.isObjectLiteralExpression(node)) return undefined;
+    const type = checker.getContextualType(node);
+    return type
+        ? checker.getIndexInfoOfType(
+              checker.getNonNullableType(type),
+              ts.IndexKind.String,
+          )?.type
+        : undefined;
+}
+
+/** Whether a representation holds its value unboxed. */
+export function unboxed(representation: IrRepresentation): boolean {
+    return ["number", "string", "boolean", "bigint"].includes(
+        representation.kind,
+    );
+}
+
+/** The array index a key's type names (`spec[2]`, `t[I]` with `const I = 1`), if one. */
+export function constantIndex(key: IrExpression): number | undefined {
+    const read = unview(key);
+    const value =
+        read.kind === "constant" && typeof read.value === "number"
+            ? read.value
+            : key.type.isNumberLiteral()
+              ? key.type.value
+              : undefined;
+    return value !== undefined && Number.isInteger(value) && value >= 0
+        ? value
+        : undefined;
+}
+
+/** Whether an assignment stores its value as it is: plain, or logical (`??=`, `||=`, `&&=`). */
+export function storesValue(assign: {
+    readonly operator?: IrBinaryOperator | IrLogicalOperator;
+}): boolean {
+    return (
+        assign.operator === undefined ||
+        assign.operator === "&&" ||
+        assign.operator === "||" ||
+        assign.operator === "??"
+    );
+}
+
+/**
+ * How a value of `type` is held: a primitive kind, an object, an array of
+ * a held element, a function, or `dynamic` where the type mixes kinds a
+ * native value cannot hold together (`string | number`, `unknown`,
+ * `any`, a nullable primitive), or holds only `null` or `undefined`.
+ */
+export function representationOf(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    bakedVideos = false,
+): IrRepresentation {
+    // A generic type (`HTMLElementTagNameMap[K]`) is held as its constraint
+    // is where that is an engine object, an element of whichever tag.
+    if (
+        type.flags &
+        (ts.TypeFlags.TypeParameter | ts.TypeFlags.IndexedAccess)
+    ) {
+        const constraint = checker.getBaseConstraintOfType(type);
+        const held =
+            constraint && constraint !== type
+                ? representationOf(checker, constraint, bakedVideos)
+                : undefined;
+        if (held?.kind === "handle") return held;
+    }
+    const absent = absentOf(type);
+    const present = presentMembers(type);
+    if (present.length === 0) return { kind: "dynamic" };
+    // A resource value is its native value, whatever its members.
+    const resources = new Set(
+        present.map((member) => pinnedResourceValueKind(member)),
+    );
+    const resource = [...resources][0];
+    if (resources.size === 1 && resource !== undefined)
+        return { kind: "resource", resource, absent };
+    // An engine object is its native handle, whatever its members.
+    const handles = new Set(
+        present.map((member) => nativeHandleKind(member, bakedVideos)),
+    );
+    const handle = [...handles][0];
+    if (handles.size === 1 && handle !== undefined)
+        return { kind: "handle", handle, absent };
+    const kinds = new Set(present.map((member) => heldKind(checker, member)));
+    if (kinds.size !== 1) return { kind: "dynamic" };
+    const kind = [...kinds][0]!;
+    switch (kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+            // An absent one of one kind (null, or undefined) is optional.
+            return absent === "none"
+                ? { kind }
+                : absent === "both"
+                  ? { kind: "dynamic" }
+                  : { kind: "optional", value: { kind }, absent };
+        case "array": {
+            const elements = present.map(
+                (member) =>
+                    arrayElementType(checker, member) ?? checker.getAnyType(),
+            );
+            const element =
+                elements.length === 1
+                    ? representationOf(checker, elements[0]!, bakedVideos)
+                    : { kind: "dynamic" as const };
+            return { kind: "array", element, absent };
+        }
+        case "function": {
+            const signatures = callSignatures(checker, type, "present");
+            if (signatures.length !== 1) return { kind: "dynamic" };
+            const signature = signatures[0]!;
+            return {
+                kind: "function",
+                parameters: signature
+                    .getParameters()
+                    .map((parameter) =>
+                        representationOf(
+                            checker,
+                            checker.getTypeOfSymbol(parameter),
+                            bakedVideos,
+                        ),
+                    ),
+                result: representationOf(
+                    checker,
+                    signature.getReturnType(),
+                    bakedVideos,
+                ),
+                absent,
+            };
+        }
+        case "object":
+            return { kind: "object", absent };
+        case "dynamic":
+            return { kind: "dynamic" };
+    }
+}
+
+/**
+ * The native handle a value of a type is: an engine object's, a DOM
+ * platform object's (`DOM_PLATFORM_HANDLES`), a Web Audio object's
+ * (`domAudioHandleKind`; media elements and streams not yet), or a DOM node's retained UI
+ * element (`isUiElementHandleType`). An element's class list, style
+ * declaration and dataset are its element's handle too: their operations
+ * take the element.
+ */
+function nativeHandleKind(
+    type: ts.Type,
+    bakedVideos: boolean,
+): HandleKind | undefined {
+    const engine = engineHandleKind(type);
+    if (engine || !type.symbol) return engine;
+    // A program declaring a bounded video producer holds the videos
+    // generation bakes (`programBakesVideos`).
+    if (
+        bakedVideos &&
+        libraryName(type.symbol) === "HTMLVideoElement" &&
+        declaredInDomLibrary(type.symbol)
+    )
+        return "video";
+    // A WebGPU object the engine's device made (`platformHandleKind`).
+    const gpu = platformHandleKind(type);
+    if (
+        gpu === "gpu-device" ||
+        gpu === "gpu-texture" ||
+        gpu === "gpu-texture-view" ||
+        gpu === "gpu-sampler"
+    )
+        return gpu;
+    const platform = DOM_PLATFORM_HANDLES.get(libraryName(type.symbol) ?? "");
+    if (platform) return platform;
+    // A Web Audio context, node, parameter or buffer.
+    const audio = domAudioHandleKind(type);
+    if (
+        audio === "audio-context" ||
+        audio === "audio-node" ||
+        audio === "audio-param" ||
+        audio === "audio-buffer"
+    )
+        return audio;
+    return isUiElementHandleType(type.symbol) ||
+        (declaredInDomLibrary(type.symbol) &&
+            ["DOMTokenList", "CSSStyleDeclaration", "DOMStringMap"].includes(
+                libraryName(type.symbol) ?? "",
+            ))
+        ? "ui-element"
+        : undefined;
+}
+
+/**
+ * The one engine object kind a type's present members name, a native
+ * handle's (`nativeHandleKind`, a DOM element's included) or a resource
+ * value's (`SpriteRenderer | null`, `HTMLElement | null`), if one.
+ */
+export function presentEngineHandleKind(
+    type: ts.Type,
+): EngineObjectKind | undefined {
+    const kinds = new Set(
+        presentMembers(type).map(
+            (member) =>
+                nativeHandleKind(member, false) ??
+                pinnedResourceValueKind(member),
+        ),
+    );
+    const [kind] = kinds;
+    return kinds.size === 1 ? kind : undefined;
+}
+
+/**
+ * The engine object a type is: a pinned handle type, a pinned interface
+ * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
+ * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
+ */
+export function engineHandleKind(type: ts.Type): HandleKind | undefined {
+    // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
+    // them (`SCENE_NODE_HANDLES`); a union with another member is none.
+    if (type.isUnion()) {
+        const kinds = new Set(type.types.map(engineHandleKind));
+        const [only] = kinds;
+        return kinds.size === 1
+            ? only
+            : [...kinds].every(
+                    (kind) =>
+                        kind === "scene-node" ||
+                        (kind !== undefined &&
+                            SCENE_NODE_HANDLES.includes(kind)),
+                )
+              ? "scene-node"
+              : undefined;
+    }
+    if (type.isIntersection()) {
+        const kinds = new Set(
+            type.types.flatMap((each) => engineHandleKind(each) ?? []),
+        );
+        return kinds.size === 1 ? [...kinds][0] : undefined;
+    }
+    const own = pinnedHandleKind(type);
+    if (own || !declaredIn(type.symbol, "babylon")) return own;
+    // The handle kinds of the pinned types it extends, each the nearest.
+    const kinds = new Set<HandleKind>();
+    inheritsFrom(
+        type,
+        (candidate) => {
+            const kind = pinnedHandleKind(candidate);
+            if (kind) kinds.add(kind);
+            return false;
+        },
+        { through: (candidate) => !pinnedHandleKind(candidate) },
+    );
+    return kinds.size === 1 ? [...kinds][0] : undefined;
+}
+
+/** How one present member of a type is held (`representationOf`). */
+function heldKind(
+    checker: ts.TypeChecker,
+    member: ts.Type,
+):
+    | "number"
+    | "string"
+    | "boolean"
+    | "bigint"
+    | "array"
+    | "function"
+    | "object"
+    | "dynamic" {
+    const kind = valueKindOf(member);
+    switch (kind) {
+        case "number":
+        case "string":
+        case "boolean":
+        case "bigint":
+            return kind;
+        case "object":
+            if (checker.isArrayType(member) || checker.isTupleType(member))
+                return "array";
+            return callSignatures(checker, member, "exact").length > 0 &&
+                member.getProperties().length === 0
+                ? "function"
+                : "object";
+        default:
+            return "dynamic";
+    }
+}
+
+/** Each program function's place in its program's list, by the list (`functionIndex`). */
+const functionIndexes = new WeakMap<
+    readonly IrFunction[],
+    ReadonlyMap<IrFunction, number>
+>();
+
+/** A program function's place in the program's list; -1 for another function. */
+export function functionIndex(program: IrProgram, fn: IrFunction): number {
+    let index = functionIndexes.get(program.functions);
+    if (!index) {
+        index = new Map(program.functions.map((each, at) => [each, at]));
+        functionIndexes.set(program.functions, index);
+    }
+    return index.get(fn) ?? -1;
+}
+
+/** Whether a type may be null, undefined, both or neither. */
+export function absentOf(type: ts.Type): Absent {
+    const { null: hasNull, undefined: hasUndefined } = nullability(type);
+    return hasNull && hasUndefined
+        ? "both"
+        : hasNull
+          ? "null"
+          : hasUndefined
+            ? "undefined"
+            : "none";
+}
+
+/** Whether the class of a layout's objects (or a base) declares an accessor `name`. */
+export function classAccessor(layout: IrLayout, name: string): boolean {
+    for (let cls = layout.class; cls; cls = cls.base)
+        if (cls.accessors.has(name)) return true;
+    return false;
+}

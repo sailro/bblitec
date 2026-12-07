@@ -31,54 +31,6 @@ import {
 import { stringLiteral } from "../../cpp-literals.js";
 
 /**
- * The `SolidTexture` to `TextureData` normalization, emitted once per
- * translation unit that binds one.
- *
- * Three slots take a solid texture -- the Standard diffuse slot, a node
- * material's texture binding and the PBR occlusion slot -- and each sits
- * behind its own feature, in a translation unit the others need not be
- * built with. A node material reaches a solid texture through the block
- * loader rather than through `createSolidTexture2D`, so `texture:file` is
- * NOT in the build for every consumer and a shared definition there fails
- * to link; six node scenes measured that.
- *
- * So the sharing is at generation instead: one string, `static` in each
- * emitting unit. That is what the three hand-written copies could not give
- * -- they had already diverged, the occlusion slot setting no sampler at
- * all -- while leaving each unit self-contained.
- */
-const solidTextureDataFunction = `
-// createSolidTexture2D is the pin's one-texel Texture2D: four rounded
-// channels as already-decoded bytes over a 1x1 image, sampled through
-// getBilinearSampler -- linear min/mag, no mipmap filter, and WebGPU's
-// clamp-to-edge address defaults. That the pinned factory calls
-// getBilinearSampler is asserted at generation rather than remembered here.
-[[maybe_unused]] static TextureData solid_texture_data(const SolidTexture& texture) {
-    TextureData data;
-    data.bytes.assign(texture.texel.begin(), texture.texel.end());
-    data.rgba_width = 1;
-    data.rgba_height = 1;
-    data.sampler.min_filter = TextureFilter::linear;
-    data.sampler.mag_filter = TextureFilter::linear;
-    data.sampler.mipmap_mode = TextureMipmapMode::nearest;
-    data.sampler.address_u = TextureAddressMode::clamp;
-    data.sampler.address_v = TextureAddressMode::clamp;
-    data.sampler.max_lod = 0.0f;
-    return data;
-}
-
-[[maybe_unused]] static FileTexture retained_solid_texture(const SolidTexture& texture) {
-    FileTexture normalized;
-    normalized.data = solid_texture_data(texture);
-    normalized.data.solid_source = texture;
-    normalized.width = 1;
-    normalized.height = 1;
-    normalized.identity = texture.identity;
-    return normalized;
-}
-`;
-
-/**
  * Which per-material writes a scene reached on a Standard material.
  *
  * Most are texture slots, and one slot takes several sources —
@@ -543,7 +495,6 @@ export class FactoryLowerer extends MeshBuilderLowerer {
 #include <utility>
 
 namespace bbl {
-${solidTextureDataFunction}
 ${lowerNodeInputScalarSetter(this.context)}
 NodeMaterialTexture node_material_texture(
     std::string name,
@@ -562,9 +513,7 @@ NodeMaterialTexture node_material_texture(
 NodeMaterialTexture node_material_texture(
     std::string name,
     const SolidTexture& texture) {
-    return node_material_texture(
-        std::move(name),
-        retained_solid_texture(texture));
+    return NodeMaterialTexture{std::move(name), StoredTexture{texture}};
 }
 
 NodeMaterialTexture node_material_texture(
@@ -575,15 +524,28 @@ NodeMaterialTexture node_material_texture(
 
 static FileTexture bound_node_texture(const StoredTexture& texture) {
     return std::visit([](const auto& stored) -> FileTexture {
-        if constexpr (std::is_same_v<std::decay_t<decltype(stored)>, FileTexture>) {
+        using T = std::decay_t<decltype(stored)>;
+        if constexpr (std::is_same_v<T, FileTexture>) {
             return stored;
-        } else {
+        } else if constexpr (std::is_same_v<T, PixelsTexture>) {
             FileTexture normalized;
             normalized.data = pixels_texture_data(stored);
             normalized.width = stored.width;
             normalized.height = stored.height;
             normalized.identity = stored.identity;
             return normalized;
+        } else if constexpr (std::is_same_v<T, SolidTexture>) {
+            return solid_file_texture(stored);
+        } else if constexpr (std::is_same_v<T, RenderTexture>) {
+            FileTexture normalized;
+            normalized.data = render_texture_data(stored);
+            normalized.width = stored.width;
+            normalized.height = stored.height;
+            normalized.identity = stored.identity;
+            return normalized;
+        } else {
+            throw std::runtime_error(
+                "Sprite render textures bind to sprite atlases and renderers, not node material slots.");
         }
     }, texture);
 }
@@ -640,20 +602,18 @@ MaterialHandle create_node_material(
         owner.inputs.set(std::string(binding.name), handle);
         owner.texture_slots.emplace_back(binding.name, std::move(handle));
     }
-    engine.materials.push_back(std::move(material));
-    return MaterialHandle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }
 
 void queue_node_material_group(Scene& scene, MeshHandle mesh) {
     Engine& engine = *scene.engine;
     const MaterialHandle material = ${recordAt("engine.meshes", "mesh")}.material;
-    if (material.value >= engine.materials.size() ||
+    if (!handle_names_record(engine.materials, material) ||
         !${recordAt("engine.materials", "material")}.node_material) return;
     auto& groups = scene.state->node_material_groups;
     const auto found = std::find_if(groups.begin(), groups.end(),
         [material](const auto& group) {
-            return group->initial_material.value == material.value;
+            return group->initial_material == material;
         });
     if (found != groups.end()) {
         (*found)->meshes.push_back(mesh);
@@ -872,12 +832,11 @@ MaterialHandle create_shader_material(
             slot.name, slot.type, slot.offset,
             normalize_shader_uniform_value(slot.name, slot.type, slot.count, values)});
     }
-    engine.materials.push_back(material);
-    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }
 
 MaterialRecord& shader_material(Engine& engine, MaterialHandle handle) {
-    if (handle.value >= engine.materials.size()) {
+    if (!handle_names_record(engine.materials, handle)) {
         throw std::runtime_error("Invalid shader material handle.");
     }
     MaterialRecord& material = ${recordAt("engine.materials", "handle")};
@@ -1004,11 +963,6 @@ void set_shader_texture(
     MaterialHandle material,
     std::uint32_t slot,
     FileTexture texture) {
-    // A stored render texture keeps its target: the slot binds it per draw.
-    if (const auto* target = stored_render_texture(texture)) {
-        set_shader_render_texture(engine, material, slot, *target);
-        return;
-    }
     MaterialRecord& record = shader_material(engine, material);
     const auto [slots, at] = shader_slot_owner(engine, record, ShaderDeclarationList::samplers, slot);
     if (slots.shader_textures.size() <= at) {
@@ -1161,8 +1115,17 @@ void set_shader_pixels_texture(
             using T = std::decay_t<decltype(stored)>;
             if constexpr (std::is_same_v<T, FileTexture>) {
                 set_shader_texture(engine, material, slot, stored);
-            } else {
+            } else if constexpr (std::is_same_v<T, PixelsTexture>) {
                 set_shader_pixels_texture(engine, material, slot, stored);
+            } else if constexpr (std::is_same_v<T, SolidTexture>) {
+                set_shader_texture(engine, material, slot, stored_file_texture(texture));
+            } else if constexpr (std::is_same_v<T, RenderTexture>) {
+                if (!stored.source)
+                    throw std::runtime_error("Stored render textures require a render-target owner.");
+                set_shader_render_texture(engine, material, slot, stored.source->reference);
+            } else {
+                throw std::runtime_error(
+                    "Sprite render textures bind to sprite atlases and renderers, not shader material slots.");
             }
         },
         texture);
@@ -1499,7 +1462,6 @@ ${lowerPixelsTextureWrites(this.context)}
 
 namespace bbl {
 
-${solidTextureDataFunction}
 // src/texture/texture-2d.ts loadTexture2D: the encoded image bytes load at
 // startup (the compiler materialized the asset), and the sampler mirrors the
 // pinned defaults (linear filters, repeat addressing, invertY true, srgb
@@ -1544,10 +1506,6 @@ SolidTexture create_solid_texture(
         static_cast<float>(texture.texel[3]) / 255.0f,
     };
     return texture;
-}
-
-FileTexture solid_texture_file(const SolidTexture& texture) {
-    return retained_solid_texture(texture);
 }
 
 } // namespace bbl
@@ -1787,7 +1745,6 @@ void set_pbr_subsurface(
 void set_pbr_skybox(Engine& engine, MaterialHandle material) {
     ${recordAt("engine.materials", "material")}.skybox_mode = true;
 }
-${solidTextureDataFunction}
 
 // src/material/pbr/set-sheen.ts, set-clearcoat.ts and set-iridescence.ts
 // store the layer's props whole, and each fragment's writer skips a layer
@@ -1902,7 +1859,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
     material.base_color_factor = options.base_color_factor;
     material.has_public_base_color_texture = options.has_base_color_texture;
     if (options.has_base_color_texture) {
-        material.source_albedo_texture = retained_solid_texture(options.base_color);
+        material.source_albedo_texture = options.base_color;
     }
     material.source_base_color_factor = std::move(options.source_base_color_factor);
     project_material_source_colors(material);
@@ -1935,8 +1892,7 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
         ? MaterialAlphaMode::blend
         : MaterialAlphaMode::opaque;
     material.has_occlusion_texture = true;
-    engine.materials.push_back(material);
-    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }
 
 } // namespace bbl
@@ -2079,8 +2035,11 @@ ${pbrMaterialRecordSeedCpp("material", "    ")}
                 ].join(" and "),
             )}
 #include <bblite/runtime.hpp>
-
-#include <stdexcept>
+${
+    diffuseFile && pixels
+        ? "#include <bblite/features/standard_diffuse_render_texture.hpp>\n"
+        : ""
+}#include <stdexcept>
 
 namespace bbl {
 
@@ -2089,7 +2048,7 @@ namespace {
 MaterialRecord& standard_slot_material(
     Engine& engine,
     MaterialHandle material) {
-    if (material.value >= engine.materials.size()) {
+    if (!handle_names_record(engine.materials, material)) {
         throw std::runtime_error("Invalid material handle.");
     }
     return ${recordAt("engine.materials", "material")};
@@ -2119,7 +2078,7 @@ TextureData& take_standard_diffuse_slot(
 }
 `
         : ""
-}${solid ? solidTextureDataFunction : ""}${
+}${
                 diffuse
                     ? `
 // The plain material.diffuseTexture write, for the one source the reached
@@ -2196,7 +2155,7 @@ void set_standard_diffuse_solid_texture(
     const SolidTexture& texture) {
     take_standard_diffuse_slot(engine, material) =
         solid_texture_data(texture);
-    standard_slot_material(engine, material).source_albedo_texture = retained_solid_texture(texture);
+    standard_slot_material(engine, material).source_albedo_texture = texture;
 }
 `
                     : ""
@@ -2215,6 +2174,49 @@ void set_standard_diffuse_file_texture(
     const FileTexture& texture) {
     take_standard_diffuse_slot(engine, material) = texture.data;
     standard_slot_material(engine, material).source_albedo_texture = texture;
+}
+`
+                    : ""
+            }${
+                diffuseFile && pixels
+                    ? `
+// Runtime dispatch for a stored texture whose concrete variant is unknown at
+// lowering time. Emitted here rather than in runtime.hpp so the shared PCH
+// stays free of per-scene feature macro headers.
+void set_standard_diffuse_texture(
+    Engine& engine,
+    MaterialHandle material,
+    const StoredTexture& texture) {
+    std::visit(
+        [&](const auto& source) {
+            using T = std::decay_t<decltype(source)>;
+            if constexpr (std::is_same_v<T, FileTexture>) {
+                set_standard_diffuse_file_texture(engine, material, source);
+            } else if constexpr (std::is_same_v<T, PixelsTexture>) {
+                set_standard_diffuse_pixels_texture(engine, material, source);
+            } else if constexpr (std::is_same_v<T, SolidTexture>) {
+                set_standard_diffuse_file_texture(
+                    engine, material, solid_file_texture(source));
+            } else if constexpr (std::is_same_v<T, RenderTexture>) {
+#if BBLITE_STANDARD_DIFFUSE_RENDER_TEXTURE
+                if (!source.source) {
+                    throw std::runtime_error(
+                        "Stored render textures require a render-target owner.");
+                }
+                set_standard_diffuse_render_texture(
+                    engine, material, source.source->reference);
+#else
+                static_cast<void>(source);
+                throw std::runtime_error(
+                    "Standard diffuse render textures were not enabled for this build.");
+#endif
+            } else {
+                static_cast<void>(source);
+                throw std::runtime_error(
+                    "Sprite render textures bind to sprite atlases and renderers, not standard material diffuse slots.");
+            }
+        },
+        texture);
 }
 `
                     : ""
@@ -2439,8 +2441,7 @@ MaterialHandle create_standard_material(Engine& engine) {
     // keeps a scene-created Standard material from discarding the texels
     // a loaded one is supposed to.
     material.alpha_cutoff = ${scalar("alphaCutOff")};
-    engine.materials.push_back(material);
-    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }
 
 } // namespace bbl
@@ -2641,7 +2642,7 @@ MaterialHandle create_no_color_material_view(
     bool standard,
     bool shader = false,
     bool no_color = true) {
-    if (source.value >= engine.materials.size()) {
+    if (!handle_names_record(engine.materials, source)) {
         throw std::runtime_error("Invalid source material handle.");
     }
     const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
@@ -2659,14 +2660,10 @@ ${
     shaderMaterials
         ? `    // A shader view reads its slots through its source's.
     view.shader_view_slots.reset();
-    engine.materials.push_back(std::move(view));
-    const MaterialHandle created{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    const MaterialHandle created = store_material_record(engine, std::move(view));
     if (shader) bind_shader_view_slots(engine, created);
     return created;`
-        : `    engine.materials.push_back(std::move(view));
-    return MaterialHandle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};`
+        : `    return store_material_record(engine, std::move(view));`
 }
 }
 
@@ -2697,7 +2694,7 @@ ${
 MaterialHandle create_node_no_color_material_view(
     Engine& engine,
     MaterialHandle source) {
-    if (source.value >= engine.materials.size()) {
+    if (!handle_names_record(engine.materials, source)) {
         throw std::runtime_error("Invalid source material handle.");
     }
     const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
@@ -2711,9 +2708,7 @@ MaterialHandle create_node_no_color_material_view(
         source_record.source_material.value == invalid_handle
             ? source
             : source_record.source_material;
-    engine.materials.push_back(std::move(view));
-    return MaterialHandle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(view));
 }
 `
 }
@@ -2745,7 +2740,7 @@ MaterialHandle create_esm_shadow_material_view(
     MaterialHandle source,
     ShadowGeneratorHandle generator,
     EsmShadowFamily family) {
-    if (source.value >= engine.materials.size()) {
+    if (!handle_names_record(engine.materials, source)) {
         throw std::runtime_error("Invalid source material handle.");
     }
     const MaterialRecord& source_record = ${recordAt("engine.materials", "source")};
@@ -2760,9 +2755,7 @@ MaterialHandle create_esm_shadow_material_view(
             ? source
             : source_record.source_material;
     view.esm_shadow_generator = generator;
-    engine.materials.push_back(std::move(view));
-    return MaterialHandle{
-        static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(view));
 }
 
 } // namespace

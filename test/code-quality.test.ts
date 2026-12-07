@@ -138,19 +138,43 @@ test("JSON fixture readers reject invalid shapes instead of coercing or dropping
     assert.throws(() => jsonString(1), /JSON string/);
 });
 
-test("native quality commands keep their flag grammars separate", () => {
+test("native quality commands keep their flag grammars separate and support --help/-h", () => {
     const command = fileURLToPath(
         new URL("../src/code-quality.js", import.meta.url),
     );
-    for (const mode of ["format", "lint"]) {
-        const result = spawnSync(process.execPath, [command, mode, "--help"], {
+    for (const args of [[], ["help"], ["--help"], ["-h"]]) {
+        const result = spawnSync(process.execPath, [command, ...args], {
             encoding: "utf8",
             windowsHide: true,
         });
         assert.ifError(result.error);
         assert.equal(result.status, 0, result.stderr);
-        assert.match(result.stdout, new RegExp(`^code-quality ${mode} `));
+        assert.match(result.stdout, /code-quality format /);
+        assert.match(result.stdout, /code-quality lint /);
     }
+    for (const mode of ["format", "lint"]) {
+        for (const args of [
+            [mode, "--help"],
+            [mode, "-h"],
+            ["help", mode],
+        ]) {
+            const result = spawnSync(process.execPath, [command, ...args], {
+                encoding: "utf8",
+                windowsHide: true,
+            });
+            assert.ifError(result.error);
+            assert.equal(result.status, 0, result.stderr);
+            assert.match(result.stdout, new RegExp(`^code-quality ${mode} `));
+        }
+    }
+    const unknown = spawnSync(process.execPath, [command, "bogus"], {
+        encoding: "utf8",
+        windowsHide: true,
+    });
+    assert.ifError(unknown.error);
+    assert.equal(unknown.status, 1);
+    assert.match(unknown.stderr, /code-quality format /);
+    assert.match(unknown.stderr, /code-quality lint /);
     for (const args of [
         ["format", "--generated"],
         ["lint", "--write"],

@@ -113,6 +113,26 @@ import {
     pinnedDefaultValue,
     type PinnedDefaultValue,
 } from "./pinned-option-defaults.js";
+import {
+    classifyEqualityOperator,
+    findDisallowedFinallyExit,
+    matchTypeofComparison,
+} from "./pinned-constant-eval.js";
+import {
+    jsArrayFromIterable,
+    jsArrayJoin,
+    jsBufferViewIndex,
+    jsConcat,
+    jsMakeGcShared,
+    jsNumberAt,
+    jsNumberPart,
+    jsNumberToString,
+    jsRegExp,
+    jsSameValue,
+    jsStringLength,
+    jsStringPositionSearch,
+    jsTypedArraySet,
+} from "../compiler/js-cpp-spelling.js";
 import { cppCondition, numberToStringCpp } from "../cpp-expressions.js";
 import {
     type CheckedPinnedProgram,
@@ -2669,7 +2689,7 @@ export class PinnedRecordModel {
         }
         const creations = graph.records.map(
             (record, id) =>
-                `    auto record_${id} = bbl::js::make_gc_shared<bbl::${this.record(record.name).spec.cpp}>();`,
+                `    auto record_${id} = ${jsMakeGcShared(`bbl::${this.record(record.name).spec.cpp}`)};`,
         );
         return `[&] {\n${[...creations, ...lines, ...fills].join("\n")}\n    return ${root};\n}()`;
     }
@@ -3874,7 +3894,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 "Pinned constructor outside a class.",
             );
         const lines = [
-            `    auto self = bbl::js::make_gc_shared<bbl::${spec.cpp}>();`,
+            `    auto self = ${jsMakeGcShared(`bbl::${spec.cpp}`)};`,
             ...prolog,
         ];
         // What construction does before the constructor's own statements:
@@ -4401,7 +4421,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             }
             this.environments.push(this.environmentStruct(environment));
             lines.push(
-                `${indent}auto ${variable} = bbl::js::make_gc_shared<${struct}>();`,
+                `${indent}auto ${variable} = ${jsMakeGcShared(struct)};`,
             );
             if (frame.received)
                 lines.push(
@@ -4770,7 +4790,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         frame.scopes.push(scope);
         return {
             prolog: [
-                `${indent}auto ${scope.variable} = bbl::js::make_gc_shared<${scope.struct}>();`,
+                `${indent}auto ${scope.variable} = ${jsMakeGcShared(scope.struct)};`,
                 ...(visible
                     ? [
                           `${indent}${scope.variable}->enclosing = ${visible.variable};`,
@@ -4883,7 +4903,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             };
             this.environments.push(this.environmentStruct(thisEnvironment));
             prelude.push(
-                `auto ${variable} = bbl::js::make_gc_shared<${thisEnvironment.struct}>();`,
+                `auto ${variable} = ${jsMakeGcShared(thisEnvironment.struct)};`,
                 `${variable}->self = ${literal.owner};`,
                 ...(visible
                     ? [`${variable}->enclosing = ${visibleVariable};`]
@@ -7296,7 +7316,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
             parts.push(
                 shape.kind === "number"
-                    ? `bbl::js::NumberPart(${value})`
+                    ? jsNumberPart(value)
                     : shape.kind === "string"
                       ? value
                       : textual
@@ -7305,7 +7325,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             );
             if (span.literal.text) parts.push(stringLiteral(span.literal.text));
         }
-        return `bbl::js::concat(${parts.map((part) => (part.startsWith('"') ? `std::string_view(${part})` : part)).join(", ")})`;
+        return jsConcat(
+            parts.map((part) =>
+                part.startsWith('"') ? `std::string_view(${part})` : part,
+            ),
+        );
     }
 
     // ── Truthiness and comparisons ──────────────────────────────────────
@@ -7375,12 +7399,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     : this.coerce(left, leftShape, result, node.left);
             return `[&]() -> ${type} { ${this.readInPlace(node.left) ? "const auto&" : "auto"} ${left} = ${this.value(node.left)}; if (${keep}) return ${kept}; return ${this.convert(node.right, result)}; }()`;
         }
-        if (
-            kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-            kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-            kind === ts.SyntaxKind.EqualsEqualsToken ||
-            kind === ts.SyntaxKind.ExclamationEqualsToken
-        )
+        if (classifyEqualityOperator(kind) !== undefined)
             return this.equality(node);
         if (kind === ts.SyntaxKind.QuestionQuestionEqualsToken)
             return this.nullishAssign(node);
@@ -7408,28 +7427,22 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             const part = (operand: ts.Expression): string => {
                 const value = this.value(operand);
                 if (stripOptional(this.shapeAt(operand)).kind === "number")
-                    return `bbl::js::NumberPart(${value})`;
+                    return jsNumberPart(value);
                 return ts.isStringLiteral(unwrapTypePreserving(operand))
                     ? `std::string_view(${value})`
                     : value;
             };
-            return `bbl::js::concat(${part(node.left)}, ${part(node.right)})`;
+            return jsConcat([part(node.left), part(node.right)]);
         }
         return undefined;
     }
 
     private equality(node: ts.BinaryExpression): string | undefined {
-        const negated =
-            node.operatorToken.kind ===
-                ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-            node.operatorToken.kind === ts.SyntaxKind.ExclamationEqualsToken;
+        const equality = classifyEqualityOperator(node.operatorToken.kind);
+        const negated = equality !== undefined && !equality.equal;
         const left = unwrapTypePreserving(node.left);
         const right = unwrapTypePreserving(node.right);
-        const typeofTest = ts.isTypeOfExpression(left)
-            ? { operand: left.expression, expected: right }
-            : ts.isTypeOfExpression(right)
-              ? { operand: right.expression, expected: left }
-              : undefined;
+        const typeofTest = matchTypeofComparison(node, unwrapTypePreserving);
         if (typeofTest) {
             if (!ts.isStringLiteral(typeofTest.expected))
                 return this.refuse(
@@ -7946,7 +7959,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 if (name === "length")
                     return (
                         this.stringView(owner, "length") ??
-                        `bbl::js::string_length(${value()})`
+                        jsStringLength(value())
                     );
                 break;
             case "buffer":
@@ -8116,8 +8129,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         switch (shape.kind) {
             case "array": {
                 const element = shape.element;
-                if (element.kind === "number")
-                    return `bbl::js::number_at(${owner}, ${index})`;
+                if (element.kind === "number") return jsNumberAt(owner, index);
                 // A value element the pin may find absent reads `undefined`
                 // past the end.
                 const at = this.shapeAt(node);
@@ -8176,7 +8188,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 // A union of number sequences (`Uint32Array | number[]`):
                 // the element of whichever it holds.
                 if (shape.members.every(isNumberSequence))
-                    return `std::visit([&](const auto& values) { return bbl::js::number_at(values, ${index}); }, ${owner})`;
+                    return `std::visit([&](const auto& values) { return ${jsNumberAt("values", index)}; }, ${owner})`;
                 return this.refuse(
                     node,
                     "Pinned element read of a union holding a non-sequence.",
@@ -9177,7 +9189,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                                 : this.value(source);
                             return `bbl::pinned::typed_set(${receiver()}, ${values}, ${offset})`;
                         }
-                        return `bbl::js::typed_array_set(${receiver()}, ${this.value(source)}, ${offset})`;
+                        return jsTypedArraySet(
+                            receiver(),
+                            this.value(source),
+                            offset,
+                        );
                     }
                     case "slice":
                         return `bbl::js::typed_array_slice(${receiver()}, ${node.arguments[0] ? this.value(node.arguments[0]) : "0.0"}, ${node.arguments[1] ? this.value(node.arguments[1]) : "std::numeric_limits<double>::infinity()"})`;
@@ -9209,7 +9225,9 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 if (!read || node.arguments.length < 1) break;
                 const [, kind, bits] = read;
                 const method = `get_${kind!.toLowerCase()}${bits!}`;
-                const offset = `bbl::js::buffer_view_index(${this.convert(node.arguments[0]!, { kind: "number" })})`;
+                const offset = jsBufferViewIndex(
+                    this.convert(node.arguments[0]!, { kind: "number" }),
+                );
                 const little =
                     bits === "8"
                         ? ""
@@ -9422,8 +9440,12 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 );
                 const values =
                     owner.kind === "map"
-                        ? `bbl::js::array_from_iterable<${this.cpp(items)}>(${collection}, [](const auto& entry) { return entry.${view === "keys" ? "first" : "second"}; })`
-                        : `bbl::js::array_from_iterable<${this.cpp(items)}>(${collection})`;
+                        ? jsArrayFromIterable(
+                              this.cpp(items),
+                              collection,
+                              `[](const auto& entry) { return entry.${view === "keys" ? "first" : "second"}; }`,
+                          )
+                        : jsArrayFromIterable(this.cpp(items), collection);
                 return finish(
                     mapper
                         ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
@@ -9457,7 +9479,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 ? `bbl::pinned::array_from_typed<${this.cpp(items)}>(${this.presentValue(unwrapped)})`
                 : shape.kind === "arraylike"
                   ? `bbl::pinned::array_from_arraylike(${this.presentValue(unwrapped)})`
-                  : `bbl::js::array_from_iterable<${this.cpp(items)}>(${this.presentValue(unwrapped)})`;
+                  : jsArrayFromIterable(
+                        this.cpp(items),
+                        this.presentValue(unwrapped),
+                    );
         return finish(
             mapper
                 ? `bbl::pinned::array_map<${this.cpp(element)}>(${values}, ${this.callbackArgument(mapper, [items, number], element)})`
@@ -9611,7 +9636,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     const left = this.shapeAt(first);
                     const right = this.shapeAt(second);
                     if (left.kind === "number" && right.kind === "number")
-                        return `bbl::js::same_value(${this.value(first)}, ${this.value(second)})`;
+                        return jsSameValue(
+                            this.value(first),
+                            this.value(second),
+                        );
                     if (!this.same(left, right))
                         return this.refuse(
                             node,
@@ -10131,13 +10159,20 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         separator: string,
         site: ts.Node,
     ): string {
-        if (element.kind === "string")
-            return `bbl::js::array_join(${values}, ${separator})`;
+        if (element.kind === "string") return jsArrayJoin(values, separator);
         if (element.kind === "number")
-            return `bbl::js::array_join(${values}, ${separator}, [](double value) { return bbl::js::number_to_string(value); })`;
+            return jsArrayJoin(
+                values,
+                separator,
+                `[](double value) { return ${jsNumberToString("value")}; }`,
+            );
         // An undefined element (an unmatched capture) joins as "".
         if (element.kind === "optional" && element.value.kind === "string")
-            return `bbl::js::array_join(${values}, ${separator}, [](const auto& value) { return value.has_value() ? std::string(*value) : std::string{}; })`;
+            return jsArrayJoin(
+                values,
+                separator,
+                `[](const auto& value) { return value.has_value() ? std::string(*value) : std::string{}; }`,
+            );
         return this.refuse(site, `Pinned join of ${this.cpp(element)}.`);
     }
 
@@ -10278,7 +10313,14 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                 if (node.arguments.length < 1 || node.arguments.length > 2)
                     this.refuse(node, `Pinned string ${name} arity.`);
                 const helper = STRING_POSITION_SEARCHES.get(name)!.helper;
-                return `bbl::js::${helper}(${receiver()}, ${this.convert(first!, string)}${second ? `, ${this.convert(second, { kind: "number" })}` : ""})`;
+                return jsStringPositionSearch(
+                    helper,
+                    receiver(),
+                    this.convert(first!, string),
+                    second
+                        ? this.convert(second, { kind: "number" })
+                        : undefined,
+                );
             }
             case "padStart":
             case "padEnd":
@@ -10371,7 +10413,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     `Pinned RegExp constructors support the g and i flags, not '${flag}'.`,
                 );
         return this.coerce(
-            `bbl::js::RegExp(${this.convert(pattern, { kind: "string" })}, ${flags.includes("g")}, ${flags.includes("i")})`,
+            jsRegExp(
+                this.convert(pattern, { kind: "string" }),
+                flags.includes("g"),
+                flags.includes("i"),
+            ),
             regExpShape,
             to,
             node,
@@ -10396,7 +10442,11 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     node,
                     `Pinned regular expression flag '${flag}'.`,
                 );
-        return `bbl::js::RegExp(${stringLiteral(source)}, ${flags.includes("g")}, ${flags.includes("i")})`;
+        return jsRegExp(
+            stringLiteral(source),
+            flags.includes("g"),
+            flags.includes("i"),
+        );
     }
 
     /**
@@ -10460,7 +10510,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         if (length) {
             views.length = `${cpp}_length`;
             lines.push(
-                `${indent}const double ${views.length} = bbl::js::string_length(${cpp});`,
+                `${indent}const double ${views.length} = ${jsStringLength(cpp)};`,
             );
         }
         if (units || length) this.stringViews.set(symbol, views);
@@ -10822,7 +10872,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
         // A record that can close a cycle joins cycle collection; any
         // other `make_gc_shared` releases by reference counting alone.
         const created = spec.reference
-            ? `auto ${name} = bbl::js::make_gc_shared<bbl::${spec.cpp}>();`
+            ? `auto ${name} = ${jsMakeGcShared(`bbl::${spec.cpp}`)};`
             : `bbl::${spec.cpp} ${name}{};`;
         return `[&] { ${created} ${writes.filter((write) => write.length > 0).join(" ")} return ${name}; }()`;
     }
@@ -10939,7 +10989,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
             ? this.convert(argument, { kind: "string" })
             : 'std::string("")';
         const name = this.temporary("error");
-        return `[&] { auto ${name} = bbl::js::make_gc_shared<bbl::${this.model.record(record).spec.cpp}>(); ${name}->name = "Error"; ${name}->message = ${message}; return ${name}; }()`;
+        return `[&] { auto ${name} = ${jsMakeGcShared(`bbl::${this.model.record(record).spec.cpp}`)}; ${name}->name = "Error"; ${name}->message = ${message}; return ${name}; }()`;
     }
 
     /** `new Map()`, `new Float32Array(n)` and their kin, typed by `to`. */
@@ -11304,7 +11354,7 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     "A pinned platform class constructs empty, as a native record.",
                 );
             return this.coerce(
-                `bbl::js::make_gc_shared<bbl::${spec.cpp}>()`,
+                jsMakeGcShared(`bbl::${spec.cpp}`),
                 platform,
                 to,
                 node,
@@ -11476,9 +11526,10 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                     return this.refuse(node, "Pinned new DataView.");
                 const offsets = args
                     .slice(1)
-                    .map(
-                        (argument) =>
-                            `bbl::js::buffer_view_index(${this.convert(argument, { kind: "number" })})`,
+                    .map((argument) =>
+                        jsBufferViewIndex(
+                            this.convert(argument, { kind: "number" }),
+                        ),
                     );
                 return `bbl::js::DataView(${[this.convert(args[0]!, { kind: "buffer" }), ...offsets].join(", ")})`;
             }
@@ -12348,16 +12399,17 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
                         );
                     const part = stripOptional(this.shapeAt(expression.right));
                     const value = this.value(expression.right);
-                    return `${place.cpp} = bbl::js::concat(${place.cpp}, ${
+                    return `${place.cpp} = ${jsConcat([
+                        place.cpp,
                         part.kind === "string"
                             ? value
                             : part.kind === "number"
-                              ? `bbl::js::NumberPart(${value})`
+                              ? jsNumberPart(value)
                               : this.refuse(
                                     expression.right,
                                     "Pinned string append of a non-primitive.",
-                                )
-                    })`;
+                                ),
+                    ])}`;
                 }
             }
             // `x += y`, `r <<= 1`, `x %= y`: the shared compound rule.
@@ -12706,27 +12758,13 @@ class RecordBodyLowerer extends PinnedNumericLowerer {
 
     /** A `finally` body runs as a native lambda: no return or loop exit leaves it. */
     private refuseExits(block: ts.Block): void {
-        const visit = (node: ts.Node, loops: number): void => {
-            if (isFunctionLike(node)) return;
-            if (
-                ts.isReturnStatement(node) ||
-                ts.isLabeledStatement(node) ||
-                ((ts.isBreakStatement(node) || ts.isContinueStatement(node)) &&
-                    (node.label !== undefined || loops === 0))
-            )
-                this.refuse(node, "Pinned finally block leaves its statement.");
-            const loop =
-                ts.isForStatement(node) ||
-                ts.isForOfStatement(node) ||
-                ts.isForInStatement(node) ||
-                ts.isWhileStatement(node) ||
-                ts.isDoStatement(node) ||
-                ts.isSwitchStatement(node);
-            ts.forEachChild(node, (child) =>
-                visit(child, loops + Number(loop)),
+        const disallowed = findDisallowedFinallyExit(block);
+        if (disallowed) {
+            this.refuse(
+                disallowed,
+                "Pinned finally block leaves its statement.",
             );
-        };
-        visit(block, 0);
+        }
     }
 
     /**

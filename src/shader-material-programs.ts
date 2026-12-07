@@ -177,6 +177,123 @@ export function shaderUniformSlots(uniforms: string[]): Array<{
     });
 }
 
+export interface ShaderWgslPreludeSpec {
+    uniformBlocks: Array<{
+        structName: string;
+        varName: string;
+        group: number;
+        binding: number;
+        fields: Array<{ name: string; type: string }>;
+    }>;
+    samplers?: {
+        group: number;
+        firstBinding: number;
+        declarations: CompiledShaderSampler[];
+        /**
+         * Native SDL binds an external texture's baked video frame as a plain
+         * `texture_2d<f32>` instead of `texture_external`.
+         */
+        externalAs2d?: boolean;
+    };
+    storageBuffers?: {
+        group: number;
+        firstBinding: number;
+        buffers: CompiledShaderStorageBuffer[];
+    };
+    /** Place storage declarations before texture/sampler pairs. */
+    storageBeforeSamplers?: boolean;
+    defineText?: string;
+    vertexAttributes?: Array<{ name: string; location: number; type: string }>;
+}
+
+function wgslTextureType(
+    decl: CompiledShaderSampler,
+    externalAs2d: boolean,
+): string {
+    if (decl.external && !externalAs2d) {
+        return "texture_external";
+    }
+    const depth = decl.comparison || decl.sampleType === "depth";
+    if (depth) {
+        return decl.viewDimension === "2d-array"
+            ? "texture_depth_2d_array"
+            : "texture_depth_2d";
+    }
+    return decl.viewDimension === "2d-array"
+        ? "texture_2d_array<f32>"
+        : "texture_2d<f32>";
+}
+
+/**
+ * Shared WGSL prelude emitter for both the standalone evidence copy
+ * (`composeStandaloneWgsl`) and the native SDL specialization
+ * (`emitNativeWgslProgram`). Both differ only in binding groups/offsets,
+ * external-texture specialization, and whether storage buffers precede
+ * samplers; struct formatting, texture/sampler types, defines, and
+ * `VertexInput` stay owned in one place.
+ */
+export function emitShaderWgslPrelude(spec: ShaderWgslPreludeSpec): string[] {
+    const sections: string[] = [];
+    for (const block of spec.uniformBlocks) {
+        const fields = block.fields
+            .map(({ name, type }) => `    ${name}: ${type},`)
+            .join("\n");
+        sections.push(
+            `struct ${block.structName} {\n${fields}\n}\n@group(${block.group}) @binding(${block.binding}) var<uniform> ${block.varName}: ${block.structName};`,
+        );
+    }
+    const samplerSection =
+        spec.samplers && spec.samplers.declarations.length > 0
+            ? spec.samplers.declarations
+                  .flatMap((decl, index) => {
+                      const base = spec.samplers!.firstBinding + index * 2;
+                      const textureType = wgslTextureType(
+                          decl,
+                          spec.samplers!.externalAs2d === true,
+                      );
+                      const samplerType = decl.comparison
+                          ? "sampler_comparison"
+                          : "sampler";
+                      return [
+                          `@group(${spec.samplers!.group}) @binding(${base}) var ${decl.name}: ${textureType};`,
+                          `@group(${spec.samplers!.group}) @binding(${base + 1}) var ${shaderSamplerName(decl.name)}: ${samplerType};`,
+                      ];
+                  })
+                  .join("\n")
+            : undefined;
+    const storageSection =
+        spec.storageBuffers && spec.storageBuffers.buffers.length > 0
+            ? spec.storageBuffers.buffers
+                  .map(
+                      ({ name, type }, index) =>
+                          `@group(${spec.storageBuffers!.group}) @binding(${spec.storageBuffers!.firstBinding + index}) var<storage, read> ${name}: ${type};`,
+                  )
+                  .join("\n")
+            : undefined;
+    const resourceSections = spec.storageBeforeSamplers
+        ? [storageSection, samplerSection]
+        : [samplerSection, storageSection];
+    for (const section of resourceSections) {
+        if (section) sections.push(section);
+    }
+    if (spec.defineText && spec.defineText.length > 0) {
+        sections.push(spec.defineText.trimEnd());
+    }
+    if (spec.vertexAttributes) {
+        sections.push(
+            [
+                "struct VertexInput {",
+                ...spec.vertexAttributes.map(
+                    ({ name, location, type }) =>
+                        `    @location(${location}) ${name}: ${type},`,
+                ),
+                "};",
+            ].join("\n"),
+        );
+    }
+    return sections;
+}
+
 export function composeStandaloneWgsl(
     program: ShaderMaterialProgramSource,
     sceneUniformsWgsl: string,
@@ -193,73 +310,57 @@ export function composeStandaloneWgsl(
     const uniforms = program.uniforms.map(uniformField);
     const system = uniforms.filter(({ system: isSystem }) => isSystem);
     const custom = uniforms.filter(({ system: isSystem }) => !isSystem);
-    const systemFields =
-        system.length > 0
-            ? system.map(({ name, type }) => `    ${name}: ${type},`).join("\n")
-            : "    _pad: vec4<f32>,";
-    const customBlock =
-        custom.length > 0
-            ? `
-struct ShaderUniforms {
-${custom.map(({ name, type }) => `    ${name}: ${type},`).join("\n")}
-}
-@group(1) @binding(1) var<uniform> shaderUniforms: ShaderUniforms;
-`
-            : "";
+    const uniformBlocks: ShaderWgslPreludeSpec["uniformBlocks"] = [
+        {
+            structName: "ShaderSystemUniforms",
+            varName: "shaderSystem",
+            group: 1,
+            binding: 0,
+            fields:
+                system.length > 0
+                    ? system
+                    : [{ name: "_pad", type: "vec4<f32>" }],
+        },
+        ...(custom.length > 0
+            ? [
+                  {
+                      structName: "ShaderUniforms",
+                      varName: "shaderUniforms",
+                      group: 1,
+                      binding: 1,
+                      fields: custom,
+                  },
+              ]
+            : []),
+    ];
     // The pin's own prelude places each sampler pair in group 1 after the
     // custom UBO, at consecutive bindings; SDL specialization re-homes them
     // (see `emitNativeWgslProgram`), so only this evidence copy keeps the
     // pin's addresses.
-    let nextBinding = custom.length > 0 ? 2 : 1;
+    const firstSamplerBinding = custom.length > 0 ? 2 : 1;
     const samplerDeclarations = shaderSamplerDeclarations(program);
-    const samplerBlock = samplerDeclarations
-        .map((decl) => {
-            const depth = decl.comparison || decl.sampleType === "depth";
-            const textureType = decl.external
-                ? "texture_external"
-                : depth
-                  ? decl.viewDimension === "2d-array"
-                      ? "texture_depth_2d_array"
-                      : "texture_depth_2d"
-                  : decl.viewDimension === "2d-array"
-                    ? "texture_2d_array<f32>"
-                    : "texture_2d<f32>";
-            const samplerType = decl.comparison
-                ? "sampler_comparison"
-                : "sampler";
-            return (
-                `@group(1) @binding(${nextBinding++}) var ${decl.name}: ${textureType};\n` +
-                `@group(1) @binding(${nextBinding++}) var ${shaderSamplerName(decl.name)}: ${samplerType};\n`
-            );
-        })
-        .join("");
-    const storageBlock = (program.storageBuffers ?? [])
-        .map(
-            ({ name, type }) =>
-                `@group(1) @binding(${nextBinding++}) var<storage, read> ${name}: ${type};\n`,
-        )
-        .join("");
-    const attributes = program.attributes
-        .map((name, location) => {
-            const type = attributeTypes[name];
-            if (!type)
-                throw new Error(
-                    `Unsupported custom shader attribute '${name}'.`,
-                );
-            return `    @location(${location}) ${name}: ${type},`;
-        })
-        .join("\n");
+    const vertexAttributes = program.attributes.map((name, location) => {
+        const type = attributeTypes[name];
+        if (!type)
+            throw new Error(`Unsupported custom shader attribute '${name}'.`);
+        return { name, location, type };
+    });
     const source =
         stage === "vertex" ? program.vertexSource : program.fragmentSource;
-    return `${sceneUniformsWgsl}
-struct ShaderSystemUniforms {
-${systemFields}
-}
-@group(1) @binding(0) var<uniform> shaderSystem: ShaderSystemUniforms;
-${customBlock}
-${samplerBlock}${storageBlock}${defineText}struct VertexInput {
-${attributes}
-};
-${source.trim()}
-`;
+    const prelude = emitShaderWgslPrelude({
+        uniformBlocks,
+        samplers: {
+            group: 1,
+            firstBinding: firstSamplerBinding,
+            declarations: samplerDeclarations,
+        },
+        storageBuffers: {
+            group: 1,
+            firstBinding: firstSamplerBinding + samplerDeclarations.length * 2,
+            buffers: program.storageBuffers ?? [],
+        },
+        defineText,
+        vertexAttributes,
+    });
+    return [sceneUniformsWgsl, ...prelude, source.trim(), ""].join("\n");
 }

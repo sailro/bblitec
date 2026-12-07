@@ -9,6 +9,34 @@ endif()
 
 get_filename_component(BBLITE_GENERATED_DIR "${BBLITE_GENERATED_DIR}" ABSOLUTE)
 set(BBLITE_NATIVE_ROOT "${CMAKE_CURRENT_LIST_DIR}")
+# Native GPU render backend selection. BOTH compiles the dual-backend
+# development binary (the differential gate); SDL_GPU and DAWN produce
+# single-backend release shapes whose runtime payloads follow the
+# compiled set (target-selected offline SDL shader versus WGSL text, Dawn DLLs).
+# Declared before features.cmake and project() so every pre-project guard
+# (iOS simulator backend, minimal capture/SDL checks) sees the cache option.
+set(
+    BBLITE_BACKEND
+    "SDL_GPU"
+    CACHE STRING
+    "Native GPU render backend set: SDL_GPU, DAWN, or BOTH"
+)
+set_property(
+    CACHE BBLITE_BACKEND
+    PROPERTY STRINGS "SDL_GPU" "DAWN" "BOTH"
+)
+
+# Minimal-size release shape: whole-program optimization and
+# dead-stripping for the executable. Pair with the vcpkg
+# x64-windows-static triplet (static SDL/image/CRT) and, for Dawn,
+# BBLITE_DAWN_DIR pointing at a tools/build-dawn-min.ps1 install so
+# the whole payload folds into one executable.
+option(
+    BBLITE_MINSIZE
+    "Optimize the executable for minimal size (LTCG, dead-stripping)"
+    OFF
+)
+
 # Included before project() so the reached feature set can select
 # vcpkg manifest features - the toolchain installs dependencies
 # during project().
@@ -134,28 +162,6 @@ if(BBLITE_NATIVE_CACHE_ACTIVE)
     include("${BBLITE_NATIVE_ROOT}/native-header-cache.cmake")
 endif()
 
-# Native GPU render backend selection. BOTH compiles the dual-backend
-# development binary (the differential gate); SDL_GPU and DAWN produce
-# single-backend release shapes whose runtime payloads follow the
-# compiled set (target-selected offline SDL shader versus WGSL text, Dawn DLLs).
-set(
-    BBLITE_BACKEND
-    "SDL_GPU"
-    CACHE STRING
-    "Native GPU render backend set: SDL_GPU, DAWN, or BOTH"
-)
-
-# Minimal-size release shape: whole-program optimization and
-# dead-stripping for the executable. Pair with the vcpkg
-# x64-windows-static triplet (static SDL/image/CRT) and, for Dawn,
-# BBLITE_DAWN_DIR pointing at a tools/build-dawn-min.ps1 install so
-# the whole payload folds into one executable.
-option(
-    BBLITE_MINSIZE
-    "Optimize the executable for minimal size (LTCG, dead-stripping)"
-    OFF
-)
-
 # Offline WAV capture is a development/parity facility. It needs
 # RecorderNode/libnyquist, while reached decoded audio also keeps libnyquist.
 # Shipping builds leave capture out unless a caller explicitly opts back in.
@@ -224,10 +230,6 @@ set(
     "Installed trimmed SDL3 root (empty = toolchain SDL3)"
 )
 
-set_property(
-    CACHE BBLITE_BACKEND
-    PROPERTY STRINGS "SDL_GPU" "DAWN" "BOTH"
-)
 if(BBLITE_BACKEND STREQUAL "SDL_GPU")
     set(BBLITE_BACKEND_SDL_GPU ON)
     set(BBLITE_BACKEND_DAWN OFF)
@@ -245,6 +247,26 @@ else()
 endif()
 include("${CMAKE_CURRENT_LIST_DIR}/backend-sources.cmake")
 
+# Omit pal_image.cpp when neither image codecs nor any runtime caller reaches
+# decode_image / encode_image / encode_image_data_url.
+set(BBLITE_PAL_IMAGE_ACTIVE OFF)
+if(
+    BBLITE_REQUIRED_IMAGE_CODECS
+    OR BBLITE_SDL_GPU_SOURCES
+    OR BBLITE_DAWN_SOURCES
+    OR "ui:rml" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "canvas:2d" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "image:canvas-encode" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "browser:image-bitmap" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "environment:procedural-sky" IN_LIST BBLITE_RUNTIME_FEATURES
+    OR "loader:gltf" IN_LIST BBLITE_RUNTIME_FEATURES
+)
+    set(BBLITE_PAL_IMAGE_ACTIVE ON)
+endif()
+if(NOT BBLITE_PAL_IMAGE_ACTIVE)
+    list(FILTER BBLITE_RUNTIME_SOURCES EXCLUDE REGEX "/src/pal_image\\.cpp$")
+endif()
+
 # The PAL units whose preprocessed text depends on the generated tree only
 # through the activation macros they test (bblite/features/); the two
 # backend families, the window realm, the build stamp and the navigation
@@ -257,7 +279,7 @@ include("${CMAKE_CURRENT_LIST_DIR}/backend-sources.cmake")
 # static registrations it carries.
 set(
     BBLITE_PAL_COMMON_PATTERN
-    "/src/(pal|pal_sdl|pal_image|pal_ui_rml|pal_audio_labsound|pal_physics_bullet|pal_physics_debug|pal_file|pal_storage|pal_text_layout|pal_gpu_frame|pal_gpu_images)\\.cpp$"
+    "/src/(pal|pal_sdl|pal_image|pal_ui_rml[^/]*|pal_audio_labsound[^/]*|pal_physics_bullet[^/]*|pal_physics_debug|pal_file|pal_storage|pal_text_layout|pal_gpu_frame|pal_gpu_images|pal_http|pal_compression|pal_meshopt|pal_locale|pal_indexed_db|pal_media_query|pal_web_platform|pal_library_textures)\\.cpp$"
 )
 set(BBLITE_PAL_COMMON_SOURCES ${BBLITE_RUNTIME_SOURCES})
 list(FILTER BBLITE_PAL_COMMON_SOURCES INCLUDE REGEX "${BBLITE_PAL_COMMON_PATTERN}")
@@ -281,11 +303,17 @@ set(BBLITE_ENTRY_SOURCE "${BBLITE_GENERATED_DIR}/main.cpp")
 # The platform wrapper includes main.cpp; every other application unit is compiled normally.
 set(BBLITE_APPLICATION_UNITS ${BBLITE_APPLICATION_SOURCES})
 list(REMOVE_ITEM BBLITE_APPLICATION_UNITS "${BBLITE_GENERATED_DIR}/main.cpp")
-# Under the object cache the lowered modules compile from content-addressed
-# copies (native-header-cache.cmake), so a module two scenes generate alike
-# is one cache entry.
+set(BBLITE_APPLICATION_WITH_APP_HEADER "")
+# Under the object cache the lowered modules and non-entry application units
+# compile from content-addressed copies (native-header-cache.cmake), so a
+# module two scenes generate alike is one cache entry.
 if(BBLITE_NATIVE_CACHE_ACTIVE)
     bblite_content_addressed_sources(BBLITE_GENERATED_UNITS ${BBLITE_GENERATED_SOURCES})
+    bblite_content_addressed_application_sources(
+        BBLITE_APPLICATION_UNITS
+        BBLITE_APPLICATION_WITH_APP_HEADER
+        ${BBLITE_APPLICATION_UNITS}
+    )
 else()
     set(BBLITE_GENERATED_UNITS ${BBLITE_GENERATED_SOURCES})
 endif()
@@ -345,28 +373,35 @@ target_compile_definitions(bblite_core INTERFACE
 target_compile_definitions(bblite_core INTERFACE BBLITE_GPU_SHADER_DIR="shaders")
 
 if(EXISTS "${BBLITE_GENERATED_DIR}/assets")
-    # Deployed by its own always-run target rather than POST_BUILD on the
-    # executable. An asset filename is hashed from its source URL, not its
-    # bytes, so re-materializing one can change its content while its name
-    # and every generated source stay identical -- nothing relinks, and a
-    # POST_BUILD copy never fires. The measured run then reads the previous
-    # asset beside a current executable. `copy_directory_if_different`
-    # keeps that honest without rewriting megabytes on every build.
+    # Deployed through a stamp-driven custom command so incremental builds are
+    # true no-ops when generated assets did not change, while CONFIGURE_DEPENDS
+    # re-globs on added/removed files and DEPENDS re-syncs whenever an asset's
+    # bytes change in place.
+    file(GLOB_RECURSE bblite_asset_files CONFIGURE_DEPENDS "${BBLITE_GENERATED_DIR}/assets/*")
     # CMake 3.24/3.25 lack the content-comparing directory command.
     if(CMAKE_VERSION VERSION_LESS 3.26)
         set(bblite_asset_copy copy_directory)
     else()
         set(bblite_asset_copy copy_directory_if_different)
     endif()
-    add_custom_target(
-        bblite_assets
-        ALL
+    get_property(bblite_is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if(bblite_is_multi_config)
+        set(bblite_assets_stamp "${CMAKE_CURRENT_BINARY_DIR}/.bblite_assets-$<CONFIG>.stamp")
+    else()
+        set(bblite_assets_stamp "${CMAKE_CURRENT_BINARY_DIR}/.bblite_assets.stamp")
+    endif()
+    add_custom_command(
+        OUTPUT "${bblite_assets_stamp}"
+        DEPENDS ${bblite_asset_files}
         COMMAND
             "${CMAKE_COMMAND}" -E ${bblite_asset_copy}
             "${BBLITE_GENERATED_DIR}/assets"
             "$<TARGET_FILE_DIR:bblite_native>/assets"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${bblite_assets_stamp}"
+        COMMENT "Syncing generated assets"
         VERBATIM
     )
+    add_custom_target(bblite_assets ALL DEPENDS "${bblite_assets_stamp}")
     add_dependencies(bblite_assets bblite_native)
 endif()
 
@@ -451,7 +486,7 @@ target_compile_definitions(bblite_core INTERFACE BBLITE_HAS_SDL_GPU=$<BOOL:${BBL
 # Runtime libraries the executable loads beside itself, placed after each
 # link (the vcpkg install's DLLs join them at the end of this file).
 set(BBLITE_RUNTIME_LIBRARIES "")
-if(BBLITE_BACKEND_DAWN)
+if(BBLITE_DAWN_SOURCES)
     set(
         Dawn_DIR "${BBLITE_DAWN_DIR}/lib/cmake/Dawn"
         CACHE PATH "Dawn package selected by BBLITE_DAWN_DIR" FORCE
@@ -953,38 +988,70 @@ option(
 # its users' cache keys are the same in every tree of the checkout whose PCH
 # inputs agree. Other compilers under the cache build without one.
 set(BBLITE_SHARED_PCH OFF)
+set(BBLITE_PCH_HEADERS "")
+set(BBLITE_PCH_EXCEPTION_TYPES "")
 if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang"))
     if(BBLITE_NATIVE_CACHE_ACTIVE)
         target_compile_options(bblite_core INTERFACE "SHELL:-Xclang -fno-pch-timestamp")
     endif()
-    # clang-cl's PCH holds C headers only: test/pch-exception-copies.test.ts
-    # owns why.
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
-        set(BBLITE_PCH_HEADERS <SDL3/SDL.h>)
-    else()
-        # The invariant repository headers bring the standard library they use;
-        # the rest are what the PAL units include beyond them.
-        set(
-            BBLITE_PCH_HEADERS
-            <bblite/pal_image.hpp>
-            <bblite/runtime.hpp>
-            <SDL3/SDL.h>
-            <chrono>
-            <cstdio>
-            <cstring>
-            <filesystem>
-            <fstream>
-            <iomanip>
-            <iostream>
-            <sstream>
-            <stdexcept>
-        )
+    # The invariant repository headers bring the standard library they use;
+    # the rest are what the PAL units include beyond them.
+    set(
+        BBLITE_PCH_HEADERS
+        <bblite/runtime.hpp>
+        <SDL3/SDL.h>
+        <chrono>
+        <cstdio>
+        <cstring>
+        <filesystem>
+        <fstream>
+        <iomanip>
+        <iostream>
+        <sstream>
+        <stdexcept>
+    )
+    if(BBLITE_PAL_IMAGE_ACTIVE)
+        list(PREPEND BBLITE_PCH_HEADERS <bblite/pal_image.hpp>)
     endif()
     if(BBLITE_BACKEND_SDL_GPU)
         list(APPEND BBLITE_PCH_HEADERS <SDL3/SDL_gpu.h>)
     endif()
-    if(BBLITE_BACKEND_DAWN)
+    if(BBLITE_DAWN_SOURCES)
         list(APPEND BBLITE_PCH_HEADERS <webgpu/webgpu.h>)
+    endif()
+    # clang-cl on the Microsoft C++ ABI drops CatchableType copy constructors
+    # for exception classes thrown only from inside a PCH
+    # (test/pch-exception-copies.test.ts). Force-including a tiny inline throw
+    # record per consumer TU restores the copy-constructor entries while
+    # keeping full C++20 STL + <bblite/runtime.hpp> precompilation.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+        set(
+            BBLITE_PCH_EXCEPTION_TYPES
+            bbl::GpuTransportError
+            bbl::js::AggregateError
+            bbl::js::NamedError
+            bbl::js::ObjectError
+            bbl::js::ThrownString
+            bbl::js::UnrepresentedThrownValue
+            std::bad_alloc
+            std::bad_function_call
+            std::bad_optional_access
+            std::bad_variant_access
+            std::bad_weak_ptr
+            std::domain_error
+            std::exception
+            std::filesystem::filesystem_error
+            std::invalid_argument
+            std::ios_base::failure
+            std::length_error
+            std::logic_error
+            std::out_of_range
+            std::overflow_error
+            std::range_error
+            std::runtime_error
+            std::system_error
+            std::underflow_error
+        )
     endif()
     # Feature-owned APIs and JSON stay in their users' include closures.
     # Built once and used by every unit of the object library and the
@@ -995,27 +1062,54 @@ if(BBLITE_PCH AND (NOT BBLITE_NATIVE_CACHE_ACTIVE OR CMAKE_CXX_COMPILER_ID STREQ
     else()
         target_precompile_headers(bblite_pal_common PRIVATE ${BBLITE_PCH_HEADERS})
         target_precompile_headers(bblite_native REUSE_FROM bblite_pal_common)
+        if(BBLITE_PCH_EXCEPTION_TYPES)
+            set(_bblite_exc_text "// Forced-include exception copy-constructor record for clang-cl PCH.\n")
+            set(_bblite_exc_index 0)
+            foreach(_bblite_exc_type IN LISTS BBLITE_PCH_EXCEPTION_TYPES)
+                string(APPEND _bblite_exc_text
+                    "inline void bblite_pch_thrown_${_bblite_exc_index}(const ${_bblite_exc_type}& value) { throw value; }\n")
+                math(EXPR _bblite_exc_index "${_bblite_exc_index} + 1")
+            endforeach()
+            set(_bblite_exc_file "${CMAKE_CURRENT_BINARY_DIR}/bblite_pch_exceptions.hpp")
+            set(_bblite_exc_existing "")
+            if(EXISTS "${_bblite_exc_file}")
+                file(READ "${_bblite_exc_file}" _bblite_exc_existing)
+            endif()
+            if(NOT _bblite_exc_existing STREQUAL _bblite_exc_text)
+                file(WRITE "${_bblite_exc_file}" "${_bblite_exc_text}")
+            endif()
+            target_compile_options(bblite_pal_common PRIVATE "/FI${_bblite_exc_file}")
+            target_compile_options(bblite_native PRIVATE "/FI${_bblite_exc_file}")
+        endif()
     endif()
 endif()
 
 # Generated headers. Without the object cache every unit reads the tree in
-# place. Under it, application units, the entry and the build stamp still do;
-# every repository unit and copied lowered module reads a content-addressed
-# folder holding exactly the generated headers its include closure names
-# (native-header-cache.cmake), so its compile line and dependencies follow
-# what it reads, and a scene-invariant PAL unit's line is the same in every
-# scene whose activation macros it reads agree. The precompiled header must
-# have no generated inputs.
+# place. Under it, the entry, build stamp, and application units referencing
+# application.hpp read the generated tree in place; every repository unit,
+# copied lowered module, and standalone application unit reads a
+# content-addressed folder holding exactly the generated headers its include
+# closure names (native-header-cache.cmake), so its compile line and
+# dependencies follow what it reads, and a scene-invariant PAL unit's line is
+# the same in every scene whose activation macros it reads agree. The
+# precompiled header must have no generated inputs.
 if(BBLITE_NATIVE_CACHE_ACTIVE)
     set_source_files_properties(
         "${BBLITE_ENTRY_SOURCE}"
         "${BBLITE_NATIVE_ROOT}/src/pal_build_stamp.cpp"
-        ${BBLITE_APPLICATION_UNITS}
         PROPERTIES INCLUDE_DIRECTORIES "${BBLITE_GENERATED_DIR}/upstream/include")
+    if(BBLITE_APPLICATION_WITH_APP_HEADER)
+        set_source_files_properties(
+            ${BBLITE_APPLICATION_WITH_APP_HEADER}
+            PROPERTIES INCLUDE_DIRECTORIES "${BBLITE_GENERATED_DIR}/sources;${BBLITE_GENERATED_DIR}/upstream/include")
+    endif()
     bblite_cache_unit_headers(
         TARGETS bblite_pal_common bblite_native
         SCENE_INVARIANT bblite_pal_common
-        EXCLUDE "${BBLITE_ENTRY_SOURCE}" "${BBLITE_NATIVE_ROOT}/src/pal_build_stamp.cpp"
+        EXCLUDE
+            "${BBLITE_ENTRY_SOURCE}"
+            "${BBLITE_NATIVE_ROOT}/src/pal_build_stamp.cpp"
+            ${BBLITE_APPLICATION_WITH_APP_HEADER}
     )
     set(BBLITE_PCH_ROOTS "")
     foreach(bblite_pch_header IN LISTS BBLITE_PCH_HEADERS)
@@ -1032,6 +1126,7 @@ if(BBLITE_NATIVE_CACHE_ACTIVE)
             NAME bblite_pch
             TARGETS bblite_pal_common bblite_native
             HEADERS ${BBLITE_PCH_HEADERS}
+            EXCEPTION_TYPES ${BBLITE_PCH_EXCEPTION_TYPES}
         )
     endif()
 else()

@@ -40,6 +40,7 @@ import {
     WINDOW_DOCUMENT_ENGINE_CPP,
 } from "../compiler/ui-operations.js";
 import {
+    engineOperation,
     engineOptionsCpp,
     sceneRegistrationDefinition,
 } from "../engine-operations.js";
@@ -51,13 +52,13 @@ import {
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
+import { STORE_SPELLING_KIND } from "./engine-dispatch.js";
 import { engineReach, type EngineReach } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
 import {
     engineCallName,
-    engineSamples,
     engineStage,
     irPrimaryCanvasContext,
     irReactionOrderContext,
@@ -66,7 +67,7 @@ import {
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
 import { walkFunction } from "./walk.js";
-import type { IrProgram, IrStorage } from "./model.js";
+import type { IrFunction, IrProgram, IrStorage } from "./model.js";
 import {
     collectRefusals,
     refuse,
@@ -510,21 +511,33 @@ function engineOriginated(
             engine(() => emission.method(object, method, args, node)),
         childPush: (node, child, site) =>
             engine(() => emission.childPush(node, child, site)),
-        meshWalkFill: (container, list, site) =>
-            engine(() => emission.meshWalkFill(container, list, site)),
         particleColumnWrite: (site, value) =>
             engine(() => emission.particleColumnWrite(site, value)),
     };
 }
 
-/** The engine operations a program calls anywhere. */
-function calledEngineOperations(program: IrProgram): Set<string> {
+/** The IR runtime headers the called engine operations ask to include (`EngineOperation.irHeader`). */
+function calledOperationHeaders(called: ReadonlySet<string>): string[] {
+    const headers = new Set<string>();
+    for (const name of called) {
+        const header = engineOperation(name)?.irHeader;
+        if (header) headers.add(header);
+    }
+    return [...headers].sort().map((header) => `#include <bblite/${header}>`);
+}
+
+/** The engine operations a program calls in functions a run reaches (not `absorbed`). */
+function calledEngineOperations(
+    program: IrProgram,
+    absorbed: ReadonlySet<IrFunction> | undefined,
+): Set<string> {
     const called = new Set<string>();
     for (const fn of program.functions)
-        walkFunction(fn, (expression) => {
-            const name = engineCallName(expression);
-            if (name !== undefined) called.add(name);
-        });
+        if (!absorbed?.has(fn))
+            walkFunction(fn, (expression) => {
+                const name = engineCallName(expression);
+                if (name !== undefined) called.add(name);
+            });
     return called;
 }
 
@@ -548,7 +561,9 @@ function engineProgram(
         keyedStores: lowered.reach.keyedStores,
         flatMarkup: (store) => {
             const spelling = lowered.reach.storeSpellings.get(store);
-            return spelling?.kind === "lowered-flat" ? spelling : undefined;
+            return spelling?.kind === STORE_SPELLING_KIND.loweredFlat
+                ? spelling
+                : undefined;
         },
         native,
         // A realm's document is made before its entry runs (`realmBody`).
@@ -586,10 +601,6 @@ function engineProgram(
                     taskTargets: lowered.reach.taskTargets,
                     engineCreation: lowered.reach.engineCreation,
                     pageSurface: lowered.reach.pageSurface,
-                    engineSamples: engineSamples(
-                        lowered.parts.engineMsaaSamples,
-                    ),
-
                     realm: lowered.facts.realm,
                     workers: lowered.workers !== undefined,
                     native,
@@ -600,7 +611,10 @@ function engineProgram(
             // Read once emission spelled the program: a worker
             // application's declarations name the workers it constructs.
             get head() {
-                const called = calledEngineOperations(lowered.ir);
+                const called = calledEngineOperations(
+                    lowered.ir,
+                    lowered.reach.absorbed,
+                );
                 return [
                     renderMainIncludes({
                         ...includes,
@@ -637,34 +651,8 @@ function engineProgram(
                     ...(lowered.facts.engine
                         ? ["#include <bblite/ir_engine.hpp>"]
                         : []),
-                    // The environments local cubemaps copy from
-                    // (`bbl::ir::held_environment`).
-                    ...(features.includes("material:local-cubemap")
-                        ? ["#include <bblite/ir_local_cubemap.hpp>"]
-                        : []),
-                    // The timing snapshot as the program's object
-                    // (`bbl::ir::render_task_gpu_timings`).
-                    ...(called.has("getRenderTaskGpuTimings")
-                        ? ["#include <bblite/ir_gpu_task_timing.hpp>"]
-                        : []),
-                    // Prepared VAT payloads the program builds (`bbl::ir::vat_bakes`).
-                    ...(called.has("createVatBakeResults")
-                        ? ["#include <bblite/ir_vat.hpp>"]
-                        : []),
-                    // A native node-particle set's provider callback
-                    // (`bbl::ir::f32_array_callback`).
-                    ...(called.has("withNodeParticleEmitterProvider")
-                        ? ["#include <bblite/ir_node_particles.hpp>"]
-                        : []),
-                    // A compute storage texture's native creation.
-                    ...(called.has("createComputeStorageTexture")
-                        ? ["#include <bblite/ir_compute.hpp>"]
-                        : []),
-                    // The frame-graph contexts the engine holds
-                    // (`bbl::ir::held_frame_graph_context`).
-                    ...(called.has("createFrameGraphContext")
-                        ? ["#include <bblite/ir_frame_graph_context.hpp>"]
-                        : []),
+                    // Each called engine operation's own IR runtime header.
+                    ...calledOperationHeaders(called),
                 ].join("\n");
             },
             scene: [

@@ -45,533 +45,57 @@
   "patches": [
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0001-css-box-model.patch",
-      "purpose": "Background painting, shadow bounds, shrink-to-fit and descendant bottom-margin collapse",
-      "upstream": { "state": "closed", "link": "https://github.com/mikke89/RmlUi/issues/1005" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0002-css-declarations.patch",
-      "purpose": "Quoted/nested declarations",
+      "file": "native/patches/rmlui/0001-css-properties-and-values.patch",
+      "purpose": "CSS property definitions, IDs, units, value parsers, CSS-wide keywords, percentage math, portable number parsing and computed-value storage",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0003-flex-layout.patch",
-      "purpose": "Flex defaults/alignment",
+      "file": "native/patches/rmlui/0002-css-selectors-and-cascade.patch",
+      "purpose": "Stylesheet parsing, functional selectors, !important cascade, CSS-wide keyword resolution, style-attribute updates and computed-style evaluation",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0004-fractional-letter-spacing.patch",
-      "purpose": "Fractional advances",
-      "upstream": { "state": "closed", "link": "https://github.com/mikke89/RmlUi/issues/1003" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0005-fragment-root.patch",
-      "purpose": "Fragment roots",
+      "file": "native/patches/rmlui/0003-layout-block-inline-flex-and-grid.patch",
+      "purpose": "Block, inline, replaced, flex and grid formatting: shrink-to-fit, collapsible white space, containment, aspect-ratio, flex alignment/intrinsic sizing and CSS grid layout",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0006-generated-content.patch",
-      "purpose": "Generated-box ownership",
+      "file": "native/patches/rmlui/0004-layout-table.patch",
+      "purpose": "CSS table layout (border-collapse, border-spacing, fixed and automatic column sizing) and SystemInterface::LayoutNotRepresented hook",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0007-line-leading.patch",
-      "purpose": "Font-derived normal line height and leading/textarea metrics",
+      "file": "native/patches/rmlui/0005-dom-elements-scroll-and-forms.patch",
+      "purpose": "DOM elements, context, scrolling (overscroll axes, scrollbar-gutter), container queries, images (object-fit) and form/search controls",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0008-object-fit.patch",
-      "purpose": "Image fitting and pixel-snapped image placement",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0009-overflow-wrap.patch",
-      "purpose": "Emergency wrapping",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0010-overscroll-axes.patch",
-      "purpose": "Independent scroll axes",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0011-premultiplied-rounding.patch",
-      "purpose": "Color rounding",
-      "upstream": { "state": "closed", "link": "https://github.com/mikke89/RmlUi/pull/1000" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0012-range-layout.patch",
-      "purpose": "Horizontal range layout",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0013-scrollbar-gutter.patch",
-      "purpose": "Stable gutter",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0014-selector-functions.patch",
-      "purpose": "Functional selectors/placeholder",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0015-solid-background-clip.patch",
-      "purpose": "Solid clipping",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0016-textured-borders.patch",
-      "purpose": "Raster border slices",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0017-transform-key-ownership.patch",
-      "purpose": "Transition key lifetime",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0018-visibility.patch",
-      "purpose": "Visibility inheritance/transitions",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0019-grid-layout.patch",
-      "purpose": "Native grid formatting",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0020-container-queries.patch",
-      "purpose": "Inline containment/max-width queries",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0021-grid-column.patch",
-      "purpose": "Explicit column placement and intrinsic flexible spans",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0022-portable-number-parsing.patch",
-      "purpose": "Locale-independent CSS number parsing with Android/macOS libc++",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0023-percentage-radius.patch",
-      "purpose": "Border-box percentage radii, elliptical border geometry and shadow/outline radii",
+      "file": "native/patches/rmlui/0006-backgrounds-borders-and-effects.patch",
+      "purpose": "Backgrounds, borders (dashed/double/image/percentage radii), sized/repeating decorators, box-shadow blur, clip-path, backdrop roots, group opacity and premultiplied colour rounding",
       "upstream": { "state": "unsubmitted", "related": "https://github.com/mikke89/RmlUi/pull/962" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0024-quoted-css-lists.patch",
-      "purpose": "Quoted delimiters in nested CSS and selector lists",
+      "file": "native/patches/rmlui/0007-fonts-and-text.patch",
+      "purpose": "Fractional font sizes/advances/kerning/letter-spacing, owning bounded font-face caches, subpixel raster origin, text wrapping/clamping and core CMake wiring",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
     {
       "library": "rmlui",
-      "file": "native/patches/rmlui/0025-sized-decorators.patch",
-      "purpose": "Independent decorator layer sizes and positions without generated DOM",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0026-range-home-end.patch",
-      "purpose": "Move a focused range input to its minimum on Home and its maximum on End",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0027-backdrop-root.patch",
-      "purpose": "Backdrop-filter elements are backdrop roots: a layer of their own when a descendant reads a backdrop",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0028-box-shadow-texture.patch",
-      "purpose": "Outer box shadows blur before the border-box clip; textures larger than the viewport stretch a band instead of clipping",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0029-strict-colour-functions.patch",
-      "purpose": "Colour functions end at their closing parenthesis",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0030-grid-placement.patch",
-      "purpose": "Two-axis numeric grid placement, finite and intrinsic tracks, bounded auto-repeat and reversible stacking isolation",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0031-fractional-font-size.patch",
-      "purpose": "Fractional CSS font sizes, FreeType advances and kerning",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0032-bounded-font-face-cache.patch",
-      "purpose": "Owning font handles and bounded caches with shared fallback bitmaps",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0033-fractional-text-width.patch",
-      "purpose": "Fractional advances through word wrapping, selection and geometry",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0034-grid-form-controls.patch",
-      "purpose": "Form controls stretch as non-replaced grid items",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0035-css-time-delays.patch",
-      "purpose": "Millisecond times, transition-delay/animation-delay longhands and negative delays",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0036-css-easing-functions.patch",
-      "purpose": "Exact CSS easing functions and keywords in transition and animation lists",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0037-css-important.patch",
-      "purpose": "CSS !important in stylesheets and inline styles",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0038-animation-shorthand.patch",
-      "purpose": "CSS animation shorthand grammar, directions and fill modes",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0039-substitution-filter.patch",
-      "purpose": "Client filter over values after var() substitution",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0040-grid-template-areas.patch",
-      "purpose": "Named grid areas, grid-area and area line names",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0041-aspect-ratio.patch",
-      "purpose": "Preferred aspect ratio of non-replaced boxes",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0042-clip-path.patch",
-      "purpose": "clip-path inset() and polygon() clipping, hit testing and transitions",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0043-inline-transitions.patch",
-      "purpose": "Transitions for author inline declarations",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0044-grid-relative-lengths.patch",
-      "purpose": "Grid track lengths resolve against the container font and viewport",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0045-animation-update-requests.patch",
-      "purpose": "Next-update requests for every running animation, hidden or not, and none for a completed forwards fill",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0046-duration-longhands.patch",
-      "purpose": "The transition-duration and animation-duration longhands: nonnegative duration lists replacing the shorthand list's durations item by item",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0047-collapsible-white-space.patch",
-      "purpose": "White space collapses as CSS does: collapsible spaces ending a line are removed (pre-wrap ones hang), one space remains between inline boxes, and lines of it do not block margin collapsing",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0048-group-opacity.patch",
-      "purpose": "CSS group opacity: an element below opacity 1 paints itself and its descendants into a layer composited at that opacity",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0049-css-percentage-math.patch",
-      "purpose": "CSS math over a percentage of a layout length (calc, and min/max/clamp of such terms) resolved at layout",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0050-border-image-longhands.patch",
-      "purpose": "border-image as a shorthand over its five longhands, so a longhand cascades over another rule's shorthand",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0051-decorator-origin-clip.patch",
-      "purpose": "Sized decorator layers placed in an origin box apart from their paint box, clipped to a rounded paint box",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0052-grid-auto-flow.patch",
-      "purpose": "grid-auto-flow row and column auto-placement (column flow is row flow with the axes swapped)",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0053-css-zoom.patch",
-      "purpose": "CSS zoom as an inherited effective zoom folded into each element's density-independent pixel ratio",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0054-border-width-snapping.patch",
-      "purpose": "Border widths snap down to whole device pixels above one pixel, as CSS snaps a border width",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0055-border-style.patch",
-      "purpose": "border-style longhands (none, hidden, solid, dashed) and Chromium dashed border geometry",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0056-flex-order.patch",
-      "purpose": "flex item order: order-modified document order for layout and painting",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0057-style-attribute-replace.patch",
-      "purpose": "a replaced or removed style attribute drops the declarations it no longer makes",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0058-legacy-line-clamp.patch",
-      "purpose": "legacy line clamping: a vertical -webkit-box with -webkit-line-clamp ends at line N in an ellipsis",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0059-repeating-sized-decorators.patch",
-      "purpose": "a sized decorator layer marked repeat tiles its paint box under the paint area clip",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0060-grid-max-content-repetition.patch",
-      "purpose": "a grid stretching from the max-content constraint counts automatic repetitions from an indefinite size",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0061-grid-percentage-heights.patch",
-      "purpose": "a grid item's percentage height resolves against its grid area once the rows are sized",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0062-flex-intrinsic-percentages.patch",
-      "purpose": "a flex container measured for its max-content size treats its items' cyclic inline percentages as auto",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0063-shrink-to-fit-percentage-limits.patch",
-      "purpose": "percentage min/max widths are cyclic in a shrink-to-fit width; column flex items clamp by them",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0064-flex-row-max-content-contributions.patch",
-      "purpose": "a row flex container measured for its max-content size sums its items' max-content contributions",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0065-flex-row-automatic-minimum.patch",
-      "purpose": "a row flex item with min-width: auto never shrinks below its min-content width",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0066-css-wide-keywords.patch",
-      "purpose": "the CSS-wide inherit, initial, unset and revert keywords resolve on every property, shorthand and keyframe, revert to the user-agent origin's declaration",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0067-text-raster-origin.patch",
-      "purpose": "text rasterization includes its absolute subpixel origin and refreshes glyph geometry when that origin changes",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0068-flex-first-baseline.patch",
-      "purpose": "row flex items align their first-line baselines and include the baseline group's ascent and descent in line sizing",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0069-replaced-intrinsic-contributions.patch",
-      "purpose": "replaced boxes contribute their intrinsic width to shrink-to-fit parents through the shared intrinsic sizing path",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0070-box-shadow-interpolation.patch",
-      "purpose": "box-shadow lists interpolate in animations and transitions as CSS Backgrounds 3 specifies",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0071-premultiplied-colour-interpolation.patch",
-      "purpose": "animated colours mix in premultiplied sRGB as CSS Color 4 specifies",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0072-double-border.patch",
-      "purpose": "double border style: two lines and a gap of Chromium's thirds",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0073-axis-repeating-decorators.patch",
-      "purpose": "sized decorator layers repeating along one axis (repeat-x, repeat-y)",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0074-table-layout.patch",
-      "purpose": "CSS tables as Chromium lays them out: border-spacing, border-collapse, table-layout, automatic column sizing",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0075-containment.patch",
-      "purpose": "CSS layout and paint containment: stacking context, containing block, padding-box clip",
-      "upstream": { "state": "unsubmitted" },
-      "variants": ["all"]
-    },
-    {
-      "library": "rmlui",
-      "file": "native/patches/rmlui/0076-search-field.patch",
-      "purpose": "Search fields: Chromium's cancel button part, its clip inset, and the cancel action on click and Escape",
+      "file": "native/patches/rmlui/0008-animations-and-transitions.patch",
+      "purpose": "CSS animations, transitions, easing functions, shorthand/duration/delay longhands, inline transitions, transform key ownership and box-shadow/colour interpolation",
       "upstream": { "state": "unsubmitted" },
       "variants": ["all"]
     },
@@ -721,14 +245,14 @@
     },
     {
       "library": "sdl3",
-      "file": "native/patches/sdl3/0001-static-no-dynapi.patch",
+      "file": "native/vcpkg-overlay-ports/sdl3/0001-static-no-dynapi.patch",
       "purpose": "Dynamic API off in the trimmed static SDL",
       "upstream": { "state": "unsubmitted" },
       "variants": ["trimmed"]
     },
     {
       "library": "sdl3",
-      "file": "native/patches/sdl3/0002-no-joystick-device-names.patch",
+      "file": "native/vcpkg-overlay-ports/sdl3/0002-no-joystick-device-names.patch",
       "purpose": "Unnamed keyboards and mice named without the gamepad table when joysticks are compiled out",
       "upstream": { "state": "unsubmitted" },
       "variants": ["trimmed"]

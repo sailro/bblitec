@@ -172,7 +172,7 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
         features: ["mesh:skeleton"],
     },
     {
-        source: "upstream/src/camera_arc_rotate.cpp",
+        source: "upstream/src/camera_math.cpp",
         features: [
             "renderer:scene",
             "camera:arc-rotate",
@@ -181,6 +181,10 @@ export const generatedSourceRules: readonly GeneratedSourceRule[] = [
             "camera:geospatial",
             "camera:view-projection",
         ],
+    },
+    {
+        source: "upstream/src/camera_arc_rotate.cpp",
+        features: ["camera:arc-rotate", "camera:default"],
     },
     {
         source: "upstream/src/camera_controls.cpp",

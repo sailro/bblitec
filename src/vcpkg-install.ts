@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import {
     existsSync,
     readFileSync,
@@ -16,7 +17,7 @@ import {
 import { discoverDevelopmentTools } from "./development-tools.js";
 import { artifactDirectory } from "./tooling/artifacts.js";
 import { isMainModule, parseFlags } from "./tooling/flags.js";
-import { runChecked } from "./tooling/logged-process.js";
+import { runChecked, runLoggedProcess } from "./tooling/logged-process.js";
 import {
     contentFingerprint,
     hashEntries,
@@ -43,6 +44,11 @@ function manifestIdentity(): string {
     );
 }
 
+/** Short content key for this checkout's vcpkg manifest, configuration and overlay ports. */
+export function vcpkgManifestHash(): string {
+    return manifestIdentity().slice(0, 12);
+}
+
 /**
  * `<installRoot>/<name>-<manifest key>`: checkouts of different manifests
  * (worktrees sharing one install root) each reconcile their own install
@@ -52,7 +58,7 @@ export function vcpkgInstallDirectory(
     installRoot: string,
     name: string,
 ): string {
-    return resolve(installRoot, `${name}-${manifestIdentity().slice(0, 12)}`);
+    return resolve(installRoot, `${name}-${vcpkgManifestHash()}`);
 }
 
 /** The shared install every development tree links against: the full manifest feature set. */
@@ -109,17 +115,12 @@ function pruneManifestInstalls(installedDirectory: string): void {
     }
 }
 
-/** Reconcile one manifest install when its features, triplet or tool identity
- * changes (its directory is keyed by the manifest, `vcpkgInstallDirectory`).
- * Complete this before parallel consumer builds. */
-export function installVcpkgManifest(
+function vcpkgInstallStamp(
     vcpkgExecutable: string,
     install: VcpkgManifestInstall,
-    environment: NodeJS.ProcessEnv,
     shippingToolchain?: string,
 ): string {
-    const stampPath = join(install.installedDirectory, stampName);
-    const stamp = hashEntries([
+    return hashEntries([
         "vcpkg-install v3",
         `triplet ${install.triplet}`,
         `features ${install.features.join(";")}`,
@@ -129,36 +130,149 @@ export function installVcpkgManifest(
             ? [`shipping toolchain ${shippingToolchain}`]
             : []),
     ]);
+}
+
+function vcpkgInstallArguments(install: VcpkgManifestInstall): string[] {
+    return [
+        "install",
+        `--x-manifest-root=${resolve("native")}`,
+        `--x-install-root=${install.installedDirectory}`,
+        `--triplet=${install.triplet}`,
+        ...install.features.map((feature) => `--x-feature=${feature}`),
+    ];
+}
+
+function assertShippingReplaceAllowed(
+    install: VcpkgManifestInstall,
+    shippingToolchain: string | undefined,
+): void {
     if (
-        !existsSync(stampPath) ||
-        readFileSync(stampPath, "utf8").trim() !== stamp
+        shippingToolchain &&
+        existsSync(install.installedDirectory) &&
+        readdirSync(install.installedDirectory).length
     ) {
-        if (
-            shippingToolchain &&
-            existsSync(install.installedDirectory) &&
-            readdirSync(install.installedDirectory).length
-        )
-            throw new Error(
-                `Refusing to replace the shipping install at ${install.installedDirectory}: missing or mismatched install stamp. Move it aside first.`,
-            );
-        runChecked(
-            vcpkgExecutable,
-            [
-                "install",
-                `--x-manifest-root=${resolve("native")}`,
-                `--x-install-root=${install.installedDirectory}`,
-                `--triplet=${install.triplet}`,
-                ...install.features.map((feature) => `--x-feature=${feature}`),
-            ],
-            environment,
+        throw new Error(
+            `Refusing to replace the shipping install at ${install.installedDirectory}: missing or mismatched install stamp. Move it aside first.`,
         );
-        writeFileSync(stampPath, `${stamp}\n`);
+    }
+}
+
+interface PreparedVcpkgInstall {
+    readonly stampPath: string;
+    readonly stamp: string;
+    readonly needsInstall: boolean;
+}
+
+function prepareVcpkgInstall(
+    vcpkgExecutable: string,
+    install: VcpkgManifestInstall,
+    shippingToolchain: string | undefined,
+): PreparedVcpkgInstall {
+    const stampPath = join(install.installedDirectory, stampName);
+    const stamp = vcpkgInstallStamp(
+        vcpkgExecutable,
+        install,
+        shippingToolchain,
+    );
+    const needsInstall =
+        !existsSync(stampPath) ||
+        readFileSync(stampPath, "utf8").trim() !== stamp;
+    if (needsInstall) {
+        assertShippingReplaceAllowed(install, shippingToolchain);
+    }
+    return { stampPath, stamp, needsInstall };
+}
+
+function finalizeVcpkgInstall(
+    install: VcpkgManifestInstall,
+    prepared: PreparedVcpkgInstall,
+    shippingToolchain: string | undefined,
+): string {
+    if (prepared.needsInstall) {
+        writeFileSync(prepared.stampPath, `${prepared.stamp}\n`);
     } else {
         const now = new Date();
-        utimesSync(stampPath, now, now);
+        utimesSync(prepared.stampPath, now, now);
     }
     if (!shippingToolchain) pruneManifestInstalls(install.installedDirectory);
-    return stamp;
+    return prepared.stamp;
+}
+
+/** Reconcile one manifest install when its features, triplet or tool identity
+ * changes (its directory is keyed by the manifest, `vcpkgInstallDirectory`).
+ * Complete this before parallel consumer builds. */
+export function installVcpkgManifest(
+    vcpkgExecutable: string,
+    install: VcpkgManifestInstall,
+    environment: NodeJS.ProcessEnv,
+    shippingToolchain?: string,
+): string {
+    const prepared = prepareVcpkgInstall(
+        vcpkgExecutable,
+        install,
+        shippingToolchain,
+    );
+    if (prepared.needsInstall) {
+        runChecked(
+            vcpkgExecutable,
+            vcpkgInstallArguments(install),
+            environment,
+        );
+    }
+    return finalizeVcpkgInstall(install, prepared, shippingToolchain);
+}
+
+/**
+ * Asynchronous twin of `installVcpkgManifest` so callers with multiple
+ * independent manifest profiles (such as shipping builds) can reconcile
+ * installs in parallel without blocking the event loop.
+ */
+export async function installVcpkgManifestAsync(
+    vcpkgExecutable: string,
+    install: VcpkgManifestInstall,
+    environment: NodeJS.ProcessEnv,
+    shippingToolchain?: string,
+    logPath?: string,
+): Promise<string> {
+    const prepared = prepareVcpkgInstall(
+        vcpkgExecutable,
+        install,
+        shippingToolchain,
+    );
+    if (prepared.needsInstall) {
+        const args = vcpkgInstallArguments(install);
+        if (logPath) {
+            const exit = await runLoggedProcess(
+                vcpkgExecutable,
+                args,
+                logPath,
+                {
+                    env: environment,
+                },
+            );
+            if (exit !== 0) {
+                throw new Error(
+                    `${vcpkgExecutable} exited with status ${exit}; see ${logPath}`,
+                );
+            }
+        } else {
+            const exit = await new Promise<number>((done, fail) => {
+                const child = spawn(vcpkgExecutable, args, {
+                    stdio: "inherit",
+                    env: environment,
+                    windowsHide: true,
+                });
+                child.once("error", fail);
+                child.once("close", (code) => done(code ?? 1));
+            });
+            if (exit !== 0) {
+                throw new Error(
+                    `${vcpkgExecutable} exited with status ${exit}.`,
+                );
+            }
+        }
+    }
+    return finalizeVcpkgInstall(install, prepared, shippingToolchain);
 }
 
 /**

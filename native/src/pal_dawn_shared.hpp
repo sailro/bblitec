@@ -1,5 +1,6 @@
 #pragma once
 #include <bblite/features/compute_buffers.hpp>
+#include <bblite/features/engine_webgpu.hpp>
 #include <bblite/features/gpu_retirement.hpp>
 #include <bblite/features/compute_mipmaps.hpp>
 #include <bblite/features/compute_shaders.hpp>
@@ -34,7 +35,7 @@
 #include "pal_dawn_compute_mipmaps.hpp"
 #endif
 
-#if BBLITE_COMPUTE_SHADERS || BBLITE_COMPUTE_MIPMAPS
+#if BBLITE_COMPUTE_SHADERS || BBLITE_COMPUTE_MIPMAPS || BBLITE_GPU_TASK_TIMING
 #include "pal_dawn_compute_commands.hpp"
 #endif
 #if BBLITE_COMPUTE_BUFFERS || BBLITE_GPU_RETIREMENT
@@ -68,6 +69,7 @@
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -324,7 +326,41 @@ private:
     std::span<const std::uint8_t> bytes_;
 };
 
-#if BBLITE_OFFSCREEN_SURFACES || BBLITE_GPU_RETIREMENT
+/** The graphics API name backing `adapter`, for benchmark and frame diagnostics. */
+inline const char* dawn_backend_driver_name(WGPUAdapter adapter) {
+    if (!adapter)
+        return "unknown";
+    struct Info {
+        WGPUAdapterInfo value = WGPU_ADAPTER_INFO_INIT;
+        ~Info() { wgpuAdapterInfoFreeMembers(value); }
+    } info;
+    if (wgpuAdapterGetInfo(adapter, &info.value) != WGPUStatus_Success)
+        return "unknown";
+    switch (info.value.backendType) {
+    case WGPUBackendType_D3D12:
+        return "D3D12";
+    case WGPUBackendType_D3D11:
+        return "D3D11";
+    case WGPUBackendType_Metal:
+        return "Metal";
+    case WGPUBackendType_Vulkan:
+        return "Vulkan";
+    case WGPUBackendType_OpenGL:
+        return "OpenGL";
+    case WGPUBackendType_OpenGLES:
+        return "OpenGLES";
+    case WGPUBackendType_WebGPU:
+        return "WebGPU";
+    case WGPUBackendType_Null:
+        return "Null";
+    case WGPUBackendType_Undefined:
+    case WGPUBackendType_Force32:
+        break;
+    }
+    return "unknown";
+}
+
+#if BBLITE_OFFSCREEN_SURFACES || BBLITE_GPU_RETIREMENT || BBLITE_ENGINE_WEBGPU
 class SharedDawnErrors {
 public:
     void report(std::string message) {
@@ -365,7 +401,7 @@ struct DawnOffscreenDevice final : OffscreenDevice {
         return std::make_shared<DawnGpuTimestampReadback>(queries, count);
     }
 #endif
-#if BBLITE_COMPUTE_SHADERS || BBLITE_COMPUTE_MIPMAPS
+#if BBLITE_COMPUTE_SHADERS || BBLITE_COMPUTE_MIPMAPS || BBLITE_GPU_TASK_TIMING
     void submit_compute_commands(std::span<const ComputeCommand> commands) override {
         submit_dawn_compute_commands(device, queue, commands);
     }
@@ -1663,5 +1699,49 @@ inline void save_capture_png(const std::vector<std::uint8_t>&, std::uint32_t, st
 inline void finish_dawn_surface_capture(DawnDevice&, const DawnSurfaceCapture&, std::uint32_t,
                                         std::uint32_t, const std::string&) {}
 #endif
+
+/**
+ * Finishes the frame's command encoder, submits it to Dawn, runs `after_submit`,
+ * completes any queued visual capture readback, presents the surface, resets
+ * per-frame surface handles, and rethrows any uncaptured device error.
+ */
+template <class Presentation, class Offscreen, class AfterSubmit>
+inline void finish_and_present_dawn_frame(DawnDevice& state, DawnCommandEncoder& encoder,
+                                          bool capture_frame, DawnSurfaceCapture& capture,
+                                          std::uint32_t width, std::uint32_t height,
+                                          const std::string& screenshot_path,
+                                          bool& screenshot_saved, Presentation& presentation,
+                                          const Offscreen& offscreen, DawnTextureView& surface_view,
+                                          DawnTexture& surface, AfterSubmit&& after_submit) {
+    DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};
+    submit_dawn_command(state.queue, command);
+    command.reset();
+    encoder.reset();
+    after_submit();
+    if (capture_frame) {
+        finish_dawn_surface_capture(state, capture, width, height, screenshot_path);
+        screenshot_saved = true;
+    }
+    capture.readback.reset();
+    presentation.present(offscreen, state);
+    surface_view.reset();
+    surface.reset();
+    if (!state.uncaptured_error.empty()) {
+        dawn_error(state.uncaptured_error);
+    }
+}
+
+template <class Presentation, class Offscreen>
+inline void finish_and_present_dawn_frame(DawnDevice& state, DawnCommandEncoder& encoder,
+                                          bool capture_frame, DawnSurfaceCapture& capture,
+                                          std::uint32_t width, std::uint32_t height,
+                                          const std::string& screenshot_path,
+                                          bool& screenshot_saved, Presentation& presentation,
+                                          const Offscreen& offscreen, DawnTextureView& surface_view,
+                                          DawnTexture& surface) {
+    finish_and_present_dawn_frame(state, encoder, capture_frame, capture, width, height,
+                                  screenshot_path, screenshot_saved, presentation, offscreen,
+                                  surface_view, surface, [] {});
+}
 
 } // namespace bbl::pal

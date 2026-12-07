@@ -13,6 +13,7 @@ import {
     buildStampInputsPath,
 } from "../src/build-stamp.js";
 import {
+    compilerClosureFiles,
     generationIsCurrent,
     generationOutputFingerprint,
     generationStampPath,
@@ -20,6 +21,7 @@ import {
     recordGeneration,
     refreshBuildStamp,
 } from "../src/generation-stamp.js";
+import { compilerDistSource } from "../src/repository-root.js";
 
 // The skip is only as safe as its miss conditions, so each one is
 // exercised over a synthetic generated tree: no record, an edited input,
@@ -198,4 +200,69 @@ test("the record keeps what the generation cost, for the next stage's schedule",
     writeFileSync(source, "export const probe = 3;\n");
     assert.equal(generationIsCurrent(scene, arguments_), false);
     assert.equal(historicalGenerationCostMs(scene.id), 42);
+});
+
+test("a --scene stamp invalidates when the scene's compile options change", () => {
+    const sceneArguments = ["dist/src/cli.js", "--scene", scene.id];
+    const registered = {
+        ...scene,
+        source,
+        title: "Probe Scene",
+        conditions: ["babylon-lite-rh"] as readonly string[],
+        parity: {
+            referenceSearch: "?seekTime=0",
+            attribution: { drawIds: false, triangleClusters: false },
+        },
+    };
+    assert.equal(
+        recordGeneration(registered, sceneArguments, Date.now()),
+        true,
+    );
+    assert.equal(generationIsCurrent(registered, sceneArguments), true);
+
+    assert.equal(
+        generationIsCurrent(
+            { ...registered, title: "Renamed Scene" },
+            sceneArguments,
+        ),
+        false,
+    );
+    assert.equal(
+        generationIsCurrent({ ...registered, conditions: [] }, sceneArguments),
+        false,
+    );
+    assert.equal(
+        generationIsCurrent(
+            {
+                ...registered,
+                parity: {
+                    ...registered.parity,
+                    referenceSearch: "?seekTime=1",
+                },
+            },
+            sceneArguments,
+        ),
+        false,
+    );
+    assert.equal(
+        generationIsCurrent(
+            {
+                ...registered,
+                parity: {
+                    ...registered.parity,
+                    attribution: { drawIds: true, triangleClusters: false },
+                },
+            },
+            sceneArguments,
+        ),
+        false,
+    );
+
+    const closure = compilerClosureFiles(compilerDistSource());
+    if (closure !== undefined) {
+        assert.ok(
+            closure.some((file) => file.endsWith("scene-registry.js")),
+            "compilerClosureFiles must include scene-registry.js so registry edits invalidate stamps",
+        );
+    }
 });

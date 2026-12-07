@@ -47,8 +47,6 @@ export function reachThinInstanceGpuCulling(
     )
         return false;
     reach("mesh:thin-instance-gpu-culling");
-    sceneManifest.recordThinInstanceGpuCulling(
-        mesh.sceneMeshIndex ?? mesh.sceneMeshProfileIndex,
-    );
+    sceneManifest.recordThinInstanceGpuCulling(mesh.sceneMeshIndex);
     return true;
 }

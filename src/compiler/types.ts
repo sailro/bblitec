@@ -2,15 +2,11 @@ import { type ValueMetadataKey } from "./values/metadata.js";
 import type { Value } from "./values/model.js";
 import type ts from "typescript";
 import type { SourceUnit } from "./source-units.js";
-import type { NativeExpression } from "./closure-captures.js";
 import type { CompileAdaptation } from "../fidelity.js";
 import type { AssetDecoderConfiguration } from "../asset-decoders.js";
 import type {
     NodeParticleBakeRequest,
     NodeParticleBuilder,
-    NodeParticleCamera,
-    NodeParticleGraphSource,
-    NodeParticleColumn,
     NodeParticleFrozenBufferRequest,
     NodeParticleRegistration,
     NodeParticleSetRequest,
@@ -19,17 +15,9 @@ import type {
 } from "../pinned-node-particle.js";
 import type { MaterialPluginManifest } from "../pinned-material-plugins.js";
 import type { PinnedStandardMaterialInput } from "../pinned-standard-variants.js";
-import type {
-    ShaderCreation,
-    ShaderRecipeLookup,
-} from "./shader-derivations.js";
-import type { ShaderMaterialView } from "./shader-material-views.js";
 import type { DataType } from "./data-types.js";
-import type { RegExpLayout } from "./regexp-grammar.js";
-import type { SceneNodeTransformDescriptor } from "../scene-node-transform-descriptor.js";
 import type { CompiledTextData } from "../pinned-text-data.js";
 import type { CompiledMeshWalk } from "../gltf-mesh-walks.js";
-import type { LocalCubemapPlan } from "../pinned-local-cubemap.js";
 import type { DeploymentOptions } from "./deployment.js";
 export type { Value } from "./values/model.js";
 export { optionalPresentCpp } from "./values/model.js";
@@ -1172,25 +1160,6 @@ export interface CompiledNodeParticles extends Omit<
     buffers: NodeParticleFrozenBufferRequest[];
 }
 
-/**
- * One engine handle collection as a compile-time value: the loop target the
- * inline shapes already resolve, plus — for an asset-derived collection —
- * the materialized asset whose document names the members.
- */
-export interface HandleCollectionInfo {
-    /** The property name as the source writes it (`animationGroups`). */
-    property: string;
-    /** The element's native type (`bbl::AnimationGroupHandle`). */
-    elementCppType: string;
-    engineCpp: string;
-    /**
-     * The materialized asset the collection came from. Present exactly for
-     * a loaded container's own collection; a scene-owned collection has no
-     * generation-known member list and keeps every operation runtime.
-     */
-    asset?: CompileAsset;
-}
-
 /** A proven whole-list walk over one container's renderables. */
 export interface AssetMeshWalk {
     readonly asset: CompileAsset;
@@ -2038,11 +2007,7 @@ export type ValueKind =
     | "task"
     | "texture"
     | "tuple"
-    /**
-     * A part of plain data the program holds where generation cannot read
-     * it (`unreadableValue`): it passes on with the data holding it, and
-     * every read of it refuses with its `unreadableRefusal`.
-     */
+    /** A value kind representing plain data that generation cannot read. */
     | "unreadable"
     | "void";
 
@@ -2114,201 +2079,21 @@ interface SceneTopologyState {
     }>;
 }
 
-/**
- * Collection size is independent of whether generation can name its
- * elements. Compiler state: written in place only through `writable()`.
- */
-export interface CollectionCardinality {
-    readonly kind: "array" | "keyed";
-    readonly count: number | undefined;
-    readonly keys?: Set<string | number | boolean>;
-    readonly varyingIn: Set<object>;
-}
-
-/**
- * One item of a generation-known list: an element as spelled, or a string
- * generation holds for a part not spelled (`node` is that part). An element
- * a called function returns is read `within` its parameters' bindings.
- */
-export interface StaticListItem {
-    readonly node: ts.Expression;
-    readonly text?: string;
-    /** Reads the item within the bindings it was spelled in. */
-    readonly within: <T>(read: () => T) => T;
-}
-
-interface AssetRootState {
-    readonly alternatives?: readonly AssetRootState[];
-}
-
 /** Storage, capture and expression facts shared by value kinds. */
 export type ValueBase = Omit<ValueFields, ValueMetadataKey>;
 
 /** Field types for payloads; producers use the discriminated Value type. */
 export interface ValueFields {
-    /** Closed packaged candidates of a generation-time Response. */
-    packagedSources?: readonly string[];
-    /** A fresh response read; only that exact expression proves unchanged bytes. */
-    fetchedBytes?: {
-        readonly expression: ts.CallExpression;
-        readonly sources: readonly string[];
-    };
-    ownedEngineCpp?: string;
-    /** Owned data wrapper for an engine reference crossing a stored boundary. */
-    storedEngineCpp?: string;
-    /** Stored engine/handle pair; cpp reads its raw handle member. */
-    resourceStorageCpp?: string;
-    /** One bound engine value; aliases and owning snapshots retain this identity. */
-    engineIdentity?: symbol;
     cpp: string;
-    /** Generation-known tag for scene-created retained DOM elements. */
-    uiTag?: string;
-    /** Host-page lookup whose native storage is initialized after engine creation. */
-    uiHostId?: string;
-    /** ID provenance of a nullable document lookup, without an existence proof. */
-    uiLookupId?: string;
-    /** This engine/surface/scene presents into a retained host canvas. */
-    surfaceCanvas?: true;
-    /** The engine created on this retained canvas; aliases preserve its ownership proof. */
-    canvasEngineIdentity?: symbol;
-    /** The scene was created on its engine's primary surface. */
-    scenePrimarySurface?: true;
     environmentAsset?: CompileAsset;
-    localCubemap?: {
-        readonly plan: LocalCubemapPlan;
-        readonly environments: readonly Value[];
-    };
-    /** The live DOMStringMap view returned by an element's `dataset`. */
-    uiDataset?: true;
-    /**
-     * Generation-known identity for one retained element construction site.
-     * Runtime loops may evaluate the site more than once, but every resulting
-     * element has the same statically-proven tag, classes, and child shape.
-     */
-    uiStaticId?: number;
-    /** Browser document.body carried through an inlined UI helper parameter. */
-    uiRoot?: true;
-    /** A retained UI element whose pixels come from the bounded Canvas2D IR. */
-    uiCanvas?: true;
-    /** The native presentation host's primary browser canvas. */
-    uiPrimaryCanvas?: true;
-    /** The 2D drawing-context view of the canvas handle in `cpp`. */
-    uiCanvasContext?: true;
-    /** A retained input whose source assigned the static type "file". */
-    uiFileInput?: true;
-    /** A retained anchor whose source assigned a document URL `href` (a link, not a download). */
-    uiLinkHref?: true;
-    /** A retained anchor whose source assigned a `download` name. */
-    uiDownload?: true;
-    /**
-     * Exact members held by a native array at this point in the source walk.
-     * Runtime storage preserves JavaScript array semantics while this complete
-     * snapshot lets generation-only consumers iterate known handles or records.
-     * Any mutation generation cannot enumerate clears it.
-     */
-    staticElements?: readonly Value[];
-    /** The sampled provider options retain callback identity and their initial matrix. */
-    nodeParticleProvider?: {
-        readonly callbackCpp: string;
-        readonly initialMatrixCpp: string;
-        readonly emitter: readonly [number, number, number];
-        readonly textureBaseUrl?: string;
-    };
-    /** Shared by aliases even after their generation-known elements are withdrawn. */
-    collectionCardinality?: CollectionCardinality;
     dataType?: DataType;
-    /** A pinned function retained as a compile-time alias of its intrinsic. */
-    intrinsicName?: string;
-    hostFunction?: "fetch" | "clipboard-write" | "gpu-request-adapter";
-    /** A RegExp's known flags and captures; absent when storage erased its grammar. */
-    regexpLayout?: RegExpLayout;
-    callbackDeclaration?:
-        | ts.Identifier
-        | ts.FunctionDeclaration
-        | ts.ArrowFunction
-        | ts.FunctionExpression
-        | ts.MethodDeclaration;
-    /**
-     * Runtime parameter types for a locally specialized recursive function.
-     * An undefined entry is a compile-time argument captured by the lambda.
-     */
-    nativeCallbackParameterTypes?: readonly (DataType | undefined)[];
-    /** Captured values learned from calls within one recursive specialization. */
-    nativeCallbackStaticArguments?: readonly (Value | undefined)[];
-    /** Undefined is also the native void return type. */
-    nativeCallbackReturnType?: DataType;
-    /** Scope-carrying record a function-valued property was read from. */
-    callbackRecordOwner?: Value;
-    /** The runtime identity of a function evaluation or its owned callback storage. */
-    runtimeCallbackIdentityCpp?: string;
-    /** JavaScript function identity retained by a materialized native callback. */
-    platformCallbackIdentity?: number;
-    /** Constructed class identity, retained when an inlined return wraps Value. */
-    classDeclaration?: ts.ClassLikeDeclaration;
-    /**
-     * The concrete classes a stored instance read as `classDeclaration` can
-     * be at run time, when there are several; absent when its class is exact.
-     */
-    classCandidates?: readonly ts.ClassLikeDeclaration[];
-    /** The class whose static fields this record holds: the value of a class name. */
-    classStatics?: ts.ClassLikeDeclaration;
-    /** A resolved builtin constructor retained through generation-known aliases. */
-    builtinConstructor?: "ResizeObserver" | "MutationObserver";
-    /**
-     * What the class's own type parameters stand for on this instance.
-     *
-     * A generic class's method body is written against `P`, and the checker
-     * answers with `P` wherever it is asked at the declaration. Carrying the
-     * instantiation on the receiver lets the type mapper substitute it while
-     * that body is inlined, so `new Workspace<Part>()` resolves `P[]` to
-     * `Part[]` and `new Workspace<Other>()` does not collide with it.
-     */
-    classTypeArguments?: ReadonlyMap<ts.Symbol, ts.Type>;
     /** The concrete native texture record produced by a texture factory. */
     textureStorage?: "file" | "pixels" | "solid" | "render" | "stored";
-    /** Borrowed 2D-array depth view returned by getCsmReceiverTexture: its native value is the generator. */
-    csmReceiverTexture?: true;
-    textureFile?: {
-        /** Packaged source used only when source dimensions are reached. */
-        readonly source?: string;
-        readonly entryFileName?: string;
-        /**
-         * The `loadTexture2D` options the call passed, when every one is a
-         * generation-known value: what a generation-time replay of the same
-         * load (`processAreaLightTexture`) hands the pinned loader.
-         */
-        readonly loaderOptions?: Readonly<
-            import("@babylonjs/lite").Texture2DOptions
-        >;
-    };
-    /** Statically decoded source dimensions for file-backed image textures. */
-    textureWidth?: number;
-    textureHeight?: number;
-    /**
-     * The pin's texture-OBJECT `invertY`, which is not `loadTexture2D`'s
-     * upload flip: `uploadCompressed` leaves it unset and `basis-loader.ts`
-     * sets it (texture-2d.ts / basis-loader.ts). Composition reads it —
-     * `lightmap-fragment.ts`'s `detect` folds it against `uAng` — so the
-     * producer states it rather than a consumer assuming a default.
-     */
-    textureObjectInvertY?: boolean;
-    /**
-     * The `Texture2D.uAng` a scene wrote on this texture before binding it.
-     *
-     * Upstream this is one number on one object, read at composition by the
-     * lightmap extension and at upload by the Standard UV transform. The
-     * write emits the record store either way; this is the same value at
-     * generation, for the composition half.
-     */
-    textureUvAng?: number;
     /**
      * Which `scenePbrMaterials` entry this value names. The pin's opt-in
      * setters mutate the material object they are handed, so a setter has
      * to reach the same record the creation did; the index is that object
-     * identity at compile time. It rides the material a
-     * `createPbrMaterial` returned, and a mesh a material was assigned
-     * to, which is how `setPbrSkybox(box.material)` resolves the record
-     * the assignment stored.
+     * identity at compile time.
      */
     scenePbrMaterialIndex?: number;
     /** This material was read from a mesh whose identity came from an asset. */
@@ -2316,229 +2101,40 @@ export interface ValueFields {
     /**
      * The container a PROVEN whole-list flatten is walking, on the member it
      * bound and on what is read off that member.
-     *
-     * A loaded material has no compile-time identity of its own, so a setter
-     * reaching one can only name the document its container composes. That is
-     * sound only when the loop is known to reach every renderable, which is
-     * why this rides the flatten walk's own binding and not the generic
-     * collection loop: `getContainerMeshes(a)` bound to a variable, or
-     * `a.meshes ?? []`, iterate the same handles without that proof.
      */
     assetWholeMeshList?: AssetMeshWalk;
-    /**
-     * A `createStandardMaterial` result, which is the family question
-     * `material.plugins` has to answer: the pin's Standard plugin bridge
-     * filters on `_buildGroup === standardGroupBuilder`, so a plugin on a
-     * grid, shader or node material composes nothing upstream and refuses
-     * here.
-     */
+    /** A `createStandardMaterial` result. */
     standardMaterial?: true;
     /** The 1-based Standard plugin signature baked into this material. */
     standardMaterialPluginIndex?: number;
     /** Feature-bearing Standard properties accumulated on this material. */
     standardMaterialInput?: PinnedStandardMaterialInput;
-    /**
-     * Native material fields whose source values are mutable JavaScript arrays.
-     *
-     * Babylon material objects retain those arrays by reference, so
-     * `markMaterialUboDirty(material)` must re-read their current components
-     * rather than keep the snapshot written by the original assignment. The
-     * map is shared by Value copies so a material stored in a class field keeps
-     * the bindings registered on its construction-site value.
-     */
-    materialUboArrayFields?: Map<string, NativeExpression>;
-    /**
-     * Which composed node graph a material value names.
-     *
-     * It rides a `parseNodeMaterialFromSnippet` result; the assignment that
-     * puts it on a mesh records the pair the caster list resolves against,
-     * so the mesh's own Value never carries it.
-     */
+    /** Which composed node graph a material value names. */
     nodeMaterialIndex?: number;
-    /**
-     * Which `sceneMeshes` entry this mesh value names, so a scene-code
-     * mesh can be resolved to the runtime handle the composed variant
-     * tables are keyed by: the asset renderables come first, in load
-     * order, and the scene meshes follow in creation order.
-     */
+    /** Which `sceneMeshes` entry this mesh value names. */
     sceneMeshIndex?: number;
-    /** A repeated native creation's profile, never a singleton mesh identity. */
-    sceneMeshProfileIndex?: number;
     /** Every possible creation profile of a finite mesh-handle selection. */
     possibleSceneMeshProfiles?: readonly number[];
-    /**
-     * This `createMeshFromData` mesh was handed at least one optional
-     * attribute stream whose presence is a run-time answer, so the
-     * attribute set the Standard and PBR variant keys need is not
-     * generation-known. Carried on the value because the refusal belongs at
-     * the material assignment, which is where the pairing exists.
-     */
-    runtimeMeshStreams?: true;
     /** Stable identity shared by every Value alias of one light handle. */
     lightIdentity?: LightIdentity;
-    /**
-     * Which `shadowGenerators` entry this generator value names. A light's
-     * assigned generator lives on `lightIdentity` so aliases observe it too.
-     */
+    /** Which `shadowGenerators` entry this generator value names. */
     shadowGeneratorIndex?: number;
-    /**
-     * The materialized asset an `asset` value was loaded from.
-     * `selectVariant` needs it the way the pin's own setter reaches
-     * `container.materialVariants`: through the object, not by name.
-     */
+    /** The materialized asset an `asset` value was loaded from. */
     asset?: CompileAsset;
     /**
      * Which of its document's containers a definite `loadGltf` made, in
      * load order: the composed rows follow it (`CompileAsset.containerCount`).
      */
     assetContainer?: number;
-    /**
-     * Compile-time state of one loaded glTF container's synthetic root.
-     *
-     * `CompileAsset` is keyed by source and can therefore back several native
-     * containers. Root mutation state must instead follow the handle value: an
-     * alias keeps this state, while another `loadGltf` call (even for the same
-     * source) receives a different one.
-     */
-    assetRootState?: AssetRootState;
-    /** Loader kind shared by a runtime selection of different asset sources. */
-    assetKind?: CompileAsset["kind"];
-    /**
-     * Set on the hierarchy `cloneTransformNode` returned for a glTF root.
-     * Both values use the asset handle as their native identity, but only
-     * the clone is an entity the source may add on its own: the original
-     * root is already owned by its container and adding it must not pull in
-     * the container-level animation/camera wiring a second time.
-     */
-    assetRootClone?: true;
-    /** A clone with a widened node type; asset projection must check its concrete handle. */
-    sceneNodeClone?: true;
-    /**
-     * The graph a `node-particle-graph` value carries, and — on a set, its
-     * systems and one of them — which recorded set it names. The program
-     * those calls append to is the scene's, not the value's, so only the
-     * index travels here.
-     */
-    nodeParticleGraph?: NodeParticleGraphSource;
-    /**
-     * What a `splat-fragment` value carries: the pinned export a scene
-     * imported, or the record it declared. Read at composition, where the
-     * pin's own splicer turns the list into one WGSL module.
-     */
-    splatFragment?: SplatFragmentManifest;
-    /** Which set, and which of its systems, in the manifest's own order. */
-    nodeParticleSetIndex?: number;
-    nodeParticleSystemIndex?: number;
-    /**
-     * For a pure-2D binding and its bridges: which
-     * `registerNodeParticleSet2D` request, and which bridge of it.
-     */
-    nodeParticleRequestIndex?: number;
-    nodeParticleBridgeIndex?: number;
-    /**
-     * The binding's systems are simulated natively every frame (lowered
-     * from the graph) rather than frozen at generation; its bridges and
-     * their systems and buffers carry the mark, since scene code reaches
-     * the generated registrar's mapping through them.
-     */
-    nodeParticleLive?: true;
-    nodeParticleColumn?: NodeParticleColumn;
-    /**
-     * For a `createTexture2DFromPixels` texture: what the bake driver needs
-     * to build the same texture in the browser. A particle system's texture
-     * is assigned in scene code, and the pin reads its width and height to
-     * partition the atlas, so the driver has to hold the real one.
-     */
-    pixelsTexture?: PixelsTextureSource;
-    /**
-     * Set on the `animation-group` a property clip produced. A glTF group
-     * is the engine handle its loader created, while
-     * `createPropertyAnimationGroup` returns the shared record the manager
-     * drives, and the two take different native entry points — so an
-     * operation serving one names the other with a source location instead
-     * of emitting C++ that would not compile. Absent means the handle form.
-     */
-    animationGroupSource?: "property";
-    /**
-     * For a handle that may be absent: the native boolean saying whether
-     * it is there. A search produces one — upstream's `find` returns
-     * `undefined` when nothing matched — and so does a record slot
-     * nothing filled, which carries `invalid_handle`. Either way the flag
-     * is what a scene's own guard reads, through `if`, `??` or a null
-     * comparison. A find the materialized asset resolved at generation
-     * carries the constant `"true"`, which is what folds the scene's own
-     * not-found guard away.
-     */
-    optionalFoundCpp?: string;
-    /**
-     * Whether the value was read from a slot that exists: a key `Map.get`
-     * found, the owner an optional chain reached, the element `pop()` or
-     * `shift()` removed, an index within the array. The value's own absence
-     * is one native state for a stored `null` and a missing slot alike; this
-     * flag tells `=== undefined` (no slot) from `=== null` (a stored null),
-     * and spells them apart.
-     */
-    slotFoundCpp?: string;
-    /**
-     * Which absent value an optional's empty state is where no expression's
-     * type says it: the settlement of a promise an optional call returned,
-     * whose awaited type joins the call's short-circuit `undefined`.
-     */
-    absence?: "undefined" | "null";
-    /** JavaScript truthiness when it differs from mere optional presence. */
-    truthinessCpp?: string;
-    /** An Error delivered by native device recovery, with the Error message contract. */
-    nativeError?: true;
-    /** Storage behind a nullable resource value whose `cpp` is its dereference. */
-    optionalStorageCpp?: string;
-    /**
-     * The DOM Event base view. It reuses the mouse-event Value kind so
-     * preventDefault follows the existing path, but exposes no typed mouse
-     * fields through an unsafe assertion.
-     */
-    platformEventBase?: true;
-    /** Native pointer token carrying JavaScript identity for a data object. */
-    objectIdentityCpp?: string;
-    /**
-     * For a `handle-collection` value: where the collection lives and, when
-     * it is asset-derived, which materialized asset decides its members.
-     */
-    handleCollection?: HandleCollectionInfo;
     engineCpp?: string;
-    /** A text vector alias retains the shared renderable, not copied components. */
-    textTransform?: import("./text-surface.js").TextTransform;
-    /** A node's observable transform object retains its owning handle. */
-    sceneNodeVector?: {
-        readonly owner: Value & { engineCpp: string };
-        readonly transform: SceneNodeTransformDescriptor;
-        readonly bound?: true;
-    };
-    /** An observable camera vector retains its original camera handle. */
-    cameraVector?: {
-        readonly owner: Value & { engineCpp: string };
-        readonly field: "position" | "target" | "up_vector";
-        readonly bound?: true;
-    };
-    geometryTask?: GeometryOutputTaskManifest;
     /** A geometry task attachment's pinned type, on the render texture naming it. */
     geometryAttachment?: GeometryTextureTypeName;
     /**
      * Set on a `render-texture` or `render-target-texture` whose texture is
-     * a depth attachment rather than a colour one. Two things make one: a
-     * geometry task's own depth, which is what a render task's `depth` may
-     * bind, and a render target that declared no colour format, because
-     * `rtt.ts` then hands its depth attachment to samplers.
-     *
-     * This is the ASPECT -- what sampling it gives you. `renderTextureSource`
-     * is the separate question of who owns it.
+     * a depth attachment rather than a colour one.
      */
     isDepthTexture?: true;
-    /**
-     * Which native `RenderTextureSource` a render texture names. The
-     * compiler knows it at every construction site, so a slot that accepts
-     * only some of them refuses the rest by name with a location, rather
-     * than leaving a backend to fail a binding at run time.
-     */
+    /** Which native `RenderTextureSource` a render texture names. */
     renderTextureSource?:
         | "render-target"
         | "geometry"
@@ -2546,27 +2142,6 @@ export interface ValueFields {
         | "geometry-depth"
         /** A texture a task publishes (an SSAO task's `outputTexture`). */
         | "task-output";
-    /**
-     * Which post-process pass a `task` value names. `outputTexture` reads it
-     * to resolve the internal target the pin's `prepareOutputTarget` creates,
-     * and a settable effect option resolves its parameter slot through it.
-     */
-    postProcessTask?: PostProcessTaskManifest;
-    /**
-     * Set instead when a `task` value names a composite. It records passes of
-     * its own, so it answers `updateUniforms` and `outputTexture` the same way
-     * -- but its parameters live on the passes the pin built, not on a slot a
-     * scene can name, so a setter on one is refused.
-     */
-    postProcessComposite?: PostProcessCompositeManifest;
-    /** Proven scene-render task factory result, including its constant aliases. */
-    renderTask?: true;
-    /** A render task whose target is proven single-sample. */
-    singleSampleTarget?: true;
-    /** Proven `createEffectRenderTask` result. */
-    effectTask?: true;
-    /** Proven `createCopyToTextureTask` result. */
-    copyTask?: true;
     /** Proven target descriptor retained by aliases for pass-signature admission. */
     renderTargetSignature?: {
         readonly hasColor: boolean;
@@ -2574,211 +2149,26 @@ export interface ValueFields {
         /** Undefined for a count the run decides. */
         readonly samples: 1 | 4 | undefined;
     };
-    /**
-     * Set instead when a `task` value names a screen-space effect. Its
-     * `outputTexture` is whichever target its composite ends on, and its
-     * settings are live record fields a scene may write.
-     */
-    screenSpaceTask?: ScreenSpaceTaskManifest;
-    /**
-     * Set when a `task` or `task-record` value names a `createSsaoTask`
-     * task, or a record it publishes.
-     */
-    ssaoTask?: SsaoTaskManifest;
     /** Which record a `task-record` value names. */
     taskRecord?: "temporal" | "half-resolution" | "motion-pruning";
     lightKind?: LightKind;
-    /**
-     * A camera's own construction, as static numbers, and the scene's
-     * reference to the camera it was assigned.
-     *
-     * One executed port reads the scene's camera rather than only the
-     * scene's own records: a node-particle graph's `UpdateFlowMapBlock`
-     * derives the view-projection at build, so the driver that runs that
-     * build has to hold the same camera. Everything in it is a literal the
-     * scene wrote, and a camera assembled any other way carries no program
-     * and refuses there.
-     */
-    cameraProgram?: NodeParticleCamera;
-    /** The camera value `scene.camera = ...` stored, by reference. */
-    sceneCamera?: Value;
-    /**
-     * The extra textures a custom-shader descriptor binds, as the native
-     * expressions that build them, in binding order. They ride the
-     * descriptor because that is what the layer or system is handed.
-     */
-    spriteCustomTextures?: readonly string[];
-    /** The corresponding shader identifiers, in the same binding order. */
-    spriteCustomTextureNames?: readonly string[];
-    /** One-based program index; zero is the stock sprite/billboard shader. */
-    spriteCustomShaderIndex?: number;
-    /**
-     * Generation-known depth mode for a 2D sprite-layer handle. This is handle
-     * metadata, not a materialized string value: `staticString` is reserved for
-     * actual compile-time strings and would otherwise change the native type of
-     * a sprite handle stored inside a data record or array.
-     */
-    spriteDepthMode?: "none" | "test" | "test-write";
     shaderVariant?: string;
-    /**
-     * The same name, but only for a program `createShaderMaterial` built
-     * from the entry's own WGSL.
-     *
-     * The line and linear-depth families also carry `shaderVariant`, and
-     * both settle their own instanced form from their options -- the line
-     * family even names the permutation. Only a scene-local program leaves
-     * that to the mesh, so only it is marked here.
-     */
+    /** Shader variant name for a program `createShaderMaterial` built from the entry's WGSL. */
     sceneShaderVariant?: string;
     /** Possible scene-local programs, distinct from a singleton material identity. */
     possibleSceneShaderVariants?: readonly string[];
-    /** The options `createShaderMaterial` read to create this material. */
-    shaderCreation?: ShaderCreation;
-    /** A recipe map's `get`: the map and the material it was keyed by. */
-    shaderRecipeLookup?: ShaderRecipeLookup;
-    /** A `createMaterialView` over a ShaderMaterial: its source and the programs it draws. */
-    shaderMaterialView?: ShaderMaterialView;
     /** Stable creation slot for a scene-owned material that escapes a scope. */
     sceneMaterialSlot?: number;
-    animationFrameRate?: string;
-    animationDuration?: string;
-    /**
-     * Which object kind an `animation-clip` value's paths bind to. A
-     * pinned path is resolved against whatever object the group was
-     * created with, so the clip and the target have to agree; the closed
-     * path table decides which kind each one names.
-     */
-    animationTargetKind?: "mesh" | "camera" | "record";
-    /** Static property paths carried from a property-animation clip. */
-    animationPaths?: readonly string[];
     staticNumber?: number;
     /** Generation-known boolean retained across readonly scalar bindings. */
     staticBoolean?: boolean;
     staticString?: string;
-    /**
-     * The generation-known contents of a `string[]`, carried on the value the
-     * way `staticString` carries one string.
-     *
-     * A native string vector's elements are not recoverable from its
-     * spelling, and an inlined call's parameter binding keeps the value while
-     * dropping the argument expression — so a list of ids reaching a handle
-     * property through a scene's own helper has nowhere else to travel. Set
-     * only where the whole list resolves statically, so a present field is a
-     * complete list rather than a partial one.
-     */
-    staticStrings?: readonly string[];
-    /** Runtime path selected from a compiler-packaged closed asset directory. */
-    dynamicAssetPathCpp?: string;
     /** Parsed payload carried only by a generation-time fetch response. */
     staticJson?: unknown;
-    tupleElements?: readonly Value[];
     recordProperties?: Readonly<Record<string, Value>>;
-    /** Mutable creation order for a compile-time record's data and accessor keys. */
-    recordPropertyOrder?: readonly string[];
-    /**
-     * The struct whose record a spread made each of these keys own from
-     * (`{ ...record }`): they are own in that record's order
-     * (`recordCreatedKeys`).
-     */
-    recordKeyStructs?: Readonly<Record<string, string>>;
-    /** Complete own-key order proven for a native record whose key set cannot change. */
-    recordOwnKeys?: readonly string[];
-    /**
-     * `recordOwnKeys` are what a binding's declaration proves of the object
-     * it creates, not a holder's view of an object the holder built.
-     */
-    declaredOwnKeys?: true;
-    /**
-     * The object literal whose object this record is: the literal at a field
-     * of a `const`'s literal, read where no write replaces that field.
-     */
-    recordLiteral?: ts.ObjectLiteralExpression;
-    /** Module namespace exports are live bindings and cannot be written through this record. */
-    moduleNamespace?: true;
-    /** Fields alias an already-retained native object; escaping must preserve those field references. */
-    retainedNativeRecord?: true;
-    /**
-     * Record properties that carry a function: either an identifier
-     * naming a local one, or a function literal written in place. The
-     * node the literal wrote is kept so a call through the property
-     * resolves and inlines exactly as a direct call does — which for the
-     * identifier form is the same resolver a direct call uses, and for
-     * the literal form is the callback path a function-literal argument
-     * already takes.
-     */
-    recordMethods?: Readonly<
-        Record<
-            string,
-            | ts.Identifier
-            | ts.ArrowFunction
-            | ts.FunctionExpression
-            | ts.MethodDeclaration
-        >
-    >;
-    /**
-     * Record properties declared with `get`. The accessor is kept
-     * rather than its value, so each read re-evaluates it.
-     */
-    recordGetters?: Readonly<Record<string, ts.GetAccessorDeclaration>>;
-    /** Class or object properties declared with `set`; assignment evaluates the body. */
-    recordSetters?: Readonly<Record<string, ts.SetAccessorDeclaration>>;
-    /** Native map materialized for a runtime-valued record in one emitted scope. */
-    runtimeRecordCpp?: string;
-    /** Heap container retained by an escaping compile-time record. */
-    sharedRecordContainer?: true;
-    /** Shared across compiler aliases of one native scene. */
-    sceneEnvironmentState?: {
-        readonly rotationSet: boolean;
-        readonly hasTexturedSkybox: boolean;
-    };
     /** Shared across aliases of one native scene. */
     sceneTopologyState?: SceneTopologyState;
-    /**
-     * Shared across compiler aliases of one clustered light container.
-     *
-     * The rows accumulate as scene code calls `createClusteredPointLight` /
-     * `createClusteredSpotLight`, and `addClusteredLightContainer` freezes
-     * them: the pin's own `buildClusteredLightGpuState` bakes the light
-     * capacity and the point-versus-spot data layout there and throws if
-     * either grows, so a light created afterwards refuses at generation
-     * rather than reaching a state that cannot hold it.
-     */
-    clusteredContainerState?: ClusteredContainerState;
-    /** The layer an `addSprite2D` handle lives in, which its animation
-     *  target names beside the sprite's own id. */
-    spriteLayerCpp?: string;
-    browserValue?:
-        | { readonly kind: "boolean"; readonly value: boolean }
-        | { readonly kind: "number"; readonly value: number }
-        | { readonly kind: "null" }
-        | { readonly kind: "undefined" }
-        | { readonly kind: "dom-rect" }
-        /** A console method read as a value (`log = console.error`): a call through it reports. */
-        | { readonly kind: "console-method" }
-        | {
-              readonly kind: "object";
-              readonly primaryCanvas?: true;
-              readonly moduleUrl?: true;
-              /** The top-level Window, whatever alias names it (`parent`, `top`). */
-              readonly window?: true;
-          }
-        | { readonly kind: "search-params"; readonly search: string }
-        | { readonly kind: "string"; readonly value: string };
-    nodeBlockLoader?: Pick<
-        CompiledNodeMaterial,
-        "blockEmitters" | "pinnedBlockLoader"
-    >;
-    cameraKind?: "arc-rotate" | "free" | "geospatial";
     msaaSamples?: 1 | 4 | "runtime";
-    directMorphCompatible?: boolean;
-    morphTarget?: {
-        readonly positionsCpp: string;
-        readonly normalsCpp: string;
-        readonly vertexCountCpp: string;
-        readonly weightCpp: string;
-        /** The mesh the data is attached to, which a weights update names. */
-        readonly mesh?: Value;
-    };
 }
 
 export type Feature =

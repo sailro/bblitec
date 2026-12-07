@@ -132,7 +132,6 @@ function dataArgument(
     if (value.staticString !== undefined) return value.staticString;
     if (value.staticNumber !== undefined) return value.staticNumber;
     if (value.staticBoolean !== undefined) return value.staticBoolean;
-    if (value.staticStrings !== undefined) return value.staticStrings;
     const node = unwrapExpression(expression);
     const declaration =
         ts.isCallExpression(node) && ts.isIdentifier(node.expression)

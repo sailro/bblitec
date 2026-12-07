@@ -6,6 +6,11 @@
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
+    jsConcat,
+    jsNumberToString,
+    jsTypedArraySet,
+} from "../compiler/js-cpp-spelling.js";
+import {
     generationValue,
     type GenerationValue,
     possibleValues,
@@ -33,6 +38,7 @@ import {
     typedArrayClassElementCpp,
 } from "../compiler/data-types/typed-arrays.js";
 import { walkFunction } from "./walk.js";
+import { BUILTIN_ACCESSOR_KEYS } from "../compiler/shared-tables.js";
 import {
     STORAGE_METHODS,
     storageValue,
@@ -60,7 +66,10 @@ import {
     PERFORMANCE_TIME_ORIGIN_CPP,
 } from "../compiler/clocks.js";
 import { CANCELS, SCHEDULERS } from "../compiler/schedulers.js";
-import { windowLocationStoreCpp } from "../compiler/window-events.js";
+import {
+    documentVisibilityCpp,
+    windowLocationStoreCpp,
+} from "../compiler/window-events.js";
 import {
     DATE_FIELD_METHODS,
     dateFieldMethod,
@@ -161,98 +170,221 @@ export type Held =
     | "bigint"
     | "value"
     | "void"
-    | `handle:${EngineObjectKind}`
-    /** A native struct (`IrStorage.nativeStructs`), by reference. */
-    | `struct:${number}`
-    /** A native typed array of the elements its suffix holds. */
-    | `array:${string}`
-    /** A native map of the keys and values its suffix holds (`key|value`). */
-    | `map:${string}`
-    /** A native map's entry a `for...of` gives, of the key and value its suffix holds (`key|value`). */
-    | `entry:${string}`
-    /** A native set of the members its suffix holds. */
-    | `set:${string}`
-    /** A native dictionary (`Record<string, V>`) of the values its suffix holds. */
-    | `dictionary:${string}`
     /** A native DataView (`bbl::js::DataView`). */
     | "dataview"
-    /** A primitive or native value that may be absent (`std::optional`): `optional:<null|undefined>:<held>`. */
-    | `optional:${"null" | "undefined"}:${string}`
-    /** A native closure: the cells of the function its suffix numbers. */
-    | `closure:${number}`
-    /** A native typed array of the C++ elements its suffix names. */
-    | `typed:${string}`;
+    | { readonly kind: "handle"; readonly handle: EngineObjectKind }
+    /** A native struct (`IrStorage.nativeStructs`), by reference. */
+    | { readonly kind: "struct"; readonly id: number }
+    /** A native typed array of `element`. */
+    | { readonly kind: "array"; readonly element: Held }
+    /** A native map of `key` to `value`. */
+    | { readonly kind: "map"; readonly key: Held; readonly value: Held }
+    /** A native map's entry a `for...of` gives, of `key` and `value`. */
+    | { readonly kind: "entry"; readonly key: Held; readonly value: Held }
+    /** A native set of `key`. */
+    | { readonly kind: "set"; readonly key: Held }
+    /** A native dictionary (`Record<string, V>`) of `value`. */
+    | { readonly kind: "dictionary"; readonly value: Held }
+    /** A primitive or native value that may be absent (`std::optional`). */
+    | {
+          readonly kind: "optional";
+          readonly absent: "null" | "undefined";
+          readonly value: Held;
+      }
+    /** A native closure: the cells of the function `fn` numbers. */
+    | { readonly kind: "closure"; readonly fn: number }
+    /** A native typed array of the C++ elements `elementType` names. */
+    | { readonly kind: "typed"; readonly elementType: string };
 
-/** The suffix of a held kind of `prefix` (`array:number`'s `number`); undefined for another kind. */
-function heldSuffix(kind: Held, prefix: string): string | undefined {
-    return kind.startsWith(prefix) ? kind.slice(prefix.length) : undefined;
+export function heldHandle(handle: EngineObjectKind): Held {
+    return { kind: "handle", handle };
+}
+
+export function heldStruct(id: number): Held {
+    return { kind: "struct", id };
+}
+
+export function heldArray(element: Held): Held {
+    return { kind: "array", element };
+}
+
+export function heldMap(key: Held, value: Held): Held {
+    return { kind: "map", key, value };
+}
+
+export function heldEntry(key: Held, value: Held): Held {
+    return { kind: "entry", key, value };
+}
+
+export function heldSet(key: Held): Held {
+    return { kind: "set", key };
+}
+
+export function heldDictionary(value: Held): Held {
+    return { kind: "dictionary", value };
+}
+
+export function heldOptional(absent: "null" | "undefined", value: Held): Held {
+    return { kind: "optional", absent, value };
+}
+
+export function heldClosure(fn: number): Held {
+    return { kind: "closure", fn };
+}
+
+export function heldTyped(elementType: string): Held {
+    return { kind: "typed", elementType };
+}
+
+/** Structural equality for `Held` kinds, including nested containers and optionals. */
+export function heldEquals(left: Held, right: Held): boolean {
+    if (left === right) return true;
+    if (typeof left === "string" || typeof right === "string") return false;
+    switch (left.kind) {
+        case "handle":
+            return right.kind === "handle" && left.handle === right.handle;
+        case "struct":
+            return right.kind === "struct" && left.id === right.id;
+        case "array":
+            return (
+                right.kind === "array" &&
+                heldEquals(left.element, right.element)
+            );
+        case "map":
+            return (
+                right.kind === "map" &&
+                heldEquals(left.key, right.key) &&
+                heldEquals(left.value, right.value)
+            );
+        case "entry":
+            return (
+                right.kind === "entry" &&
+                heldEquals(left.key, right.key) &&
+                heldEquals(left.value, right.value)
+            );
+        case "set":
+            return right.kind === "set" && heldEquals(left.key, right.key);
+        case "dictionary":
+            return (
+                right.kind === "dictionary" &&
+                heldEquals(left.value, right.value)
+            );
+        case "optional":
+            return (
+                right.kind === "optional" &&
+                left.absent === right.absent &&
+                heldEquals(left.value, right.value)
+            );
+        case "closure":
+            return right.kind === "closure" && left.fn === right.fn;
+        case "typed":
+            return (
+                right.kind === "typed" && left.elementType === right.elementType
+            );
+    }
+}
+
+/** Human-readable formatting of a `Held` kind for diagnostics and refusal messages. */
+export function formatHeld(kind: Held): string {
+    if (typeof kind === "string") return kind;
+    switch (kind.kind) {
+        case "handle":
+            return `handle:${kind.handle}`;
+        case "struct":
+            return `struct:${kind.id}`;
+        case "array":
+            return `array:${formatHeld(kind.element)}`;
+        case "map":
+            return `map:${formatHeld(kind.key)}|${formatHeld(kind.value)}`;
+        case "entry":
+            return `entry:${formatHeld(kind.key)}|${formatHeld(kind.value)}`;
+        case "set":
+            return `set:${formatHeld(kind.key)}`;
+        case "dictionary":
+            return `dictionary:${formatHeld(kind.value)}`;
+        case "optional":
+            return `optional:${kind.absent}:${formatHeld(kind.value)}`;
+        case "closure":
+            return `closure:${kind.fn}`;
+        case "typed":
+            return `typed:${kind.elementType}`;
+    }
+}
+
+/** The engine object a value held as `kind` is the handle of, if it is one. */
+export function handleOf(kind: Held): EngineObjectKind | undefined {
+    return typeof kind === "object" && kind.kind === "handle"
+        ? kind.handle
+        : undefined;
 }
 
 /** The struct a native struct reference holds. */
 export function structOf(kind: Held): number | undefined {
-    const id = heldSuffix(kind, "struct:");
-    return id === undefined ? undefined : Number(id);
+    return typeof kind === "object" && kind.kind === "struct"
+        ? kind.id
+        : undefined;
 }
 
 /** The elements a native array holds. */
 export function elementsOf(kind: Held): Held | undefined {
-    return heldSuffix(kind, "array:") as Held | undefined;
+    return typeof kind === "object" && kind.kind === "array"
+        ? kind.element
+        : undefined;
 }
 
 /** A primitive or native value that may be absent: the absent value it stands for, and its value's kind. */
 export function optionalOf(
     kind: Held,
 ): { readonly absent: "null" | "undefined"; readonly value: Held } | undefined {
-    const match = /^optional:(null|undefined):(.+)$/.exec(kind);
-    return match
-        ? {
-              absent: match[1] as "null" | "undefined",
-              value: match[2] as Held,
-          }
+    return typeof kind === "object" && kind.kind === "optional"
+        ? { absent: kind.absent, value: kind.value }
         : undefined;
-}
-
-/** The `key|value` pair of kinds a held kind of `prefix` names. */
-function keyAndValue(
-    kind: Held,
-    prefix: string,
-): { readonly key: Held; readonly value: Held } | undefined {
-    const pair = heldSuffix(kind, prefix);
-    if (pair === undefined) return undefined;
-    const separator = pair.indexOf("|");
-    return {
-        key: pair.slice(0, separator) as Held,
-        value: pair.slice(separator + 1) as Held,
-    };
 }
 
 /** The keys and values a native map holds. */
 export function entriesOf(
     kind: Held,
 ): { readonly key: Held; readonly value: Held } | undefined {
-    return keyAndValue(kind, "map:");
+    return typeof kind === "object" && kind.kind === "map"
+        ? { key: kind.key, value: kind.value }
+        : undefined;
 }
 
 /** The key and value of a native map's entry a `for...of` gives. */
 export function entryOf(
     kind: Held,
 ): { readonly key: Held; readonly value: Held } | undefined {
-    return keyAndValue(kind, "entry:");
+    return typeof kind === "object" && kind.kind === "entry"
+        ? { key: kind.key, value: kind.value }
+        : undefined;
 }
 
 /** The members a native set holds. */
 export function membersOf(kind: Held): Held | undefined {
-    return heldSuffix(kind, "set:") as Held | undefined;
+    return typeof kind === "object" && kind.kind === "set"
+        ? kind.key
+        : undefined;
 }
 
 /** The values a native dictionary (`Record<string, V>`) holds. */
 export function dictionaryOf(kind: Held): Held | undefined {
-    return heldSuffix(kind, "dictionary:") as Held | undefined;
+    return typeof kind === "object" && kind.kind === "dictionary"
+        ? kind.value
+        : undefined;
 }
 
 /** The C++ elements of a native typed array (`bbl::js::TypedArray`). */
 export function typedOf(kind: Held): string | undefined {
-    return heldSuffix(kind, "typed:");
+    return typeof kind === "object" && kind.kind === "typed"
+        ? kind.elementType
+        : undefined;
+}
+
+/** The function a native closure calls, by its index in the program: its cells are what it holds. */
+export function closureOf(kind: Held): number | undefined {
+    return typeof kind === "object" && kind.kind === "closure"
+        ? kind.fn
+        : undefined;
 }
 
 /** A constant operand's value. */
@@ -265,6 +397,8 @@ export interface IntrinsicOperand {
     readonly held: Held;
     /** A receiver read the call reads in place (`Spelled.borrowed`). */
     readonly borrowed?: string;
+    /** The source node of an IR `await` emitted while spelling this operand, if any. */
+    readonly awaitNode?: ts.Node;
     readonly spread: boolean;
     /** Its value where it is a constant. */
     readonly constant: { readonly value: IntrinsicConstant } | undefined;
@@ -369,10 +503,11 @@ export interface IntrinsicSpelling {
      */
     servedEventMethod(): boolean;
     /**
-     * The document's live href where the program navigates its window
-     * (`runtimeLocationHrefCpp`); undefined where it does not.
+     * The document's live location where the program navigates its window
+     * (`runtimeLocationSearchCpp`, `runtimeLocationHrefCpp`); undefined where it does not.
      */
-    documentHref(): string | undefined;
+    runtimeLocation():
+        { readonly search: string; readonly href: string } | undefined;
 }
 
 /** An intrinsic's C++ and how its result is held. */
@@ -385,6 +520,14 @@ type Speller = (
     call: IntrinsicCall,
     spelling: IntrinsicSpelling,
 ) => SpelledIntrinsic;
+
+/** An intrinsic row carrying its native features and optional IR runtime header. */
+interface NativeIntrinsicRow {
+    readonly name: string;
+    readonly spell: Speller;
+    readonly features: readonly Feature[];
+    readonly header?: string;
+}
 
 const infinity = "std::numeric_limits<double>::infinity()";
 
@@ -549,13 +692,11 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const element = nativeElements(call, spelling);
             // Held as a primitive that may be absent: none when empty.
             const result = call.result;
-            if (
-                result?.startsWith("optional:") &&
-                result.endsWith(`:${element}`)
-            )
+            const optional = result ? optionalOf(result) : undefined;
+            if (optional && heldEquals(optional.value, element))
                 return {
                     cpp: `bbl::ir::native_pop_optional(${call.receiver!.cpp})`,
-                    held: result,
+                    held: result!,
                 };
             return {
                 cpp: `bbl::ir::native_pop(${call.receiver!.cpp})`,
@@ -640,7 +781,7 @@ export const NATIVE_ARRAY_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             const [callback] = plainArguments(call, spelling, 1, 1);
             if (
                 method === "find" &&
-                !nativeElements(call, spelling).startsWith("struct:")
+                structOf(nativeElements(call, spelling)) === undefined
             )
                 spelling.refuse(
                     "find over native primitives is not spelled yet.",
@@ -695,9 +836,13 @@ export const NATIVE_MAP_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             // Held dynamically: undefined where absent; held as a primitive
             // that may be absent: none there.
             const result = call.result;
-            if (result?.startsWith("optional:") && result.endsWith(`:${value}`))
-                return { cpp: `bbl::ir::native_map_find${read}`, held: result };
-            return call.result === "value" && !value.startsWith("struct:")
+            const optional = result ? optionalOf(result) : undefined;
+            if (optional && heldEquals(optional.value, value))
+                return {
+                    cpp: `bbl::ir::native_map_find${read}`,
+                    held: result!,
+                };
+            return call.result === "value" && structOf(value) === undefined
                 ? { cpp: `bbl::ir::native_map_value${read}`, held: "value" }
                 : { cpp: `bbl::ir::native_map_get${read}`, held: value };
         },
@@ -748,29 +893,42 @@ export const NATIVE_SPREAD_INTRINSICS: ReadonlySet<string> = new Set([
     "Math.max",
 ]);
 
+type NativeContainerKind = "collection" | "typed" | "dataview" | "array";
+
+function nativeContainerMembers(
+    entries: Readonly<
+        Record<string, { readonly key: string; readonly nativeMember?: string }>
+    >,
+): Readonly<Record<string, string>> {
+    const members: Record<string, string> = {};
+    for (const entry of Object.values(entries)) {
+        if (entry.nativeMember !== undefined) {
+            members[entry.key] = entry.nativeMember;
+        }
+    }
+    return members;
+}
+
 /**
  * The properties a native container answers, by its kind (a map's or a
  * set's, a typed array's, a DataView's, an array's), each with the native
- * member it reads.
+ * member it reads — derived from `BUILTIN_ACCESSOR_KEYS`.
  */
-const NATIVE_CONTAINER_PROPERTIES = {
-    collection: { size: "size" },
-    typed: {
-        length: "size",
-        byteLength: "byte_length",
-        byteOffset: "byte_offset",
-    },
-    dataview: { byteLength: "byte_length", byteOffset: "byte_offset" },
-    array: { length: "size" },
-} as const;
+const NATIVE_CONTAINER_PROPERTIES: Readonly<
+    Record<NativeContainerKind, Readonly<Record<string, string>>>
+> = {
+    collection: nativeContainerMembers(BUILTIN_ACCESSOR_KEYS.collection),
+    typed: nativeContainerMembers(BUILTIN_ACCESSOR_KEYS.typed),
+    dataview: nativeContainerMembers(BUILTIN_ACCESSOR_KEYS.dataview),
+    array: nativeContainerMembers(BUILTIN_ACCESSOR_KEYS.array),
+};
 
 /** The native member a native container's property reads (`NATIVE_CONTAINER_PROPERTIES`); undefined for another property. */
 export function nativeContainerProperty(
     kind: keyof typeof NATIVE_CONTAINER_PROPERTIES,
     name: string,
 ): string | undefined {
-    const properties: Readonly<Record<string, string>> =
-        NATIVE_CONTAINER_PROPERTIES[kind];
+    const properties = NATIVE_CONTAINER_PROPERTIES[kind];
     return Object.hasOwn(properties, name) ? properties[name] : undefined;
 }
 
@@ -815,7 +973,13 @@ export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "set",
         (call, spelling) => ({
-            cpp: `bbl::js::typed_array_set(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, call.receiver!.held)}, ${call.arguments[1] ? spelling.convert(call.arguments[1], "number") : "0.0"})`,
+            cpp: jsTypedArraySet(
+                call.receiver!.cpp,
+                spelling.convert(call.arguments[0]!, call.receiver!.held),
+                call.arguments[1]
+                    ? spelling.convert(call.arguments[1], "number")
+                    : "0.0",
+            ),
             held: "void",
         }),
     ],
@@ -893,7 +1057,7 @@ export function nativeArrayConstruction(
             };
         };
     const typed = typedArrayClassElementCpp(name);
-    if (typed && result.startsWith("typed:"))
+    if (typed && typedOf(result) !== undefined)
         // A typed array of a length, of a native number array's elements,
         // or a view of an ArrayBuffer (a dynamic value) at an offset.
         return (call, spelling) => {
@@ -906,8 +1070,8 @@ export function nativeArrayConstruction(
             return {
                 cpp: !source
                     ? `${type}()`
-                    : source.held === "array:number" ||
-                        source.held.startsWith("typed:")
+                    : elementsOf(source.held) === "number" ||
+                        typedOf(source.held) !== undefined
                       ? `bbl::ir::native_typed_from<${typed}>(${source.cpp})`
                       : source.held === "value"
                         ? `bbl::ir::native_typed_view<${typed}>(${source.cpp}, ${offset ? spelling.convert(offset, "number") : "0.0"}${length ? `, ${spelling.convert(length, "number")}` : ""})`
@@ -915,23 +1079,24 @@ export function nativeArrayConstruction(
                 held: result,
             };
         };
-    if (name === "Map" && result.startsWith("map:"))
+    if (name === "Map" && entriesOf(result) !== undefined)
         return (call, spelling) => {
             plainArguments(call, spelling, 0, 0);
             return { cpp: `${type}()`, held: result };
         };
     // A set, empty or of a native array's elements.
-    if (name === "Set" && result.startsWith("set:"))
+    const setMember = membersOf(result);
+    if (name === "Set" && setMember !== undefined)
         return (call, spelling) => {
             const [members] = plainArguments(call, spelling, 0, 1);
             return {
                 cpp: members
-                    ? `${type}(${spelling.convert(members, `array:${result.slice(4)}` as Held)})`
+                    ? `${type}(${spelling.convert(members, heldArray(setMember))})`
                     : `${type}()`,
                 held: result,
             };
         };
-    if (name !== "Array" || !result.startsWith("array:")) return undefined;
+    if (name !== "Array" || elementsOf(result) === undefined) return undefined;
     return (call, spelling) => {
         const [length] = plainArguments(call, spelling, 0, 1);
         return {
@@ -953,7 +1118,7 @@ function mathRows(): [string, Speller][] {
                 (member === "max" || member === "min") &&
                 call.arguments.length === 1 &&
                 spread!.spread &&
-                spread!.held === "array:number"
+                elementsOf(spread!.held) === "number"
             )
                 return {
                     cpp: `bbl::ir::native_extremum(${spread!.cpp}, ${member === "max"})`,
@@ -1121,8 +1286,9 @@ function element(
     what: string,
     refusal = `${what} is not a DOM element the IR holds.`,
 ): string {
-    return operand?.held === "handle:ui-element" || operand?.held === "value"
-        ? spelling.convert(operand, "handle:ui-element")
+    return (operand && handleOf(operand.held) === "ui-element") ||
+        operand?.held === "value"
+        ? spelling.convert(operand, heldHandle("ui-element"))
         : spelling.refuse(refusal);
 }
 
@@ -1184,7 +1350,7 @@ function uiRows(): [string, Speller][] {
                     ? cppStringLiteral(only.toLowerCase())
                     : spelling.convert(tag!, "string"),
             ),
-            held: "handle:ui-element",
+            held: heldHandle("ui-element"),
         };
     };
     /**
@@ -1219,7 +1385,7 @@ function uiRows(): [string, Speller][] {
                     : spelling.convert(tag!, "string"),
                 true,
             ),
-            held: "handle:ui-element",
+            held: heldHandle("ui-element"),
         };
     };
     /**
@@ -1397,7 +1563,7 @@ function uiRows(): [string, Speller][] {
             return found
                 ? {
                       cpp: markupElement(call, spelling, found),
-                      held: "handle:ui-element",
+                      held: heldHandle("ui-element"),
                   }
                 : unmarkedQuery(root, closest)(call, spelling);
         };
@@ -1475,7 +1641,7 @@ function uiRows(): [string, Speller][] {
                         ),
                         element(child, spelling, "A removed child"),
                     ),
-                    held: "handle:ui-element",
+                    held: heldHandle("ui-element"),
                 };
             },
         ],
@@ -1526,7 +1692,7 @@ function uiRows(): [string, Speller][] {
                         ),
                         element(child, spelling, "An appended child"),
                     ),
-                    held: "handle:ui-element",
+                    held: heldHandle("ui-element"),
                 };
             },
         ],
@@ -1543,7 +1709,7 @@ function uiRows(): [string, Speller][] {
                     );
                 return {
                     cpp: element(call.receiver, spelling, "A canvas"),
-                    held: "handle:ui-element",
+                    held: heldHandle("ui-element"),
                 };
             },
         ],
@@ -1876,92 +2042,134 @@ export const IR_DOCUMENT_ROOTS: ReadonlyMap<string, "Html" | "Head" | "Body"> =
 /**
  * The library globals read as values: the program's engine's document
  * roots (`IR_DOCUMENT_ROOTS`), each a retained UI element, spelled on the
- * engine where it is read (`IntrinsicSpelling.engine`), and others.
+ * engine where it is read (`IntrinsicSpelling.engine`), document visibility
+ * on the program's engine (`documentVisibilityCpp`), a navigating page's
+ * location (`IntrinsicSpelling.runtimeLocation`), and others.
  */
 export const IR_GLOBAL_VALUES: ReadonlyMap<
     string,
-    (spelling: IntrinsicSpelling) => SpelledIntrinsic
-> = new Map(
-    [...IR_DOCUMENT_ROOTS]
-        .map(
-            ([name, part]): [
-                string,
-                (spelling: IntrinsicSpelling) => SpelledIntrinsic,
-            ] => [
-                name,
-                (spelling) => ({
-                    cpp: uiDocumentRootCpp(domEngine(spelling), part),
-                    held: "handle:ui-element",
-                }),
-            ],
-        )
-        .concat([
-            // A worker module's global, its messaging target
-            // (`bbl::ir::WorkerGlobal`).
-            [
-                "self",
-                (spelling) =>
-                    spelling.workerModule()
-                        ? {
-                              cpp: "bbl::ir::box_engine(bbl::ir::WorkerGlobal{})",
-                              held: "value",
-                          }
-                        : spelling.refuse(
-                              "self outside a worker module is not spelled yet.",
+    (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined
+> = new Map<
+    string,
+    (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined
+>([
+    ...[...IR_DOCUMENT_ROOTS].map(
+        ([name, part]): [
+            string,
+            (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined,
+        ] => [
+            name,
+            (spelling) => ({
+                cpp: uiDocumentRootCpp(domEngine(spelling), part),
+                held: heldHandle("ui-element"),
+            }),
+        ],
+    ),
+    // A worker module's global, its messaging target
+    // (`bbl::ir::WorkerGlobal`).
+    [
+        "self",
+        (spelling) =>
+            spelling.workerModule()
+                ? {
+                      cpp: "bbl::ir::box_engine(bbl::ir::WorkerGlobal{})",
+                      held: "value",
+                  }
+                : spelling.refuse(
+                      "self outside a worker module is not spelled yet.",
+                  ),
+    ],
+    // The focused element (`ui_active_element`).
+    [
+        "document.activeElement",
+        (spelling) => ({
+            cpp: `bbl::ui_active_element(${domEngine(spelling)})`,
+            held: heldHandle("ui-element"),
+        }),
+    ],
+    // The document's visibility, on the program's engine (`documentVisibilityCpp`).
+    ...(["hidden", "visibilityState"] as const).map(
+        (
+            property,
+        ): [
+            string,
+            (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined,
+        ] => [
+            `document.${property}`,
+            (spelling) => {
+                const engine = spelling.programEngine();
+                return engine
+                    ? {
+                          cpp: documentVisibilityCpp(
+                              `${engine}.document_hidden`,
+                              property,
                           ),
-            ],
-            // The focused element (`ui_active_element`).
-            [
-                "document.activeElement",
-                (spelling) => ({
-                    cpp: `bbl::ui_active_element(${domEngine(spelling)})`,
-                    held: "handle:ui-element",
-                }),
-            ],
-            [
-                "performance.timeOrigin",
-                () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
-            ],
-            // `fetch` as a function value: the platform's whole fetch, its
-            // input's URL and its init's signal and headers read at run
-            // time (`bbl::ir::fetch_function_value`).
-            [
-                "fetch",
-                (spelling) => {
-                    if (!spelling.realm())
-                        spelling.refuse(
-                            "fetch read as a value outside an application realm is not spelled yet.",
-                        );
-                    return {
-                        cpp: "bbl::ir::fetch_function_value()",
-                        held: "value",
-                    };
-                },
-            ],
-            ...(["innerWidth", "innerHeight"] as const).map(
-                (
-                    name,
-                ): [
-                    string,
-                    (spelling: IntrinsicSpelling) => SpelledIntrinsic,
-                ] => [
-                    name,
-                    (spelling) => ({
-                        cpp: windowViewportSizeCpp(
-                            name === "innerWidth" ? "width" : "height",
-                            spelling.realm()
-                                ? undefined
-                                : (spelling.engine() ??
-                                      spelling.refuse(
-                                          "A window size in a program without its engine is not spelled yet.",
-                                      )),
-                        ),
-                        held: "number",
-                    }),
-                ],
-            ),
-        ]),
-);
+                          held: property === "hidden" ? "boolean" : "string",
+                      }
+                    : undefined;
+            },
+        ],
+    ),
+    // A navigating page's location, read at run time.
+    ...(["search", "href"] as const).map(
+        (
+            property,
+        ): [
+            string,
+            (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined,
+        ] => [
+            `location.${property}`,
+            (spelling) => {
+                const location = spelling.runtimeLocation();
+                return location
+                    ? { cpp: location[property], held: "string" }
+                    : undefined;
+            },
+        ],
+    ),
+    [
+        "performance.timeOrigin",
+        () => ({ cpp: PERFORMANCE_TIME_ORIGIN_CPP, held: "number" }),
+    ],
+    // `fetch` as a function value: the platform's whole fetch, its
+    // input's URL and its init's signal and headers read at run
+    // time (`bbl::ir::fetch_function_value`).
+    [
+        "fetch",
+        (spelling) => {
+            if (!spelling.realm())
+                spelling.refuse(
+                    "fetch read as a value outside an application realm is not spelled yet.",
+                );
+            return {
+                cpp: "bbl::ir::fetch_function_value()",
+                held: "value",
+            };
+        },
+    ],
+    ...(["innerWidth", "innerHeight"] as const).map(
+        (
+            name,
+        ): [
+            string,
+            (spelling: IntrinsicSpelling) => SpelledIntrinsic | undefined,
+        ] => [
+            name,
+            (spelling) => ({
+                cpp: windowViewportSizeCpp(
+                    name === "innerWidth" ? "width" : "height",
+                    spelling.realm()
+                        ? undefined
+                        : (spelling.engine() ??
+                              spelling.refuse(
+                                  "A window size in a program without its engine is not spelled yet.",
+                              )),
+                ),
+                held: "number",
+            }),
+        ],
+    ),
+]);
 
 /**
  * The listener family an element's listener for `type` joins: a named one,
@@ -2091,7 +2299,10 @@ function mediaQueryListener(
         spelling.refuse(
             "A media query list's listener other than a 'change' one of a program function declaring no parameter is not spelled yet.",
         );
-    const query = spelling.convert(call.receiver!, "handle:worker-media-query");
+    const query = spelling.convert(
+        call.receiver!,
+        heldHandle("worker-media-query"),
+    );
     const fn = spelling.convert(listener!, "value");
     return {
         cpp: removing
@@ -2316,7 +2527,7 @@ function workerRows(): [string, Speller][] {
             (call, spelling) => {
                 plainArguments(call, spelling, 0, 0);
                 return {
-                    cpp: `bbl::ir::transfer_control_to_offscreen(${receiver(call, spelling, "handle:ui-element")})`,
+                    cpp: `bbl::ir::transfer_control_to_offscreen(${receiver(call, spelling, heldHandle("ui-element"))})`,
                     held: "value",
                 };
             },
@@ -2767,9 +2978,13 @@ function windowObjectRows(): [string, Speller][] {
         call: IntrinsicCall,
         spelling: IntrinsicSpelling,
     ): string =>
-        call.receiver?.held === "handle:worker-mutation-observer" ||
+        (call.receiver &&
+            handleOf(call.receiver.held) === "worker-mutation-observer") ||
         call.receiver?.held === "value"
-            ? spelling.convert(call.receiver, "handle:worker-mutation-observer")
+            ? spelling.convert(
+                  call.receiver,
+                  heldHandle("worker-mutation-observer"),
+              )
             : spelling.refuse(
                   "A MutationObserver the IR does not hold as its handle is not spelled yet.",
               );
@@ -2807,7 +3022,7 @@ function windowObjectRows(): [string, Speller][] {
                     spelling.refuse(MEDIA_QUERY.refusal);
                 return {
                     cpp: MEDIA_QUERY.create(spelling.string(query!)),
-                    held: "handle:worker-media-query",
+                    held: heldHandle("worker-media-query"),
                 };
             },
         ],
@@ -2886,7 +3101,7 @@ function windowObjectRows(): [string, Speller][] {
                     cpp: createMutationObserverCpp(
                         `bbl::ir::void_callback(${spelling.convert(callback!, "value")})`,
                     ),
-                    held: "handle:worker-mutation-observer",
+                    held: heldHandle("worker-mutation-observer"),
                 };
             },
         ],
@@ -3045,30 +3260,41 @@ function webStorageRows(): [string, Speller][] {
     );
 }
 
-// Each row family, built once: the feature tables and IR_INTRINSICS read it.
+// Each row family, built once: the feature tables, headers, and IR_INTRINSICS read it.
 const UI_ROWS = uiRows();
 const DOM_LISTENER_ROWS = domListenerRows();
 const WORKER_ROWS = workerRows();
 const WINDOW_LISTENER_ROWS = windowListenerRows();
 const WINDOW_OBJECT_ROWS = windowObjectRows();
 const WEB_STORAGE_ROWS = webStorageRows();
-const LOCALE_ROWS = localeRows();
-const WEB_DATA_ROWS = webDataRows();
-const OBJECT_URL_ROWS = objectUrlRows();
-const WEB_AUDIO_ROWS = webAudioRows();
-const WEB_STREAM_ROWS = webStreamRows();
+const NATIVE_INTRINSIC_ROWS: readonly NativeIntrinsicRow[] = [
+    ...webDataRows(),
+    ...webStreamRows(),
+    ...objectUrlRows(),
+    ...webAudioRows(),
+    ...localeRows(),
+];
 
 /** The window listener rows' names, whose features each call's type decides. */
 const WINDOW_LISTENER_NAMES: ReadonlySet<string> = new Set(
     WINDOW_LISTENER_ROWS.map(([name]) => name),
 );
 
+/** The IR runtime header each intrinsic row needs (`bblite/<header>`). */
+export const IR_INTRINSIC_HEADERS: ReadonlyMap<string, string> = new Map(
+    NATIVE_INTRINSIC_ROWS.flatMap((row): [string, string][] =>
+        row.header ? [[row.name, row.header]] : [],
+    ),
+);
+
 /** The features an intrinsic's native operations need, reached where it is called. */
 export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
     new Map([
-        ...[...UI_ROWS.map(([name]) => name), ...IR_GLOBAL_VALUES.keys()].map(
-            (name): [string, readonly Feature[]] => [name, ["ui:rml"]],
-        ),
+        ...[
+            ...UI_ROWS.map(([name]) => name),
+            ...IR_DOCUMENT_ROOTS.keys(),
+            "document.activeElement",
+        ].map((name): [string, readonly Feature[]] => [name, ["ui:rml"]]),
         ...[...WORKER_ROWS.map(([name]) => name), "self"].map(
             (name): [string, readonly Feature[]] => [
                 name,
@@ -3098,53 +3324,28 @@ export const INTRINSIC_FEATURES: ReadonlyMap<string, readonly Feature[]> =
         // A canvas's focus is the native surface's; an element's is the
         // UI's, which holding the element reached.
         ["HTMLOrSVGElement.prototype.focus", []],
-        // The window's size reads the viewport or the engine's surface.
-        ["innerWidth", []],
-        ["innerHeight", []],
         // A window listener's are its type's (`intrinsicCallFeatures`).
         ...[...WINDOW_LISTENER_NAMES].map(
             (name): [string, readonly Feature[]] => [name, []],
         ),
-        // The web platform objects, each the IR runtime's HostObject
-        // (platform:web-objects): a Compression Stream's zlib transform,
-        // and a Blob and its object URLs the file bridge.
-        ...WEB_AUDIO_ROWS.map(([name]): [string, readonly Feature[]] => [
-            name,
-            webAudioFeatures(name),
+        // Each web, audio, and locale row carries its own features.
+        ...NATIVE_INTRINSIC_ROWS.map((row): [string, readonly Feature[]] => [
+            row.name,
+            row.features,
         ]),
-        ...LOCALE_ROWS.map(([name]): [string, readonly Feature[]] => [
-            name,
-            ["data:locale"],
-        ]),
-        ...[...WEB_DATA_ROWS, ...WEB_STREAM_ROWS, ...OBJECT_URL_ROWS].map(
-            ([name]): [string, readonly Feature[]] => [
-                name,
-                [
-                    "platform:web-objects",
-                    ...(name === "CompressionStream" ||
-                    name === "DecompressionStream"
-                        ? (["platform:compression"] as const)
-                        : []),
-                    ...(name === "Blob" ||
-                    name === "Blob.prototype.text" ||
-                    name.startsWith("FileReader") ||
-                    name.startsWith("URL.")
-                        ? (["browser:file"] as const)
-                        : []),
-                ],
-            ],
-        ),
     ]);
 
 /**
  * `new Intl.NumberFormat(locale)` and its `format`: the platform ICU
  * formatter (`pal_locale.hpp`), held as a value (`box_engine`).
  */
-function localeRows(): [string, Speller][] {
+function localeRows(): NativeIntrinsicRow[] {
+    const features: readonly Feature[] = ["data:locale"];
     return [
-        [
-            "Intl.NumberFormat",
-            (call, spelling) => {
+        {
+            name: "Intl.NumberFormat",
+            features,
+            spell: (call, spelling) => {
                 const [locale] = plainArguments(call, spelling, 0, 1);
                 if (call.arguments.length > 1)
                     spelling.refuse(
@@ -3155,17 +3356,18 @@ function localeRows(): [string, Speller][] {
                     held: "value",
                 };
             },
-        ],
-        [
-            "NumberFormat.prototype.format",
-            (call, spelling) => {
+        },
+        {
+            name: "NumberFormat.prototype.format",
+            features,
+            spell: (call, spelling) => {
                 const [value] = plainArguments(call, spelling, 1, 1);
                 return {
                     cpp: `bbl::pal::number_format_format(bbl::ir::unbox_engine<bbl::pal::NumberFormat>(${receiver(call, spelling, "value")}, "an Intl.NumberFormat"), ${spelling.number(value!)})`,
                     held: "string",
                 };
             },
-        ],
+        },
     ];
 }
 
@@ -3628,7 +3830,8 @@ function typedArrayRows(): [string, Speller][] {
                     const [source] = call.arguments;
                     if (
                         call.arguments.length === 1 &&
-                        source?.held === "array:number"
+                        source &&
+                        elementsOf(source.held) === "number"
                     )
                         return {
                             cpp: `bbl::ir::typed_value_from<${element}>(${source.cpp})`,
@@ -3753,21 +3956,6 @@ function errorConstructor(name: string): Speller {
     };
 }
 
-/**
- * The web data classes (`ir_web.hpp`), and the operations making one: a
- * program reaching one of their rows includes the header.
- */
-export const IR_WEB_DATA_CLASSES: readonly string[] = [
-    "DataView",
-    "TextDecoder",
-    "DOMRect",
-    "Element.prototype.getBoundingClientRect",
-    "URL",
-    "FormData",
-    "AbortController",
-    "AbortSignal",
-];
-
 /** An optional argument as a value, undefined where it is not passed. */
 function optionalValue(
     spelling: IntrinsicSpelling,
@@ -3782,7 +3970,13 @@ function optionalValue(
  * `new URL(...)`, a form's `new FormData(...)` and its entries, and
  * `new AbortController()` and its signal (`ir_web.hpp`).
  */
-function webDataRows(): [string, Speller][] {
+function webDataRows(): NativeIntrinsicRow[] {
+    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
+        name,
+        spell,
+        header: "ir_web.hpp",
+        features: ["platform:web-objects"],
+    });
     /** The DataView lanes a `get` reads (`bbl::ir::DataViewLane`), by method name. */
     const lanes = [
         ["Uint8", "uint8"],
@@ -3806,10 +4000,9 @@ function webDataRows(): [string, Speller][] {
             };
         };
     return [
-        ["DataView", constructed("DataView", "make_data_view", 3)],
-        ...lanes.map(([method, lane]): [string, Speller] => [
-            `DataView.prototype.get${method}`,
-            (call, spelling) => {
+        row("DataView", constructed("DataView", "make_data_view", 3)),
+        ...lanes.map(([method, lane]) =>
+            row(`DataView.prototype.get${method}`, (call, spelling) => {
                 const [offset, little] = plainArguments(call, spelling, 1, 2);
                 // A native DataView, or a number offset and a boolean or
                 // absent endianness, pass unboxed.
@@ -3827,56 +4020,45 @@ function webDataRows(): [string, Speller][] {
                             : `bbl::ir::data_view_get<bbl::ir::DataViewLane::${lane}>(${view}, ${optionalValue(spelling, offset)}, ${optionalValue(spelling, little)})`,
                     held: "number",
                 };
-            },
-        ]),
-        ["TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)],
-        ["DOMRect", constructed("DOMRect", "dom_rect_of", 4)],
-        ["URL", constructed("URL", "url_of", 2)],
-        [
+            }),
+        ),
+        row("TextDecoder", constructed("TextDecoder", "make_text_decoder", 2)),
+        row("DOMRect", constructed("DOMRect", "dom_rect_of", 4)),
+        row("URL", constructed("URL", "url_of", 2)),
+        row(
             "AbortController",
             constructed("AbortController", "make_abort_controller", 0),
-        ],
+        ),
         // A reason other than undefined is no native error yet.
-        [
-            "AbortController.prototype.abort",
-            (call, spelling) => {
-                if (call.arguments.length > 0)
-                    spelling.refuse(
-                        "An AbortController's abort with a reason is not spelled yet.",
-                    );
-                return {
-                    cpp: `bbl::ir::detail::abort_controller_abort_method(${receiver(call, spelling, "value")}, {})`,
-                    held: "value",
-                };
-            },
-        ],
-        [
-            "AbortSignal.prototype.throwIfAborted",
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 0);
-                return {
-                    cpp: `bbl::ir::detail::abort_signal_throw_if_aborted_method(${receiver(call, spelling, "value")}, {})`,
-                    held: "value",
-                };
-            },
-        ],
+        row("AbortController.prototype.abort", (call, spelling) => {
+            if (call.arguments.length > 0)
+                spelling.refuse(
+                    "An AbortController's abort with a reason is not spelled yet.",
+                );
+            return {
+                cpp: `bbl::ir::detail::abort_controller_abort_method(${receiver(call, spelling, "value")}, {})`,
+                held: "value",
+            };
+        }),
+        row("AbortSignal.prototype.throwIfAborted", (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            return {
+                cpp: `bbl::ir::detail::abort_signal_throw_if_aborted_method(${receiver(call, spelling, "value")}, {})`,
+                held: "value",
+            };
+        }),
         // A retained form's entries (`ui_form_entries`), or none.
-        [
-            "FormData",
-            (call, spelling) => {
-                if (!call.construct)
-                    spelling.refuse(
-                        "FormData called without new is a TypeError.",
-                    );
-                const [form] = plainArguments(call, spelling, 0, 1);
-                return {
-                    cpp: form
-                        ? `bbl::ir::make_form_data(bbl::ui_form_entries(${domEngine(spelling)}, ${element(form, spelling, "A FormData's form")}))`
-                        : "bbl::ir::make_form_data()",
-                    held: "value",
-                };
-            },
-        ],
+        row("FormData", (call, spelling) => {
+            if (!call.construct)
+                spelling.refuse("FormData called without new is a TypeError.");
+            const [form] = plainArguments(call, spelling, 0, 1);
+            return {
+                cpp: form
+                    ? `bbl::ir::make_form_data(bbl::ui_form_entries(${domEngine(spelling)}, ${element(form, spelling, "A FormData's form")}))`
+                    : "bbl::ir::make_form_data()",
+                held: "value",
+            };
+        }),
         ...(
             [
                 ["get", "get", 1, 1],
@@ -3886,101 +4068,69 @@ function webDataRows(): [string, Speller][] {
                 ["append", "append", 2, 2],
                 ["delete", "delete", 1, 1],
             ] as const
-        ).map(([method, thunk, min, max]): [string, Speller] => [
-            `FormData.prototype.${method}`,
-            (call, spelling) => {
+        ).map(([method, thunk, min, max]) =>
+            row(`FormData.prototype.${method}`, (call, spelling) => {
                 const args = plainArguments(call, spelling, min, max);
                 return {
                     cpp: `bbl::ir::detail::form_data_${thunk}_method(${receiver(call, spelling, "value")}, ${spelling.array(args)})`,
                     held: "value",
                 };
-            },
-        ]),
+            }),
+        ),
         // Measured at the call: the engine's surface canvas at the client
         // origin (no CSS box around it natively), its size the client box;
         // a retained UI element its laid-out border box.
-        [
-            "Element.prototype.getBoundingClientRect",
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 0);
-                const surface = spelling.surfaceClientBox();
-                return {
-                    cpp: surface
-                        ? `bbl::ir::make_dom_rect(0.0, 0.0, ${surface.width}, ${surface.height})`
-                        : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.offset_width, box.offset_height); }(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
-                    held: "value",
-                };
-            },
-        ],
-        [
-            "TextDecoder.prototype.decode",
-            (call, spelling) => {
-                const [input, options] = plainArguments(call, spelling, 0, 2);
-                return {
-                    cpp: `bbl::ir::text_decoder_decode(${receiver(call, spelling, "value")}, ${optionalValue(spelling, input)}, ${optionalValue(spelling, options)})`,
-                    held: "string",
-                };
-            },
-        ],
+        row("Element.prototype.getBoundingClientRect", (call, spelling) => {
+            plainArguments(call, spelling, 0, 0);
+            const surface = spelling.surfaceClientBox();
+            return {
+                cpp: surface
+                    ? `bbl::ir::make_dom_rect(0.0, 0.0, ${surface.width}, ${surface.height})`
+                    : `[](const bbl::UiClientRect& box) { return bbl::ir::make_dom_rect(box.left, box.top, box.offset_width, box.offset_height); }(bbl::ui_get_client_rect(${domEngine(spelling)}, ${element(call.receiver, spelling, "A measured element")}))`,
+                held: "value",
+            };
+        }),
+        row("TextDecoder.prototype.decode", (call, spelling) => {
+            const [input, options] = plainArguments(call, spelling, 0, 2);
+            return {
+                cpp: `bbl::ir::text_decoder_decode(${receiver(call, spelling, "value")}, ${optionalValue(spelling, input)}, ${optionalValue(spelling, options)})`,
+                held: "string",
+            };
+        }),
     ];
 }
 
-/** The web byte-stream classes (`ir_web_streams.hpp`), in an application realm. */
-export const IR_WEB_STREAM_CLASSES: readonly string[] = [
-    "fetch",
-    "Blob",
-    "ReadableStream",
-    "ReadableStreamDefaultReader",
-    "ReadableStreamGenericReader",
-    "ReadableStreamDefaultController",
-    "Response",
-    "Body",
-];
-
-/**
- * Object URLs, a Blob's text, a FileReader and a file input's selection
- * (`ir_web_files.hpp`, browser:file), in a window application.
- */
-export const IR_WEB_FILE_CLASSES: readonly string[] = [
-    "URL.createObjectURL",
-    "URL.revokeObjectURL",
-    "Blob.prototype.text",
-    "FileReader",
-    "FileReader.prototype.readAsText",
-    "HTMLInputElement.prototype.files",
-];
-
 /** `URL.createObjectURL(blob)` and `URL.revokeObjectURL(url)` (`ir_web_files.hpp`). */
-function objectUrlRows(): [string, Speller][] {
+function objectUrlRows(): NativeIntrinsicRow[] {
     const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
         if (!spelling.realm())
             spelling.refuse(
                 `${name} outside an application realm is not spelled yet.`,
             );
     };
+    const row = (name: string, spell: Speller): NativeIntrinsicRow => ({
+        name,
+        spell,
+        header: "ir_web_files.hpp",
+        features: ["platform:web-objects", "browser:file"],
+    });
     return [
-        [
-            "URL.createObjectURL",
-            (call, spelling) => {
-                inRealm("URL.createObjectURL", spelling);
-                const [blob] = plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: `bbl::ir::create_object_url(${spelling.convert(blob!, "value")})`,
-                    held: "string",
-                };
-            },
-        ],
-        [
-            "URL.revokeObjectURL",
-            (call, spelling) => {
-                inRealm("URL.revokeObjectURL", spelling);
-                const [url] = plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: `bbl::ir::revoke_object_url(${spelling.convert(url!, "value")})`,
-                    held: "void",
-                };
-            },
-        ],
+        row("URL.createObjectURL", (call, spelling) => {
+            inRealm("URL.createObjectURL", spelling);
+            const [blob] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::create_object_url(${spelling.convert(blob!, "value")})`,
+                held: "string",
+            };
+        }),
+        row("URL.revokeObjectURL", (call, spelling) => {
+            inRealm("URL.revokeObjectURL", spelling);
+            const [url] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::revoke_object_url(${spelling.convert(url!, "value")})`,
+                held: "void",
+            };
+        }),
     ];
 }
 
@@ -3988,14 +4138,23 @@ function objectUrlRows(): [string, Speller][] {
  * A Web Audio graph an application builds: its context's node factories and
  * decode, a node's edges and a source's schedule, a parameter's automation,
  * each held as its handle and spelled through its records
- * (`webAudioMemberCall`); each row's features
- * are `webAudioFeatures`.
+ * (`webAudioMemberCall`); each row carries its own features (a decode's
+ * decoders are its bytes', which the engine reach finds).
  */
-function webAudioRows(): [string, Speller][] {
+function webAudioRows(): NativeIntrinsicRow[] {
+    const row = (
+        name: string,
+        spell: Speller,
+        extra: readonly Feature[] = [],
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        features: ["audio:engine", ...extra],
+    });
     const context = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
-        receiver(call, spelling, "handle:audio-context");
+        receiver(call, spelling, heldHandle("audio-context"));
     const node = (call: IntrinsicCall, spelling: IntrinsicSpelling) =>
-        receiver(call, spelling, "handle:audio-node");
+        receiver(call, spelling, heldHandle("audio-node"));
     const numbers =
         (
             record: string,
@@ -4015,21 +4174,24 @@ function webAudioRows(): [string, Speller][] {
             };
         };
     return [
-        ...AUDIO_NODE_FACTORIES.map(([name]): [string, Speller] => [
-            `BaseAudioContext.prototype.${name}`,
-            (call, spelling) => {
-                plainArguments(call, spelling, 0, 0);
-                return {
-                    cpp: webAudioMemberCall("AudioContext", name)(
-                        context(call, spelling),
-                        [],
-                    ),
-                    held: "handle:audio-node",
-                };
-            },
-        ]),
+        ...AUDIO_NODE_FACTORIES.map(([name, , feature]) =>
+            row(
+                `BaseAudioContext.prototype.${name}`,
+                (call, spelling) => {
+                    plainArguments(call, spelling, 0, 0);
+                    return {
+                        cpp: webAudioMemberCall("AudioContext", name)(
+                            context(call, spelling),
+                            [],
+                        ),
+                        held: heldHandle("audio-node"),
+                    };
+                },
+                feature ? [feature] : [],
+            ),
+        ),
         // A buffer of the context's (`createBuffer(channels, frames, rate)`).
-        [
+        row(
             "BaseAudioContext.prototype.createBuffer",
             (call, spelling) => ({
                 cpp: webAudioMemberCall("AudioContext", "createBuffer")(
@@ -4038,27 +4200,25 @@ function webAudioRows(): [string, Speller][] {
                         spelling.number(each),
                     ),
                 ),
-                held: "handle:audio-buffer",
+                held: heldHandle("audio-buffer"),
             }),
-        ],
+            ["audio:buffer-source"],
+        ),
         // A channel's samples: a view of the buffer's, which a store writes.
-        [
-            "AudioBuffer.prototype.getChannelData",
-            (call, spelling) => {
-                const [channel] = plainArguments(call, spelling, 1, 1);
-                return {
-                    cpp: `bbl::ir::typed_value(${webAudioMemberCall(
-                        "AudioBuffer",
-                        "getChannelData",
-                    )(receiver(call, spelling, "handle:audio-buffer"), [
-                        spelling.number(channel!),
-                    ])})`,
-                    held: "value",
-                };
-            },
-        ],
+        row("AudioBuffer.prototype.getChannelData", (call, spelling) => {
+            const [channel] = plainArguments(call, spelling, 1, 1);
+            return {
+                cpp: `bbl::ir::typed_value(${webAudioMemberCall(
+                    "AudioBuffer",
+                    "getChannelData",
+                )(receiver(call, spelling, heldHandle("audio-buffer")), [
+                    spelling.number(channel!),
+                ])})`,
+                held: "value",
+            };
+        }),
         // A promise of the decoded buffer, which settles on the realm.
-        [
+        row(
             "BaseAudioContext.prototype.decodeAudioData",
             (call, spelling) => {
                 const [encoded] = plainArguments(call, spelling, 1, 1);
@@ -4076,111 +4236,111 @@ function webAudioRows(): [string, Speller][] {
                     held: "value",
                 };
             },
-        ],
+            ["audio:buffer-source", "audio:decoded-buffer"],
+        ),
         // `connect(node)` returns the node; `connect(param)` undefined.
-        [
-            "AudioNode.prototype.connect",
-            (call, spelling) => {
-                const [destination] = plainArguments(call, spelling, 1, 1);
-                const param = destination!.held === "handle:audio-param";
-                const cpp = webAudioMemberCall("AudioNode", "connect")(
-                    node(call, spelling),
-                    [
-                        spelling.convert(
-                            destination!,
-                            param ? "handle:audio-param" : "handle:audio-node",
-                        ),
-                    ],
-                );
-                return param
-                    ? { cpp: `static_cast<void>(${cpp})`, held: "void" }
-                    : { cpp, held: "handle:audio-node" };
-            },
-        ],
-        [
-            "AudioNode.prototype.disconnect",
-            (call, spelling) => {
-                const [destination, ...indices] = plainArguments(
-                    call,
-                    spelling,
-                    0,
-                    3,
-                );
-                return {
-                    cpp: webAudioMemberCall("AudioNode", "disconnect")(
-                        node(call, spelling),
-                        destination
-                            ? [
-                                  spelling.convert(
-                                      destination,
-                                      "handle:audio-node",
-                                  ),
-                                  ...indices.map((each) =>
-                                      spelling.number(each),
-                                  ),
-                              ]
-                            : [],
+        row("AudioNode.prototype.connect", (call, spelling) => {
+            const [destination] = plainArguments(call, spelling, 1, 1);
+            const param = handleOf(destination!.held) === "audio-param";
+            const cpp = webAudioMemberCall("AudioNode", "connect")(
+                node(call, spelling),
+                [
+                    spelling.convert(
+                        destination!,
+                        heldHandle(param ? "audio-param" : "audio-node"),
                     ),
-                    held: "void",
-                };
-            },
-        ],
+                ],
+            );
+            return param
+                ? { cpp: `static_cast<void>(${cpp})`, held: "void" }
+                : { cpp, held: heldHandle("audio-node") };
+        }),
+        row("AudioNode.prototype.disconnect", (call, spelling) => {
+            const [destination, ...indices] = plainArguments(
+                call,
+                spelling,
+                0,
+                3,
+            );
+            return {
+                cpp: webAudioMemberCall("AudioNode", "disconnect")(
+                    node(call, spelling),
+                    destination
+                        ? [
+                              spelling.convert(
+                                  destination,
+                                  heldHandle("audio-node"),
+                              ),
+                              ...indices.map((each) => spelling.number(each)),
+                          ]
+                        : [],
+                ),
+                held: "void",
+            };
+        }),
         ...(
             [
                 ["AudioScheduledSourceNode", "start", 3],
                 ["AudioBufferSourceNode", "start", 3],
                 ["AudioScheduledSourceNode", "stop", 1],
             ] as const
-        ).map(([owner, method, max]): [string, Speller] => [
-            `${owner}.prototype.${method}`,
-            numbers("AudioNode", method, "handle:audio-node", 0, max),
-        ]),
-        ...AUDIO_PARAM_SCHEDULES.map(([method]): [string, Speller] => [
-            `AudioParam.prototype.${method}`,
-            numbers("AudioParam", method, "handle:audio-param", 2, 2),
-        ]),
-        [
+        ).map(([owner, method, max]) =>
+            row(
+                `${owner}.prototype.${method}`,
+                numbers("AudioNode", method, heldHandle("audio-node"), 0, max),
+            ),
+        ),
+        ...AUDIO_PARAM_SCHEDULES.map(([method]) =>
+            row(
+                `AudioParam.prototype.${method}`,
+                numbers("AudioParam", method, heldHandle("audio-param"), 2, 2),
+            ),
+        ),
+        row(
             "AudioParam.prototype.cancelScheduledValues",
             numbers(
                 "AudioParam",
                 "cancelScheduledValues",
-                "handle:audio-param",
+                heldHandle("audio-param"),
                 0,
                 1,
             ),
-        ],
+        ),
     ];
 }
 
 /**
- * The features a Web Audio row's native operations need (`webAudioRows`):
- * the context's, a node factory's own, a decode's buffers (its decoders
- * are its bytes', which the engine reach finds).
- */
-function webAudioFeatures(name: string): readonly Feature[] {
-    const factory = AUDIO_NODE_FACTORIES.find(
-        ([each]) => name === `BaseAudioContext.prototype.${each}`,
-    );
-    if (factory) return ["audio:engine", ...(factory[2] ? [factory[2]] : [])];
-    if (name === "BaseAudioContext.prototype.decodeAudioData")
-        return ["audio:engine", "audio:buffer-source", "audio:decoded-buffer"];
-    if (name === "BaseAudioContext.prototype.createBuffer")
-        return ["audio:engine", "audio:buffer-source"];
-    return ["audio:engine"];
-}
-
-/** The Compression Streams (`ir_web_compression.hpp`, platform:compression). */
-export const IR_WEB_COMPRESSION_CLASSES: readonly string[] = [
-    "CompressionStream",
-    "DecompressionStream",
-];
-
-/**
  * A Blob and its stream, a stream piped through a (de)compression
- * transform, a Response over a stream and its `arrayBuffer()`
- * (`ir_web_streams.hpp`, `ir_web_compression.hpp`): an application realm's.
+ * transform, a FileReader, a Response over a stream and its `arrayBuffer()`
+ * (`ir_web_streams.hpp`, `ir_web_compression.hpp`, `ir_web_files.hpp`):
+ * an application realm's.
  */
-function webStreamRows(): [string, Speller][] {
+function webStreamRows(): NativeIntrinsicRow[] {
+    const streamRow = (
+        name: string,
+        spell: Speller,
+        extra: readonly Feature[] = [],
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        header: "ir_web_streams.hpp",
+        features: ["platform:web-objects", ...extra],
+    });
+    const fileRow = (name: string, spell: Speller): NativeIntrinsicRow => ({
+        name,
+        spell,
+        header: "ir_web_files.hpp",
+        features: ["platform:web-objects", "browser:file"],
+    });
+    const compressionRow = (
+        name: string,
+        spell: Speller,
+    ): NativeIntrinsicRow => ({
+        name,
+        spell,
+        header: "ir_web_compression.hpp",
+        features: ["platform:web-objects", "platform:compression"],
+    });
     const inRealm = (name: string, spelling: IntrinsicSpelling): void => {
         if (!spelling.realm())
             spelling.refuse(
@@ -4236,7 +4396,7 @@ function webStreamRows(): [string, Speller][] {
             };
         };
     return [
-        [
+        streamRow(
             "Blob",
             construct(
                 "Blob",
@@ -4245,23 +4405,27 @@ function webStreamRows(): [string, Speller][] {
                 0,
                 2,
             ),
-        ],
-        ["Blob.prototype.stream", method("Blob.stream", "blob_stream", 0)],
-        ["Blob.prototype.text", method("Blob.text", "blob_text", 0)],
-        [
+            ["browser:file"],
+        ),
+        streamRow(
+            "Blob.prototype.stream",
+            method("Blob.stream", "blob_stream", 0),
+        ),
+        fileRow("Blob.prototype.text", method("Blob.text", "blob_text", 0)),
+        fileRow(
             "FileReader",
             construct("FileReader", () => "bbl::ir::make_file_reader()", 0, 0),
-        ],
-        [
+        ),
+        fileRow(
             "FileReader.prototype.readAsText",
             method("FileReader.readAsText", "file_reader_read_as_text", 1),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStream.prototype.pipeThrough",
             method("ReadableStream.pipeThrough", "stream_pipe_through", 1),
-        ],
+        ),
         // A program's underlying source, its reader and its controller.
-        [
+        streamRow(
             "ReadableStream",
             construct(
                 "ReadableStream",
@@ -4269,61 +4433,61 @@ function webStreamRows(): [string, Speller][] {
                 0,
                 1,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStream.prototype.getReader",
             method("ReadableStream.getReader", "stream_get_reader", 0),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStream.prototype.cancel",
             optionalMethod("ReadableStream.cancel", "stream_cancel", 1),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamDefaultReader.prototype.read",
             method("ReadableStreamDefaultReader.read", "reader_read", 0),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamGenericReader.prototype.cancel",
             optionalMethod(
                 "ReadableStreamGenericReader.cancel",
                 "reader_cancel",
                 1,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamDefaultReader.prototype.releaseLock",
             method(
                 "ReadableStreamDefaultReader.releaseLock",
                 "reader_release_lock",
                 0,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamDefaultController.prototype.enqueue",
             method(
                 "ReadableStreamDefaultController.enqueue",
                 "controller_enqueue",
                 1,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamDefaultController.prototype.close",
             method(
                 "ReadableStreamDefaultController.close",
                 "controller_close",
                 0,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "ReadableStreamDefaultController.prototype.error",
             optionalMethod(
                 "ReadableStreamDefaultController.error",
                 "controller_error",
                 1,
             ),
-        ],
-        ...(["CompressionStream", "DecompressionStream"] as const).map(
-            (name): [string, Speller] => [
+        ),
+        ...(["CompressionStream", "DecompressionStream"] as const).map((name) =>
+            compressionRow(
                 name,
                 construct(
                     name,
@@ -4332,9 +4496,9 @@ function webStreamRows(): [string, Speller][] {
                     1,
                     1,
                 ),
-            ],
+            ),
         ),
-        [
+        streamRow(
             "Response",
             construct(
                 "Response",
@@ -4342,29 +4506,32 @@ function webStreamRows(): [string, Speller][] {
                 1,
                 2,
             ),
-        ],
-        [
+        ),
+        streamRow(
             "Body.prototype.arrayBuffer",
             method("Response.arrayBuffer", "response_array_buffer", 0),
-        ],
-        ["Body.prototype.text", method("Response.text", "response_text", 0)],
-        ["Body.prototype.json", method("Response.json", "response_json", 0)],
-        [
-            "fetch",
-            (call, spelling) => {
-                inRealm("fetch", spelling);
-                const [url] = plainArguments(call, spelling, 1, 1);
-                const fetch =
-                    spelling.packagedFetch() ??
-                    spelling.refuse(
-                        "A fetch of a URL other than one generation knows or chooses among is not spelled yet.",
-                    );
-                return {
-                    cpp: `bbl::ir::fetch_response(${fetch(spelling.string(url!))})`,
-                    held: "value",
-                };
-            },
-        ],
+        ),
+        streamRow(
+            "Body.prototype.text",
+            method("Response.text", "response_text", 0),
+        ),
+        streamRow(
+            "Body.prototype.json",
+            method("Response.json", "response_json", 0),
+        ),
+        streamRow("fetch", (call, spelling) => {
+            inRealm("fetch", spelling);
+            const [url] = plainArguments(call, spelling, 1, 1);
+            const fetch =
+                spelling.packagedFetch() ??
+                spelling.refuse(
+                    "A fetch of a URL other than one generation knows or chooses among is not spelled yet.",
+                );
+            return {
+                cpp: `bbl::ir::fetch_response(${fetch(spelling.string(url!))})`,
+                held: "value",
+            };
+        }),
     ];
 }
 
@@ -4491,7 +4658,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: digits
                     ? `bbl::js::number_to_precision(${value}, ${spelling.number(digits)})`
-                    : `bbl::js::number_to_string(${value})`,
+                    : jsNumberToString(value),
                 held: "string",
             };
         },
@@ -4504,7 +4671,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
             return {
                 cpp: radix
                     ? `bbl::js::number_to_string_radix(${value}, ${spelling.number(radix)})`
-                    : `bbl::js::number_to_string(${value})`,
+                    : jsNumberToString(value),
                 held: "string",
             };
         },
@@ -4889,7 +5056,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     [
         "String.prototype.concat",
         (call, spelling) => ({
-            cpp: `bbl::js::concat(${[
+            cpp: jsConcat([
                 receiver(call, spelling, "string"),
                 ...plainArguments(
                     call,
@@ -4897,7 +5064,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
                     0,
                     Number.POSITIVE_INFINITY,
                 ).map((argument) => spelling.string(argument)),
-            ].join(", ")})`,
+            ]),
             held: "string",
         }),
     ],
@@ -4950,7 +5117,7 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
         (call, spelling) => {
             const [url] = plainArguments(call, spelling, 1, 1);
             const href =
-                spelling.documentHref() ??
+                spelling.runtimeLocation()?.href ??
                 spelling.refuse(
                     "location.assign outside a window application reading its location is not spelled.",
                 );
@@ -5042,11 +5209,10 @@ export const IR_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
     ...searchParamsRows(),
     ...iteratorRows(),
     ...typedArrayRows(),
-    ...WEB_DATA_ROWS,
-    ...WEB_STREAM_ROWS,
-    ...OBJECT_URL_ROWS,
-    ...WEB_AUDIO_ROWS,
-    ...LOCALE_ROWS,
+    ...NATIVE_INTRINSIC_ROWS.map((row): [string, Speller] => [
+        row.name,
+        row.spell,
+    ]),
     [
         "ArrayBuffer",
         (call, spelling) => {

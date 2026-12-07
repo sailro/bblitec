@@ -1,0 +1,786 @@
+import ts from "typescript";
+import {
+    arrayElementType,
+    stringLiteralValues,
+} from "../compiler/type-facts.js";
+import {
+    engineCallName,
+    type IrExpression,
+    type IrFunction,
+    type IrLayout,
+    type IrLocal,
+    type IrProgram,
+    type IrRepresentation,
+    type IrStored,
+    unview,
+} from "./model.js";
+import { walker, walkFunction } from "./walk.js";
+import type { HandleKind } from "../compiler/data-types/model.js";
+import {
+    isHandleKind,
+    SCENE_NODE_HANDLES,
+} from "../compiler/data-types/handles.js";
+import { engineOperation, FRAME_GRAPH_CONTEXT } from "../engine-operations.js";
+import type { StorageFlowResult } from "./storage-flow.js";
+import {
+    absentOf,
+    calledFunction,
+    constantIndex,
+    engineHandleKind,
+    helperReadHandle,
+    isArraySite,
+    isDictionarySite,
+    isFunction,
+    isLayout,
+    isMapSite,
+    isSetSite,
+    isTypedSite,
+    representationOf,
+    unboxed,
+    type Absent,
+    type Allocation,
+    type FlowNode,
+    type NativeField,
+    type NativeGroups,
+} from "./storage-types.js";
+
+/** The array methods whose callback's first parameter is called with each element. */
+const ELEMENT_CALLBACKS: readonly string[] = [
+    "Array.prototype.map",
+    "Array.prototype.forEach",
+    "Array.prototype.filter",
+    "Array.prototype.some",
+    "Array.prototype.every",
+    "Array.prototype.find",
+    "Array.prototype.findIndex",
+    "Array.prototype.flatMap",
+];
+
+/**
+ * The native object an engine operation's value is, where its operation
+ * yields a handle (`EngineOperation.result`): the pinned type may name
+ * several (`AnimationGroup` is a glTF group's handle or a property group's
+ * record), and the operation that made the value knows which.
+ */
+function producedHandle(value: IrExpression): HandleKind | undefined {
+    const read = unview(value);
+    const name = engineCallName(read);
+    const operation = name === undefined ? undefined : engineOperation(name);
+    // A mesh's clone is a mesh (`EngineOperation.cloneOf`).
+    const cloned =
+        operation?.cloneOf !== undefined && read.kind === "call"
+            ? read.arguments[operation.cloneOf]?.value
+            : undefined;
+    if (cloned && engineHandleKind(cloned.type) === "mesh") return "mesh";
+    const result = operation?.result ?? helperReadHandle(read);
+    return result !== undefined && isHandleKind(result) ? result : undefined;
+}
+
+/**
+ * A native group's value held where a place admits `absent`: a struct
+ * reference is absent itself; another native value is optional
+ * (`analyzeNativeAllocations` keeps one absent value per group).
+ */
+export function placeRepresentation(
+    native: IrRepresentation,
+    absent: Absent,
+): IrRepresentation {
+    if (absent === "none") return native;
+    // A struct reference to none is null, undefined where the place
+    // also admits both: an optional reference. Another native value
+    // admitting both is an optional of an optional: none undefined, an
+    // inner none null.
+    if (native.kind === "struct")
+        return absent === "both"
+            ? { kind: "optional", value: native, absent: "undefined" }
+            : native;
+    return absent === "both"
+        ? {
+              kind: "optional",
+              value: { kind: "optional", value: native, absent: "null" },
+              absent: "undefined",
+          }
+        : { kind: "optional", value: native, absent };
+}
+
+/**
+ * Resolves value representations, unchecked/lenient reads, settled async
+ * coroutines, and library-class local bindings. Runs once before native
+ * allocation analysis and re-decides unchecked locals once native structs
+ * are bound via `bindNatives`.
+ */
+export interface RepresentationResolver {
+    readonly representation: (value: IrStored) => IrRepresentation;
+    readonly settled: (fn: IrFunction) => IrRepresentation | undefined;
+    readonly lenient: (value: IrExpression) => boolean;
+    readonly libraryClass: (value: IrExpression) => string | undefined;
+    readonly bindNatives: (
+        natives: NativeGroups,
+        groupRepresentation: (root: Allocation) => IrRepresentation,
+    ) => void;
+    readonly decideUnchecked: () => void;
+}
+
+/**
+ * Builds the representation resolver over the solved flow graph.
+ */
+export function createRepresentationResolver(
+    program: IrProgram,
+    checker: ts.TypeChecker,
+    flow: StorageFlowResult,
+    bakedVideos: boolean,
+): RepresentationResolver {
+    const {
+        awaitedOnly,
+        entryLoops,
+        tested,
+        numericOperands,
+        nodes,
+        fields,
+        returns,
+        slotStores,
+        fieldsOf,
+        storedNode,
+    } = flow;
+
+    /** The one native object every store of a field slot produces (`producedHandle`). */
+    const producedSlot = (layout: IrLayout, name: string) => {
+        const slot = fields.get(`${layout.id}.${name}`);
+        const stores = (slot && slotStores.get(slot)) ?? [];
+        const handles = new Set(
+            stores.map((stored) => stored && producedHandle(stored)),
+        );
+        const [handle] = handles;
+        return handles.size === 1 ? handle : undefined;
+    };
+    /**
+     * The native object a read of an object's field holds where the field
+     * of every object it may be is a `producedSlot` of that one object: a
+     * property of that name, or an element at a run-time key of any field
+     * (a record of property animation groups indexed by state).
+     */
+    const fieldProduced = (value: IrExpression): HandleKind | undefined => {
+        const read = unview(value);
+        if (read.kind !== "property" && read.kind !== "element")
+            return undefined;
+        const objects = [...(nodes.get(read.object)?.values ?? [])];
+        if (objects.length === 0 || !objects.every(isLayout)) return undefined;
+        const handles = new Set(
+            objects.flatMap((layout) =>
+                read.kind === "property"
+                    ? [producedSlot(layout, read.name)]
+                    : fieldsOf(layout).length === 0
+                      ? [undefined]
+                      : fieldsOf(layout).map((name) =>
+                            producedSlot(layout, name),
+                        ),
+            ),
+        );
+        const [handle] = handles;
+        return handles.size === 1 ? handle : undefined;
+    };
+    /** The native object a value is where an operation or a field read produces it. */
+    const produces = (value: IrExpression): HandleKind | undefined =>
+        producedHandle(value) ?? fieldProduced(value);
+
+    // The engine object a local holds where every store of it is an engine
+    // operation yielding one native object, or a field read of one
+    // (`produces`).
+    const producedLocals = new Map<IrLocal, HandleKind | undefined>();
+    const produce = (local: IrLocal, value: IrExpression): void => {
+        const produced = produces(value);
+        const known = producedLocals.get(local);
+        producedLocals.set(
+            local,
+            producedLocals.has(local) && known !== produced
+                ? undefined
+                : produced,
+        );
+    };
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (
+                    expression.kind === "assign" &&
+                    (expression.target.kind === "local" ||
+                        expression.target.kind === "static")
+                )
+                    produce(expression.target.local, expression.value);
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    produce(statement.local, statement.initializer);
+            },
+        );
+    // A parameter whose type names engine objects of several kinds
+    // (`SceneNode`) holds the one kind every call passes it (a MeshLoD
+    // instance): a direct call's argument, or an element of the array an
+    // element callback (`instances.map(determinantSign)`) is called over.
+    const passed = new Map<IrLocal, HandleKind | undefined>();
+    const pass = (local: IrLocal, kind: HandleKind | undefined): void =>
+        void passed.set(
+            local,
+            passed.has(local) && passed.get(local) !== kind ? undefined : kind,
+        );
+    const handleOf = (type: ts.Type): HandleKind | undefined => {
+        const held = representationOf(checker, type, bakedVideos);
+        return held.kind === "handle" ? held.handle : undefined;
+    };
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (expression.kind !== "call") return;
+            const { callee } = expression;
+            if (callee.kind === "function")
+                callee.function.parameters.forEach((parameter, index) => {
+                    const argument = expression.arguments[index];
+                    pass(
+                        parameter.local,
+                        argument && !argument.spread
+                            ? (produces(argument.value) ??
+                                  handleOf(argument.value.type))
+                            : undefined,
+                    );
+                });
+            const callback = expression.arguments[0]?.value;
+            const element =
+                callee.kind === "intrinsic" &&
+                callee.receiver &&
+                ELEMENT_CALLBACKS.includes(callee.name)
+                    ? arrayElementType(checker, callee.receiver.type)
+                    : undefined;
+            const [parameter] =
+                (callback && calledFunction(callback)?.parameters) ?? [];
+            if (element && parameter) pass(parameter.local, handleOf(element));
+        });
+    // Only a kind the declared one cannot hold (a scene node's handle holds
+    // a mesh's) changes how the parameter is held.
+    for (const [local, kind] of passed) {
+        const declared = handleOf(local.type);
+        if (
+            kind !== undefined &&
+            declared !== undefined &&
+            kind !== declared &&
+            !(
+                declared === "scene-node" &&
+                SCENE_NODE_HANDLES.some((each) => each === kind)
+            ) &&
+            !producedLocals.has(local)
+        )
+            producedLocals.set(local, kind);
+    }
+    /**
+     * A value of `type` held as the native object a producer yields: a
+     * handle-held one, or one whose type does not say (a member the
+     * typings keep private, `engine._device`, checks as the error type).
+     */
+    const produced = (
+        type: ts.Type,
+        handle: HandleKind | undefined,
+    ): IrRepresentation => {
+        const checked = representationOf(checker, type, bakedVideos);
+        return handle === undefined
+            ? checked
+            : checked.kind === "handle"
+              ? { ...checked, handle }
+              : type.flags & ts.TypeFlags.Any
+                ? { kind: "handle", handle, absent: "none" }
+                : checked;
+    };
+
+    // The native allocations, once decided (`analyzeNativeAllocations`, which
+    // reads the representations it does not change).
+    let nativeState: NativeGroups | undefined;
+    let groupRepresentationFn:
+        ((root: Allocation) => IrRepresentation) | undefined;
+    /** Each native struct's fields by name, by its id (`nativeField`), indexed once storage decided them. */
+    let structFieldsById:
+        Map<number, ReadonlyMap<string, NativeField>> | undefined;
+
+    const nativeRepresentation = (
+        place: FlowNode | undefined,
+        type: ts.Type,
+    ): IrRepresentation | undefined => {
+        if (
+            !nativeState ||
+            !groupRepresentationFn ||
+            !place ||
+            place.values.size === 0
+        )
+            return undefined;
+        const roots = new Set(
+            [...place.values].map((value) =>
+                isLayout(value) ||
+                isArraySite(value) ||
+                isMapSite(value) ||
+                isSetSite(value) ||
+                isDictionarySite(value) ||
+                isTypedSite(value) ||
+                isFunction(value)
+                    ? nativeState!.groups.get(value)
+                    : undefined,
+            ),
+        );
+        const [root] = roots;
+        return roots.size === 1 && root
+            ? placeRepresentation(groupRepresentationFn(root), absentOf(type))
+            : undefined;
+    };
+
+    /** The field `name` of the native struct `object` holds, where it holds one. */
+    const nativeField = (
+        object: IrExpression,
+        name: string,
+    ): NativeField | undefined => {
+        const struct = representation(object);
+        if (struct.kind !== "struct") return undefined;
+        if (!structFieldsById) {
+            structFieldsById = new Map();
+            for (const [layout, structSlots] of nativeState!.structFields)
+                structFieldsById.set(
+                    layout.id,
+                    new Map(structSlots.map((each) => [each.name, each])),
+                );
+        }
+        return structFieldsById.get(struct.id)?.get(name);
+    };
+
+    const representation = (value: IrStored): IrRepresentation => {
+        if ("body" in value) {
+            const result = representationOf(
+                checker,
+                value.returnType,
+                bakedVideos,
+            );
+            return {
+                kind: "function",
+                parameters: value.parameters.map((parameter) =>
+                    representationOf(
+                        checker,
+                        parameter.local.type,
+                        bakedVideos,
+                    ),
+                ),
+                // A result that may be an unchecked undefined is never
+                // unboxed; an allocation it returns may be native. A
+                // predicate callback's (`testedValues`) is a truth value.
+                result: tested.has(value)
+                    ? { kind: "boolean" }
+                    : (!value.async &&
+                          !value.generator &&
+                          nativeRepresentation(
+                              storedNode(value),
+                              value.returnType,
+                          )) ||
+                      (unboxed(result) && returnsUnchecked(value)
+                          ? { kind: "dynamic" }
+                          : result),
+                absent: "none",
+            };
+        }
+        if ("layout" in value && "field" in value)
+            return representationOf(checker, value.field.type, bakedVideos);
+        // A logical expression only a test reads is its truth value.
+        if ("kind" in value && value.kind === "logical" && tested.has(value))
+            return { kind: "boolean" };
+        // An allocation storage holds natively.
+        const native = nativeRepresentation(storedNode(value), value.type);
+        if (native) return native;
+        // A map entry a `for...of` over a native map gives (`entryLoops`).
+        const entryLocal = !("kind" in value)
+            ? value
+            : value.kind === "local"
+              ? value.local
+              : undefined;
+        const loop = entryLocal && entryLoops.get(entryLocal);
+        const map = loop && representation(loop);
+        if (map?.kind === "typed-map")
+            return { kind: "map-entry", key: map.key, value: map.value };
+        if (!("kind" in value))
+            return unchecked.has(value)
+                ? { kind: "dynamic" }
+                : produced(value.type, producedLocals.get(value));
+        // A view (`!`, `as`) has no run-time effect: it holds its value as
+        // the value is held. A primitive the program asserts present
+        // (`buf[i]!`) is held unboxed, checked when it is read.
+        if (value.kind === "view") {
+            const inner = representation(value.value);
+            if (inner.kind !== "dynamic" || !ts.isNonNullExpression(value.node))
+                return inner;
+            const checked = representationOf(checker, value.type, bakedVideos);
+            return unboxed(checked) ? checked : inner;
+        }
+        // A frame-graph context's graph is natively the context itself.
+        if (
+            value.kind === "property" &&
+            value.name === FRAME_GRAPH_CONTEXT.graph
+        ) {
+            const object = representation(value.object);
+            if (
+                object.kind === "resource" &&
+                object.resource === "frame-graph-context-handle"
+            )
+                return object;
+        }
+        // A native struct's primitive field is held as the struct holds it;
+        // a native array's length is a number.
+        if (
+            value.kind === "property" &&
+            ((value.name === "length" &&
+                (representation(value.object).kind === "typed-array" ||
+                    representation(value.object).kind === "typed-numbers")) ||
+                (value.name === "size" &&
+                    ["typed-map", "typed-set"].includes(
+                        representation(value.object).kind,
+                    )))
+        )
+            return { kind: "number" };
+        // A field held dynamically is read as its type and stores say; a
+        // tuple's element at a constant index is its field.
+        if (value.kind === "property" || value.kind === "element") {
+            const name =
+                value.kind === "property"
+                    ? value.name
+                    : constantIndex(value.index)?.toString();
+            const field =
+                name === undefined
+                    ? undefined
+                    : nativeField(value.object, name);
+            if (field?.kind === "held") return field.representation;
+        }
+        const checked = produced(
+            value.type,
+            value.kind === "local"
+                ? producedLocals.get(value.local)
+                : produces(value),
+        );
+        // A handle local given other engine objects, or a field given a
+        // value held dynamic, is read as it is held. A number read whose
+        // consumer takes undefined as NaN is held as a number, its
+        // undefined NaN (`IrStorage.lenient`).
+        return (unboxed(checked) &&
+            mayBeUnchecked(value) &&
+            !(checked.kind === "number" && lenient(value))) ||
+            (checked.kind === "handle" &&
+                ((value.kind === "local" && unchecked.has(value.local)) ||
+                    (value.kind === "property" &&
+                        uncheckedFields.has(value.name) &&
+                        !["handle", "resource"].includes(
+                            representation(value.object).kind,
+                        ))))
+            ? { kind: "dynamic" }
+            : checked;
+    };
+
+    /**
+     * Whether a function may return an unchecked undefined (`row =>
+     * row.code?.startsWith("n")`, typed boolean): a return whose value
+     * `mayBeUnchecked`. A function in the middle of its own question
+     * (recursion) answers no for that call.
+     */
+    const resultUnchecked = new Map<IrFunction, boolean>();
+    const returnsUnchecked = (fn: IrFunction): boolean => {
+        const known = resultUnchecked.get(fn);
+        if (known !== undefined) return known;
+        resultUnchecked.set(fn, false);
+        let found = false;
+        walker(
+            () => undefined,
+            (statement) => {
+                if (
+                    !found &&
+                    statement.kind === "return" &&
+                    statement.value &&
+                    mayBeUnchecked(statement.value)
+                )
+                    found = true;
+            },
+        ).block(fn.body);
+        resultUnchecked.set(fn, found);
+        return found;
+    };
+
+    /**
+     * How the promise of an async function each `await` of its call reads
+     * natively (`awaitedOnly`) holds its value: a native allocation it
+     * returns, or a primitive no return may leave unchecked; undefined
+     * where its promise holds a value.
+     */
+    const settled = (fn: IrFunction): IrRepresentation | undefined => {
+        if (!awaitedOnly.has(fn)) return undefined;
+        const type = checker.getAwaitedType(fn.returnType);
+        if (!type) return undefined;
+        const result = representationOf(checker, type, bakedVideos);
+        return (
+            nativeRepresentation(returns.get(fn), type) ??
+            (unboxed(result) && !returnsUnchecked(fn) ? result : undefined)
+        );
+    };
+
+    /**
+     * Whether an expression may be the undefined of an unchecked read
+     * whatever its checked type says: an element read past the end, an
+     * optional chain that stops, an index signature's missing key, a
+     * property its object lacks, a null or undefined constant, and what
+     * passes them on (`??`'s and `||`'s right side, `&&`, a
+     * conditional's arms, an assignment, a local holding one). Such a
+     * value is never held unboxed.
+     */
+    const mayBeUnchecked = (value: IrExpression): boolean => {
+        // What a part passes on: a value that may be unchecked, whatever its
+        // type (`last && same(last)` returns an absent `last`), or one held
+        // dynamic though its checked type is unboxed.
+        const forced = (part: IrExpression): boolean =>
+            mayBeUnchecked(part) ||
+            (representation(part).kind === "dynamic" &&
+                unboxed(representationOf(checker, part.type, bakedVideos)));
+        switch (value.kind) {
+            // A constant null or undefined (a declared field's first value)
+            // holds no number, whatever the type it is given.
+            case "constant":
+                return value.value === null || value.value === undefined;
+            // A native struct's field a key its type names is present, as is
+            // a tuple's at a constant index and a map entry's key and value.
+            case "element": {
+                const object = representation(value.object).kind;
+                if (object === "map-entry") return false;
+                if (object !== "struct") return true;
+                const index = constantIndex(value.index);
+                return !(
+                    stringLiteralValues(value.index.type) !== undefined ||
+                    (index !== undefined &&
+                        nativeField(value.object, String(index)) !== undefined)
+                );
+            }
+            case "optional-chain":
+                return true;
+            // An object may lack a property its type names (`{} as T`, a
+            // partial record): the read is undefined until the analysis
+            // proves the field present.
+            case "property": {
+                // A native struct's primitive field is always present.
+                const field = nativeField(value.object, value.name);
+                if (field) return field.kind === "value";
+                // A string's or an array's length is always a number.
+                const object = representation(value.object).kind;
+                return !(
+                    (value.name === "length" &&
+                        (object === "string" ||
+                            object === "array" ||
+                            object === "typed-array" ||
+                            object === "typed-numbers")) ||
+                    (value.name === "size" &&
+                        (object === "typed-map" || object === "typed-set"))
+                );
+            }
+            case "call":
+                return (
+                    value.optional ||
+                    (value.callee.kind === "function" &&
+                        returnsUnchecked(value.callee.function))
+                );
+            case "local":
+                return unchecked.has(value.local);
+            // `a && b` gives an absent `a`. `a ?? b` and `a || b` give `b`
+            // in its place: the checker types the result as `a`'s type
+            // where it deems `a` never absent, which an unchecked read of
+            // `a` may be, and `b` may be of a kind that type omits.
+            case "logical":
+                return value.operator === "&&"
+                    ? forced(value.left) || forced(value.right)
+                    : forced(value.right) ||
+                          representationOf(
+                              checker,
+                              value.right.type,
+                              bakedVideos,
+                          ).kind !==
+                              representationOf(checker, value.type, bakedVideos)
+                                  .kind;
+            case "conditional":
+                return forced(value.then) || forced(value.otherwise);
+            case "assign":
+                return value.operator === undefined && forced(value.value);
+            case "sequence": {
+                const last = value.expressions.at(-1);
+                return last !== undefined && forced(last);
+            }
+            default:
+                return false;
+        }
+    };
+
+    /** Whether `value` holds an engine object other than the handle `into` holds. */
+    const otherEngineObject = (
+        into: IrRepresentation,
+        value: IrExpression,
+    ): boolean => {
+        const from = representation(value);
+        return (
+            into.kind === "handle" &&
+            (from.kind === "resource" ||
+                (from.kind === "handle" && from.handle !== into.handle))
+        );
+    };
+
+    /** A property or element read of a number whose consumer takes undefined as NaN. */
+    function lenient(value: IrExpression): boolean {
+        return (
+            (value.kind === "element" || value.kind === "property") &&
+            numericOperands.has(value) &&
+            representationOf(checker, value.type, bakedVideos).kind === "number"
+        );
+    }
+
+    // The locals an unchecked value may be stored in, to a fixed point.
+    const unchecked = new Set<IrLocal>();
+    const stores: [IrLocal, IrExpression][] = [];
+    // The object literals' fields a value may be stored in, by name: one
+    // whose type names an engine object, given a value held dynamic (a
+    // proxy), is read dynamic wherever a property of its name is.
+    const uncheckedFields = new Set<string>();
+    const fieldStores: [string, IrExpression][] = [];
+    // The locals a compound store or an update writes besides.
+    const rewritten = new Set<IrLocal>();
+    for (const fn of program.functions)
+        walkFunction(
+            fn,
+            (expression) => {
+                if (expression.kind === "object")
+                    expression.layout.fields.forEach((field, index) =>
+                        fieldStores.push([
+                            field.name,
+                            expression.fields[index]!,
+                        ]),
+                    );
+                if (
+                    (expression.kind === "assign" ||
+                        expression.kind === "update") &&
+                    (expression.target.kind === "local" ||
+                        expression.target.kind === "static")
+                ) {
+                    if (
+                        expression.kind === "assign" &&
+                        expression.operator === undefined
+                    )
+                        stores.push([
+                            expression.target.local,
+                            expression.value,
+                        ]);
+                    else rewritten.add(expression.target.local);
+                }
+            },
+            (statement) => {
+                if (statement.kind === "declare" && statement.initializer)
+                    stores.push([statement.local, statement.initializer]);
+            },
+        );
+    // Decided once before the native allocations, which read it, and
+    // again after, where a native struct's field read is no unchecked one.
+    const decideUnchecked = (): void => {
+        unchecked.clear();
+        uncheckedFields.clear();
+        resultUnchecked.clear();
+        for (let changed = true; changed;) {
+            changed = false;
+            for (const [local, value] of stores) {
+                if (unchecked.has(local)) continue;
+                const held = produced(local.type, producedLocals.get(local));
+                // An unboxed local holds an unchecked value dynamic; any other but
+                // an engine handle (a Value either way) passes its absence on
+                // (`last && same(last)` with `last = data[data.length - 1]`).
+                // A handle local given another engine object, which a cast
+                // (`node as unknown as Mesh`) does not convert, or a plain
+                // object a cast names one (`{ ... } as unknown as
+                // HTMLCanvasElement`, a proxy), holds it dynamic.
+                if (
+                    unboxed(held)
+                        ? representation(value).kind === "dynamic" &&
+                          unboxed(
+                              representationOf(
+                                  checker,
+                                  value.type,
+                                  bakedVideos,
+                              ),
+                          )
+                        : held.kind === "handle"
+                          ? otherEngineObject(representation(local), value) ||
+                            ["object", "object-members", "array"].includes(
+                                unview(value).kind,
+                            )
+                          : // A primitive that may be undefined holds an
+                            // unchecked undefined as none.
+                            !(
+                                held.kind === "optional" &&
+                                held.absent === "undefined" &&
+                                unboxed(held.value)
+                            ) && mayBeUnchecked(value)
+                ) {
+                    unchecked.add(local);
+                    changed = true;
+                }
+            }
+            for (const [name, value] of fieldStores)
+                if (
+                    !uncheckedFields.has(name) &&
+                    representationOf(checker, value.type, bakedVideos).kind ===
+                        "handle" &&
+                    representation(value).kind === "dynamic"
+                ) {
+                    uncheckedFields.add(name);
+                    changed = true;
+                }
+        }
+    };
+    decideUnchecked();
+    // The library class whose construction is every value a variable
+    // holds, absence aside (`var observer = null; ... observer = new
+    // MutationObserver(check)`): a method called on it is that class's
+    // wherever it is read. A parameter, a loop's or a destructured local,
+    // or one a compound store writes, holds values no store here shows.
+    const constructed = new Map<IrLocal, string | false>();
+    for (const [local, value] of stores) {
+        const read = unview(value);
+        if (
+            read.kind === "constant" &&
+            (read.value === null || read.value === undefined)
+        )
+            continue;
+        const known = constructed.get(local);
+        constructed.set(
+            local,
+            read.kind === "new-intrinsic" &&
+                (known === undefined || known === read.name)
+                ? read.name
+                : false,
+        );
+    }
+    const libraryClass = (value: IrExpression): string | undefined => {
+        const read = unview(value);
+        const local = read.kind === "local" ? read.local : undefined;
+        if (!local || rewritten.has(local)) return undefined;
+        const declaration = local.declaration;
+        const statement = ts.isVariableDeclaration(declaration)
+            ? declaration.parent.parent
+            : undefined;
+        if (
+            !statement ||
+            ts.isForOfStatement(statement) ||
+            ts.isForInStatement(statement)
+        )
+            return undefined;
+        return constructed.get(local) || undefined;
+    };
+
+    return {
+        representation,
+        settled,
+        lenient,
+        libraryClass,
+        bindNatives: (natives, groupRepresentation) => {
+            nativeState = natives;
+            groupRepresentationFn = groupRepresentation;
+            structFieldsById = undefined;
+        },
+        decideUnchecked,
+    };
+}

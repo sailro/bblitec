@@ -26,14 +26,13 @@
     "bblitec": "dist/src/bblitec.js"
   },
   "scripts": {
-    "clean:dist": "node tools/clean-dist.mjs",
     "build": "node tools/build-if-stale.mjs",
     "test": "npm run build && node --test \"dist/test/*.test.js\"",
     "test:fast": "npm run build && node dist/test/run-suites.js fast",
     "test:native": "npm run build && node dist/test/run-suites.js native",
     "test:shaders": "npm run build && node dist/test/run-suites.js shaders",
-    "test:scenes": "npm run sweep",
-    "test:upstream": "npm run build && node dist/src/api-command.js check && node --test \"dist/test/upstream.test.js\" \"dist/test/compiler-architecture.test.js\" \"dist/test/compiler-data.test.js\" \"dist/test/compiler-materials.test.js\" \"dist/test/compiler-modules-assets.test.js\" \"dist/test/compiler-scenes.test.js\" \"dist/test/compiler-ui.test.js\"",
+    "test:scenes": "npm run scene -- validate all",
+    "test:upstream": "npm run build && node dist/src/api-command.js check && node --test \"dist/test/api-coverage.test.js\" \"dist/test/corpus-scenes.test.js\" \"dist/test/corpus-goldens.test.js\" \"dist/test/verify-corpus.test.js\" \"dist/test/pinned-build-conditions.test.js\" \"dist/test/pinned-module-loader.test.js\" \"dist/test/ir-frontend.test.js\" \"dist/test/ir-storage.test.js\" \"dist/test/ir-inventory.test.js\" \"dist/test/ir-packages.test.js\"",
     "api": "npm run build && node dist/src/api-command.js",
     "scene": "npm run build && node dist/src/scene-command.js",
     "doctor": "npm run scene -- doctor",

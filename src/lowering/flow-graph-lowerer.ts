@@ -73,8 +73,12 @@ import {
     type RecordEntry,
     type ValueModel,
 } from "./pinned-partial-evaluator.js";
+import {
+    PinnedNumericLowerer,
+    type PinnedBinding,
+} from "./pinned-numeric-lowerer.js";
 import { recordAt } from "../compiler/record-access.js";
-import { soleBindingName } from "../compiler/syntax.js";
+import { sameSource, soleBindingName } from "../compiler/syntax.js";
 
 /** A graph-authored name as one C++ identifier fragment. */
 function identifier(name: string): string {
@@ -97,9 +101,145 @@ const LOADER_MODULE = "src/loader-gltf/gltf-feature-interactivity.ts";
 const START_EVENT = "start";
 const POINTER_EVENT = "pointer";
 
-/** The pinned event references the lifecycle pumps hand each receiver. */
-const START_EVENT_REFERENCE = "/extensions/KHR_interactivity/events/sceneReady";
-const POINTER_EVENT_REFERENCE = "/extensions/KHR_interactivity/events/pointer";
+/** Read the start event reference string directly from `fireFlowGraphStart`. */
+function pinnedStartEventReference(context: LoweringContext): string {
+    const { file, declaration } = context.functionDeclaration(
+        RUNTIME_MODULE,
+        "fireFlowGraphStart",
+    );
+    const call = context.callExpression(declaration, "pumpFlowGraphLifecycle");
+    const payload = call.arguments[2]
+        ? context.unwrapExpression(call.arguments[2])
+        : undefined;
+    if (
+        !sameSource(call.arguments[1], "FgEventType.Start") ||
+        !payload ||
+        !ts.isObjectLiteralExpression(payload)
+    ) {
+        context.contractError(
+            call,
+            "Expected fireFlowGraphStart to pump FgEventType.Start with an object payload.",
+        );
+    }
+    return context.stringValue(
+        context.propertyInitializer(payload, "event"),
+        file,
+    );
+}
+
+/** Read the pointer event reference and controllerIndex directly from `dispatchFlowGraphPointerPick`. */
+function pinnedPointerDispatchPayload(context: LoweringContext): {
+    controllerIndex: number;
+    event: string;
+} {
+    const { file, declaration } = context.functionDeclaration(
+        POINTER_MODULE,
+        "dispatchFlowGraphPointerPick",
+    );
+    const call = context.callExpression(declaration, "pumpFlowGraphEvent");
+    const payload = call.arguments[2]
+        ? context.unwrapExpression(call.arguments[2])
+        : undefined;
+    if (
+        !sameSource(call.arguments[1], "FgEventType.Pointer") ||
+        !payload ||
+        !ts.isObjectLiteralExpression(payload)
+    ) {
+        context.contractError(
+            call,
+            "Expected dispatchFlowGraphPointerPick to pump FgEventType.Pointer with an object payload.",
+        );
+    }
+    // Verify `nodeIndex` is still carried in the payload literal.
+    context.propertyInitializer(payload, "nodeIndex");
+    return {
+        controllerIndex: context.numericValue(
+            context.propertyInitializer(payload, "controllerIndex"),
+            file,
+        ),
+        event: context.stringValue(
+            context.propertyInitializer(payload, "event"),
+            file,
+        ),
+    };
+}
+
+/**
+ * Lower the primary-button press condition (`onPointerDown`) and tap-release
+ * rejection guard (`onPointerUp`) directly from `refreshFlowGraphPointerPicking`.
+ */
+function lowerPointerEventGuards(context: LoweringContext): {
+    pressCondition: string;
+    releaseRejectCondition: string;
+} {
+    const { file, declaration } = context.functionDeclaration(
+        POINTER_MODULE,
+        "refreshFlowGraphPointerPicking",
+    );
+    const handlerIfCondition = (name: string): ts.Expression => {
+        const initializer = context.unwrapExpression(
+            context.variableInitializer(declaration, name),
+        );
+        if (!ts.isArrowFunction(initializer) || !ts.isBlock(initializer.body)) {
+            context.contractError(
+                initializer,
+                `Expected ${name} in refreshFlowGraphPointerPicking to be a block arrow function.`,
+            );
+        }
+        const guard = initializer.body.statements.find(ts.isIfStatement);
+        if (!guard) {
+            context.contractError(
+                initializer,
+                `Expected ${name} in refreshFlowGraphPointerPicking to contain a guard if-statement.`,
+            );
+        }
+        return guard.expression;
+    };
+
+    const downCondition = handlerIfCondition("onPointerDown");
+    const downLowerer = new PinnedNumericLowerer(file, {
+        bindings: new Map<string, PinnedBinding>([
+            ["pointer.button", { cpp: "event.button", type: "scalar" }],
+        ]),
+        calls: new Map(),
+    });
+    const pressCondition = downLowerer.truthTest(downCondition);
+
+    const upCondition = handlerIfCondition("onPointerUp");
+    const upLowerer = new PinnedNumericLowerer(file, {
+        bindings: new Map<string, PinnedBinding>([
+            [
+                "start",
+                {
+                    cpp: "start",
+                    type: "opaque",
+                    absentCpp: "!start.has_value()",
+                },
+            ],
+            ["pointer.offsetX", { cpp: "event.client_x", type: "scalar" }],
+            ["pointer.offsetY", { cpp: "event.client_y", type: "scalar" }],
+            ["start.x", { cpp: "start->x", type: "scalar" }],
+            ["start.y", { cpp: "start->y", type: "scalar" }],
+        ]),
+        calls: new Map(),
+        expression: (expression) => {
+            const unwrapped = context.unwrapExpression(expression);
+            if (
+                ts.isBinaryExpression(unwrapped) &&
+                unwrapped.operatorToken.kind ===
+                    ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+                sameSource(unwrapped.left, "start.pointerId") &&
+                sameSource(unwrapped.right, "pointer.pointerId")
+            ) {
+                // Native mouse events carry one pointer, so press and release share identity.
+                return "false";
+            }
+            return undefined;
+        },
+    });
+    const releaseRejectCondition = upLowerer.truthTest(upCondition);
+    return { pressCondition, releaseRejectCondition };
+}
 
 // ── Values ───────────────────────────────────────────────────────────────────
 
@@ -716,7 +856,10 @@ class GraphLowering {
     /** `ctx.executionVariables["<id>:lastEvent"]`, as the lifecycle pump set it. */
     private eventPayload(block: FlowGraphBlock): Val | undefined {
         if (block.event === START_EVENT) {
-            return { k: "static", value: { event: START_EVENT_REFERENCE } };
+            return {
+                k: "static",
+                value: { event: pinnedStartEventReference(this.context) },
+            };
         }
         if (block.event === POINTER_EVENT) {
             return {
@@ -738,7 +881,14 @@ class GraphLowering {
                             shape: "number",
                         },
                     ],
-                    ["event", { k: "static", value: POINTER_EVENT_REFERENCE }],
+                    [
+                        "event",
+                        {
+                            k: "static",
+                            value: pinnedPointerDispatchPayload(this.context)
+                                .event,
+                        },
+                    ],
                 ]),
             };
         }
@@ -2307,11 +2457,7 @@ export class FlowGraphLowerer {
             "env.defs[block.type]?.execute?.(block, ctx, env, event)",
             "lifecycle execute",
         );
-        shape(
-            runtime("fireFlowGraphStart"),
-            `pumpFlowGraphLifecycle(rt, FgEventType.Start, { event: ${JSON.stringify(START_EVENT_REFERENCE)} })`,
-            "start event reference",
-        );
+        pinnedStartEventReference(this.context);
         const startAll = runtime("startFlowGraphs");
         shape(
             startAll,
@@ -2383,20 +2529,7 @@ export class FlowGraphLowerer {
             POINTER_MODULE,
             "refreshFlowGraphPointerPicking",
         ).declaration;
-        shape(bridge, "pointer.button === 0", "pointer press button");
-        // The release is dropped when it comes from another pointer than
-        // the press; native mouse events carry one pointer, so the arm is
-        // asserted here and stated beside the bridge, not restated.
-        shape(
-            bridge,
-            "start.pointerId !== pointer.pointerId",
-            "pointer identity guard",
-        );
-        shape(
-            bridge,
-            "Math.hypot(pointer.offsetX - start.x, pointer.offsetY - start.y) > 5",
-            "pointer tap threshold",
-        );
+        lowerPointerEventGuards(this.context);
         shape(
             bridge,
             "pickAsync(picker, pointer.offsetX, pointer.offsetY, { filter: (mesh) => isFlowGraphMeshSelectable(scene, mesh) })",
@@ -2411,15 +2544,7 @@ export class FlowGraphLowerer {
             "runtimes.length > 0 && !runtimes.some((runtime) => runtime.env.accessors[selectablePointer]?.get() === false)",
             "mesh selectability",
         );
-        const dispatch = this.context.functionDeclaration(
-            POINTER_MODULE,
-            "dispatchFlowGraphPointerPick",
-        ).declaration;
-        shape(
-            dispatch,
-            `pumpFlowGraphEvent(runtime, FgEventType.Pointer, { nodeIndex, controllerIndex: 0, event: ${JSON.stringify(POINTER_EVENT_REFERENCE)} })`,
-            "pointer dispatch payload",
-        );
+        pinnedPointerDispatchPayload(this.context);
         const forMesh = this.context.functionDeclaration(
             POINTER_MODULE,
             "runtimesForMesh",
@@ -2469,6 +2594,9 @@ export class FlowGraphLowerer {
     // ── Emission ──────────────────────────────────────────────────────────
 
     private header(): string {
+        const controllerIndex = this.context.doubleLiteral(
+            pinnedPointerDispatchPayload(this.context).controllerIndex,
+        );
         return `// ${this.context.provenance(RUNTIME_MODULE, "FgRuntime")}
 #pragma once
 
@@ -2480,10 +2608,10 @@ export class FlowGraphLowerer {
 
 namespace bbl {
 
-/** The pointer channel payload: the picked glTF node and controller 0. */
+/** The pointer channel payload: the picked glTF node and pinned controller index. */
 struct FlowGraphPointerEvent {
     double node_index = 0.0;
-    double controller_index = 0.0;
+    double controller_index = ${controllerIndex};
 };
 
 /** What a graph's accessors resolve against: the engine and its asset. */
@@ -2532,6 +2660,10 @@ struct FlowGraphRuntime {
                     )
                     .join("\n")}\n    }},`,
         );
+        const pointerControllerIndex = this.context.doubleLiteral(
+            pinnedPointerDispatchPayload(this.context).controllerIndex,
+        );
+        const pointerGuards = lowerPointerEventGuards(this.context);
         return `// ${this.context.provenance(SCENE_MODULE, "attachFlowGraph")}
 // ${this.context.provenance(POINTER_MODULE, "enableFlowGraphPointerPicking")}
 #include <bblite/upstream/flow_graph.hpp>
@@ -2646,7 +2778,7 @@ void dispatch_flow_graph_pointer_pick(const Scene& scene, const PickingInfo& pic
     }
     for_each_pointer_runtime(scene, owner->asset, [&](FlowGraphRuntime& runtime) {
         // pumpFlowGraphEvent: a receiver that has not started yet is not live.
-        if (runtime.started) runtime.pointer(FlowGraphPointerEvent{static_cast<double>(owner->node), 0.0});
+        if (runtime.started) runtime.pointer(FlowGraphPointerEvent{static_cast<double>(owner->node), ${pointerControllerIndex}});
     });
 }
 
@@ -2674,12 +2806,12 @@ void refresh_flow_graph_pointer_picking(Scene& scene) {
     const std::size_t identity = js::next_callback_identity();
     const std::weak_ptr<SceneState> weak = scene.state;
     on_mouse_down(engine, identity, [press](const PlatformMouseEvent& event) {
-        if (event.button == 0.0) *press = FlowGraphPress{event.client_x, event.client_y};
+        if (${pointerGuards.pressCondition}) *press = FlowGraphPress{event.client_x, event.client_y};
     });
     on_mouse_up(engine, identity, [press, weak, picker](const PlatformMouseEvent& event) {
         const std::optional<FlowGraphPress> start = *press;
         press->reset();
-        if (!start || js::hypot_js({event.client_x - start->x, event.client_y - start->y}) > 5.0) return;
+        if (!start || ${pointerGuards.releaseRejectCondition}) return;
         const std::shared_ptr<SceneState> shared = weak.lock();
         if (!shared || shared->disposed || !shared->engine) return;
         Scene picked = Scene::from_state(shared);

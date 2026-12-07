@@ -328,6 +328,21 @@ test("parses the memory command's flags, defaults and a tape file", (t) => {
         parseMemoryArguments(["--replay-file", tape]).replay,
         "-,-,+ShiftLeft,+KeyW",
     );
+    assert.deepEqual(
+        parseMemoryArguments([
+            "--backend",
+            "both",
+            "--gpu-debug",
+            "--site-root",
+            "site",
+            "--public-dir",
+            "pub",
+        ]),
+        {
+            maxSlopeMb: 2,
+            backend: "both",
+        },
+    );
     assert.throws(() => parseMemoryArguments(["--frames", "10"]), /--frames/);
     assert.throws(
         () => parseMemoryArguments(["--max-slope-mb", "-1"]),

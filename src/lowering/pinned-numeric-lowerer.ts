@@ -80,12 +80,34 @@ import {
     compoundAssignmentValue,
     PINNED_COMPARISON_OPERATORS,
     JS_BITWISE_FUNCTIONS,
-    foldNumericBinary,
-    foldNumericUnary,
     jsBitwiseCall,
     jsBitwiseNotCall,
     jsToUint32Call,
 } from "./pinned-operators.js";
+import {
+    classifyEqualityOperator,
+    findDisallowedFinallyExit,
+    flattenSwitchClause,
+    foldStaticNumber,
+    isPrimitiveLiteral,
+    matchTypeofComparison,
+    stripTrailingBreak,
+} from "./pinned-constant-eval.js";
+import {
+    jsArrayFromIterable,
+    jsArrayJoin,
+    jsNamedError,
+    jsNumberAt,
+    jsNumberToString,
+    jsNumberTruthy,
+    jsPresentPointee,
+    jsSameValue,
+    jsStringArraySort,
+    jsStringLength,
+    jsStringPositionSearch,
+    jsToUint8,
+    jsTypedArraySet,
+} from "../compiler/js-cpp-spelling.js";
 import { isNullable, holdsOnly } from "../compiler/type-facts.js";
 import { STRING_POSITION_SEARCHES } from "../compiler/string-searches.js";
 
@@ -820,8 +842,7 @@ const JS_BUILTIN_CALLS: ReadonlyMap<
         "Object.is",
         {
             arity: 2,
-            spell: (args: readonly string[]) =>
-                `bbl::js::same_value(${args[0]}, ${args[1]})`,
+            spell: (args: readonly string[]) => jsSameValue(args[0]!, args[1]!),
         },
     ],
     [
@@ -1244,7 +1265,7 @@ export class PinnedNumericLowerer {
             return [
                 thrown.expression.text === "Error"
                     ? `${indent}throw std::runtime_error(${message});`
-                    : `${indent}throw bbl::js::NamedError(${stringLiteral(thrown.expression.text)}, ${message});`,
+                    : `${indent}throw ${jsNamedError(stringLiteral(thrown.expression.text), message)};`,
             ];
         }
         if (ts.isReturnStatement(statement)) {
@@ -1434,34 +1455,13 @@ export class PinnedNumericLowerer {
                 statement,
                 "try requires a catch-free finally block",
             );
-        const rejectExit = (node: ts.Node, loops = 0, switches = 0): void => {
-            if (ts.isFunctionLike(node)) return;
-            if (
-                ts.isReturnStatement(node) ||
-                ts.isLabeledStatement(node) ||
-                (ts.isBreakStatement(node) &&
-                    (node.label || loops + switches === 0)) ||
-                (ts.isContinueStatement(node) && (node.label || loops === 0))
-            )
-                this.fail(
-                    node,
-                    "finally lowering does not admit early returns or loop exits",
-                );
-            const loop =
-                ts.isForStatement(node) ||
-                ts.isForOfStatement(node) ||
-                ts.isForInStatement(node) ||
-                ts.isWhileStatement(node) ||
-                ts.isDoStatement(node);
-            ts.forEachChild(node, (child) =>
-                rejectExit(
-                    child,
-                    loops + Number(loop),
-                    switches + Number(ts.isSwitchStatement(node)),
-                ),
+        const disallowed = findDisallowedFinallyExit(statement);
+        if (disallowed) {
+            this.fail(
+                disallowed,
+                "finally lowering does not admit early returns or loop exits",
             );
-        };
-        rejectExit(statement);
+        }
         const body = this.withBindings(() =>
             this.statements(statement.tryBlock.statements, `${indent}    `),
         );
@@ -2135,7 +2135,7 @@ export class PinnedNumericLowerer {
                     );
                     this.bindRecord(
                         declaration.name,
-                        `bbl::js::present_pointee(${cpp})`,
+                        jsPresentPointee(cpp),
                         selectedRecord.record,
                         { cpp: `${cpp} == nullptr`, value: "null" },
                     );
@@ -3142,7 +3142,7 @@ export class PinnedNumericLowerer {
         // negative int32 -- so the conversion is the spec's rather than the
         // language's. A bitwise lane converts from its own 32 bits.
         if (element === "std::uint32_t") return jsToUint32Call(text);
-        if (element === "std::uint8_t") return `bbl::js::to_uint8(${text})`;
+        if (element === "std::uint8_t") return jsToUint8(text);
         return text;
     }
 
@@ -3394,14 +3394,15 @@ export class PinnedNumericLowerer {
             node.expression.name.text === "join" &&
             node.arguments.length === 1
         ) {
-            return (
-                `bbl::js::array_join(` +
-                `${this.stringArray(node.expression.expression)}, ` +
-                `${this.stringExpression(node.arguments[0]!)})`
+            return jsArrayJoin(
+                this.stringArray(node.expression.expression),
+                this.stringExpression(node.arguments[0]!),
             );
         }
         if (this.valueKind(node) === "number")
-            return `bbl::js::number_to_string(static_cast<double>(${this.expression(node)}))`;
+            return jsNumberToString(
+                `static_cast<double>(${this.expression(node)})`,
+            );
         if (
             ts.isBinaryExpression(node) &&
             node.operatorToken.kind === ts.SyntaxKind.PlusToken
@@ -3436,7 +3437,12 @@ export class PinnedNumericLowerer {
         if (node.arguments.length < 1 || node.arguments.length > 2)
             return this.fail(node, `string ${callee.name.text} arity`);
         const position = node.arguments[1];
-        return `bbl::js::${search.helper}(${this.stringExpression(callee.expression)}, ${this.stringExpression(node.arguments[0]!)}${position ? `, ${this.expression(position)}` : ""})`;
+        return jsStringPositionSearch(
+            search.helper,
+            this.stringExpression(callee.expression),
+            this.stringExpression(node.arguments[0]!),
+            position ? this.expression(position) : undefined,
+        );
     }
 
     /**
@@ -3457,7 +3463,7 @@ export class PinnedNumericLowerer {
             ) {
                 const set = this.binding(unwrapExpression(node.arguments[0]!));
                 if (set?.type === "string-set") {
-                    return `bbl::js::array_from_iterable<std::string>(${set.cpp})`;
+                    return jsArrayFromIterable("std::string", set.cpp);
                 }
             }
             if (
@@ -3465,7 +3471,7 @@ export class PinnedNumericLowerer {
                 callee.name.text === "sort" &&
                 node.arguments.length === 0
             ) {
-                return `bbl::js::string_array_sort(${this.stringArray(callee.expression)})`;
+                return jsStringArraySort(this.stringArray(callee.expression));
             }
         }
         return this.fail(node, "string array");
@@ -3508,7 +3514,7 @@ export class PinnedNumericLowerer {
         if (kind === "object") return "true";
         if (kind === "nullable" || kind === "native")
             return `static_cast<bool>(${cpp})`;
-        return `bbl::js::number_truthy(static_cast<double>(${cpp}))`;
+        return jsNumberTruthy(`static_cast<double>(${cpp})`);
     }
 
     private conditionOperand(node: ts.Expression): string {
@@ -3849,7 +3855,7 @@ export class PinnedNumericLowerer {
         const index = this.expression(expression.argumentExpression);
         if (binding.indexedRead) return binding.indexedRead(binding.cpp, index);
         if (binding.type === "f64-list")
-            return `bbl::js::number_at(${binding.cpp}, static_cast<double>(${index}))`;
+            return jsNumberAt(binding.cpp, `static_cast<double>(${index})`);
         return `${binding.cpp}[static_cast<std::size_t>(${index})]`;
     }
 
@@ -4232,14 +4238,7 @@ export class PinnedNumericLowerer {
             const shape = RECORD_SHAPES.get(owner.type);
             return shape ? shape.members.includes(member.text) : undefined;
         }
-        const equality =
-            kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-            kind === ts.SyntaxKind.EqualsEqualsToken
-                ? true
-                : kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-                    kind === ts.SyntaxKind.ExclamationEqualsToken
-                  ? false
-                  : undefined;
+        const equality = classifyEqualityOperator(kind);
         if (equality === undefined) return undefined;
         const left = unwrapExpression(node.left);
         const right = unwrapExpression(node.right);
@@ -4255,28 +4254,20 @@ export class PinnedNumericLowerer {
               : [undefined, undefined];
         const absent = absentOperand ? this.binding(absentOperand) : undefined;
         if (absent?.staticallyAbsent && literal) {
-            const loose =
-                kind === ts.SyntaxKind.EqualsEqualsToken ||
-                kind === ts.SyntaxKind.ExclamationEqualsToken;
-            if (loose) return equality;
+            if (equality.loose) return equality.equal;
             if (absent.absentValue) {
-                return (absent.absentValue === literal) === equality;
+                return (absent.absentValue === literal) === equality.equal;
             }
         }
         // A value the reached slice never supplies is null or undefined,
         // so it equals no string, number or boolean literal (`texture.
         // _sampleType === "depth"` over a loaded image).
-        const isPrimitiveLiteral = (operand: ts.Expression): boolean =>
-            ts.isStringLiteralLike(operand) ||
-            ts.isNumericLiteral(operand) ||
-            operand.kind === ts.SyntaxKind.TrueKeyword ||
-            operand.kind === ts.SyntaxKind.FalseKeyword;
         if (
             (this.binding(left)?.staticallyAbsent &&
                 isPrimitiveLiteral(right)) ||
             (this.binding(right)?.staticallyAbsent && isPrimitiveLiteral(left))
         )
-            return !equality;
+            return !equality.equal;
         const typeofComparison = this.typeofComparison(node);
         if (typeofComparison) {
             const answer = this.typeofAnswer(
@@ -4292,33 +4283,22 @@ export class PinnedNumericLowerer {
         if (leftNumber === undefined || rightNumber === undefined) {
             return undefined;
         }
-        return (leftNumber === rightNumber) === equality;
+        return (leftNumber === rightNumber) === equality.equal;
     }
 
     /** `typeof value === "name"` (or `!==`, `==`, `!=`, either way round). */
     private typeofComparison(
         node: ts.BinaryExpression,
     ): { value: ts.Expression; name: string; equality: boolean } | undefined {
-        const kind = node.operatorToken.kind;
-        const equality =
-            kind === ts.SyntaxKind.EqualsEqualsEqualsToken ||
-            kind === ts.SyntaxKind.EqualsEqualsToken
-                ? true
-                : kind === ts.SyntaxKind.ExclamationEqualsEqualsToken ||
-                    kind === ts.SyntaxKind.ExclamationEqualsToken
-                  ? false
-                  : undefined;
-        const left = unwrapExpression(node.left);
-        const right = unwrapExpression(node.right);
-        const [test, name] = ts.isTypeOfExpression(left)
-            ? [left, right]
-            : ts.isTypeOfExpression(right)
-              ? [right, left]
-              : [undefined, undefined];
-        if (equality === undefined || !test || !ts.isStringLiteral(name)) {
+        const matched = matchTypeofComparison(node, unwrapExpression);
+        if (!matched || !ts.isStringLiteral(matched.expected)) {
             return undefined;
         }
-        return { value: test.expression, name: name.text, equality };
+        return {
+            value: matched.operand,
+            name: matched.expected.text,
+            equality: matched.equality.equal,
+        };
     }
 
     /**
@@ -4378,25 +4358,13 @@ export class PinnedNumericLowerer {
      * arithmetic over those (`1 / 2.4`).
      */
     private staticNumberOf(expression: ts.Expression): number | undefined {
-        const node = unwrapExpression(expression);
-        if (ts.isNumericLiteral(node)) return Number(node.text);
-        if (ts.isPrefixUnaryExpression(node)) {
-            const inner = this.staticNumberOf(node.operand);
-            return inner === undefined
-                ? undefined
-                : foldNumericUnary(node.operator, inner);
-        }
-        if (ts.isBinaryExpression(node)) {
-            const left = this.staticNumberOf(node.left);
-            if (left === undefined) return undefined;
-            const right = this.staticNumberOf(node.right);
-            return right === undefined
-                ? undefined
-                : foldNumericBinary(node.operatorToken.kind, left, right);
-        }
-        if (!ts.isIdentifier(node)) return undefined;
-        const bound = this.binding(node) ?? this.moduleConstant(node);
-        return bound?.staticNumber;
+        return foldStaticNumber(
+            expression,
+            unwrapExpression,
+            (identifier) =>
+                (this.binding(identifier) ?? this.moduleConstant(identifier))
+                    ?.staticNumber,
+        );
     }
 
     /**
@@ -4442,21 +4410,13 @@ export class PinnedNumericLowerer {
         // then one pass of a loop, so that `break` leaves the pass and not
         // the enclosing loop. A `continue` there would continue the pass.
         const clauses = statement.caseBlock.clauses;
-        const earlyBreak = clauses.some((clause) => {
-            const [only] = clause.statements;
-            const statements = [
-                ...(clause.statements.length === 1 && only && ts.isBlock(only)
-                    ? only.statements
-                    : clause.statements),
-            ];
-            const last = statements[statements.length - 1];
-            if (last && ts.isBreakStatement(last)) statements.pop();
-            return statements.some(
+        const earlyBreak = clauses.some((clause) =>
+            stripTrailingBreak(flattenSwitchClause(clause)).some(
                 (inner) =>
                     enclosingLoopControl(inner, { continues: false }) !==
                     undefined,
-            );
-        });
+            ),
+        );
         if (!earlyBreak) return this.switchChain(statement, indent);
         const continued = clauses
             .flatMap((clause) => clause.statements)
@@ -4484,22 +4444,10 @@ export class PinnedNumericLowerer {
         // whether the clause ends its own control flow. A clause written as
         // one block (`case "linear": { ...; break; }`) is that block's
         // statements: each clause is its own native block either way.
-        const flattened = (
-            clause: ts.CaseOrDefaultClause,
-        ): readonly ts.Statement[] => {
-            const [only] = clause.statements;
-            return clause.statements.length === 1 && only && ts.isBlock(only)
-                ? only.statements
-                : clause.statements;
-        };
-        const body = (clause: ts.CaseOrDefaultClause): ts.Statement[] => {
-            const statements = [...flattened(clause)];
-            const last = statements[statements.length - 1];
-            if (last && ts.isBreakStatement(last)) statements.pop();
-            return statements;
-        };
+        const body = (clause: ts.CaseOrDefaultClause): ts.Statement[] =>
+            stripTrailingBreak(flattenSwitchClause(clause));
         const ends = (clause: ts.CaseOrDefaultClause): boolean => {
-            const statements = flattened(clause);
+            const statements = flattenSwitchClause(clause);
             const last = statements[statements.length - 1];
             return (
                 last !== undefined &&
@@ -4893,7 +4841,7 @@ export class PinnedNumericLowerer {
         }
         // A string's UTF-16 length.
         if (node.name.text === "length" && this.valueKind(owner) === "string")
-            return `bbl::js::string_length(${this.stringExpression(owner)})`;
+            return jsStringLength(this.stringExpression(owner));
         // The global `Number.NaN`, the one quiet NaN JavaScript has.
         if (
             ts.isIdentifier(owner) &&
@@ -4993,7 +4941,7 @@ export class PinnedNumericLowerer {
                 const offset = node.arguments[1]
                     ? this.expression(node.arguments[1])
                     : "0.0";
-                return `bbl::js::typed_array_set(${receiver.cpp}, ${source.cpp}, ${offset})`;
+                return jsTypedArraySet(receiver.cpp, source.cpp, offset);
             }
         }
         if (

@@ -1,4 +1,7 @@
-import { shaderSamplerName } from "./shader-material-programs.js";
+import {
+    emitShaderWgslPrelude,
+    type ShaderWgslPreludeSpec,
+} from "./shader-material-programs.js";
 import { mapShaderModule, shaderSystemUniformType } from "./shader-ir.js";
 import type {
     ShaderConstant,
@@ -301,29 +304,38 @@ function memberAttribute(member: {
     );
 }
 
-function emitUniformBlock(
+function nativeUniformBlock(
     block: ShaderUniformBlockReflection | undefined,
-): string | undefined {
-    if (!block) return undefined;
+): ShaderWgslPreludeSpec["uniformBlocks"] {
+    if (!block) return [];
     const group = block.stage === "vertex" ? 1 : 3;
-    if (block.systemMatrices.length > 0 && block.members.length === 0) {
-        // The caller's own WGSL names these fields, so the struct is
-        // written in the order the uniforms were declared rather than in
-        // any order of this port's choosing.
-        return `struct ShaderSystemUniforms {
-${block.systemMatrices
-    .map((name) => `    ${name}: ${shaderSystemUniformType(name)},`)
-    .join("\n")}
-}
-@group(${group}) @binding(0) var<uniform> shaderSystem: ShaderSystemUniforms;`;
+    // The caller's own WGSL names these fields, so the struct is written in
+    // the order the uniforms were declared rather than in any order of this
+    // port's choosing.
+    const systemFields = block.systemMatrices.map((name) => ({
+        name,
+        type: shaderSystemUniformType(name),
+    }));
+    if (systemFields.length > 0 && block.members.length === 0) {
+        return [
+            {
+                structName: "ShaderSystemUniforms",
+                varName: "shaderSystem",
+                group,
+                binding: 0,
+                fields: systemFields,
+            },
+        ];
     }
-    return `struct ShaderUniforms {
-${block.systemMatrices
-    .map((name) => `    ${name}: ${shaderSystemUniformType(name)},`)
-    .join("\n")}
-${block.members.map(({ name, type }) => `    ${name}: ${type},`).join("\n")}
-}
-@group(${group}) @binding(0) var<uniform> shaderUniforms: ShaderUniforms;`;
+    return [
+        {
+            structName: "ShaderUniforms",
+            varName: "shaderUniforms",
+            group,
+            binding: 0,
+            fields: [...systemFields, ...block.members],
+        },
+    ];
 }
 
 /**
@@ -387,66 +399,6 @@ function specializeExternalTextureLoads(
     });
 }
 
-/**
- * The pin exposes texture/sampler pairs to both stages. Native stages use
- * group 0 for vertex resources and group 2 for fragment resources, with
- * texture/sampler pairs at bindings `2n`/`2n + 1`.
- *
- * An external texture binds its video's baked frame: the RGBA8 texels the
- * browser's import yields, as a plain `texture_2d<f32>`. Over that one
- * plane, `textureSampleBaseClampToEdge` and `textureLoad` at level 0
- * (`specializeExternalTextureLoads`) read the texel the pin's
- * `texture_external` does.
- */
-function emitSamplerBindings(
-    program: ShaderIrProgram,
-    stage: ShaderStage,
-): string | undefined {
-    if (program.reflection.samplers.length === 0) {
-        return undefined;
-    }
-    const group = stage === "vertex" ? 0 : 2;
-    return program.reflection.samplerDeclarations
-        .flatMap((decl, index) => {
-            const depth = decl.comparison || decl.sampleType === "depth";
-            const textureType = depth
-                ? decl.viewDimension === "2d-array"
-                    ? "texture_depth_2d_array"
-                    : "texture_depth_2d"
-                : decl.viewDimension === "2d-array"
-                  ? "texture_2d_array<f32>"
-                  : "texture_2d<f32>";
-            return [
-                `@group(${group}) @binding(${index * 2}) var ${decl.name}: ${textureType};`,
-                `@group(${group}) @binding(${index * 2 + 1}) var ${shaderSamplerName(decl.name)}: ${decl.comparison ? "sampler_comparison" : "sampler"};`,
-            ];
-        })
-        .join("\n");
-}
-
-function emitStorageBindings(
-    program: ShaderIrProgram,
-    stage: ShaderStage,
-): string | undefined {
-    const reached = program.reflection.storageBuffers
-        .filter((buffer) => buffer[stage])
-        .map((buffer, binding) => ({ ...buffer, binding }));
-    if (reached.length === 0) return undefined;
-    // SDL_GPU's graphics binding convention puts vertex resources in group 0
-    // and fragment resources in group 2. Storage buffers follow every sampled
-    // texture in that same resource group; each texture/sampler pair spends
-    // two WebGPU bindings but one t-register, which Tint compacts for the
-    // target artifact and publishes through the stage-slot sidecar.
-    const group = stage === "vertex" ? 0 : 2;
-    const firstBinding = program.reflection.samplerDeclarations.length * 2;
-    return reached
-        .map(
-            ({ name, type, binding }) =>
-                `@group(${group}) @binding(${firstBinding + binding}) var<storage, read> ${name}: ${type};`,
-        )
-        .join("\n");
-}
-
 export function emitNativeWgslProgram(
     program: ShaderIrProgram,
     stage: ShaderStage,
@@ -469,17 +421,36 @@ export function emitNativeWgslProgram(
         ),
         program,
     );
-    const vertexInput =
-        stage === "vertex"
-            ? [
-                  "struct VertexInput {",
-                  ...program.reflection.attributes.map(
-                      ({ name, location, type }) =>
-                          `    @location(${location}) ${name}: ${type},`,
-                  ),
-                  "};",
-              ].join("\n")
-            : undefined;
+    // SDL_GPU's graphics binding convention puts vertex resources in group 0
+    // and fragment resources in group 2. Texture/sampler pairs occupy bindings
+    // `2n`/`2n + 1`, with external textures bound as plain `texture_2d<f32>`
+    // over their baked RGBA8 video frame (`specializeExternalTextureLoads`).
+    // Storage buffers follow every sampled texture in that same resource group.
+    const resourceGroup = stage === "vertex" ? 0 : 2;
+    const preludeSpec: ShaderWgslPreludeSpec = {
+        uniformBlocks: nativeUniformBlock(block),
+        samplers: {
+            group: resourceGroup,
+            firstBinding: 0,
+            declarations:
+                program.reflection.samplers.length > 0
+                    ? program.reflection.samplerDeclarations
+                    : [],
+            externalAs2d: true,
+        },
+        storageBuffers: {
+            group: resourceGroup,
+            firstBinding: program.reflection.samplerDeclarations.length * 2,
+            buffers: program.reflection.storageBuffers.filter(
+                (buffer) => buffer[stage],
+            ),
+        },
+        storageBeforeSamplers: true,
+        defineText,
+        ...(stage === "vertex"
+            ? { vertexAttributes: program.reflection.attributes }
+            : {}),
+    };
     // Struct members and direct entry parameters both carry authored stage IO.
     const entry: ShaderEntryPoint = {
         ...module.entryPoint,
@@ -487,17 +458,11 @@ export function emitNativeWgslProgram(
     };
     return [
         "// Native-specialized WGSL generated from the bblitec typed shader IR.",
-        emitUniformBlock(block),
-        emitStorageBindings(program, stage),
-        emitSamplerBindings(program, stage),
-        defineText.length > 0 ? defineText.trimEnd() : undefined,
-        vertexInput,
+        ...emitShaderWgslPrelude(preludeSpec),
         ...module.structs.map((structure) => `${emitStruct(structure)};`),
         "",
         ...emitHelpers(module),
         emitEntryPoint(entry),
         "",
-    ]
-        .filter((value): value is string => value !== undefined)
-        .join("\n");
+    ].join("\n");
 }

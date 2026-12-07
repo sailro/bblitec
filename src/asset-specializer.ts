@@ -75,7 +75,6 @@ interface GltfLoaderSpecialization {
     pointOrLinePrimitives: boolean;
     nodeVisibility: boolean;
     animationPointer: boolean;
-    textureTransform: boolean;
     gpuInstancing: boolean;
     /** The pin's interactivity feature kept at least one graph. */
     interactivity: boolean;
@@ -102,7 +101,6 @@ function gltfLoaderSpecialization(
         ),
         nodeVisibility: ran(gltfFeatureModules.nodeVisibility),
         animationPointer: ran(gltfFeatureModules.animationPointer),
-        textureTransform: ran(gltfFeatureModules.textureTransform),
         gpuInstancing: ran(gltfFeatureModules.gpuInstancing),
         interactivity: packagedFlowGraphPrograms(document).length > 0,
     };
@@ -563,11 +561,18 @@ export function specializeGltf(
             ),
         0,
     );
+    const loader =
+        GLTF_MESH_PLAN in document
+            ? gltfLoaderSpecialization(document, store)
+            : null;
     // Babylon Lite splits KHR_animation_pointer across modules: the base one
     // resolves node targets, and material targets pull their own. A scene
-    // that animates only node visibility never carries the material writers.
-    const animationPointerMaterials = asRecords(document.animations).some(
-        (animation) =>
+    // that animates only node visibility never carries the material writers,
+    // and material pointers only activate when the pinned loader's own
+    // KHR_animation_pointer feature ran.
+    const animationPointerMaterials =
+        (loader?.animationPointer ?? false) &&
+        asRecords(document.animations).some((animation) =>
             asRecords(animation.channels).some((channel) =>
                 asString(
                     asObject(
@@ -577,7 +582,7 @@ export function specializeGltf(
                     )?.pointer,
                 )?.startsWith("/materials/"),
             ),
-    );
+        );
     const transmission = packagedGltfTransmissionPlan(document);
     const transmissiveMaterial = transmission
         ? selectedGltfTransmission(transmission, selectedVariantName)
@@ -593,10 +598,7 @@ export function specializeGltf(
             gaussianSplats: gltfHasGaussianSplats(document),
             compressedImages: gltfHasCompressedImages(document),
         },
-        loader:
-            GLTF_MESH_PLAN in document
-                ? gltfLoaderSpecialization(document, store)
-                : null,
+        loader,
     };
 }
 
@@ -638,7 +640,6 @@ export interface AssetSpecializationFeatures {
     animationPointer: boolean;
     animationPointerMaterials: boolean;
     assetTransmission: boolean;
-    textureTransform: boolean;
     gpuInstancing: boolean;
     /** Any asset carries JOINTS_1/WEIGHTS_1 the pin would skin and this port truncates. */
     eightInfluenceSkinning: boolean;
@@ -705,7 +706,6 @@ export function emitAssetSpecializations(
             animationPointer: false,
             animationPointerMaterials: false,
             assetTransmission: false,
-            textureTransform: false,
             gpuInstancing: false,
             eightInfluenceSkinning: false,
             gaussianSplats: false,
@@ -791,12 +791,12 @@ export function emitAssetSpecializations(
         nodeVisibility: anyAsset(({ loader }) => loader.nodeVisibility),
         animationPointer: anyAsset(({ loader }) => loader.animationPointer),
         animationPointerMaterials: anyAsset(
-            ({ features }) => features.animationPointerMaterials,
+            ({ features, loader }) =>
+                loader.animationPointer && features.animationPointerMaterials,
         ),
         assetTransmission: anyAsset(
             ({ features }) => features.transmissiveMaterial,
         ),
-        textureTransform: anyAsset(({ loader }) => loader.textureTransform),
         gpuInstancing: anyAsset(({ loader }) => loader.gpuInstancing),
         eightInfluenceSkinning: anyAsset(
             ({ loader }) => loader.eightInfluenceSkinning,

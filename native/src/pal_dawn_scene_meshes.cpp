@@ -250,14 +250,6 @@ DawnMeshBindings& diagnostic_bindings_for(DawnState& state, DawnMesh& mesh) {
         else
             entry.sampler = mesh.samplers[slot];
     });
-#if BBLITE_GPU_MORPH_STORAGE
-    bindings.morph = group_for(0, [&](WGPUBindGroupEntry& entry) {
-        if (entry.binding > 1)
-            unserved(0, entry.binding);
-        entry.buffer = entry.binding == 0 ? mesh.morph_deltas : mesh.morph_weights;
-        entry.size = WGPU_WHOLE_SIZE;
-    });
-#endif
     return bindings;
 }
 

@@ -25,10 +25,7 @@ import {
     pinnedLibraryRoot,
 } from "../src/pinned-shader-composer.js";
 import { composePinnedPbrShader } from "./pinned-pbr-shader-fixture.js";
-import {
-    DEFORMATION_BONE_SLOTS,
-    materialVertexWgsl,
-} from "../src/shader-builtins-standard.js";
+import { diagnosticVertexWgsl } from "../src/shader-builtins-standard.js";
 import {
     mapShaderStatements,
     parseWgslFunction,
@@ -122,9 +119,10 @@ function changed(module: string, from: string, to: string): LoweringContext {
     return new EditedContext(module, (source) => source.replace(from, to));
 }
 
-test("shared vertex projections preserve every PAL binding, varying and optional vertex stream", () => {
+test("diagnostic vertex projections preserve every PAL binding, varying and optional vertex stream", () => {
     for (const [deformation, instancing, morphStorage] of flags) {
-        const source = materialVertexWgsl(
+        const hasMorph = deformation && morphStorage;
+        const source = diagnosticVertexWgsl(
             deformation,
             instancing,
             morphStorage,
@@ -151,22 +149,29 @@ test("shared vertex projections preserve every PAL binding, varying and optional
                           binding: 1,
                           addressSpace: "uniform",
                       },
+                      {
+                          name: "boneMatrices",
+                          type: "array<mat4x4<f32>>",
+                          group: 0,
+                          binding: 0,
+                          addressSpace: "storage, read",
+                      },
                   ]
                 : []),
-            ...(morphStorage
+            ...(hasMorph
                 ? [
                       {
                           name: "morphDeltas",
                           type: "morphDeltasUniforms",
                           group: 0,
-                          binding: 0,
+                          binding: 1,
                           addressSpace: "storage, read",
                       },
                       {
                           name: "morph",
                           type: "morphUniforms",
                           group: 0,
-                          binding: 1,
+                          binding: 2,
                           addressSpace: "storage, read",
                       },
                   ]
@@ -198,15 +203,13 @@ test("shared vertex projections preserve every PAL binding, varying and optional
                 3,
                 5,
                 6,
-                ...(deformation
-                    ? [8, 9, ...(!morphStorage ? [10, 11, 12, 13, 14, 15] : [])]
-                    : []),
+                ...(deformation ? [8, 9, 10, 11] : []),
                 ...(instancing ? [16, 17, 18, 19] : []),
             ],
         );
         assert.equal(
             input.some((member) => member.attribute?.value === "vertex_index"),
-            morphStorage,
+            hasMorph,
         );
         assert.deepEqual(
             structure("VertexOutput").members.map((member) => [
@@ -234,12 +237,8 @@ test("shared vertex projections preserve every PAL binding, varying and optional
             assert.deepEqual(
                 fieldOffsets(structure("DeformationUniforms").members),
                 {
-                    offsets: [
-                        0,
-                        DEFORMATION_BONE_SLOTS * 64,
-                        DEFORMATION_BONE_SLOTS * 64 + 16,
-                    ],
-                    size: DEFORMATION_BONE_SLOTS * 64 + 32,
+                    offsets: [0],
+                    size: 16,
                 },
             );
             assert.deepEqual(
@@ -251,7 +250,7 @@ test("shared vertex projections preserve every PAL binding, varying and optional
             offsets: [0],
             size: 64,
         });
-        if (morphStorage) {
+        if (hasMorph) {
             assert.deepEqual(
                 fieldOffsets(structure("morphUniforms").members.slice(0, 4)),
                 { offsets: [0, 4, 8, 12], size: 16 },
@@ -270,12 +269,7 @@ test("shared vertex projections preserve every PAL binding, varying and optional
                 statementUsesPath(
                     statement,
                     (parts) =>
-                        [
-                            "scene",
-                            "boneSampler",
-                            "joints1",
-                            "weights1",
-                        ].includes(parts[0]!) ||
+                        ["scene", "boneSampler"].includes(parts[0]!) ||
                         (parts[0] === "mesh" && parts[1] !== "world"),
                 ),
             ),
@@ -285,11 +279,13 @@ test("shared vertex projections preserve every PAL binding, varying and optional
     const pal = sharedGpuSource();
     assert.match(
         pal,
-        new RegExp(
-            `struct DeformationUniforms \\{\\s*std::array<std::array<float, 16>, ${DEFORMATION_BONE_SLOTS}> bone_matrices\\{\\};\\s*float morph_weights\\[4\\]\\{\\};\\s*float options\\[4\\]\\{\\};`,
-        ),
+        /struct DeformationUniforms \{\s*float options\[4\]\{\};/,
     );
-    assert.equal(materialVertexWgsl(false, false, true), materialVertexWgsl());
+    assert.match(pal, /static_assert\(sizeof\(GpuVertex\) == 136\);/);
+    assert.equal(
+        diagnosticVertexWgsl(false, false, true),
+        diagnosticVertexWgsl(),
+    );
 });
 
 interface Fragment {
@@ -627,13 +623,13 @@ function equalLanes(actual: Value, expected: Value): void {
     }
 }
 
-test("uniform palette addressing preserves the pin's raw texture columns, including boundary joints", async () => {
+test("storage palette addressing preserves the pin's raw texture columns beyond 64 bones", async () => {
     const [skeleton] = await pinned;
     const original = parseWgslFunction(skeleton.SKELETON_HELPERS);
     const projected = parseWgslFunction(
-        nativeModule(materialVertexWgsl(true)).helper,
+        nativeModule(diagnosticVertexWgsl(true)).helper,
     );
-    const bones = Array.from({ length: DEFORMATION_BONE_SLOTS }, (_, bone) =>
+    const bones = Array.from({ length: 100 }, (_, bone) =>
         Array.from({ length: 4 }, (_, column) =>
             Array.from(
                 { length: 4 },
@@ -641,7 +637,7 @@ test("uniform palette addressing preserves the pin's raw texture columns, includ
             ),
         ),
     );
-    for (const index of [0, 1, 7, 63, 8.75]) {
+    for (const index of [0, 1, 7, 63, 99, 8.75]) {
         const expected = execute(
             original.statements,
             new Map<string, Value>([
@@ -652,7 +648,7 @@ test("uniform palette addressing preserves the pin's raw texture columns, includ
         const actual = execute(
             projected.statements,
             new Map<string, Value>([
-                ["deformation", { boneMatrices: bones }],
+                ["boneMatrices", bones],
                 ["index", index],
             ]),
         );
@@ -660,11 +656,21 @@ test("uniform palette addressing preserves the pin's raw texture columns, includ
     }
 });
 
-test("the executed pin and specialized stages agree on weighted positions and matrix composition", async () => {
+test("the executed pin and specialized diagnostic stages agree on weighted positions and matrix composition", async () => {
     const [skeleton, morph, thin] = await pinned;
-    const bones = [identity, world, instance, binary("*", world, instance)];
+    const bones = [
+        identity,
+        world,
+        instance,
+        binary("*", world, instance),
+        binary("*", instance, world),
+        identity,
+        world,
+        instance,
+    ];
     for (const [deformation, instancing, morphStorage] of flags) {
-        const targetCount = morphStorage ? 5 : 2;
+        const hasMorph = deformation && morphStorage;
+        const targetCount = 5;
         const vertexCount = 3,
             vertexIndex = 1;
         const weights = Array.from(
@@ -683,32 +689,22 @@ test("the executed pin and specialized stages agree on weighted positions and ma
             uv2: [0.6, 0.1],
             color: [0.25, 0.5, 0.75, 1],
             joints: [3, 1, 0, 2],
-            weights: [0.125, 0.25, 0.375, 0.25],
+            weights: [0.0625, 0.125, 0.1875, 0.125],
+            joints1: [4, 5, 6, 7],
+            weights1: [0.125, 0.125, 0.125, 0.125],
             vertexIndex,
         };
-        for (let target = 0; target < 2; ++target) {
-            const base = (target * vertexCount + vertexIndex) * 6;
-            input[`morphPosition${target}`] = deltas.slice(base, base + 3);
-            input[`morphNormal${target}`] = deltas.slice(base + 3, base + 6);
-            input[`morphTangent${target}`] = [0, 0, 0];
-        }
         for (let column = 0; column < 4; ++column)
             input[`instanceColumn${column}`] = instance[column]!;
         const native = nativeModule(
-            materialVertexWgsl(deformation, instancing, morphStorage),
+            diagnosticVertexWgsl(deformation, instancing, morphStorage),
         );
         const scope = new Map<string, Value>([
             ["input", input],
             ["uniforms", { viewProjection: world }],
             ["mesh", { world }],
-            [
-                "deformation",
-                {
-                    boneMatrices: bones,
-                    morphWeights: weights,
-                    options: [1, 0, 0, 0],
-                },
-            ],
+            ["boneMatrices", bones],
+            ["deformation", { options: [1, 0, 0, 0] }],
             ["morph", { count: targetCount, vertexCount, weights }],
             ["morphDeltas", { d: deltas }],
         ]);
@@ -720,12 +716,12 @@ test("the executed pin and specialized stages agree on weighted positions and ma
         assert.ok(actual);
         /** The pin's composed stage for `fragments`, run over the input. */
         const runPin = async (
-            hasMorph: boolean,
+            pinMorph: boolean,
             fragments: readonly unknown[],
             meshWorld: Value[],
         ): Promise<Value> => {
             const composed = await composePinnedPbrShader(
-                { _tangentNormal: await tangentNormal(), _hasMorph: hasMorph },
+                { _tangentNormal: await tangentNormal(), _hasMorph: pinMorph },
                 fragments,
             );
             const helper = composed.vertexWgsl.includes(
@@ -778,10 +774,10 @@ test("the executed pin and specialized stages agree on weighted positions and ma
         const instanced = array(binary("*", world, instance));
         const expected = deformation
             ? await runPin(
-                  true,
+                  hasMorph,
                   [
-                      skeleton.createSkeletonFragment(false),
-                      morph.createMorphFragment(),
+                      skeleton.createSkeletonFragment(true),
+                      ...(hasMorph ? [morph.createMorphFragment()] : []),
                   ],
                   instancing ? instanced : world,
               )
@@ -798,11 +794,7 @@ test("the executed pin and specialized stages agree on weighted positions and ma
         if (deformation) {
             // A draw the deformation arm skips is the plain template's.
             const gated = new Map(scope);
-            gated.set("deformation", {
-                boneMatrices: bones,
-                morphWeights: weights,
-                options: [0, 0, 0, 0],
-            });
+            gated.set("deformation", { options: [0, 0, 0, 0] });
             const result = execute(native.module.entryPoint.statements, gated, [
                 parseWgslFunction(native.helper),
             ]);
@@ -820,7 +812,7 @@ test("the executed pin and specialized stages agree on weighted positions and ma
 });
 
 test("pin arithmetic changes flow through skinning, morphing, tangent frames and instance order", () => {
-    const baseline = materialVertexWgsl(true, true, true);
+    const baseline = diagnosticVertexWgsl(true, true, true);
     for (const [module, from, to, expected] of [
         [skeletonModule, "*weights[1]", "*weights[1]*0.375", /0\.375/],
         [
@@ -848,7 +840,7 @@ test("pin arithmetic changes flow through skinning, morphing, tangent frames and
             /instanceWorld \* mesh\.world/,
         ],
     ] as const) {
-        const projected = materialVertexWgsl(
+        const projected = diagnosticVertexWgsl(
             true,
             true,
             true,
@@ -857,22 +849,11 @@ test("pin arithmetic changes flow through skinning, morphing, tangent frames and
         assert.notEqual(projected, baseline);
         assert.match(projected, expected);
     }
-    const bounded = materialVertexWgsl(
-        true,
-        false,
-        false,
-        changed(
-            morphModule,
-            "let w=morph.weights[i]",
-            "let w=morph.weights[i]*0.625",
-        ),
-    );
-    assert.match(bounded, /0\.625/);
 });
 
-test("renderer specialization forwards the pinned lowering context instead of enforcing transcript markers", () => {
+test("renderer specialization emits diagnostic.vert only when idDiagnostics is true and forwards the pinned context", () => {
     const context = changed(skeletonModule, "*weights[1]", "*weights[1]*0.375");
-    const shaders = new RendererLowerer(context).lowerShaders({
+    const withoutDiagnostics = new RendererLowerer(context).lowerShaders({
         shaderPrograms: [],
         idDiagnostics: false,
         geometryOutputTasks: [],
@@ -880,11 +861,31 @@ test("renderer specialization forwards the pinned lowering context instead of en
         gpuInstancing: true,
         morphStorage: true,
     });
-    const vertex = shaders.find((shader) =>
-        shader.output.endsWith("pbr.vert.native.wgsl"),
+    assert.equal(
+        withoutDiagnostics.find((shader) =>
+            shader.output.endsWith("pbr.vert.native.wgsl"),
+        ),
+        undefined,
+    );
+    assert.equal(
+        withoutDiagnostics.find((shader) =>
+            shader.output.endsWith("diagnostic.vert.native.wgsl"),
+        ),
+        undefined,
+    );
+    const withDiagnostics = new RendererLowerer(context).lowerShaders({
+        shaderPrograms: [],
+        idDiagnostics: true,
+        geometryOutputTasks: [],
+        gpuDeformation: true,
+        gpuInstancing: true,
+        morphStorage: true,
+    });
+    const vertex = withDiagnostics.find((shader) =>
+        shader.output.endsWith("diagnostic.vert.native.wgsl"),
     );
     assert.ok(vertex);
-    assert.equal(vertex.data, materialVertexWgsl(true, true, true, context));
+    assert.equal(vertex.data, diagnosticVertexWgsl(true, true, true, context));
     assert.match(String(vertex.data), /0\.375/);
 });
 
@@ -900,7 +901,7 @@ test("unrepresentable pin drift refuses rather than retaining a transcript or em
             skeletonModule,
             "f32(joints[3])",
             "f32(joints[4])",
-            /four-influence vertex stream/,
+            /eight-influence vertex stream/,
         ],
         [
             morphModule,
@@ -948,14 +949,19 @@ test("unrepresentable pin drift refuses rather than retaining a transcript or em
     ] as const) {
         assert.throws(
             () =>
-                materialVertexWgsl(true, true, true, changed(module, from, to)),
+                diagnosticVertexWgsl(
+                    true,
+                    true,
+                    true,
+                    changed(module, from, to),
+                ),
             reason,
         );
     }
 });
 
 test("pinned local renaming and WGSL formatting do not select shader behavior", () => {
-    const baseline = nativeModule(materialVertexWgsl()).module;
+    const baseline = nativeModule(diagnosticVertexWgsl()).module;
     for (const renamed of [
         new EditedContext(templateModule, (source) =>
             source.replaceAll("worldPos4", "positionAlias"),
@@ -967,7 +973,7 @@ test("pinned local renaming and WGSL formatting do not select shader behavior", 
         ),
     ])
         assert.deepEqual(
-            nativeModule(materialVertexWgsl(false, false, false, renamed))
+            nativeModule(diagnosticVertexWgsl(false, false, false, renamed))
                 .module,
             baseline,
         );
@@ -991,7 +997,7 @@ const tint =
     findPinnedTint(root, discoverDevelopmentTools().cmake) ??
     "";
 test(
-    "all shared vertex transports validate and compile with the installed pinned Tint",
+    "all diagnostic vertex transports validate and compile with the installed pinned Tint",
     { skip: !existsSync(tint) },
     () => {
         const directory = join(
@@ -1007,7 +1013,7 @@ test(
                 );
                 writeFileSync(
                     source,
-                    materialVertexWgsl(deformation, instancing, morphStorage),
+                    diagnosticVertexWgsl(deformation, instancing, morphStorage),
                 );
                 execFileSync(
                     tint,

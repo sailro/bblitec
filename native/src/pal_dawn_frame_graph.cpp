@@ -4,8 +4,6 @@
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_frame_graph_renderer.hpp>
 #include <bblite/features/has_post_process.hpp>
-#include <bblite/features/live_task_add.hpp>
-#include <bblite/features/render_target_disposal.hpp>
 
 #include <bblite/pal.hpp>
 #include "pal_gpu_samples.hpp"
@@ -31,6 +29,7 @@
 #include <bblite/pal_gpu_task_timing.hpp>
 #include "pal_gpu_common.hpp"
 #include "pal_gpu_frame.hpp"
+#include "pal_gpu_frame_graph.hpp"
 #include "pal_gpu_targets.hpp"
 #include "pal_dawn_post_process.hpp"
 #include "pal_render_capture.hpp"
@@ -152,82 +151,53 @@ void release(State& state) {
 }
 
 void build_graph(State& state, const Engine& engine, std::uint32_t width, std::uint32_t height) {
-#if BBLITE_RENDER_TARGET_DISPOSAL || BBLITE_LIVE_TASK_ADD
-    require_executable_frame_tasks(engine);
-#endif
-    if (state.render_targets_version == engine.render_targets_version &&
-        state.targets.size() == engine.render_targets.size() && state.width == width &&
-        state.height == height) {
-        return;
-    }
-    const auto target_plans =
-        plan_render_targets(engine, width, height, state.surface_format,
-                            [](TextureFormatClass format) { return texture_format(format); });
-    release_graph(state);
-    state.width = width;
-    state.render_targets_version = engine.render_targets_version;
-    state.height = height;
-    state.targets.resize(engine.render_targets.size());
-    for (std::size_t index = 0; index < engine.render_targets.size(); ++index) {
-        const RenderTargetRecord& record = engine.render_targets[index];
-        if (record.retired)
-            continue;
-        Target& target = state.targets[index];
-        target = Target{state};
-        const auto& planned = target_plans[index];
-        target.width = planned.width;
-        target.height = planned.height;
-        target.format = planned.color_format;
-        if (record.swapchain)
-            continue;
-        if (!record.has_color) {
-            throw std::runtime_error("Standalone frame graphs currently require color targets.");
-        }
-        const std::uint32_t samples = target_samples(state, record.samples);
-        target.color = create_texture(state, target.format, samples, target.width, target.height,
-                                      samples == 1 ? WGPUTextureUsage_RenderAttachment |
-                                                         WGPUTextureUsage_TextureBinding |
-                                                         WGPUTextureUsage_CopySrc
-                                                   : WGPUTextureUsage_RenderAttachment);
-        target.view = create_dawn_texture_view(target.color, nullptr);
-        if (samples == 1) {
-            target.sampled = target.color;
-            target.sampled_view = target.view;
-        } else {
-            target.sampled =
-                create_texture(state, target.format, 1, target.width, target.height,
-                               WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
-                                   WGPUTextureUsage_CopySrc);
-            target.sampled_view = create_dawn_texture_view(target.sampled, nullptr);
-        }
-    }
+    rebuild_standalone_frame_graph(
+        state, engine, width, height, state.surface_format,
+        [](TextureFormatClass format) { return texture_format(format); },
+        [&] { release_graph(state); }, [&](Target& target) { target = Target{state}; },
+        [&](const RenderTargetRecord& record, Target& target) {
+            const std::uint32_t samples = target_samples(state, record.samples);
+            target.color = create_texture(
+                state, target.format, samples, target.width, target.height,
+                samples == 1 ? WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding |
+                                   WGPUTextureUsage_CopySrc
+                             : WGPUTextureUsage_RenderAttachment);
+            target.view = create_dawn_texture_view(target.color, nullptr);
+            if (samples == 1) {
+                target.sampled = target.color;
+                target.sampled_view = target.view;
+            } else {
+                target.sampled =
+                    create_texture(state, target.format, 1, target.width, target.height,
+                                   WGPUTextureUsage_RenderAttachment |
+                                       WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc);
+                target.sampled_view = create_dawn_texture_view(target.sampled, nullptr);
+            }
+        },
+        [&] {
 #if BBLITE_HAS_EFFECT_TASK
-    state.effects.resize(engine.frame_tasks.size());
+            state.effects.resize(engine.frame_tasks.size());
 #endif
 #if BBLITE_HAS_POST_PROCESS
-    state.post_processes.resize(engine.frame_tasks.size());
-    for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
-        const FrameTaskRecord& task = engine.frame_tasks[index];
-        if (task.kind == FrameTaskKind::post_process) {
-            state.post_processes[index].resize(task.post_process.passes.size());
-            for (auto& pass : state.post_processes[index])
-                pass = PostProcessPass{state};
-        }
-    }
+            state.post_processes.resize(engine.frame_tasks.size());
+            for (std::size_t index = 0; index < engine.frame_tasks.size(); ++index) {
+                const FrameTaskRecord& task = engine.frame_tasks[index];
+                if (task.kind == FrameTaskKind::post_process) {
+                    state.post_processes[index].resize(task.post_process.passes.size());
+                    for (auto& pass : state.post_processes[index])
+                        pass = PostProcessPass{state};
+                }
+            }
 #endif
+        });
 }
 
 #if BBLITE_HAS_POST_PROCESS
 std::pair<WGPUTexture, WGPUTextureView>
 source_view(State& state, const Engine& engine, const RenderTextureRef& source, TargetUser user) {
-    if (source.source != RenderTextureSource::render_target) {
-        throw std::runtime_error("A standalone frame graph cannot sample a scene geometry task.");
-    }
-    const RenderTargetRecord& record = resolve_render_target(engine, source.target, user);
-    if (record.swapchain) {
-        throw std::runtime_error("A post-process pass cannot sample the swapchain target.");
-    }
-    const Target& target = state.targets.at(source.target.value);
+    const RenderTargetHandle target_handle =
+        require_standalone_post_process_source(engine, source, user);
+    const Target& target = state.targets.at(target_handle.value);
     return {target.sampled, target.sampled_view};
 }
 
@@ -256,24 +226,13 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
                          std::size_t pass_index, WGPUCommandEncoder encoder,
                          WGPUTextureView surface_view, std::uint32_t width, std::uint32_t height,
                          const WGPUPassTimestampWrites* timestamps) {
-    FrameTaskRecord& task = handle_at(engine.frame_tasks, task_handle);
-    const TargetUser user = task_target_user(task);
-    PostProcessPassOptions& pass = task.post_process.passes.at(pass_index);
-    const upstream::PostProcessShaderInfo& info =
-        upstream::post_process_shader_infos.at(pass.shader_index);
+    const StandalonePostProcessPassContext ctx = resolve_standalone_post_process_pass(
+        engine, task_handle, pass_index, state.targets, width, height);
+    PostProcessPassOptions& pass = ctx.pass;
+    const upstream::PostProcessShaderInfo& info = ctx.info;
+    const RenderTargetRecord& output_record = ctx.output_record;
     PostProcessPass& gpu = state.post_processes.at(task_handle.value).at(pass_index);
-    const RenderTargetRecord& output_record =
-        resolve_render_target(engine, pass.output_target, user);
     const Target& output = state.targets.at(pass.output_target.value);
-    const std::uint32_t output_width = output_record.swapchain ? width : output.width;
-    const std::uint32_t output_height = output_record.swapchain ? height : output.height;
-    std::uint32_t source_width = output_width;
-    std::uint32_t source_height = output_height;
-    if (pass.source.source == RenderTextureSource::render_target) {
-        const Target& source = state.targets.at(pass.source.target.value);
-        source_width = source.width;
-        source_height = source.height;
-    }
     if (gpu.program == npos) {
         upstream::require_post_process_source(engine, pass);
         gpu.program =
@@ -294,12 +253,13 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
         entries.push_back(sampler);
         WGPUBindGroupEntry source = WGPU_BIND_GROUP_ENTRY_INIT;
         source.binding = 1;
-        source.textureView = source_view(state, engine, pass.source, user).second;
+        source.textureView = source_view(state, engine, pass.source, ctx.user).second;
         entries.push_back(source);
         for (std::size_t index = 0; index < pass.extra_textures.size(); ++index) {
             WGPUBindGroupEntry extra = WGPU_BIND_GROUP_ENTRY_INIT;
             extra.binding = 2u + static_cast<std::uint32_t>(index);
-            extra.textureView = source_view(state, engine, pass.extra_textures[index], user).second;
+            extra.textureView =
+                source_view(state, engine, pass.extra_textures[index], ctx.user).second;
             entries.push_back(extra);
         }
         if (gpu.uniforms) {
@@ -319,8 +279,9 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
     const PostProcessProgram& program = state.programs[gpu.program];
     if (gpu.uniforms && pass.uniforms_dirty) {
         std::vector<float> data(program.uniform_size / 4u, 0.0f);
-        upstream::write_post_process_uniforms(engine, pass, output_width, output_height,
-                                              source_width, source_height, data.data());
+        upstream::write_post_process_uniforms(engine, pass, ctx.extent.output_width,
+                                              ctx.extent.output_height, ctx.extent.source_width,
+                                              ctx.extent.source_height, data.data());
         DawnGpuDevice{state.queue}.write_buffer(gpu.uniforms, 0, data.data(), program.uniform_size);
         pass.uniforms_dirty = false;
     }
@@ -334,8 +295,8 @@ void record_post_process(State& state, Engine& engine, TaskHandle task_handle,
     descriptor.timestampWrites = timestamps;
     DawnRenderPass render_pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
     if (pass.has_viewport) {
-        const PixelViewport rect =
-            upstream::resolve_post_process_viewport(pass.viewport, output_width, output_height);
+        const PixelViewport rect = upstream::resolve_post_process_viewport(
+            pass.viewport, ctx.extent.output_width, ctx.extent.output_height);
         wgpuRenderPassEncoderSetViewport(render_pass, static_cast<float>(rect.x),
                                          static_cast<float>(rect.y), static_cast<float>(rect.width),
                                          static_cast<float>(rect.height), 0.0f, 1.0f);
@@ -376,9 +337,7 @@ public:
     }
     void setup() {
         reject_unsupported_frame_options(frame_options, "Dawn frame graph", true, false);
-        if (engine.frame_graph_contexts().empty() || !engine.frame_graph_contexts().front())
-            throw std::runtime_error("Frame-graph renderer requires a registered context.");
-        context = engine.frame_graph_contexts().front();
+        context = require_standalone_frame_graph_context(engine);
         state.samples = surface_sample_count(frame_options, engine.options.msaa_samples);
         const DeviceOptions device_options = frame_device_options(frame_options);
         presentation.open(offscreen, engine, frame_options.screenshot_path, device_options, state);
@@ -405,7 +364,7 @@ public:
         build_graph(state, engine, width, height);
     }
     SDL_Window* sdl_window() const { return state.window; }
-    std::string driver() const { return "D3D12"; }
+    std::string driver() const { return dawn_backend_driver_name(state.adapter); }
     FramePreparation prepare_surface() {
         if (resize_dawn_surface(state, engine.options)) {
             width = state.surface_width;
@@ -438,21 +397,15 @@ public:
         encoder = wgpuDeviceCreateCommandEncoder(state.device, nullptr);
         if (const auto frame_timer = gpu_frame_timer_begin(engine))
             encode_dawn_gpu_timestamp(encoder, *frame_timer);
-        GpuTaskTimingSequence timing_sequence(engine);
-        for (const TaskHandle handle : context->tasks) {
-            FrameTaskRecord& task = handle_at(engine.frame_tasks, handle);
-            if (!frame_task_executes(task)) {
-                continue;
-            }
-            const auto timing_scope = timing_sequence.scoped_task(engine, handle);
+        encode_standalone_frame_graph_tasks(
+            engine, *context, state.targets, width, height,
+            [&]([[maybe_unused]] TaskHandle handle, [[maybe_unused]] FrameTaskRecord& task,
+                [[maybe_unused]] TargetUser user, [[maybe_unused]] const RenderTargetRecord& record,
+                [[maybe_unused]] const Target& output, [[maybe_unused]] std::uint32_t target_width,
+                [[maybe_unused]] std::uint32_t target_height,
+                [[maybe_unused]] GpuTaskTimingSequence& timing_sequence) {
 #if BBLITE_HAS_EFFECT_TASK
-            if (task.kind == FrameTaskKind::effect) {
-                prepare_effect_task(engine, task);
-                const TargetUser user = task_target_user(task);
                 DawnEffectPass& pass = state.effects.at(handle.value);
-                const RenderTargetRecord& record =
-                    resolve_render_target(engine, task.effect.target, user);
-                const Target& output = state.targets.at(task.effect.target.value);
                 if (!pass.pipeline) {
                     pass = create_dawn_effect_pass(state, engine, task.effect.effect, output.format,
                                                    target_samples(state, record));
@@ -461,13 +414,9 @@ public:
                 bind_dawn_effect_per_draw_textures(
                     state.device, engine, pass, task.effect.effect,
                     [&](const RenderTextureRef& source) -> WGPUTextureView {
-                        if (source.depth_only)
-                            throw std::runtime_error(
-                                "Standalone frame graphs do not allocate sampled depth targets.");
-                        if (resolve_render_target(engine, source.target, user).swapchain)
-                            throw std::runtime_error(
-                                "An effect cannot sample the swapchain target.");
-                        return state.targets.at(source.target.value).sampled_view;
+                        const RenderTargetHandle target_handle =
+                            require_standalone_effect_source(engine, source, user);
+                        return state.targets.at(target_handle.value).sampled_view;
                     });
                 WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
                 attachment.view = record.swapchain ? surface_view : output.view;
@@ -485,27 +434,19 @@ public:
                 const DawnPassTimestamps timestamps{timing_sequence.pass()};
                 descriptor.timestampWrites = timestamps.get();
                 DawnRenderPass render_pass{wgpuCommandEncoderBeginRenderPass(encoder, &descriptor)};
-                record_dawn_effect_task_pass(render_pass, pass, task,
-                                             record.swapchain ? width : output.width,
-                                             record.swapchain ? height : output.height);
+                record_dawn_effect_task_pass(render_pass, pass, task, target_width, target_height);
                 wgpuRenderPassEncoderEnd(render_pass);
                 render_pass.reset();
-            } else
 #endif
+            },
+            [&]([[maybe_unused]] TaskHandle handle, [[maybe_unused]] std::size_t index,
+                [[maybe_unused]] GpuTaskTimingSequence& timing_sequence) {
 #if BBLITE_HAS_POST_PROCESS
-                if (task.kind == FrameTaskKind::post_process) {
-                for (std::size_t index = 0; index < task.post_process.passes.size(); ++index) {
-                    const DawnPassTimestamps timestamps{timing_sequence.pass()};
-                    record_post_process(state, engine, handle, index, encoder, surface_view, width,
-                                        height, timestamps.get());
-                }
-            } else
+                const DawnPassTimestamps timestamps{timing_sequence.pass()};
+                record_post_process(state, engine, handle, index, encoder, surface_view, width,
+                                    height, timestamps.get());
 #endif
-            {
-                throw std::runtime_error(
-                    "Standalone frame graphs support effect and post-process tasks.");
-            }
-        }
+            });
     }
     void present() {
         const bool capture_frame = screenshot_due();
@@ -517,24 +458,12 @@ public:
         }
         if (const auto frame_timer = gpu_frame_timer_end(engine))
             encode_dawn_gpu_timestamp(encoder, *frame_timer);
-        DawnCommandBuffer command{wgpuCommandEncoderFinish(encoder, nullptr)};
-        submit_dawn_command(state.queue, command);
-        command.reset();
-        encoder.reset();
-        finish_gpu_task_timing_frame(engine);
-        resolve_gpu_frame_timer(engine);
-        if (capture_frame) {
-            finish_dawn_surface_capture(state, capture, width, height,
-                                        frame_options.screenshot_path);
-            captures.screenshot_saved = true;
-        }
-        capture.readback.reset();
-        presentation.present(offscreen, state);
-        surface_view.reset();
-        surface.reset();
-        if (!state.uncaptured_error.empty()) {
-            dawn_error(state.uncaptured_error);
-        }
+        finish_and_present_dawn_frame(state, encoder, capture_frame, capture, width, height,
+                                      frame_options.screenshot_path, captures.screenshot_saved,
+                                      presentation, offscreen, surface_view, surface, [this] {
+                                          finish_gpu_task_timing_frame(engine);
+                                          resolve_gpu_frame_timer(engine);
+                                      });
     }
 };
 } // namespace

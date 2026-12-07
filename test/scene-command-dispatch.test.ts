@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
 
@@ -27,7 +34,13 @@ function sceneCommand(...arguments_: string[]): {
 }
 
 test("help prints the usage generated from the command table and exits 0", () => {
-    for (const invocation of [["help"], ["--help"], []]) {
+    for (const invocation of [
+        ["help"],
+        ["--help"],
+        ["-h"],
+        ["help", "--help"],
+        [],
+    ]) {
         const result = sceneCommand(...invocation);
         assert.equal(result.status, 0, result.stderr);
         assert.match(result.stdout, /^Usage: scene-command <command>/);
@@ -41,7 +54,7 @@ test("help prints the usage generated from the command table and exits 0", () =>
         );
         assert.match(
             result.stdout,
-            /\n {2}validate <id\|source\.ts\|all> \[--cold\]\n/,
+            /\n {2}validate <id\|source\.ts\|all> \[--backend <value>\] \[--site-root <value>\] \[--public-dir <value>\] \[--cold\] \[--gpu-debug\]\n/,
         );
     }
 });
@@ -142,8 +155,20 @@ test("refuses flag combinations across the consolidated readings", () => {
             /--headed shows the browser of --observe/,
         ],
         [
-            ["probe", "scene1", "--shader", "x", "--backend", "dawn"],
+            ["probe", "scene1", "--wgsl", "x", "--backend", "dawn"],
             /Unknown probe argument '--backend'/,
+        ],
+        [
+            ["probe", "scene1", "--shader", "x"],
+            /Unknown probe argument '--shader'/,
+        ],
+        [
+            ["status", "scene1", "--backend", "dawn"],
+            /status: --backend requires --run/,
+        ],
+        [
+            ["status", "scene1", "--gpu-debug"],
+            /status: --gpu-debug requires --run/,
         ],
         [
             ["parity", "all", "--runs", "3"],
@@ -162,6 +187,36 @@ test("refuses flag combinations across the consolidated readings", () => {
         const result = sceneCommand(...invocation);
         assert.equal(result.status, 1, invocation.join(" "));
         assert.match(result.stderr, message, invocation.join(" "));
+    }
+});
+
+test("multi-mode commands print mode breakdowns and support trailing and mode-scoped --help/-h", () => {
+    const trailing = sceneCommand("diff", "scene1", "--help");
+    assert.equal(trailing.status, 0, trailing.stderr);
+    assert.match(trailing.stdout, /\n {6}modes:\n/);
+    assert.match(trailing.stdout, /\n {8}pair \(default\): /);
+    assert.match(trailing.stdout, /\n {8}--uniforms: /);
+    assert.match(trailing.stdout, /\n {8}--compose: /);
+    const scoped = sceneCommand("diff", "scene1", "--uniforms", "-h");
+    assert.equal(scoped.status, 0, scoped.stderr);
+    assert.match(scoped.stdout, /\n {8}--uniforms: /);
+    assert.doesNotMatch(scoped.stdout, /\n {8}--compose: /);
+});
+
+test("package.json test:upstream references only existing compiled test files", () => {
+    const pkg = JSON.parse(readFileSync("package.json", "utf8")) as {
+        scripts: Record<string, string>;
+    };
+    const upstream = pkg.scripts["test:upstream"] ?? "";
+    const testPaths = [
+        ...upstream.matchAll(/dist\/(test\/[^\s]+\.test)\.js/g),
+    ].map((match) => `${match[1]}.ts`);
+    assert.ok(testPaths.length > 0, "test:upstream lists test files");
+    for (const testPath of testPaths) {
+        assert.ok(
+            existsSync(testPath),
+            `test:upstream references missing test file: ${testPath}`,
+        );
     }
 });
 

@@ -66,8 +66,8 @@ function capturedFragments(captureDirectory: string): Map<string, string> {
 }
 
 /** The scene's materialized .glb, through the shared tolerant reader. */
-function sceneGlbDocument(scene: string): JsonObject | undefined {
-    const directory = join("generated", scene, "assets");
+function sceneGlbDocument(outputDirectory: string): JsonObject | undefined {
+    const directory = join(outputDirectory, "assets");
     if (!existsSync(directory)) return undefined;
     const glb = readdirSync(directory).find((name) => /\.glb$/i.test(name));
     if (!glb) return undefined;
@@ -75,8 +75,8 @@ function sceneGlbDocument(scene: string): JsonObject | undefined {
 }
 
 /** Whether the asset constructs base glTF materials worth comparing. */
-function sceneHasGltfMaterials(scene: string): boolean {
-    const document = sceneGlbDocument(scene);
+function sceneHasGltfMaterials(outputDirectory: string): boolean {
+    const document = sceneGlbDocument(outputDirectory);
     return (
         document !== undefined &&
         packagedGltfMeshPlan(document).materials.length > 0
@@ -167,7 +167,7 @@ export async function runComposeReport(
         // A scene with no glTF materials has nothing to compare a capture
         // against — capturing one for it would spend a browser launch on
         // a report that ends at "no glTF materials".
-        const comparable = sceneHasGltfMaterials(scene.id);
+        const comparable = sceneHasGltfMaterials(scene.output);
         if (staleness !== undefined && !all && comparable) {
             // The diagnosis rung earns fresh evidence itself, through
             // the same entry point `scene -- capture` runs.
@@ -195,7 +195,7 @@ export async function runComposeReport(
         // fragment read comes back empty on its own and the header says
         // "no capture", exactly as it always has.
         const result = await reportScene(
-            scene.id,
+            scene,
             captureDirectory,
             staleness !== undefined && staleness !== "missing",
         );
@@ -250,7 +250,7 @@ interface ComposeSubjectRow {
 }
 
 async function reportScene(
-    scene: string,
+    scene: SceneDefinition,
     captureDirectory: string,
     captureExcluded: boolean,
 ): Promise<{
@@ -260,7 +260,7 @@ async function reportScene(
     capturedFragments: number;
     subjects: ComposeSubjectRow[];
 }> {
-    const document = sceneGlbDocument(scene);
+    const document = sceneGlbDocument(scene.output);
     const materials = Array.isArray(document?.["materials"])
         ? (document["materials"] as JsonObject[])
         : [];
@@ -275,7 +275,7 @@ async function reportScene(
         subjects: [] as ComposeSubjectRow[],
     };
     if (materialCount === 0) {
-        console.log(`${scene}: no glTF materials.`);
+        console.log(`${scene.id}: no glTF materials.`);
         return empty;
     }
     const captured = captureExcluded
@@ -299,7 +299,7 @@ async function reportScene(
     ).filter((subject) => subject.index < materialCount);
 
     console.log(
-        `${scene}: ${materialCount} material(s), ` +
+        `${scene.id}: ${materialCount} material(s), ` +
             (captured.size > 0
                 ? `${captured.size} captured PBR fragment(s)`
                 : captureExcluded

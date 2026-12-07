@@ -2,16 +2,14 @@ import { sharedPinnedContext } from "./lowering/context.js";
 import { pinnedMaterialVertex } from "./pinned-material-vertex.js";
 import { gpuVertexInputLines } from "./gpu-vertex-attributes.js";
 
-/** The palette capacity in the shared PAL's DeformationUniforms transport. */
-export const DEFORMATION_BONE_SLOTS = 64;
-
 /**
- * The shared diagnostic/depth/background stage. Colour materials use their
- * own composers; this stage projects the same pinned operations onto the
- * PAL's local vertices, per-draw mesh world, uniform palette and optional
- * streams.
+ * The ID/cluster diagnostic vertex stage, emitted only when `idDiagnostics`
+ * is enabled. Colour materials use their own composed stages; this stage
+ * projects the pinned vertex, eight-influence skinning, and storage-morph
+ * operations onto the PAL's `GpuVertex`, unbounded storage bone buffer, and
+ * optional storage morph buffers.
  */
-export function materialVertexWgsl(
+export function diagnosticVertexWgsl(
     gpuDeformation = false,
     gpuInstancing = false,
     morphStorage = false,
@@ -22,6 +20,7 @@ export function materialVertexWgsl(
         instancing: gpuInstancing,
         morphStorage,
     });
+    const hasMorph = gpuDeformation && morphStorage;
     return `${projected.provenance}
 struct VertexUniforms {
     viewProjection: mat4x4<f32>,
@@ -31,17 +30,16 @@ ${
     gpuDeformation
         ? `
 struct DeformationUniforms {
-    boneMatrices: array<mat4x4<f32>, ${DEFORMATION_BONE_SLOTS}>,
-    morphWeights: vec4<f32>,
     options: vec4<f32>,
 }
 @group(1) @binding(1) var<uniform> deformation: DeformationUniforms;
+@group(0) @binding(0) var<storage, read> boneMatrices: array<mat4x4<f32>>;
 ${
-    morphStorage
+    hasMorph
         ? `
 ${projected.morphStructs}
-@group(0) @binding(0) var<storage, read> morphDeltas: morphDeltasUniforms;
-@group(0) @binding(1) var<storage, read> morph: morphUniforms;
+@group(0) @binding(1) var<storage, read> morphDeltas: morphDeltasUniforms;
+@group(0) @binding(2) var<storage, read> morph: morphUniforms;
 `
         : ""
 }`
@@ -57,17 +55,11 @@ struct MeshUniforms {
 struct VertexInput {
 ${gpuVertexInputLines(["position", "normal", "tangent", "uv", "uv2", "color"])}${
         gpuDeformation
-            ? `${gpuVertexInputLines(["joints", "weights"])}${
-                  morphStorage
+            ? `${gpuVertexInputLines(["joints", "weights", "joints1", "weights1"])}${
+                  hasMorph
                       ? `    @builtin(vertex_index) vertexIndex: u32,
 `
-                      : `    @location(10) morphPosition0: vec3<f32>,
-    @location(11) morphPosition1: vec3<f32>,
-    @location(12) morphNormal0: vec3<f32>,
-    @location(13) morphNormal1: vec3<f32>,
-    @location(14) morphTangent0: vec3<f32>,
-    @location(15) morphTangent1: vec3<f32>,
-`
+                      : ""
               }`
             : ""
     }${

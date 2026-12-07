@@ -227,7 +227,9 @@ std::shared_ptr<GpuRenderTarget> retain_render_target(SDL_GPUDevice* device,
 void release_frame_graph_textures(GpuState& state, const Engine* preserve) {
     for (std::size_t index = 0; index < state.render_targets.size(); ++index) {
         if (preserve && index < preserve->render_targets.size() &&
-            preserve->render_targets[index].lifecycle && !preserve->render_targets[index].retired)
+            preserve->render_targets[index].lifecycle && !preserve->render_targets[index].retired &&
+            state.render_targets[index].record_generation ==
+                preserve->render_targets[index].generation)
             continue;
         release_render_target(state.device, state.render_targets[index]);
     }
@@ -342,8 +344,9 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
             delete target;
         };
         if (record.lifecycle) {
-            if (current.allocation && current.width == planned.width &&
-                current.height == planned.height && current.color_format == planned.color_format) {
+            if (current.allocation && current.record_generation == record.generation &&
+                current.width == planned.width && current.height == planned.height &&
+                current.color_format == planned.color_format) {
                 record.lifecycle->synchronize();
                 continue;
             }
@@ -351,6 +354,7 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
             replacement = std::shared_ptr<GpuRenderTarget>(new GpuRenderTarget{}, release);
         }
         GpuRenderTarget& target = replacement ? *replacement : current;
+        target.record_generation = record.generation;
         target.width = planned.width;
         target.height = planned.height;
         target.color_format = planned.color_format;
@@ -510,6 +514,35 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
         gpu_error("SDL_CreateGPUTexture ID depth");
     }
 
+#if BBLITE_GPU_DEFORMATION
+    const std::size_t diagnostic_mesh_count = std::min(state.meshes.size(), render_plan.size());
+    const std::array<float, 16> identity_bone{
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    OwnedSdlBuffer identity_bone_buffer{
+        upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, identity_bone.data(),
+                      sizeof(identity_bone)),
+        {state.device},
+    };
+    std::vector<OwnedSdlBuffer> owned_bone_buffers;
+    std::vector<SDL_GPUBuffer*> diagnostic_bone_buffers(diagnostic_mesh_count,
+                                                        identity_bone_buffer.get());
+    for (std::size_t mesh_index = 0; mesh_index < diagnostic_mesh_count; ++mesh_index) {
+        const MeshRecord& record = handle_at(engine.meshes, render_plan[mesh_index].mesh);
+        if (!record.bone_matrices.empty()) {
+            OwnedSdlBuffer uploaded{
+                upload_buffer(state.device, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+                              record.bone_matrices.data(),
+                              record.bone_matrices.size() * sizeof(record.bone_matrices[0])),
+                {state.device},
+            };
+            diagnostic_bone_buffers[mesh_index] = uploaded.get();
+            owned_bone_buffers.push_back(std::move(uploaded));
+        }
+    }
+#endif
+
     SdlGpuCommand command{SDL_AcquireGPUCommandBuffer(state.device)};
     if (!command) {
         depth_owner.reset();
@@ -568,7 +601,27 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
                 mesh.base_color,
                 state.sampler,
             };
-            bind_mesh_vertex_buffers(pass, mesh);
+#if BBLITE_GPU_INSTANCE_COLORS
+            SDL_GPUBuffer* colors = mesh.instance_colors;
+#else
+            SDL_GPUBuffer* colors = nullptr;
+#endif
+            bind_composed_mesh_vertex_buffers(pass, mesh.vertices, mesh.instances, colors);
+#if BBLITE_GPU_DEFORMATION
+#if BBLITE_GPU_MORPH_STORAGE
+            const std::array<SDL_GPUBuffer*, 3> storage{
+                diagnostic_bone_buffers[mesh_index],
+                mesh.morph_deltas,
+                mesh.morph_weights,
+            };
+#else
+            const std::array<SDL_GPUBuffer*, 1> storage{
+                diagnostic_bone_buffers[mesh_index],
+            };
+#endif
+            SDL_BindGPUVertexStorageBuffers(pass, 0, storage.data(),
+                                            static_cast<Uint32>(storage.size()));
+#endif
             SDL_BindGPUIndexBuffer(pass, &index_binding, SDL_GPU_INDEXELEMENTSIZE_32BIT);
             SDL_BindGPUFragmentSamplers(pass, 0, &texture_binding, 1);
             encode_sdl_gpu_indexed_draw(pass, mesh.index_count,

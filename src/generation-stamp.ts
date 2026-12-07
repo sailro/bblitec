@@ -40,8 +40,9 @@
 //     `generated/` has always been undone by the next compile; the output
 //     digest keeps that contract, since a rewritten or missing output is a
 //     miss.
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { browserIdentity } from "./bake-cache.js";
 import {
@@ -62,6 +63,7 @@ import {
 import { artifactDirectory } from "./tooling/artifacts.js";
 import { isRecord } from "./json-fields.js";
 import { compilerDistSource } from "./repository-root.js";
+import type { HostPageProgram } from "./compiler/types.js";
 
 const requireModule = createRequire(import.meta.url);
 function configuredAtlas(
@@ -91,6 +93,54 @@ interface GenerationStamp {
 interface GenerationScene {
     id: string;
     output: string;
+    source?: string | undefined;
+    title?: string | undefined;
+    publicDir?: string | undefined;
+    conditions?: readonly string[] | undefined;
+    page?: HostPageProgram | undefined;
+    parity?:
+        | {
+              referenceSearch?: string | undefined;
+              attribution?:
+                  | {
+                        drawIds: boolean;
+                        triangleClusters: boolean;
+                    }
+                  | undefined;
+          }
+        | undefined;
+}
+
+/**
+ * The compile-affecting options carried on a scene definition itself (used
+ * when `cli.js --scene <id>` resolves them from the registry rather than
+ * receiving them as explicit CLI flags). `undefined` for minimal `{ id, output }`
+ * callers whose flags are spelled out in `compilerArguments`.
+ */
+function sceneCompileIdentity(scene: GenerationScene): string | undefined {
+    if (
+        scene.source === undefined &&
+        scene.title === undefined &&
+        scene.publicDir === undefined &&
+        scene.conditions === undefined &&
+        scene.page === undefined &&
+        scene.parity === undefined
+    ) {
+        return undefined;
+    }
+    return JSON.stringify({
+        source: scene.source,
+        output: scene.output,
+        title: scene.title,
+        publicDir: scene.publicDir,
+        conditions: scene.conditions,
+        page: scene.page,
+        referenceSearch: scene.parity?.referenceSearch,
+        idDiagnostics: Boolean(
+            scene.parity?.attribution?.drawIds ||
+            scene.parity?.attribution?.triangleClusters,
+        ),
+    });
 }
 
 /** Where a scene's record lives; the directory is disposable. */
@@ -119,13 +169,153 @@ export function historicalGenerationCostMs(
 }
 
 /**
+ * Strip JS line and block comments while preserving string literals so
+ * prose comments cannot masquerade as relative module imports.
+ */
+function stripJsComments(source: string): string {
+    if (!source.includes("//") && !source.includes("/*")) {
+        return source;
+    }
+    const chunks: string[] = [];
+    let spanStart = 0;
+    let index = 0;
+    while (index < source.length) {
+        const ch = source[index]!;
+        const next = source[index + 1];
+        if (ch === "'" || ch === '"' || ch === "`") {
+            const quote = ch;
+            index += 1;
+            while (index < source.length) {
+                const c = source[index]!;
+                index += 1;
+                if (c === "\\") {
+                    if (index < source.length) {
+                        index += 1;
+                    }
+                    continue;
+                }
+                if (c === quote) break;
+            }
+            continue;
+        }
+        if (ch === "/" && next === "/") {
+            if (index > spanStart) {
+                chunks.push(source.slice(spanStart, index));
+            }
+            index += 2;
+            while (index < source.length && source[index] !== "\n") {
+                index += 1;
+            }
+            spanStart = index;
+            continue;
+        }
+        if (ch === "/" && next === "*") {
+            if (index > spanStart) {
+                chunks.push(source.slice(spanStart, index));
+            }
+            chunks.push(" ");
+            index += 2;
+            while (
+                index + 1 < source.length &&
+                !(source[index] === "*" && source[index + 1] === "/")
+            ) {
+                index += 1;
+            }
+            index = Math.min(source.length, index + 2);
+            spanStart = index;
+            continue;
+        }
+        index += 1;
+    }
+    if (spanStart < source.length) {
+        chunks.push(source.slice(spanStart));
+    }
+    return chunks.join("");
+}
+
+const RELATIVE_MODULE_PATTERN =
+    /(?:\bfrom\s+|(?:^|[;\n\r])[ \t]*import[ \t]+)["'](\.\.?\/[^"']+\.(?:m|c)?js)["']|\b(?:import|require(?:Module)?)\s*\(\s*["'](\.\.?\/[^"']+\.(?:m|c)?js)["']\s*\)|\bnew\s+URL\s*\(\s*["'](\.\.?\/[^"']+\.(?:m|c)?js)["']\s*,\s*import\.meta\.url\s*\)/g;
+
+function extractRelativeModuleSpecifiers(source: string): string[] {
+    const stripped = stripJsComments(source);
+    const specifiers = new Set<string>();
+    RELATIVE_MODULE_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = RELATIVE_MODULE_PATTERN.exec(stripped)) !== null) {
+        const specifier = match[1] ?? match[2] ?? match[3];
+        if (specifier) specifiers.add(specifier);
+    }
+    return [...specifiers];
+}
+
+function isInsideDirectory(candidate: string, directory: string): boolean {
+    const rel = relative(directory, candidate);
+    return rel !== "" && !rel.startsWith("..") && !rel.startsWith("/");
+}
+
+function compilerClosure(
+    distSrcDirectory: string,
+): { readonly files: string[]; readonly digest: string } | undefined {
+    const root = resolve(distSrcDirectory);
+    const entries = [resolve(root, "bblitec.js"), resolve(root, "cli.js")];
+    if (!entries.every((entry) => existsSync(entry))) {
+        return undefined;
+    }
+    const digests = new Map<string, string>();
+    const queue = [...entries];
+    while (queue.length > 0) {
+        const current = queue.pop()!;
+        if (digests.has(current)) continue;
+        let bytes: Buffer;
+        try {
+            bytes = readFileSync(current);
+        } catch {
+            return undefined;
+        }
+        digests.set(current, createHash("sha256").update(bytes).digest("hex"));
+        const base = dirname(current);
+        for (const specifier of extractRelativeModuleSpecifiers(
+            bytes.toString("utf8"),
+        )) {
+            const target = resolve(base, specifier);
+            if (!isInsideDirectory(target, root)) continue;
+            if (!existsSync(target)) return undefined;
+            if (!digests.has(target)) queue.push(target);
+        }
+    }
+    const files = [...digests.keys()].sort();
+    // Matches `contentFingerprint(files)` entry layout (`<rel>/\t<sha256>`).
+    const digest = hashEntries(
+        files.map((file) => {
+            const rootKey = relative(process.cwd(), file).replaceAll("\\", "/");
+            return `${rootKey}/\t${digests.get(file)!}`;
+        }),
+    );
+    return { files, digest };
+}
+
+/**
+ * The transitive emitted JavaScript closure reachable from `bblitec.js` and
+ * `cli.js` under `distSrcDirectory`. Restricting the generation stamp to this
+ * closure means edits to build/harness/shipping modules outside the compiler
+ * do not invalidate scene generation stamps. Returns `undefined` if the entry
+ * points are absent or any relative import cannot be resolved, in which case
+ * callers fall back to fingerprinting the whole directory.
+ */
+export function compilerClosureFiles(
+    distSrcDirectory: string,
+): string[] | undefined {
+    return compilerClosure(distSrcDirectory)?.files;
+}
+
+/**
  * The inputs every scene's generation shares -- the compiler, the pinned
  * package, the pins, the runtime and the browser -- digested once per
  * process rather than once per scene: a population run asks 229 times.
- * The compiler is its emitted JavaScript under `dist/src`, digested by
- * content: the build wrapper's own stamp follows source mtimes, which a
- * checkout moves without changing a byte of what runs. `undefined` when
- * there is no compiler to digest.
+ * The compiler is its transitive emitted JavaScript closure under `dist/src`,
+ * digested by content: the build wrapper's own stamp follows source mtimes,
+ * which a checkout moves without changing a byte of what runs. `undefined`
+ * when there is no compiler to digest.
  */
 const sharedInputsByRoot = new Map<string, string | undefined>();
 
@@ -134,10 +324,13 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
         return sharedInputsByRoot.get(repositoryRoot);
     }
     const compiler = compilerDistSource();
-    const shared = existsSync(compiler)
+    const compilerDigest = existsSync(compiler)
+        ? (compilerClosure(compiler)?.digest ?? contentFingerprint([compiler]))
+        : undefined;
+    const shared = compilerDigest
         ? hashEntries([
               `node ${process.version}`,
-              `dist ${contentFingerprint([compiler])}`,
+              `dist ${compilerDigest}`,
               `pins ${contentFingerprint([
                   resolve(repositoryRoot, "package-lock.json"),
                   resolve(repositoryRoot, "upstream"),
@@ -158,6 +351,7 @@ function sharedGenerationInputs(repositoryRoot: string): string | undefined {
  * treats as a miss.
  */
 function generationInputFingerprint(
+    scene: GenerationScene,
     inputs: readonly string[],
     compilerArguments: readonly string[],
     repositoryRoot = process.cwd(),
@@ -167,11 +361,13 @@ function generationInputFingerprint(
     // Outside sharedInputsByRoot: switches/edits must invalidate in this process
     // too. Generation children inherit the same explicit bundle selection.
     const atlas = configuredAtlas(repositoryRoot);
+    const sceneOptions = sceneCompileIdentity(scene);
     return hashEntries([
         "generation-stamp v3",
         `shared ${shared}`,
         ...(atlas ? [`sprite-atlas-bundle ${atlas.identity}`] : []),
         `arguments ${JSON.stringify(compilerArguments)}`,
+        ...(sceneOptions !== undefined ? [`scene ${sceneOptions}`] : []),
         ...[...inputs]
             .sort()
             .map(
@@ -235,6 +431,7 @@ export function generationIsCurrent(
     return (
         recorded !== undefined &&
         generationInputFingerprint(
+            scene,
             recorded.inputs,
             compilerArguments,
             repositoryRoot,
@@ -344,6 +541,7 @@ export function recordGeneration(
     });
     if (editedDuringRun) return false;
     const input = generationInputFingerprint(
+        scene,
         inputs,
         compilerArguments,
         repositoryRoot,

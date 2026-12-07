@@ -10,6 +10,7 @@ import { emitUpstreamGenerated } from "../src/upstream-lower.js";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 import { createPinnedScene, type PinnedScene } from "./pinned-scene.js";
@@ -129,6 +130,7 @@ test(
             join(output, "upstream/src"),
             `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
             "test/fixtures/physics-timing-check.cpp",
+            ...physicsBulletSiblingSources,
             join(output, "upstream/src/scene_core.cpp"),
             "/link",
             `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,

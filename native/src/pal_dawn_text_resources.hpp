@@ -4,6 +4,7 @@
 #include <bblite/text.hpp>
 
 #include <webgpu/webgpu.h>
+#include "pal_gpu_text_resources.hpp"
 #include "pal_text_resources.hpp"
 #include "pal_dawn_formats.hpp"
 #include "pal_dawn_resources.hpp"
@@ -43,15 +44,9 @@ std::shared_ptr<Lease> retain_dawn_text_resource(const std::shared_ptr<DawnTextD
                                                  Handle handle, std::string_view role = {},
                                                  std::size_t bytes = 0, std::size_t width = 0,
                                                  std::size_t rows = 0) {
-    if (!handle)
-        throw std::runtime_error("Text GPU resource creation failed.");
-    auto lease = std::make_shared<Lease>();
-    lease->owner = owner;
-    lease->handle = handle;
-    if (owner->capture.enabled() && !role.empty())
-        lease->capture_id = owner->capture.create_resource(role, bytes, width, rows);
-    owner->resources.track(lease);
-    return lease;
+    return retain_text_gpu_lease<Lease>(
+        owner, handle, []() { throw std::runtime_error("Text GPU resource creation failed."); },
+        role, bytes, width, rows);
 }
 
 /** `GPUBuffer`. */
@@ -123,10 +118,7 @@ struct DawnTextGpuPipeline final : GpuObject {
 };
 
 template <class Object> std::shared_ptr<Object> dawn_text_object(const GpuHandle& handle) {
-    auto object = std::dynamic_pointer_cast<Object>(handle);
-    if (!object)
-        throw std::runtime_error("Text GPU object belongs to another kind or device.");
-    return object;
+    return require_text_gpu_object<Object>(handle);
 }
 
 /** `GPURenderPassEncoder` over a Dawn render pass. */
@@ -162,31 +154,22 @@ struct DawnTextPassEncoder final : GpuEncoder {
     }
     void draw(double vertices, double instances, double first_vertex,
               double first_instance) override {
-        const auto count = gpu_u32(gpu_size(vertices)),
-                   instance_count = gpu_u32(gpu_size(instances)),
-                   first = gpu_u32(gpu_size(first_vertex)),
-                   first_instance_index = gpu_u32(gpu_size(first_instance));
-        wgpuRenderPassEncoderDraw(pass, count, instance_count, first, first_instance_index);
+        const TextDrawArgs args =
+            decode_text_draw_args(vertices, instances, first_vertex, first_instance);
+        wgpuRenderPassEncoderDraw(pass, args.vertices, args.instance_count, args.first_vertex,
+                                  args.first_instance);
         if (owner->capture.enabled()) {
-            auto receipt = current_pipeline->capture;
-            receipt.pipeline = current_pipeline->pipeline->capture_id;
-            receipt.group = current_group->group->capture_id;
-            receipt.quad = current_quad->capture_id;
-            receipt.instances = current_instances->capture_id;
-            receipt.bindings = current_group->bindings;
-            receipt.vertices = count;
-            receipt.instance_count = instance_count;
-            receipt.first_vertex = first;
-            receipt.first_instance = first_instance_index;
-            owner->capture.draw(std::move(receipt));
+            record_text_draw_capture(owner->capture, current_pipeline->capture,
+                                     current_pipeline->pipeline->capture_id,
+                                     current_group->group->capture_id, current_quad->capture_id,
+                                     current_instances->capture_id, current_group->bindings, args);
         }
     }
     void execute_bundles(const js::Array<GpuHandle>& bundles) override {
         replay_text_bundles(*this, bundles);
     }
     void end() override {
-        if (!owned_pass.get())
-            throw std::runtime_error("Text pass encoder does not own its pass.");
+        require_owned_text_pass(owned_pass.get() != nullptr);
         wgpuRenderPassEncoderEnd(pass);
         owned_pass.reset();
         pass = nullptr;
@@ -199,24 +182,16 @@ struct DawnTextCommandEncoder final : GpuCommandEncoder {
     WGPUCommandEncoder encoder = nullptr;
 
     GpuEncoderHandle begin_render_pass(const GpuRenderPassDescriptor& descriptor) override {
-        if (descriptor.color_attachments.size() != 1 || descriptor.depth_stencil_attachment)
-            throw std::runtime_error("Text render passes have one color attachment and no depth.");
-        const auto& color = descriptor.color_attachments[0];
-        const auto view = dawn_text_object<DawnTextGpuView>(color.view);
+        const ValidatedTextRenderPass validated = validate_text_render_pass(descriptor);
+        const auto view = dawn_text_object<DawnTextGpuView>(validated.color.view);
         WGPURenderPassColorAttachment attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         attachment.view = view->get();
-        if (color.clear_value) {
-            const auto& value = *color.clear_value;
+        if (validated.color.clear_value) {
+            const auto& value = *validated.color.clear_value;
             attachment.clearValue = {value.r, value.g, value.b, value.a};
         }
-        if (color.load_op == "clear")
-            attachment.loadOp = WGPULoadOp_Clear;
-        else if (color.load_op == "load")
-            attachment.loadOp = WGPULoadOp_Load;
-        else
-            throw std::runtime_error("Unmapped text pass load op: " + color.load_op);
-        if (color.store_op != "store")
-            throw std::runtime_error("Unmapped text pass store op: " + color.store_op);
+        attachment.loadOp =
+            validated.load_op == TextPassLoadOp::clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
         attachment.storeOp = WGPUStoreOp_Store;
         WGPURenderPassDescriptor pass_descriptor = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
         pass_descriptor.colorAttachmentCount = 1;

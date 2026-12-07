@@ -4,11 +4,12 @@
  * creation per outcome, each with the arguments generation knows under it,
  * which the engine reach reaches as any other.
  *
- * - A `createShaderMaterial` whose sources generation knows only once the
- *   few outcomes of its function's parameters are fixed (a boolean, an
- *   optional record present or absent, a string of a literal union, a
- *   member of a record a parameter names): its program composed once per
- *   variant.
+ * - A creation with composed option paths (`createShaderMaterial`'s sources
+ *   and attributes) whose values generation knows only once selectors in
+ *   scope are fixed (a function's parameters — boolean, optional record
+ *   present or absent, literal union, or member of a record a parameter
+ *   names — as well as loop, call, and callback selectors): its program
+ *   composed once per variant.
  * - A creation taking an argument the engine reach prepares, part of which
  *   generation knows only per element of a `for...of` over values it knows
  *   (`knownLoopElements`), or per primitive the call sites of its function
@@ -44,7 +45,7 @@ import {
     type GenerationValue,
 } from "./engine.js";
 import { runtimeProfileConstructionIntrinsics } from "../compiler/runtime-construction.js";
-import { shaderSourceValue } from "./shader-builders.js";
+import { liftedUniformName, shaderSourceValue } from "./shader-builders.js";
 import type {
     IrBlock,
     IrExpression,
@@ -59,12 +60,23 @@ import { rewriteFunction, walker, walkFunction } from "./walk.js";
 /** At most this many creations, the product of the outcomes, split one call. */
 const MAX_ARMS = 16;
 
-/** The options whose values a creation's program is composed from. */
-const COMPOSED_OPTIONS: readonly string[] = [
-    "vertexSource",
-    "fragmentSource",
-    "attributes",
-];
+/**
+ * Option paths below a creation's prepared options object whose values
+ * compose its program (each resolved through `shaderSourceValue` on every
+ * arm), and top-level option fields that do not drive a split on their own.
+ */
+interface ComposedOptions {
+    readonly paths: readonly (readonly string[])[];
+    readonly ignored?: readonly string[];
+}
+
+/** The composed option paths by engine operation name. */
+const COMPOSED_OPTIONS: Readonly<Record<string, ComposedOptions>> = {
+    createShaderMaterial: {
+        paths: [["vertexSource"], ["fragmentSource"], ["attributes"]],
+        ignored: ["name"],
+    },
+};
 
 /** An outcome of a selector: one of its values, or a record present. */
 type Outcome = GenerationValue | typeof PRESENT;
@@ -84,9 +96,9 @@ interface Selector {
 }
 
 /**
- * Splits each `createShaderMaterial` of the program whose sources its
- * function's parameters select, and each creation whose prepared arguments
- * generation knows per element of a loop or per call of its function.
+ * Splits each creation whose composed option paths or prepared arguments
+ * generation knows per outcome of selectors in scope (loop elements,
+ * call-site primitives, callback elements, or finite parameter values).
  */
 export function splitCreationCases(
     program: IrProgram,
@@ -98,34 +110,63 @@ export function splitCreationCases(
         program.functions.map((fn) => fn.body),
     );
     const walked = walkedLists(program);
+    const loopSelectorCache = new Map<
+        IrStatement & { kind: "for-of" },
+        Selector | undefined
+    >();
+    const depsCache = new Map<
+        IrFunction,
+        ReadonlyMap<IrLocal, readonly IrExpression[]>
+    >();
     for (const fn of program.functions) {
         const loops = enclosingLoops(fn.body);
         const declared = declaredCreations(fn.body);
         const splitHandles = new Map<IrLocal, readonly Arm[]>();
+        const calls = callSelectors(fn);
+        const callbacks = callbackSelectors(fn, walked);
+        let parameters: readonly Selector[] | undefined;
         rewriteFunction(fn, (expression) => {
             const name = engineCallName(expression);
             if (!name) return undefined;
-            if (name === "createShaderMaterial")
-                return splitCreation(fn, expression, checker, reads);
             const prepared = preparedIndices(name);
-            const split =
-                (prepared.length > 0
-                    ? splitPathCreation(fn, expression, prepared, {
+            const composed = COMPOSED_OPTIONS[name];
+            let split: Split | undefined;
+            if (prepared.length > 0) {
+                const enclosing = loops.get(expression);
+                const loopSels =
+                    enclosing && enclosing.length > 0
+                        ? loopSelectors(
+                              enclosing,
+                              storedThrough,
+                              loopSelectorCache,
+                          )
+                        : [];
+                const paramSels = composed
+                    ? (parameters ??= parameterSelectors(
+                          fn,
                           checker,
-                          reads,
-                          selectors: [
-                              ...loopSelectors(
-                                  loops.get(expression) ?? [],
-                                  storedThrough,
-                              ),
-                              ...callSelectors(fn),
-                              ...callbackSelectors(fn, walked),
-                          ],
-                      })
-                    : undefined) ?? handleSplit(expression, splitHandles);
+                          storedThrough,
+                      ))
+                    : [];
+                const groups: (readonly Selector[])[] = [];
+                if (loopSels.length > 0) groups.push(loopSels);
+                if (calls.length > 0) groups.push(calls);
+                if (callbacks.length > 0) groups.push(callbacks);
+                if (paramSels.length > 0) groups.push(paramSels);
+                if (groups.length > 0)
+                    split = splitPathCreation(fn, expression, prepared, {
+                        checker,
+                        reads,
+                        depsCache,
+                        ...(composed ? { composed } : {}),
+                        selectors: mergeSelectors(groups),
+                    });
+            }
+            split ??= handleSplit(expression, splitHandles);
             if (!split) return undefined;
             const local = declared.get(expression);
-            if (local) splitHandles.set(local, split.arms);
+            if (local && split.arms.length > 1)
+                splitHandles.set(local, split.arms);
             return selection(expression, split.arms, split.creations, checker);
         });
     }
@@ -500,43 +541,6 @@ function handleSplit(
     return undefined;
 }
 
-/** `reads`: whether a property read may run a getter's code (`definesAccessors`). */
-function splitCreation(
-    fn: IrFunction,
-    call: IrExpression,
-    checker: ts.TypeChecker,
-    reads: boolean,
-): IrExpression | undefined {
-    if (call.kind !== "call" || call.arguments.length !== 1) return undefined;
-    const [argument] = call.arguments;
-    if (!argument || argument.spread) return undefined;
-    const options = unview(argument.value);
-    if (options.kind !== "object" || composedKnown(options, checker))
-        return undefined;
-    const selectors = parameterSelectors(fn, checker);
-    const arms = outcomeCombinations(selectors);
-    if (arms.length < 2 || arms.length > MAX_ARMS) return undefined;
-    const creations: IrExpression[] = [];
-    for (const arm of arms) {
-        const bound = boundParameters(arm);
-        const residual = withPathValues(bound, () => {
-            const walked = walkedLocals(fn.body, call, reads);
-            return (
-                walked &&
-                withPathValues(walked, () =>
-                    residualOptions(options, reads, checker),
-                )
-            );
-        });
-        if (!residual) return undefined;
-        creations.push({
-            ...call,
-            arguments: [{ spread: false, value: residual }],
-        });
-    }
-    return selection(call, arms, creations, checker);
-}
-
 /** The creations selected by their arms' tests, the last the outcome every test before it excludes. */
 function selection(
     call: IrExpression,
@@ -592,14 +596,24 @@ function enclosingLoops(
 function loopSelectors(
     loops: readonly (IrStatement & { kind: "for-of" })[],
     storedThrough: ReadonlySet<IrLocal>,
+    cache: Map<IrStatement & { kind: "for-of" }, Selector | undefined>,
 ): Selector[] {
-    return loops.flatMap((loop) => {
-        const elements = knownLoopElements(loop, storedThrough);
-        if (!elements || elements.length < 2 || loop.local.reassigned)
-            return [];
-        const selector = elementSelector(loop.local, elements, loop.body);
-        return selector ? [selector] : [];
-    });
+    const result: Selector[] = [];
+    for (const loop of loops) {
+        let selector: Selector | undefined;
+        if (cache.has(loop)) {
+            selector = cache.get(loop);
+        } else {
+            const elements = knownLoopElements(loop, storedThrough);
+            selector =
+                elements && elements.length >= 2 && !loop.local.reassigned
+                    ? elementSelector(loop.local, elements, loop.body)
+                    : undefined;
+            cache.set(loop, selector);
+        }
+        if (selector) result.push(selector);
+    }
+    return result;
 }
 
 /**
@@ -736,19 +750,53 @@ function isPrimitive(value: unknown): value is string | number | boolean {
     );
 }
 
-/** What a path creation's split reads: the checker, whether reads may run getters, and the selectors in scope. */
+/**
+ * Combines selector groups in priority order, dropping duplicates on the same
+ * `(parameter, path)` and any selector on a local already bound whole by an
+ * earlier `bound` selector (a loop or callback element).
+ */
+function mergeSelectors(groups: readonly (readonly Selector[])[]): Selector[] {
+    const merged: Selector[] = [];
+    const boundLocals = new Set<IrLocal>();
+    const seenPaths = new Map<IrLocal, Set<string>>();
+    for (const group of groups) {
+        for (const selector of group) {
+            if (boundLocals.has(selector.parameter)) continue;
+            const key = selector.path.join(".");
+            const paths = seenPaths.get(selector.parameter);
+            if (paths?.has(key)) continue;
+            if (selector.bound) boundLocals.add(selector.parameter);
+            if (paths) paths.add(key);
+            else seenPaths.set(selector.parameter, new Set([key]));
+            merged.push(selector);
+        }
+    }
+    return merged;
+}
+
+/**
+ * What a path creation's split reads: the checker, whether reads may run
+ * getters, the selectors in scope, and any composed option paths that must
+ * resolve at generation on every arm.
+ */
 interface PathSplit {
     readonly checker: ts.TypeChecker;
     readonly reads: boolean;
     readonly selectors: readonly Selector[];
+    readonly depsCache: Map<
+        IrFunction,
+        ReadonlyMap<IrLocal, readonly IrExpression[]>
+    >;
+    readonly composed?: ComposedOptions;
 }
 
 /**
- * A creation whose prepared arguments generation knows more of under each
- * outcome of a selector in scope: one creation per combination of those
- * selectors' outcomes, its prepared arguments as generation knows them
- * there (`residualValue`). Undefined for a creation no selector adds to,
- * or one of more than `MAX_ARMS` creations.
+ * A creation whose composed option paths or prepared arguments generation
+ * knows under each outcome of selectors in scope: one creation per reachable
+ * combination of those selectors' outcomes, its prepared arguments as
+ * generation knows them there (`residualValue`). Undefined when composed
+ * options are already known, no selector applies, any reachable arm fails to
+ * resolve, or combinations exceed `MAX_ARMS`.
  */
 function splitPathCreation(
     fn: IrFunction,
@@ -758,61 +806,257 @@ function splitPathCreation(
 ): Split | undefined {
     if (call.kind !== "call" || call.arguments.some((each) => each.spread))
         return undefined;
-    const known = (): number =>
-        prepared.reduce((sum, index) => {
+    let relevant: Selector[];
+    if (split.composed) {
+        const optionsArg = call.arguments[prepared[0]!];
+        const options = optionsArg && unview(optionsArg.value);
+        if (
+            options?.kind !== "object" ||
+            composedKnown(options, split.composed.paths, split.checker)
+        )
+            return undefined;
+        const ignored = split.composed.ignored ?? [];
+        const seeds: IrExpression[] = [];
+        for (const [index, field] of options.layout.fields.entries()) {
+            const part = options.fields[index];
+            if (part && !ignored.includes(field.name)) seeds.push(part);
+        }
+        for (const index of prepared.slice(1)) {
             const argument = call.arguments[index];
-            return (
-                sum + (argument ? knownParts(argument.value, split.reads) : 0)
-            );
-        }, 0);
-    const unbound = known();
-    const relevant = split.selectors.filter((selector) =>
-        selector.outcomes.every(
-            (outcome) =>
-                withPathValues(
-                    boundParameters(new Map([[selector, outcome]])),
-                    known,
-                ) > unbound,
-        ),
-    );
+            if (argument) seeds.push(argument.value);
+        }
+        relevant = referencedSelectors(
+            fn,
+            seeds,
+            split.selectors,
+            split.depsCache,
+        );
+    } else {
+        const known = (): number =>
+            prepared.reduce((sum, index) => {
+                const argument = call.arguments[index];
+                return (
+                    sum +
+                    (argument ? knownParts(argument.value, split.reads) : 0)
+                );
+            }, 0);
+        const unbound = known();
+        relevant = split.selectors.filter((selector) =>
+            selector.outcomes.every(
+                (outcome) =>
+                    withPathValues(
+                        boundParameters(new Map([[selector, outcome]])),
+                        known,
+                    ) > unbound,
+            ),
+        );
+    }
     if (relevant.length === 0) return undefined;
     const combinations = outcomeCombinations(relevant);
     if (combinations.length > MAX_ARMS) return undefined;
     // Only the outcomes under which the creation runs: the last arm takes
     // the others, which never reach it.
-    const arms = combinations.filter((arm) =>
-        withPathValues(boundParameters(arm), () =>
-            runsUnder(fn.body, call, split.reads),
-        ),
-    );
-    if (arms.length === 0) return undefined;
+    const arms: Arm[] = [];
     const creations: IrExpression[] = [];
-    for (const arm of arms) {
-        const residual = withPathValues(boundParameters(arm), () => {
+    for (const arm of combinations) {
+        const built = withPathValues(boundParameters(arm), () => {
+            if (!runsUnder(fn.body, call, split.reads)) return null;
             const walked = walkedLocals(fn.body, call, split.reads);
-            return (
-                walked &&
-                withPathValues(walked, () =>
-                    call.arguments.map((argument, index) => {
-                        if (!prepared.includes(index)) return argument;
-                        const value = residualValue(
-                            argument.value,
-                            split.reads,
-                            split.checker,
-                        );
-                        return value && { spread: false, value };
-                    }),
-                )
+            if (!walked) return null;
+            return withPathValues(walked, () =>
+                call.arguments.map((argument, index) => {
+                    if (!prepared.includes(index)) return argument;
+                    const paths =
+                        index === prepared[0]
+                            ? split.composed?.paths
+                            : undefined;
+                    const value = residualValue(
+                        argument.value,
+                        split.reads,
+                        split.checker,
+                        paths,
+                    );
+                    return value && { spread: false, value };
+                }),
             );
         });
-        if (!residual || residual.some((argument) => !argument))
-            return undefined;
+        // `null`: the creation cannot run under this arm.
+        if (built === null) continue;
+        if (built.some((argument) => !argument)) return undefined;
+        arms.push(arm);
         creations.push({
             ...call,
-            arguments: residual.filter((argument) => argument !== undefined),
+            arguments: built.filter((argument) => argument !== undefined),
         });
     }
+    if (arms.length === 0) return undefined;
     return { arms, creations };
+}
+
+/**
+ * The locals declared or assigned in `fn`, mapped to the value expressions and
+ * enclosing control-flow guard expressions that influence each local.
+ */
+function functionLocalDeps(
+    fn: IrFunction,
+): ReadonlyMap<IrLocal, readonly IrExpression[]> {
+    const deps = new Map<IrLocal, IrExpression[]>();
+    const addDeps = (
+        local: IrLocal,
+        value: IrExpression,
+        guards: readonly IrExpression[],
+    ): void => {
+        const list = deps.get(local);
+        if (list) list.push(value, ...guards);
+        else deps.set(local, [value, ...guards]);
+    };
+    for (const parameter of fn.parameters)
+        if (parameter.initializer)
+            addDeps(parameter.local, parameter.initializer, []);
+    const recordAssigns = (
+        root: IrExpression,
+        guards: readonly IrExpression[],
+    ): void =>
+        walker((expression) => {
+            if (
+                expression.kind === "assign" &&
+                expression.target.kind === "local"
+            )
+                addDeps(expression.target.local, expression.value, guards);
+        }).expression(root);
+    const recordBlock = (
+        block: IrBlock,
+        guards: readonly IrExpression[],
+    ): void => {
+        for (const statement of block.statements) {
+            switch (statement.kind) {
+                case "declare":
+                    if (statement.initializer) {
+                        addDeps(statement.local, statement.initializer, guards);
+                        recordAssigns(statement.initializer, guards);
+                    }
+                    break;
+                case "expression":
+                case "throw":
+                    recordAssigns(statement.value, guards);
+                    break;
+                case "return":
+                    if (statement.value) recordAssigns(statement.value, guards);
+                    break;
+                case "if": {
+                    recordAssigns(statement.test, guards);
+                    const next = [...guards, statement.test];
+                    recordBlock(statement.then, next);
+                    if (statement.otherwise)
+                        recordBlock(statement.otherwise, next);
+                    break;
+                }
+                case "block":
+                case "labeled":
+                    recordBlock(statement.body, guards);
+                    break;
+                case "loop": {
+                    if (statement.test) recordAssigns(statement.test, guards);
+                    if (statement.update)
+                        recordAssigns(statement.update, guards);
+                    recordBlock(
+                        statement.body,
+                        statement.test ? [...guards, statement.test] : guards,
+                    );
+                    break;
+                }
+                case "for-of":
+                    addDeps(statement.local, statement.iterable, guards);
+                    recordAssigns(statement.iterable, guards);
+                    recordBlock(statement.body, guards);
+                    break;
+                case "for-in":
+                    addDeps(statement.local, statement.object, guards);
+                    recordAssigns(statement.object, guards);
+                    recordBlock(statement.body, guards);
+                    break;
+                case "switch":
+                    recordAssigns(statement.discriminant, guards);
+                    for (const clause of statement.cases)
+                        recordBlock(clause.body, [
+                            ...guards,
+                            statement.discriminant,
+                            ...(clause.test ? [clause.test] : []),
+                        ]);
+                    break;
+                case "try":
+                    recordBlock(statement.body, guards);
+                    if (statement.handler)
+                        recordBlock(statement.handler, guards);
+                    if (statement.finalizer)
+                        recordBlock(statement.finalizer, guards);
+                    break;
+                case "break":
+                case "continue":
+                    break;
+            }
+        }
+    };
+    recordBlock(fn.body, []);
+    return deps;
+}
+
+/**
+ * The selectors from `selectors` that can influence `seeds` directly, through
+ * locals declared or assigned in `fn`, or through control-flow tests guarding
+ * those writes. Preserves `selectors` order (ancestor paths before descendants).
+ */
+function referencedSelectors(
+    fn: IrFunction,
+    seeds: readonly IrExpression[],
+    selectors: readonly Selector[],
+    depsCache: Map<IrFunction, ReadonlyMap<IrLocal, readonly IrExpression[]>>,
+): Selector[] {
+    if (selectors.length === 0) return [];
+    let deps = depsCache.get(fn);
+    if (!deps) {
+        deps = functionLocalDeps(fn);
+        depsCache.set(fn, deps);
+    }
+    const locals = new Set<IrLocal>();
+    const reads = new Map<IrLocal, Set<string>>();
+    const expanded = new Set<IrLocal>();
+    const seenExprs = new Set<IrExpression>();
+    const queue: IrExpression[] = [];
+    const enqueue = (expression: IrExpression): void => {
+        if (!seenExprs.has(expression)) {
+            seenExprs.add(expression);
+            queue.push(expression);
+        }
+    };
+    for (const seed of seeds) enqueue(seed);
+    const scan = (root: IrExpression): void =>
+        walker((expression) => {
+            const path: string[] = [];
+            let at: IrExpression = expression;
+            while (at.kind === "property" && !at.optional && path.length < 2) {
+                path.unshift(at.name);
+                at = unview(at.object);
+            }
+            if (at.kind !== "local") return;
+            locals.add(at.local);
+            const key = path.join(".");
+            const set = reads.get(at.local);
+            if (set) set.add(key);
+            else reads.set(at.local, new Set([key]));
+            if (!expanded.has(at.local)) {
+                expanded.add(at.local);
+                const localDeps = deps.get(at.local);
+                if (localDeps) for (const dep of localDeps) enqueue(dep);
+            }
+        }).expression(root);
+    while (queue.length > 0) scan(queue.pop()!);
+    return selectors.filter((selector) =>
+        selector.bound
+            ? locals.has(selector.parameter)
+            : reads.get(selector.parameter)?.has(selector.path.join(".")) ===
+              true,
+    );
 }
 
 /**
@@ -886,24 +1130,45 @@ function knownParts(value: IrExpression, reads: boolean): number {
 
 /**
  * An argument as generation knows it under the current path values: a
- * primitive, or a list of primitives, it knows as a literal; a literal's
- * fields and elements so; a conditional it settles as its branch; an
- * object literal's spreads of literals (or of conditionals it settles
- * choosing one, or null or undefined) as their members. Undefined for a
- * spread it cannot resolve so.
+ * primitive, `null`, `undefined`, or list of primitives it knows as a
+ * literal; a literal's fields and elements so; a conditional it settles as
+ * its branch; an object literal's spreads of literals (or of conditionals it
+ * settles choosing one, or null or undefined) as their members; a composed
+ * option path resolved through `shaderSourceValue`. Undefined for a spread or
+ * composed option it cannot resolve so.
  */
 function residualValue(
     value: IrExpression,
     reads: boolean,
     checker: ts.TypeChecker,
+    composed?: readonly (readonly string[])[],
 ): IrExpression | undefined {
+    // Preserve lifted uniform expressions: their identity keys `liftedUniformName`.
+    if (liftedUniformName(value) !== undefined) return value;
+    if (composed?.some((path) => path.length === 0)) {
+        const resolved = residualValue(value, reads, checker);
+        if (!resolved) return undefined;
+        const known = shaderSourceValue(resolved, checker);
+        if (known === UNKNOWN_AT_GENERATION) return undefined;
+        return typeof known === "string" && resolved.kind !== "constant"
+            ? {
+                  node: resolved.node,
+                  type: resolved.type,
+                  kind: "constant",
+                  value: known,
+              }
+            : resolved;
+    }
     const known = generationValue(value);
-    if (isPrimitive(known) || known === null)
+    if (isPrimitive(known) || known === null || known === undefined)
         return value.kind === "constant"
             ? value
             : {
                   node: value.node,
-                  type: value.type,
+                  type:
+                      known === undefined
+                          ? checker.getUndefinedType()
+                          : value.type,
                   kind: "constant",
                   value: known,
               };
@@ -936,19 +1201,30 @@ function residualValue(
         case "conditional": {
             const taken = settledTest(at.test, reads);
             return taken === undefined
-                ? value
-                : residualValue(taken ? at.then : at.otherwise, reads, checker);
+                ? composed && composed.length > 0
+                    ? undefined
+                    : value
+                : residualValue(
+                      taken ? at.then : at.otherwise,
+                      reads,
+                      checker,
+                      composed,
+                  );
         }
         case "object": {
-            const fields = at.fields.map((field) =>
-                residualValue(field, reads, checker),
-            );
+            const fields = at.fields.map((field, index) => {
+                const name = at.layout.fields[index]?.name;
+                const nested = name
+                    ? nestedComposed(composed, name)
+                    : undefined;
+                return residualValue(field, reads, checker, nested);
+            });
             return fields.every((field) => field !== undefined)
                 ? { ...at, fields }
                 : undefined;
         }
         case "object-members": {
-            const members = residualMembers(at, reads, checker);
+            const members = residualMembers(at, reads, checker, composed);
             return members && { ...at, members };
         }
         case "array": {
@@ -982,6 +1258,7 @@ function residualMembers(
     object: IrExpression & { kind: "object-members" },
     reads: boolean,
     checker: ts.TypeChecker,
+    composed?: readonly (readonly string[])[],
 ): (IrExpression & { kind: "object-members" })["members"] | undefined {
     const members: (IrExpression & {
         kind: "object-members";
@@ -991,12 +1268,19 @@ function residualMembers(
             (each) => each.name === name,
         );
         if (index < 0) return false;
-        members.push({ kind: "field", field: index, value });
+        const nested = nestedComposed(composed, name);
+        const resolved = nested
+            ? residualValue(value, reads, checker, nested)
+            : value;
+        if (!resolved) return false;
+        members.push({ kind: "field", field: index, value: resolved });
         return true;
     };
     for (const member of object.members) {
         if (member.kind === "field") {
-            const value = residualValue(member.value, reads, checker);
+            const name = object.layout.fields[member.field]?.name;
+            const nested = name ? nestedComposed(composed, name) : undefined;
+            const value = residualValue(member.value, reads, checker, nested);
             if (!value) return undefined;
             members.push({ ...member, value });
             continue;
@@ -1025,17 +1309,47 @@ function residualMembers(
     return members;
 }
 
-/** Whether generation knows every option a creation's program is composed from. */
+/** Composed option sub-paths below field `name`, or undefined if none match. */
+function nestedComposed(
+    composed: readonly (readonly string[])[] | undefined,
+    name: string,
+): readonly (readonly string[])[] | undefined {
+    if (!composed) return undefined;
+    const nested = composed
+        .filter((path) => path[0] === name)
+        .map((path) => path.slice(1));
+    return nested.length > 0 ? nested : undefined;
+}
+
+/** The expression at `path` inside an object literal, if each link is one. */
+function optionAtPath(
+    root: IrExpression,
+    path: readonly string[],
+): IrExpression | undefined {
+    let current = root;
+    for (const name of path) {
+        const object = unview(current);
+        if (object.kind !== "object") return undefined;
+        const index = object.layout.fields.findIndex(
+            (field) => field.name === name,
+        );
+        const field = index >= 0 ? object.fields[index] : undefined;
+        if (!field) return undefined;
+        current = field;
+    }
+    return current;
+}
+
+/** Whether generation knows every composed option path present on `options`. */
 function composedKnown(
-    options: IrExpression & { kind: "object" },
+    options: IrExpression,
+    paths: readonly (readonly string[])[],
     checker: ts.TypeChecker,
 ): boolean {
-    return options.layout.fields.every((field, index) => {
-        const part = options.fields[index];
+    return paths.every((path) => {
+        const part = optionAtPath(options, path);
         return (
-            !COMPOSED_OPTIONS.includes(field.name) ||
-            !part ||
-            shaderSourceValue(part, checker) !== UNKNOWN_AT_GENERATION
+            !part || shaderSourceValue(part, checker) !== UNKNOWN_AT_GENERATION
         );
     });
 }
@@ -1049,6 +1363,7 @@ function composedKnown(
 function parameterSelectors(
     fn: IrFunction,
     checker: ts.TypeChecker,
+    storedThrough: ReadonlySet<IrLocal>,
 ): Selector[] {
     // A parameter whose every read is a member read's object: nothing
     // stores through it, passes it on or captures it, so a member read at
@@ -1057,7 +1372,6 @@ function parameterSelectors(
     const memberReads = new Map<IrLocal, number>();
     const count = (counts: Map<IrLocal, number>, local: IrLocal) =>
         counts.set(local, (counts.get(local) ?? 0) + 1);
-    const storedThrough = localsStoredThrough([fn.body]);
     walker((expression) => {
         if (expression.kind === "local") count(reads, expression.local);
         else if (expression.kind === "property") {
@@ -1251,91 +1565,6 @@ function walkedLocals(
         return false;
     };
     return walk(body) ? values : undefined;
-}
-
-/**
- * A creation's options under an arm: the composed options folded to the
- * strings generation knows (a closed builder's text, `shaderSourceValue`),
- * a `uniforms` literal's spreads of a settled conditional resolved to the
- * branch's entries, a primitive the arm settles folded to it (a flag a
- * mode decides), the rest as written; undefined where generation does not
- * know a composed option.
- */
-function residualOptions(
-    options: IrExpression & { kind: "object" },
-    reads: boolean,
-    checker: ts.TypeChecker,
-): IrExpression | undefined {
-    const fields: IrExpression[] = [];
-    for (const [index, field] of options.layout.fields.entries()) {
-        const part = options.fields[index]!;
-        if (COMPOSED_OPTIONS.includes(field.name)) {
-            const known = shaderSourceValue(part, checker);
-            if (known === UNKNOWN_AT_GENERATION) return undefined;
-            if (typeof known === "string")
-                fields.push({
-                    node: part.node,
-                    type: part.type,
-                    kind: "constant",
-                    value: known,
-                });
-            else fields.push(part);
-            continue;
-        }
-        if (field.name === "uniforms") {
-            const entries = residualList(part, reads);
-            if (!entries) return undefined;
-            fields.push(entries);
-            continue;
-        }
-        const known = generationValue(part);
-        fields.push(
-            isPrimitive(known) && part.kind !== "constant"
-                ? {
-                      node: part.node,
-                      type: part.type,
-                      kind: "constant",
-                      value: known,
-                  }
-                : part,
-        );
-    }
-    return { ...options, fields };
-}
-
-/** An array literal with each spread of a conditional the arm settles resolved to its branch's entries. */
-function residualList(
-    value: IrExpression,
-    reads: boolean,
-): IrExpression | undefined {
-    const list = unview(value);
-    if (list.kind !== "array")
-        return generationValue(list) === UNKNOWN_AT_GENERATION
-            ? undefined
-            : value;
-    const elements = [];
-    for (const element of list.elements) {
-        if (!element.spread) {
-            elements.push(element);
-            continue;
-        }
-        const spread = unview(element.value);
-        const taken =
-            spread.kind === "conditional"
-                ? settledTest(spread.test, reads)
-                : undefined;
-        const branch =
-            spread.kind === "conditional" && taken !== undefined
-                ? unview(taken ? spread.then : spread.otherwise)
-                : undefined;
-        if (
-            branch?.kind !== "array" ||
-            branch.elements.some((each) => each.spread)
-        )
-            return undefined;
-        elements.push(...branch.elements);
-    }
-    return { ...list, elements };
 }
 
 /** The test an arm's outcomes pass: each selector's read, rebuilt, compared with its outcome. */

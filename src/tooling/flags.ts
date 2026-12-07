@@ -13,6 +13,8 @@ import { pathToFileURL } from "node:url";
 export interface FlagSpec {
     /** Flags that take a value, e.g. `--backend dawn`. */
     value?: readonly string[];
+    /** Flags that take a value and may repeat, e.g. `--module a --module b`. */
+    multiple?: readonly string[];
     /** Flags that stand alone, e.g. `--recapture`. */
     boolean?: readonly string[];
     /** Alternate spellings, alias -> canonical flag. */
@@ -37,8 +39,97 @@ export const MEASURE_FLAGS = {
 
 export interface ParsedFlags {
     values: Map<string, string>;
+    multiValues: Map<string, string[]>;
     flags: Set<string>;
     positionals: string[];
+}
+
+function isDeclaredAlias(
+    spec: FlagSpec | undefined,
+    argument: string,
+): boolean {
+    return spec?.alias !== undefined && Object.hasOwn(spec.alias, argument);
+}
+
+/**
+ * Whether `--help` or `-h` appears anywhere in `args` outside a value
+ * flag's own value slot, so `cmd <target> --help` and `cmd --help` behave
+ * identically without misreading `--term -h` as a help request.
+ */
+export function hasHelpFlag(args: readonly string[], spec?: FlagSpec): boolean {
+    for (let index = 0; index < args.length; index += 1) {
+        const argument = args[index];
+        if (argument === undefined || argument === "") continue;
+        if (argument === "--help" || argument === "-h") return true;
+        if (spec !== undefined) {
+            const name = isDeclaredAlias(spec, argument)
+                ? spec.alias![argument]!
+                : argument;
+            if (spec.value?.includes(name) || spec.multiple?.includes(name)) {
+                index += 1;
+            }
+        }
+    }
+    return false;
+}
+
+/**
+ * Combine per-mode `FlagSpec`s into one union spec while keeping each
+ * flag's first-seen order, so multi-mode commands define their modes once
+ * and derive both parsing and usage from the same tables.
+ */
+export function mergeFlagSpecs(specs: readonly FlagSpec[]): FlagSpec {
+    const value: string[] = [];
+    const multiple: string[] = [];
+    const boolean: string[] = [];
+    const alias: Record<string, string> = {};
+    let positionals: number | undefined;
+    for (const spec of specs) {
+        for (const name of spec.value ?? []) {
+            if (!value.includes(name)) value.push(name);
+        }
+        for (const name of spec.multiple ?? []) {
+            if (!multiple.includes(name)) multiple.push(name);
+        }
+        for (const name of spec.boolean ?? []) {
+            if (!boolean.includes(name)) boolean.push(name);
+        }
+        if (spec.alias !== undefined) {
+            Object.assign(alias, spec.alias);
+        }
+        if (spec.positionals !== undefined) {
+            positionals = Math.max(positionals ?? 0, spec.positionals);
+        }
+    }
+    return {
+        ...(value.length > 0 ? { value } : {}),
+        ...(multiple.length > 0 ? { multiple } : {}),
+        ...(boolean.length > 0 ? { boolean } : {}),
+        ...(Object.keys(alias).length > 0 ? { alias } : {}),
+        ...(positionals !== undefined ? { positionals } : {}),
+    };
+}
+
+/**
+ * Flags present in `parsed` that are not part of `spec` — used by
+ * multi-mode commands to refuse cross-mode flags from the mode's own
+ * `FlagSpec` instead of maintaining a parallel exclusion list.
+ */
+export function flagsOutsideSpec(
+    parsed: ParsedFlags,
+    spec: FlagSpec,
+): string[] {
+    const disallowed: string[] = [];
+    for (const name of parsed.values.keys()) {
+        if (!spec.value?.includes(name)) disallowed.push(name);
+    }
+    for (const name of parsed.multiValues.keys()) {
+        if (!spec.multiple?.includes(name)) disallowed.push(name);
+    }
+    for (const name of parsed.flags) {
+        if (!spec.boolean?.includes(name)) disallowed.push(name);
+    }
+    return disallowed;
 }
 
 export function parseFlags(
@@ -48,18 +139,20 @@ export function parseFlags(
 ): ParsedFlags {
     const parsed: ParsedFlags = {
         values: new Map(),
+        multiValues: new Map(),
         flags: new Set(),
         positionals: [],
     };
     const known = [
         ...(spec.value ?? []),
+        ...(spec.multiple ?? []),
         ...(spec.boolean ?? []),
         ...Object.keys(spec.alias ?? {}),
     ];
     for (let index = 0; index < rest.length; index += 1) {
         const argument = rest[index];
         if (argument === undefined || argument === "") continue;
-        if (!argument.startsWith("--")) {
+        if (!argument.startsWith("--") && !isDeclaredAlias(spec, argument)) {
             if (parsed.positionals.length >= (spec.positionals ?? 0)) {
                 throw new Error(
                     `Unexpected ${command} argument '${argument}'.`,
@@ -68,7 +161,9 @@ export function parseFlags(
             parsed.positionals.push(argument);
             continue;
         }
-        const name = spec.alias?.[argument] ?? argument;
+        const name = isDeclaredAlias(spec, argument)
+            ? spec.alias![argument]!
+            : argument;
         if (spec.value?.includes(name)) {
             const value = rest[index + 1];
             if (value === undefined) {
@@ -76,6 +171,17 @@ export function parseFlags(
             }
             index += 1;
             parsed.values.set(name, value);
+            continue;
+        }
+        if (spec.multiple?.includes(name)) {
+            const value = rest[index + 1];
+            if (value === undefined) {
+                throw new Error(`${command}: ${argument} requires a value.`);
+            }
+            index += 1;
+            const list = parsed.multiValues.get(name);
+            if (list !== undefined) list.push(value);
+            else parsed.multiValues.set(name, [value]);
             continue;
         }
         if (spec.boolean?.includes(name)) {
@@ -126,6 +232,12 @@ export function parseRgbTriple(
     return [parts[0]!, parts[1]!, parts[2]!];
 }
 
+function aliasesFor(spec: FlagSpec, canonical: string): string[] {
+    return Object.entries(spec.alias ?? {})
+        .filter(([, target]) => target === canonical)
+        .map(([alias]) => alias);
+}
+
 /**
  * The usage line a flag spec implies, so the help text and the parser
  * cannot disagree about which options a command takes.
@@ -133,12 +245,16 @@ export function parseRgbTriple(
 export function usageFromSpec(spec: FlagSpec): string {
     const parts: string[] = [];
     for (const name of spec.value ?? []) {
-        const aliases = Object.entries(spec.alias ?? {})
-            .filter(([, canonical]) => canonical === name)
-            .map(([alias]) => alias);
-        parts.push(`[${[name, ...aliases].join("|")} <value>]`);
+        parts.push(`[${[name, ...aliasesFor(spec, name)].join("|")} <value>]`);
     }
-    for (const name of spec.boolean ?? []) parts.push(`[${name}]`);
+    for (const name of spec.multiple ?? []) {
+        parts.push(
+            `[${[name, ...aliasesFor(spec, name)].join("|")} <value>...]`,
+        );
+    }
+    for (const name of spec.boolean ?? []) {
+        parts.push(`[${[name, ...aliasesFor(spec, name)].join("|")}]`);
+    }
     return parts.join(" ");
 }
 

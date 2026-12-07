@@ -438,7 +438,7 @@ export function holdsAnyPresentValue(
 }
 
 /** Whether `type` is an object literal's type (or a spread of them). */
-export function isObjectLiteralType(type: ts.Type): boolean {
+function isObjectLiteralType(type: ts.Type): boolean {
     return (
         (type.flags & ts.TypeFlags.Object) !== 0 &&
         ((type as ts.ObjectType).objectFlags & ts.ObjectFlags.ObjectLiteral) !==

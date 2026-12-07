@@ -6,6 +6,7 @@ import test from "node:test";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -26,6 +27,7 @@ test(
             "native/src",
             `/external:I${join(nativeFixtureVcpkgRoot, "include/bullet")}`,
             "test/fixtures/physics-debug-inputs-check.cpp",
+            ...physicsBulletSiblingSources,
             "/link",
             `/LIBPATH:${join(nativeFixtureVcpkgRoot, "lib")}`,
             "BulletDynamics.lib",

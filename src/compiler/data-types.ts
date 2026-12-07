@@ -2,7 +2,7 @@ import type { HandleKind } from "./data-types/model.js";
 import ts from "typescript";
 import { declaredIn, declaredInDomLibrary, libraryName } from "./symbols.js";
 import { callSignatures, inheritsFrom } from "./type-facts.js";
-export type { DataType, TypedArrayKind } from "./data-types/model.js";
+export type { DataType } from "./data-types/model.js";
 export { handleCppType } from "./data-types/handles.js";
 export {
     pinnedSourceHandleKind,

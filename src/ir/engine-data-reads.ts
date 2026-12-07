@@ -37,7 +37,7 @@ export function helperDataValue(
         return `bbl::ir::callback_value(${data.cpp})`;
     if (type.kind === "vector" && type.element.kind === "number")
         return data.pinnedTypedArray
-            ? `[](const bbl::js::Array<double>& lanes) { return bbl::ir::typed_copy(std::vector<${typedArrayElementCpp(data.pinnedTypedArray)}>(lanes.begin(), lanes.end())); }(${data.cpp})`
+            ? `bbl::ir::typed_copy_as<${typedArrayElementCpp(data.pinnedTypedArray)}>(${data.cpp})`
             : `bbl::ir::optional_number_array(${data.cpp})`;
     if (type.kind !== "optional") return undefined;
     if (type.inner.kind === "tuple")

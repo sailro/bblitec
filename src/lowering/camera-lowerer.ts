@@ -298,19 +298,9 @@ export class CameraLowerer {
         });
     }
 
-    public lowerArcRotateFactory(
-        gltfCameras = false,
-        highPrecisionMatrix = false,
-        geospatial = false,
-    ): LoweredSource {
+    private lowerArcRotateFactoryBody(): string {
         const modulePath = "src/camera/arc-rotate.ts";
         const symbolName = "createArcRotateCamera";
-        // Anchored rather than transcribed: `camera_position` below is
-        // this two-line function, and a pin that stopped reading the
-        // world matrix would have to fail here.
-        const positionModule = "src/camera/camera.ts";
-        const positionSymbol = "getCameraPosition";
-        this.context.functionDeclaration(positionModule, positionSymbol);
         const { file, declaration } = this.context.functionDeclaration(
             modulePath,
             symbolName,
@@ -324,6 +314,55 @@ export class CameraLowerer {
                     file,
                 ),
             );
+        return `namespace bbl {
+
+CameraHandle create_arc_rotate_camera(
+    Engine& engine,
+    double alpha,
+    double beta,
+    double radius,
+    Vec3d target) {
+    CameraRecord camera;
+    camera.alpha = alpha;
+    camera.beta = beta;
+    camera.radius = radius;
+    camera.target = target;
+    camera.up_vector = Vec3d{${this.context.doubleLiteral(upVector.x)}, ${this.context.doubleLiteral(upVector.y)}, ${this.context.doubleLiteral(upVector.z)}};
+    camera.fov = ${number("fov")};
+    camera.near_plane = ${number("nearPlane")};
+    camera.far_plane = ${number("farPlane")};
+    camera.inertia = ${number("inertia")};
+    camera.panning_inertia = ${number("panningInertia")};
+    camera.angular_sensibility = ${number("angularSensibility")};
+    camera.panning_sensibility = ${number("panningSensibility")};
+    camera.wheel_precision = ${number("wheelPrecision")};
+    engine.cameras.push_back(camera);
+    return CameraHandle{static_cast<std::uint32_t>(engine.cameras.size() - 1)};
+}
+
+} // namespace bbl
+`;
+    }
+
+    /**
+     * Standalone shared camera eye / world-matrix math (`camera_math.hpp` +
+     * `bbl::upstream::camera_world_matrix` / `camera_position`), decoupled
+     * from `create_arc_rotate_camera` so free-only or geospatial-only scenes
+     * can compile camera math without ArcRotate factory code.
+     */
+    public lowerCameraMath(
+        gltfCameras = false,
+        highPrecisionMatrix = false,
+        geospatial = false,
+    ): LoweredSource {
+        const modulePath = "src/camera/arc-rotate.ts";
+        const symbolName = "createArcRotateCamera";
+        // Anchored rather than transcribed: `camera_position` below is
+        // this two-line function, and a pin that stopped reading the
+        // world matrix would have to fail here.
+        const positionModule = "src/camera/camera.ts";
+        const positionSymbol = "getCameraPosition";
+        this.context.functionDeclaration(positionModule, positionSymbol);
         if (gltfCameras) {
             this.assertParentWorldComposition();
         }
@@ -450,35 +489,38 @@ Vec3d camera_position(const CameraRecord& camera) {
 }
 
 } // namespace bbl::upstream
-
-namespace bbl {
-
-CameraHandle create_arc_rotate_camera(
-    Engine& engine,
-    double alpha,
-    double beta,
-    double radius,
-    Vec3d target) {
-    CameraRecord camera;
-    camera.alpha = alpha;
-    camera.beta = beta;
-    camera.radius = radius;
-    camera.target = target;
-    camera.up_vector = Vec3d{${this.context.doubleLiteral(upVector.x)}, ${this.context.doubleLiteral(upVector.y)}, ${this.context.doubleLiteral(upVector.z)}};
-    camera.fov = ${number("fov")};
-    camera.near_plane = ${number("nearPlane")};
-    camera.far_plane = ${number("farPlane")};
-    camera.inertia = ${number("inertia")};
-    camera.panning_inertia = ${number("panningInertia")};
-    camera.angular_sensibility = ${number("angularSensibility")};
-    camera.panning_sensibility = ${number("panningSensibility")};
-    camera.wheel_precision = ${number("wheelPrecision")};
-    engine.cameras.push_back(camera);
-    return CameraHandle{static_cast<std::uint32_t>(engine.cameras.size() - 1)};
-}
-
-} // namespace bbl
 `,
+        };
+    }
+
+    /** Standalone ArcRotate camera factory unit without shared camera math. */
+    public lowerArcRotateOnlyFactory(): LoweredSource {
+        const modulePath = "src/camera/arc-rotate.ts";
+        const symbolName = "createArcRotateCamera";
+        return {
+            modulePath,
+            symbolName,
+            header: "",
+            source: `// ${this.context.provenance(modulePath, symbolName)}
+#include <bblite/runtime.hpp>
+
+${this.lowerArcRotateFactoryBody()}`,
+        };
+    }
+
+    public lowerArcRotateFactory(
+        gltfCameras = false,
+        highPrecisionMatrix = false,
+        geospatial = false,
+    ): LoweredSource {
+        const math = this.lowerCameraMath(
+            gltfCameras,
+            highPrecisionMatrix,
+            geospatial,
+        );
+        return {
+            ...math,
+            source: `${math.source}\n${this.lowerArcRotateFactoryBody()}`,
         };
     }
 
@@ -941,8 +983,10 @@ WorldAabbMesh default_camera_world_aabb_mesh(const Engine& engine, MeshHandle ha
         result.bound_min = lanes(engine.geometries[mesh.geometry].bounds_min);
         result.bound_max = lanes(engine.geometries[mesh.geometry].bounds_max);
     }
-    if (mesh.has_bounds_min_override) result.bound_min = lanes(mesh.bounds_min_override);
-    if (mesh.has_bounds_max_override) result.bound_max = lanes(mesh.bounds_max_override);
+    if (const auto min_override = read_mesh_bound_override(mesh.bounds_min_override))
+        result.bound_min = lanes(*min_override);
+    if (const auto max_override = read_mesh_bound_override(mesh.bounds_max_override))
+        result.bound_max = lanes(*max_override);
     result.world_matrix = upstream::mesh_world_matrix(engine, mesh);
     read_thin_instance_world_bounds(result, mesh);
     return result;

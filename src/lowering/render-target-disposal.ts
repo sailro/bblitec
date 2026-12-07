@@ -1,5 +1,4 @@
 import type { LoweringContext } from "./context.js";
-import { recordAt } from "../compiler/record-access.js";
 
 const rttModule = "src/texture/rtt.ts";
 const targetModule = "src/engine/render-target.ts";
@@ -99,20 +98,18 @@ void dispose_render_target(Engine& engine, RenderTargetHandle handle) {
     // \`!rt || (rt._eager && !rt._disposeAttachments)\`: no target, or the
     // swapchain's, which only native targets are eager without the hook.
     if (handle.value == invalid_handle) return;
-    [[maybe_unused]] auto& target = ${recordAt("engine.render_targets", "handle")};
-    if (target.swapchain) return;
+    RenderTargetRecord* target = handle_find(engine.render_targets, handle);
+    if (!target || target->swapchain || target->retired) return;
     // The attachments: a disposed target hands the hook none again. A plain
     // target's destroyed textures retire the same way.
     const auto release = [&engine, handle] {
-        auto& record = ${recordAt("engine.render_targets", "handle")};
-        if (record.retired) return;
-        record.retired = true;
-        ++engine.render_targets_version;
+        retire_render_target_record(engine, handle);
     };
 ${
     surface
-        ? `    if (!target.lifecycle) target.lifecycle = make_render_target_lifecycle(engine, false);
-    target.lifecycle->dispose(release);`
+        ? `    if (!target->lifecycle) target->lifecycle = make_render_target_lifecycle(engine, false);
+    const auto lifecycle = target->lifecycle;
+    lifecycle->dispose(release);`
         : "    release();"
 }
 }

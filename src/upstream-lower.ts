@@ -631,7 +631,6 @@ export interface UpstreamEmitOptions {
     /** The `KHR_materials_variants` a scene selected, or "" when unreached. */
     selectedMaterialVariant: string;
     standardLightLists: boolean;
-    textureTransform: boolean;
     imageBasedLighting: boolean;
     gpuInstancing: boolean;
     /**
@@ -1758,9 +1757,14 @@ ${lowerThinInstanceSync(context)}
                     audioLibraryRoots(options.audioLibraryRoots),
                 ),
             );
-        // The transparent bucket's comparator and sort distance, wherever a
-        // billboard or an external renderable can join a transparent mesh.
-        if (reachesTransparentOrderHeader(features))
+        // The transparent bucket's comparator and sort distance, shared by
+        // `renderer_plan.cpp` (`sort_transparent_draws`) and
+        // `pal_transparent_order.hpp` (billboards / external renderables).
+        if (
+            reachesTransparentOrderHeader(features) ||
+            features.includes("renderer:scene") ||
+            this.reaches("upstream/src/renderer_plan.cpp")
+        )
             this.tree.write(
                 "upstream/include/bblite/upstream/transparent_order.hpp",
                 transparentOrderHeader(context),
@@ -2481,15 +2485,20 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
         const cameras = (): CameraLowerer =>
             (cameraLowerer ??= new CameraLowerer(context));
         this.emitReached(
-            "upstream/src/camera_arc_rotate.cpp",
+            "upstream/src/camera_math.cpp",
             () =>
-                cameras().lowerArcRotateFactory(
+                cameras().lowerCameraMath(
                     features.includes("loader:gltf-cameras"),
                     features.includes("renderer:high-precision-matrix"),
                     features.includes("camera:geospatial"),
                 ),
             generated,
             "upstream/include/bblite/upstream/camera_math.hpp",
+        );
+        this.emitReached(
+            "upstream/src/camera_arc_rotate.cpp",
+            () => cameras().lowerArcRotateOnlyFactory(),
+            generated,
         );
         this.emitReached(
             "upstream/src/camera_geospatial.cpp",
@@ -2525,6 +2534,15 @@ ${metallicReflectanceCapabilityDefines(pbrBindingNames)}
             generated,
             "upstream/include/bblite/upstream/env_parse.hpp",
         );
+        if (
+            this.reaches("upstream/src/environment.cpp") ||
+            this.reaches("upstream/src/environment_hdr.cpp")
+        ) {
+            this.tree.write(
+                "upstream/include/bblite/upstream/environment_defaults.hpp",
+                environment().lowerDefaultsHeader(),
+            );
+        }
         // One unit for both entry points into the pinned background
         // builders: they share the world-bounds walk, `computeSceneSize`
         // and the DDS header, so which functions it carries follows the
@@ -4522,7 +4540,6 @@ export const DEFAULT_UPSTREAM_EMIT_OPTIONS: UpstreamEmitOptions = {
     transmission: false,
     selectedMaterialVariant: "",
     standardLightLists: false,
-    textureTransform: false,
     imageBasedLighting: false,
     gpuInstancing: false,
     gpuInstanceColors: false,

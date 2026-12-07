@@ -108,3 +108,67 @@ test("normal clean reports and prunes old support inputs with a configurable age
     assert.match(run("--artifacts"), /pruned 1 old native support inputs/);
     assert.ok(!existsSync(input));
 });
+
+test("clean --orphans preserves active Android/iOS build trees and prunes stray dist-* and superseded vcpkg installs", (t) => {
+    const root = mkdtempSync(join(tmpdir(), "bblite-clean-orphans-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const androidBuild = join(root, "native/build-scene1-android-arm64-v8a");
+    const iosBuild = join(
+        root,
+        "native/build-scene1-ios-iphonesimulator-arm64-dawn",
+    );
+    const orphanBuild = join(root, "native/build-deleted-scene-release");
+    const keptDist = join(root, "dist");
+    const strayDist = join(root, "dist-stale");
+    for (const directory of [
+        androidBuild,
+        iosBuild,
+        orphanBuild,
+        keptDist,
+        strayDist,
+    ]) {
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, "marker.txt"), "marker");
+    }
+    writeFileSync(join(root, "native/vcpkg.json"), "{}\n");
+    const activeHash = execFileSync(
+        process.execPath,
+        [
+            "-e",
+            `import { basename } from "node:path"; import { vcpkgInstallDirectory } from ${JSON.stringify(new URL("../src/vcpkg-install.js", import.meta.url).href)}; console.log(basename(vcpkgInstallDirectory("artifacts/vcpkg-installed", "active")).slice("active-".length));`,
+        ],
+        { cwd: root, encoding: "utf8" },
+    ).trim();
+    const activeVcpkg = join(
+        root,
+        `artifacts/vcpkg-installed/dev-${activeHash}`,
+    );
+    const staleHash =
+        activeHash === "000000000000" ? "111111111111" : "000000000000";
+    const staleVcpkg = join(root, `artifacts/vcpkg-installed/dev-${staleHash}`);
+    for (const directory of [activeVcpkg, staleVcpkg]) {
+        mkdirSync(directory, { recursive: true });
+        writeFileSync(join(directory, ".bblite-install-stamp"), "stamp");
+    }
+    const run = (...args: string[]): string =>
+        execFileSync(
+            process.execPath,
+            [resolve("dist/src/scene-command.js"), "clean", ...args],
+            { cwd: root, encoding: "utf8" },
+        );
+    const report = run("--report");
+    assert.match(report, /orphan .* in 1\)/);
+    assert.match(report, /dist-\*: 1 stray directory/);
+    assert.match(
+        report,
+        /artifacts\/vcpkg-installed\/: 1 superseded install\b/,
+    );
+    run("--orphans");
+    assert.ok(existsSync(androidBuild), "active Android build tree preserved");
+    assert.ok(existsSync(iosBuild), "active iOS build tree preserved");
+    assert.ok(!existsSync(orphanBuild), "unowned build tree removed");
+    assert.ok(existsSync(keptDist), "dist/ preserved");
+    assert.ok(!existsSync(strayDist), "stray dist-* removed");
+    assert.ok(existsSync(activeVcpkg), "active vcpkg install preserved");
+    assert.ok(!existsSync(staleVcpkg), "superseded vcpkg install removed");
+});

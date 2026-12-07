@@ -174,7 +174,7 @@ synthetic_keyboard_event_from_options(std::string type, const js::JsonValue& opt
         break;
     case DomEventTargetKind::Element:
 #if BBLITE_HAS_UI
-        event.dom->path = dom_ui_path(engine, UiElementHandle{target.element});
+        event.dom->path = dom_ui_path(engine, ui_element_handle_at(engine, target.element));
         break;
 #else
         throw std::logic_error("Element dispatch requires retained UI.");

@@ -11,7 +11,7 @@ import {
     diagnosticClusterFragmentWgsl,
     diagnosticIdFragmentWgsl,
 } from "../src/shader-builtins-utility.js";
-import { materialVertexWgsl } from "../src/shader-builtins-standard.js";
+import { diagnosticVertexWgsl } from "../src/shader-builtins-standard.js";
 
 test("lowers reached alpha-card WGSL through typed reflection", () => {
     const program = lowerWgslShaderProgram(predeclaredProgram("alpha-card"));
@@ -159,23 +159,38 @@ test("generates Tint utility WGSL entry points and bindings", () => {
     assert.match(diagnosticClusterFragmentWgsl(), /clusterId >> 16u/);
 });
 
-test("generates the shared Tint material vertex interface", () => {
-    const staticVertex = materialVertexWgsl();
-    const vertex = materialVertexWgsl(true);
-    const instancedVertex = materialVertexWgsl(false, true);
-    const deformedInstancedVertex = materialVertexWgsl(true, true);
+test("generates the diagnostic Tint vertex interface", () => {
+    const staticVertex = diagnosticVertexWgsl();
+    const vertex = diagnosticVertexWgsl(true);
+    const morphedVertex = diagnosticVertexWgsl(true, false, true);
+    const instancedVertex = diagnosticVertexWgsl(false, true);
+    const deformedInstancedVertex = diagnosticVertexWgsl(true, true);
     assert.doesNotMatch(staticVertex, /DeformationUniforms/);
     assert.doesNotMatch(staticVertex, /@location\(8\) joints/);
     assert.match(vertex, /@location\(6\) color: vec4<f32>/);
     assert.match(vertex, /@location\(5\) uv2: vec2<f32>/);
+    assert.match(vertex, /@location\(8\) joints: vec4<u32>/);
+    assert.match(vertex, /@location\(9\) weights: vec4<f32>/);
+    assert.match(vertex, /@location\(10\) joints1: vec4<u32>/);
+    assert.match(vertex, /@location\(11\) weights1: vec4<f32>/);
     assert.match(
         vertex,
         /uniforms\.viewProjection \* \(finalWorld \* vec4<f32>/,
     );
     assert.match(vertex, /output\.worldPosition = worldPosition/);
-    assert.match(vertex, /boneMatrices: array<mat4x4<f32>, 64>/);
-    assert.match(vertex, /input\.morphPosition0/);
-    assert.match(vertex, /@location\(15\) morphTangent1: vec3<f32>/);
+    assert.match(
+        vertex,
+        /@group\(0\) @binding\(0\) var<storage, read> boneMatrices: array<mat4x4<f32>>;/,
+    );
+    assert.doesNotMatch(vertex, /morphPosition0|morphTangent1|morphDeltas/);
+    assert.match(
+        morphedVertex,
+        /@group\(0\) @binding\(1\) var<storage, read> morphDeltas: morphDeltasUniforms;/,
+    );
+    assert.match(
+        morphedVertex,
+        /@group\(0\) @binding\(2\) var<storage, read> morph: morphUniforms;/,
+    );
     assert.match(staticVertex, /@binding\(1\) var<uniform> mesh: MeshUniforms/);
     assert.match(
         staticVertex,

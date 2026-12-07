@@ -4,14 +4,6 @@
  * its closing `]`, and a group opening says whether it captures.
  */
 
-/** What generation knows of a RegExp value's flags and capture groups. */
-export interface RegExpLayout {
-    /** The `g` flag. */
-    readonly global: boolean;
-    /** The `u` flag; absent when unknown. */
-    readonly unicode?: boolean;
-}
-
 type RegExpToken =
     | { readonly kind: "escape" | "atom" | "anchor" | "alternative" }
     | { readonly kind: "class" }

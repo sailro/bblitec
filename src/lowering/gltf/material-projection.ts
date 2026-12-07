@@ -805,7 +805,6 @@ ${
     }
     ${materialTexture("anisotropy_transform")}
     if (source_properties) *source_properties = props;
-    engine.materials.push_back(std::move(material));
-    return MaterialHandle{static_cast<std::uint32_t>(engine.materials.size() - 1)};
+    return store_material_record(engine, std::move(material));
 }`;
 }

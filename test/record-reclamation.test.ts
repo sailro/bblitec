@@ -229,8 +229,10 @@ int main() {
     assert(engine.free_mesh_slots.size() == 1 && engine.free_mesh_slots[0] == plain.value);
     const auto& kept = bbl::handle_at(engine.meshes, caster);
     assert(kept.retired && kept.geometry == bbl::invalid_handle);
-    assert(kept.has_bounds_min_override && kept.bounds_min_override.x == -2.0f);
-    assert(kept.has_bounds_max_override && kept.bounds_max_override.x == 2.0f);
+    assert(std::holds_alternative<bbl::Vec3>(kept.bounds_min_override) &&
+           std::get<bbl::Vec3>(kept.bounds_min_override).x == -2.0f);
+    assert(std::holds_alternative<bbl::Vec3>(kept.bounds_max_override) &&
+           std::get<bbl::Vec3>(kept.bounds_max_override).x == 2.0f);
     // Naming a retired mesh again takes its offered slot back.
     bbl::MeshName late = bbl::name_mesh(engine, plain);
     assert(engine.free_mesh_slots.empty());

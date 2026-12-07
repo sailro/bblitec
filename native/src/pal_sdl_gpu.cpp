@@ -5,8 +5,8 @@
 #include <bblite/features/thin_instances.hpp>
 // The SDL_GPU scene renderer's driver: the pass helpers, the state's
 // release and the frame run. The feature families it draws through are
-// their own files (pal_sdl_gpu_scene_<family>.cpp), compiled with it as one
-// translation unit (pal_sdl_gpu_scene_all.cpp).
+// their own files (pal_sdl_gpu_scene_<family>.cpp), compiled as separate
+// translation units selected by backend-sources.cmake.
 #include <bblite/upstream/pinned_surface.hpp>
 #include "pal_gpu_samples.hpp"
 #include "pal_gpu_common.hpp"
@@ -21,6 +21,7 @@
 #include "pal_gpu_targets.hpp"
 #include "pal_gpu_pipeline.hpp"
 #include "pal_gpu_shader_passes.hpp"
+#include "pal_gpu_scene_loop.hpp"
 #include <bblite/features/compute_frame_graph.hpp>
 #include <bblite/features/frame_post_submit.hpp>
 #include <bblite/features/screenshot_capture.hpp>
@@ -594,22 +595,14 @@ class SdlSceneRun {
         }
     }
 
-    void prepare_pipeline([[maybe_unused]] const Scene& scene,
-                          const upstream::RenderDrawCommand& draw, const FrameTaskRecord* task,
+    void prepare_pipeline(const Scene& scene, const upstream::RenderDrawCommand& draw,
+                          const FrameTaskRecord* task,
                           std::vector<std::function<void()>>& pending) {
         auto& state = data_.resources.state;
         const auto& engine = data_.engine;
-        const auto* geometry = task && task->kind == FrameTaskKind::geometry ? task : nullptr;
-        const auto* shadow =
-            task && task->kind == FrameTaskKind::render
-                ? handle_find(engine.shadow_generators, task->render.shadow_generator)
-                : nullptr;
-        [[maybe_unused]] const auto esm = shadow && shadow->filter == ShadowFilter::esm_directional
-                                              ? shadow->esm_index
-                                              : invalid_handle;
-        [[maybe_unused]] const auto* material = handle_find(engine.materials, draw.item.material);
+        const auto ctx = resolve_prepared_pipeline_context(engine, draw, task);
         std::optional<ShaderTaskTarget> target;
-        if (task && task->kind == FrameTaskKind::render && !shadow) {
+        if (task && task->kind == FrameTaskKind::render && !ctx.shadow) {
             const auto& record = handle_at(engine.render_targets, task->render.target);
             const auto& gpu = handle_at(state.render_targets, task->render.target);
             const auto& depth =
@@ -624,83 +617,51 @@ class SdlSceneRun {
         [[maybe_unused]] const auto samples =
             target ? std::optional<SDL_GPUSampleCount>{target->samples}
                    : std::optional<SDL_GPUSampleCount>{};
-        [[maybe_unused]] const auto shader =
-            geometry ? static_cast<std::size_t>(geometry->geometry.shader_index) : npos;
-        const auto kind = draw.pipeline;
-        [[maybe_unused]] const bool shadow_pass = shadow != nullptr;
-        // A geometry-output pipeline reads its task record, so it is made here
-        // on the renderer thread; every other one joins the native preparation.
-        const auto prepare = [&](auto action) {
-            if (geometry)
-                action();
-            else
-                pending.emplace_back(std::move(action));
-        };
-        switch (draw.item.material_kind) {
+        prepare_scene_draw_pipeline(
+            scene, engine, draw, ctx, pending,
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant) {
 #if BBLITE_PBR_VARIANTS > 0
-        case upstream::RenderMaterialKind::pbr: {
-            pal::PinnedVariantKey key;
-            const auto variant = pinned_variant_for_draw(scene, engine, draw, shader, &key);
-            if (variant == npos)
-                throw std::runtime_error("Startup PBR draw has no composed variant: " +
-                                         pal::pinned_variant_request(key, shader));
-            prepare([&state, variant, kind, geometry, shadow_pass, esm, samples, target,
-                     a2c = draw.item.alpha_to_coverage] {
-                static_cast<void>(pinned_variant_pipeline(state, variant, kind, geometry,
-                                                          shadow_pass, esm, samples, target, a2c));
-            });
-            break;
-        }
-#endif
-#if BBLITE_STANDARD_VARIANTS > 0
-        case upstream::RenderMaterialKind::standard: {
-            const auto variant = standard_variant_for_draw(scene, engine, draw, shader);
-            if (variant == npos)
-                throw std::runtime_error("Startup Standard draw has no composed variant.");
-            prepare([&state, variant, kind, geometry, shadow_pass, esm, samples, target,
-                     a2c = draw.item.alpha_to_coverage] {
-                static_cast<void>(standard_variant_pipeline(
-                    state, variant, kind, geometry, shadow_pass, esm, samples, target, a2c));
-            });
-            break;
-        }
-#endif
-#if BBLITE_NODE_VARIANTS > 0
-        case upstream::RenderMaterialKind::node: {
-#if BBLITE_NODE_SHADOWS
-            const bool caster = material && (material->esm_shadow || material->no_color);
-#else
-            const bool caster = false;
-#endif
-            std::size_t geometry_variant = pal::no_node_geometry_variant;
-#if BBLITE_NODE_GEOMETRY_VARIANTS > 0
-            if (geometry)
-                geometry_variant =
-                    pal::require_node_geometry_variant(draw.item.shader_variant, shader);
-#else
-            if (geometry)
-                throw std::runtime_error("Startup node draw has no composed geometry view.");
-#endif
-            prepare([&state, variant = draw.item.shader_variant, kind, shadow_pass,
-#if BBLITE_NODE_SHADOWS
-                     caster,
-#endif
-                     esm, geometry, geometry_variant, target] {
-                static_cast<void>(node_variant_pipeline(state, variant, kind, shadow_pass, caster,
-                                                        esm, geometry, geometry_variant, target));
-            });
-            break;
-        }
-#endif
-        case upstream::RenderMaterialKind::shader:
-            if (target)
-                prepare([&state, variant = draw.item.shader_variant, kind, target] {
-                    static_cast<void>(shader_task_pipeline(state, variant, kind, *target));
+                prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                         shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples, target,
+                         a2c = draw.item.alpha_to_coverage] {
+                    static_cast<void>(pinned_variant_pipeline(
+                        state, variant, kind, geometry, shadow_pass, esm, samples, target, a2c));
                 });
-            break;
-        default:
-            throw std::runtime_error("Startup draw has no compiled material family.");
-        }
+#endif
+            },
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant) {
+#if BBLITE_STANDARD_VARIANTS > 0
+                prepare([&state, variant, kind = ctx.kind, geometry = ctx.geometry,
+                         shadow_pass = ctx.shadow_pass, esm = ctx.esm, samples, target,
+                         a2c = draw.item.alpha_to_coverage] {
+                    static_cast<void>(standard_variant_pipeline(
+                        state, variant, kind, geometry, shadow_pass, esm, samples, target, a2c));
+                });
+#endif
+            },
+            [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant,
+                [[maybe_unused]] bool caster, [[maybe_unused]] std::size_t geometry_variant) {
+#if BBLITE_NODE_VARIANTS > 0
+                prepare([&state, variant, kind = ctx.kind, shadow_pass = ctx.shadow_pass,
+#if BBLITE_NODE_SHADOWS
+                         caster,
+#endif
+                         esm = ctx.esm, geometry = ctx.geometry, geometry_variant, target] {
+#if !BBLITE_NODE_SHADOWS
+                    constexpr bool caster = false;
+#endif
+                    static_cast<void>(node_variant_pipeline(state, variant, kind, shadow_pass,
+                                                            caster, esm, geometry, geometry_variant,
+                                                            target));
+                });
+#endif
+            },
+            [&](auto&& prepare, std::size_t variant) {
+                if (target)
+                    prepare([&state, variant, kind = ctx.kind, target] {
+                        static_cast<void>(shader_task_pipeline(state, variant, kind, *target));
+                    });
+            });
     }
 
 public:
@@ -845,15 +806,6 @@ public:
             co_yield false;
             startup_budget.resume();
         }
-
-        // The scene matrix, the deformation block, and the mesh world.
-        auto vertex_shader = load_shader(state.device, "pbr.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0,
-                                         mesh_world_uniform_slot + 1, "mainVertex",
-#if BBLITE_GPU_MORPH_STORAGE
-                                         2);
-#else
-                                         0);
-#endif
 #if BBLITE_RENDERER_TRANSMISSION
         // The module the pinned image-processing task composes for this
         // frame's source: per-sample over the multisampled attachment,
@@ -979,11 +931,11 @@ public:
         vertex_buffers[0].slot = 0;
         vertex_buffers[0].pitch = sizeof(GpuVertex);
         vertex_buffers[0].input_rate = SDL_GPU_VERTEXINPUTRATE_VERTEX;
-        // The shared material stage's `VertexInput`, at the locations it
-        // declares; deformation appends joints, weights and the morph deltas
-        // at 8-15 exactly like the Dawn backend.
+        // The shared diagnostic/shader vertex layout, at the locations it
+        // declares; deformation appends integer joints/weights and
+        // joints1/weights1 at 8-11 exactly like the Dawn backend.
 #if BBLITE_GPU_DEFORMATION
-        constexpr Uint32 base_attribute_count = 14;
+        constexpr Uint32 base_attribute_count = 10;
 #else
         constexpr Uint32 base_attribute_count = 6;
 #endif
@@ -1010,16 +962,10 @@ public:
             attribute(5, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, offsetof(GpuVertex, uv2));
             attribute(6, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, color));
 #if BBLITE_GPU_DEFORMATION
-            attribute(8, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, joints));
+            attribute(8, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, offsetof(GpuVertex, joint_indices));
             attribute(9, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, weights));
-            attribute(10, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-                      offsetof(GpuVertex, morph_position_0));
-            attribute(11, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,
-                      offsetof(GpuVertex, morph_position_1));
-            attribute(12, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, morph_normal_0));
-            attribute(13, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, morph_normal_1));
-            attribute(14, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, morph_tangent_0));
-            attribute(15, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3, offsetof(GpuVertex, morph_tangent_1));
+            attribute(10, SDL_GPU_VERTEXELEMENTFORMAT_UINT4, offsetof(GpuVertex, joint_indices1));
+            attribute(11, SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, offsetof(GpuVertex, weights1));
 #endif
             if (next != base_attribute_count) {
                 throw std::logic_error("The shared stage's vertex table lost a lane.");
@@ -1071,12 +1017,11 @@ public:
                               state.billboard_renderable_version, state.frame_color_format,
                               state.depth_format, state.sample_count);
 #endif
-        // The shared material vertex with no fragment: the PBR fragment text
-        // is retired -- PBR draws run the pin's own composed stages -- so this
-        // info is only the base the standard and diagnostic pipelines
-        // copy before setting their own fragment.
+        // Shared scene graphics pipeline base with no shaders bound: composed
+        // material/shader/background pipelines set their own vertex and
+        // fragment stages, and diagnostic ID/cluster pipelines load `diagnostic.vert`
+        // lazily only when requested.
         SDL_GPUGraphicsPipelineCreateInfo pipeline_info{};
-        pipeline_info.vertex_shader = vertex_shader.get();
         pipeline_info.vertex_input_state = SDL_GPUVertexInputState{
             vertex_buffers.data(),
             static_cast<Uint32>(vertex_buffers.size()),
@@ -1293,33 +1238,47 @@ public:
             }
         }
         // One diagnostic pipeline per `DiagnosticPipeline`: back-culled at
-        // either front face, or culling nothing.
-        const auto create_diagnostic_pipelines =
-            [&](SDL_GPUShader* fragment,
-                std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count>& pipelines) {
-                SDL_GPUColorTargetDescription target{};
-                target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
-                SDL_GPUGraphicsPipelineCreateInfo info = pipeline_info;
-                info.fragment_shader = fragment;
-                info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-                info.target_info.color_target_descriptions = &target;
-                for (std::size_t culling = 0; culling < diagnostic_pipeline_count; ++culling) {
-                    const auto pipeline = static_cast<DiagnosticPipeline>(culling);
-                    info.rasterizer_state.cull_mode = pipeline == DiagnosticPipeline::double_sided
-                                                          ? SDL_GPU_CULLMODE_NONE
-                                                          : SDL_GPU_CULLMODE_BACK;
-                    info.rasterizer_state.front_face =
-                        gpu_front_face(pipeline == DiagnosticPipeline::back_clockwise);
-                    pipelines[culling] =
-                        create_sdl_gpu_graphics_pipeline(state.device, vertex_shader, &info);
-                    if (!pipelines[culling])
-                        gpu_error("SDL_CreateGPUGraphicsPipeline diagnostic id or cluster");
-                }
-            };
-        if (id_fragment_shader)
-            create_diagnostic_pipelines(id_fragment_shader.get(), state.id_pipelines);
-        if (cluster_fragment_shader)
-            create_diagnostic_pipelines(cluster_fragment_shader.get(), state.cluster_pipelines);
+        // either front face, or culling nothing. Load `diagnostic.vert` only
+        // when diagnostic ID or cluster output is actually enabled.
+        if (id_fragment_shader || cluster_fragment_shader) {
+            auto diagnostic_vertex_shader =
+                load_shader(state.device, "diagnostic.vert", SDL_GPU_SHADERSTAGE_VERTEX, 0,
+                            mesh_world_uniform_slot + 1, "mainVertex",
+#if BBLITE_GPU_DEFORMATION && BBLITE_GPU_MORPH_STORAGE
+                            3);
+#elif BBLITE_GPU_DEFORMATION
+                            1);
+#else
+                            0);
+#endif
+            const auto create_diagnostic_pipelines =
+                [&](SDL_GPUShader* fragment,
+                    std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count>& pipelines) {
+                    SDL_GPUColorTargetDescription target{};
+                    target.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+                    SDL_GPUGraphicsPipelineCreateInfo info = pipeline_info;
+                    info.vertex_shader = diagnostic_vertex_shader.get();
+                    info.fragment_shader = fragment;
+                    info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
+                    info.target_info.color_target_descriptions = &target;
+                    for (std::size_t culling = 0; culling < diagnostic_pipeline_count; ++culling) {
+                        const auto pipeline = static_cast<DiagnosticPipeline>(culling);
+                        info.rasterizer_state.cull_mode =
+                            pipeline == DiagnosticPipeline::double_sided ? SDL_GPU_CULLMODE_NONE
+                                                                         : SDL_GPU_CULLMODE_BACK;
+                        info.rasterizer_state.front_face =
+                            gpu_front_face(pipeline == DiagnosticPipeline::back_clockwise);
+                        pipelines[culling] = create_sdl_gpu_graphics_pipeline(
+                            state.device, diagnostic_vertex_shader, &info);
+                        if (!pipelines[culling])
+                            gpu_error("SDL_CreateGPUGraphicsPipeline diagnostic id or cluster");
+                    }
+                };
+            if (id_fragment_shader)
+                create_diagnostic_pipelines(id_fragment_shader.get(), state.id_pipelines);
+            if (cluster_fragment_shader)
+                create_diagnostic_pipelines(cluster_fragment_shader.get(), state.cluster_pipelines);
+        }
         color_target.blend_state = blend_state_from(transparent_blend);
         pipeline_info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_BACK;
         pipeline_info.depth_stencil_state.enable_depth_write = false;
@@ -1331,7 +1290,6 @@ public:
         const SDL_GPUColorTargetDescription background_target = color_target;
 #endif
 
-        vertex_shader.reset();
 #if BBLITE_RENDERER_TRANSMISSION
         image_processing_vertex.shader.reset();
         image_processing_fragment.shader.reset();
@@ -1471,12 +1429,6 @@ public:
         // `state`, the scene and the render plan by reference, all of
         // which die with the scope.
         data_.pick_hook_guard.emplace(engine);
-#if BBLITE_HAS_BILLBOARDS
-        // The contributor's own GPU state, scoped to the hook it serves:
-        // upstream it lives in the closure the picker cached and frees in
-        // `disposePicker`, which is this scope.
-
-#endif
         engine.pick_hook = [&state, &engine, &root_plan = render_plan, &overlay_plans,
                             &active_registered_scenes
 #if BBLITE_HAS_BILLBOARDS
@@ -1563,32 +1515,9 @@ public:
             : swapchain_format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
                 ? "rgba8unorm"
                 : throw std::runtime_error("Unrepresented default text color target.");
-        const auto& text_surface = bbl::text_surface(engine);
-        text_surface->device = state.text->device;
-        state.text->scene.bind(
-            scene, text_surface,
-            TextTargetSignature{
-                .color_format = text_color_format,
-                .depth_format = "depth24plus-stencil8",
-                .depth_compare = std::nullopt,
-                .sample_count = static_cast<double>(gpu_sample_count_value(state.sample_count))});
+        bind_scene_text_surface(engine, scene, *state.text, text_color_format,
+                                gpu_sample_count_value(state.sample_count));
 #endif
-
-#if BBLITE_HAS_UI && !BBLITE_WORKERS
-
-#endif
-
-        // Caller-owned scratch for the custom-shader stage blocks: the
-        // packer fills it in place, so the per-draw pushes reuse one
-        // allocation across draws and frames.
-
-#if BBLITE_GPU_INSTANCING && BBLITE_PBR_VARIANTS > 0
-
-#endif
-        // The shared drain owns the per-event contract; the scene loop
-        // only adds its camera-controls dispatch, which rides the hook so
-        // every event the scene receives also reaches the camera -- and
-        // none does in a deterministic test pass.
 
         // One batch for the run: its transfer buffer persists across
         // frames, so a per-frame mesh mutation stages its dirty span and
@@ -1617,12 +1546,6 @@ public:
         [[maybe_unused]] auto& hidden_test_pass = data_.frame_options.test_pass;
         [[maybe_unused]] auto& offscreen = data_.offscreen;
         [[maybe_unused]] auto& start = current_frame().start;
-        const auto camera_pointer_hook = [&](const SDL_Event& event) {
-            if (hidden_test_pass && !is_replayed_ui_event(event))
-                return;
-            dispatch_surface_camera_pointer(engine, event, active_camera(), pointer_state,
-                                            surface_pointer_state);
-        };
 
 #if BBLITE_DEVICE_RECOVERY
         engine.draw_call_count = 0;
@@ -1630,21 +1553,18 @@ public:
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
         state.node_capture.capture.begin_frame(static_cast<std::uint64_t>(frame));
 #endif
+        if (!prepare_scene_frame_events(
+                engine, running, hidden_test_pass, frame, state.window, input_replay, offscreen,
+                [&] { return active_camera(); }, pointer_state, surface_pointer_state,
+                [&]([[maybe_unused]] SDL_Event& event) {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        poll_platform_events(
-            engine, running, hidden_test_pass,
-            [&](SDL_Event& event) { return handle_ui_rml_event(*ui_runtime, event); },
-            camera_pointer_hook);
+                    return handle_ui_rml_event(*ui_runtime, event);
 #else
-        poll_platform_events(
-            engine, running, hidden_test_pass, [](const SDL_Event&) { return true; },
-            camera_pointer_hook);
+                    return true;
 #endif
-#if BBLITE_OFFSCREEN_SURFACES
-        if (offscreen && !running)
+                })) {
             return FramePreparation::stop;
-#endif
-        input_replay.dispatch(frame, state.window, engine);
+        }
         sync_engine_canvas_size(state.window, engine);
         if (request_renderer_restart_if_scene_set_changed(engine, active_registered_scenes)) {
             return FramePreparation::restart;
@@ -1739,20 +1659,20 @@ public:
             }
             return FramePreparation::restart;
         }
-        begin_gpu_task_timing_frame(engine);
-        if (const auto frame_timer = gpu_frame_timer_begin(engine))
-            encode_sdl_gpu_timestamp(command, *frame_timer);
-#if BBLITE_FRAME_POST_SUBMIT
-        current_frame().post_submit.emplace(engine);
-#endif
-#if BBLITE_COMPUTE_FRAME_GRAPH
-        begin_compute_frame_prefix(engine);
-#endif
+        begin_scene_frame_systems(
+            engine, current_frame(),
+            [&] {
+                if (const auto frame_timer = gpu_frame_timer_begin(engine)) {
+                    encode_sdl_gpu_timestamp(command, *frame_timer);
+                }
+            },
+            [&] {
 #if BBLITE_HAS_UI && !BBLITE_WORKERS
-        // Browser layout observes DOM changes made by this turn's RAF
-        // callbacks before painting the frame.
-        update_ui_rml_runtime(*ui_runtime, width, height);
+                // Browser layout observes DOM changes made by this turn's RAF
+                // callbacks before painting the frame.
+                update_ui_rml_runtime(*ui_runtime, width, height);
 #endif
+            });
         updated = cpu_profile ? monotonic_milliseconds() : 0.0;
 
         return FramePreparation::ready;
@@ -4612,18 +4532,7 @@ public:
 #if BBLITE_SCREENSHOT_CAPTURE
         finish_sdl_screenshot(state.device, screenshot);
 #endif
-        flush_frame_gpu_retirements(engine);
-        finish_gpu_task_timing_frame(engine);
-        resolve_gpu_frame_timer(engine);
-#if BBLITE_COMPUTE_FRAME_GRAPH
-        finish_compute_frame_prefix(engine);
-#endif
-#if BBLITE_FRAME_POST_SUBMIT
-        auto& post_submit = current_frame().post_submit;
-        if (!post_submit)
-            throw std::logic_error("A submitted frame opened no post-submit scope.");
-        post_submit->submitted();
-#endif
+        finish_scene_frame_submit(engine, current_frame());
         if (capture_ids) {
             save_geometry_id_buffer_png(state, width, height, matrix, render_plan.scene_items(),
                                         scene, engine, id_buffer_path, false);
@@ -4679,11 +4588,9 @@ public:
         const long completed_frame = frame - 1;
         data_.frame_rate_profile.complete(completed_frame);
         if (cpu_profile && frame_profile_due(completed_frame, end - start)) {
-            std::size_t draw_commands = render_plan.draw_lists.opaque.commands.size() +
-                                        render_plan.draw_lists.transparent.commands.size();
-            for (const upstream::RenderDrawLists& lists : task_draw_lists) {
-                draw_commands += lists.opaque.commands.size() + lists.transparent.commands.size();
-            }
+            const std::size_t draw_commands = count_scene_draw_commands(
+                render_plan.draw_lists, task_draw_lists,
+                [](const upstream::RenderDrawLists& lists) -> const auto& { return lists; });
             // No `write_ms`: per-draw uniform writes are Dawn's own
             // phase, so this line never carried the field.
             print_cpu_frame_profile(completed_frame, end - start, acquired - start,
@@ -4709,26 +4616,9 @@ public:
 
 SceneRun run_gpu_engine(Engine& engine) {
 #if BBLITE_HAS_PBR_RENDERER
-    if (!composited_root(engine))
-        throw std::runtime_error("GPU renderer requires a registered scene.");
-    SdlSceneRun renderer(engine);
-    auto initialization = renderer.setup();
-    while (initialization.advance())
-        co_yield false;
-    for (;;) {
-        renderer.discard_frame();
-        const FrameOutcome outcome = renderer.conduct_staged_frame();
-        if (outcome == FrameOutcome::stopped || outcome == FrameOutcome::restart)
-            break;
-        const bool drawn = frame_drawn(outcome);
-#if BBLITE_WORKERS
-        if (drawn || renderer.yield_when_skipped())
-#endif
-            co_yield drawn;
-    }
-    renderer.discard_frame();
-    renderer.finish_run();
-    co_return true;
+    return run_scene_engine_loop<SdlSceneRun>(
+        engine, "GPU renderer requires a registered scene.",
+        [](SdlSceneRun& renderer, Engine&) { return renderer.conduct_staged_frame(); });
 #else
     const FrameOptions frame_options = read_frame_options();
     reject_unsupported_frame_options(frame_options, "SDL_GPU",

@@ -10,6 +10,7 @@ import type { HP_BodyId } from "@babylonjs/havok";
 import {
     nativeFixtureVcpkgRoot,
     optionalNativeFixtureTools,
+    physicsBulletSiblingSources,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
 
@@ -29,6 +30,7 @@ test(
             "native/src",
             `/external:I${nativeFixtureVcpkgRoot}/include/bullet`,
             "test/fixtures/physics-contact-recovery-check.cpp",
+            ...physicsBulletSiblingSources,
             "/link",
             `/LIBPATH:${nativeFixtureVcpkgRoot}/lib`,
             "BulletDynamics.lib",

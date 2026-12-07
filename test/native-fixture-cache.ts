@@ -347,6 +347,14 @@ export class FixtureBuildCache {
 
 let fixtureBuilds: FixtureBuildCache | undefined;
 
+/** The process-wide fixture build cache, initialized lazily on first use. */
+export function sharedFixtureBuildCache(cwd: string): FixtureBuildCache {
+    return (fixtureBuilds ??= new FixtureBuildCache(
+        resolve(cwd, artifactDirectory("native-fixture-cache")),
+        cwd,
+    ));
+}
+
 const statistics =
     process.env.BBLITE_FIXTURE_CACHE_STATS === "1"
         ? {
@@ -431,12 +439,7 @@ export function runFixtureCompiler(
         process.env.BBLITE_FIXTURE_CACHE === "0"
             ? undefined
             : fixtureCompilePlan(args, cwd);
-    const cache = plan
-        ? (fixtureBuilds ??= new FixtureBuildCache(
-              resolve(cwd, artifactDirectory("native-fixture-cache")),
-              cwd,
-          ))
-        : undefined;
+    const cache = plan ? sharedFixtureBuildCache(cwd) : undefined;
     const key = plan && cache?.commandKey(compiler, environment, plan);
     if (plan && key && cache!.restore(key, plan)) {
         if (statistics) statistics.hits++;

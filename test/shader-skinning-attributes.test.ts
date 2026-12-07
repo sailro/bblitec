@@ -32,8 +32,9 @@ test("a shader material's skinning attributes read the deformation lanes as the 
         "joints1",
         "weights1",
     ]);
-    // The four-influence vertex holds joints (as floats) and weights; the
-    // second pair is not carried.
+    // FT-6: GpuVertex carries native uint4 joints/joints1 and float4
+    // weights/weights1 for full 8-influence skinning without float-to-u32
+    // conversion or zeroing of the second influence pair.
     assert.deepEqual(
         lowered.reflection.attributes.map(({ name, location, type }) => [
             name,
@@ -42,15 +43,17 @@ test("a shader material's skinning attributes read the deformation lanes as the 
         ]),
         [
             ["position", 0, "vec3<f32>"],
-            ["joints", 8, "vec4<f32>"],
+            ["joints", 8, "vec4<u32>"],
             ["weights", 9, "vec4<f32>"],
+            ["joints1", 10, "vec4<u32>"],
+            ["weights1", 11, "vec4<f32>"],
         ],
     );
     const wgsl = emitNativeWgslProgram(lowered, "vertex").replace(/\s+/g, "");
-    // Joint indices read back as u32, in a helper taking the input too; the
-    // absent pair reads zero.
-    assert.match(wgsl, /\(vec4<u32>\(input\.joints\)\)\.x/);
-    assert.match(wgsl, /\(vec4<u32>\(0u\)\)\.y/);
-    assert.match(wgsl, /input\.weights\.x\+\(vec4<f32>\(0\.0\)\)\.x/);
-    assert.doesNotMatch(wgsl, /joints1|weights1/);
+    // Both joint index pairs read directly as vec4<u32> and both weight pairs
+    // read directly as vec4<f32>, in helpers taking the input too.
+    assert.match(wgsl, /input\.joints\.x\+input\.joints1\.y/);
+    assert.match(wgsl, /input\.weights\.x\+input\.weights1\.x/);
+    assert.doesNotMatch(wgsl, /vec4<u32>\(input\.joints\)/);
+    assert.doesNotMatch(wgsl, /vec4<u32>\(0u\)/);
 });

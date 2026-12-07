@@ -1,0 +1,1975 @@
+Backgrounds, borders, shadows, decorators and compositing effects:
+border-box background painting, solid background clipping, elliptical
+percentage border radii, border-style (none, hidden, solid, dashed, double),
+raster border-image slices/longhands, sized/origin-clipped/axis-repeating
+decorators, outer box-shadow blur and viewport-band texture scaling,
+clip-path inset()/polygon() rendering, backdrop-filter roots, CSS group
+opacity layers, and rounded premultiplied colour conversion. See also
+closed upstream PR https://github.com/mikke89/RmlUi/pull/1000 and related
+upstream PR https://github.com/mikke89/RmlUi/pull/962.
+
+diff --git a/Include/RmlUi/Core/Colour.h b/Include/RmlUi/Core/Colour.h
+index d63540a..01cfe43 100644
+--- a/Include/RmlUi/Core/Colour.h
++++ b/Include/RmlUi/Core/Colour.h
+@@ -77,9 +77,9 @@ public:
+ 	inline Colour<ColourType, AlphaDefault, true> ToPremultiplied() const
+ 	{
+ 		return {
+-			ColourType((red * alpha) / 255),
+-			ColourType((green * alpha) / 255),
+-			ColourType((blue * alpha) / 255),
++			ColourType((red * alpha + 127) / 255),
++			ColourType((green * alpha + 127) / 255),
++			ColourType((blue * alpha + 127) / 255),
+ 			alpha,
+ 		};
+ 	}
+@@ -90,10 +90,10 @@ public:
+ 	{
+ 		const float new_alpha = alpha * opacity;
+ 		return {
+-			ColourType(red * (new_alpha / 255.f)),
+-			ColourType(green * (new_alpha / 255.f)),
+-			ColourType(blue * (new_alpha / 255.f)),
+-			ColourType(new_alpha),
++			ColourType(red * (new_alpha / 255.f) + 0.5f),
++			ColourType(green * (new_alpha / 255.f) + 0.5f),
++			ColourType(blue * (new_alpha / 255.f) + 0.5f),
++			ColourType(new_alpha + 0.5f),
+ 		};
+ 	}
+ 
+diff --git a/Include/RmlUi/Core/MeshUtilities.h b/Include/RmlUi/Core/MeshUtilities.h
+index 4785fd1..824de1a 100644
+--- a/Include/RmlUi/Core/MeshUtilities.h
++++ b/Include/RmlUi/Core/MeshUtilities.h
+@@ -2,6 +2,7 @@
+ 
+ #include "Header.h"
+ #include "RenderBox.h"
++#include "StyleTypes.h"
+ #include "Types.h"
+ 
+ namespace Rml {
+@@ -42,9 +43,10 @@ public:
+ 	/// @param[in] render_box The render box which determines the background and border geometry.
+ 	/// @param[in] background_color The color applied to the background, set alpha to zero to not generate the background.
+ 	/// @param[in] border_colors A four-element array of border colors in top-right-bottom-left order.
++	/// @param[in] border_styles The four border styles in the same order, or null for solid borders.
+ 	/// @note Vertex positions are relative to the border-box, vertex texture coordinates are default initialized.
+ 	static void GenerateBackgroundBorder(Mesh& mesh, const RenderBox& render_box, ColourbPremultiplied background_color,
+-		const ColourbPremultiplied border_colors[4]);
++		const ColourbPremultiplied border_colors[4], const Style::BorderStyle border_styles[4] = nullptr);
+ 
+ 	/// Generates the background geometry for an element's area, with support for border-radius.
+ 	/// @param[out] mesh A mesh to append the generated vertices and indices into.
+diff --git a/Include/RmlUi/Core/RenderBox.h b/Include/RmlUi/Core/RenderBox.h
+index d08f9c8..6df2cf5 100644
+--- a/Include/RmlUi/Core/RenderBox.h
++++ b/Include/RmlUi/Core/RenderBox.h
+@@ -7,7 +7,7 @@ namespace Rml {
+ // Ordered by top, right, bottom, left.
+ using EdgeSizes = Array<float, 4>;
+ // Ordered by top-left, top-right, bottom-right, bottom-left.
+-using CornerSizes = Array<float, 4>;
++using CornerSizes = Array<Vector2f, 4>;
+ 
+ /**
+     Provides the data needed to generate a mesh for a given element's box.
+diff --git a/Source/Core/BoxShadowCache.cpp b/Source/Core/BoxShadowCache.cpp
+index 6b8155c..195baab 100644
+--- a/Source/Core/BoxShadowCache.cpp
++++ b/Source/Core/BoxShadowCache.cpp
+@@ -55,7 +55,23 @@ static SharedPtr<BoxShadowRenderable> GetOrCreateBoxShadow(RenderManager& render
+ 
+ 	Mesh mesh;
+ 	const byte alpha = byte(info.opacity * 255.f);
+-	MeshUtilities::GenerateQuad(mesh, -info.element_offset_in_texture, Vector2f(info.texture_dimensions), ColourbPremultiplied(alpha, alpha));
++	// Per axis: the texture before a stretched band, the band's first texel over its drawn length, and the rest.
++	struct Slice {
++		float position, length, texture_start, texture_end;
++	};
++	const Vector2f texture_size(info.texture_dimensions);
++	const auto slices = [&](int axis) {
++		const float size = texture_size[axis], cut = info.stretch_offset[axis], removed = info.stretch_size[axis];
++		if (removed <= 0.f)
++			return Vector<Slice>{{0.f, size, 0.f, 1.f}};
++		const float texel = (cut + 0.5f) / size;
++		return Vector<Slice>{{0.f, cut, 0.f, cut / size}, {cut, removed, texel, texel}, {cut + removed, size - cut, cut / size, 1.f}};
++	};
++	const Vector<Slice> columns = slices(0);
++	for (const Slice& y : slices(1))
++		for (const Slice& x : columns)
++			MeshUtilities::GenerateQuad(mesh, -info.element_offset_in_texture + Vector2f(x.position, y.position), Vector2f(x.length, y.length),
++				ColourbPremultiplied(alpha, alpha), Vector2f(x.texture_start, y.texture_start), Vector2f(x.texture_end, y.texture_end));
+ 	shadow_handle->geometry = render_manager.MakeGeometry(std::move(mesh));
+ 
+ 	inserted_weak_data_pointer = shadow_handle;
+@@ -89,8 +105,7 @@ SharedPtr<BoxShadowRenderable> BoxShadowCache::GetHandle(Element* element, const
+ 		computed.border_bottom_color().ToPremultiplied(),
+ 		computed.border_left_color().ToPremultiplied(),
+ 	};
+-	const CornerSizes border_radius = computed.border_radius();
+-	BoxShadowGeometryInfo geom_info = GeometryBoxShadow::Resolve(element, border_radius, background_color, border_colors, computed.opacity());
++	BoxShadowGeometryInfo geom_info = GeometryBoxShadow::Resolve(element, background_color, border_colors, computed.opacity());
+ 	return GetOrCreateBoxShadow(*render_manager, geom_info);
+ }
+ 
+diff --git a/Source/Core/BoxShadowHash.h b/Source/Core/BoxShadowHash.h
+index fa3d886..b9e1da8 100644
+--- a/Source/Core/BoxShadowHash.h
++++ b/Source/Core/BoxShadowHash.h
+@@ -86,7 +86,7 @@ struct hash<::Rml::RenderBox> {
+ 	size_t operator()(const ::Rml::RenderBox& box) const noexcept
+ 	{
+ 		using namespace ::Rml::Utilities;
+-		static auto HashArray4 = [](const ::Rml::Array<float, 4>& arr) -> size_t {
++		static auto HashArray4 = [](const auto& arr) -> size_t {
+ 			size_t seed = 0;
+ 			for (const auto& v : arr)
+ 				HashCombine(seed, v);
+@@ -114,10 +114,9 @@ struct hash<::Rml::BoxShadowGeometryInfo> {
+ 		{
+ 			HashCombine(seed, v);
+ 		}
+-
+-		for (const auto& v : in.border_radius)
++		for (const auto& v : in.border_styles)
+ 		{
+-			HashCombine(seed, v);
++			HashCombine(seed, int(v));
+ 		}
+ 
+ 		HashCombine(seed, in.texture_dimensions);
+diff --git a/Source/Core/ClipPath.h b/Source/Core/ClipPath.h
+new file mode 100644
+index 0000000..19108f8
+--- /dev/null
++++ b/Source/Core/ClipPath.h
+@@ -0,0 +1,419 @@
++#pragma once
++
++#include "../../Include/RmlUi/Core/Mesh.h"
++#include "../../Include/RmlUi/Core/Types.h"
++#include "NumberParsing.h"
++#include <algorithm>
++#include <cctype>
++#include <cmath>
++#include <stdexcept>
++#include <string_view>
++
++namespace Rml {
++
++// One <length-percentage> of a basic shape, linear in its reference dimension.
++struct ClipPathLength {
++	float percent = 0.f, dp = 0.f, px = 0.f;
++	float Resolve(float reference, float dp_ratio) const { return percent * 0.01f * reference + dp * dp_ratio + px; }
++};
++
++// The clip-path basic shapes (CSS Masking 1 §5, CSS Shapes 1 §3), inset() and polygon(), against the border box.
++struct ClipPathShape {
++	enum class Kind { None, Inset, Polygon };
++	Kind kind = Kind::None;
++	bool evenodd = false;
++	// inset(): top, right, bottom, left; polygon(): x and y of each vertex.
++	Vector<ClipPathLength> values;
++};
++
++namespace clip_path_detail {
++
++	[[noreturn]] inline void Fail()
++	{
++		throw std::runtime_error("UI clip-path requires none, inset() with one to four lengths or polygon() with an optional fill rule, "
++								 "over px/%/calc() lengths.");
++	}
++
++	class Parser {
++	public:
++		explicit Parser(std::string_view source) : input(source) {}
++
++		void Space()
++		{
++			while (!input.empty() && std::isspace(static_cast<unsigned char>(input.front())))
++				input.remove_prefix(1);
++		}
++		bool Take(char token)
++		{
++			Space();
++			if (input.empty() || input.front() != token)
++				return false;
++			input.remove_prefix(1);
++			return true;
++		}
++		// A case-insensitive identifier followed by a non-identifier character.
++		bool Keyword(std::string_view word)
++		{
++			Space();
++			if (input.size() < word.size())
++				return false;
++			for (size_t i = 0; i < word.size(); ++i)
++				if (std::tolower(static_cast<unsigned char>(input[i])) != word[i])
++					return false;
++			if (input.size() > word.size() && (std::isalnum(static_cast<unsigned char>(input[word.size()])) || input[word.size()] == '-'))
++				return false;
++			input.remove_prefix(word.size());
++			return true;
++		}
++		bool Done()
++		{
++			Space();
++			return input.empty();
++		}
++		char Peek()
++		{
++			Space();
++			return input.empty() ? '\0' : input.front();
++		}
++
++		// A <length-percentage>: a dimension, a unitless zero, or calc() of them.
++		ClipPathLength Length()
++		{
++			Space();
++			const Value value = Keyword("calc") ? Function() : Atom(false);
++			if (value.scalar && !(value.number == 0.f && !value.from_calc))
++				Fail();
++			return value.length;
++		}
++
++	private:
++		struct Value {
++			ClipPathLength length;
++			float number = 0.f;
++			bool scalar = false, from_calc = false;
++		};
++
++		std::string_view input;
++
++		Value Function()
++		{
++			if (input.empty() || input.front() != '(')
++				Fail();
++			input.remove_prefix(1);
++			Value value = Sum();
++			if (!Take(')'))
++				Fail();
++			value.from_calc = true;
++			return value;
++		}
++		Value Atom(bool in_calc)
++		{
++			Space();
++			if (in_calc && !input.empty() && input.front() == '(')
++				return Function();
++			if (in_calc && Keyword("calc"))
++				return Function();
++			if (!input.empty() && input.front() == '+')
++				input.remove_prefix(1);
++			float number = 0.f;
++			const auto parsed = number_parsing::from_chars(input.data(), input.data() + input.size(), number);
++			if (parsed.ec != std::errc{} || !std::isfinite(number))
++				Fail();
++			input.remove_prefix(size_t(parsed.ptr - input.data()));
++			Value value;
++			if (!input.empty() && input.front() == '%')
++			{
++				input.remove_prefix(1);
++				value.length.percent = number;
++			}
++			else if (input.size() >= 2 && (input.substr(0, 2) == "px" || input.substr(0, 2) == "dp") &&
++				(input.size() == 2 || !std::isalnum(static_cast<unsigned char>(input[2]))))
++			{
++				(input[0] == 'p' ? value.length.px : value.length.dp) = number;
++				input.remove_prefix(2);
++			}
++			else if (!input.empty() && (std::isalpha(static_cast<unsigned char>(input.front()))))
++				Fail();
++			else
++			{
++				value.scalar = true;
++				value.number = number;
++			}
++			return value;
++		}
++		static Value Scale(Value value, float factor)
++		{
++			value.length = {value.length.percent * factor, value.length.dp * factor, value.length.px * factor};
++			value.number *= factor;
++			return value;
++		}
++		Value Product()
++		{
++			Value value = Atom(true);
++			for (;;)
++			{
++				// Leave the whitespace before a + or - for Sum() to read.
++				const std::string_view before = input;
++				Space();
++				const bool multiply = !input.empty() && input.front() == '*';
++				if (!multiply && (input.empty() || input.front() != '/'))
++				{
++					input = before;
++					return value;
++				}
++				input.remove_prefix(1);
++				const Value other = Atom(true);
++				if (multiply && !value.scalar && !other.scalar)
++					Fail();
++				if (!multiply && (!other.scalar || other.number == 0.f))
++					Fail();
++				if (multiply && value.scalar && !other.scalar)
++					value = Scale(other, value.number);
++				else
++					value = Scale(value, multiply ? other.number : 1.f / other.number);
++			}
++		}
++		Value Sum()
++		{
++			Value value = Product();
++			for (;;)
++			{
++				// calc() requires whitespace on both sides of + and -.
++				if (input.size() < 3 || !std::isspace(static_cast<unsigned char>(input.front())))
++				{
++					Space();
++					return value;
++				}
++				std::string_view rest = input;
++				while (!rest.empty() && std::isspace(static_cast<unsigned char>(rest.front())))
++					rest.remove_prefix(1);
++				if (rest.size() < 2 || (rest.front() != '+' && rest.front() != '-') || !std::isspace(static_cast<unsigned char>(rest[1])))
++				{
++					Space();
++					return value;
++				}
++				const float sign = rest.front() == '-' ? -1.f : 1.f;
++				input = rest.substr(1);
++				const Value other = Scale(Product(), sign);
++				if (value.scalar != other.scalar)
++					Fail();
++				value.length = {value.length.percent + other.length.percent, value.length.dp + other.length.dp, value.length.px + other.length.px};
++				value.number += other.number;
++			}
++		}
++	};
++
++	// A fixed six-decimal form, independent of the C locale's decimal separator.
++	inline String FormatNumber(float value)
++	{
++		if (!(std::abs(value) < 1e12f))
++			Fail();
++		const long long micro = std::llround(double(value) * 1e6);
++		const unsigned long long magnitude = static_cast<unsigned long long>(micro < 0 ? -micro : micro);
++		String fraction = std::to_string(magnitude % 1000000);
++		fraction.insert(0, 6 - fraction.size(), '0');
++		return (micro < 0 ? "-" : "") + std::to_string(magnitude / 1000000) + "." + fraction;
++	}
++
++	inline String Format(const ClipPathLength& length)
++	{
++		return "calc(" + FormatNumber(length.percent) + "% + " + FormatNumber(length.dp) + "dp + " + FormatNumber(length.px) + "px)";
++	}
++
++	// The signed side of `point` against the directed edge a->b.
++	inline float Side(Vector2f a, Vector2f b, Vector2f point)
++	{
++		return (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x);
++	}
++
++} // namespace clip_path_detail
++
++inline ClipPathShape ParseClipPath(std::string_view source)
++{
++	using namespace clip_path_detail;
++	Parser parser(source);
++	ClipPathShape shape;
++	if (parser.Keyword("none"))
++	{
++		if (!parser.Done())
++			Fail();
++		return shape;
++	}
++	if (parser.Keyword("inset"))
++	{
++		shape.kind = ClipPathShape::Kind::Inset;
++		if (!parser.Take('('))
++			Fail();
++		while (parser.Peek() != ')' && shape.values.size() < 4)
++			shape.values.push_back(parser.Length());
++		if (shape.values.empty() || !parser.Take(')'))
++			Fail();
++		// CSS box shorthand order: top, right = top, bottom = top, left = right.
++		if (shape.values.size() < 2)
++			shape.values.push_back(shape.values[0]);
++		if (shape.values.size() < 3)
++			shape.values.push_back(shape.values[0]);
++		if (shape.values.size() < 4)
++			shape.values.push_back(shape.values[1]);
++	}
++	else if (parser.Keyword("polygon"))
++	{
++		shape.kind = ClipPathShape::Kind::Polygon;
++		if (!parser.Take('('))
++			Fail();
++		const bool nonzero = parser.Keyword("nonzero");
++		shape.evenodd = !nonzero && parser.Keyword("evenodd");
++		if ((nonzero || shape.evenodd) && !parser.Take(','))
++			Fail();
++		do
++		{
++			shape.values.push_back(parser.Length());
++			shape.values.push_back(parser.Length());
++		} while (parser.Take(',') && shape.values.size() < 2 * 1024);
++		if (!parser.Take(')'))
++			Fail();
++	}
++	else
++		Fail();
++	if (!parser.Done())
++		Fail();
++	return shape;
++}
++
++inline String SerializeClipPath(const ClipPathShape& shape)
++{
++	using namespace clip_path_detail;
++	if (shape.kind == ClipPathShape::Kind::None)
++		return "none";
++	String result = shape.kind == ClipPathShape::Kind::Inset ? "inset(" : shape.evenodd ? "polygon(evenodd, " : "polygon(";
++	for (size_t i = 0; i < shape.values.size(); ++i)
++	{
++		if (i > 0)
++			result += (shape.kind == ClipPathShape::Kind::Polygon && i % 2 == 0) ? ", " : " ";
++		result += Format(shape.values[i]);
++	}
++	return result + ")";
++}
++
++// CSS Shapes 1 §6: shapes of one function interpolate per value, polygons only with equal vertex counts and fill rules.
++inline bool InterpolateClipPath(const ClipPathShape& from, const ClipPathShape& to, float alpha, ClipPathShape& result)
++{
++	if (from.kind == ClipPathShape::Kind::None || from.kind != to.kind || from.evenodd != to.evenodd ||
++		from.values.size() != to.values.size())
++		return false;
++	result = from;
++	for (size_t i = 0; i < from.values.size(); ++i)
++	{
++		const auto& a = from.values[i];
++		const auto& b = to.values[i];
++		result.values[i] = {a.percent + (b.percent - a.percent) * alpha, a.dp + (b.dp - a.dp) * alpha, a.px + (b.px - a.px) * alpha};
++	}
++	return true;
++}
++
++// The vertices of the shape in border-box pixels.
++inline Vector<Vector2f> ClipPathPoints(const ClipPathShape& shape, Vector2f size, float dp_ratio)
++{
++	Vector<Vector2f> points;
++	if (shape.kind == ClipPathShape::Kind::Inset)
++	{
++		const float top = shape.values[0].Resolve(size.y, dp_ratio), right = size.x - shape.values[1].Resolve(size.x, dp_ratio);
++		const float bottom = size.y - shape.values[2].Resolve(size.y, dp_ratio), left = shape.values[3].Resolve(size.x, dp_ratio);
++		// Opposing insets that meet or cross enclose no area.
++		if (left < right && top < bottom)
++			points = {{left, top}, {right, top}, {right, bottom}, {left, bottom}};
++	}
++	else if (shape.kind == ClipPathShape::Kind::Polygon)
++	{
++		for (size_t i = 0; i + 1 < shape.values.size(); i += 2)
++			points.push_back({shape.values[i].Resolve(size.x, dp_ratio), shape.values[i + 1].Resolve(size.y, dp_ratio)});
++	}
++	return points;
++}
++
++// The filled region of the shape as triangles in border-box pixels, by fill rule: the edges crossing each band
++// between consecutive vertex and intersection heights never cross inside it, so the band fills as trapezoids.
++inline Mesh ClipPathMesh(const ClipPathShape& shape, Vector2f size, float dp_ratio)
++{
++	const Vector<Vector2f> points = ClipPathPoints(shape, size, dp_ratio);
++	Mesh mesh;
++	if (points.size() < 3)
++		return mesh;
++	struct Edge {
++		Vector2f top, bottom;
++		int winding;
++		float X(float y) const { return top.x + (bottom.x - top.x) * (y - top.y) / (bottom.y - top.y); }
++	};
++	Vector<Edge> edges;
++	Vector<float> heights;
++	for (size_t i = 0; i < points.size(); ++i)
++	{
++		const Vector2f a = points[i], b = points[(i + 1) % points.size()];
++		heights.push_back(a.y);
++		if (a.y != b.y)
++			edges.push_back(a.y < b.y ? Edge{a, b, 1} : Edge{b, a, -1});
++	}
++	for (size_t i = 0; i < edges.size(); ++i)
++		for (size_t j = i + 1; j < edges.size(); ++j)
++		{
++			const Edge &p = edges[i], &q = edges[j];
++			const float denominator = (p.bottom.x - p.top.x) * (q.bottom.y - q.top.y) - (p.bottom.y - p.top.y) * (q.bottom.x - q.top.x);
++			if (denominator == 0.f)
++				continue;
++			const float t = ((q.top.x - p.top.x) * (q.bottom.y - q.top.y) - (q.top.y - p.top.y) * (q.bottom.x - q.top.x)) / denominator;
++			if (t > 0.f && t < 1.f)
++				heights.push_back(p.top.y + t * (p.bottom.y - p.top.y));
++		}
++	std::sort(heights.begin(), heights.end());
++	heights.erase(std::unique(heights.begin(), heights.end()), heights.end());
++	const ColourbPremultiplied white(255);
++	struct Crossing {
++		float top, middle, bottom;
++		int winding;
++	};
++	Vector<Crossing> crossings;
++	for (size_t band = 0; band + 1 < heights.size(); ++band)
++	{
++		const float y0 = heights[band], y1 = heights[band + 1], middle = 0.5f * (y0 + y1);
++		if (!(y1 > y0))
++			continue;
++		crossings.clear();
++		for (const Edge& edge : edges)
++			if (edge.top.y <= y0 && edge.bottom.y >= y1)
++				crossings.push_back({edge.X(y0), edge.X(middle), edge.X(y1), edge.winding});
++		std::sort(crossings.begin(), crossings.end(), [](const Crossing& a, const Crossing& b) { return a.middle < b.middle; });
++		int winding = 0;
++		for (size_t i = 0; i + 1 < crossings.size(); ++i)
++		{
++			winding += crossings[i].winding;
++			if (shape.evenodd ? (winding & 1) == 0 : winding == 0)
++				continue;
++			const Crossing &left = crossings[i], &right = crossings[i + 1];
++			const int base = int(mesh.vertices.size());
++			for (const Vector2f position : {Vector2f{left.top, y0}, Vector2f{right.top, y0}, Vector2f{right.bottom, y1}, Vector2f{left.bottom, y1}})
++				mesh.vertices.push_back(Vertex{position, white, Vector2f{}});
++			mesh.indices.insert(mesh.indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
++		}
++	}
++	return mesh;
++}
++
++// Whether a border-box point lies inside the shape, by its fill rule.
++inline bool ClipPathContains(const ClipPathShape& shape, Vector2f size, float dp_ratio, Vector2f point)
++{
++	if (shape.kind == ClipPathShape::Kind::None)
++		return true;
++	const Vector<Vector2f> points = ClipPathPoints(shape, size, dp_ratio);
++	int winding = 0;
++	for (size_t i = 0; i < points.size(); ++i)
++	{
++		const Vector2f a = points[i], b = points[(i + 1) % points.size()];
++		if (a.y <= point.y && b.y > point.y && clip_path_detail::Side(a, b, point) > 0.f)
++			++winding;
++		else if (b.y <= point.y && a.y > point.y && clip_path_detail::Side(a, b, point) < 0.f)
++			--winding;
++	}
++	return shape.evenodd ? (winding & 1) != 0 : winding != 0;
++}
++
++} // namespace Rml
+diff --git a/Source/Core/ElementBackgroundBorder.cpp b/Source/Core/ElementBackgroundBorder.cpp
+index 409b1d8..67d986e 100644
+--- a/Source/Core/ElementBackgroundBorder.cpp
++++ b/Source/Core/ElementBackgroundBorder.cpp
+@@ -9,18 +9,137 @@
+ #include "../../Include/RmlUi/Core/RenderManager.h"
+ #include "BoxShadowCache.h"
+ #include "GeometryBoxShadow.h"
++#include "../../Include/RmlUi/Core/ElementDocument.h"
++#include "../../Include/RmlUi/Core/ElementUtilities.h"
++#include "../../Include/RmlUi/Core/URL.h"
++#include <algorithm>
++#include "NumberParsing.h"
++#include <cmath>
++#include <sstream>
+ 
+ namespace Rml {
++namespace {
++namespace BorderImageDetail {
++enum class LengthUnit { Number, Pixels, DensityPixels, Percent, Auto };
++struct Length { float value = 0; LengthUnit unit = LengthUnit::Number; };
++
++inline bool ReadLength(std::istream& input, Length& result)
++{
++    String token;
++    if (!(input >> token)) return false;
++    if (token == "auto") { result.unit = LengthUnit::Auto; return true; }
++    if (token.size() >= 2 && token.compare(token.size() - 2, 2, "px") == 0) {
++        token.resize(token.size() - 2); result.unit = LengthUnit::Pixels;
++    } else if (token.size() >= 2 && token.compare(token.size() - 2, 2, "dp") == 0) {
++        token.resize(token.size() - 2); result.unit = LengthUnit::DensityPixels;
++    } else if (!token.empty() && token.back() == '%') {
++        token.pop_back(); result.unit = LengthUnit::Percent;
++    }
++    const auto parsed = number_parsing::from_chars(token.data(), token.data() + token.size(), result.value);
++    return parsed.ec == std::errc{} && parsed.ptr == token.data() + token.size() &&
++        std::isfinite(result.value) && result.value >= 0;
++}
++
++// Generation expands each box shorthand and packages the source. Runtime
++// keeps percentage slices, border-width multipliers, and auto widths live.
++inline bool Parse(const String& text, String& source, Array<Length, 4>& slices, Array<Length, 4>& widths)
++{
++    if (text.compare(0, 5, "url(\"") != 0) return false;
++    const auto end = text.find("\")", 5);
++    if (end == String::npos) return false;
++    source = text.substr(5, end - 5);
++    std::istringstream input(text.substr(end + 2));
++    for (auto& slice : slices)
++        if (!ReadLength(input, slice) || (slice.unit != LengthUnit::Number && slice.unit != LengthUnit::Percent)) return false;
++    String separator;
++    if (!(input >> separator) || separator != "/") return false;
++    for (auto& width : widths) if (!ReadLength(input, width)) return false;
++    if (!(input >> separator) || separator != "/") return false;
++    for (int i = 0; i < 4; ++i) {
++        Length outset;
++        if (!ReadLength(input, outset) || outset.value != 0 ||
++            (outset.unit != LengthUnit::Number && outset.unit != LengthUnit::Pixels && outset.unit != LengthUnit::DensityPixels)) return false;
++    }
++    if (!(input >> separator) || separator != "stretch") return false;
++    return !(input >> separator);
++}
++} // namespace BorderImageDetail
++
++inline bool GenerateBorderImage(Element* element, const String& text, Mesh& mesh, Texture& texture)
++{
++    using namespace BorderImageDetail;
++    String source;
++    Array<Length, 4> slice_values{}, width_values{};
++    if (!Parse(text, source, slice_values, width_values)) return false;
++    URL document_url;
++    if (const auto* document = element->GetOwnerDocument()) document_url.SetURL(document->GetSourceURL());
++    texture = element->GetRenderManager()->LoadTexture(source, document_url.GetPath());
++    const Vector2f image_size(texture.GetDimensions());
++    if (image_size.x <= 0 || image_size.y <= 0) return false;
++    Array<float, 4> slices{};
++    for (int side = 0; side < 4; ++side) {
++        const float axis = side % 2 == 0 ? image_size.y : image_size.x;
++        slices[side] = std::min(axis, slice_values[side].unit == LengthUnit::Percent ?
++            slice_values[side].value * axis / 100 : slice_values[side].value);
++    }
++    const auto color = Colourb(255).ToPremultiplied(element->GetComputedValues().opacity());
++    for (int box_index = 0; box_index < element->GetNumBoxes(); ++box_index) {
++        const auto render_box = element->GetRenderBox(BoxArea::Border, box_index);
++        const auto size = render_box.GetFillSize();
++        const auto offset = render_box.GetBorderOffset();
++        Vector2f box_offset;
++        const auto& box = element->GetBox(box_index, box_offset);
++        Array<double, 4> widths{};
++        for (int side = 0; side < 4; ++side) {
++            const auto& width = width_values[side];
++            const double value = width.value;
++            switch (width.unit) {
++            case LengthUnit::Number: widths[side] = value * box.GetEdge(BoxArea::Border, BoxEdge(side)); break;
++            case LengthUnit::Pixels: widths[side] = value; break;
++            case LengthUnit::DensityPixels: widths[side] = value * ElementUtilities::GetDensityIndependentPixelRatio(element); break;
++            case LengthUnit::Percent: widths[side] = value * (side % 2 == 0 ? size.y : size.x) / 100; break;
++            case LengthUnit::Auto: widths[side] = double(slices[side]) * ElementUtilities::GetDensityIndependentPixelRatio(element); break;
++            }
++        }
++        // CSS reduces all four used widths by one factor when either pair
++        // overlaps; independent axis clamping would distort the corners.
++        double factor = 1;
++        if (widths[1] + widths[3] > 0) factor = std::min(factor, size.x / (widths[1] + widths[3]));
++        if (widths[0] + widths[2] > 0) factor = std::min(factor, size.y / (widths[0] + widths[2]));
++        for (auto& width : widths) width *= std::max(factor, 0.0);
++        const float x[4] = {0, float(widths[3]), size.x - float(widths[1]), size.x};
++        const float y[4] = {0, float(widths[0]), size.y - float(widths[2]), size.y};
++        const float u[4] = {0, slices[3] / image_size.x, 1 - slices[1] / image_size.x, 1};
++        const float v[4] = {0, slices[0] / image_size.y, 1 - slices[2] / image_size.y, 1};
++        for (int row = 0; row < 3; ++row) for (int column = 0; column < 3; ++column) {
++            // The center is absent unless CSS explicitly requests fill,
++            // which is outside the admitted surface. Overlapping source
++            // slices also remove the corresponding middle edge region.
++            if ((row == 1 && column == 1) || x[column + 1] <= x[column] || y[row + 1] <= y[row] ||
++                u[column + 1] <= u[column] || v[row + 1] <= v[row]) continue;
++            MeshUtilities::GenerateQuad(mesh, offset + Vector2f(x[column], y[row]),
++                {x[column + 1] - x[column], y[row + 1] - y[row]}, color,
++                {u[column], v[row]}, {u[column + 1], v[row + 1]});
++        }
++    }
++    return true;
++}
++} // namespace
++
+ 
+ ElementBackgroundBorder::ElementBackgroundBorder() {}
+ 
+ void ElementBackgroundBorder::Render(Element* element)
+ {
++	const Vector2i viewport = element->GetRenderManager()->GetViewport();
++	if (viewport != background_viewport && GetBackground(BackgroundType::BoxShadowAndBackgroundBorder))
++		background_dirty = true;
++	background_viewport = viewport;
+ 	if (background_dirty || border_dirty)
+ 	{
+ 		for (auto& background : backgrounds)
+ 		{
+-			if (background.first != BackgroundType::BackgroundBorder)
++			if (background.first != BackgroundType::BackgroundBorder && background.first != BackgroundType::BorderImage)
+ 				background.second.geometry.Release();
+ 		}
+ 
+@@ -40,6 +159,8 @@ void ElementBackgroundBorder::Render(Element* element)
+ 		const Vector2f offset = element->GetAbsoluteOffset(BoxArea::Border);
+ 		background->geometry.Render(offset);
+ 	}
++	if (Background* image = GetBackground(BackgroundType::BorderImage))
++		image->geometry.Render(element->GetAbsoluteOffset(BoxArea::Border), image->texture);
+ }
+ 
+ void ElementBackgroundBorder::DirtyBackground()
+@@ -107,6 +228,22 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+ 
+ 	const ComputedValues& computed = element->GetComputedValues();
+ 	const bool has_box_shadow = computed.has_box_shadow();
++	Mesh image_mesh;
++	if (Background* image = GetBackground(BackgroundType::BorderImage))
++		image_mesh = image->geometry.Release(Geometry::ReleaseMode::ClearMesh);
++	Texture image_texture;
++	const auto longhand = [element](PropertyId id) { return element->GetProperty(id)->Get<String>(); };
++	const String source = longhand(PropertyId::BorderImageSource);
++	const bool has_border_image = source != "none" &&
++		GenerateBorderImage(element,
++			source + " " + longhand(PropertyId::BorderImageSlice) + " / " + longhand(PropertyId::BorderImageWidth) + " / " +
++				longhand(PropertyId::BorderImageOutset) + " " + longhand(PropertyId::BorderImageRepeat),
++			image_mesh, image_texture);
++	if (has_border_image) {
++		Background& image = GetOrCreateBackground(BackgroundType::BorderImage);
++		image.geometry = render_manager->MakeGeometry(std::move(image_mesh));
++		image.texture = image_texture;
++	} else EraseBackground(BackgroundType::BorderImage);
+ 
+ 	if (has_box_shadow)
+ 	{
+@@ -128,11 +265,27 @@ void ElementBackgroundBorder::GenerateGeometry(Element* element)
+ 		computed.border_left_color().ToPremultiplied(opacity),
+ 	};
+ 
++	if (has_border_image) for (auto& color : border_colors) color = ColourbPremultiplied(0, 0, 0, 0);
++	const Array<Style::BorderStyle, 4> border_styles = {
++		computed.border_top_style(),
++		computed.border_right_style(),
++		computed.border_bottom_style(),
++		computed.border_left_style(),
++	};
++
+ 	Geometry& geometry = GetOrCreateBackground(BackgroundType::BackgroundBorder).geometry;
+ 	Mesh mesh = geometry.Release(Geometry::ReleaseMode::ClearMesh);
+ 
+ 	for (int i = 0; i < element->GetNumBoxes(); i++)
+-		MeshUtilities::GenerateBackgroundBorder(mesh, element->GetRenderBox(BoxArea::Padding, i), background_color, border_colors.data());
++	{
++		// CSS paints the background under the border (`background-clip: border-box` is the initial value), so a
++		// translucent border composites over the element's own background rather than over what lies behind it.
++		const int clip = element->GetProperty(PropertyId::BackgroundClip)->Get<int>();
++		const BoxArea background_area = clip == 1 ? BoxArea::Padding : clip == 2 ? BoxArea::Content : BoxArea::Border;
++		MeshUtilities::GenerateBackground(mesh, element->GetRenderBox(background_area, i), background_color);
++		MeshUtilities::GenerateBackgroundBorder(mesh, element->GetRenderBox(BoxArea::Padding, i), ColourbPremultiplied(0, 0, 0, 0), border_colors.data(),
++			border_styles.data());
++	}
+ 
+ 	geometry = render_manager->MakeGeometry(std::move(mesh));
+ }
+diff --git a/Source/Core/ElementBackgroundBorder.h b/Source/Core/ElementBackgroundBorder.h
+index d0ffcaf..5c10c18 100644
+--- a/Source/Core/ElementBackgroundBorder.h
++++ b/Source/Core/ElementBackgroundBorder.h
+@@ -19,7 +19,7 @@ public:
+ 	Geometry* GetClipGeometry(Element* element, BoxArea clip_area);
+ 
+ private:
+-	enum class BackgroundType { BackgroundBorder, BoxShadowAndBackgroundBorder, ClipBorder, ClipPadding, ClipContent, Count };
++	enum class BackgroundType { BackgroundBorder, BorderImage, BoxShadowAndBackgroundBorder, ClipBorder, ClipPadding, ClipContent, Count };
+ 	struct Background {
+ 		Geometry geometry;
+ 		Texture texture;
+@@ -34,6 +34,7 @@ private:
+ 
+ 	bool background_dirty = false;
+ 	bool border_dirty = false;
++	Vector2i background_viewport;
+ 
+ 	StableMap<BackgroundType, Background> backgrounds;
+ };
+diff --git a/Source/Core/ElementEffects.cpp b/Source/Core/ElementEffects.cpp
+index bac382b..5dd1663 100644
+--- a/Source/Core/ElementEffects.cpp
++++ b/Source/Core/ElementEffects.cpp
+@@ -1,13 +1,19 @@
+ #include "ElementEffects.h"
+ #include "../../Include/RmlUi/Core/ComputedValues.h"
++#include "../../Include/RmlUi/Core/Context.h"
+ #include "../../Include/RmlUi/Core/Decorator.h"
+ #include "../../Include/RmlUi/Core/Element.h"
+ #include "../../Include/RmlUi/Core/ElementDocument.h"
+ #include "../../Include/RmlUi/Core/ElementUtilities.h"
+ #include "../../Include/RmlUi/Core/Filter.h"
+ #include "../../Include/RmlUi/Core/Profiling.h"
++#include "../../Include/RmlUi/Core/RenderManager.h"
+ #include "../../Include/RmlUi/Core/StyleSheet.h"
++#include "ElementBackgroundBorder.h"
++#include "ElementMeta.h"
+ #include "ElementStyle.h"
++#include "TransformState.h"
++#include <stdexcept>
+ 
+ namespace Rml {
+ 
+@@ -81,6 +87,7 @@ void ElementEffects::InstanceEffects()
+ 					entry.decorator_data = 0;
+ 					entry.decorator = decorator;
+ 					entry.paint_area = decorators_ptr->list[i].paint_area;
++					entry.box = decorators_ptr->list[i].box;
+ 					if (entry.paint_area == BoxArea::Auto)
+ 						entry.paint_area = (id == PropertyId::Decorator ? BoxArea::Padding : BoxArea::Border);
+ 
+@@ -136,14 +143,89 @@ void ElementEffects::ReloadEffectsData()
+ 			for (DecoratorEntry& decorator : *list)
+ 			{
+ 				const DecoratorDataHandle old_data = decorator.decorator_data;
+-
+-				decorator.decorator_data = decorator.decorator->GenerateElementData(element, decorator.paint_area);
+-				if (!decorator.decorator_data)
+-					decorator_data_failed = true;
++				const Vector<DecoratorDataHandle> old_tiles = std::move(decorator.tiles);
++				decorator.tiles.clear();
++
++                bool paints = true;
++                const auto generate = [&]() {
++                    if (!decorator.box.sized)
++                        return decorator.decorator->GenerateElementData(element, decorator.paint_area);
++                    RenderBox paint_box = element->GetRenderBox(decorator.paint_area);
++                    // Sized and placed in the origin box, painted inside the paint (clip) box.
++                    const RenderBox origin_box = decorator.box.origin == BoxArea::Auto ? paint_box : element->GetRenderBox(decorator.box.origin);
++                    const Vector2f bounds = origin_box.GetFillSize();
++                    const Vector2f paint_bounds = paint_box.GetFillSize();
++                    Vector2f size, position;
++                    const float dp_ratio = ElementUtilities::GetDensityIndependentPixelRatio(element);
++                    const auto resolve = [&](NumericValue value, Style::LengthCalc calc, float base) {
++                        if (value.unit != Unit::PERCENT || !calc.Any())
++                            return element->ResolveNumericValue(value, base);
++                        calc.offset *= dp_ratio;
++                        calc.lower_offset *= dp_ratio;
++                        calc.upper_offset *= dp_ratio;
++                        return calc.Resolve(value.number, base);
++                    };
++                    for (int axis = 0; axis < 2; ++axis) {
++                        size[axis] = resolve(decorator.box.size[axis], decorator.box.size_calc[axis], bounds[axis]);
++                        position[axis] = resolve(decorator.box.position[axis], decorator.box.position_calc[axis], bounds[axis] - size[axis]);
++                    }
++                    paints = size.x > 0 && size.y > 0 && bounds.x > 0 && bounds.y > 0;
++                    if (!paints) return DecoratorDataHandle(0);
++                    const Vector2f placed = origin_box.GetFillOffset() - paint_box.GetFillOffset() + position;
++                    // Restore even if a renderer refuses a shader or allocation.
++                    struct RestoreBox {
++                        const RenderBox*& slot;
++                        ~RestoreBox() { slot = nullptr; }
++                    } restore{element->decorator_render_box};
++                    if (decorator.box.repeat[0] || decorator.box.repeat[1]) {
++                        // Tiles start at the placed layer and repeat both ways over the paint box along a repeating
++                        // axis, one tile at the placed layer along the other; the paint box's clip mask cuts the edge
++                        // tiles (CSS background-repeat: repeat, repeat-x, repeat-y).
++                        if (list == &mask_images)
++                            throw std::runtime_error("Repeating UI mask layers are not represented.");
++                        Vector2f start;
++                        int counts[2];
++                        for (int axis = 0; axis < 2; ++axis) {
++                            start[axis] = decorator.box.repeat[axis] ? placed[axis] - Math::RoundUp(placed[axis] / size[axis]) * size[axis] : placed[axis];
++                            counts[axis] = decorator.box.repeat[axis] ? int(Math::RoundUp((paint_bounds[axis] - start[axis]) / size[axis])) : 1;
++                        }
++                        const int columns = counts[0];
++                        const int rows = counts[1];
++                        if (columns * rows > 4096)
++                            throw std::runtime_error("A repeating UI background layer exceeds 4096 tiles.");
++                        decorator.rounded_clip = true;
++                        for (int row = 0; row < rows; ++row)
++                            for (int column = 0; column < columns; ++column) {
++                                const Vector2f offset = paint_box.GetFillOffset() + start + Vector2f(float(column) * size.x, float(row) * size.y);
++                                const RenderBox tile(size, paint_box.GetBorderOffset(), {offset.y, 0, 0, offset.x}, {});
++                                element->decorator_render_box = &tile;
++                                if (const DecoratorDataHandle data = decorator.decorator->GenerateElementData(element, decorator.paint_area))
++                                    decorator.tiles.push_back(data);
++                                else
++                                    decorator_data_failed = true;
++                            }
++                        paints = false;
++                        return DecoratorDataHandle(0);
++                    }
++                    for (int axis = 0; axis < 2; ++axis)
++                        if (placed[axis] < -0.01f || placed[axis] + size[axis] > paint_bounds[axis] + 0.01f)
++                            throw std::runtime_error("Sized UI background layers must fit inside their paint box.");
++                    decorator.rounded_clip = false;
++                    for (const auto radius : paint_box.GetBorderRadius())
++                        decorator.rounded_clip = decorator.rounded_clip || radius.x > 0 || radius.y > 0;
++                    const Vector2f offset = paint_box.GetFillOffset() + placed;
++                    paint_box = RenderBox(size, paint_box.GetBorderOffset(), {offset.y, 0, 0, offset.x}, {});
++                    element->decorator_render_box = &paint_box;
++                    return decorator.decorator->GenerateElementData(element, decorator.paint_area);
++                };
++                decorator.decorator_data = generate();
++                if (paints && !decorator.decorator_data) decorator_data_failed = true;
+ 
+ 				// Release old element data after generating new data, so that the decorator can reuse any cache.
+ 				if (old_data)
+ 					decorator.decorator->ReleaseElementData(old_data);
++				for (const DecoratorDataHandle tile : old_tiles)
++					decorator.decorator->ReleaseElementData(tile);
+ 			}
+ 		}
+ 
+@@ -174,6 +256,8 @@ void ElementEffects::ReleaseEffects()
+ 		{
+ 			if (decorator.decorator_data)
+ 				decorator.decorator->ReleaseElementData(decorator.decorator_data);
++			for (const DecoratorDataHandle tile : decorator.tiles)
++				decorator.decorator->ReleaseElementData(tile);
+ 		}
+ 		list->clear();
+ 	}
+@@ -182,6 +266,19 @@ void ElementEffects::ReleaseEffects()
+ 	backdrop_filters.clear();
+ }
+ 
++static bool HasBackdropFilterDescendant(Element* element)
++{
++	for (int i = 0; i < element->GetNumChildren(true); i++)
++	{
++		Element* child = element->GetChild(i);
++		if (child->GetDisplay() == Style::Display::None)
++			continue;
++		if (child->GetComputedValues().has_backdrop_filter() || HasBackdropFilterDescendant(child))
++			return true;
++	}
++	return false;
++}
++
+ void ElementEffects::RenderEffects(RenderStage render_stage)
+ {
+ 	InstanceEffects();
+@@ -196,13 +293,41 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 			for (int i = (int)decorators.size() - 1; i >= 0; i--)
+ 			{
+ 				DecoratorEntry& decorator = decorators[i];
+-				if (decorator.decorator_data)
+-					decorator.decorator->RenderElement(element, decorator.decorator_data);
++				if (!decorator.decorator_data && decorator.tiles.empty())
++					continue;
++				const auto render = [&]() {
++					if (decorator.decorator_data)
++						decorator.decorator->RenderElement(element, decorator.decorator_data);
++					for (const DecoratorDataHandle tile : decorator.tiles)
++						decorator.decorator->RenderElement(element, tile);
++				};
++				if (!decorator.rounded_clip)
++				{
++					render();
++					continue;
++				}
++				// CSS background-clip with border-radius: the layer stays inside its rounded paint box.
++				RenderManager* render_manager = element->GetRenderManager();
++				const RenderState saved = render_manager->GetState();
++				ClipMaskGeometryList clip = saved.clip_mask_list;
++				Geometry* geometry = element->GetElementBackgroundBorder()->GetClipGeometry(element, decorator.paint_area);
++				if (geometry && *geometry)
++				{
++					const TransformState* transform_state = element->GetTransformState();
++					clip.push_back(ClipMaskGeometry{clip.empty() ? ClipMaskOperation::Set : ClipMaskOperation::Intersect, geometry,
++						element->GetAbsoluteOffset(BoxArea::Border).Round(), transform_state ? transform_state->GetTransform() : nullptr});
++					render_manager->SetClipMask(std::move(clip));
++				}
++				render();
++				render_manager->SetState(saved);
+ 			}
+ 		}
+ 	}
+ 
+-	if (filters.empty() && backdrop_filters.empty() && mask_images.empty())
++	// CSS opacity applies to the element and its contents as a group: they paint into one layer, composited at it.
++	const float group_opacity = element->GetComputedValues().group_opacity();
++	const bool opacity_layer = group_opacity < 1.f;
++	if (filters.empty() && backdrop_filters.empty() && mask_images.empty() && !opacity_layer)
+ 		return;
+ 
+ 	RenderManager* render_manager = element->GetRenderManager();
+@@ -248,9 +373,10 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 	{
+ 		const LayerHandle backdrop_source_layer = render_manager->GetTopLayer();
+ 
+-		if (!filters.empty() || !mask_images.empty())
++		if (!filters.empty() || !mask_images.empty() || opacity_layer)
+ 		{
+ 			render_manager->PushLayer();
++			layer_open = true;
+ 		}
+ 
+ 		if (!backdrop_filters.empty())
+@@ -278,10 +404,25 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 			render_manager->CompositeLayers(backdrop_temp_layer, backdrop_destination_layer, BlendMode::Blend, {});
+ 			render_manager->PopLayer();
+ 			render_manager->SetScissorRegion(initial_scissor_region);
++
++			// A backdrop root: a descendant's backdrop-filter reads only what this subtree painted before it.
++			backdrop_root_layer = filters.empty() && mask_images.empty() && !opacity_layer && HasBackdropFilterDescendant(element);
++			if (backdrop_root_layer)
++			{
++				render_manager->PushLayer();
++				layer_open = true;
++			}
+ 		}
+ 	}
+ 	else if (render_stage == RenderStage::Exit)
+ 	{
++		// The composite takes this element's clipping, its own clip-path included.
++		layer_open = false;
++		if (opacity_layer && group_opacity_value != group_opacity)
++		{
++			group_opacity_filter = render_manager->CompileFilter("opacity", Dictionary{{"value", Variant(group_opacity)}});
++			group_opacity_value = group_opacity;
++		}
+ 		if (!filters.empty() || !mask_images.empty())
+ 		{
+ 			ApplyClippingRegion(PropertyId::Filter);
+@@ -307,12 +448,81 @@ void ElementEffects::RenderEffects(RenderStage render_stage)
+ 				mask_image_filter.AddHandleTo(filter_handles);
+ 				render_manager->PopLayer();
+ 			}
++			if (opacity_layer)
++				group_opacity_filter.AddHandleTo(filter_handles);
+ 
+ 			render_manager->CompositeLayers(render_manager->GetTopLayer(), render_manager->GetNextLayer(), BlendMode::Blend, filter_handles);
+ 			render_manager->PopLayer();
+ 			render_manager->SetScissorRegion(initial_scissor_region);
+ 		}
++		else if (opacity_layer || backdrop_root_layer)
++		{
++			// Composite the group's layer (a backdrop root's over its filtered backdrop) within its ancestors' clipping,
++			// which its overflowing descendants paint to as well.
++			backdrop_root_layer = false;
++			ElementUtilities::SetClippingRegion(element);
++			FilterHandleList filter_handles;
++			if (opacity_layer)
++				group_opacity_filter.AddHandleTo(filter_handles);
++			render_manager->CompositeLayers(render_manager->GetTopLayer(), render_manager->GetNextLayer(), BlendMode::Blend, filter_handles);
++			render_manager->PopLayer();
++			render_manager->SetScissorRegion(initial_scissor_region);
++		}
++	}
++}
++
++Geometry* ElementEffects::GetClipPath(Element* element, bool& empty)
++{
++	empty = false;
++	// Not inherited and initially none: only an authored or animating value clips.
++	if (!element->GetLocalProperty(PropertyId::ClipPath))
++		return nullptr;
++	const Property* property = element->GetProperty(PropertyId::ClipPath);
++	if (!property || property->unit != Unit::STRING)
++		return nullptr;
++	const String source = property->Get<String>();
++	auto& clip_path = element->meta->effects.clip_path;
++	if (!clip_path)
++		clip_path = MakeUnique<ClipPath>();
++	const Vector2f size = element->GetBox().GetSize(BoxArea::Border);
++	const float dp_ratio = ElementUtilities::GetDensityIndependentPixelRatio(element);
++	if (clip_path->source != source || clip_path->size != size || clip_path->dp_ratio != dp_ratio)
++	{
++		if (clip_path->source != source || clip_path->dp_ratio == 0.f)
++			clip_path->shape = ParseClipPath(source);
++		clip_path->source = source;
++		clip_path->size = size;
++		clip_path->dp_ratio = dp_ratio;
++		Mesh mesh = ClipPathMesh(clip_path->shape, size, dp_ratio);
++		clip_path->empty = !mesh;
++		RenderManager* render_manager = element->GetRenderManager();
++		clip_path->geometry = render_manager && mesh ? render_manager->MakeGeometry(std::move(mesh)) : Geometry();
+ 	}
++	if (clip_path->shape.kind == ClipPathShape::Kind::None)
++		return nullptr;
++	empty = clip_path->empty;
++	return &clip_path->geometry;
++}
++
++bool ElementEffects::ClipPathHits(Element* element, Vector2f point)
++{
++	for (Element* clipping = element; clipping; clipping = clipping->GetParentNode())
++	{
++		bool empty = false;
++		if (!GetClipPath(clipping, empty))
++			continue;
++		Vector2f local = point;
++		const ClipPath& clip_path = *clipping->meta->effects.clip_path;
++		if (empty || !clipping->Project(local) ||
++			!ClipPathContains(clip_path.shape, clip_path.size, clip_path.dp_ratio, local - clipping->GetAbsoluteOffset(BoxArea::Border)))
++			return false;
++	}
++	return true;
++}
++
++bool ElementEffects::PaintsIntoOpenLayer(Element* element)
++{
++	return element->meta->effects.layer_open;
+ }
+ 
+ void ElementEffects::DirtyEffects()
+diff --git a/Source/Core/ElementEffects.h b/Source/Core/ElementEffects.h
+index d46a377..c721529 100644
+--- a/Source/Core/ElementEffects.h
++++ b/Source/Core/ElementEffects.h
+@@ -1,7 +1,10 @@
+ #pragma once
+ 
+ #include "../../Include/RmlUi/Core/CompiledFilterShader.h"
++#include "../../Include/RmlUi/Core/Geometry.h"
+ #include "../../Include/RmlUi/Core/Types.h"
++#include "../../Include/RmlUi/Core/StyleSheetTypes.h"
++#include "ClipPath.h"
+ 
+ namespace Rml {
+ 
+@@ -29,7 +32,23 @@ public:
+ 	// Mark the element data of effects as dirty.
+ 	void DirtyEffectsData();
+ 
++	// The element's clip-path region in border-box pixels, rebuilt when its value, border-box size or density
++	// changes: nullptr for none, `empty` when the shape encloses no area.
++	static Geometry* GetClipPath(Element* element, bool& empty);
++	// Whether a window point lies inside the clip-path of the element and of each of its ancestors.
++	static bool ClipPathHits(Element* element, Vector2f point);
++	// Whether the element paints into its filter, mask or backdrop-root layer, not yet composited.
++	static bool PaintsIntoOpenLayer(Element* element);
++
+ private:
++	struct ClipPath {
++		String source;
++		Vector2f size;
++		float dp_ratio = 0.f;
++		ClipPathShape shape;
++		Geometry geometry;
++		bool empty = false;
++	};
+ 	// Releases existing element data of effects, and regenerates it.
+ 	void ReloadEffectsData();
+ 	// Releases all existing effects and their element data.
+@@ -39,6 +58,11 @@ private:
+ 		SharedPtr<const Decorator> decorator;
+ 		DecoratorDataHandle decorator_data;
+ 		BoxArea paint_area;
++		DecoratorBox box;
++		// A sized layer in a rounded paint box renders under that box's clip mask.
++		bool rounded_clip = false;
++		// A repeating layer's tiles, rendered under its paint box's clip mask.
++		Vector<DecoratorDataHandle> tiles;
+ 	};
+ 	using DecoratorEntryList = Vector<DecoratorEntry>;
+ 
+@@ -60,6 +84,14 @@ private:
+ 	bool effects_dirty = false;
+ 	// If set, element data of all decorators need to be regenerated.
+ 	bool effects_data_dirty = false;
++	// Set while this backdrop root paints its descendants into a layer of its own.
++	bool backdrop_root_layer = false;
++	// Set between pushing a filter, mask, opacity or backdrop-root layer and compositing it.
++	bool layer_open = false;
++	// The opacity filter compositing this element's group, compiled for its value.
++	CompiledFilter group_opacity_filter;
++	float group_opacity_value = 1.f;
++	UniquePtr<ClipPath> clip_path;
+ };
+ 
+ } // namespace Rml
+diff --git a/Source/Core/GeometryBackgroundBorder.cpp b/Source/Core/GeometryBackgroundBorder.cpp
+index 6106b49..e25b16e 100644
+--- a/Source/Core/GeometryBackgroundBorder.cpp
++++ b/Source/Core/GeometryBackgroundBorder.cpp
+@@ -2,6 +2,7 @@
+ #include "../../Include/RmlUi/Core/Box.h"
+ #include "../../Include/RmlUi/Core/Math.h"
+ #include <algorithm>
++#include <cmath>
+ #include <float.h>
+ 
+ namespace Rml {
+@@ -34,8 +35,7 @@ BorderMetrics GeometryBackgroundBorder::ComputeBorderMetrics(Vector2f outer_posi
+ 
+ 	// -- For curved borders, find the positions to draw ellipses around, and the scaled outer and inner radii --
+ 
+-	const float sum_radius = (outer_radii_def[TOP_LEFT] + outer_radii_def[TOP_RIGHT] + outer_radii_def[BOTTOM_RIGHT] + outer_radii_def[BOTTOM_LEFT]);
+-	const bool has_radius = (sum_radius > 1.f);
++	const bool has_radius = std::any_of(outer_radii_def.begin(), outer_radii_def.end(), [](Vector2f radius) { return radius.x > 0 && radius.y > 0; });
+ 
+ 	if (has_radius)
+ 	{
+@@ -43,15 +43,15 @@ BorderMetrics GeometryBackgroundBorder::ComputeBorderMetrics(Vector2f outer_posi
+ 		outer_radii = outer_radii_def;
+ 
+ 		// Scale the radii such that we have no overlapping curves.
+-		float scale_factor = FLT_MAX;
+-		scale_factor = Math::Min(scale_factor, inner_size.x / (outer_radii[TOP_LEFT] + outer_radii[TOP_RIGHT]));       // Top
+-		scale_factor = Math::Min(scale_factor, inner_size.y / (outer_radii[TOP_RIGHT] + outer_radii[BOTTOM_RIGHT]));   // Right
+-		scale_factor = Math::Min(scale_factor, inner_size.x / (outer_radii[BOTTOM_RIGHT] + outer_radii[BOTTOM_LEFT])); // Bottom
+-		scale_factor = Math::Min(scale_factor, inner_size.y / (outer_radii[BOTTOM_LEFT] + outer_radii[TOP_LEFT]));     // Left
++		float scale_factor = 1.f;
++		scale_factor = Math::Min(scale_factor, outer_size.x / (outer_radii[TOP_LEFT].x + outer_radii[TOP_RIGHT].x));       // Top
++		scale_factor = Math::Min(scale_factor, outer_size.y / (outer_radii[TOP_RIGHT].y + outer_radii[BOTTOM_RIGHT].y));   // Right
++		scale_factor = Math::Min(scale_factor, outer_size.x / (outer_radii[BOTTOM_RIGHT].x + outer_radii[BOTTOM_LEFT].x)); // Bottom
++		scale_factor = Math::Min(scale_factor, outer_size.y / (outer_radii[BOTTOM_LEFT].y + outer_radii[TOP_LEFT].y));     // Left
+ 		scale_factor = Math::Min(1.0f, scale_factor);
+ 
+-		for (float& radius : outer_radii)
+-			radius = Math::Round(radius * scale_factor);
++		for (Vector2f& radius : outer_radii)
++			radius *= scale_factor;
+ 
+ 		// Place the circle/ellipse centers
+ 		metrics.positions_circle_center = {
+@@ -125,10 +125,10 @@ void GeometryBackgroundBorder::DrawBorder(const BorderMetrics& metrics, EdgeSize
+ 	}
+ }
+ 
+-void GeometryBackgroundBorder::DrawBackgroundCorner(Corner corner, Vector2f pos_inner, Vector2f pos_circle_center, float R, Vector2f r,
++void GeometryBackgroundBorder::DrawBackgroundCorner(Corner corner, Vector2f pos_inner, Vector2f pos_circle_center, Vector2f R, Vector2f r,
+ 	ColourbPremultiplied color)
+ {
+-	if (R == 0 || r.x <= 0 || r.y <= 0)
++	if (R.x <= 0 || R.y <= 0 || r.x <= 0 || r.y <= 0)
+ 	{
+ 		DrawPoint(pos_inner, color);
+ 	}
+@@ -136,7 +136,7 @@ void GeometryBackgroundBorder::DrawBackgroundCorner(Corner corner, Vector2f pos_
+ 	{
+ 		const float a0 = float((int)corner + 2) * 0.5f * Math::RMLUI_PI;
+ 		const float a1 = float((int)corner + 3) * 0.5f * Math::RMLUI_PI;
+-		const int num_points = GetNumPoints(R);
++		const int num_points = GetNumPoints(Math::Max(R.x, R.y));
+ 		DrawArc(pos_circle_center, r, a0, a1, color, color, num_points);
+ 	}
+ }
+@@ -190,23 +190,23 @@ void GeometryBackgroundBorder::FillBackground(int index_start)
+ 	}
+ }
+ 
+-void GeometryBackgroundBorder::DrawBorderCorner(Corner corner, Vector2f pos_outer, Vector2f pos_inner, Vector2f pos_circle_center, float R,
++void GeometryBackgroundBorder::DrawBorderCorner(Corner corner, Vector2f pos_outer, Vector2f pos_inner, Vector2f pos_circle_center, Vector2f R,
+ 	Vector2f r, ColourbPremultiplied color0, ColourbPremultiplied color1)
+ {
+ 	const float a0 = float((int)corner + 2) * 0.5f * Math::RMLUI_PI;
+ 	const float a1 = float((int)corner + 3) * 0.5f * Math::RMLUI_PI;
+ 
+-	if (R == 0)
++	if (R.x <= 0 || R.y <= 0)
+ 	{
+ 		DrawPointPoint(pos_outer, pos_inner, color0, color1);
+ 	}
+ 	else if (r.x > 0 && r.y > 0)
+ 	{
+-		DrawArcArc(pos_circle_center, R, r, a0, a1, color0, color1, GetNumPoints(R));
++		DrawArcArc(pos_circle_center, R, r, a0, a1, color0, color1, GetNumPoints(Math::Max(R.x, R.y)));
+ 	}
+ 	else
+ 	{
+-		DrawArcPoint(pos_circle_center, pos_inner, R, a0, a1, color0, color1, GetNumPoints(R));
++		DrawArcPoint(pos_circle_center, pos_inner, R, a0, a1, color0, color1, GetNumPoints(Math::Max(R.x, R.y)));
+ 	}
+ }
+ 
+@@ -226,10 +226,10 @@ void GeometryBackgroundBorder::DrawPointPoint(Vector2f pos_outer, Vector2f pos_i
+ 	}
+ }
+ 
+-void GeometryBackgroundBorder::DrawArcArc(Vector2f pos_center, float R, Vector2f r, float a0, float a1, ColourbPremultiplied color0,
++void GeometryBackgroundBorder::DrawArcArc(Vector2f pos_center, Vector2f R, Vector2f r, float a0, float a1, ColourbPremultiplied color0,
+ 	ColourbPremultiplied color1, int num_points)
+ {
+-	RMLUI_ASSERT(num_points >= 2 && R > 0 && r.x > 0 && r.y > 0);
++	RMLUI_ASSERT(num_points >= 2 && R.x > 0 && R.y > 0 && r.x > 0 && r.y > 0);
+ 
+ 	const int num_triangles = 2 * (num_points - 1);
+ 
+@@ -265,10 +265,10 @@ void GeometryBackgroundBorder::DrawArcArc(Vector2f pos_center, float R, Vector2f
+ 	}
+ }
+ 
+-void GeometryBackgroundBorder::DrawArcPoint(Vector2f pos_center, Vector2f pos_inner, float R, float a0, float a1, ColourbPremultiplied color0,
++void GeometryBackgroundBorder::DrawArcPoint(Vector2f pos_center, Vector2f pos_inner, Vector2f R, float a0, float a1, ColourbPremultiplied color0,
+ 	ColourbPremultiplied color1, int num_points)
+ {
+-	RMLUI_ASSERT(R > 0 && num_points >= 2);
++	RMLUI_ASSERT(R.x > 0 && R.y > 0 && num_points >= 2);
+ 
+ 	const int offset_vertices = (int)vertices.size();
+ 	vertices.reserve(offset_vertices + num_points + 2);
+@@ -322,6 +322,247 @@ void GeometryBackgroundBorder::FillEdge(int index_next_corner)
+ 	indices[offset_indices + 5] = index_next_corner + 1;
+ }
+ 
++namespace {
++
++	// A dashed stroke's on and off lengths along its path, as Chromium's StyledStrokeData computes them; solid draws the whole path.
++	struct DashPattern {
++		bool solid = true;
++		float dash = 0, gap = 0;
++	};
++
++	// The gap that spaces whole dashes along the path closest to the preferred gap (StyledStrokeData::SelectBestDashGap).
++	float SelectBestDashGap(float stroke_length, float dash_length, float gap_length, bool closed_path)
++	{
++		const float available_length = closed_path ? stroke_length : stroke_length + gap_length;
++		const float min_num_dashes = std::floor(available_length / (dash_length + gap_length));
++		const float max_num_dashes = min_num_dashes + 1;
++		const float min_num_gaps = closed_path ? min_num_dashes : min_num_dashes - 1;
++		const float max_num_gaps = closed_path ? max_num_dashes : max_num_dashes - 1;
++		const float min_gap = (stroke_length - min_num_dashes * dash_length) / min_num_gaps;
++		const float max_gap = (stroke_length - max_num_dashes * dash_length) / max_num_gaps;
++		return (max_gap <= 0) || (std::fabs(min_gap - gap_length) < std::fabs(max_gap - gap_length)) ? min_gap : max_gap;
++	}
++
++	// A dash is two widths long from three pixels on (else three), a gap one (else two). A path too short for two dashes is solid; one
++	// too short for two dashes and a gap (two gaps when closed) scales both.
++	DashPattern DashedStroke(float width, int path_length, bool closed_path)
++	{
++		const float dash_length = width * (width >= 3 ? 2.f : 3.f);
++		const float gap_length = width * (width >= 3 ? 1.f : 2.f);
++		const float length = float(path_length);
++		if (length <= dash_length * 2)
++			return {};
++		const float two_dashes_with_gap_length = 2 * dash_length + gap_length + (closed_path ? gap_length : 0.f);
++		if (length <= two_dashes_with_gap_length)
++		{
++			const float multiplier = length / two_dashes_with_gap_length;
++			return {false, dash_length * multiplier, gap_length * multiplier};
++		}
++		return {false, dash_length, SelectBestDashGap(length, dash_length, gap_length, closed_path)};
++	}
++
++	// Calls emit(on0, on1) for each part of [begin, end) the pattern draws; its first dash starts at zero.
++	template <typename Emit>
++	void ForEachDash(const DashPattern& pattern, float begin, float end, Emit&& emit)
++	{
++		if (pattern.solid)
++		{
++			if (end > begin)
++				emit(begin, end);
++			return;
++		}
++		const float period = pattern.dash + pattern.gap;
++		for (int k = int(std::floor(begin / period)); float(k) * period < end; k++)
++		{
++			const float on0 = Math::Max(float(k) * period, begin);
++			const float on1 = Math::Min(float(k) * period + pattern.dash, end);
++			if (on1 > on0)
++				emit(on0, on1);
++		}
++	}
++
++	float Cross(Vector2f a, Vector2f b)
++	{
++		return a.x * b.y - a.y * b.x;
++	}
++
++	// The part of a convex polygon inside a convex region.
++	Vector<Vector2f> ClipConvex(Vector<Vector2f> polygon, const Vector<Vector2f>& region)
++	{
++		Vector2f centroid;
++		for (Vector2f point : region)
++			centroid += point / float(region.size());
++		for (size_t i = 0; i < region.size() && !polygon.empty(); i++)
++		{
++			const Vector2f a = region[i];
++			const Vector2f b = region[(i + 1) % region.size()];
++			const float inside_sign = Cross(b - a, centroid - a) < 0 ? -1.f : 1.f;
++			const auto distance = [&](Vector2f p) { return inside_sign * Cross(b - a, p - a); };
++			Vector<Vector2f> clipped;
++			for (size_t j = 0; j < polygon.size(); j++)
++			{
++				const Vector2f p = polygon[j];
++				const Vector2f q = polygon[(j + 1) % polygon.size()];
++				const float dp = distance(p), dq = distance(q);
++				if (dp >= 0)
++					clipped.push_back(p);
++				if ((dp >= 0) != (dq >= 0))
++					clipped.push_back(p + (q - p) * (dp / (dp - dq)));
++			}
++			polygon = std::move(clipped);
++		}
++		return polygon;
++	}
++
++} // namespace
++
++void GeometryBackgroundBorder::DrawStyledBorder(const BorderMetrics& metrics, EdgeSizes edge_sizes, const ColourbPremultiplied border_colors[4],
++	const Style::BorderStyle border_styles[4])
++{
++	const auto drawn = [&](int side) { return edge_sizes[side] > 0 && border_colors[side].alpha > 0; };
++	const auto pattern = [&](int side, int path_length, bool closed_path) {
++		return border_styles[side] == Style::BorderStyle::Dashed ? DashedStroke(edge_sizes[side], path_length, closed_path) : DashPattern{};
++	};
++	const bool rounded = std::any_of(metrics.outer_radii.begin(), metrics.outer_radii.end(), [](Vector2f R) { return R.x > 0 && R.y > 0; });
++
++	if (!rounded)
++	{
++		// Each side runs from its first corner to its second, left to right or top to bottom, over the whole outer edge; its region is
++		// the trapezoid the miters to the inner corners cut.
++		const Corner runs[4][2] = {{TOP_LEFT, TOP_RIGHT}, {TOP_RIGHT, BOTTOM_RIGHT}, {BOTTOM_LEFT, BOTTOM_RIGHT}, {TOP_LEFT, BOTTOM_LEFT}};
++		const Vector2f inward[4] = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}};
++		for (int side = 0; side < 4; side++)
++		{
++			if (!drawn(side))
++				continue;
++			const Vector2f outer0 = metrics.positions_outer[runs[side][0]];
++			const Vector2f outer1 = metrics.positions_outer[runs[side][1]];
++			const Vector<Vector2f> region = {outer0, outer1, metrics.positions_inner[runs[side][1]], metrics.positions_inner[runs[side][0]]};
++			const float length = (outer1 - outer0).Magnitude();
++			if (length <= 0)
++				continue;
++			const Vector2f along = (outer1 - outer0) / length;
++			const Vector2f across = inward[side] * edge_sizes[side];
++			ForEachDash(pattern(side, Math::RoundToInteger(length), false), 0.f, length, [&](float on0, float on1) {
++				const Vector2f start = outer0 + along * on0;
++				const Vector2f end = outer0 + along * on1;
++				FillPolygon(ClipConvex({start, end, end + across, start + across}, region), border_colors[side]);
++			});
++		}
++		return;
++	}
++
++	// The border's spokes, each an (outer, inner) pair whose midpoints trace the centerline, clockwise from the top edge's start.
++	struct Spoke {
++		Vector2f outer, inner;
++		// The side of the segment that ends at this spoke.
++		int side = TOP;
++	};
++	Vector<Spoke> spokes;
++	const auto corner_spokes = [&](int corner) {
++		const int side0 = (corner + 3) % 4;
++		const int side1 = corner;
++		const Vector2f pos_outer = metrics.positions_outer[corner];
++		const Vector2f pos_inner = metrics.positions_inner[corner];
++		const Vector2f R = metrics.outer_radii[corner];
++		const Vector2f r = metrics.inner_radii[corner];
++		Vector<Spoke> result;
++		if (R.x <= 0 || R.y <= 0)
++		{
++			result.push_back({pos_outer, pos_inner, side0});
++			return result;
++		}
++		const Vector2f center = metrics.positions_circle_center[corner];
++		const float a0 = float(corner + 2) * 0.5f * Math::RMLUI_PI;
++		const float a1 = float(corner + 3) * 0.5f * Math::RMLUI_PI;
++		const int num_points = Math::Clamp(3 + Math::RoundToInteger(Math::Max(R.x, R.y)), 4, 128);
++		// The miter from the outer to the inner corner divides the corner between its two sides.
++		const auto miter = [&](const Spoke& spoke) { return Cross(pos_inner - pos_outer, (spoke.outer + spoke.inner) * 0.5f - pos_outer); };
++		float first_miter = 0;
++		bool past_miter = false;
++		for (int i = 0; i < num_points; i++)
++		{
++			const float a = Math::Lerp(float(i) / float(num_points - 1), a0, a1);
++			const Vector2f unit(Math::Cos(a), Math::Sin(a));
++			Spoke spoke{center + unit * R, r.x > 0 && r.y > 0 ? center + unit * r : pos_inner, past_miter ? side1 : side0};
++			const float m = miter(spoke);
++			if (i == 0)
++				first_miter = m;
++			else if (!past_miter && (m < 0) != (first_miter < 0))
++			{
++				// Split the segment where the spoke midpoints cross the miter.
++				const Spoke& previous = result.back();
++				const float previous_m = miter(previous);
++				const float t = previous_m / (previous_m - m);
++				result.push_back({Math::Lerp(t, previous.outer, spoke.outer), Math::Lerp(t, previous.inner, spoke.inner), side0});
++				past_miter = true;
++				spoke.side = side1;
++			}
++			result.push_back(spoke);
++		}
++		return result;
++	};
++	const Vector<Spoke> top_left = corner_spokes(TOP_LEFT);
++	spokes.push_back(top_left.back());
++	for (int corner : {TOP_RIGHT, BOTTOM_RIGHT, BOTTOM_LEFT})
++	{
++		const Vector<Spoke> next = corner_spokes(corner);
++		spokes.insert(spokes.end(), next.begin(), next.end());
++	}
++	spokes.insert(spokes.end(), top_left.begin(), top_left.end());
++
++	Vector<float> distances(spokes.size(), 0.f);
++	for (size_t i = 1; i < spokes.size(); i++)
++		distances[i] = distances[i - 1] +
++			((spokes[i].outer + spokes[i].inner) * 0.5f - (spokes[i - 1].outer + spokes[i - 1].inner) * 0.5f).Magnitude();
++	// Chromium dashes the centerline by its whole-pixel length.
++	const int path_length = int(distances.back());
++	DashPattern patterns[4];
++	for (int side = 0; side < 4; side++)
++		patterns[side] = pattern(side, path_length, true);
++
++	for (size_t i = 1; i < spokes.size(); i++)
++	{
++		const int side = spokes[i].side;
++		const float s0 = distances[i - 1], s1 = distances[i];
++		if (!drawn(side) || s1 <= s0)
++			continue;
++		const Spoke& a = spokes[i - 1];
++		const Spoke& b = spokes[i];
++		ForEachDash(patterns[side], s0, s1, [&](float on0, float on1) {
++			const float t0 = (on0 - s0) / (s1 - s0), t1 = (on1 - s0) / (s1 - s0);
++			FillSpokes(Math::Lerp(t0, a.outer, b.outer), Math::Lerp(t0, a.inner, b.inner), Math::Lerp(t1, a.outer, b.outer),
++				Math::Lerp(t1, a.inner, b.inner), border_colors[side]);
++		});
++	}
++}
++
++void GeometryBackgroundBorder::FillPolygon(const Vector<Vector2f>& polygon, ColourbPremultiplied color)
++{
++	if (polygon.size() < 3)
++		return;
++	const int offset_vertices = (int)vertices.size();
++	for (Vector2f point : polygon)
++		DrawPoint(point, color);
++	for (int i = 1; i + 1 < (int)polygon.size(); i++)
++	{
++		indices.push_back(offset_vertices);
++		indices.push_back(offset_vertices + i + 1);
++		indices.push_back(offset_vertices + i);
++	}
++}
++
++void GeometryBackgroundBorder::FillSpokes(Vector2f outer0, Vector2f inner0, Vector2f outer1, Vector2f inner1, ColourbPremultiplied color)
++{
++	const int offset_vertices = (int)vertices.size();
++	DrawPoint(inner0, color);
++	DrawPoint(outer0, color);
++	DrawPoint(inner1, color);
++	DrawPoint(outer1, color);
++	for (int index : {0, 2, 1, 1, 2, 3})
++		indices.push_back(offset_vertices + index);
++}
++
+ int GeometryBackgroundBorder::GetNumPoints(float R) const
+ {
+ 	return Math::Clamp(3 + Math::RoundToInteger(R / 6.f), 2, 100);
+diff --git a/Source/Core/GeometryBackgroundBorder.h b/Source/Core/GeometryBackgroundBorder.h
+index a080843..d21231d 100644
+--- a/Source/Core/GeometryBackgroundBorder.h
++++ b/Source/Core/GeometryBackgroundBorder.h
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "../../Include/RmlUi/Core/StyleTypes.h"
+ #include "../../Include/RmlUi/Core/Types.h"
+ #include "../../Include/RmlUi/Core/Vertex.h"
+ 
+@@ -11,7 +12,7 @@ class Box;
+ using EdgeSizes = Array<float, 4>;
+ 
+ // Ordered by top-left, top-right, bottom-right, bottom-left.
+-using CornerSizes = Array<float, 4>;
++using CornerSizes = Array<Vector2f, 4>;
+ using CornerSizes2 = Array<Vector2f, 4>;
+ using CornerPositions = Array<Vector2f, 4>;
+ 
+@@ -21,10 +22,10 @@ struct BorderMetrics {
+ 	CornerPositions positions_outer;
+ 	// Inner corner positions (e.g. at padding edge)
+ 	CornerPositions positions_inner;
+-	// Curved borders are drawn as circles (outer border) and ellipses (inner border) around the centers.
++	// Curved borders are drawn as ellipses (outer and inner border) around the centers.
+ 	CornerPositions positions_circle_center;
+ 
+-	// Radii of the outer edges, always circles.
++	// Two-axis radii of the outer edges.
+ 	CornerSizes outer_radii;
+ 	// Radii of the inner edges, 2-dimensional as these can be elliptic.
+ 	// The inner radii is effectively the (signed) distance from the circle center to the inner edge.
+@@ -51,6 +52,13 @@ public:
+ 	/// Generate geometry for the border, defined by the intersection of the outer and inner areas of the border metrics.
+ 	void DrawBorder(const BorderMetrics& metrics, EdgeSizes edge_sizes, const ColourbPremultiplied border_colors[4]);
+ 
++	/// Generate geometry for a border with dashed sides, as Chromium paints them (box_border_painter.cc, styled_stroke_data.cc). A
++	/// square border dashes each side along its whole outer edge, a dash at both ends, mitred at the corners. A rounded one dashes the
++	/// centerline of the whole border as one closed path from the top edge's start, past the top-left radius, each side in its own region.
++	/// Each side has one flat color; a solid side fills its region.
++	void DrawStyledBorder(const BorderMetrics& metrics, EdgeSizes edge_sizes, const ColourbPremultiplied border_colors[4],
++		const Style::BorderStyle border_styles[4]);
++
+ private:
+ 	enum Edge { TOP, RIGHT, BOTTOM, LEFT };
+ 	enum Corner { TOP_LEFT, TOP_RIGHT, BOTTOM_RIGHT, BOTTOM_LEFT };
+@@ -59,7 +67,7 @@ private:
+ 	// All draw operations place vertices in clockwise order.
+ 
+ 	// Draw the corner, delegate to the specific corner shape drawing function.
+-	void DrawBackgroundCorner(Corner corner, Vector2f pos_inner, Vector2f pos_circle_center, float R, Vector2f r, ColourbPremultiplied color);
++	void DrawBackgroundCorner(Corner corner, Vector2f pos_inner, Vector2f pos_circle_center, Vector2f R, Vector2f r, ColourbPremultiplied color);
+ 
+ 	// Add a single point.
+ 	void DrawPoint(Vector2f pos, ColourbPremultiplied color);
+@@ -81,7 +89,7 @@ private:
+ 	// Where 'next' corner means along the clockwise direction. This way we can easily fill the triangles of the edges in FillEdge().
+ 
+ 	// Draw the corner, delegate to the specific corner shape drawing function.
+-	void DrawBorderCorner(Corner corner, Vector2f pos_outer, Vector2f pos_inner, Vector2f pos_circle_center, float R, Vector2f r,
++	void DrawBorderCorner(Corner corner, Vector2f pos_outer, Vector2f pos_inner, Vector2f pos_circle_center, Vector2f R, Vector2f r,
+ 		ColourbPremultiplied color0, ColourbPremultiplied color1);
+ 
+ 	// Draw a sharp border corner, ie. no border-radius. Does not produce any triangles.
+@@ -89,16 +97,21 @@ private:
+ 
+ 	// Draw an arc along the outer edge (radius R), and an arc along the inner edge (two-axis radius r),
+ 	// spaced evenly between angles a0,a1 (inclusive). Connect them by triangles. Colors are interpolated.
+-	void DrawArcArc(Vector2f pos_center, float R, Vector2f r, float a0, float a1, ColourbPremultiplied color0, ColourbPremultiplied color1,
++	void DrawArcArc(Vector2f pos_center, Vector2f R, Vector2f r, float a0, float a1, ColourbPremultiplied color0, ColourbPremultiplied color1,
+ 		int num_points);
+ 
+ 	// Draw an arc along the outer edge, and connect them by triangles to a point on the inner edge.
+-	void DrawArcPoint(Vector2f pos_center, Vector2f pos_inner, float R, float a0, float a1, ColourbPremultiplied color0, ColourbPremultiplied color1,
++	void DrawArcPoint(Vector2f pos_center, Vector2f pos_inner, Vector2f R, float a0, float a1, ColourbPremultiplied color0, ColourbPremultiplied color1,
+ 		int num_points);
+ 
+ 	// Add triangles between the previous corner to another one specified by the index (possibly yet-to-be-drawn).
+ 	void FillEdge(int index_next_corner);
+ 
++	// Add a convex polygon as a triangle fan.
++	void FillPolygon(const Vector<Vector2f>& polygon, ColourbPremultiplied color);
++	// Add the quad between two (outer, inner) border spokes.
++	void FillSpokes(Vector2f outer0, Vector2f inner0, Vector2f outer1, Vector2f inner1, ColourbPremultiplied color);
++
+ 	// -- Tools --
+ 	int GetNumPoints(float R) const;
+ 
+diff --git a/Source/Core/GeometryBoxShadow.cpp b/Source/Core/GeometryBoxShadow.cpp
+index 872e64f..b6a8fe9 100644
+--- a/Source/Core/GeometryBoxShadow.cpp
++++ b/Source/Core/GeometryBoxShadow.cpp
+@@ -1,6 +1,7 @@
+ #include "GeometryBoxShadow.h"
+ #include "../../Include/RmlUi/Core/Box.h"
+ #include "../../Include/RmlUi/Core/CompiledFilterShader.h"
++#include "../../Include/RmlUi/Core/ComputedValues.h"
+ #include "../../Include/RmlUi/Core/DecorationTypes.h"
+ #include "../../Include/RmlUi/Core/Element.h"
+ #include "../../Include/RmlUi/Core/Geometry.h"
+@@ -9,29 +10,41 @@
+ #include "../../Include/RmlUi/Core/Profiling.h"
+ #include "../../Include/RmlUi/Core/RenderManager.h"
+ #include "ElementStyle.h"
++#include <algorithm>
+ 
+ namespace Rml {
+ 
+-BoxShadowGeometryInfo GeometryBoxShadow::Resolve(Element* element, const CornerSizes& border_radius, ColourbPremultiplied background_color,
++BoxShadowGeometryInfo GeometryBoxShadow::Resolve(Element* element, ColourbPremultiplied background_color,
+ 	const Array<ColourbPremultiplied, 4>& border_colors, float opacity)
+ {
+ 	RMLUI_ZoneScoped;
+ 
++	const ComputedValues& computed = element->GetComputedValues();
++	const Array<Style::BorderStyle, 4> border_styles = {computed.border_top_style(), computed.border_right_style(), computed.border_bottom_style(),
++		computed.border_left_style()};
++	const bool dashed_border =
++		std::any_of(border_styles.begin(), border_styles.end(), [](Style::BorderStyle style) { return style == Style::BorderStyle::Dashed; });
++
+ 	// Find the box-shadow texture dimension and offset required to cover all box-shadows and element boxes combined.
+ 	Vector2f element_offset_in_texture;
+ 	Vector2i texture_dimensions;
++	Vector2f stretch_offset, stretch_size;
+ 
+ 	const Property* p_box_shadow = element->GetStyle()->GetLocalPropertyWithResolvedVariables(PropertyId::BoxShadow);
+ 	RMLUI_ASSERT(p_box_shadow->value.GetType() == Variant::BOXSHADOWLIST);
+ 	BoxShadowList shadow_list = p_box_shadow->value.Get<BoxShadowList>();
+ 
+-	// Resolve all lengths to px units.
++	// Resolve all lengths to px units, and how far any shadow reaches past or into the box edges.
++	float shadow_margin = 0.f;
+ 	for (BoxShadow& shadow : shadow_list)
+ 	{
+ 		shadow.blur_radius = NumericValue(element->ResolveLength(shadow.blur_radius), Unit::PX);
+ 		shadow.spread_distance = NumericValue(element->ResolveLength(shadow.spread_distance), Unit::PX);
+ 		shadow.offset_x = NumericValue(element->ResolveLength(shadow.offset_x), Unit::PX);
+ 		shadow.offset_y = NumericValue(element->ResolveLength(shadow.offset_y), Unit::PX);
++		shadow_margin = Math::Max(shadow_margin,
++			1.5f * shadow.blur_radius.number + Math::Absolute(shadow.spread_distance.number) +
++				Math::Max(Math::Absolute(shadow.offset_x.number), Math::Absolute(shadow.offset_y.number)));
+ 	}
+ 
+ 	{
+@@ -63,7 +76,34 @@ BoxShadowGeometryInfo GeometryBoxShadow::Resolve(Element* element, const CornerS
+ 		Math::ExpandToPixelGrid(texture_region);
+ 
+ 		element_offset_in_texture = -texture_region.TopLeft();
+-		texture_dimensions = Vector2i(texture_region.Size());
++
++		// Saved layers are clipped to the viewport. Away from its corners, borders and shadows a single box is constant
++		// along each axis, so an oversized texture renders that band shortened and its first texel is stretched back
++		// over it when drawn, as Skia draws a large blurred rectangle as a nine-patch. A dashed border is not constant.
++		const Vector2i viewport = element->GetRenderManager()->GetViewport();
++		if (element->GetNumBoxes() == 1 && !dashed_border)
++		{
++			const RenderBox box = element->GetRenderBox(BoxArea::Border, 0);
++			float margin = 0.f;
++			for (const Vector2f& corner : box.GetBorderRadius())
++				margin = Math::Max(margin, Math::Max(corner.x, corner.y));
++			for (const float width : box.GetBorderWidths())
++				margin = Math::Max(margin, width);
++			margin = Math::RoundUp(margin + shadow_margin) + 1.f;
++			for (int axis = 0; axis < 2; axis++)
++			{
++				const float overflow = Math::RoundUp(texture_region.Size()[axis] - float(viewport[axis]));
++				if (overflow > 0.f && box.GetFillSize()[axis] - 2.f * margin > overflow)
++				{
++					stretch_offset[axis] = element_offset_in_texture[axis] + box.GetBorderOffset()[axis] + margin;
++					stretch_size[axis] = overflow;
++				}
++			}
++		}
++
++		// Use the clipped dimensions for the cache key and quad so clipped pixels keep their
++		// original size instead of stretching across the requested shadow area.
++		texture_dimensions = Math::Min(Vector2i(texture_region.Size() - stretch_size), viewport);
+ 	}
+ 
+ 	// Since we can reuse textures across multiple box shadows with the same properties,
+@@ -75,19 +115,23 @@ BoxShadowGeometryInfo GeometryBoxShadow::Resolve(Element* element, const CornerS
+ 	{
+ 		padding_render_boxes.push_back(element->GetRenderBox(BoxArea::Padding, i));
+ 		border_render_boxes.push_back(element->GetRenderBox(BoxArea::Border, i));
++		for (RenderBox* box : {&padding_render_boxes.back(), &border_render_boxes.back()})
++			box->SetFillSize(box->GetFillSize() - stretch_size);
+ 	}
+ 
+ 	// Finally, create cache information
+ 	BoxShadowGeometryInfo geometry_info;
+ 	geometry_info.background_color = background_color;
+ 	geometry_info.border_colors = border_colors;
+-	geometry_info.border_radius = border_radius;
++	geometry_info.border_styles = border_styles;
+ 	geometry_info.texture_dimensions = texture_dimensions;
+ 	geometry_info.element_offset_in_texture = element_offset_in_texture;
+ 	geometry_info.padding_render_boxes = std::move(padding_render_boxes);
+ 	geometry_info.border_render_boxes = std::move(border_render_boxes);
+ 	geometry_info.shadow_list = std::move(shadow_list);
+ 	geometry_info.opacity = opacity;
++	geometry_info.stretch_offset = stretch_offset;
++	geometry_info.stretch_size = stretch_size;
+ 	return geometry_info;
+ }
+ 
+@@ -98,7 +142,12 @@ void GeometryBoxShadow::GenerateTexture(CallbackTexture& out_shadow_texture, Geo
+ 
+ 	Mesh mesh = out_background_border_geometry.Release(Geometry::ReleaseMode::ClearMesh);
+ 	for (size_t i = 0; i < info.padding_render_boxes.size(); i++)
+-		MeshUtilities::GenerateBackgroundBorder(mesh, info.padding_render_boxes[i], info.background_color, info.border_colors.data());
++	{
++		// The background paints under the border, as in ElementBackgroundBorder.
++		MeshUtilities::GenerateBackground(mesh, info.border_render_boxes[i], info.background_color);
++		MeshUtilities::GenerateBackgroundBorder(mesh, info.padding_render_boxes[i], ColourbPremultiplied(0, 0, 0, 0), info.border_colors.data(),
++			info.border_styles.data());
++	}
+ 	out_background_border_geometry = render_manager.MakeGeometry(std::move(mesh));
+ 
+ 	// Callback for generating the box-shadow texture. Using a callback ensures that the texture can be regenerated at any time, for example if the
+@@ -132,6 +181,9 @@ void GeometryBoxShadow::GenerateTexture(CallbackTexture& out_shadow_texture, Geo
+ 			if (has_outer_shadow)
+ 				MeshUtilities::GenerateBackground(mesh_padding_border, info.border_render_boxes[i], white);
+ 		}
++		Geometry geometry_padding_border;
++		if (has_outer_shadow)
++			geometry_padding_border = render_manager.MakeGeometry(std::move(mesh_padding_border));
+ 
+ 		const RenderState initial_render_state = render_manager.GetState();
+ 		render_manager.ResetState();
+@@ -165,19 +217,6 @@ void GeometryBoxShadow::GenerateTexture(CallbackTexture& out_shadow_texture, Geo
+ 			const float spread_distance = shadow.spread_distance.number;
+ 			const float blur_radius = shadow.blur_radius.number;
+ 
+-			CornerSizes spread_radii = info.border_radius;
+-			for (int i = 0; i < 4; i++)
+-			{
+-				float& radius = spread_radii[i];
+-				float spread_factor = (inset ? -1.f : 1.f);
+-				if (radius < spread_distance)
+-				{
+-					const float ratio_minus_one = (radius / spread_distance) - 1.f;
+-					spread_factor *= 1.f + ratio_minus_one * ratio_minus_one * ratio_minus_one;
+-				}
+-				radius = Math::Max(radius + spread_factor * spread_distance, 0.f);
+-			}
+-
+ 			Mesh mesh_shadow;
+ 
+ 			// Generate the shadow geometry. For outer box-shadows it is rendered normally, while for inset box-shadows it is used as a clipping mask.
+@@ -186,6 +225,21 @@ void GeometryBoxShadow::GenerateTexture(CallbackTexture& out_shadow_texture, Geo
+ 				const float signed_spread_distance = (inset ? -spread_distance : spread_distance);
+ 				RenderBox render_box = (inset ? info.padding_render_boxes : info.border_render_boxes)[i];
+ 				render_box.SetFillSize(Math::Max(render_box.GetFillSize() + Vector2f(2.f * signed_spread_distance), Vector2f{0.001f}));
++				CornerSizes spread_radii = render_box.GetBorderRadius();
++				for (Vector2f& corner : spread_radii)
++				{
++					for (float* axis : {&corner.x, &corner.y})
++					{
++						float& radius = *axis;
++						float spread_factor = (inset ? -1.f : 1.f);
++						if (radius < spread_distance)
++						{
++							const float ratio_minus_one = (radius / spread_distance) - 1.f;
++							spread_factor *= 1.f + ratio_minus_one * ratio_minus_one * ratio_minus_one;
++						}
++						radius = Math::Max(radius + spread_factor * spread_distance, 0.f);
++					}
++				}
+ 				render_box.SetBorderRadius(spread_radii);
+ 				render_box.SetBorderOffset(render_box.GetBorderOffset() - Vector2f(signed_spread_distance));
+ 				MeshUtilities::GenerateBackground(mesh_shadow, render_box, shadow.color);
+@@ -216,14 +270,19 @@ void GeometryBoxShadow::GenerateTexture(CallbackTexture& out_shadow_texture, Geo
+ 			}
+ 			else
+ 			{
+-				Mesh mesh = mesh_padding_border;
+-				Geometry geometry_padding_border = render_manager.MakeGeometry(std::move(mesh));
+-				render_manager.SetClipMask(ClipMaskOperation::SetInverse, &geometry_padding_border, info.element_offset_in_texture);
++				// An outer shadow is blurred whole and only then kept off the border box, as CSS paints it:
++				// clipping before the blur would let the hole bleed into the shadow along the edges.
++				if (blur)
++					render_manager.DisableClipMask();
++				else
++					render_manager.SetClipMask(ClipMaskOperation::SetInverse, &geometry_padding_border, info.element_offset_in_texture);
+ 				geometry_shadow.Render(shadow_offset + info.element_offset_in_texture);
+ 			}
+ 
+ 			if (blur)
+ 			{
++				if (!inset)
++					render_manager.SetClipMask(ClipMaskOperation::SetInverse, &geometry_padding_border, info.element_offset_in_texture);
+ 				FilterHandleList filters;
+ 				blur.AddHandleTo(filters);
+ 				render_manager.CompositeLayers(render_manager.GetTopLayer(), render_manager.GetNextLayer(), BlendMode::Blend, filters);
+diff --git a/Source/Core/GeometryBoxShadow.h b/Source/Core/GeometryBoxShadow.h
+index e9c1744..b3675d6 100644
+--- a/Source/Core/GeometryBoxShadow.h
++++ b/Source/Core/GeometryBoxShadow.h
+@@ -2,6 +2,7 @@
+ 
+ #include "../../Include/RmlUi/Core/DecorationTypes.h"
+ #include "../../Include/RmlUi/Core/RenderBox.h"
++#include "../../Include/RmlUi/Core/StyleTypes.h"
+ #include "../../Include/RmlUi/Core/Types.h"
+ 
+ namespace Rml {
+@@ -9,20 +10,23 @@ using RenderBoxList = Vector<RenderBox>;
+ struct BoxShadowGeometryInfo {
+ 	ColourbPremultiplied background_color;
+ 	Array<ColourbPremultiplied, 4> border_colors;
+-	CornerSizes border_radius;
++	Array<Style::BorderStyle, 4> border_styles;
+ 	Vector2i texture_dimensions;
+ 	Vector2f element_offset_in_texture;
+ 	RenderBoxList padding_render_boxes;
+ 	RenderBoxList border_render_boxes;
+ 	BoxShadowList shadow_list;
+ 	float opacity;
++	// Texture position and drawn length per axis of a band rendered one texel long and stretched when drawn.
++	Vector2f stretch_offset;
++	Vector2f stretch_size;
+ };
+ inline bool operator==(const BoxShadowGeometryInfo& a, const BoxShadowGeometryInfo& b)
+ {
+-	return a.background_color == b.background_color && a.border_colors == b.border_colors && a.border_radius == b.border_radius &&
++	return a.background_color == b.background_color && a.border_colors == b.border_colors && a.border_styles == b.border_styles &&
+ 		a.texture_dimensions == b.texture_dimensions && a.element_offset_in_texture == b.element_offset_in_texture &&
+ 		a.padding_render_boxes == b.padding_render_boxes && a.border_render_boxes == b.border_render_boxes && a.shadow_list == b.shadow_list &&
+-		a.opacity == b.opacity;
++		a.opacity == b.opacity && a.stretch_offset == b.stretch_offset && a.stretch_size == b.stretch_size;
+ }
+ inline bool operator!=(const BoxShadowGeometryInfo& a, const BoxShadowGeometryInfo& b)
+ {
+@@ -37,11 +41,10 @@ class GeometryBoxShadow {
+ public:
+ 	/// Resolve the element's properties into its box geometry info.
+ 	/// @param[in] element The element to resolve.
+-	/// @param[in] border_radius The border radius of the element.
+ 	/// @param[in] background_color The background colour of the element.
+ 	/// @param[in] border_colors The border colours of the element.
+ 	/// @param[in] opacity The computed opacity of the element.
+-	static BoxShadowGeometryInfo Resolve(Element* element, const CornerSizes& border_radius, ColourbPremultiplied background_color,
++	static BoxShadowGeometryInfo Resolve(Element* element, ColourbPremultiplied background_color,
+ 		const Array<ColourbPremultiplied, 4>& border_colors, float opacity);
+ 
+ 	/// Generate the texture and geometry for a box shadow and including the element's background and border.
+diff --git a/Source/Core/MeshUtilities.cpp b/Source/Core/MeshUtilities.cpp
+index 3c4abb2..68eed39 100644
+--- a/Source/Core/MeshUtilities.cpp
++++ b/Source/Core/MeshUtilities.cpp
+@@ -4,6 +4,8 @@
+ #include "../../Include/RmlUi/Core/FontEngineInterface.h"
+ #include "../../Include/RmlUi/Core/Types.h"
+ #include "GeometryBackgroundBorder.h"
++#include <algorithm>
++#include <cmath>
+ 
+ namespace Rml {
+ 
+@@ -55,7 +57,7 @@ void MeshUtilities::GenerateLine(Mesh& mesh, Vector2f position, Vector2f size, C
+ }
+ 
+ void MeshUtilities::GenerateBackgroundBorder(Mesh& out_mesh, const RenderBox& render_box, ColourbPremultiplied background_color,
+-	const ColourbPremultiplied border_colors[4])
++	const ColourbPremultiplied border_colors[4], const Style::BorderStyle border_styles[4])
+ {
+ 	RMLUI_ASSERT(border_colors);
+ 
+@@ -89,8 +91,54 @@ void MeshUtilities::GenerateBackgroundBorder(Mesh& out_mesh, const RenderBox& re
+ 	if (has_background)
+ 		geometry.DrawBackground(metrics, background_color);
+ 
+-	if (has_border)
+-		geometry.DrawBorder(metrics, border_widths, border_colors);
++	const bool dashed = border_styles && std::any_of(border_styles, border_styles + 4, [](Style::BorderStyle style) { return style == Style::BorderStyle::Dashed; });
++	const auto draw_ring = [&](const BorderMetrics& ring, EdgeSizes widths, const ColourbPremultiplied colors[4]) {
++		if (dashed)
++			geometry.DrawStyledBorder(ring, widths, colors, border_styles);
++		else
++			geometry.DrawBorder(ring, widths, colors);
++	};
++	// A double side three pixels or wider paints two lines and the gap between them, as Chromium paints it
++	// (BorderEdge::GetDoubleBorderStripeWidths): the outer line (w + 1) / 3 wide at the outer edge, the inner one from
++	// (2w + 1) / 3 to the inner edge, in whole pixels. A narrower double side is solid.
++	const auto is_double = [&](int side) { return border_styles && border_styles[side] == Style::BorderStyle::Double && border_widths[side] >= 3; };
++	if (has_border && (is_double(0) || is_double(1) || is_double(2) || is_double(3)))
++	{
++		enum { TOP, RIGHT, BOTTOM, LEFT };
++		// Each line is a ring of its own: the outer one inside the border edge, the inner one inside the border edge inset by its
++		// offset, whose radii are the outer ones less that offset. A side of another style is all outer line.
++		EdgeSizes outer_widths = border_widths, offsets = border_widths, inner_widths = {};
++		ColourbPremultiplied inner_colors[4] = {};
++		for (int side = 0; side < 4; side++)
++		{
++			if (!is_double(side))
++				continue;
++			const float width = border_widths[side];
++			outer_widths[side] = std::floor((width + 1.f) / 3.f);
++			offsets[side] = std::floor((2.f * width + 1.f) / 3.f);
++			inner_widths[side] = width - offsets[side];
++			inner_colors[side] = border_colors[side];
++		}
++		const auto inner_size = [](Vector2f size, EdgeSizes by) { return size - Vector2f(by[LEFT] + by[RIGHT], by[TOP] + by[BOTTOM]); };
++		const Vector2f border_position = render_box.GetBorderOffset();
++		const Vector2f border_size = fill_size + Vector2f(border_widths[LEFT] + border_widths[RIGHT], border_widths[TOP] + border_widths[BOTTOM]);
++		draw_ring(GeometryBackgroundBorder::ComputeBorderMetrics(border_position, outer_widths, inner_size(border_size, outer_widths),
++					  render_box.GetBorderRadius()),
++			outer_widths, border_colors);
++
++		const Vector2f line_position = border_position + Vector2f(offsets[LEFT], offsets[TOP]);
++		const Vector2f line_size = inner_size(border_size, offsets);
++		const Vector2f corner_offsets[4] = {{offsets[LEFT], offsets[TOP]}, {offsets[RIGHT], offsets[TOP]}, {offsets[RIGHT], offsets[BOTTOM]},
++			{offsets[LEFT], offsets[BOTTOM]}};
++		CornerSizes line_radii = metrics.outer_radii;
++		for (int corner = 0; corner < 4; corner++)
++			line_radii[corner] = Vector2f(Math::Max(line_radii[corner].x - corner_offsets[corner].x, 0.f),
++				Math::Max(line_radii[corner].y - corner_offsets[corner].y, 0.f));
++		draw_ring(GeometryBackgroundBorder::ComputeBorderMetrics(line_position, inner_widths, inner_size(line_size, inner_widths), line_radii),
++			inner_widths, inner_colors);
++	}
++	else if (has_border)
++		draw_ring(metrics, border_widths, border_colors);
+ 
+ #if 0
+ 	// Debug draw vertices

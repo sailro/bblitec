@@ -654,16 +654,18 @@ struct WindowDocument {
         double milliseconds = 0;
         std::string failure;
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
-            if (handle_at(engine.ui_elements, UiElementHandle{index}).tag != "canvas")
+            const auto& record = engine.ui_elements[index];
+            if (record.retired || record.tag != "canvas")
                 continue;
+            const UiElementHandle handle{index, record.generation};
             for (std::size_t row = 0; row < settles.size(); ++row)
                 held[row] =
-                    held[row] || std::ranges::find(settles[row]->values,
-                                                   ui_get_attribute(engine, UiElementHandle{index},
-                                                                    settles[row]->attribute)) !=
-                                     settles[row]->values.end();
+                    held[row] ||
+                    std::ranges::find(settles[row]->values,
+                                      ui_get_attribute(engine, handle, settles[row]->attribute)) !=
+                        settles[row]->values.end();
             if (failure.empty())
-                failure = ui_get_attribute(engine, UiElementHandle{index}, "data-error");
+                failure = ui_get_attribute(engine, handle, "data-error");
         }
         for (const auto* settle : settles)
             milliseconds = std::max(milliseconds, settle->milliseconds);
@@ -729,10 +731,13 @@ snapshot_document(const Engine& engine, std::optional<std::uint64_t> text_since 
         auto& updates = snapshot->text_updates.emplace();
         for (std::uint32_t index = 0; index < engine.ui_elements.size(); ++index) {
             const auto& record = engine.ui_elements[index];
+            if (record.retired)
+                continue;
+            const UiElementHandle handle{index, record.generation};
             if (record.text_revision > *text_since)
-                updates.push_back({UiElementHandle{index}, record.text});
+                updates.push_back({handle, record.text});
             if (record.canvas && record.canvas->draw_revision > canvas_since)
-                snapshot->canvas_updates.push_back({UiElementHandle{index}, *record.canvas});
+                snapshot->canvas_updates.push_back({handle, *record.canvas});
         }
         return snapshot;
     }
@@ -832,7 +837,7 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
             if ((payload.dom->type == "input" || payload.dom->type == "change") &&
                 payload.dom->target.kind == DomEventTargetKind::Element) {
                 auto event = std::make_unique<WindowEvent>();
-                event->element = UiElementHandle{payload.dom->target.element};
+                event->element = ui_element_handle_at(engine, payload.dom->target.element);
                 event->type = payload.dom->type;
                 event->mouse = payload;
                 event->capture_form_state(engine);
@@ -846,8 +851,8 @@ void apply_document(Engine& engine, DocumentSnapshot snapshot,
         };
     }
     for (std::size_t index = 0; index < snapshot.listeners.size(); ++index) {
-        const UiElementHandle element{static_cast<std::uint32_t>(index)};
         auto& target = engine.ui_elements[index];
+        const UiElementHandle element{static_cast<std::uint32_t>(index), target.generation};
         if (target.external_gpu_canvas) {
             target.inner_rml =
                 "<img src=\"bbl-canvas://" + std::to_string(index) +
@@ -959,7 +964,7 @@ void answer_replay_entry(const std::string& code) {
         const auto equal = code.find('=', key);
         if (equal == std::string::npos || equal == key)
             throw std::runtime_error("Dataset replay requires a key and value.");
-        ui_set_attribute(doc.engine, UiElementHandle{*doc.primary_canvas},
+        ui_set_attribute(doc.engine, ui_element_handle_at(doc.engine, *doc.primary_canvas),
                          dataset_attribute(std::string_view(code).substr(key, equal - key)),
                          code.substr(equal + 1));
         return;
@@ -1140,10 +1145,11 @@ void bind_canvas_engine(const std::shared_ptr<CanvasElement>& canvas,
             };
         update_window_surfaces(*target, *surfaces);
     };
-    engine->request_platform_pointer_lock = [owner = std::weak_ptr<Engine>(engine),
-                                             element = UiElementHandle{entry->first}](bool locked) {
-        request_window_pointer_lock(owner, element, locked);
-    };
+    engine->request_platform_pointer_lock =
+        [owner = std::weak_ptr<Engine>(engine),
+         element = ui_element_handle_at(current_document().engine, entry->first)](bool locked) {
+            request_window_pointer_lock(owner, element, locked);
+        };
 }
 
 Engine& window_document_engine() { return current_document().engine; }

@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { javascriptModuleUrl } from "./data-url.js";
 import {
     asRecords,
     isRecord,
@@ -6,6 +7,11 @@ import {
     type JsonRecord,
 } from "./json-fields.js";
 import { pinnedBabylonLightFacts } from "./pinned-babylon-materials.js";
+import {
+    importPinnedModuleFetching,
+    installPinnedImportHook,
+    pinnedModuleUrl,
+} from "./pinned-shader-composer.js";
 
 export interface BabylonCompositionAsset {
     materials: readonly unknown[];
@@ -18,56 +24,60 @@ export async function readBabylonAsset(
     path: string,
     textureModes: readonly boolean[],
 ) {
-    const { lights, composition } = readComposition(path, textureModes);
-    return { ...(await pinnedBabylonLightFacts(lights)), composition };
-}
-
-function readComposition(path: string, textureModes: readonly boolean[]) {
     const document = jsonValue(
         JSON.parse(readFileSync(path, "utf8")),
         isRecord,
         "Expected a packaged .babylon document.",
     );
+    const lightFacts = await pinnedBabylonLightFacts(document.lights);
+    const renderableCount = await babylonRenderableCount(document);
     return {
-        lights: document.lights,
+        ...lightFacts,
         composition: {
             materials: asRecords(document.materials),
             textureModes,
-            renderableCount: babylonRenderableCount(document),
+            renderableCount,
         },
     };
 }
 
 /**
- * The `.babylon` renderable count, mirroring the generated loader's mesh
- * walk (`babylon-loader-cpp.ts`): visible meshes with positions,
- * normals and indices produce one record per valid submesh. The Standard
+ * The `.babylon` renderable count, executed through the pinned `loadBabylon`
+ * mesh walk with GPU upload as the transport boundary. The Standard
  * mesh-feature table needs one zero row per record so scene-code mesh
  * handles land at their correct indices behind them.
  */
-export function babylonRenderableCount(document: JsonRecord): number {
+export async function babylonRenderableCount(
+    document: JsonRecord,
+): Promise<number> {
     let count = 0;
-    for (const mesh of asRecords(document.meshes)) {
-        if (mesh.isVisible === false) continue;
-        if (
-            !Array.isArray(mesh.positions) ||
-            !Array.isArray(mesh.normals) ||
-            !Array.isArray(mesh.indices) ||
-            mesh.indices.length === 0
-        ) {
-            continue;
-        }
-        const submeshes =
-            mesh.subMeshes == null
-                ? [{ indexCount: mesh.indices.length }]
-                : asRecords(mesh.subMeshes);
-        for (const submesh of submeshes) {
-            const length = submesh.indexCount ?? 0;
-            if (length === 0) {
-                continue;
-            }
-            count += 1;
-        }
+    const { hook, release } = installPinnedImportHook(() => {
+        count += 1;
+    });
+    const transport =
+        `import { initMeshTransform } from ${JSON.stringify(pinnedModuleUrl("mesh/mesh.js"))};\n` +
+        `export { initMeshTransform };\n` +
+        `export function uploadMeshToGPU() { globalThis[${JSON.stringify(hook)}](); return {}; }`;
+    const imported = await importPinnedModuleFetching<{
+        loadBabylon(
+            engine: object,
+            url: string,
+            options: { loadTextures: boolean; loadCamera: boolean },
+        ): Promise<unknown>;
+    }>(
+        "loader-babylon/load-babylon.js",
+        () => Buffer.from(JSON.stringify({ meshes: document.meshes })),
+        new Map([["../mesh/mesh.js", javascriptModuleUrl(transport)]]),
+    );
+    try {
+        await imported.module.loadBabylon(
+            {},
+            "https://bblite.invalid/meshes.babylon",
+            { loadTextures: false, loadCamera: false },
+        );
+        return count;
+    } finally {
+        imported.release();
+        release();
     }
-    return count;
 }

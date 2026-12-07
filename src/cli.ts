@@ -70,7 +70,13 @@ import {
     pinnedAreaLightImageShape,
     pinnedAreaLightLtcShape,
 } from "./pinned-rect-area-lights.js";
-import { scenes as registryScenes } from "./scene-registry.js";
+import {
+    getScene,
+    registrySceneCompileOptions,
+    sceneIdDiagnostics,
+    scenes as registryScenes,
+    type SceneDefinition,
+} from "./scene-registry.js";
 import { areaLightLtcSources } from "./lowering/rect-area-light-lowerer.js";
 import {
     buildStampHeader,
@@ -109,7 +115,6 @@ import {
     type ActivationPlan,
 } from "./asset-feature-join.js";
 import { pinnedFeaturesCarrySkeleton } from "./pinned-mesh-features.js";
-import { DEFORMATION_BONE_SLOTS } from "./shader-builtins-standard.js";
 import { composeScenePipeline } from "./compose-pipeline.js";
 import { meshLoDShaderVariants } from "./mesh-lod-shader-variants.js";
 import { gpsShaderVariants } from "./gps-shader-variants.js";
@@ -117,6 +122,7 @@ import { refuseGeneration } from "./generation-refusal.js";
 import {
     composeDefaultTextPipelines,
     composeStandaloneTextPipelines,
+    mergeTextPipelines,
 } from "./pinned-text-pipeline-cpp.js";
 import { holdDistLock } from "./dist-lock.js";
 import { evaluatedEntryPath } from "./bake-cache.js";
@@ -124,7 +130,7 @@ import {
     buildsUnderConditions,
     pinnedBuildConditions,
 } from "./compiler-node-flags.js";
-import { parseArguments } from "./cli-arguments.js";
+import { parseArguments, type CliOptions } from "./cli-arguments.js";
 import { compileIrSource } from "./ir/compile.js";
 import {
     composeSplatModule,
@@ -695,19 +701,37 @@ async function bakeNodeParticleSystems(
     };
 }
 
-async function main(): Promise<void> {
-    const options = parseArguments(process.argv.slice(2));
-    // The pin is read as the modules load, under the process's conditions;
-    // `bblitec` starts the compiler under the ones its `--condition`s name.
-    if (!buildsUnderConditions(options.conditions))
-        throw new Error(
-            `--condition ${options.conditions.join(", ") || "(none)"} is not what this process resolves imports under (${pinnedBuildConditions().join(", ") || "none"}); run the compiler through bblitec.`,
+interface ResolvedCompileTarget {
+    readonly inputPath: string;
+    readonly compileOptions: CompileOptions;
+    readonly outputPath: string;
+    readonly idDiagnostics: boolean;
+}
+
+function resolveCompileTarget(
+    options: CliOptions,
+    scene: SceneDefinition | undefined,
+): ResolvedCompileTarget {
+    if (options.scene !== undefined) {
+        const registered = scene ?? getScene(options.scene);
+        const sceneOptions = registrySceneCompileOptions(registered);
+        const inputPath = evaluatedEntryPath(
+            sceneOptions.fileName ?? resolve(registered.source),
         );
-    // This process runs out of `dist/` too, and an ad-hoc generation probe is
-    // exactly what runs beside somebody else's `npm run build`. A `compile`
-    // fan-out's children already run under their parent's lock and take
-    // nothing here.
-    holdDistLock(`generate ${options.input}`);
+        return {
+            inputPath,
+            compileOptions: {
+                ...sceneOptions,
+                fileName: inputPath,
+                environment: options.environment,
+                ...(options.width ? { width: options.width } : {}),
+                ...(options.height ? { height: options.height } : {}),
+                ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
+            },
+            outputPath: resolve(options.output ?? registered.output),
+            idDiagnostics: sceneIdDiagnostics(registered),
+        };
+    }
     // An HTML page names its entry and is that entry's host UI. Its site
     // serves the deployment's public files unless given its own.
     const sitePublicDir = options.sitePublicDir ?? options.publicDir;
@@ -726,23 +750,53 @@ async function main(): Promise<void> {
     if (!page && options.pageEntry)
         throw new Error("--page-entry applies to an HTML page input.");
     const inputPath = evaluatedEntryPath(resolve(page?.entry ?? options.input));
-    const source = readFileSync(inputPath, "utf8");
-    const compileOptions: CompileOptions = {
-        fileName: inputPath,
-        environment: options.environment,
-        ...(page ? hostPageCompileOptions(page) : {}),
-        ...(options.title ? { title: options.title } : {}),
-        ...(options.width ? { width: options.width } : {}),
-        ...(options.height ? { height: options.height } : {}),
-        ...(options.search ? { search: options.search } : {}),
-        ...(options.initialSearch !== undefined
-            ? { initialSearch: options.initialSearch }
-            : {}),
-        ...(options.publicDir ? { publicDir: options.publicDir } : {}),
-        ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
-        ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
+    return {
+        inputPath,
+        compileOptions: {
+            fileName: inputPath,
+            environment: options.environment,
+            ...(page ? hostPageCompileOptions(page) : {}),
+            ...(options.title ? { title: options.title } : {}),
+            ...(options.width ? { width: options.width } : {}),
+            ...(options.height ? { height: options.height } : {}),
+            ...(options.search ? { search: options.search } : {}),
+            ...(options.initialSearch !== undefined
+                ? { initialSearch: options.initialSearch }
+                : {}),
+            ...(options.publicDir ? { publicDir: options.publicDir } : {}),
+            ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
+            ...(options.siteUrl ? { siteUrl: options.siteUrl } : {}),
+        },
+        outputPath: resolve(options.output),
+        idDiagnostics: options.idDiagnostics,
     };
-    const outputPath = resolve(options.output);
+}
+
+async function main(): Promise<void> {
+    const options = parseArguments(process.argv.slice(2));
+    const scene =
+        options.scene !== undefined ? getScene(options.scene) : undefined;
+    const conditions =
+        options.scene !== undefined
+            ? (scene?.conditions ?? [])
+            : options.conditions;
+    // The pin is read as the modules load, under the process's conditions;
+    // `bblitec` starts the compiler under the ones its `--condition`s (or
+    // `--scene` entry) name.
+    if (!buildsUnderConditions(conditions))
+        throw new Error(
+            `--condition ${conditions.join(", ") || "(none)"} is not what this process resolves imports under (${pinnedBuildConditions().join(", ") || "none"}); run the compiler through bblitec.`,
+        );
+    // This process runs out of `dist/` too, and an ad-hoc generation probe is
+    // exactly what runs beside somebody else's `npm run build`. A `compile`
+    // fan-out's children already run under their parent's lock and take
+    // nothing here.
+    holdDistLock(
+        `generate ${options.scene !== undefined ? options.scene : options.input}`,
+    );
+    const { inputPath, compileOptions, outputPath, idDiagnostics } =
+        resolveCompileTarget(options, scene);
+    const source = readFileSync(inputPath, "utf8");
     const result = compileIrSource(source, {
         ...compileOptions,
         readAssetBytes: readAssetBytesSync,
@@ -919,8 +973,10 @@ async function main(): Promise<void> {
     }
 
     if (specializationFeatures.eightInfluenceSkinning) {
-        // The pinned loader reads the second influence pair and skins eight
-        // influences (MSH_HAS_SKELETON_8); the generated loader reads four.
+        // The generated loader, ModelVertex/GpuVertex, CPU deformation,
+        // diagnostic vertex stage, and composed PBR/Standard colour variants
+        // carry and skin all eight influences (MSH_HAS_SKELETON_8); GPU
+        // picking shaders still skin the first four influences.
         result.manifest.adaptations.push({
             id: "four-influence-skinning",
             category: "rendering",
@@ -928,9 +984,11 @@ async function main(): Promise<void> {
                 "An asset carries JOINTS_1/WEIGHTS_1 and the pinned loader " +
                 "skins eight influences per vertex (MSH_HAS_SKELETON_8).",
             nativeSemantics:
-                "The generated loader reads the first influence pair and " +
-                "skins four; the second pair's weights are dropped.",
-            risk: "medium",
+                "The generated loader, ModelVertex/GpuVertex, CPU deformation, " +
+                "diagnostic vertex stage, and composed colour variants carry " +
+                "and skin all eight influences (MSH_HAS_SKELETON_8); GPU " +
+                "picking shaders skin the first four influences.",
+            risk: "low",
             validation: [
                 "scene 7 parity thresholds",
                 "asset-specializer tests",
@@ -1401,28 +1459,6 @@ async function main(): Promise<void> {
             validation: ["screen-space-effects parity thresholds"],
         });
     }
-    // Deformation runs on the GPU or not at all, so the transcribed vertex
-    // stage's uniform array is a hard bound rather than a slow path. Both
-    // halves of the question are settled here — the asset's largest skin and
-    // the variant set the scene composes — so refuse by name now instead of
-    // after a native build. The generated loader keeps the same check as the
-    // BBLITE_ASSET_DIR defense, exactly as asset-specializer.ts documents for
-    // every other unsupported-asset refusal.
-    if (
-        !pinnedSkeletonPalette &&
-        specializationFeatures.maxSkinJoints > DEFORMATION_BONE_SLOTS
-    ) {
-        refuseGeneration(
-            "loader:gltf",
-            `A skin of ${specializationFeatures.maxSkinJoints} joints exceeds ` +
-                `the ${DEFORMATION_BONE_SLOTS}-matrix bone palette of the ` +
-                "transcribed vertex stage, which is this scene's transport " +
-                "because it composes no pinned skeleton variant. The pin's " +
-                "own per-bone palette texture caps nothing; there is no CPU " +
-                "deformation path to fall back to.",
-            result.manifest.featureSites,
-        );
-    }
     // A points or lines primitive reaches the pipeline as itself, and only
     // the pinned colour pipeline carries its topology: the depth-only
     // pipelines a transmission grab pre-passes through, and the
@@ -1443,21 +1479,21 @@ async function main(): Promise<void> {
             result.manifest.featureSites,
         );
     }
+    const textWeighted = result.manifest.features.includes("text:weight");
+    const textPipelines = mergeTextPipelines(
+        result.manifest.features.includes("text:renderable")
+            ? await composeDefaultTextPipelines(textWeighted)
+            : [],
+        result.manifest.features.includes("renderer:text")
+            ? await composeStandaloneTextPipelines(textWeighted)
+            : [],
+    );
     const emitOptions: UpstreamEmitOptions = {
-        ...(result.manifest.features.includes("text:renderable")
-            ? { textPipelines: await composeDefaultTextPipelines() }
-            : {}),
-        ...(result.manifest.features.includes("renderer:text")
-            ? {
-                  textPipelines: await composeStandaloneTextPipelines(
-                      result.manifest.features.includes("text:weight"),
-                  ),
-              }
-            : {}),
+        ...(textPipelines.length > 0 ? { textPipelines } : {}),
         ...(result.manifest.textData
             ? { textData: result.manifest.textData }
             : {}),
-        idDiagnostics: options.idDiagnostics,
+        idDiagnostics,
         ...(result.manifest.engineMsaaSamples !== undefined
             ? { msaaSamples: result.manifest.engineMsaaSamples }
             : {}),
@@ -1537,7 +1573,6 @@ async function main(): Promise<void> {
             result.manifest.assets.find(
                 (asset) => asset.selectedVariant !== undefined,
             )?.selectedVariant ?? "",
-        textureTransform: specializationFeatures.textureTransform,
         imageBasedLighting: assetJoin.imageBasedLight,
         gpuInstancing,
         gpuInstanceColors: result.manifest.features.includes(

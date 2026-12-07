@@ -1,6 +1,5 @@
 import { gltfCpuStreamsCpp } from "../gltf/cpu-streams.js";
 import { outlineLoweredBody } from "../../compiler/lowered-body.js";
-import { DEFORMATION_BONE_SLOTS } from "../../shader-builtins-standard.js";
 import { compressedTextureFormat } from "../../compressed-texture-format.js";
 // The document key packaging names the converted Gaussian-splat rows under,
 // from the module that owns the document schema both sides read.
@@ -781,33 +780,8 @@ ${
                     planned_skin
                         ? unsigned_value(required(planned_skin->as_object(), "index"))
                         : std::numeric_limits<std::size_t>::max();
-                ${
-                    pinnedSkeletonPalette
-                        ? `// A composed skeleton variant reads the pin's own
-                // palette texture, sized per bone by
-                // bone_palette_layout, so it carries any joint count and
-                // has no size to refuse.`
-                        : `// Deformation runs on the GPU or not at all, and the
-                // uniform-array palette the transcribed vertex stage
-                // reads holds ${DEFORMATION_BONE_SLOTS} matrices. Generation already
-                // refuses a larger skin by name; this is the load-time
-                // defense for a BBLITE_ASSET_DIR override, the same
-                // split asset-specializer.ts documents for every other
-                // unsupported-asset check.
-                if (
-                    skin_index !=
-                        std::numeric_limits<std::size_t>::max() &&
-                    animation_runtime
-                            ->skins.at(skin_index)
-                            .joints.size() > ${DEFORMATION_BONE_SLOTS}) {
-                    throw std::runtime_error(
-                        "Skin exceeds the ${DEFORMATION_BONE_SLOTS}-matrix vertex-stage bone "
-                        "palette. That palette is the transport for a "
-                        "scene composing no pinned skeleton variant; "
-                        "the pin's own per-bone palette texture caps "
-                        "nothing.");
-                }`
-                }
+                // Both the pinned per-bone palette texture and the diagnostic
+                // storage bone buffer grow with the skin's joint count.
                 ${recordAt("engine.meshes", "mesh_handle")}
                     .gpu_deformation = true;
                 std::vector<Matrix> initial_joint_matrices;
@@ -1518,6 +1492,8 @@ struct GltfPrimitiveStreams {
     const AccessorInfo* colors = nullptr;
     const AccessorInfo* joints = nullptr;
     const AccessorInfo* weights = nullptr;
+    const AccessorInfo* joints1 = nullptr;
+    const AccessorInfo* weights1 = nullptr;
     std::vector<const AccessorInfo*> morph_positions;
     std::vector<const AccessorInfo*> morph_normals;
 };
@@ -1543,8 +1519,17 @@ GltfPrimitiveStreams gltf_primitive_streams(
     if (const auto* colors = optional(attributes, "COLOR_0"))
         streams.colors = &accessors.at(unsigned_value(*colors));
     if (planned_skin) {
-        streams.joints = &accessors.at(unsigned_value(required(planned_skin->as_object(), "joints")));
-        streams.weights = &accessors.at(unsigned_value(required(planned_skin->as_object(), "weights")));
+        const auto& skin_object = planned_skin->as_object();
+        streams.joints = &accessors.at(unsigned_value(required(skin_object, "joints")));
+        streams.weights = &accessors.at(unsigned_value(required(skin_object, "weights")));
+        const auto* joints1 = optional(skin_object, "joints1");
+        const auto* weights1 = optional(skin_object, "weights1");
+        if (static_cast<bool>(joints1) != static_cast<bool>(weights1))
+            throw std::runtime_error("Invalid glTF second skin influence pair.");
+        if (joints1 && weights1) {
+            streams.joints1 = &accessors.at(unsigned_value(*joints1));
+            streams.weights1 = &accessors.at(unsigned_value(*weights1));
+        }
     }
     if (planned_morph) {
         const auto& morph = planned_morph->as_object();
@@ -1597,6 +1582,8 @@ ModelGeometry decode_planned_primitive(
     const AccessorInfo* colors = streams.colors;
     const AccessorInfo* joints = streams.joints;
     const AccessorInfo* weights = streams.weights;
+    const AccessorInfo* joints1 = streams.joints1;
+    const AccessorInfo* weights1 = streams.weights1;
     const auto& morph_positions = streams.morph_positions;
     const auto& morph_normals = streams.morph_normals;
     const bool flat_normal = streams.flat_normal;
@@ -1658,6 +1645,25 @@ ModelGeometry decode_planned_primitive(
                 read_component(buffer, container, views, *weights, index, 1),
                 read_component(buffer, container, views, *weights, index, 2),
                 read_component(buffer, container, views, *weights, index, 3),
+            };
+        }
+        if (joints1 && weights1) {
+            for (std::size_t component = 0; component < 4; ++component) {
+                vertex.joints1[component] =
+                    static_cast<std::uint16_t>(
+                        read_component(
+                            buffer,
+                            container,
+                            views,
+                            *joints1,
+                            index,
+                            component));
+            }
+            vertex.weights1 = Vec4{
+                read_component(buffer, container, views, *weights1, index, 0),
+                read_component(buffer, container, views, *weights1, index, 1),
+                read_component(buffer, container, views, *weights1, index, 2),
+                read_component(buffer, container, views, *weights1, index, 3),
             };
         }
         geometry.vertices[index] = vertex;

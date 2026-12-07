@@ -2,27 +2,34 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { holdDistLock } from "../dist/src/dist-lock.js";
 import { scenes } from "../dist/src/scene-registry.js";
 import {
     ninjaBuildCostMs,
     orderByHistoricalCost,
 } from "../dist/src/build-scheduling.js";
 import { readCacheConfiguration } from "../dist/src/build-stamp.js";
+import { hasHelpFlag, parseFlags } from "../dist/src/tooling/flags.js";
 
-const [workspace, workersText, ...rest] = process.argv.slice(2);
-if (
-    !workspace ||
-    !workersText ||
-    rest.length ||
-    !/^[1-9]\d*$/.test(workersText)
-) {
-    throw new Error(
-        "Usage: node tools/model-build-scheduling.mjs <workspace> <concurrent-scenes>",
-    );
+/** @type {import("../src/tooling/flags.js").FlagSpec} */
+const FLAGS = { positionals: 2 };
+const USAGE =
+    "Usage: node tools/model-build-scheduling.mjs <workspace> <concurrent-scenes>";
+
+const rawArgs = process.argv.slice(2);
+if (hasHelpFlag(rawArgs, FLAGS)) {
+    console.log(USAGE);
+    process.exit(0);
+}
+const parsed = parseFlags(rawArgs, FLAGS, "model-build-scheduling");
+const [workspace, workersText] = parsed.positionals;
+if (!workspace || !workersText || !/^[1-9]\d*$/.test(workersText)) {
+    throw new Error(USAGE);
 }
 const workers = Number(workersText);
 if (!Number.isSafeInteger(workers))
     throw new Error("Concurrent scenes must be a positive safe integer.");
+holdDistLock("model-build-scheduling");
 const root = resolve(workspace);
 const started = performance.now();
 const measurements = scenes.map((scene) => {

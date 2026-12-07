@@ -21,7 +21,7 @@
 #include <bblite/pal_texture_texels.hpp>
 #include <bblite/runtime.hpp>
 
-#include <map>
+#include <unordered_map>
 #include <utility>
 
 namespace bbl {
@@ -33,14 +33,6 @@ inline void add_to_scene(Scene&, CameraHandle) {}
 } // namespace bbl
 
 namespace bbl::ir {
-
-namespace detail {
-/** The canvas element each realm engine renders into, by engine (`remember_engine_canvas`). */
-inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
-    static std::map<const Engine*, UiElementHandle> canvases;
-    return canvases;
-}
-} // namespace detail
 
 /**
  * A pick's `pickedMesh` as a program value: the mesh or splat mesh it hit,
@@ -56,13 +48,6 @@ inline std::map<const Engine*, UiElementHandle>& engine_canvases() {
 }
 
 namespace detail {
-/** The atlases made of data SpriteAtlas objects, each kept with its object (`sprite_atlas_of`). */
-[[nodiscard]] inline std::map<const Object*, std::pair<ObjectRef, SpriteAtlasHandle>>&
-data_sprite_atlases() {
-    static std::map<const Object*, std::pair<ObjectRef, SpriteAtlasHandle>> atlases;
-    return atlases;
-}
-
 /** A data SpriteAtlas record's `[x, y]` lane pair named `key`. */
 [[nodiscard]] inline Vec2d data_atlas_lanes(const Value& record, std::string_view key,
                                             PropertyCache& cache) {
@@ -81,47 +66,54 @@ data_sprite_atlases() {
     const auto* object = value.get_if<ObjectRef>();
     if (!object)
         return unbox_engine<SpriteAtlasHandle>(value, "a sprite-atlas");
-    auto& made = detail::data_sprite_atlases();
-    if (const auto found = made.find(object->get()); found != made.end())
-        return found->second.second;
-    static PropertyCache texture_cache, size_cache, premultiplied_cache, frames_cache, uv_min_cache,
-        uv_max_cache, source_size_cache, pivot_cache;
+    auto& made = engine_ir_table<js::WeakMap<SpriteAtlasHandle>>(engine);
+    const js::WeakIdentity key(*object);
+    if (const auto found = made.get(key))
+        return *found;
+    struct Caches {
+        PropertyCache texture, size, premultiplied, frames, uv_min, uv_max, source_size, pivot;
+    };
+    auto& caches = js::realm_scratch<Caches>();
     SpriteAtlasRecord atlas;
     const auto texture =
-        unbox_engine<StoredTexture>(get(value, "texture", texture_cache), "a texture");
-    if (std::holds_alternative<FileTexture>(texture)) {
+        unbox_engine<StoredTexture>(get(value, "texture", caches.texture), "a texture");
+    if (const auto* file = std::get_if<FileTexture>(&texture)) {
 #if BBLITE_HAS_IMAGE_DECODER
-        const auto& file = std::get<FileTexture>(texture);
-        atlas.rgba = pal::shared_texture_texels(file.data).rgba;
-        atlas.sampler = file.data.sampler;
+        atlas.rgba = pal::shared_texture_texels(file->data).rgba;
+        atlas.sampler = file->data.sampler;
 #else
         throw std::runtime_error("This scene was built without image decoding.");
 #endif
+    } else if (const auto* pixels = std::get_if<PixelsTexture>(&texture)) {
+        atlas.rgba = share_texels(pixels->rgba.snapshot());
+        atlas.sampler = pixels->sampler;
+    } else if (const auto* solid = std::get_if<SolidTexture>(&texture)) {
+        const TextureData data = solid_texture_data(*solid);
+        atlas.rgba = share_texels(data.bytes);
+        atlas.sampler = data.sampler;
     } else {
-        const auto& pixels = std::get<PixelsTexture>(texture);
-        atlas.rgba = share_texels(pixels.rgba.snapshot());
-        atlas.sampler = pixels.sampler;
+        throw std::runtime_error("Data sprite atlases require a file, pixels or solid texture.");
     }
-    const Value size = get(value, "textureSizePx", size_cache);
+    const Value size = get(value, "textureSizePx", caches.size);
     atlas.width = js::to_uint32(tuple_number(size, 0));
     atlas.height = js::to_uint32(tuple_number(size, 1));
-    atlas.premultiplied_alpha = truthy(get(value, "premultipliedAlpha", premultiplied_cache));
+    atlas.premultiplied_alpha = truthy(get(value, "premultipliedAlpha", caches.premultiplied));
     atlas.mip_maps = false;
-    for (const Value& frame : array_of(get(value, "frames", frames_cache)))
+    for (const Value& frame : array_of(get(value, "frames", caches.frames)))
         atlas.frames.push_back(
-            SpriteFrame{detail::data_atlas_lanes(frame, "uvMin", uv_min_cache),
-                        detail::data_atlas_lanes(frame, "uvMax", uv_max_cache),
-                        detail::data_atlas_lanes(frame, "sourceSizePx", source_size_cache),
-                        detail::data_atlas_lanes(frame, "pivot", pivot_cache)});
+            SpriteFrame{detail::data_atlas_lanes(frame, "uvMin", caches.uv_min),
+                        detail::data_atlas_lanes(frame, "uvMax", caches.uv_max),
+                        detail::data_atlas_lanes(frame, "sourceSizePx", caches.source_size),
+                        detail::data_atlas_lanes(frame, "pivot", caches.pivot)});
     engine.sprite_atlases.push_back(std::move(atlas));
     const SpriteAtlasHandle handle{static_cast<std::uint32_t>(engine.sprite_atlases.size() - 1)};
-    made.emplace(object->get(), std::pair{*object, handle});
+    made.set(key, handle);
     return handle;
 }
 
 /** A realm engine's canvas element, kept where it is created for `engine.canvas`. */
 inline void remember_engine_canvas(const Engine& engine, UiElementHandle canvas) {
-    detail::engine_canvases()[&engine] = canvas;
+    engine.ir_realm_canvas = canvas;
 }
 
 /** As above, for a canvas held as a value: an element is kept, an OffscreenCanvas is none. */
@@ -133,10 +125,9 @@ inline void remember_engine_canvas(const Engine& engine, const Value& canvas) {
 
 /** `engine.canvas`: the canvas element the realm engine was created on. */
 [[nodiscard]] inline UiElementHandle engine_canvas(const Engine& engine) {
-    const auto found = detail::engine_canvases().find(&engine);
-    if (found == detail::engine_canvases().end())
+    if (!engine.ir_realm_canvas)
         throw Unsupported("An engine's canvas, other than a realm engine's, is not read.");
-    return found->second;
+    return *engine.ir_realm_canvas;
 }
 
 /**
@@ -191,15 +182,16 @@ template <class T> [[nodiscard]] T uniform_lanes(const T& value) { return value;
 
 /**
  * `createRenderTexture2D(engine, width, height)`: a sprite renderer's
- * target texture, held as the IR holds a texture (a file texture whose
- * `sprite_render_source` is its handle), its size the target's.
+ * target texture, held as `SpriteRenderTexture` in `StoredTexture`,
+ * its size the target's.
  */
 [[nodiscard]] inline StoredTexture sprite_render_texture(Engine& engine, double width,
                                                          double height) {
-    FileTexture texture;
-    texture.data.sprite_render_source = create_sprite_render_texture(engine, width, height);
+    SpriteRenderTexture texture;
+    texture.handle = create_sprite_render_texture(engine, width, height);
     texture.width = js::to_uint32(width);
     texture.height = js::to_uint32(height);
+    texture.identity = engine.next_file_texture_identity++;
     return texture;
 }
 
@@ -275,20 +267,21 @@ template <auto Read, auto Write>
 [[nodiscard]] Value lane_object(Engine& engine, const SceneNodeHandle& node) {
     using Lane = std::remove_cvref_t<decltype(Read(engine, node))>;
     using Component = std::remove_cvref_t<decltype(Lane{}.x)>;
-    using Environment = std::tuple<Engine*, SceneNodeHandle, std::size_t>;
+    using Environment = std::tuple<WeakEngine, SceneNodeHandle, std::size_t>;
     constexpr std::array<std::string_view, 4> axes{"x", "y", "z", "w"};
     constexpr std::size_t count = requires(Lane lane) { lane.w; } ? 4 : 3;
+    const WeakEngine weak_engine{engine};
     Value lane = make_literal();
     for (std::size_t axis = 0; axis < count; ++axis)
         define_accessor(lane, axes[axis],
                         Value(Function(js::make_closure(
-                            Environment{&engine, node, axis},
+                            Environment{weak_engine, node, axis},
                             [](auto& environment, Value, Array<Value>) -> Value {
                                 const auto& [owner, at, index] = environment;
                                 return Value(lane_component(Read(*owner, at), index));
                             }))),
                         Value(Function(js::make_closure(
-                            Environment{&engine, node, axis},
+                            Environment{weak_engine, node, axis},
                             [](auto& environment, Value, Array<Value> arguments) -> Value {
                                 const auto& [owner, at, index] = environment;
                                 Write(*owner, at, index,
@@ -340,10 +333,12 @@ scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view ke
 
 namespace detail {
 
-[[nodiscard]] inline Engine*& reads_engine() {
-    // Each realm's thread runs its own engine.
-    static thread_local Engine* engine = nullptr;
-    return engine;
+[[nodiscard]] inline WeakEngine& reads_engine() {
+    // Each realm's thread runs its own engine, cleared on RealmScope teardown.
+    struct Slot {
+        WeakEngine engine;
+    };
+    return js::realm_scratch<Slot>().engine;
 }
 
 /** The scene node an engine object is, where it is one. */
@@ -406,7 +401,7 @@ namespace detail {
                                                          std::string_view key) {
     if (const auto* pool = object.get_if<std::shared_ptr<ThinInstancePoolData>>())
         return thin_instance_pool_get(**pool, key);
-    Engine* engine = reads_engine();
+    Engine* engine = reads_engine().try_get();
     if (engine && object.get_if<LightHandle>())
         return loaded_light_get(key);
     const auto node = scene_node_of(object);
@@ -460,10 +455,11 @@ namespace detail {
 
 [[nodiscard]] inline std::optional<bool> scene_node_has(const EngineObject& object,
                                                         std::string_view key) {
-    if (reads_engine() && object.get_if<LightHandle>())
+    Engine* engine = reads_engine().try_get();
+    if (engine && object.get_if<LightHandle>())
         return key == "lightType" ? std::optional<bool>(true) : scene_node_has_key(false, key);
     const auto node = scene_node_of(object);
-    if (!reads_engine() || !node)
+    if (!engine || !node)
         return std::nullopt;
     return scene_node_has_key(std::holds_alternative<MeshHandle>(*node), key);
 }
@@ -474,13 +470,13 @@ namespace detail {
 class EngineObjectReadsScope {
 public:
     explicit EngineObjectReadsScope(Engine& engine) noexcept
-        : previous_(std::exchange(detail::reads_engine(), &engine)) {}
+        : previous_(std::exchange(detail::reads_engine(), WeakEngine{engine})) {}
     EngineObjectReadsScope(const EngineObjectReadsScope&) = delete;
     EngineObjectReadsScope& operator=(const EngineObjectReadsScope&) = delete;
     ~EngineObjectReadsScope() { detail::reads_engine() = previous_; }
 
 private:
-    Engine* previous_;
+    WeakEngine previous_;
 };
 
 /**
@@ -514,8 +510,8 @@ private:
  * after, as the pin's result holds one.
  */
 [[nodiscard]] inline Value vat_clips(Engine& engine, VatBake baked) {
-    static std::map<std::pair<const Engine*, std::uint32_t>, Value> made;
-    Value& clips = made[{&engine, baked.value}];
+    auto& made = engine_ir_table<std::unordered_map<std::uint32_t, Value>>(engine);
+    Value& clips = made[baked.value];
     if (clips.is<Undefined>()) {
         static const Shape& row = Shape::literal({"fromRow", "frameCount", "fps"});
         clips = make_literal();
@@ -545,6 +541,18 @@ struct TextureUvRecord {
 
 [[nodiscard]] inline TextureUvRecord texture_uv_record(FileTexture& texture) {
     return {texture.data.uv_transform, texture.data.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(SolidTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(RenderTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
+}
+
+[[nodiscard]] inline TextureUvRecord texture_uv_record(SpriteRenderTexture& texture) {
+    return {texture.uv_transform, texture.uv_invert_y};
 }
 
 [[nodiscard]] inline TextureUvRecord texture_uv_record(StoredTexture& texture) {
@@ -672,11 +680,10 @@ inline void add_material_plugin_writer(Engine& engine, MaterialHandle material, 
         MaterialRecord::PluginUniformWriter(PluginUniformWriter{std::move(plugin)}));
 }
 
-/** The canvas proxy objects' pointer drag dispatchers, each held with its proxy for the program's life, as the pin's dispatcher state lives on the proxy. */
-[[nodiscard]] inline std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>>&
-proxy_pointer_dispatchers() {
-    static std::vector<std::pair<Value, std::shared_ptr<PointerDragDispatcher>>> proxies;
-    return proxies;
+/** The canvas proxy objects' pointer drag dispatchers, owned per engine and keyed weakly by proxy. */
+[[nodiscard]] inline js::WeakMap<std::shared_ptr<PointerDragDispatcher>>&
+proxy_pointer_dispatchers(Engine& engine) {
+    return engine_ir_table<js::WeakMap<std::shared_ptr<PointerDragDispatcher>>>(engine);
 }
 
 /**
@@ -686,11 +693,11 @@ proxy_pointer_dispatchers() {
  */
 [[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
 pointer_dispatcher(Engine& engine, const Value& canvas) {
-    if (!canvas.is<ObjectRef>())
+    const auto* object = canvas.get_if<ObjectRef>();
+    if (!object)
         return engine.canvas_pointer_dispatcher.lock();
-    for (const auto& [proxy, dispatcher] : proxy_pointer_dispatchers())
-        if (proxy == canvas)
-            return dispatcher;
+    if (const auto found = proxy_pointer_dispatchers(engine).get(js::WeakIdentity(*object)))
+        return *found;
     return nullptr;
 }
 
@@ -702,7 +709,8 @@ pointer_dispatcher(Engine& engine, const Value& canvas) {
  */
 [[nodiscard]] inline std::shared_ptr<PointerDragDispatcher>
 registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerHandle layer) {
-    if (!canvas.is<ObjectRef>())
+    const auto* object = canvas.get_if<ObjectRef>();
+    if (!object)
         return create_pointer_drag_dispatcher(engine, layer, true);
     if (auto known = pointer_dispatcher(engine, canvas))
         return known;
@@ -718,26 +726,28 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
                         Array<Value>{Value(std::string(events[index])), listeners.back()}));
     }
     set_pointer_drag_cleanup(
-        dispatcher, js::Callback<void()>([canvas, listeners]() {
+        dispatcher, js::make_closure(std::tuple{canvas, listeners}, [](auto& environment) {
+            const auto& [proxy, registered] = environment;
             for (std::size_t index = 0; index < events.size(); ++index) {
                 MethodCache cache;
-                static_cast<void>(
-                    call_method(canvas, "removeEventListener", cache,
-                                Array<Value>{Value(std::string(events[index])), listeners[index]}));
+                static_cast<void>(call_method(
+                    proxy, "removeEventListener", cache,
+                    Array<Value>{Value(std::string(events[index])), registered[index]}));
             }
         }));
-    proxy_pointer_dispatchers().emplace_back(canvas, dispatcher);
+    proxy_pointer_dispatchers(engine).set(js::WeakIdentity(*object), dispatcher);
     return dispatcher;
 }
 
 /** A pointer drag's `_colliders`, as the program reads it: its `includes(mesh)`. */
 [[nodiscard]] inline Value pointer_drag_colliders(Engine& engine, PointerDragHandle drag) {
     static const Shape& shape = Shape::literal({"includes"});
+    const WeakEngine owner{engine};
     return make_object(
-        shape, {native_function([&engine, drag](Array<Value> arguments) {
+        shape, {native_function([owner, drag](Array<Value> arguments) {
             const auto* object = arguments.empty() ? nullptr : arguments[0].get_if<EngineObject>();
             const auto* mesh = object ? object->get_if<MeshHandle>() : nullptr;
-            return Value(mesh != nullptr && pointer_drag_has_collider(engine, drag, *mesh));
+            return Value(mesh != nullptr && pointer_drag_has_collider(*owner, drag, *mesh));
         })});
 }
 
@@ -745,8 +755,9 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
 [[nodiscard]] inline Value pointer_drag_hover_observable(Engine& engine, PointerDragHandle drag,
                                                          bool start) {
     static const Shape& shape = Shape::literal({"notify"});
-    return make_object(shape, {callback_value(js::Callback<void()>([&engine, drag, start]() {
-                           pointer_drag_hover(engine, drag, start);
+    const WeakEngine owner{engine};
+    return make_object(shape, {callback_value(js::Callback<void()>([owner, drag, start]() {
+                           pointer_drag_hover(*owner, drag, start);
                        }))});
 }
 
