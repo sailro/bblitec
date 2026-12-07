@@ -32,3 +32,11 @@ Compiler, source-ownership and build remediation: [audit](audit.md#remediation).
 - [ ] Generate a header of the tables the compiler and the runtime share (builtin accessor keys, UTF-8 labels) and use it on both sides.
 - [ ] Unify the IR runtime's program-callback wrappers into one template; make texture sources StoredTexture alternatives; keep one bound override per side; parse replay tape entries once into a variant; keep per-engine IR state on the engine instead of process-global maps.
 - [ ] Make the native fixture run asynchronous for `ir-corpus`, and let bblitec take a registry scene's CompileOptions so `scene-command` stops restating them as flags.
+- [ ] Hold arrays of engine objects natively where the engine takes the list whole.
+- [ ] Spread native tuples into engine operations (racer's `rotationQuaternion.set(...q)`, read lane by lane through `lanes` in `src/ir/emit-cpp.ts`) and into program calls (`f(...v)`); hold tuples of objects natively.
+- [ ] Keep a native dictionary native through `Object.keys` and `Object.entries`.
+- [ ] Hold sets of native values natively, with `forEach`, `values()` and construction from iterables other than arrays.
+- [ ] Hold unions of primitives and of native kinds as a native tagged variant.
+- [ ] Keep native values native across boundaries: a promise held as a value, object literals given to engine operations, closures given to DOM and engine callbacks.
+- [ ] Hold parsed JSON data as a native JSON value.
+- [ ] Run doom outside a window realm (about 60 ms of its startup): read a packaged `await (await fetch(url)).arrayBuffer()` in place, settle audio operations an await takes in place, and let `startedAtOnce` take an unobservable `void this.start()` method call.
