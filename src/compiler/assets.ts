@@ -288,16 +288,16 @@ export function registerUiImageAsset(
     return asset;
 }
 
-/**
- * The source a URL of the program's document (markup, style sheets, an img
- * src) names: a host page resolves it as the browser does
- * (`hostPageDocumentAsset`); without one it is the URL as written.
- */
 /** What a document-relative asset URL resolves against: the host page, if any. */
 export interface DocumentAssetContext {
     readonly options: Pick<LoweringServices["options"], "hostPage">;
 }
 
+/**
+ * The source a URL of the program's document (markup, style sheets, an img
+ * src) names: a host page resolves it as the browser does
+ * (`hostPageDocumentAsset`); without one it is the URL as written.
+ */
 export function documentAssetSource(
     context: DocumentAssetContext,
     url: string,

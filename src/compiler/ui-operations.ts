@@ -518,6 +518,9 @@ export interface UiReflectedAttribute {
     tags?: readonly string[];
 }
 
+/** The tags of a link, which reflects `href` and navigates when followed. */
+export const UI_LINK_TAGS: readonly string[] = ["a", "area"];
+
 /** The string IDL attributes that reflect one content attribute, by property. */
 export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
     string,
@@ -559,7 +562,7 @@ export const UI_REFLECTED_ATTRIBUTES: ReadonlyMap<
         { attribute: "loading", readable: false, tags: ["img", "iframe"] },
     ],
     // Its getter is the URL resolved against the document, not lowered.
-    ["href", { attribute: "href", readable: false, tags: ["a", "area"] }],
+    ["href", { attribute: "href", readable: false, tags: UI_LINK_TAGS }],
     // Its getter is the IDL-exposed autofill value, which is not lowered.
     [
         "autocomplete",

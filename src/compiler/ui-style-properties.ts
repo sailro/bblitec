@@ -281,13 +281,6 @@ export function auditsUiStyleValue(nativeProperty: string): boolean {
     );
 }
 
-/**
- * A known value of a property whose value RmlUi reads in its own grammar
- * (`UI_LOWERED_STYLE_VALUES`), rewritten into it: a border line's width,
- * style and color in RmlUi's order, a transform origin's horizontal
- * keyword first. A border image's source is packaged, which the caller
- * does.
- */
 /** A declaration's value without its `!important` mark, and whether it had one. */
 export function splitUiImportant(value: string): {
     readonly value: string;
@@ -299,6 +292,13 @@ export function splitUiImportant(value: string): {
         : { value, important: false };
 }
 
+/**
+ * A known value of a property whose value RmlUi reads in its own grammar
+ * (`UI_LOWERED_STYLE_VALUES`), rewritten into it: a border line's width,
+ * style and color in RmlUi's order, a transform origin's horizontal
+ * keyword first. A border image's source is packaged, which the caller
+ * does.
+ */
 export function rewrittenUiStyleValue(property: string, value: string): string {
     if (UI_BORDER_LINE_PROPERTIES.includes(property)) {
         // RmlUi's border shorthands read width, style and color in that

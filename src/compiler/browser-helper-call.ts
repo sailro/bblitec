@@ -1,7 +1,6 @@
 import ts from "typescript";
 import { writesUnobservedCanvasMetadata } from "./canvas-instrumentation.js";
-import { forEachAnalysisNode } from "./analysis-walk.js";
-import { declaredInDomLibrary, namedMember } from "./symbols.js";
+import { declaredInDomLibrary } from "./symbols.js";
 import { callSignatures, isVoid, unionMembers } from "./type-facts.js";
 import type { NativeHostUi } from "./types.js";
 
@@ -45,40 +44,18 @@ export interface BrowserHelperFacts {
     readonly unwrap: (expression: ts.Expression) => ts.Expression;
     readonly libraryGlobal: (expression: ts.Expression) => string | undefined;
     readonly valueSymbol: (identifier: ts.Identifier) => ts.Symbol | undefined;
-    /** The pinned API a name binds (`CompilerSymbols.importedName`): a module none names reaches no Babylon. */
-    readonly importedName: (identifier: ts.Identifier) => string | undefined;
     /** Whether an argument is a canvas element (`isCanvasElement`). */
     readonly isCanvasElement: (expression: ts.Expression) => boolean;
     /** Whether an argument holds retained native state: a native UI value, an event target, retained UI elements. */
     readonly holdsNativeState: (argument: ts.Expression) => boolean;
-    /** Whether a non-callable result property's type is native application data. */
-    readonly isNativeData: (
-        type: ts.Type,
-        declaration: ts.Declaration,
-    ) => boolean;
-    /** Whether an argument is browser input: a browser value other than a query-resolved primitive. */
-    readonly isBrowserInput: (argument: ts.Expression) => boolean;
-    /** Whether an argument is a browser value or literal configuration. */
-    readonly isHelperArgument: (argument: ts.Expression) => boolean;
-    /** A static factory of a nullable DOM-only class (`isBrowserOnlyNullableClassFactoryCall`). */
-    readonly isNullableClassFactoryCall: (call: ts.CallExpression) => boolean;
-    /** Each module's {@link isBrowserUtilitySource} answer, once. */
-    readonly utilitySources: {
-        get(source: ts.SourceFile): boolean | undefined;
-        set(source: ts.SourceFile, browserOnly: boolean): unknown;
-    };
 }
 
 /**
- * An imported helper with no route to Babylon and no native input can
- * only observe or mutate browser state. Erasing the call as one unit is
- * both safer and more faithful than trying to lower implementation
- * details such as fetch wrappers, streams, timers, and DOM progress UI.
- *
- * The two guards are deliberately conservative: every explicit argument
- * must be a browser value or literal configuration, and the declaration's
- * entire module must reach no Babylon import. A helper receiving an engine,
- * mesh, runtime data, or callback therefore stays on the ordinary inliner.
+ * A helper whose whole body only writes canvas metadata nothing observes
+ * (`writesUnobservedCanvasMetadata`) and that returns a record of void
+ * methods only observes or mutates browser state: the call is erased as
+ * one unit. A helper receiving the document, the window or retained native
+ * state, or returning anything else, stays on the ordinary inliner.
  */
 export function isBrowserOnlyHelperCall(
     facts: BrowserHelperFacts,
@@ -107,12 +84,11 @@ export function isBrowserOnlyHelperCall(
                 return false;
             }
             return facts.holdsNativeState(argument);
-        })
+        }) ||
+        !writesOnlyCanvasMetadata
     )
         return false;
     const callee = facts.unwrap(call.expression);
-    if (namedMember(checker, callee) && facts.isNullableClassFactoryCall(call))
-        return true;
     if (!ts.isIdentifier(callee)) return false;
     const declaration = facts
         .valueSymbol(callee)
@@ -125,85 +101,34 @@ export function isBrowserOnlyHelperCall(
     // Promise object's own `then`/`catch` surface as native application
     // data.
     const observableResult = checker.getAwaitedType(resultType) ?? resultType;
-    if ((observableResult.flags & ts.TypeFlags.Object) !== 0) {
-        const directlyDom =
-            declaredInDomLibrary(observableResult.symbol) ||
-            declaredInDomLibrary(observableResult.aliasSymbol);
-        if (!directlyDom) {
-            const carriesNativeData = observableResult
-                .getProperties()
-                .some((property) => {
-                    const site =
-                        property.valueDeclaration ?? property.declarations?.[0];
-                    if (!site) return false;
-                    const propertyType = checker.getTypeOfSymbolAtLocation(
-                        property,
-                        site,
-                    );
-                    return (
-                        callSignatures(checker, propertyType, "exact")
-                            .length === 0 &&
-                        facts.isNativeData(propertyType, site)
-                    );
-                });
-            if (carriesNativeData) {
-                // A DOM-using helper may still return an application
-                // record whose native fields are polled later (the
-                // platformer input controller). Erase its DOM statements
-                // individually rather than tainting the whole object.
-                return false;
-            }
-            // A void method signature does not prove its effects are
-            // browser-only. Only the existing whole-body metadata proof
-            // permits erasing an otherwise represented method record.
-            if (
-                writesOnlyCanvasMetadata &&
-                observableResult.getProperties().length > 0 &&
-                observableResult.getProperties().every((property) => {
-                    const site =
-                        property.valueDeclaration ?? property.declarations?.[0];
-                    if (!site) return false;
-                    const signatures = callSignatures(
-                        checker,
-                        checker.getTypeOfSymbolAtLocation(property, site),
-                        "exact",
-                    );
-                    return (
-                        signatures.length > 0 &&
-                        signatures.every((signature) =>
-                            isVoid(checker.getReturnTypeOfSignature(signature)),
-                        )
-                    );
-                })
-            )
-                return true;
-        }
-    }
-    const hasBrowserInput = call.arguments.some(facts.isBrowserInput);
-    const returnsVoid = isVoid(observableResult);
     if (
-        !hasBrowserInput ||
-        (!returnsVoid && !call.arguments.every(facts.isHelperArgument))
+        (observableResult.flags & ts.TypeFlags.Object) === 0 ||
+        declaredInDomLibrary(observableResult.symbol) ||
+        declaredInDomLibrary(observableResult.aliasSymbol)
     )
         return false;
-    return isBrowserUtilitySource(facts, declaration.getSourceFile());
-}
-
-/** Whether a module names no pinned API anywhere: a browser utility module. */
-function isBrowserUtilitySource(
-    facts: Pick<BrowserHelperFacts, "importedName" | "utilitySources">,
-    source: ts.SourceFile,
-): boolean {
-    const cached = facts.utilitySources.get(source);
-    if (cached !== undefined) return cached;
-    let reachesBabylon = false;
-    forEachAnalysisNode(source, (node) => {
-        if (reachesBabylon) return "skip";
-        if (ts.isIdentifier(node) && facts.importedName(node) !== undefined) {
-            reachesBabylon = true;
-            return "skip";
-        }
-    });
-    facts.utilitySources.set(source, !reachesBabylon);
-    return !reachesBabylon;
+    // A void method signature does not prove its effects are browser-only:
+    // only the whole-body metadata proof permits erasing a record of them.
+    // A record with a field (the platformer input controller's) is
+    // application data, whose DOM statements are erased one by one.
+    const properties = observableResult.getProperties();
+    return (
+        properties.length > 0 &&
+        properties.every((property) => {
+            const site =
+                property.valueDeclaration ?? property.declarations?.[0];
+            if (!site) return false;
+            const signatures = callSignatures(
+                checker,
+                checker.getTypeOfSymbolAtLocation(property, site),
+                "exact",
+            );
+            return (
+                signatures.length > 0 &&
+                signatures.every((signature) =>
+                    isVoid(checker.getReturnTypeOfSignature(signature)),
+                )
+            );
+        })
+    );
 }

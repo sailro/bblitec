@@ -1,5 +1,5 @@
 import { helperDataRead } from "../compiler/properties.js";
-import { TYPED_ARRAY_ELEMENTS } from "../engine-operations.js";
+import { typedArrayElementCpp } from "../engine-operations.js";
 
 /**
  * A helper rule's data read of an engine object (`helperDataRead`) as the
@@ -37,7 +37,7 @@ export function helperDataValue(
         return `bbl::ir::callback_value(${data.cpp})`;
     if (type.kind === "vector" && type.element.kind === "number")
         return data.pinnedTypedArray
-            ? `[](const bbl::js::Array<double>& lanes) { return bbl::ir::typed_copy(std::vector<${TYPED_ARRAY_ELEMENTS[data.pinnedTypedArray].cpp}>(lanes.begin(), lanes.end())); }(${data.cpp})`
+            ? `[](const bbl::js::Array<double>& lanes) { return bbl::ir::typed_copy(std::vector<${typedArrayElementCpp(data.pinnedTypedArray)}>(lanes.begin(), lanes.end())); }(${data.cpp})`
             : `bbl::ir::optional_number_array(${data.cpp})`;
     if (type.kind !== "optional") return undefined;
     if (type.inner.kind === "tuple")

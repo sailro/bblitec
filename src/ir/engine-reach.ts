@@ -297,7 +297,7 @@ import {
     REBUILD_MATERIAL_OPTIONS_REFUSAL,
     RUNTIME_REBUILD_MATERIAL,
     SCENE_REMOVAL,
-    SCENE_SKELETON,
+    MESH_DEFORMATIONS,
     rectAreaLightingCpp,
     rectAreaLtcTables,
     type EngineCreationOptions,
@@ -307,6 +307,7 @@ import {
     DEFAULT_TASK_SCENE_REGISTRATION,
     DEFAULT_RENDER_TASK_READ,
     TYPED_ARRAY_ELEMENTS,
+    typedArrayElementCpp,
     typedArrayElementNamed,
     type TypedArrayElement,
     THIN_INSTANCE_UPDATES,
@@ -335,7 +336,7 @@ import {
     possibleObjectFields,
     literalOf,
     isReadOnlyLiteral,
-    isWindowNavigation,
+    windowNavigation,
     localInitializer,
     heldValue,
     moduleRelativeAssetUrls,
@@ -363,7 +364,10 @@ import {
     withoutPathValues,
     holdsPathValue,
     isGenerationList,
+    elementCreation,
     isGenerationRecord,
+    knownOptionRecord,
+    closedFields,
     numberLanes,
     recordLanes,
     localsStoredThrough,
@@ -774,7 +778,12 @@ import {
     statementUnit,
     trialRefusals,
 } from "./refusal.js";
-import { rewriteFunction, walkFunction, walker } from "./walk.js";
+import {
+    rewriteFunction,
+    someExpression,
+    walkFunction,
+    walker,
+} from "./walk.js";
 import { closedCallValue, liftedUniformName } from "./shader-builders.js";
 import {
     engineHandleKind,
@@ -954,17 +963,17 @@ export interface EngineReach {
     adaptations(features: readonly Feature[]): CompileAdaptation[];
 }
 
+/** A packaged fetch's response at generation (`documentValue`): its file's text. */
+class FetchedText {
+    constructor(readonly text: string) {}
+}
+
 /**
  * The spellings the reach records by node, which emission spells once:
  * a node walked on several paths (a loop's iterations, a function's calls)
  * spells the same on each (`same`, its spelling compared), or refuses;
  * where a spelling cannot be compared, a second record refuses.
  */
-/** A packaged fetch's response at generation (`documentValue`): its file's text. */
-class FetchedText {
-    constructor(readonly text: string) {}
-}
-
 class PathSpellings<K, V> extends Map<K, V> {
     constructor(
         private readonly site: (key: K) => ts.Node,
@@ -989,11 +998,6 @@ class PathSpellings<K, V> extends Map<K, V> {
     }
 }
 
-/**
- * A prepared call spelled over placeholders of its operands (`probedOperand`):
- * what generation decided of it, which two paths compare. One that refuses
- * over them compares with none.
- */
 /** The feature an engine object's property read its property rule spells reaches. */
 function helperReadFeature(
     owner: EngineObjectKind,
@@ -1007,6 +1011,11 @@ function helperReadFeature(
     )?.feature;
 }
 
+/**
+ * A prepared call spelled over placeholders of its operands (`probedOperand`):
+ * what generation decided of it, which two paths compare. One that refuses
+ * over them compares with none.
+ */
 function probedCall(spell: PreparedCall, call: IrExpression): string {
     try {
         return spell(
@@ -1326,12 +1335,6 @@ const THIN_INSTANCE_OPERATIONS: ReadonlySet<string> = new Set([
     "removeThinInstance",
 ]);
 
-/** The intrinsics creating an element of a tag. */
-const CREATE_ELEMENT: readonly string[] = [
-    "document.createElement",
-    "Document.prototype.createElement",
-];
-
 /**
  * The tag, in lower case, of the element a local never reassigned holds
  * from its creation (`const sheet = document.createElement("style")`);
@@ -1344,20 +1347,9 @@ function createdElementTag(expression: IrExpression): string | undefined {
     return created && creationTag(created);
 }
 
-/** The tag, in lower case, an element creation (`document.createElement("style")`) names. */
+/** The tag, in lower case, an element creation (`document.createElement("style")`) names (`elementCreation`). */
 function creationTag(expression: IrExpression): string | undefined {
-    const call = unview(expression);
-    if (
-        call.kind !== "call" ||
-        call.callee.kind !== "intrinsic" ||
-        !CREATE_ELEMENT.includes(call.callee.name)
-    )
-        return undefined;
-    const [tag] = call.arguments;
-    const known = tag && !tag.spread ? unview(tag.value) : undefined;
-    return known?.kind === "constant" && typeof known.value === "string"
-        ? known.value.toLowerCase()
-        : undefined;
+    return elementCreation(expression)?.tag;
 }
 
 /**
@@ -1924,8 +1916,14 @@ function reachInnerMarkup(
     };
     for (const fn of program.functions)
         walkFunction(fn, (expression) => {
-            if (isWindowNavigation(expression, checker))
-                navigates(expression.node);
+            // A host page's link looked up by its id is a link whatever its
+            // declared type: its href store is spelled as one (`link-href`).
+            const navigation = windowNavigation(expression, checker, (object) =>
+                location.hostTags.get(pageElementId(object) ?? ""),
+            );
+            if (navigation) navigates(expression.node);
+            if (navigation === "page-link")
+                storeSpellings.set(expression, { kind: "link-href" });
             if (
                 expression.kind !== "assign" ||
                 expression.target.kind !== "property"
@@ -1936,19 +1934,6 @@ function reachInnerMarkup(
                 isUiElement(checker, expression.target.object.type)
             )
                 stores.push(expression);
-            // A host page's link looked up by its id is a link whatever its
-            // declared type (`link-href`): its href store navigates.
-            if (
-                expression.target.name === "href" &&
-                ["a", "area"].includes(
-                    location.hostTags.get(
-                        pageElementId(expression.target.object) ?? "",
-                    ) ?? "",
-                )
-            ) {
-                storeSpellings.set(expression, { kind: "link-href" });
-                navigates(expression.node);
-            }
         });
     if (stores.length === 0) return;
     // A flat markup a store builds.
@@ -2794,11 +2779,8 @@ function reachOnce(
                 : read;
         const knownValue = source && generationValue(source);
         const lanes =
-            slot.count > 1 &&
-            isGenerationList(knownValue) &&
-            knownValue.length === slot.count &&
-            knownValue.every((lane) => typeof lane === "number")
-                ? knownValue.map((lane) => floatLiteral(Number(lane)))
+            slot.count > 1
+                ? numberLanes(knownValue, slot.count)?.map(floatLiteral)
                 : undefined;
         // A value typed as a tuple of exactly the uniform's lanes, read lane
         // by lane at run time.
@@ -3174,14 +3156,12 @@ function reachOnce(
             site,
         );
     };
-    const fail = (node: ts.Node, message: string): never =>
-        refuse(node, message);
     const assetContext = {
         assets,
         assetOutputs: new Map(),
         assetPayloads,
         cppString: stringLiteral,
-        fail,
+        fail: refuse,
         options,
         hasFeature: (feature: Feature) => features.has(feature),
         isInRuntimeControlFlow: () => unorderedDepth > 0,
@@ -3204,7 +3184,7 @@ function reachOnce(
         assetRegistry,
         assetPayloads,
         options,
-        fail,
+        fail: refuse,
         reachFeature,
     };
     /** The retained UI's style lowering (`UiStyleLowering`). */
@@ -3213,7 +3193,7 @@ function reachOnce(
         // A refusal of the host page's markup is the entry's.
         attributeRefusalsTo: (_site, materialize) => materialize(),
         cppString: stringLiteral,
-        fail,
+        fail: refuse,
         failAtFile: (message) => refuse(sourceFile, message),
         options: options.hostPage ? { hostPage: options.hostPage } : {},
         reachFeature,
@@ -4041,14 +4021,6 @@ function reachOnce(
             pluginListAttachCpp(engine, created, signature, members, held);
     };
     /**
-     * A node material's graph from its options: an inline JSON string, or
-     * the module export generation runs (`executedModuleReference`); its
-     * `textures`, an object literal of Texture2D storage keyed by the
-     * binding names the graph reads them under; its `blockLoader`
-     * (`nodeBlockEmitters`), which generation consumes; its shadow
-     * generators (`nodeMaterialShadowLights`). Any other option refuses.
-     */
-    /**
      * The value a local holds where `read` reads it, from its declaration
      * on in the block declaring it (`documentValue`): a fetched response
      * or a primitive it never reassigns holds its initializer's; another
@@ -4316,6 +4288,14 @@ function reachOnce(
             : document;
     };
 
+    /**
+     * A node material's graph from its options: an inline JSON string, or
+     * the module export generation runs (`executedModuleReference`); its
+     * `textures`, an object literal of Texture2D storage keyed by the
+     * binding names the graph reads them under; its `blockLoader`
+     * (`nodeBlockEmitters`), which generation consumes; its shadow
+     * generators (`nodeMaterialShadowLights`). Any other option refuses.
+     */
     const nodeMaterialDocument = (
         bag: IrExpression | undefined,
         site: ts.Node,
@@ -4715,8 +4695,8 @@ function reachOnce(
     };
     /** A linear-RGB tuple's lanes, when generation knows all three. */
     const knownColor3 = (value: IrExpression): Color3Lanes | undefined => {
-        const lanes = knownLanes(value, 3);
-        return lanes?.length === 3 ? lanes : undefined;
+        const lanes = numberLanes(generationValue(value), 3);
+        return lanes && [lanes[0]!, lanes[1]!, lanes[2]!];
     };
     /**
      * A texture a native slot takes as a `bbl::FileTexture` or a
@@ -4933,10 +4913,6 @@ function reachOnce(
             });
             return attaches;
         }));
-    /**
-     * An engine operation, its arguments reached first; `atRunTime` where
-     * the reach does not walk it once in run order (`constructAt`).
-     */
     /** The scene mesh each clone out of run order records (`recordMeshClone`), by its call. */
     const runTimeClones = new Map<IrExpression, number>();
     /**
@@ -5325,6 +5301,10 @@ function reachOnce(
             );
         }
     };
+    /**
+     * An engine operation, its arguments reached first; `atRunTime` where
+     * the reach does not walk it once in run order (`constructAt`).
+     */
     const operation = (
         name: string,
         call: IrExpression,
@@ -6267,12 +6247,15 @@ function reachOnce(
                         "createStorageBuffer takes options records generation knows here.",
                     );
                 for (const fields of literals)
-                    for (const [key, value] of fields) {
-                        if (!COMPUTE_STORAGE_BUFFER.optionNames.includes(key))
-                            return refuse(
+                    for (const [key, value] of closedFields(
+                        fields,
+                        COMPUTE_STORAGE_BUFFER.optionNames,
+                        (key, value) =>
+                            refuse(
                                 value.node,
                                 COMPUTE_STORAGE_BUFFER.optionRefusal(key),
-                            );
+                            ),
+                    )) {
                         if (
                             !holdsOnly(value.type, [
                                 key === "label" ? "string" : "boolean",
@@ -6286,7 +6269,7 @@ function reachOnce(
                     }
                 const sourceCpp = (value: string): string => {
                     const typed = [...kinds].filter(
-                        (kind): kind is StorageElement => kind !== "number",
+                        (kind): kind is TypedArrayElement => kind !== "number",
                     );
                     const array = typed.length
                         ? `bbl::storage_buffer_source(${typedArrayOfCpp(typed, value, "createStorageBuffer's source")})`
@@ -6351,7 +6334,7 @@ function reachOnce(
                     "updateStorageBuffer's data is a Float32Array, Uint32Array, Uint16Array or Uint8Array here.";
                 if (data) storageDataKinds(data, kinds, refusal);
                 const typed = [...kinds].filter(
-                    (kind): kind is StorageElement => kind !== "number",
+                    (kind): kind is TypedArrayElement => kind !== "number",
                 );
                 if (!data || kinds.has("number") || typed.length === 0)
                     return refuse(data?.node ?? call.node, refusal);
@@ -6878,16 +6861,12 @@ function reachOnce(
                               `Shadow-only ${key} is a number generation knows.`,
                           );
                 };
-                for (const [key, value] of fields)
-                    if (
-                        !(SHADOW_ONLY.options as readonly string[]).includes(
-                            key,
-                        )
-                    )
-                        refuse(
-                            value.node,
-                            `setShadowOnly's option '${key}' is not reached.`,
-                        );
+                closedFields(fields, SHADOW_ONLY.options, (key, value) =>
+                    refuse(
+                        value.node,
+                        `setShadowOnly's option '${key}' is not reached.`,
+                    ),
+                );
                 const colorField = fields.get("color");
                 const shadowOnly = {
                     color: colorField
@@ -6951,16 +6930,12 @@ function reachOnce(
                     ? (objectFields(bag) ??
                       refuse(bag.node, PBR_LIGHTMAP_REFUSALS.options))
                     : new Map<string, IrExpression>();
-                for (const [key, value] of fields)
-                    if (
-                        ![
-                            "level",
-                            "coordIndex",
-                            "useAsShadowmap",
-                            "gamma",
-                        ].includes(key)
-                    )
-                        refuse(value.node, PBR_LIGHTMAP_REFUSALS.options);
+                closedFields(
+                    fields,
+                    ["level", "coordIndex", "useAsShadowmap", "gamma"],
+                    (_key, value) =>
+                        refuse(value.node, PBR_LIGHTMAP_REFUSALS.options),
+                );
                 const known = <T>(
                     key: string,
                     fallback: T,
@@ -9347,13 +9322,10 @@ function reachOnce(
             case "setSprite2DShaderParams":
             case "setBillboardShaderParams": {
                 const value = argument(call, 1);
-                const known = value && generationValue(value);
-                const lanes =
-                    isGenerationList(known) &&
-                    known.length === 4 &&
-                    known.every((lane) => typeof lane === "number")
-                        ? known.map((lane) => floatLiteral(Number(lane)))
-                        : undefined;
+                const lanes = numberLanes(
+                    value && generationValue(value),
+                    4,
+                )?.map(floatLiteral);
                 preparedCalls.set(call, (engine, operands) => {
                     const at = spelledOperand(call, name, operands);
                     // An array literal's lanes, else a held list's first four.
@@ -11647,16 +11619,6 @@ function reachOnce(
             );
     };
     /**
-     * A store the reach records (`RECORDED_STORES`), on what it reached of
-     * its object (`owner`), in run order or out of it (`ordered`). On an
-     * object the reach does not know: a store to a program object's own
-     * property (a type no engine handle's) is not the engine's, and a record
-     * field that composes nothing, on a material whose type view proves its
-     * family (`materialTypeFamily`), is one store at
-     * run time that records nothing; another refuses, as does a scene's
-     * camera out of run order, which run order settles.
-     */
-    /**
      * Each arc-rotate camera's construction and the scalar stores run
      * order made on it, while generation knows them all
      * (`arcRotateProgram`): what a
@@ -11800,11 +11762,6 @@ function reachOnce(
                 "A camera written out of run order, in a program whose flow-map node-particle build replays the scene's camera, is not reached yet.",
             );
     };
-    /**
-     * A store to a node-particle system in run order: a scalar the bake
-     * replays as a step (`recordParticleScalar`), or its texture
-     * (`recordParticleTexture`).
-     */
     /** The stores on a native set's system, spelled at run time (`native-particle-scalar`). */
     const nativeParticleStores = new Set<IrExpression>();
     /** What run-time stores of a native set's program read at generation only: a system, a saved generator. */
@@ -11923,6 +11880,11 @@ function reachOnce(
                 : assign.value,
         );
     };
+    /**
+     * A store to a node-particle system in run order: a scalar the bake
+     * replays as a step (`recordParticleScalar`), or its texture
+     * (`recordParticleTexture`).
+     */
     const particleSystemStore = (
         owner: Reached & { kind: "particle-system" },
         name: string,
@@ -12032,6 +11994,16 @@ function reachOnce(
     /** The mesh id stores and light include-set stores reached, each whether in run order. */
     const idStores: boolean[] = [];
     const includeStores: boolean[] = [];
+    /**
+     * A store the reach records (`RECORDED_STORES`), on what it reached of
+     * its object (`owner`), in run order or out of it (`ordered`). On an
+     * object the reach does not know: a store to a program object's own
+     * property (a type no engine handle's) is not the engine's, and a record
+     * field that composes nothing, on a material whose type view proves its
+     * family (`materialTypeFamily`), is one store at
+     * run time that records nothing; another refuses, as does a scene's
+     * camera out of run order, which run order settles.
+     */
     const recordedStore = (
         stored: IrExpression & { kind: "assign" },
         target: Extract<
@@ -12150,10 +12122,8 @@ function reachOnce(
         // stored (`includedMeshesDefinition`); the pin joins them at each
         // frame, so an id written after a set, or either out of run order
         // while the other is written, is not reached.
-        if (
-            (owner?.kind === "mesh" || owner?.kind === "runtime-mesh") &&
-            name === "id"
-        ) {
+        const joined = joinedStoreKind(owner?.kind, name);
+        if (joined === "mesh-id") {
             if (includeStores.length > 0)
                 refuse(
                     stored.node,
@@ -12161,7 +12131,7 @@ function reachOnce(
                 );
             idStores.push(ordered);
         }
-        if (owner?.kind === "light" && name === "includedOnlyMeshIds") {
+        if (joined === "light-include") {
             const set = unview(stored.value);
             if (
                 stored.operator !== undefined ||
@@ -12210,10 +12180,6 @@ function reachOnce(
         );
     };
 
-    /**
-     * The program function a call calls: by name, or through a local
-     * declared once with one (`callbackFunction`).
-     */
     /**
      * What run order bound to a field of an object literal, where nothing
      * writes the field (`unwrittenField`); an array literal there only while
@@ -13072,7 +13038,7 @@ function reachOnce(
         const fill = recursiveMeshFlattenFill(
             read.local.declaration,
             checker,
-            fail,
+            refuse,
         );
         const [owner, ...others] = fill
             ? (entitiesOwners.get(fill.entities) ?? [])
@@ -13459,7 +13425,7 @@ function reachOnce(
                 : undefined;
         return (
             list !== undefined &&
-            recursiveMeshFlattenFill(list, checker, fail)?.entities ===
+            recursiveMeshFlattenFill(list, checker, refuse)?.entities ===
                 read.node
         );
     };
@@ -16034,14 +16000,6 @@ function reachOnce(
         const iterated = loopIterable(read.local);
         return iterated && elementOf(boundValue(iterated));
     };
-    /**
-     * How an engine operation reaches out of run order: `whole`, as in run
-     * order, where it records nothing per call (`recordsNothingPerCall`, a
-     * mesh's `addToScene`) or the same at every call (a caster list the
-     * run builds); `profile` where a factory with a runtime
-     * profile constructs (`constructAtRunTime`); undefined where it does
-     * not reach there.
-     */
     /** Whether a value is a native set (`withNodeParticleEmitterProvider`). */
     const nativeParticleSet = (value: IrExpression | undefined): boolean => {
         const set = value && boundValue(value);
@@ -16092,6 +16050,14 @@ function reachOnce(
             sceneManifest.reachedNodeParticles.sets[system.set]?.native === true
         );
     };
+    /**
+     * How an engine operation reaches out of run order: `whole`, as in run
+     * order, where it records nothing per call (`recordsNothingPerCall`, a
+     * mesh's `addToScene`) or the same at every call (a caster list the
+     * run builds); `profile` where a factory with a runtime
+     * profile constructs (`constructAtRunTime`); undefined where it does
+     * not reach there.
+     */
     const outOfOrderReach = (
         name: string,
         call: IrExpression,
@@ -16381,12 +16347,6 @@ function reachOnce(
         return value;
     };
     /**
-     * What the reach knows of a value out of run order: what run order
-     * bound to a local never reassigned, else what the engine operation it
-     * was declared with reached (`constructAt`), or what a program
-     * function running engine operations returns (`runtimeReturn`).
-     */
-    /**
      * The method a call on a class instance runs (`cache.get(key)`): the
      * class its receiver's type declares, its sole method of the name
      * (`soleClassMethod`); undefined otherwise.
@@ -16526,6 +16486,12 @@ function reachOnce(
             fn && !fn.async && !fn.generator ? returnedLast(fn) : undefined;
         return last && runtimeValue(last.returned);
     };
+    /**
+     * What the reach knows of a value out of run order: what run order
+     * bound to a local never reassigned, else what the engine operation it
+     * was declared with reached (`constructAt`), or what a program
+     * function running engine operations returns (`runtimeReturn`).
+     */
     const runtimeValue = (
         value: IrExpression | undefined,
     ): Reached | undefined => {
@@ -17802,15 +17768,17 @@ function reachOnce(
                 {
                     hasMainEntry: facts.entryWrapper !== undefined,
                     erasedBrowserExpressions: positions(facts.erasedBrowser),
-                    erasedBrowserInstrumentation: new Set(),
                     unwrappedAwaitExpressions: positions(facts.settledAwaits),
-                    jsDataReached: false,
-                    fileReaderReached: false,
+                    fileReaderReached: someExpression(
+                        program,
+                        (expression) =>
+                            expression.kind === "new-intrinsic" &&
+                            expression.name === "FileReader",
+                    ),
                     jsRandomReached,
                     browserTextureFunctions: new Set(bakedTextures.producers),
                     executedVideoFunctions: bakedVideoProducers,
                     canvasReadbackFunctions: new Set(bakedReadbacks.producers),
-                    defaultRenderTaskAdapted: false,
                     options: {},
                     assets,
                     sceneManifest,
@@ -18164,16 +18132,18 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's uniforms are a list.");
     const uniforms = uniformList.map((entry, index): string => {
         if (typeof entry === "string") return entry;
-        if (!isGenerationRecord(entry))
-            return fail(
-                "Shader uniforms must be string or typed object literals.",
-            );
-        for (const name of Object.keys(entry))
-            if (!["name", "type", "defaultValue"].includes(name))
+        const { name, type, defaultValue } = knownOptionRecord(
+            entry,
+            ["name", "type", "defaultValue"],
+            () =>
+                fail(
+                    "Shader uniforms must be string or typed object literals.",
+                ),
+            () =>
                 fail(
                     "Typed shader uniforms support name, type, and defaultValue.",
-                );
-        const { name, type, defaultValue } = entry;
+                ),
+        );
         if (typeof name !== "string" || typeof type !== "string")
             return fail("Typed shader uniforms require name and type.");
         const runtimeDefault = runtimeDefaultEntries.has(index);
@@ -18219,25 +18189,19 @@ function sceneShaderMaterial(
         return fail("createShaderMaterial's samplers are a list.");
     const samplerDeclarations = samplerList.map(
         (entry): CompiledShaderSampler => {
-            const declaration =
-                typeof entry === "string" ? { name: entry } : entry;
-            if (!isGenerationRecord(declaration))
-                return fail(
-                    "Shader samplers must be names or declaration object literals.",
+            const { name, sampleType, viewDimension, comparison } =
+                knownOptionRecord(
+                    typeof entry === "string" ? { name: entry } : entry,
+                    ["name", "sampleType", "viewDimension", "comparison"],
+                    () =>
+                        fail(
+                            "Shader samplers must be names or declaration object literals.",
+                        ),
+                    (key) =>
+                        fail(
+                            `Shader sampler declaration does not support '${key}'.`,
+                        ),
                 );
-            for (const key of Object.keys(declaration))
-                if (
-                    ![
-                        "name",
-                        "sampleType",
-                        "viewDimension",
-                        "comparison",
-                    ].includes(key)
-                )
-                    fail(
-                        `Shader sampler declaration does not support '${key}'.`,
-                    );
-            const { name, sampleType, viewDimension, comparison } = declaration;
             if (typeof name !== "string")
                 return fail("Shader sampler declaration requires a name.");
             if (
@@ -18443,15 +18407,15 @@ function runtimeDefaultUniforms(
     return entries;
 }
 
+/** A write of a local reading the local itself (`writtenValue`): it adds nothing to the join. */
+const SELF_WRITE = Symbol("self-write");
+
 /**
  * What a run-time selection between two materials gives (a case split's
  * creations, `splitCreationCases`): for two shader materials of
  * variants generation knows, the material drawing any of them; undefined
  * for any other pair.
  */
-/** A write of a local reading the local itself (`writtenValue`): it adds nothing to the join. */
-const SELF_WRITE = Symbol("self-write");
-
 function selectedMaterial(
     left: Reached | undefined,
     right: Reached | undefined,
@@ -18568,14 +18532,15 @@ const SHADER_MATERIAL_OPTIONS_REACHED: readonly string[] = [
 function effectWrapperDescriptor(value: IrExpression) {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const known = generationValue(value);
-    if (!isGenerationRecord(known))
-        return fail(
-            "createEffectWrapper's descriptor is not an object generation knows here.",
-        );
-    for (const name of Object.keys(known))
-        if (!["name", "fragmentWGSL", "bindings", "blend"].includes(name))
-            fail(`createEffectWrapper's '${name}' is not reached yet.`);
+    const known = knownOptionRecord(
+        generationValue(value),
+        ["name", "fragmentWGSL", "bindings", "blend"],
+        () =>
+            fail(
+                "createEffectWrapper's descriptor is not an object generation knows here.",
+            ),
+        (name) => fail(`createEffectWrapper's '${name}' is not reached yet.`),
+    );
     const { name, fragmentWGSL } = known;
     const bindings = knownList(known.bindings ?? []);
     if (name !== undefined && typeof name !== "string")
@@ -18666,16 +18631,18 @@ function effectWrapperDescriptor(value: IrExpression) {
 function effectRendererOptions(value: IrExpression): string {
     const site = value.node;
     const fail = (message: string): never => refuse(site, message);
-    const known = generationValue(value);
-    if (!isGenerationRecord(known))
-        return fail(
-            "createEffectRenderer's options are not an object generation knows here.",
-        );
-    for (const name of Object.keys(known))
-        if (!["name", "clear", "clearColor"].includes(name))
+    const known = knownOptionRecord(
+        generationValue(value),
+        ["name", "clear", "clearColor"],
+        () =>
+            fail(
+                "createEffectRenderer's options are not an object generation knows here.",
+            ),
+        (name) =>
             fail(
                 `createEffectRenderer's '${name}' is not reached yet: the per-frame 'update' callback is not lowered.`,
-            );
+            ),
+    );
     const { clear, clearColor } = known;
     if (clear !== undefined && typeof clear !== "boolean")
         fail("createEffectRenderer's clear takes a boolean.");
@@ -18704,25 +18671,23 @@ function spriteAtlasOptions(
     value: IrExpression,
     site: ts.Node,
 ): SpriteAtlasLoadOptions {
-    const known = generationValue(value);
-    if (!isGenerationRecord(known))
-        return refuse(
-            value.node,
-            "loadSpriteAtlas's options are not an object generation knows here.",
-        );
-    const fail = (node: ts.Node, message: string): never =>
-        refuse(node, message);
-    for (const name of Object.keys(known))
-        if (
-            ![
-                "gridSize",
-                "sampling",
-                "premultipliedAlpha",
-                "premultiplyOnLoad",
-                "textureOptions",
-            ].includes(name)
-        )
-            refuse(site, `loadSpriteAtlas's '${name}' is not reached yet.`);
+    const known = knownOptionRecord(
+        generationValue(value),
+        [
+            "gridSize",
+            "sampling",
+            "premultipliedAlpha",
+            "premultiplyOnLoad",
+            "textureOptions",
+        ],
+        () =>
+            refuse(
+                value.node,
+                "loadSpriteAtlas's options are not an object generation knows here.",
+            ),
+        (name) =>
+            refuse(site, `loadSpriteAtlas's '${name}' is not reached yet.`),
+    );
     const grid = numberLanes(known.gridSize, 2);
     if (!grid)
         return refuse(
@@ -18736,20 +18701,26 @@ function spriteAtlasOptions(
             refuse(site, `loadSpriteAtlas's ${name} takes a boolean.`);
         return { [name]: String(field) };
     };
-    const textureOptions = known.textureOptions ?? {};
-    if (!isGenerationRecord(textureOptions))
-        return refuse(site, "loadSpriteAtlas's textureOptions is an object.");
-    for (const name of Object.keys(textureOptions))
-        if (name !== "addressModeU" && name !== "addressModeV")
+    const textureOptions = knownOptionRecord(
+        known.textureOptions ?? {},
+        ["addressModeU", "addressModeV"],
+        () => refuse(site, "loadSpriteAtlas's textureOptions is an object."),
+        (name) =>
             refuse(
                 site,
                 `loadSpriteAtlas textureOptions '${name}' is not lowered.`,
-            );
+            ),
+    );
     const addressMode = (name: "addressModeU" | "addressModeV") => {
         const mode = textureOptions[name] ?? loadSpriteAtlasDefaults()[name];
         if (typeof mode !== "string")
             return refuse(site, `loadSpriteAtlas's ${name} takes a string.`);
-        return tableEntry({ fail }, spriteAtlasAddressMode(name), mode, site);
+        return tableEntry(
+            { fail: refuse },
+            spriteAtlasAddressMode(name),
+            mode,
+            site,
+        );
     };
     const sampling = known.sampling;
     if (sampling !== undefined && typeof sampling !== "string")
@@ -18760,7 +18731,7 @@ function spriteAtlasOptions(
         ...(typeof sampling === "string"
             ? {
                   sampling: tableEntry(
-                      { fail },
+                      { fail: refuse },
                       spriteAtlasSampling,
                       sampling,
                       site,
@@ -18975,11 +18946,6 @@ function postProcessTextures(name: string): readonly string[] {
     );
 }
 
-/**
- * A frame-graph task's descriptor, an object literal, as generation knows
- * it (`TaskDescriptor`): a value it does not know refuses where the pass
- * composition takes it.
- */
 /** One name's store of a store by a key of several names (`EngineReach.keyedStores`). */
 export type KeyedStore = IrExpression & {
     readonly kind: "assign";
@@ -19028,6 +18994,11 @@ function ssaoReachedRecord(
     return undefined;
 }
 
+/**
+ * A frame-graph task's descriptor, an object literal, as generation knows
+ * it (`TaskDescriptor`): a value it does not know refuses where the pass
+ * composition takes it.
+ */
 function reachedTaskDescriptor(
     options: IrExpression,
     enumMember: PinnedEnumMember,
@@ -19377,12 +19348,9 @@ function shadowGeneratorOptions(
         >();
         const sizes: Record<string, number> = {};
         const names = [...spec.options, ...(spec.unread ?? [])];
-        for (const [name, value] of each.fields) {
-            if (!names.includes(name))
-                refuse(
-                    options.node,
-                    `${spec.article} has no option '${name}'.`,
-                );
+        for (const [name, value] of closedFields(each.fields, names, (name) =>
+            refuse(options.node, `${spec.article} has no option '${name}'.`),
+        )) {
             if (other && !shared(value, other) && hasEffects(value, false))
                 refuse(value.node, CONDITIONAL_OPTIONS.plainValues);
             const generation = generationValue(value);
@@ -20082,9 +20050,8 @@ function realmTextureLoadCpp(load: string): string {
     return `bbl::ir::promise_boxed(bbl::pal::rejecting_load([&] { return ${load}; }))`;
 }
 
-/** A storage buffer's data element: an engine operation's, or a byte view's. */
-type StorageElement = TypedArrayElement | "u8";
-type StorageDataKind = "number" | StorageElement;
+/** A storage buffer's data: a byte length, or a typed array of an engine operation's element. */
+type StorageDataKind = "number" | TypedArrayElement;
 
 /**
  * The kinds the types of a storage buffer's data prove (`createStorageBuffer`'s
@@ -20100,8 +20067,7 @@ function storageDataKinds(
     for (const each of possibleExpressions(data) ?? [])
         for (const member of unionMembers(each.type)) {
             const name = member.symbol?.getName();
-            const element =
-                name === "Uint8Array" ? "u8" : typedArrayElementNamed(name);
+            const element = typedArrayElementNamed(name);
             if (holdsOnly(member, ["number"])) kinds.add("number");
             else if (element) kinds.add(element);
             else refuse(each.node, refusal);
@@ -20110,11 +20076,11 @@ function storageDataKinds(
 
 /** A value read at run time as a typed array of one of `kinds` (`bbl::ir::typed_array_of`), `what` naming it in its TypeError. */
 function typedArrayOfCpp(
-    kinds: readonly StorageElement[],
+    kinds: readonly TypedArrayElement[],
     value: string,
     what: string,
 ): string {
-    return `bbl::ir::typed_array_of<${kinds.map((kind) => (kind === "u8" ? "std::uint8_t" : TYPED_ARRAY_ELEMENTS[kind].cpp)).join(", ")}>(${value}, ${stringLiteral(what)})`;
+    return `bbl::ir::typed_array_of<${kinds.map((kind) => typedArrayElementCpp(kind)).join(", ")}>(${value}, ${stringLiteral(what)})`;
 }
 
 function spelledOperand(
@@ -20479,7 +20445,7 @@ function computeBindingResourceCpp(
             ? COMPUTE_BINDING_SET.wholeBufferCpp(unboxed(shape.handle, value))
             : unboxed(shape.handle, value);
     const read = (key: string) =>
-        `[&]() { bbl::ir::PropertyCache cache; return bbl::ir::get(${value}, ${stringLiteral(key)}, cache); }()`;
+        `bbl::ir::get(${value}, ${stringLiteral(key)})`;
     return `bbl::ComputeBufferRange{${COMPUTE_BINDING_SET.bufferReferenceCpp(unboxed(shape.buffer, read("buffer")))}, ${[
         "offset",
         "size",
@@ -20738,15 +20704,16 @@ function hdrEnvironmentOptions(
     site: ts.Node,
 ): HdrEnvironmentLoadOptions {
     if (!value) return NO_HDR_ENVIRONMENT_OPTIONS;
-    const known = generationValue(value);
-    if (!isGenerationRecord(known))
-        return refuse(
-            value.node,
-            "loadHdrEnvironment's options are not an object generation knows here.",
-        );
-    for (const name of Object.keys(known))
-        if (!HDR_ENVIRONMENT_OPTION_NAMES.includes(name))
-            refuse(site, `loadHdrEnvironment has no option ${name}.`);
+    const known = knownOptionRecord(
+        generationValue(value),
+        HDR_ENVIRONMENT_OPTION_NAMES,
+        () =>
+            refuse(
+                value.node,
+                "loadHdrEnvironment's options are not an object generation knows here.",
+            ),
+        (name) => refuse(site, `loadHdrEnvironment has no option ${name}.`),
+    );
     const number = (name: string): number | undefined => {
         const field = known[name];
         if (field !== undefined && typeof field !== "number")
@@ -20817,15 +20784,16 @@ function environmentOptions(
     runtimeBrdf = false,
 ): EnvironmentLoadOptions {
     if (!value) return NO_ENVIRONMENT_OPTIONS;
-    const known = runtimeBrdf
-        ? knownFieldsBut(value, "brdfUrl")
-        : generationValue(value);
-    if (!isGenerationRecord(known))
-        return refuse(
-            value.node,
-            "loadEnvironment's options are not an object generation knows here.",
-        );
-    const fields = known;
+    const fields = knownOptionRecord(
+        runtimeBrdf ? knownFieldsBut(value, "brdfUrl") : generationValue(value),
+        ENVIRONMENT_OPTION_NAMES,
+        () =>
+            refuse(
+                value.node,
+                "loadEnvironment's options are not an object generation knows here.",
+            ),
+        (name) => refuse(site, `loadEnvironment has no option ${name}.`),
+    );
     const text = (name: string): string => {
         const field = fields[name];
         if (field === undefined) return "";
@@ -20840,9 +20808,6 @@ function environmentOptions(
             refuse(site, `loadEnvironment's ${name} takes a boolean.`);
         return field;
     };
-    for (const name of Object.keys(fields))
-        if (!ENVIRONMENT_OPTION_NAMES.includes(name))
-            refuse(site, `loadEnvironment has no option ${name}.`);
     const size = fields.skyboxSize;
     if (size !== undefined && typeof size !== "number")
         refuse(site, "loadEnvironment's skyboxSize takes a number.");
@@ -20895,20 +20860,21 @@ function knownBlendState(
     )
         return fail("A blend state requires color and alpha components.");
     return blendStateOf((side) => {
-        const component = blend[side];
-        if (!isGenerationRecord(component))
-            return fail(`A blend state requires ${side}.`);
+        const component = knownOptionRecord(
+            blend[side],
+            ["operation", "srcFactor", "dstFactor"],
+            () => fail(`A blend state requires ${side}.`),
+            () =>
+                fail(
+                    "Blend components accept operation, srcFactor and dstFactor.",
+                ),
+        );
         const literal = (name: "operation" | "srcFactor" | "dstFactor") => {
             const value = component[name];
             return value === undefined || typeof value === "string"
                 ? value
                 : fail(`A blend component's ${name} is a string literal.`);
         };
-        for (const name of Object.keys(component))
-            if (!["operation", "srcFactor", "dstFactor"].includes(name))
-                fail(
-                    "Blend components accept operation, srcFactor and dstFactor.",
-                );
         return {
             operation: literal("operation"),
             srcFactor: literal("srcFactor"),
@@ -20943,28 +20909,6 @@ const MATERIAL_COMPOSITION_STORES: readonly string[] = [
     "backFaceCulling",
     "disableLighting",
 ];
-
-/**
- * A scene mesh's deformation stores (`recordSceneMeshDeformation`): the
- * property, the creation whose result it attaches, the deformation
- * composition reads and the feature.
- */
-const MESH_DEFORMATIONS = [
-    {
-        property: "morphTargets",
-        value: "morph-targets",
-        creation: "createMorphTargets",
-        deformation: "morphTargets",
-        feature: "mesh:morph-targets",
-    },
-    {
-        property: "skeleton",
-        value: "scene-skeleton",
-        creation: "createSkeleton",
-        deformation: "skinned",
-        feature: SCENE_SKELETON.feature,
-    },
-] as const;
 
 /** A node-particle system's lifecycle and animation steps, which a native set's system runs at run time. */
 const NATIVE_PARTICLE_STEPS: readonly string[] = [
@@ -21111,17 +21055,31 @@ function flatString(
 }
 
 /**
- * A store whose place in run order the engine's state reads: a mesh's id
- * or a light's include set, which join when the set is stored
+ * The stores the engine's state joins, by their owner's kind: a mesh's id
+ * and a light's include set, which join when the set is stored
  * (`includedMeshesDefinition`).
  */
+function joinedStoreKind(
+    owner: string | undefined,
+    name: string,
+): "mesh-id" | "light-include" | undefined {
+    if ((owner === "mesh" || owner === "runtime-mesh") && name === "id")
+        return "mesh-id";
+    if (owner === "light" && name === "includedOnlyMeshIds")
+        return "light-include";
+    return undefined;
+}
+
+/** A store whose place in run order the engine's state reads (`joinedStoreKind`). */
 function joinedStore(expression: IrExpression): boolean {
     return (
         engineStore(expression) &&
         expression.kind === "assign" &&
         expression.target.kind === "property" &&
-        (expression.target.name === "id" ||
-            expression.target.name === "includedOnlyMeshIds")
+        joinedStoreKind(
+            engineHandleKind(expression.target.object.type),
+            expression.target.name,
+        ) !== undefined
     );
 }
 

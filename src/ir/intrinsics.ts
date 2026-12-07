@@ -6,17 +6,19 @@
  */
 import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import {
-    DISPATCH_CUSTOM_EVENTS,
-    FORM_NAMED_ITEM,
-    GLOBAL_DEFINE_PROPERTY,
     generationValue,
     type GenerationValue,
     possibleValues,
     recordMember,
     UNKNOWN_AT_GENERATION,
     unview,
-    WINDOW_HOOK,
 } from "./engine.js";
+import {
+    DISPATCH_CUSTOM_EVENTS,
+    FORM_NAMED_ITEM,
+    GLOBAL_DEFINE_PROPERTY,
+    WINDOW_HOOK,
+} from "./synthetic-intrinsics.js";
 import type { IrArgument, IrExpression, IrFunction } from "./model.js";
 import {
     defineHostAccessor,
@@ -195,6 +197,19 @@ export function structOf(kind: Held): number | undefined {
 /** The elements a native array holds. */
 export function elementsOf(kind: Held): Held | undefined {
     return heldSuffix(kind, "array:") as Held | undefined;
+}
+
+/** A primitive or native value that may be absent: the absent value it stands for, and its value's kind. */
+export function optionalOf(
+    kind: Held,
+): { readonly absent: "null" | "undefined"; readonly value: Held } | undefined {
+    const match = /^optional:(null|undefined):(.+)$/.exec(kind);
+    return match
+        ? {
+              absent: match[1] as "null" | "undefined",
+              value: match[2] as Held,
+          }
+        : undefined;
 }
 
 /** The `key|value` pair of kinds a held kind of `prefix` names. */
@@ -465,6 +480,15 @@ const NATIVE_ARRAY_CALLBACKS = [
     ["sort", undefined],
 ] as const;
 
+/** The index of the callback a native array method calls with each element (`NATIVE_ARRAY_CALLBACKS`), where it takes one. */
+export function nativeArrayCallbackIndex(name: string): number | undefined {
+    return NATIVE_ARRAY_CALLBACKS.some(
+        ([method]) => `Array.prototype.${method}` === name,
+    )
+        ? 0
+        : undefined;
+}
+
 /**
  * The `Array.prototype` methods of a native array (storage's typed
  * array): its elements held as they are; a callback is the direct lambda
@@ -718,6 +742,85 @@ function nativeMembers(call: IntrinsicCall, spelling: IntrinsicSpelling): Held {
     );
 }
 
+/** The intrinsics taking a native array spread as it is (`Math.min(...values)`). */
+export const NATIVE_SPREAD_INTRINSICS: ReadonlySet<string> = new Set([
+    "Math.min",
+    "Math.max",
+]);
+
+/**
+ * The properties a native container answers, by its kind (a map's or a
+ * set's, a typed array's, a DataView's, an array's), each with the native
+ * member it reads.
+ */
+const NATIVE_CONTAINER_PROPERTIES = {
+    collection: { size: "size" },
+    typed: {
+        length: "size",
+        byteLength: "byte_length",
+        byteOffset: "byte_offset",
+    },
+    dataview: { byteLength: "byte_length", byteOffset: "byte_offset" },
+    array: { length: "size" },
+} as const;
+
+/** The native member a native container's property reads (`NATIVE_CONTAINER_PROPERTIES`); undefined for another property. */
+export function nativeContainerProperty(
+    kind: keyof typeof NATIVE_CONTAINER_PROPERTIES,
+    name: string,
+): string | undefined {
+    const properties: Readonly<Record<string, string>> =
+        NATIVE_CONTAINER_PROPERTIES[kind];
+    return Object.hasOwn(properties, name) ? properties[name] : undefined;
+}
+
+/**
+ * A typed array's method an intrinsic names (`Float32Array.prototype.fill`):
+ * its C++ element and the method; undefined for another name.
+ */
+export function typedArrayMethod(
+    name: string,
+): { readonly element: string; readonly method: string } | undefined {
+    const at = name.indexOf(".prototype.");
+    const element = at > 0 && typedArrayClassElementCpp(name.slice(0, at));
+    return element
+        ? { element, method: name.slice(at + ".prototype.".length) }
+        : undefined;
+}
+
+/**
+ * The methods of a native typed array (storage's typed array), by method
+ * (`typedArrayMethod`): its fill (each element stored), a range of it (a
+ * copy with slice, a view with subarray; relative bounds, absent ones the
+ * whole array) and set (another's elements copied in, at an offset).
+ */
+export const NATIVE_TYPED_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
+    string,
+    Speller
+>([
+    [
+        "fill",
+        (call, spelling) => ({
+            cpp: `bbl::ir::native_typed_fill(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, "number")})`,
+            held: call.receiver!.held,
+        }),
+    ],
+    ...(["slice", "subarray"] as const).map((range): [string, Speller] => [
+        range,
+        (call, spelling) => ({
+            cpp: `bbl::js::typed_array_${range}(${call.receiver!.cpp}, ${call.arguments[0] ? spelling.convert(call.arguments[0], "number") : "0.0"}, ${call.arguments[1] ? spelling.convert(call.arguments[1], "number") : "std::numeric_limits<double>::infinity()"})`,
+            held: call.receiver!.held,
+        }),
+    ]),
+    [
+        "set",
+        (call, spelling) => ({
+            cpp: `bbl::js::typed_array_set(${call.receiver!.cpp}, ${spelling.convert(call.arguments[0]!, call.receiver!.held)}, ${call.arguments[1] ? spelling.convert(call.arguments[1], "number") : "0.0"})`,
+            held: "void",
+        }),
+    ],
+]);
+
 /**
  * The `Set.prototype` methods of a native set (storage's typed set): its
  * members held as they are, each taken as their kind.
@@ -755,10 +858,6 @@ export const NATIVE_SET_INTRINSICS: ReadonlyMap<string, Speller> = new Map<
 ]);
 
 /**
- * A construction storage holds as the native array `result`, of C++
- * `type` (`new Array(n)`: its holes none); undefined for another.
- */
-/**
  * `new Float32Array(source)` held dynamically of a native number array or
  * typed array: a dynamic typed array of its elements; undefined for
  * another construction.
@@ -775,6 +874,10 @@ export function dynamicTypedConstruction(name: string): Speller | undefined {
     };
 }
 
+/**
+ * A construction storage holds as the native array `result`, of C++
+ * `type` (`new Array(n)`: its holes none); undefined for another.
+ */
 export function nativeArrayConstruction(
     name: string,
     result: Held,

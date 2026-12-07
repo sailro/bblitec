@@ -685,10 +685,9 @@ class Frontend {
     private namespaceImport(expression: ts.Expression): boolean {
         if (!ts.isIdentifier(expression)) return false;
         const symbol = this.checker.getSymbolAtLocation(expression);
+        // A module namespace is an import alias of a source file.
         const module =
-            symbol && symbol.flags & ts.SymbolFlags.Alias
-                ? this.checker.getAliasedSymbol(symbol).valueDeclaration
-                : undefined;
+            symbol && aliasTarget(this.checker, symbol).valueDeclaration;
         return (
             module !== undefined &&
             ts.isSourceFile(module) &&

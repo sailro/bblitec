@@ -230,24 +230,9 @@ inline void destroy_texture(Engine& engine, const StoredTexture& texture) {
  * a TypeError for a value that is not such a list.
  */
 [[nodiscard]] inline std::vector<std::vector<Vec3>> line_rows(const Value& lines, bool row) {
-    const auto list = [](const Value& value) -> const Array<Value>& {
-        if (const auto* values = value.get_if<Array<Value>>())
-            return *values;
-        throw js::NamedError("TypeError", "A line's points are not a list.");
-    };
-    const auto points = [&](const Value& value) {
-        std::vector<Vec3> out;
-        for (const Value& point : list(value))
-            out.push_back(vec3_point<Vec3>(point));
-        return out;
-    };
-    std::vector<std::vector<Vec3>> rows;
     if (row)
-        rows.push_back(points(lines));
-    else
-        for (const Value& each : list(lines))
-            rows.push_back(points(each));
-    return rows;
+        return {vec3_list<Vec3>(lines)};
+    return vec3_lists<Vec3>(lines);
 }
 
 /**
@@ -335,7 +320,23 @@ scene_node_lane(Engine& engine, const SceneNodeHandle& node, std::string_view ke
                                                                                            node);
     return std::nullopt;
 }
+
+/** A lane `scene_node_lane` names, which generation proved: refuses another key. */
+[[nodiscard]] inline Value scene_node_known_lane(Engine& engine, const SceneNodeHandle& node,
+                                                 std::string_view key) {
+    if (auto lane = scene_node_lane(engine, node, key))
+        return *std::move(lane);
+    throw Unsupported("A scene node's " + std::string(key) + " is not a lane read whole.");
+}
 #endif
+
+/** A scene node's `children` read off its handle, each boxed, as a fresh array of the program's. */
+[[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
+    Array<Value> children;
+    for (const SceneNodeHandle& child : scene_node_children(engine, node))
+        children.push_back(box_engine(child));
+    return Value(std::move(children));
+}
 
 namespace detail {
 
@@ -367,14 +368,6 @@ namespace detail {
     if (asset.root_node.value == invalid_handle)
         return std::nullopt;
     return Value(handle_at(engine.transform_nodes, asset.root_node).name);
-}
-
-/** A scene node's `children`, each boxed, as a fresh array. */
-[[nodiscard]] inline Value scene_node_children_array(Engine& engine, const SceneNodeHandle& node) {
-    Array<Value> children;
-    for (const SceneNodeHandle& child : scene_node_children(engine, node))
-        children.push_back(box_engine(child));
-    return Value(std::move(children));
 }
 
 /**
@@ -423,7 +416,7 @@ namespace detail {
 #if BBLITE_SCENE_NODE_TRANSFORMS
     // The traversal the node helpers generate (`scene:node-hierarchy`).
     if (key == "children")
-        return scene_node_children_array(*engine, *node);
+        return scene_node_children_value(*engine, *node);
     if (auto lane = scene_node_lane(*engine, *node, key))
         return lane;
 #endif
@@ -477,16 +470,29 @@ namespace detail {
 
 } // namespace detail
 
+/** The engine that dynamic reads answer through, until its scope ends (`install_engine_object_reads`). */
+class EngineObjectReadsScope {
+public:
+    explicit EngineObjectReadsScope(Engine& engine) noexcept
+        : previous_(std::exchange(detail::reads_engine(), &engine)) {}
+    EngineObjectReadsScope(const EngineObjectReadsScope&) = delete;
+    EngineObjectReadsScope& operator=(const EngineObjectReadsScope&) = delete;
+    ~EngineObjectReadsScope() { detail::reads_engine() = previous_; }
+
+private:
+    Engine* previous_;
+};
+
 /**
  * Installs the engine's answers to the dynamic reads of the engine objects
  * the program holds as values (scene nodes, loaded lights, thin-instance
  * pools), where the program creates its engine; a node's children and lanes
  * are answered where the program generates the node helpers
- * (`BBLITE_SCENE_NODE_TRANSFORMS`).
+ * (`BBLITE_SCENE_NODE_TRANSFORMS`). The returned scope ends them with the engine's own.
  */
-inline void install_engine_object_reads(Engine& engine) {
-    detail::reads_engine() = &engine;
+[[nodiscard]] inline EngineObjectReadsScope install_engine_object_reads(Engine& engine) {
     engine_object_reads() = {&detail::scene_node_get, &detail::scene_node_has};
+    return EngineObjectReadsScope(engine);
 }
 
 /**
@@ -570,13 +576,6 @@ struct TextureUvRecord {
     if (auto name = detail::scene_node_name(engine, node))
         return *std::move(name);
     throw Unsupported("An imported root without a node of its own has no name the engine answers.");
-}
-
-/**
- * A scene node's `children` read off its handle, as the program's array.
- */
-[[nodiscard]] inline Value scene_node_children_value(Engine& engine, const SceneNodeHandle& node) {
-    return detail::scene_node_children_array(engine, node);
 }
 
 /**

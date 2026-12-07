@@ -494,7 +494,6 @@ export function recordObjectType(
     );
 }
 
-/** The texts a string literal type, or a union of them, admits; undefined for any other type. */
 /** The strings of a string literal type or union of them; undefined for any other type. */
 export function stringLiteralValues(
     type: ts.Type,

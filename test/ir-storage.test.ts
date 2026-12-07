@@ -3,13 +3,7 @@ import { resolve } from "node:path";
 import test from "node:test";
 import ts from "typescript";
 import { createCompilerProgram } from "../src/compiler/program.js";
-import type {
-    IrExpression,
-    IrFunction,
-    IrLayout,
-    IrLocal,
-    IrStatement,
-} from "../src/ir/model.js";
+import type { IrExpression, IrLayout, IrLocal } from "../src/ir/model.js";
 import { lowerProgram } from "../src/ir/frontend.js";
 import { analyzeStorage, representationOf } from "../src/ir/storage.js";
 import { walkFunction } from "../src/ir/walk.js";
@@ -31,222 +25,73 @@ function checked(source: string) {
     };
     return {
         checker,
-        find,
         type: (text: string) => checker.getTypeAtLocation(find(text)),
     };
 }
 
-function irFunction(
-    name: string,
-    declaration: ts.Node,
-    returnType: ts.Type,
-): IrFunction {
-    return {
-        id: 0,
-        name,
-        declaration,
-        parameters: [],
-        locals: [],
-        captures: [],
-        body: { statements: [] },
-        returnType,
-        async: false,
-        generator: false,
-    };
-}
-
-function local(
-    fn: IrFunction,
-    name: string,
-    type: ts.Type,
-    declaration: ts.Node,
-): IrLocal {
-    return {
-        id: 0,
-        name,
-        type,
-        declaration,
-        function: fn,
-        captured: false,
-        reassigned: false,
-    };
-}
-
 test("layouts flow through parameters, fields, array elements and callbacks", () => {
-    const { checker, find, type } = checked(`
-        interface Point { x: number }
-        function read(at: Point): number { return at.x; }
-        const a = { x: 1 };
-        const b = { x: 2, y: 3 };
-        read(a); read(b);
-        const holder = { at: a };
-        [a].map((each: Point) => each.x);
-    `);
-    const voidType = checker.getVoidType();
-    const entry = irFunction("main", find("read(a)"), voidType);
-    const reader = irFunction("read", find("read"), type("read(a)"));
-    const mapper = irFunction(
-        "each",
-        find("(each: Point) => each.x"),
-        type("each.x"),
+    const fileName = resolve("ir-storage.ts");
+    const { program, checker, sourceFile } = createCompilerProgram(
+        `interface Point { x: number }
+function read(at: Point): number { return at.x; }
+const a = { x: 1 };
+const b = { x: 2, y: 3 };
+read(a); read(b);
+const holder = { at: a };
+holder.at;
+[a].map((each: Point) => each.x);
+`,
+        fileName,
     );
-    const at = local(reader, "at", type("at"), find("at"));
-    reader.parameters.push({ local: at, rest: false });
-    const each = local(mapper, "each", type("each"), find("each"));
-    mapper.parameters.push({ local: each, rest: false });
-    const layout = (id: number, text: string, names: string[]): IrLayout => ({
-        id,
-        site: find(text),
-        kind: "literal",
-        fields: names.map((name) => ({
-            name,
-            type: type(name === "at" ? "a" : "1"),
-        })),
+    const ir = lowerProgram(program, checker, sourceFile);
+    const storage = analyzeStorage(ir, checker);
+    const layout = (text: string): IrLayout => {
+        const found = ir.layouts.find(
+            (each) => each.site.getText(sourceFile) === text,
+        );
+        assert.ok(found, text);
+        return found;
+    };
+    const parameter = (name: string): IrLocal => {
+        const found = ir.functions
+            .flatMap((fn) => fn.parameters)
+            .find((each) => each.local.name === name);
+        assert.ok(found, name);
+        return found.local;
+    };
+    const layoutA = layout("{ x: 1 }");
+    const layoutB = layout("{ x: 2, y: 3 }");
+    const layoutHolder = layout("{ at: a }");
+    const heldReads: IrExpression[] = [];
+    walkFunction(ir.entry, (expression) => {
+        if (expression.kind === "property" && expression.name === "at")
+            heldReads.push(expression);
     });
-    const layoutA = layout(1, "{ x: 1 }", ["x"]);
-    const layoutB = layout(2, "{ x: 2, y: 3 }", ["x", "y"]);
-    const layoutHolder = layout(3, "{ at: a }", ["at"]);
-    const a = local(entry, "a", type("a"), find("a"));
-    const b = local(entry, "b", type("b"), find("b"));
-    const holder = local(entry, "holder", type("holder"), find("holder"));
-    const number = checker.getNumberType();
-    const expr = (
-        node: ts.Node,
-        value: Record<string, unknown>,
-    ): IrExpression =>
-        ({
-            node,
-            type: checker.getTypeAtLocation(node),
-            ...value,
-        }) as IrExpression;
-    const constant = (text: string): IrExpression =>
-        expr(find(text), { kind: "constant", value: Number(text) });
-    const read = (target: IrLocal): IrExpression =>
-        expr(target.declaration, { kind: "local", local: target });
-    const statements: IrStatement[] = [
-        {
-            kind: "declare",
-            local: a,
-            initializer: expr(find("{ x: 1 }"), {
-                kind: "object",
-                layout: layoutA,
-                fields: [constant("1")],
-            }),
-        },
-        {
-            kind: "declare",
-            local: b,
-            initializer: expr(find("{ x: 2, y: 3 }"), {
-                kind: "object",
-                layout: layoutB,
-                fields: [constant("2"), constant("3")],
-            }),
-        },
-        {
-            kind: "expression",
-            value: expr(find("read(a)"), {
-                kind: "call",
-                callee: { kind: "function", function: reader },
-                arguments: [{ value: read(a), spread: false }],
-                optional: false,
-            }),
-        },
-        {
-            kind: "expression",
-            value: expr(find("read(b)"), {
-                kind: "call",
-                callee: { kind: "function", function: reader },
-                arguments: [{ value: read(b), spread: false }],
-                optional: false,
-            }),
-        },
-        {
-            kind: "declare",
-            local: holder,
-            initializer: expr(find("{ at: a }"), {
-                kind: "object",
+    assert.equal(heldReads.length, 1);
+    const at = parameter("at");
+    const ids = (layouts: readonly IrLayout[]): number[] =>
+        layouts.map((each) => each.id);
+    assert.deepEqual(ids(storage.layouts(at)), [layoutA.id, layoutB.id]);
+    assert.deepEqual(ids(storage.layouts(parameter("each"))), [layoutA.id]);
+    assert.deepEqual(ids(storage.layouts(heldReads[0]!)), [layoutA.id]);
+    assert.deepEqual(
+        ids(
+            storage.layouts({
                 layout: layoutHolder,
-                fields: [read(a)],
+                field: layoutHolder.fields[0]!,
             }),
-        },
-        {
-            kind: "expression",
-            value: expr(find("[a].map((each: Point) => each.x)"), {
-                kind: "call",
-                callee: {
-                    kind: "intrinsic",
-                    name: "Array.prototype.map",
-                    receiver: expr(find("[a]"), {
-                        kind: "array",
-                        elements: [{ value: read(a), spread: false }],
-                    }),
-                    optional: false,
-                },
-                arguments: [
-                    {
-                        value: expr(find("(each: Point) => each.x"), {
-                            kind: "closure",
-                            function: mapper,
-                        }),
-                        spread: false,
-                    },
-                ],
-                optional: false,
-            }),
-        },
-    ];
-    entry.body.statements.push(...statements);
-    const fieldRead = expr(find("at.x"), {
-        kind: "property",
-        object: read(at),
-        name: "x",
-        optional: false,
-    });
-    reader.body.statements.push({ kind: "return", value: fieldRead });
-    const heldRead = expr(find("{ at: a }"), {
-        kind: "property",
-        object: read(holder),
-        name: "at",
-        optional: false,
-    });
-    entry.body.statements.push({ kind: "expression", value: heldRead });
-    const storage = analyzeStorage(
-        {
-            entry,
-            modules: [],
-            startup: [],
-            functions: [entry, reader, mapper],
-            classes: [],
-            layouts: [layoutA, layoutB, layoutHolder],
-            erasedBrowser: [],
-        },
-        checker,
-    );
-    assert.deepEqual(
-        storage.layouts(at).map((each) => each.id),
-        [1, 2],
-    );
-    assert.deepEqual(
-        storage.layouts(each).map((each) => each.id),
-        [1],
-    );
-    assert.deepEqual(
-        storage.layouts(heldRead).map((each) => each.id),
-        [1],
-    );
-    assert.deepEqual(
-        storage
-            .layouts({ layout: layoutHolder, field: layoutHolder.fields[0]! })
-            .map((each) => each.id),
-        [1],
+        ),
+        [layoutA.id],
     );
     // Literals of different keys held together are one native struct.
     assert.deepEqual(storage.representation(at), {
         kind: "struct",
-        id: 1,
+        id: layoutA.id,
         absent: "none",
     });
-    assert.deepEqual(representationOf(checker, number), { kind: "number" });
+    assert.deepEqual(representationOf(checker, checker.getNumberType()), {
+        kind: "number",
+    });
 });
 
 test("a value whose type mixes kinds is dynamic; a nullable object keeps its absence", () => {

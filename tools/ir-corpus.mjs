@@ -17,10 +17,12 @@
 // `@report.json` reruns the programs that report neither passed nor refused.
 import { readFileSync, writeFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
-import ts from "typescript";
 import { CompileError } from "../dist/src/compiler/compile-error.js";
 import { compileIrSource } from "../dist/src/ir/compile.js";
-import { irCorpusPrograms } from "../dist/test/language-construct-programs.js";
+import {
+    irCorpusPrograms,
+    nodeScript,
+} from "../dist/test/language-construct-programs.js";
 import {
     HEADLESS_REALM_FLAGS,
     headlessRealmHost,
@@ -149,14 +151,7 @@ async function nodeFailure(source) {
     };
     process.on("unhandledRejection", fail);
     try {
-        const code = ts.transpileModule(source, {
-            compilerOptions: {
-                target: ts.ScriptTarget.ESNext,
-                module: ts.ModuleKind.None,
-                // As the compiler compiles it: strict (`strict` implies it).
-                alwaysStrict: true,
-            },
-        }).outputText;
+        const code = nodeScript(source);
         const context = {
             console: { log() {}, error() {}, warn() {}, info() {} },
             exports: {},

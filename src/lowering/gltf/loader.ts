@@ -423,13 +423,8 @@ ParsedGlbContainer parse_glb_container(const ts::ArrayBuffer& buffer) {
         const matrixLocal = gltfMatrixReaderCpp();
         const matrixCompose = lowerMatrixComposeCpp(composeFile, true);
         const rootedWorld = lowerRootedWorldCpp(parserFile);
-        // `AssetRecord::root_scaling` starts as the left-handed root; a
-        // build whose pin folds another one starts the edit there.
-        const rootScaling = pinnedRootScaling(parserFile);
-        const rootEditStart =
-            rootScaling.join() === "-1,1,1"
-                ? ""
-                : `\n    asset.root_scaling = Vec3d{${rootScaling.join(", ")}};`;
+        // The edit starts at the root the pin folds (`AssetRecord::root_scaling`).
+        const rootEditStart = `\n    asset.root_scaling = Vec3d{${pinnedRootScaling(parserFile).join(", ")}};`;
         const gltfCameras = options.gltfCameras
             ? lowerGltfCamerasCpp(parserFile)
             : { parentWriter: "", loading: "", poseRefresh: "" };

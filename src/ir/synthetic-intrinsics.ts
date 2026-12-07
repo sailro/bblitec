@@ -1,0 +1,33 @@
+/**
+ * The intrinsics the engine stage makes of library code it folds, which
+ * intrinsics spell: their names, which both modules read while they
+ * initialize, outside the cycle their imports make.
+ */
+
+/**
+ * The window's or the document's dispatch of a CustomEvent its call
+ * constructs (`dispatchCustomEventsWhole`), by the library operation it
+ * folds.
+ */
+export const DISPATCH_CUSTOM_EVENTS: ReadonlyMap<
+    string,
+    { readonly name: string; readonly target: "window" | "document" }
+> = new Map([
+    [
+        "dispatchEvent",
+        { name: "window.dispatchEvent(CustomEvent)", target: "window" },
+    ],
+    [
+        "document.dispatchEvent",
+        { name: "document.dispatchEvent(CustomEvent)", target: "document" },
+    ],
+]);
+
+/** The library operation a form's controls collection answers by name. */
+export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
+
+/** The intrinsic a definition on the global object is (`foldGlobalDefinitions`). */
+export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
+
+/** The intrinsic a realm's harness hook is (`windowHook`). */
+export const WINDOW_HOOK = "globalThis.<hook>";

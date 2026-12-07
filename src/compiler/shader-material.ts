@@ -165,12 +165,9 @@ export function checkShaderExternalTextureCount(
 }
 
 /**
- * A sampler-shaped name the pin's prelude declares beside its `<name>Sampler`
- * companion: a WGSL identifier, both names unique among the generated ones.
- */
-/**
- * A sampler's or an external texture's name and its `<name>Sampler`
- * companion, each a WGSL identifier unique against the generated names.
+ * A sampler's or an external texture's name and the `<name>Sampler`
+ * companion the pin's prelude declares beside it, each a WGSL identifier
+ * unique against the generated names.
  */
 export function reserveSamplerPair(
     kind: "sampler" | "external texture",

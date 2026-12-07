@@ -715,20 +715,6 @@ export function isBarrierProperty(owner: string, property: string): boolean {
 }
 
 /**
- * The engine's counter `engine.property` (`drawCallCount`) read as a
- * JavaScript number, for an engine held as `engineCpp`; undefined for
- * another property.
- */
-export function engineCounter(
-    property: string,
-    engineCpp: string,
-): string | undefined {
-    return property === "drawCallCount"
-        ? `static_cast<double>(${engineCpp}.draw_call_count)`
-        : undefined;
-}
-
-/**
  * The value kind a field rule stores for `owner.property` (`number`,
  * `color4`, ...), where one claims it; IR engine emission spells a store's
  * value by it.
@@ -1164,6 +1150,14 @@ const propertyRules: readonly PropertyRule[] = [
     },
     // The lowered bus and source records' own names
     // (`bblite/upstream_static_sound.hpp`).
+    // The engine's draw calls of its last frame, read live.
+    {
+        owner: "engine",
+        property: "drawCallCount",
+        value: "number",
+        access: (engine) => `static_cast<double>(${engine}.draw_call_count)`,
+        impure: true,
+    },
     ...(["audio-bus", "audio-source"] as const).map((owner): PropertyRead => ({
         owner,
         property: "name",

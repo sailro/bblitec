@@ -7,14 +7,6 @@ import { type TableOption } from "../table-options.js";
 import { parseBlendExport } from "../../lowering/pinned-blend-table.js";
 import { loadSpriteAtlasDefaults } from "../../lowering/pinned-factory-defaults.js";
 
-/**
- * The native factory a `blendMode` option names, or the one the factory's
- * own `opts.blendMode ?? <export>` falls back to.
- *
- * The family is checked because the two sets are not interchangeable: a 2D
- * descriptor at a billboard system would otherwise compile straight through
- * to a `sprite_blend_*` factory the billboard pipeline cannot mean.
- */
 /** The native factory of a pinned blend descriptor's symbol. */
 function blendDescriptorFactoryCpp(symbol: string): string {
     return `bbl::${symbol}()`;
@@ -34,7 +26,11 @@ export function pinnedDefaultBlendCpp(
     return blendDescriptorFactoryCpp(fallback.symbol);
 }
 
-/** A pinned blend descriptor export a `family` factory's `blendMode` names. */
+/**
+ * A pinned blend descriptor export a `family` factory's `blendMode` names;
+ * another family's refuses, as the sets are not interchangeable (a 2D
+ * `sprite_blend_*` factory means nothing to the billboard pipeline).
+ */
 export function blendModeCpp(
     family: "sprite" | "billboard",
     exportName: string,

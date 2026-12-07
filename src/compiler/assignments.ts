@@ -10,6 +10,8 @@ export interface DirectPropertyAssignment {
     nativeProperty: string;
     valueKind: AssignmentValueKind;
     supportsCompound: boolean;
+    /** The precision a number takes in its native field: a float unless declared. */
+    scalarPrecision?: "float" | "double";
 }
 
 /**
@@ -599,6 +601,7 @@ const commonLightProperties: Readonly<
         nativeProperty: "intensity",
         valueKind: "number",
         supportsCompound: true,
+        scalarPrecision: "double",
     },
 };
 
@@ -737,7 +740,7 @@ export function lightSetterCpp(
 export function directPropertyPrecision(
     direct: DirectPropertyAssignment,
 ): "float" | "double" {
-    return direct.nativeProperty === "intensity" ? "double" : "float";
+    return direct.scalarPrecision ?? "float";
 }
 
 export interface AssignmentContext

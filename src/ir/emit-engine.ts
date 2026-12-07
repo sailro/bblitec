@@ -1,5 +1,4 @@
 import ts from "typescript";
-import { lowerEngineSoundsDisposal } from "../lowering/audio-engine-disposal.js";
 import { compositeScalarCpp } from "../lowering/post-process-accessors.js";
 import { pinnedMatrix } from "../compiler/data-types.js";
 import {
@@ -62,7 +61,6 @@ import {
 import { engineHandleKind } from "./storage.js";
 import {
     cameraRecordField,
-    engineCounter,
     fieldLocation,
     isBarrierProperty,
     fieldOptionalScalar,
@@ -197,8 +195,7 @@ import {
     propertyGroupReadCpp,
     rectAreaLightEmissionCpp,
     unprocessedAreaLightImageCpp,
-    MORPH_TARGETS,
-    SCENE_SKELETON,
+    MESH_DEFORMATIONS,
     TYPED_ARRAY_ELEMENTS,
     GPU_PICKING,
     type TypedArrayElement,
@@ -209,7 +206,6 @@ import {
     type SpelledField,
     type BagCallback,
     DEFAULT_TASK_SCENE_REGISTRATION,
-    AUDIO_ENGINE_DISPOSAL,
     FRAME_GRAPH_CONTEXT,
     taskGateStoreCpp,
     SCREEN_SPACE_TASK,
@@ -464,10 +460,10 @@ export interface EngineEmission {
     ): string | undefined;
 }
 
-/** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
 /** The program's `bbl::StoredEngine`: the engine as an engine handle is held. */
 export const STORED_ENGINE_HANDLE_CPP = "stored_engine";
 
+/** An operand as emission holds it: its C++, its IR expression, its handle kind when it holds one. */
 export interface EngineOperand {
     readonly cpp: string;
     readonly expression: IrExpression;
@@ -512,12 +508,12 @@ export interface EngineOperand {
     ) => readonly string[] | undefined;
     /**
      * A typed-array operand as the native `js::TypedArray` of `element`
-     * (`TYPED_ARRAY_ELEMENTS`, or `u8` a Uint8Array), sharing the value's
+     * (`TYPED_ARRAY_ELEMENTS`), sharing the value's
      * buffer, checked at run time to be one (a TypeError naming `what`, the
      * operation); undefined when it is not held as a value.
      */
     readonly typedArray?: (
-        element: TypedArrayElement | "u8",
+        element: TypedArrayElement,
         what: string,
     ) => string | undefined;
     /**
@@ -776,7 +772,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
                 // Its canvas element kept for `engine.canvas`.
                 return {
-                    cpp: `[&]() { const auto canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
+                    cpp: `[&]() { const auto& canvas = ${held ?? element}; auto engine = ${created}; bbl::ir::remember_engine_canvas(*engine, canvas); ${surfaceResizeInstallCpp("engine", resize)} return engine; }()`,
                     handle: "engine",
                 };
             }
@@ -798,12 +794,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                     cpp: DEFAULT_TASK_SCENE_REGISTRATION.cpp(args[0].cpp),
                 };
             }
-            // An audio engine's disposal, its native disposal defined once.
-            if (name === "disposeAudioEngine")
-                options.native.define(
-                    AUDIO_ENGINE_DISPOSAL,
-                    lowerEngineSoundsDisposal,
-                );
             // A realm engine's start is a promise of its first frame, awaited.
             if (options.realm && name === "startEngine" && args[0])
                 return {
@@ -1149,15 +1139,15 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                             : GPU_PICKING.pickedNode(object.cpp),
                     value: true,
                 };
-            if (object.handle === "engine") {
-                const counter = engineCounter(name, object.cpp);
-                if (counter) return { cpp: counter, primitive: "number" };
-                if (name === "msaaSamples" && options.engineSamples)
-                    return {
-                        cpp: doubleLiteral(options.engineSamples),
-                        primitive: "number",
-                    };
-            }
+            if (
+                object.handle === "engine" &&
+                name === "msaaSamples" &&
+                options.engineSamples
+            )
+                return {
+                    cpp: doubleLiteral(options.engineSamples),
+                    primitive: "number",
+                };
             if (
                 object.handle === "text-data" &&
                 (name === "width" || name === "height")
@@ -1582,6 +1572,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 : undefined;
         },
         write: (object, name, value, site, operator) => {
+            // What the reach recorded of the store (`storeSpellings`).
+            const spelling = options.storeSpellings.get(site);
             const node = site.node;
             // A Web Audio member the records write (`audioWrite`); a
             // compound store reads the member first.
@@ -1665,7 +1657,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                         const last = reached.at(-1)!;
                         return reached.length === 1
                             ? storeOf(last)
-                            : `{ const std::string type = ${value.text!()}; ${reached
+                            : `{ const std::string& type = ${value.text!()}; ${reached
                                   .slice(0, -1)
                                   .map(
                                       (type) =>
@@ -1756,32 +1748,30 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                       );
             }
             // A texture's UV transform property, on its own record.
-            const uv = options.storeSpellings.get(site);
-            if (object.handle === "texture" && uv?.kind === "texture-uv")
-                return `bbl::ir::texture_uv_record(${object.cpp}).${uv.record} = ${
-                    uv.known === undefined
+            if (object.handle === "texture" && spelling?.kind === "texture-uv")
+                return `bbl::ir::texture_uv_record(${object.cpp}).${spelling.record} = ${
+                    spelling.known === undefined
                         ? spellDouble(value, name)
-                        : String(uv.known)
+                        : String(spelling.known)
                 };`;
             // A material's plugin list, which the reach folded, the members
             // the run calls on its plugins read off the list it stores.
-            const plugins = options.storeSpellings.get(site);
             if (
                 object.handle === "material" &&
                 name === "plugins" &&
-                plugins?.kind === "material-plugins"
+                spelling?.kind === "material-plugins"
             )
-                return plugins.members.length === 0
+                return spelling.members.length === 0
                     ? materialPluginsAttachCpp(
                           options.engine,
                           object.cpp,
-                          plugins.signature,
+                          spelling.signature,
                       )
                     : `[&](const bbl::ir::Value& plugin_list) { ${pluginListAttachCpp(
                           options.engine,
                           object.cpp,
-                          plugins.signature,
-                          plugins.members,
+                          spelling.signature,
+                          spelling.members,
                           "plugin_list",
                       )} }(${value.boxed?.() ?? refuse(node, "A plugin list is not held as a value here.")});`;
             // `Mesh.id` and a light's `includedOnlyMeshIds`, joined at the
@@ -1820,9 +1810,8 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 );
             // An SSAO record's setting, or a task's normal input: none, an
             // attachment, or a choice only run time makes.
-            const ssao = options.storeSpellings.get(site);
-            if (ssao?.kind === "ssao-setting") {
-                const { field } = ssao;
+            if (spelling?.kind === "ssao-setting") {
+                const { field } = spelling;
                 const spelled =
                     field.kind === "boolean"
                         ? (value.asBoolean?.() ??
@@ -1831,13 +1820,13 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                           ? spellDouble(value, name)
                           : (value.text?.() ??
                             refuse(node, `SSAO ${name} is a string here.`));
-                return `${ssaoRecordCpp(ssao.record, options.engine, object.cpp)}.${field.native} = ${spelled};`;
+                return `${ssaoRecordCpp(spelling.record, options.engine, object.cpp)}.${field.native} = ${spelled};`;
             }
-            if (ssao?.kind === "ssao-normal") {
+            if (spelling?.kind === "ssao-normal") {
                 const input =
-                    ssao.input === "none"
+                    spelling.input === "none"
                         ? "std::nullopt"
-                        : ssao.input === "attachment"
+                        : spelling.input === "attachment"
                           ? (value.renderTexture?.() ??
                             refuse(
                                 node,
@@ -1854,23 +1843,25 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             }
             // A plain post-process effect's settable option, into the
             // parameter slot the engine reach resolved.
-            const param = options.storeSpellings.get(site);
             if (
                 object.handle === "task" &&
-                param?.kind === "post-process-param"
+                spelling?.kind === "post-process-param"
             )
-                return `${postProcessParamCpp(options.engine, object.cpp, param.slot)} = ${spellDouble(value, name)};`;
-            if (object.handle === "task" && param?.kind === "composite-scalar")
-                return `${compositeScalarCpp(param.compositeIndex, name, options.engine, object.cpp, spellDouble(value, name))};`;
+                return `${postProcessParamCpp(options.engine, object.cpp, spelling.slot)} = ${spellDouble(value, name)};`;
             if (
                 object.handle === "task" &&
-                param?.kind === "screen-space-setting"
+                spelling?.kind === "composite-scalar"
+            )
+                return `${compositeScalarCpp(spelling.compositeIndex, name, options.engine, object.cpp, spellDouble(value, name))};`;
+            if (
+                object.handle === "task" &&
+                spelling?.kind === "screen-space-setting"
             )
                 return SCREEN_SPACE_TASK.settingCpp(
                     options.engine,
                     object.cpp,
-                    param.field,
-                    param.value === "boolean"
+                    spelling.field,
+                    spelling.value === "boolean"
                         ? recordBoolean(value, name, node)
                         : spellDouble(value, name),
                 );
@@ -1879,7 +1870,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // as a `bbl::StoredTexture`, and the reach prepares only the file
             // one, which it holds.
             if (object.handle === "material" && name === "diffuseTexture") {
-                const spelling = options.storeSpellings.get(site);
                 const storage =
                     spelling?.kind === "diffuse-texture"
                         ? spelling.storage
@@ -1898,7 +1888,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A PBR texture slot the engine reach recorded, filled through
             // its setter.
             if (object.handle === "material") {
-                const spelling = options.storeSpellings.get(site);
                 if (spelling?.kind === "pbr-texture") {
                     const set = (material: string): string =>
                         setPbrTextureCpp(
@@ -1917,7 +1906,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A mesh's receiveShadows lane,
             // by whether the reach found the mesh's scene profile.
             if (object.handle === "mesh" && name === "receiveShadows") {
-                const spelling = options.storeSpellings.get(site);
                 if (spelling?.kind !== "receive-shadows")
                     return refuse(
                         node,
@@ -1971,7 +1959,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                 return `static_cast<void>(${value.cpp});`;
             // A glTF group's mask, which generation folded (`storeSpellings`).
             if (object.handle === "animation-group" && name === "mask") {
-                const spelling = options.storeSpellings.get(site);
                 return spelling?.kind === "animation-group-mask"
                     ? animationGroupMaskCpp(
                           options.engine,
@@ -1997,7 +1984,6 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // A rect area light's emission: the image the reach processed
             // (`storeSpellings`), null, or another texture, unprocessed.
             if (object.handle === "light" && name === "emissionTexture") {
-                const spelling = options.storeSpellings.get(site);
                 return rectAreaLightEmissionCpp(
                     options.engine,
                     object.cpp,
@@ -2013,24 +1999,18 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
                               ),
                 );
             }
-            // A mesh's morph targets, which the reach recorded on its scene
-            // mesh profile in run order.
-            if (object.handle === "mesh" && name === "morphTargets")
-                return MORPH_TARGETS.attach(
+            // A mesh's deformation, which the reach recorded on its scene
+            // mesh profile in run order (`MESH_DEFORMATIONS`).
+            const deformation =
+                object.handle === "mesh"
+                    ? MESH_DEFORMATIONS.find((each) => each.property === name)
+                    : undefined;
+            if (deformation)
+                return deformation.attach(
                     options.engine,
                     object.cpp,
                     spellArgument(
-                        { kind: "handle", handle: "morph-targets" },
-                        value,
-                        name,
-                    ),
-                );
-            if (object.handle === "mesh" && name === "skeleton")
-                return SCENE_SKELETON.attach(
-                    options.engine,
-                    object.cpp,
-                    spellArgument(
-                        { kind: "handle", handle: "scene-skeleton" },
+                        { kind: "handle", handle: deformation.value },
                         value,
                         name,
                     ),
@@ -2114,8 +2094,7 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
             // scene node only where it is a mesh (`walked-mesh-material`).
             const walked =
                 object.handle === "scene-node" &&
-                options.storeSpellings.get(site)?.kind ===
-                    "walked-mesh-material";
+                spelling?.kind === "walked-mesh-material";
             if ((object.handle === "mesh" || walked) && name === "material")
                 return meshMaterialAssignmentCpp(
                     options.engine,
@@ -3899,13 +3878,18 @@ function runtimeLanes(
             ? fields.map(number)
             : undefined;
     }
-    const indices = Array.from({ length: count }, (_, index) => index);
     const keys = names?.every((name) => type.getProperty(name))
         ? names
-        : indices.every((index) => type.getProperty(String(index)))
-          ? indices
-          : undefined;
+        : tupleLanes(type, count);
     return keys && operand.numberFields?.(keys);
+}
+
+/** The lanes `0` to `count - 1` a value's type proves (a tuple's), or undefined. */
+function tupleLanes(type: ts.Type, count: number): number[] | undefined {
+    const indices = Array.from({ length: count }, (_, index) => index);
+    return indices.every((index) => type.getProperty(String(index)))
+        ? indices
+        : undefined;
 }
 
 /**
@@ -3920,13 +3904,10 @@ function numberListArray(
     const lanes = knownOrRuntimeLanes(operand, count, property);
     if (lanes) return `bbl::js::Array<double>{${lanes.join(", ")}}`;
     // A value whose type proves its lanes (a tuple), read once.
-    const type = operand.expression.type;
-    const proven = Array.from({ length: count }, (_, index) =>
-        type.getProperty(String(index)),
-    ).every((lane) => lane !== undefined);
     return (
-        (proven ? operand.numberList?.(count) : undefined) ??
-        numberListRefusal(operand, count, property)
+        (tupleLanes(operand.expression.type, count)
+            ? operand.numberList?.(count)
+            : undefined) ?? numberListRefusal(operand, count, property)
     );
 }
 

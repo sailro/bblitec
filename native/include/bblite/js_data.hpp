@@ -6673,8 +6673,8 @@ template <bool Maximum, std::floating_point Number>
  * comparator. The result is one of the operands, that infinity or NaN, so it
  * is exact at the width it is computed in.
  */
-template <bool Maximum, typename Number, typename Range>
-[[nodiscard]] inline Number math_extreme_in(const Range& values) {
+template <bool Maximum, typename Number, typename Range, typename Projection>
+[[nodiscard]] inline Number math_extreme_in(const Range& values, Projection number_of) {
     auto value = std::begin(values);
     const auto end = std::end(values);
     if (value == end) {
@@ -6683,11 +6683,18 @@ template <bool Maximum, typename Number, typename Range>
     }
     // Seeded with the first operand rather than the empty list's infinity,
     // which would cost every call one more step.
-    Number result = static_cast<Number>(*value);
+    Number result = number_of(*value);
     while (++value != end) {
-        result = math_extreme_step<Maximum>(result, static_cast<Number>(*value));
+        result = math_extreme_step<Maximum>(result, number_of(*value));
     }
     return result;
+}
+
+/** Over operands that are numbers already, each at the width `Number`. */
+template <bool Maximum, typename Number, typename Range>
+[[nodiscard]] inline Number math_extreme_in(const Range& values) {
+    return math_extreme_in<Maximum, Number>(
+        values, [](const auto& value) { return static_cast<Number>(value); });
 }
 
 /** Over a range of JavaScript numbers: a rest array or a spread source. */

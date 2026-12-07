@@ -1,4 +1,19 @@
 import { readFileSync } from "node:fs";
+import ts from "typescript";
+
+/**
+ * A program's source as Node runs it, compiled as the compiler compiles
+ * it: strict (`strict` implies it), ESNext, no module system.
+ */
+export function nodeScript(source: string): string {
+    return ts.transpileModule(source, {
+        compilerOptions: {
+            target: ts.ScriptTarget.ESNext,
+            module: ts.ModuleKind.None,
+            alwaysStrict: true,
+        },
+    }).outputText;
+}
 
 /** A self-checking TypeScript program of the repository's tests. */
 export interface CorpusProgram {

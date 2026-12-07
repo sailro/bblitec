@@ -60,9 +60,23 @@ export function assertLines(
         );
 }
 
-/** An engine program whose `main` runs `body` once its scene exists. */
-export function engineProgram(body: string): string {
-    return `import { createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
+/**
+ * An engine program whose `main` runs `body` once its scene exists;
+ * `imports` names what else it imports from the package (`type T` for a
+ * type).
+ */
+export function engineProgram(
+    body: string,
+    options: { readonly imports?: readonly string[] } = {},
+): string {
+    const imports = [
+        "createEngine",
+        "createSceneContext",
+        "registerScene",
+        "startEngine",
+        ...(options.imports ?? []),
+    ].join(", ");
+    return `import { ${imports} } from "babylon-lite";
 
 async function main(): Promise<void> {
     const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;

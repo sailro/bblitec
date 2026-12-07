@@ -54,18 +54,12 @@ export class BrowserHelperErasure {
             unwrap: unwrapExpression,
             libraryGlobal: (expression) => libraryGlobal(checker, expression),
             valueSymbol: (identifier) => symbols.valueSymbol(identifier),
-            importedName: (identifier) => symbols.importedName(identifier),
             isCanvasElement: (expression) =>
                 isCanvasElement(checker, expression),
             holdsNativeState: (argument) =>
                 unionMembers(checker.getTypeAtLocation(argument)).some(
                     (member) => declaredInDomLibrary(member.getSymbol()),
                 ),
-            isNativeData: () => true,
-            isBrowserInput: () => false,
-            isHelperArgument: () => false,
-            isNullableClassFactoryCall: () => false,
-            utilitySources: new Map(),
         };
         this.findErasedFunctions(modules);
     }

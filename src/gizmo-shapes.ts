@@ -41,7 +41,8 @@ export interface EditGizmoShape {
 /** One optional member of a gizmo options bag. */
 export interface GizmoOption {
     readonly name: string;
-    readonly kind: "number" | "boolean";
+    /** `color3`: an RGB colour, three lanes. */
+    readonly kind: "number" | "boolean" | "color3";
 }
 
 export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
@@ -52,7 +53,7 @@ export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
         cppFactory: "bbl::create_axis_drag_gizmo",
         axis: "dragAxis",
         options: [
-            { name: "color", kind: "number" },
+            { name: "color", kind: "color3" },
             { name: "thickness", kind: "number" },
         ],
         feature: "gizmo:axis-drag",
@@ -65,7 +66,7 @@ export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
         cppFactory: "bbl::create_axis_scale_gizmo",
         axis: "dragAxis",
         options: [
-            { name: "color", kind: "number" },
+            { name: "color", kind: "color3" },
             { name: "thickness", kind: "number" },
             { name: "uniformScaling", kind: "boolean" },
         ],
@@ -82,7 +83,7 @@ export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
         kind: "plane-drag-gizmo",
         cppFactory: "bbl::create_plane_drag_gizmo",
         axis: "dragPlaneNormal",
-        options: [{ name: "color", kind: "number" }],
+        options: [{ name: "color", kind: "color3" }],
         feature: "gizmo:plane-drag",
         meshFeatures: ["mesh:plane"],
     },
@@ -93,7 +94,7 @@ export const EDIT_GIZMOS: readonly EditGizmoShape[] = [
         cppFactory: "bbl::create_plane_rotation_gizmo",
         axis: "planeNormal",
         options: [
-            { name: "color", kind: "number" },
+            { name: "color", kind: "color3" },
             { name: "tessellation", kind: "number" },
             { name: "thickness", kind: "number" },
         ],
@@ -244,7 +245,7 @@ export function gizmoOptionCpp(
     value: string | undefined,
 ): string {
     const type =
-        option.name === "color"
+        option.kind === "color3"
             ? "bbl::Vec3d"
             : option.kind === "number"
               ? "double"
@@ -289,7 +290,7 @@ export const BOUNDING_BOX_GIZMO = {
      * arm length) and the rotation bar length (which sets its thickness).
      */
     options: [
-        { name: "color", kind: "number" },
+        { name: "color", kind: "color3" },
         { name: "edgeThickness", kind: "number" },
         { name: "scaleBoxSize", kind: "number" },
         { name: "rotationAnchorSize", kind: "number" },
@@ -384,7 +385,6 @@ export const DISPLAY_GIZMO_CPP = {
         `bbl::attach_${shape.native}_gizmo_to_${shape.native}(${engine}, ${gizmo}, ${target})`,
 } as const;
 
-/** The pointer-drag dispatcher of the engine's own canvas. */
 /**
  * A position gizmo's parts (`gizmo.xGizmo`): each one's index in its
  * composite record's `parts` and its kind. A plane part is there where

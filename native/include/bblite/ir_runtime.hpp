@@ -220,9 +220,9 @@ public:
     using Storage = std::variant<Undefined, Null, bool, double, std::string, BigInt, ObjectRef,
                                  Array<Value>, Function, Hole, EngineObject>;
 
-    Value() { new (&storage_) Storage(); }
-    explicit Value(Undefined) : Value() {}
-    explicit Value(Null) { new (&storage_) Storage(std::in_place_type<Null>); }
+    Value() noexcept { new (&storage_) Storage(); }
+    explicit Value(Undefined) noexcept : Value() {}
+    explicit Value(Null) noexcept { new (&storage_) Storage(std::in_place_type<Null>); }
     explicit Value(bool value) { new (&storage_) Storage(std::in_place_type<bool>, value); }
     explicit Value(double value) { new (&storage_) Storage(std::in_place_type<double>, value); }
     explicit Value(std::string value) {
@@ -239,7 +239,7 @@ public:
     explicit Value(Array<Value> value) {
         new (&storage_) Storage(std::in_place_type<Array<Value>>, std::move(value));
     }
-    explicit Value(Hole) { new (&storage_) Storage(std::in_place_type<Hole>); }
+    explicit Value(Hole) noexcept { new (&storage_) Storage(std::in_place_type<Hole>); }
     explicit Value(EngineObject value) {
         new (&storage_) Storage(std::in_place_type<EngineObject>, std::move(value));
     }
@@ -389,25 +389,25 @@ private:
  */
 template <typename T> class Binding {
 public:
-    Binding() = default;
-    explicit Binding(T value) : value_(std::move(value)), initialized_(true) {}
+    Binding() noexcept = default;
+    explicit Binding(T value) : value_(std::move(value)) {}
     /** The bound value, to read or to write. */
     [[nodiscard]] T& ref(const char* name) {
-        if (!initialized_)
+        if (!value_)
             throw js::NamedError("ReferenceError",
                                  std::string("Cannot access '") + name + "' before initialization");
-        return value_;
+        return *value_;
     }
     /** The declaration's run: the binding's first value. */
-    void init(T value) {
-        value_ = std::move(value);
-        initialized_ = true;
+    void init(T value) { value_ = std::move(value); }
+    void gc_trace(const js::TraceVisitor& visitor) const {
+        if (value_)
+            visitor(*value_);
     }
-    void gc_trace(const js::TraceVisitor& visitor) const { visitor(value_); }
 
 private:
-    T value_{};
-    bool initialized_ = false;
+    /** Absent until the declaration runs (its temporal dead zone). */
+    std::optional<T> value_;
 };
 
 // ── shapes, classes, objects ─────────────────────────────────────────
@@ -882,21 +882,32 @@ struct Object {
     }
 };
 
-/** A literal: its properties' values, in the order of its shape, moved into its slots. */
-template <std::size_t count>
-[[nodiscard]] Value make_object(const Shape& shape, Value (&&values)[count]) {
-    if (count != shape.properties().size())
-        throw std::logic_error("An object literal gives one value per property of its shape.");
-    return Value(js::make_gc_shared<Object>(
-        shape, std::vector<Value>(std::make_move_iterator(std::begin(values)),
-                                  std::make_move_iterator(std::end(values)))));
-}
+/**
+ * A literal's values (`make_object(shape, {a, b})`, `make_array({a, b})`):
+ * its braces evaluate them left to right, as JavaScript does, and each is
+ * moved in. A list of values the braces construct, rather than an array
+ * they fill, is also what the static analyzer follows to its owner.
+ */
+class LiteralValues {
+public:
+    template <typename... Each>
+        requires(std::constructible_from<Value, Each &&> && ...)
+    LiteralValues(Each&&... each) {
+        values_.reserve(sizeof...(each));
+        (values_.emplace_back(std::forward<Each>(each)), ...);
+    }
+    [[nodiscard]] std::vector<Value> take() && { return std::move(values_); }
 
-/** A literal of no properties (`make_object(shape, {})`). */
-[[nodiscard]] inline Value make_object(const Shape& shape, std::nullptr_t = nullptr) {
-    if (!shape.properties().empty())
+private:
+    std::vector<Value> values_;
+};
+
+/** A literal: its properties' values, in the order of its shape, moved into its slots. */
+[[nodiscard]] inline Value make_object(const Shape& shape, LiteralValues values = {}) {
+    auto slots = std::move(values).take();
+    if (slots.size() != shape.properties().size())
         throw std::logic_error("An object literal gives one value per property of its shape.");
-    return Value(js::make_gc_shared<Object>(shape, std::vector<Value>{}));
+    return Value(js::make_gc_shared<Object>(shape, std::move(slots)));
 }
 
 /** A new instance of `cls`, before its constructor adds its properties. */
@@ -1687,14 +1698,32 @@ template <typename... Args> struct ProgramCallback {
     return js::Callback<void(double)>(ProgramCallback<double>{std::move(function)});
 }
 
+namespace detail {
+/**
+ * A function value running native code: `body(captured, arguments)`.
+ * `captured` is a tuple the function's environment holds (and traces).
+ */
+template <typename Captured, typename Body>
+[[nodiscard]] Value native_function(Captured captured, Body) {
+    static_assert(std::is_empty_v<Body>, "A native function's body captures nothing.");
+    return Value(Function(js::make_closure(
+        std::move(captured), [](auto& environment, Value, Array<Value> arguments) -> Value {
+            return Body{}(environment, arguments);
+        })));
+}
+
+/** `callback_value`'s body: its callback, called with no argument. */
+struct CallWithoutArguments {
+    Value operator()(auto& environment, const Array<Value>&) const {
+        std::get<0>(environment)();
+        return Value();
+    }
+};
+} // namespace detail
+
 /** A native `js::Callback<void()>` (a control's detach, a task's `dispose`) as a function value, called with no argument. */
 [[nodiscard]] inline Value callback_value(js::Callback<void()> callback) {
-    return Value(Function(js::make_closure(std::tuple<js::Callback<void()>>{std::move(callback)},
-                                           [](auto& environment, [[maybe_unused]] Value self_,
-                                              [[maybe_unused]] Array<Value> arguments) -> Value {
-                                               std::get<0>(environment)();
-                                               return Value();
-                                           })));
+    return detail::native_function(std::tuple{std::move(callback)}, detail::CallWithoutArguments{});
 }
 
 /** A callback the engine calls later with no argument (`onSceneDispose`'s). */
@@ -2607,14 +2636,14 @@ js::Array<T> native_slice(const js::Array<T>& values, std::optional<double> star
 template <typename T, typename F> void native_for_each(js::Array<T> values, F&& callback) {
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = values[index];
+        const T element = read_now(values[index]);
         callback(element, static_cast<double>(index));
     }
 }
 template <typename T, typename F> bool native_some(js::Array<T> values, F&& callback) {
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = values[index];
+        const T element = read_now(values[index]);
         if (callback(element, static_cast<double>(index)))
             return true;
     }
@@ -2623,7 +2652,7 @@ template <typename T, typename F> bool native_some(js::Array<T> values, F&& call
 template <typename T, typename F> bool native_every(js::Array<T> values, F&& callback) {
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = values[index];
+        const T element = read_now(values[index]);
         if (!callback(element, static_cast<double>(index)))
             return false;
     }
@@ -2632,7 +2661,7 @@ template <typename T, typename F> bool native_every(js::Array<T> values, F&& cal
 template <typename T, typename F> double native_find_index(js::Array<T> values, F&& callback) {
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = values[index];
+        const T element = read_now(values[index]);
         if (callback(element, static_cast<double>(index)))
             return static_cast<double>(index);
     }
@@ -2700,7 +2729,7 @@ template <typename T, typename F> auto native_map(js::Array<T> values, F&& callb
     js::Array<std::remove_cvref_t<std::invoke_result_t<F&, const T&, double>>> mapped;
     const auto size = values.size();
     for (std::size_t index = 0; index < size && index < values.size(); ++index) {
-        const T element = values[index];
+        const T element = read_now(values[index]);
         mapped.push_back(callback(element, static_cast<double>(index)));
     }
     return mapped;
@@ -3875,6 +3904,17 @@ inline void collection_for_each(const Value collection, const Value callback) {
     throw js::NamedError("TypeError", std::string(what) + " takes an ArrayBuffer.");
 }
 
+namespace detail {
+/** A fresh typed array of `count` elements, each `number_at(index)` stored as a JavaScript number is. */
+template <typename T, typename NumberAt>
+[[nodiscard]] js::TypedArray<T> typed_array_of_numbers(std::size_t count, NumberAt number_at) {
+    js::TypedArray<T> numbers(count);
+    for (std::size_t index = 0; index < count; ++index)
+        js::typed_array_write(numbers, static_cast<double>(index), number_at(index));
+    return numbers;
+}
+} // namespace detail
+
 /**
  * `new Float32Array(...)` and its kin: a length, the numbers of an array
  * or of any iterable (each ToNumber), or a view of an ArrayBuffer.
@@ -3895,10 +3935,9 @@ template <typename T>
                                                      : std::optional<double>(to_number(length))),
             source);
     const auto values = collect(source);
-    js::TypedArray<T> numbers(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index)
-        js::typed_array_write(numbers, static_cast<double>(index), to_number(values[index]));
-    return detail::make_typed_object(cls, std::move(numbers));
+    return detail::make_typed_object(
+        cls, detail::typed_array_of_numbers<T>(
+                 values.size(), [&](std::size_t index) { return to_number(values[index]); }));
 }
 
 /** `new Uint8Array(length)` held natively. */
@@ -3909,20 +3948,15 @@ template <typename T> [[nodiscard]] js::TypedArray<T> native_typed_of_length(dou
 /** `new Float32Array(numbers)` of a native number array, held natively. */
 template <typename T>
 [[nodiscard]] js::TypedArray<T> native_typed_from(const js::Array<double>& values) {
-    js::TypedArray<T> numbers(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index)
-        js::typed_array_write(numbers, static_cast<double>(index), values[index]);
-    return numbers;
+    return detail::typed_array_of_numbers<T>(values.size(),
+                                             [&](std::size_t index) { return values[index]; });
 }
 
 /** `new Float32Array(values)` of a native typed array, held natively: its elements converted. */
 template <typename T, typename S>
 [[nodiscard]] js::TypedArray<T> native_typed_from(const js::TypedArray<S>& values) {
-    js::TypedArray<T> numbers(values.size());
-    for (std::size_t index = 0; index < values.size(); ++index)
-        js::typed_array_write(numbers, static_cast<double>(index),
-                              static_cast<double>(values.load(index)));
-    return numbers;
+    return detail::typed_array_of_numbers<T>(
+        values.size(), [&](std::size_t index) { return static_cast<double>(values.load(index)); });
 }
 
 /** The same held dynamically: a typed array object of the native elements. */
@@ -4000,11 +4034,8 @@ template <typename T> [[nodiscard]] Value typed_value(js::TypedArray<T> typed) {
  */
 template <typename Numbers> [[nodiscard]] Value typed_copy(const Numbers& numbers) {
     using T = typename Numbers::value_type;
-    js::TypedArray<T> typed(numbers.size());
-    for (std::size_t index = 0; index < numbers.size(); ++index)
-        js::typed_array_write(typed, static_cast<double>(index),
-                              static_cast<double>(numbers[index]));
-    return typed_value(std::move(typed));
+    return typed_value(detail::typed_array_of_numbers<T>(
+        numbers.size(), [&](std::size_t index) { return static_cast<double>(numbers[index]); }));
 }
 
 /**
@@ -5182,16 +5213,14 @@ inline void construct_error(const Value& self, const Value& message) {
 // ── arrays ────────────────────────────────────────────────────────────
 
 /** An array literal's value, its elements moved into it. */
-template <std::size_t count> [[nodiscard]] Value make_array(Value (&&values)[count]) {
+[[nodiscard]] inline Value make_array(LiteralValues values = {}) {
+    auto elements = std::move(values).take();
     Array<Value> array;
-    array.reserve(count);
-    for (auto& value : values)
-        array.push_back(std::move(value));
+    array.reserve(elements.size());
+    for (auto& element : elements)
+        array.push_back(std::move(element));
     return Value(std::move(array));
 }
-
-/** An empty array literal (`make_array({})`). */
-[[nodiscard]] inline Value make_array(std::nullptr_t = nullptr) { return Value(Array<Value>{}); }
 
 /** The array a value holds; another value is a TypeError. */
 [[nodiscard]] inline Array<Value> array_of(const Value& value) {
@@ -5322,25 +5351,16 @@ inline void array_for_each(const Value array, const Value callback) {
     return Value(js::array_slice(array_of(array), begin, end));
 }
 
-/** `Math.max(...values)` (`Math.min` without `max`) of each `number` of a value (`js::math_extreme_step`). */
-template <typename Values, typename Number>
-[[nodiscard]] double extremum_of(const Values& values, bool max, Number number_of) {
-    double result =
-        max ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
-    for (const auto& value : values)
-        result = max ? js::math_extreme_step<true>(result, number_of(value))
-                     : js::math_extreme_step<false>(result, number_of(value));
-    return result;
-}
-
-/** `Math.max(...values)` (`Math.min` without `max`) of dynamic values: each ToNumber. */
+/** `Math.max(...values)` (`Math.min` without `max`) of dynamic values: each ToNumber, in order (`js::math_extreme_in`). */
 [[nodiscard]] inline double math_extremum(const Array<Value>& values, bool max) {
-    return extremum_of(values, max, [](const Value& value) { return to_number(value); });
+    const auto number = [](const Value& value) { return to_number(value); };
+    return max ? js::math_extreme_in<true, double>(values, number)
+               : js::math_extreme_in<false, double>(values, number);
 }
 
-/** `Math.max(...values)` (`Math.min` without `max`) of a native number array. */
+/** `Math.max(...values)` (`Math.min` without `max`) of a native number array (`js::math_extreme`). */
 [[nodiscard]] inline double native_extremum(const js::Array<double>& values, bool max) {
-    return extremum_of(values, max, [](double value) { return value; });
+    return max ? js::math_extreme<true>(values) : js::math_extreme<false>(values);
 }
 
 /** `Array(...values)` and `new Array(...)`: one number is a length of holes (a RangeError unless an index), else the values. */
@@ -5842,25 +5862,32 @@ inline Value object_freeze(const Value value) {
 // ── JSON.stringify ───────────────────────────────────────────────────
 
 namespace detail {
-#if BBLITE_JSON_TO_JSON
 /**
- * SerializeJSONProperty's first step: an object whose `toJSON` is a
- * function is serialized as what it returns for its key (a class's method,
- * a DOMRect's or a Date's included); another value as it is.
+ * SerializeJSONProperty's first step, what is serialized of a value under
+ * its key (`key()`, asked only where a `toJSON` reads it): where the
+ * program may reach a `toJSON` (`data:json-to-json`), an object whose
+ * `toJSON` is a function as what it returns for its key (a class's
+ * method, a DOMRect's or a Date's included); otherwise a Date as its JSON
+ * form, the one `toJSON` plain data holds; another value as it is.
  */
-[[nodiscard]] inline Value json_to_json(const Value& value, const std::string& key) {
+template <typename Key> [[nodiscard]] Value json_input(const Value& value, const Key& key) {
     const auto* reference = value.get_if<ObjectRef>();
     if (!reference)
         return value;
+#if BBLITE_JSON_TO_JSON
     if (find_method((*reference)->shape->owner(), "toJSON")) {
         MethodCache cache;
-        return call_method(value, "toJSON", cache, {Value(key)});
+        return call_method(value, "toJSON", cache, {Value(key())});
     }
     PropertyCache property;
     const Value method = get(value, "toJSON", property);
-    return method.is<Function>() ? call(method, value, {Value(key)}) : value;
-}
+    return method.is<Function>() ? call(method, value, {Value(key())}) : value;
+#else
+    static_cast<void>(key);
+    return std::holds_alternative<DateState>((*reference)->internal) ? date_json_method(value, {})
+                                                                     : value;
 #endif
+}
 
 inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<const void*>& open) {
     std::visit(
@@ -5891,14 +5918,6 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     throw js::NamedError("TypeError", "Converting circular structure to JSON");
                 open.push_back(identity);
                 if constexpr (std::is_same_v<Held, ObjectRef>) {
-#if !BBLITE_JSON_TO_JSON
-                    // A Date's JSON form is its `toJSON`.
-                    if (std::holds_alternative<DateState>(held->internal)) {
-                        open.pop_back();
-                        json_value(writer, date_json_method(value, {}), open);
-                        return;
-                    }
-#endif
                     writer.begin_object();
                     if (const auto* numbers = detail::typed_numbers_of(held->internal))
                         for (std::size_t index = 0; index < typed_length(*numbers); ++index) {
@@ -5907,11 +5926,8 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                                        open);
                         }
                     for (const auto& [key, slot] : own_keys(*held)) {
-#if BBLITE_JSON_TO_JSON
-                        const Value member = json_to_json(own_value(value, *held, slot), key);
-#else
-                        const Value member = own_value(value, *held, slot);
-#endif
+                        const Value member =
+                            json_input(own_value(value, *held, slot), [&] { return key; });
                         if (member.is<Undefined>() || member.is<Function>())
                             continue;
                         writer.key(key);
@@ -5920,14 +5936,13 @@ inline void json_value(js::JsonWriter& writer, const Value& value, std::vector<c
                     writer.end_object();
                 } else {
                     writer.begin_array();
-#if BBLITE_JSON_TO_JSON
                     std::size_t index = 0;
-                    for (const auto& element : held)
-                        json_value(writer, json_to_json(element, std::to_string(index++)), open);
-#else
-                    for (const auto& element : held)
-                        json_value(writer, element, open);
-#endif
+                    for (const auto& element : held) {
+                        json_value(writer,
+                                   json_input(element, [&] { return std::to_string(index); }),
+                                   open);
+                        ++index;
+                    }
                     writer.end_array();
                 }
                 open.pop_back();
@@ -5971,31 +5986,18 @@ namespace detail {
     return detail::from_json(js::json_parse(text));
 }
 
-#if BBLITE_JSON_TO_JSON
-namespace detail {
-/** The JSON text of a value its `toJSON` already replaced. */
-[[nodiscard]] inline std::string json_text(const Value& value, double indent) {
-#else
-/** `JSON.stringify(value, null, indent)` of plain data. */
+/** `JSON.stringify(value, null, indent)` of plain data, what is serialized of it first (`json_input`). */
 [[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
-#endif
-    if (value.is<Undefined>() || value.is<Function>())
+    const Value input = detail::json_input(value, [] { return std::string(); });
+    if (input.is<Undefined>() || input.is<Function>())
         throw Unsupported(
             "JSON.stringify of undefined or a function returns undefined, which a string "
             "result does not hold.");
     js::JsonWriter writer(static_cast<int>(std::clamp(std::trunc(indent), 0.0, 10.0)));
     std::vector<const void*> open;
-    detail::json_value(writer, value, open);
+    detail::json_value(writer, input, open);
     return writer.take();
 }
-#if BBLITE_JSON_TO_JSON
-} // namespace detail
-
-/** `JSON.stringify(value, null, indent)` of plain data, the value's `toJSON` first. */
-[[nodiscard]] inline std::string json_stringify(const Value& value, double indent = 0) {
-    return detail::json_text(detail::json_to_json(value, ""), indent);
-}
-#endif
 
 // ── console.log, as Node's util.inspect formats it ───────────────────
 
@@ -6570,19 +6572,6 @@ inline void resolve_with(const js::Promise<Value>& promise, const Value& value) 
     promise.resolve(value);
 }
 
-/**
- * A function value running native code: `body(captured, arguments)`.
- * `captured` is a tuple the function's environment holds (and traces).
- */
-template <typename Captured, typename Body>
-[[nodiscard]] Value native_function(Captured captured, Body) {
-    static_assert(std::is_empty_v<Body>, "A native function's body captures nothing.");
-    return Value(Function(js::make_closure(
-        std::move(captured), [](auto& environment, Value, Array<Value> arguments) -> Value {
-            return Body{}(environment, arguments);
-        })));
-}
-
 /** A handler's call: its result resolves `next`, what it throws rejects it. */
 inline void run_reaction(const js::Promise<Value>& next, const Value& handler,
                          const Value& argument) {
@@ -6956,23 +6945,33 @@ inline constexpr std::string_view native_event_key = "[[event]]";
     return *event;
 }
 
+namespace detail {
+/** `native_function`'s body: its function, called with the call's arguments. */
+struct CallWithArguments {
+    Value operator()(auto& environment, Array<Value>& arguments) const {
+        return std::get<0>(environment)(std::move(arguments));
+    }
+};
+} // namespace detail
+
 /** A native function of the call's arguments as a function value (`drag._colliders.includes`). */
 [[nodiscard]] inline Value native_function(js::Callback<Value(Array<Value>)> function) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<Value(Array<Value>)>>{std::move(function)},
-        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
-            return std::get<0>(environment)(std::move(arguments));
-        })));
+    return detail::native_function(std::tuple{std::move(function)}, detail::CallWithArguments{});
 }
+
+namespace detail {
+/** `event_listener_value`'s body: its listener, called with the event record passed on. */
+struct CallWithEvent {
+    Value operator()(auto& environment, const Array<Value>& arguments) const {
+        std::get<0>(environment)(native_event_of(arguments.empty() ? Value() : arguments[0]));
+        return Value();
+    }
+};
+} // namespace detail
 
 /** A native listener of platform events as a function value, called with a passed-on event record. */
 [[nodiscard]] inline Value event_listener_value(js::Callback<void(js::BaseEventRef)> listener) {
-    return Value(Function(js::make_closure(
-        std::tuple<js::Callback<void(js::BaseEventRef)>>{std::move(listener)},
-        [](auto& environment, [[maybe_unused]] Value self_, Array<Value> arguments) -> Value {
-            std::get<0>(environment)(native_event_of(arguments.empty() ? Value() : arguments[0]));
-            return Value();
-        })));
+    return detail::native_function(std::tuple{std::move(listener)}, detail::CallWithEvent{});
 }
 
 /**

@@ -49,6 +49,10 @@ CheckOptions:
   # The check already ignores std::bad_alloc; MSVC's allocators throw its
   # subclass when a container default-constructs its sentinel node.
   bugprone-exception-escape.IgnoredExceptions: 'bad_array_new_length'
+  # A program's values and containers are handles to storage other handles
+  # share and may change: a copy is the value the program holds, where a
+  # reference into that storage would not stay valid.
+  performance-unnecessary-copy-initialization.AllowedTypes: 'bbl::ir::Value$;bbl::js::(Array|Ref|Set|Map|DataView)$'
 WarningsAsErrors: '*'
 HeaderFilterRegex: '(^|[/\\])native[/\\](include|src)[/\\]'
 SystemHeaders: false

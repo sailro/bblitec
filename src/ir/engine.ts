@@ -1,3 +1,9 @@
+import {
+    DISPATCH_CUSTOM_EVENTS,
+    FORM_NAMED_ITEM,
+    GLOBAL_DEFINE_PROPERTY,
+    WINDOW_HOOK,
+} from "./synthetic-intrinsics.js";
 import ts from "typescript";
 import {
     engineOperation,
@@ -30,7 +36,10 @@ import {
     isEffectFunction,
     passedArgument,
 } from "../compiler/parameter-effects.js";
-import { opensCanvasReadyGate } from "../compiler/ui-operations.js";
+import {
+    opensCanvasReadyGate,
+    UI_LINK_TAGS,
+} from "../compiler/ui-operations.js";
 import { isInstrumentationHostGlobal } from "../compiler/host-globals.js";
 import { hasOnlyReportingEffects } from "../compiler/canvas-instrumentation.js";
 import {
@@ -242,44 +251,53 @@ export interface EngineFacts {
     readonly engineCanvases: ReadonlySet<IrLocal>;
 }
 
-/** Whether the program holds a DOM element (a retained UI element) anywhere. */
 /**
- * A navigation of the window: `location.assign`, a store to the window's
- * `location.search` or `location.href`, or a link's href store (an
- * `HTMLAnchorElement` or `HTMLAreaElement`, which then navigates when
- * followed). A program that navigates is a window application.
+ * A navigation of the window, and its kind: `location.assign` or a store to
+ * the window's `location.search` or `location.href` (`location`); a link's
+ * href store, which then navigates when followed: an `HTMLAnchorElement`
+ * or `HTMLAreaElement` (`link`), or a host page's element whose tag
+ * `pageTag` names one of `UI_LINK_TAGS`, whatever its declared type
+ * (`page-link`). A program that navigates is a window application.
  */
-export function isWindowNavigation(
+export function windowNavigation(
     expression: IrExpression,
     checker: ts.TypeChecker,
-): boolean {
+    pageTag?: (object: IrExpression) => string | undefined,
+): "location" | "link" | "page-link" | undefined {
     if (
         expression.kind === "call" &&
         expression.callee.kind === "intrinsic" &&
         expression.callee.name === "location.assign"
     )
-        return true;
+        return "location";
     if (expression.kind !== "assign" || expression.target.kind !== "property")
-        return false;
+        return undefined;
     const { name, object } = expression.target;
-    const owner = unview(object);
+    if (name === "href" && UI_LINK_TAGS.includes(pageTag?.(object) ?? ""))
+        return "page-link";
     const link = libraryName(checker.getNonNullableType(object.type));
-    return (
-        (name === "href" &&
-            (link === "HTMLAnchorElement" || link === "HTMLAreaElement")) ||
-        (owner.kind === "global" &&
-            owner.name === "location" &&
-            (name === "search" || name === "href"))
-    );
+    if (
+        name === "href" &&
+        (link === "HTMLAnchorElement" || link === "HTMLAreaElement")
+    )
+        return "link";
+    const owner = unview(object);
+    return owner.kind === "global" &&
+        owner.name === "location" &&
+        (name === "search" || name === "href")
+        ? "location"
+        : undefined;
 }
 
-/** Whether the program navigates the window (`isWindowNavigation`). */
+/** Whether the program navigates the window (`windowNavigation`). */
 function navigatesWindow(program: IrProgram, checker: ts.TypeChecker): boolean {
-    return someExpression(program, (expression) =>
-        isWindowNavigation(expression, checker),
+    return someExpression(
+        program,
+        (expression) => windowNavigation(expression, checker) !== undefined,
     );
 }
 
+/** Whether the program holds a DOM element (a retained UI element) anywhere. */
 function holdsDocumentElement(program: IrProgram): boolean {
     return someExpression(program, (expression) => {
         const symbol = expression.type.getSymbol();
@@ -2783,11 +2801,52 @@ function pathMember(
     return value === UNKNOWN_AT_GENERATION ? undefined : { value };
 }
 
+/** The intrinsics creating an element of a tag. */
+const CREATE_ELEMENT: readonly string[] = [
+    "document.createElement",
+    "Document.prototype.createElement",
+];
+
+/**
+ * An element creation (`document.createElement(tag)`): its tag, in lower
+ * case, where generation knows it; undefined for another value.
+ */
+export function elementCreation(
+    expression: IrExpression,
+): { readonly tag: string | undefined } | undefined {
+    const call = unview(expression);
+    if (
+        call.kind !== "call" ||
+        call.callee.kind !== "intrinsic" ||
+        !CREATE_ELEMENT.includes(call.callee.name)
+    )
+        return undefined;
+    const [tag] = call.arguments;
+    const known = tag && !tag.spread ? generationValue(tag.value) : undefined;
+    return { tag: typeof known === "string" ? known.toLowerCase() : undefined };
+}
+
 /** Whether a value generation knows is a record of them: an object, no array, no null. */
 export function isGenerationRecord(
     value: unknown,
 ): value is { readonly [key: string]: GenerationValue } {
     return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * An options record generation knows, each of its keys one of `names`:
+ * the record; `refuseRecord` refuses another value, `refuseKey` another key.
+ */
+export function knownOptionRecord(
+    known: GenerationValue | typeof UNKNOWN_AT_GENERATION | undefined,
+    names: readonly string[],
+    refuseRecord: () => never,
+    refuseKey: (name: string) => never,
+): { readonly [key: string]: GenerationValue } {
+    if (!isGenerationRecord(known)) return refuseRecord();
+    for (const name of Object.keys(known))
+        if (!names.includes(name)) refuseKey(name);
+    return known;
 }
 
 /** A list of `count` numbers generation knows, or undefined. */
@@ -3102,11 +3161,6 @@ function bodyValue(
 }
 
 /**
- * A library call generation answers: a known number's or string's method (`knownMethodCall`),
- * `parseFloat` of a known string, and a read of a query a
- * `URLSearchParams` built from a known text holds (search-params.ts).
- */
-/**
  * Whether generation reads an approximated `Math` member's JavaScript
  * value (`foldMathCall`'s `formatted`): only into text JavaScript formats (a number's `toFixed`) or an
  * argument of a function it evaluates for a scalar; the exact members fold
@@ -3133,6 +3187,11 @@ function receiverValue(
         : generationValue(receiver);
 }
 
+/**
+ * A library call generation answers: a known number's or string's method (`knownMethodCall`),
+ * `parseFloat` of a known string, and a read of a query a
+ * `URLSearchParams` built from a known text holds (search-params.ts).
+ */
 function generationCall(
     call: IrExpression & { kind: "call" },
 ): GenerationValue | typeof UNKNOWN_AT_GENERATION {
@@ -6486,12 +6545,6 @@ export function finalObjectField(
 }
 
 /**
- * An object literal's fields by name: a plain literal's, or the data
- * members of a literal of data members alone (`object-members`, a case
- * split's resolved spreads), the last setting a name winning; undefined
- * for another value.
- */
-/**
  * An options literal with its conditional spreads resolved
  * (`...(test ? { a } : {})`): its fields, or its first such spread's test
  * and the literal with each arm's fields in the spread's place.
@@ -6564,6 +6617,12 @@ export function conditionalOptionLiteral(
     return literal(object.members, new Map());
 }
 
+/**
+ * An object literal's fields by name: a plain literal's, or the data
+ * members of a literal of data members alone (`object-members`, a case
+ * split's resolved spreads), the last setting a name winning; undefined
+ * for another value.
+ */
 export function objectFields(
     expression: IrExpression,
 ): ReadonlyMap<string, IrExpression> | undefined {
@@ -6584,6 +6643,17 @@ export function objectFields(
     for (const member of object.members)
         if (member.kind === "field")
             fields.set(object.layout.fields[member.field]!.name, member.value);
+    return fields;
+}
+
+/** A literal's fields (`objectFields`), each one named in `names`: `refuseKey` refuses another, at its value. */
+export function closedFields(
+    fields: ReadonlyMap<string, IrExpression>,
+    names: readonly string[],
+    refuseKey: (key: string, value: IrExpression) => never,
+): ReadonlyMap<string, IrExpression> {
+    for (const [key, value] of fields)
+        if (!names.includes(key)) refuseKey(key, value);
     return fields;
 }
 
@@ -6764,11 +6834,6 @@ export function engineConstantName(
 }
 
 /**
- * The local `createEngine`'s result is declared in, its await settled or
- * not (a realm program creates its engine behind one); refuses a second
- * engine.
- */
-/**
  * The engine a call of a program function creates as its first argument
  * (`run(await createEngine(canvas))`), held in a local of its own declared
  * just before the call, as `engineLocal` finds the program's engine: the
@@ -6942,6 +7007,11 @@ function declareAssignedEngine(program: IrProgram): void {
     }
 }
 
+/**
+ * The local `createEngine`'s result is declared in, its await settled or
+ * not (a realm program creates its engine behind one); refuses a second
+ * engine.
+ */
 function engineLocal(program: IrProgram): IrLocal | undefined {
     let found: IrLocal | undefined;
     for (const fn of program.functions)
@@ -7762,7 +7832,6 @@ export function rewriteBlocks(
     return rewrote;
 }
 
-/** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
 /**
  * A destructured array literal (`const [a, , b] = await Promise.all([...])`
  * once settled) a slot of which nothing reads: unpacked, each element in
@@ -7835,6 +7904,9 @@ function unpackDestructuredArrays(program: IrProgram): void {
     }
 }
 
+/** The components a scene node's vector or quaternion alias is read or written by. */
+const VECTOR_COMPONENTS: readonly string[] = ["x", "y", "z", "w"];
+
 /**
  * A local that aliases an engine object's property, each read of it the
  * property read itself:
@@ -7851,9 +7923,6 @@ function unpackDestructuredArrays(program: IrProgram): void {
  *   other fields are not reached.
  * Any other alias stays, and refuses.
  */
-/** The components a scene node's vector or quaternion alias is read or written by. */
-const VECTOR_COMPONENTS: readonly string[] = ["x", "y", "z", "w"];
-
 function inlineEngineAliases(program: IrProgram): void {
     let nextId = freshLocalId(program);
     // A local's reads, the ones that read a component or call `set`, and
@@ -8203,6 +8272,7 @@ function constantSlotOf(
         : undefined;
 }
 
+/** How many statements `rewrite` would rewrite, in `block` and the blocks nested in it. */
 function countBlocks(
     block: IrBlock,
     rewrite: (statement: IrStatement) => IrStatement | null | undefined,
@@ -9120,25 +9190,6 @@ function isGlobalObject(expression: IrExpression): boolean {
 }
 
 /**
- * The window's or the document's dispatch of a CustomEvent its call
- * constructs (`dispatchCustomEventsWhole`), by the library operation it
- * folds.
- */
-export const DISPATCH_CUSTOM_EVENTS: ReadonlyMap<
-    string,
-    { readonly name: string; readonly target: "window" | "document" }
-> = new Map([
-    [
-        "dispatchEvent",
-        { name: "window.dispatchEvent(CustomEvent)", target: "window" },
-    ],
-    [
-        "document.dispatchEvent",
-        { name: "document.dispatchEvent(CustomEvent)", target: "document" },
-    ],
-]);
-
-/**
  * `dispatchEvent(new CustomEvent(type, init))` on the window or the
  * document: the event the call constructs is the dispatch's own, so the
  * dispatch takes its type and init (an owned payload).
@@ -9169,9 +9220,6 @@ function dispatchCustomEventsWhole(program: IrProgram): void {
             };
         });
 }
-
-/** The library operation a form's controls collection answers by name. */
-export const FORM_NAMED_ITEM = "HTMLFormControlsCollection.prototype.namedItem";
 
 /**
  * `form.elements.namedItem(name)` as the form's own lookup: the
@@ -9696,9 +9744,6 @@ function foldCsmReceiverTextures(program: IrProgram): void {
         });
 }
 
-/** The intrinsic a definition on the global object is (`foldGlobalDefinitions`). */
-export const GLOBAL_DEFINE_PROPERTY = "Object.defineProperty(globalThis)";
-
 /**
  * `Object.defineProperty(globalThis, key, descriptor)`, the global object
  * read by one of its names: a definition on the global object
@@ -9880,9 +9925,6 @@ function globalExpandoReads(program: IrProgram): Set<string> {
         });
     return reads;
 }
-
-/** The intrinsic a realm's harness hook is (`windowHook`). */
-export const WINDOW_HOOK = "globalThis.<hook>";
 
 /**
  * `(globalThis as T).__dispose = () => ...` in an application realm: a

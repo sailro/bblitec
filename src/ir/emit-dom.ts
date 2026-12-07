@@ -4,6 +4,7 @@ import {
     UI_DISABLED_TAGS,
     UI_FORM_VALUE_TAGS,
     UI_IDL_ATTRIBUTES,
+    UI_LINK_TAGS,
     UI_REFLECTED_ATTRIBUTES,
     uiCanvasSizeCpp,
     uiCheckedCpp,
@@ -81,6 +82,7 @@ type AuthoredSpelling = Extract<
 import { spellAuthoredMarkup } from "../compiler/ui-authored-markup.js";
 import { STRING_ALTERNATIVE_LIMIT } from "./string-alternatives.js";
 import {
+    elementCreation,
     generationValue,
     localInitializer,
     storedInputTypes,
@@ -166,22 +168,29 @@ function isCanvasElement(object: EngineOperand): boolean {
  * (`disabled`) or on a details element (`open`); each with the tags it
  * requires (none for any element) and the refusal of another.
  */
-const ELEMENT_BOOLEANS: ReadonlyMap<
+const ELEMENT_BOOLEANS: ReadonlyMap<string, ElementBoolean> = new Map<
     string,
-    { readonly tags?: readonly string[]; readonly refusal: string }
-> = new Map([
+    ElementBoolean
+>([
     [
         "checked",
-        { tags: ["input"], refusal: "UI checked requires an input element." },
+        {
+            tags: ["input"],
+            refusal: "UI checked requires an input element.",
+            read: uiCheckedCpp,
+            write: uiSetCheckedCpp,
+        },
     ],
     [
         "selected",
         {
             tags: ["option"],
             refusal: "UI selected requires an option element.",
+            read: uiSelectedCpp,
+            write: uiSetSelectedCpp,
         },
     ],
-    ["hidden", { refusal: "" }],
+    ["hidden", {}],
     [
         "disabled",
         {
@@ -194,6 +203,33 @@ const ELEMENT_BOOLEANS: ReadonlyMap<
         { tags: ["details"], refusal: "UI open requires a details element." },
     ],
 ]);
+
+/**
+ * One of `ELEMENT_BOOLEANS`: the tags it requires and the refusal of
+ * another (none: any element), and its native read and write where it is
+ * no reflected boolean attribute.
+ */
+type ElementBoolean = (
+    | { readonly tags: readonly string[]; readonly refusal: string }
+    | { readonly tags?: undefined; readonly refusal?: undefined }
+) & {
+    readonly read?: (engine: string, element: string) => string;
+    readonly write?: (engine: string, element: string, on: string) => string;
+};
+
+/** An element boolean of `name` on an element view, its tags checked (`ELEMENT_BOOLEANS`). */
+function elementBoolean(
+    view: string,
+    name: string,
+    object: EngineOperand,
+    refuse: (message: string) => never,
+): ElementBoolean | undefined {
+    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
+    const tag = flag?.tags && declaredTag(object);
+    if (flag?.tags && tag !== undefined && !flag.tags.includes(tag))
+        refuse(flag.refusal);
+    return flag;
+}
 
 /**
  * An element's tag: the one it was created with (`createdTag`), or the one its declared HTML
@@ -258,22 +294,25 @@ function createdFileInput(object: EngineOperand): boolean {
  * held by a local: its lower-cased tag, null where generation does not
  * know it; undefined for an element it does not create.
  */
-function createdTag(object: EngineOperand): string | null | undefined {
+/**
+ * A created file input's selection (`input.files`), which
+ * `input_files_value` answers (`ir_web_files.hpp`).
+ */
+export function fileInputSelection(
+    object: IrExpression,
+    name: string,
+): boolean {
+    return name === "files" && createdTag({ expression: object }) === "input";
+}
+
+function createdTag(
+    object: Pick<EngineOperand, "expression">,
+): string | null | undefined {
     const read = unview(object.expression);
     const initializer =
         read.kind === "local" ? localInitializer(read.local) : undefined;
-    const created = initializer && unview(initializer);
-    if (
-        created?.kind !== "call" ||
-        created.callee.kind !== "intrinsic" ||
-        !/^(?:document|Document\.prototype)\.createElement$/.test(
-            created.callee.name,
-        )
-    )
-        return undefined;
-    const tag =
-        created.arguments[0] && generationValue(created.arguments[0].value);
-    return typeof tag === "string" ? tag.toLowerCase() : null;
+    const creation = initializer && elementCreation(initializer);
+    return creation && (creation.tag ?? null);
 }
 
 /** Whether an element handle is a canvas's 2D context (`canvas-2d.ts`), which is its canvas's handle. */
@@ -325,104 +364,6 @@ export function uiElementRead(
 ): EngineSpelled | undefined {
     if (object.handle !== "ui-element") return undefined;
     const view = viewOf(object);
-    if (
-        view === "element" &&
-        (name === "classList" || name === "style" || name === "dataset")
-    )
-        return { cpp: object.cpp, handle: "ui-element" };
-    // A 2D context's canvas is the handle it holds.
-    if (name === "canvas" && isCanvas2DContext(object))
-        return { cpp: object.cpp, handle: "ui-element" };
-    // A form control's state or a reflected boolean attribute
-    // (`ELEMENT_BOOLEANS`).
-    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
-    if (flag) {
-        const tag = declaredTag(object);
-        if (tag !== undefined && flag.tags && !flag.tags.includes(tag))
-            refuseDom(node, flag.refusal);
-        return {
-            cpp:
-                name === "checked"
-                    ? uiCheckedCpp(engine, object.cpp)
-                    : name === "selected"
-                      ? uiSelectedCpp(engine, object.cpp)
-                      : uiHasAttributeCpp(
-                            engine,
-                            object.cpp,
-                            stringLiteral(name),
-                        ),
-            primitive: "boolean",
-        };
-    }
-    if (
-        view === "element" &&
-        name === "value" &&
-        declaresTags(object, UI_FORM_VALUE_TAGS)
-    ) {
-        // A created file input's value is not read as a form value.
-        if (createdFileInput(object))
-            refuseDom(node, "A file input's value is not spelled yet.");
-        return {
-            cpp: uiFormValueCpp(engine, object.cpp),
-            primitive: "string",
-        };
-    }
-    // A file input's selection (`input_files_value`).
-    if (
-        view === "element" &&
-        name === "files" &&
-        createdTag(object) === "input"
-    )
-        return {
-            cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`,
-            value: true,
-        };
-    // A link's href: its attribute resolved against the document's URL.
-    if (
-        view === "element" &&
-        name === "href" &&
-        declaresTags(object, ["a", "area"])
-    )
-        return {
-            cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
-            primitive: "string",
-        };
-    // A layout extent: a canvas's client
-    // box its window element's.
-    const extent = view === "element" ? UI_LAYOUT_EXTENTS.get(name) : undefined;
-    if (extent)
-        return {
-            cpp:
-                isCanvasElement(object) &&
-                (name === "clientWidth" || name === "clientHeight")
-                    ? uiCanvasClientSizeCpp(
-                          object.cpp,
-                          name === "clientWidth" ? "width" : "height",
-                      )
-                    : uiLayoutExtentCpp(engine, object.cpp, extent),
-            primitive: "number",
-        };
-    // A canvas's tabIndex is its own.
-    if (view === "element" && name === "tabIndex")
-        return {
-            cpp:
-                declaredTag(object) === "canvas"
-                    ? doubleLiteral(UI_CANVAS_TAB_INDEX)
-                    : uiTabIndexCpp(engine, object.cpp),
-            primitive: "number",
-        };
-    // A tree read (`parentNode`): the element, or null.
-    const tree =
-        view === "element"
-            ? uiTreeReadCpp(engine, object.cpp, name)
-            : undefined;
-    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})` };
-    const backing = view === "element" && canvasBackingAxis(object, name);
-    if (backing)
-        return {
-            cpp: uiCanvasSizeCpp(engine, object.cpp, backing),
-            primitive: "number",
-        };
     // A style property of the reviewed surface (`uiStyleSurfaceRefusal`).
     if (view === "style") {
         const surface = uiStyleSurfaceRefusal(cssStylePropertyName(name));
@@ -443,10 +384,81 @@ export function uiElementRead(
             cpp: `[&]() { auto found = ${uiDatasetValueCpp(engine, object.cpp, stringLiteral(uiDatasetAttribute(name)))}; if (!found.has_value()) return bbl::ir::Value(); return bbl::ir::Value(*found); }()`,
         };
     }
+    // The element view from here on.
+    if (name === "classList" || name === "style" || name === "dataset")
+        return { cpp: object.cpp, handle: "ui-element" };
+    // A 2D context's canvas is the handle it holds.
+    if (name === "canvas" && isCanvas2DContext(object))
+        return { cpp: object.cpp, handle: "ui-element" };
+    // A form control's state or a reflected boolean attribute
+    // (`ELEMENT_BOOLEANS`).
+    const flag = elementBoolean(view, name, object, (message) =>
+        refuseDom(node, message),
+    );
+    if (flag)
+        return {
+            cpp:
+                flag.read?.(engine, object.cpp) ??
+                uiHasAttributeCpp(engine, object.cpp, stringLiteral(name)),
+            primitive: "boolean",
+        };
+    if (name === "value" && declaresTags(object, UI_FORM_VALUE_TAGS)) {
+        // A created file input's value is not read as a form value.
+        if (createdFileInput(object))
+            refuseDom(node, "A file input's value is not spelled yet.");
+        return {
+            cpp: uiFormValueCpp(engine, object.cpp),
+            primitive: "string",
+        };
+    }
+    // A file input's selection (`input_files_value`).
+    if (fileInputSelection(object.expression, name))
+        return {
+            cpp: `bbl::ir::input_files_value(${engine}, ${object.cpp})`,
+            value: true,
+        };
+    // A link's href: its attribute resolved against the document's URL.
+    if (name === "href" && declaresTags(object, UI_LINK_TAGS))
+        return {
+            cpp: uiLinkHrefCpp(engine, object.cpp, documentUrl),
+            primitive: "string",
+        };
+    // A layout extent: a canvas's client
+    // box its window element's.
+    const extent = UI_LAYOUT_EXTENTS.get(name);
+    if (extent)
+        return {
+            cpp:
+                isCanvasElement(object) &&
+                (name === "clientWidth" || name === "clientHeight")
+                    ? uiCanvasClientSizeCpp(
+                          object.cpp,
+                          name === "clientWidth" ? "width" : "height",
+                      )
+                    : uiLayoutExtentCpp(engine, object.cpp, extent),
+            primitive: "number",
+        };
+    // A canvas's tabIndex is its own.
+    if (name === "tabIndex")
+        return {
+            cpp:
+                declaredTag(object) === "canvas"
+                    ? doubleLiteral(UI_CANVAS_TAB_INDEX)
+                    : uiTabIndexCpp(engine, object.cpp),
+            primitive: "number",
+        };
+    // A tree read (`parentNode`): the element, or null.
+    const tree = uiTreeReadCpp(engine, object.cpp, name);
+    if (tree) return { cpp: `bbl::ir::nullable_engine(${tree})` };
+    const backing = canvasBackingAxis(object, name);
+    if (backing)
+        return {
+            cpp: uiCanvasSizeCpp(engine, object.cpp, backing),
+            primitive: "number",
+        };
     // A reflected string attribute, its content attribute's value; an IDL
     // attribute's own getter is not.
-    const reflected =
-        view === "element" ? UI_REFLECTED_ATTRIBUTES.get(name) : undefined;
+    const reflected = UI_REFLECTED_ATTRIBUTES.get(name);
     if (reflected?.readable && !UI_IDL_ATTRIBUTES.has(name)) {
         if (reflected.tags && !declaresTags(object, reflected.tags))
             refuseDom(
@@ -484,33 +496,10 @@ export interface UiElementStore {
     readonly realm: boolean;
     readonly node: ts.Node;
     readonly compound: boolean;
-    /**
-     * Where the element is a created `<style>` and the store its text, the
-     * statements that replace its rules with its sheet's (the reach's).
-     */
-    readonly styleSheet:
-        ((engine: string, element: string) => readonly string[]) | undefined;
-    /** Where the store is a style declaration's, whether generation audited its known value (the reach's). */
-    readonly auditedStyle: boolean;
-    /**
-     * Where the store is an `innerHTML` or a style's `cssText` of strings
-     * generation knows, each it may store and its lowering (the reach's).
-     */
-    readonly lowered: readonly LoweredAlternative[] | undefined;
-    /**
-     * Where the store is an `innerHTML` of markup creating form controls,
-     * each markup it may store and its element tree (the reach's).
-     */
-    readonly authored: AuthoredSpelling | undefined;
+    /** What the reach recorded of the store (`storeSpellings`), which the write narrows. */
+    readonly spelling: StoreSpelling | undefined;
     /** A link's navigation, installed before a link's href is stored (`linkNavigationInstallCpp`). */
     readonly linkNavigation: (engine: string) => string;
-    /** Whether the element is a host page's link the reach found by its id (`link-href`). */
-    readonly pageLink: boolean;
-    /**
-     * Where the store is an img's src whose sources the reach packaged
-     * (`image-source`): the lowered source generation knows, if it does.
-     */
-    readonly imageSource: { readonly literal?: string } | undefined;
 }
 
 /**
@@ -585,8 +574,19 @@ function chosenLoweringCpp(
  * handle's store.
  */
 export function uiElementWrite(store: UiElementStore): string | false {
-    const { object, name, value, engine, node } = store;
+    const { object, name, value, engine, node, spelling } = store;
     if (object.handle !== "ui-element") return false;
+    // What the reach recorded of the store: a created `<style>`'s sheet,
+    // an audited style, the strings or markups it may store, a host page's
+    // link, an img's packaged source.
+    const lowered =
+        spelling?.kind === "lowered-alternatives"
+            ? spelling.alternatives
+            : undefined;
+    const authored =
+        spelling?.kind === "authored-alternatives" ? spelling : undefined;
+    const imageSource =
+        spelling?.kind === "image-source" ? spelling : undefined;
     const refused = (message: string): never => refuseDom(node, message);
     if (store.compound)
         refused(
@@ -633,8 +633,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
     const written = unview(value.expression);
     // `cssText` is the element's style attribute.
     if (view === "style" && name === "cssText")
-        return store.lowered
-            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("style"), chosenLoweringCpp(store.lowered, text))};`
+        return lowered
+            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("style"), chosenLoweringCpp(lowered, text))};`
             : refused(
                   `A cssText of strings generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} it knows, is not spelled yet.`,
               );
@@ -649,7 +649,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
                     : undefined,
             text,
             important: false,
-            audited: store.auditedStyle,
+            audited: spelling?.kind === "audited-style",
             refused,
         });
     if (view === "dataset") {
@@ -670,11 +670,8 @@ export function uiElementWrite(store: UiElementStore): string | false {
         )};`;
     // A form control's state, and the boolean attributes it reflects
     // (`ELEMENT_BOOLEANS`), from a value held as a boolean.
-    const flag = view === "element" ? ELEMENT_BOOLEANS.get(name) : undefined;
+    const flag = elementBoolean(view, name, object, refused);
     if (flag) {
-        const tag = declaredTag(object);
-        if (tag !== undefined && flag.tags && !flag.tags.includes(tag))
-            refused(flag.refusal);
         const on =
             holdsOnly(unview(value.expression).type, ["boolean"]) &&
             value.asBoolean
@@ -683,27 +680,24 @@ export function uiElementWrite(store: UiElementStore): string | false {
                       `A store of a value not held as a boolean to the DOM property ${name} is not spelled yet.`,
                   );
         return `${
-            name === "checked"
-                ? uiSetCheckedCpp(engine, object.cpp, on)
-                : name === "selected"
-                  ? uiSetSelectedCpp(engine, object.cpp, on)
-                  : uiSetBooleanAttributeCpp(
-                        engine,
-                        object.cpp,
-                        stringLiteral(name),
-                        on,
-                    )
+            flag.write?.(engine, object.cpp, on) ??
+            uiSetBooleanAttributeCpp(
+                engine,
+                object.cpp,
+                stringLiteral(name),
+                on,
+            )
         };`;
     }
     // A download anchor: its object URL
     // (`URL.createObjectURL`'s) and its file name.
     if (
         name === "href" &&
-        declaresTags(object, ["a", "area"]) &&
+        declaresTags(object, UI_LINK_TAGS) &&
         objectUrlRead(value.expression)
     )
         return `${uiSetDownloadUrlCpp(engine, object.cpp, `bbl::ir::object_url_handle(${text()})`)};`;
-    if (name === "download" && declaresTags(object, ["a", "area"]))
+    if (name === "download" && declaresTags(object, UI_LINK_TAGS))
         return `${uiSetDownloadNameCpp(engine, object.cpp, text())};`;
     // A created input's type a known one:
     // "file" a file input (`createdFileInput`), whose accept is a known
@@ -735,7 +729,7 @@ export function uiElementWrite(store: UiElementStore): string | false {
     // reach read the location at run time).
     if (
         name === "href" &&
-        (store.pageLink || declaresTags(object, ["a", "area"]))
+        (spelling?.kind === "link-href" || declaresTags(object, UI_LINK_TAGS))
     )
         return `${store.linkNavigation(engine)}; ${uiSetAttributeCpp(engine, object.cpp, stringLiteral("href"), text())};`;
     // A form control's value.
@@ -765,18 +759,20 @@ export function uiElementWrite(store: UiElementStore): string | false {
     }
     // An img's src, its sources packaged: the source the run selects.
     if (name === "src" && declaresTags(object, ["img"]))
-        return store.imageSource
-            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), store.imageSource.literal === undefined ? text() : stringLiteral(store.imageSource.literal))};`
+        return imageSource
+            ? `${uiSetAttributeCpp(engine, object.cpp, stringLiteral("src"), imageSource.literal === undefined ? text() : stringLiteral(imageSource.literal))};`
             : refused(
                   "An img's src is a string generation knows, a choice of them, or a host element's dataset value no source writes, here.",
               );
-    if (name === "innerHTML" && store.authored !== undefined)
-        return authoredMarkupCpp(engine, object.cpp, store.authored, text);
-    if (name === "innerHTML" && store.lowered !== undefined)
-        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(store.lowered, text))};`;
+    if (name === "innerHTML" && authored !== undefined)
+        return authoredMarkupCpp(engine, object.cpp, authored, text);
+    if (name === "innerHTML" && lowered !== undefined)
+        return `${uiSetInnerRmlCpp(engine, object.cpp, chosenLoweringCpp(lowered, text))};`;
     if (name === "textContent" || name === "innerText")
         return [
-            ...(store.styleSheet?.(engine, object.cpp) ?? []),
+            ...(spelling?.kind === "style-sheet"
+                ? spelling.statements(engine, object.cpp)
+                : []),
             `${uiSetTextCpp(engine, object.cpp, text())};`,
         ].join(" ");
     const reflected = UI_REFLECTED_ATTRIBUTES.get(name);

@@ -611,7 +611,6 @@ export function uiMarkupElements(
     return roots.flatMap((root) => [root, ...uiMarkupElements(root.children)]);
 }
 
-/** The retained element of a lowered element of `owner`'s markup. */
 /**
  * A query of markup a run chooses among alternatives: the first
  * (`ui_query_markup_first`, a `std::optional`) or every
@@ -635,6 +634,7 @@ export function uiQueryMarkupAmongCpp(
     return `bbl::ui_query_markup_${all ? "all" : "first"}(${engine}, ${owner}, {${nodes.map((node) => `{${node.id}u, ${cppString(node.tag)}}`).join(", ")}}, {bbl::UiSelectorTestKind::${kind}, ${cppString(query.name)}, ${cppString(query.value)}})`;
 }
 
+/** The retained element of a lowered element of `owner`'s markup. */
 export function uiQueryMarkupCpp(
     engine: string,
     owner: string,

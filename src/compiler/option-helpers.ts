@@ -51,15 +51,6 @@ export interface StaticBooleanContext extends Pick<
     "resolveStaticExpression" | "fail"
 > {}
 
-/**
- * A number an option carries as a value rather than as an expression.
- *
- * Most options lower to a native expression, but some have to be *known* at
- * generation: a shader the pin composes from an option's value, and the
- * effect parameter table a post-process record carries, are both settled
- * before any native code exists. Anything `staticNumberValue` cannot fold is
- * refused rather than defaulted.
- */
 /** A value an option needs static that is not, by its `label`. */
 export const STATIC_NUMBER_REFUSAL = (label: string): string =>
     `${label} must be a static number.`;

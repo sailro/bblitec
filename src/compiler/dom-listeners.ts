@@ -165,7 +165,6 @@ export function domListenerFeature(
     return "feature" in facts ? facts.feature : undefined;
 }
 
-/** The shared dispatch family a DOM event name joins, if any. */
 /** The C++ type of the event a family's listener takes (`const bbl::PlatformMouseEvent&`). */
 export function domListenerEventCpp(family: DomListenerFamily): string {
     return DOM_LISTENER_FAMILIES[family].event.cppType;

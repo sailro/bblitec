@@ -1,4 +1,8 @@
-import { LAB_ROOT, LAB_PUBLIC_ROOT } from "./pinned-lab-public.js";
+import {
+    LAB_ROOT,
+    LAB_PUBLIC_ROOT,
+    pinnedLabPublicUrl,
+} from "./pinned-lab-public.js";
 
 /** A canvas dataset state a capture waits on (`SceneParityDefinition.referenceSettle`). */
 export interface ReferenceSettle {
@@ -164,9 +168,9 @@ export function sceneReferencePage(scene: SceneDefinition): {
 
 /**
  * Registry generation options: what a scene's build compiles with, its
- * host page with the runtime Window's live startup included; not its import
- * conditions, which the compiling process builds under
- * (`buildConditionsEnvironment`).
+ * host page with the runtime Window's live startup included, its assets on
+ * the lab's public URL and its public directory; not its import conditions,
+ * which the compiling process builds under (`buildConditionsEnvironment`).
  */
 export function registrySceneCompileOptions(
     scene: SceneDefinition,
@@ -182,6 +186,10 @@ export function registrySceneCompileOptions(
         title: scene.title,
         search: scene.parity?.referenceSearch ?? "",
         initialSearch: "",
+        publicUrl: pinnedLabPublicUrl(),
+        ...(scene.publicDir === undefined
+            ? {}
+            : { publicDir: scene.publicDir }),
     };
 }
 

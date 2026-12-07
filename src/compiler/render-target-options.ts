@@ -92,7 +92,6 @@ export interface RenderTargetOptionSpellings {
     readonly sizing?: string | undefined;
 }
 
-/** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
 /** A render-target texture's depth sampling (`withSampledDepthTexture`). */
 export const RENDER_TARGET_DEPTH_SAMPLING = {
     provider:
@@ -106,6 +105,7 @@ export const RENDER_TARGET_DEPTH_SAMPLING = {
         `[&]() { auto options = ${cpp}; options.sampled_depth = true; return options; }()`,
 } as const;
 
+/** The native `bbl::RenderTargetOptions` a descriptor's spellings make. */
 export function renderTargetOptionsCpp(
     parts: RenderTargetOptionSpellings,
 ): string {

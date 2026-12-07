@@ -1,5 +1,4 @@
 import { programBakesVideos } from "../compiler/executed-video-function.js";
-import type { EngineObjectKind } from "../compiler/data-types/handles.js";
 import { appendFileSync } from "node:fs";
 import type ts from "typescript";
 import type { CompileResultParts } from "../compiler/compile-result.js";
@@ -43,34 +42,19 @@ import {
 import {
     engineOptionsCpp,
     sceneRegistrationDefinition,
-    type PreparedCall,
-    type PreparedSpelling,
 } from "../engine-operations.js";
 import { emitProgram, type EngineProgram } from "./emit-cpp.js";
-import {
-    uiElementDelete,
-    uiElementRead,
-    uiElementWrite,
-    type UiElementStore,
-} from "./emit-dom.js";
+import { uiElementDelete, uiElementRead, uiElementWrite } from "./emit-dom.js";
 import {
     engineEmission,
     NativeDefinitions,
     type EngineEmission,
     type EngineEmissionOptions,
 } from "./emit-engine.js";
-import {
-    engineReach,
-    type EngineReach,
-    type IrEngineCreation,
-    type KeyedStore,
-    type StoreSpelling,
-    type TaskTarget,
-} from "./engine-reach.js";
+import { engineReach, type EngineReach } from "./engine-reach.js";
 import { bakeBrowserTextureCalls } from "./browser-textures.js";
 import { foldThinInstanceUploads } from "./thin-instance-uploads.js";
 import { bakeCanvasReadbackCalls } from "./canvas-readbacks.js";
-import type { TaskTexture } from "../compiler/intrinsics/geometry-task-options.js";
 import {
     engineCallName,
     engineSamples,
@@ -82,13 +66,7 @@ import {
 } from "./engine.js";
 import { lowerProgram } from "./frontend.js";
 import { walkFunction } from "./walk.js";
-import type {
-    IrExpression,
-    IrFunction,
-    IrLocal,
-    IrProgram,
-    IrStorage,
-} from "./model.js";
+import type { IrProgram, IrStorage } from "./model.js";
 import {
     collectRefusals,
     refuse,
@@ -110,48 +88,16 @@ export interface IrCompilation {
     readonly inputs: string[];
     /** Its name, window, search, deployment, asset reads and host page, resolved. */
     readonly options: IrEntryOptions;
+    /** What the engine reach recorded of the program, which emission spells by. */
+    readonly reach: EngineReach;
     /** In a worker application, its workers and, in a worker module, its namespace. */
     readonly workers?: WorkerCompilation;
-    /** The spellings the engine reach prepared for engine operations' arguments. */
-    readonly prepared: ReadonlyMap<IrExpression, PreparedSpelling>;
-    /** The calls whose whole spelling the engine reach prepared. */
-    readonly preparedCalls: ReadonlyMap<IrExpression, PreparedCall>;
-    /** The engine objects prepared calls of rows naming no result return (`EngineReach.heldResults`). */
-    readonly heldResults: ReadonlyMap<IrExpression, EngineObjectKind | "value">;
-    /** The meshes constructed out of run order, by call: the runtime profile each draws through. */
-    readonly runtimeMeshes: ReadonlyMap<IrExpression, number>;
-    readonly storeSpellings: ReadonlyMap<IrExpression, StoreSpelling>;
-    /** The render textures tasks publish, by the read (`EngineReach.taskTextures`). */
-    readonly taskTextures: ReadonlyMap<IrExpression, TaskTexture>;
-    /** The render targets tasks publish, by the read (`EngineReach.taskTargets`). */
-    readonly taskTargets: ReadonlyMap<IrExpression, TaskTarget>;
-    /** What `createEngine`'s options set of the native engine's creation. */
-    readonly engineCreation: IrEngineCreation;
-    /** The functions the engine reach walked as callbacks the engine calls. */
-    readonly callbacks: ReadonlySet<IrFunction>;
-    /** The functions only prepared arguments reach, which emission spells none of. */
-    readonly absorbed: ReadonlySet<IrFunction>;
-    /** The scene-node parameters of one proven node kind (`EngineReach.nodeParameterKinds`). */
-    readonly nodeParameterKinds: ReadonlyMap<
-        IrLocal,
-        "mesh" | "transform-node"
-    >;
-    /** The parameters every call passes one kind of engine object (`EngineReach.passedHandleParameters`). */
-    readonly passedHandleParameters: EngineReach["passedHandleParameters"];
-    /** The stores by a key of several names (`EngineReach.keyedStores`). */
-    readonly keyedStores: ReadonlyMap<IrExpression, readonly KeyedStore[]>;
-    /** Whether a live pure-2D binding draws from the seeded JS generator (`EngineReach.jsRandomReached`). */
-    readonly jsRandomReached: boolean;
     /** The post-process composites the reach recorded, whose generated factories the entry's header declares. */
     readonly postProcessCompositeCount: number;
     /** The screen-space tasks the reach recorded, whose generated factories the entry's header declares. */
     readonly screenSpaceTaskCount: number;
     /** The material functions over the tables the reach closed (`materialFunctionsCpp`). */
     readonly materialFunctions: string;
-    /** The host page's markup and surface binding (`EngineReach.hostUi`). */
-    readonly hostUi: readonly string[];
-    /** Whether the engine's surface is a canvas element of its host page. */
-    readonly pageSurface: boolean;
 }
 
 /**
@@ -167,7 +113,6 @@ export function lowerIrSource(
     return lowerIrProgram(irCompilerProgram(source, options), options);
 }
 
-/** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
 /** The entry's program lowered to IR by the frontend. */
 function frontendProgram(
     compiler: CompilerProgram,
@@ -183,6 +128,7 @@ function frontendProgram(
     );
 }
 
+/** {@link lowerIrSource} of a checked program; in a worker application, with its `workers`. */
 function lowerIrProgram(
     compiler: CompilerProgram,
     options: CompileOptions,
@@ -323,23 +269,8 @@ function lowerIr(
         },
         inputs: localFiles,
         options: resolved,
+        reach,
         ...(workers ? { workers } : {}),
-        prepared: reach.prepared,
-        callbacks: reach.callbacks,
-        preparedCalls: reach.preparedCalls,
-        heldResults: reach.heldResults,
-        runtimeMeshes: reach.runtimeMeshes,
-        storeSpellings: reach.storeSpellings,
-        taskTextures: reach.taskTextures,
-        taskTargets: reach.taskTargets,
-        engineCreation: reach.engineCreation,
-        hostUi: reach.hostUi,
-        pageSurface: reach.pageSurface,
-        absorbed: reach.absorbed,
-        nodeParameterKinds: reach.nodeParameterKinds,
-        passedHandleParameters: reach.passedHandleParameters,
-        keyedStores: reach.keyedStores,
-        jsRandomReached: reach.jsRandomReached,
         postProcessCompositeCount:
             reach.sceneManifest.postProcessComposites.length,
         screenSpaceTaskCount: reach.sceneManifest.screenSpaceTasks.length,
@@ -520,15 +451,8 @@ function engineOriginated(
                 object,
                 name,
                 value,
-                styleSheet: styleSheetOf(options.storeSpellings.get(site)),
-                auditedStyle:
-                    options.storeSpellings.get(site)?.kind === "audited-style",
-                lowered: loweredOf(options.storeSpellings.get(site)),
-                authored: authoredOf(options.storeSpellings.get(site)),
+                spelling: options.storeSpellings.get(site),
                 linkNavigation: options.location.linkNavigation,
-                pageLink:
-                    options.storeSpellings.get(site)?.kind === "link-href",
-                imageSource: imageSourceOf(options.storeSpellings.get(site)),
                 string:
                     storage.representation(value.expression).kind === "string",
                 engine: documentEngine,
@@ -593,36 +517,6 @@ function engineOriginated(
     };
 }
 
-/** The statements of a created `<style>` element's sheet, where the reach recorded its text's store as one. */
-function styleSheetOf(
-    spelling: StoreSpelling | undefined,
-): UiElementStore["styleSheet"] {
-    return spelling?.kind === "style-sheet" ? spelling.statements : undefined;
-}
-
-/** An img's src store whose sources the reach packaged. */
-function imageSourceOf(
-    spelling: StoreSpelling | undefined,
-): UiElementStore["imageSource"] {
-    return spelling?.kind === "image-source" ? spelling : undefined;
-}
-
-/** The markups an `innerHTML` store of form controls may store, and their element trees. */
-function authoredOf(
-    spelling: StoreSpelling | undefined,
-): UiElementStore["authored"] {
-    return spelling?.kind === "authored-alternatives" ? spelling : undefined;
-}
-
-/** The strings a store may store and their lowerings, where the reach lowered them. */
-function loweredOf(
-    spelling: StoreSpelling | undefined,
-): UiElementStore["lowered"] {
-    return spelling?.kind === "lowered-alternatives"
-        ? spelling.alternatives
-        : undefined;
-}
-
 /** The engine operations a program calls anywhere. */
 function calledEngineOperations(program: IrProgram): Set<string> {
     const called = new Set<string>();
@@ -643,23 +537,23 @@ function engineProgram(
     const window = lowered.options;
     const includes = {
         features: [...features],
-        runtimeMeshProfiles: lowered.runtimeMeshes.size > 0,
+        runtimeMeshProfiles: lowered.reach.runtimeMeshes.size > 0,
     };
     const native = new NativeDefinitions();
     return {
         facts: lowered.facts,
-        absorbed: lowered.absorbed,
-        nodeParameterKinds: lowered.nodeParameterKinds,
-        passedHandleParameters: lowered.passedHandleParameters,
-        keyedStores: lowered.keyedStores,
+        absorbed: lowered.reach.absorbed,
+        nodeParameterKinds: lowered.reach.nodeParameterKinds,
+        passedHandleParameters: lowered.reach.passedHandleParameters,
+        keyedStores: lowered.reach.keyedStores,
         flatMarkup: (store) => {
-            const spelling = lowered.storeSpellings.get(store);
+            const spelling = lowered.reach.storeSpellings.get(store);
             return spelling?.kind === "lowered-flat" ? spelling : undefined;
         },
         native,
         // A realm's document is made before its entry runs (`realmBody`).
-        engineCreated: lowered.facts.realm ? [] : lowered.hostUi,
-        pageSurface: lowered.pageSurface,
+        engineCreated: lowered.facts.realm ? [] : lowered.reach.hostUi,
+        pageSurface: lowered.reach.pageSurface,
         ...(lowered.workers ? { workers: lowered.workers } : {}),
         ...(window.runtimeLocationSearch
             ? {
@@ -681,17 +575,17 @@ function engineProgram(
                         linkNavigation: (engine) =>
                             linkNavigationInstallCpp(engine, window),
                     },
-                    prepared: lowered.prepared,
-                    callbacks: lowered.callbacks,
+                    prepared: lowered.reach.prepared,
+                    callbacks: lowered.reach.callbacks,
                     program: lowered.ir,
-                    preparedCalls: lowered.preparedCalls,
-                    heldResults: lowered.heldResults,
-                    runtimeMeshes: lowered.runtimeMeshes,
-                    storeSpellings: lowered.storeSpellings,
-                    taskTextures: lowered.taskTextures,
-                    taskTargets: lowered.taskTargets,
-                    engineCreation: lowered.engineCreation,
-                    pageSurface: lowered.pageSurface,
+                    preparedCalls: lowered.reach.preparedCalls,
+                    heldResults: lowered.reach.heldResults,
+                    runtimeMeshes: lowered.reach.runtimeMeshes,
+                    storeSpellings: lowered.reach.storeSpellings,
+                    taskTextures: lowered.reach.taskTextures,
+                    taskTargets: lowered.reach.taskTargets,
+                    engineCreation: lowered.reach.engineCreation,
+                    pageSurface: lowered.reach.pageSurface,
                     engineSamples: engineSamples(
                         lowered.parts.engineMsaaSamples,
                     ),
@@ -712,7 +606,7 @@ function engineProgram(
                         ...includes,
                         jsDataReached: false,
                         imageDecodeReached: false,
-                        jsRandomReached: lowered.jsRandomReached,
+                        jsRandomReached: lowered.reach.jsRandomReached,
                         throwReached: false,
                         postProcessCompositeCount:
                             lowered.postProcessCompositeCount,
@@ -798,14 +692,14 @@ function engineProgram(
             // worker realm's.
             main: (unseeded) => {
                 // A program drawing from the JS generator starts it seeded.
-                const entry = lowered.jsRandomReached
+                const entry = lowered.reach.jsRandomReached
                     ? `${JS_RANDOM_SEED_CPP}\n${unseeded}`
                     : unseeded;
                 if (lowered.workers?.namespace)
                     return `void initialize([[maybe_unused]] bbl::pal::WorkerRealm& realm) {\n${entry}\n}\n`;
                 return lowered.facts.realm
                     ? windowApplicationMainCpp({
-                          body: realmBody(lowered.hostUi, entry),
+                          body: realmBody(lowered.reach.hostUi, entry),
                           waitForCanvasReady: lowered.facts.canvasReadyGate,
                           windowOptions: engineOptionsCpp(
                               stringLiteral(window.title),

@@ -11,6 +11,7 @@ import {
     type EngineObjectKind,
 } from "./compiler/data-types/handles.js";
 import type { SceneManifestRecorder } from "./compiler/scene-manifest.js";
+import { typedArrayClassElementCpp } from "./compiler/data-types/typed-arrays.js";
 import {
     AGENT_FLOAT_PARAMS,
     AGENT_PARAM_REFUSAL,
@@ -145,6 +146,7 @@ import {
 } from "./pinned-mesh-defaults.js";
 import { TEXT_LAYER_SCALARS, textLayerField } from "./compiler/text-surface.js";
 import { lazyWeightSetterCpp } from "./lowering/text-records.js";
+import { lowerEngineSoundsDisposal } from "./lowering/audio-engine-disposal.js";
 import {
     lightKindFacts,
     type Feature,
@@ -153,11 +155,17 @@ import {
     type Value,
 } from "./compiler/types.js";
 
-/** A typed-array element an engine operation takes: its pinned class and its native type. */
+/**
+ * A typed-array element an engine operation takes: its pinned class, and
+ * where the engine takes another view of it than a `js::TypedArray`, the
+ * runtime's conversion to that view (`engineView`).
+ */
 export const TYPED_ARRAY_ELEMENTS = {
-    f32: { pinned: "Float32Array", cpp: "float" },
-    u32: { pinned: "Uint32Array", cpp: "std::uint32_t" },
-    u16: { pinned: "Uint16Array", cpp: "std::uint16_t" },
+    f32: { pinned: "Float32Array" },
+    u32: { pinned: "Uint32Array" },
+    u16: { pinned: "Uint16Array" },
+    // Pixels: the `js::U8Array` the engine takes, sharing the bytes.
+    u8: { pinned: "Uint8Array", engineView: "bbl::ir::u8_array" },
 } as const;
 export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 
@@ -165,9 +173,14 @@ export type TypedArrayElement = keyof typeof TYPED_ARRAY_ELEMENTS;
 export function typedArrayElementNamed(
     name: string | undefined,
 ): TypedArrayElement | undefined {
-    for (const element of ["f32", "u32", "u16"] as const)
+    for (const element of ["f32", "u32", "u16", "u8"] as const)
         if (TYPED_ARRAY_ELEMENTS[element].pinned === name) return element;
     return undefined;
+}
+
+/** An element's native type (the compiler's typed-array table). */
+export function typedArrayElementCpp(element: TypedArrayElement): string {
+    return typedArrayClassElementCpp(TYPED_ARRAY_ELEMENTS[element].pinned)!;
 }
 
 /**
@@ -553,10 +566,7 @@ function physicsConstraintLimitsFromBag(limits: SpelledField): string {
                 const field =
                     limit.field?.(name) ??
                     limit.fail(PHYSICS_CONSTRAINT_REFUSALS.limitBounds);
-                return (
-                    field.number?.() ??
-                    field.fail(`A limit's ${name} is a number here.`)
-                );
+                return spelledNumber(field, `A limit's ${name}`);
             });
             return `{${lanes.join(", ")}}`;
         })
@@ -596,8 +606,7 @@ function orthographicBoundsFromBag(bounds: SpelledField): string {
         )
             bounds.fail(`enableOrthographicCamera's bounds have no '${name}'.`);
     const number = (field: SpelledField): string =>
-        field.number?.() ??
-        field.fail("An orthographic bound is a number here.");
+        spelledNumber(field, "An orthographic bound");
     const halfHeight = bounds.field?.("halfHeight");
     return orthographicBoundsCpp(
         halfHeight ? number(halfHeight) : "1.0",
@@ -866,11 +875,6 @@ const VEC3_MATH = {
         `bbl::upstream::normalize_vec3_object(${v})`,
 } as const;
 
-/**
- * `physicsRaycast(world, from, to, query?)`: the
- * generated query over its two points and its filter (every membership and
- * every collision group, triggers missed, where the query names none).
- */
 /** A physics raycast's filter arguments: each mask a uint32 (ToUint32), every group and no trigger by default. */
 function physicsRaycastFilter(
     membership?: string,
@@ -884,6 +888,11 @@ function physicsRaycastFilter(
     ].join(", ");
 }
 
+/**
+ * `physicsRaycast(world, from, to, query?)`: the
+ * generated query over its two points and its filter (every membership and
+ * every collision group, triggers missed, where the query names none).
+ */
 const PHYSICS_RAYCAST = {
     /** The options of the reached filter slice. */
     options: ["membership", "collideWith", "shouldHitTriggers"],
@@ -1074,6 +1083,12 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
 export type ParentStoreKind = "mesh" | "transform-node" | "light";
 
+/** The native writer of a node parent link, by the child's kind (`PARENT_STORE`). */
+export const PARENT_WRITERS = {
+    mesh: "set_mesh_transform_parent",
+    "transform-node": "set_transform_node_parent",
+} as const;
+
 /**
  * `child.parent = node` on a mesh or a transform node: `IParentable.parent`, the link alone. Upstream the write
  * leaves `children` alone (the traversal list is pushed separately) and
@@ -1106,7 +1121,7 @@ export const PARENT_STORE = {
     ): string =>
         parent?.kind === "light"
             ? `bbl::set_mesh_light_parent(${engine}, ${childCpp}, ${parent.cpp});`
-            : `bbl::${child === "mesh" ? "set_mesh_transform_parent" : "set_transform_node_parent"}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
+            : `bbl::${PARENT_WRITERS[child]}(${engine}, ${childCpp}, ${parent?.cpp ?? `${engineObjectCppType("transform-node")}{}`});`,
     /**
      * `child.parent = node` where either side is read as the SceneNode
      * union (a clone, an imported root): the union's own write, which
@@ -1171,6 +1186,7 @@ export const CHILD_PUSH = {
  * `bbl::MorphTargets`, which holds one target.
  */
 export const MORPH_TARGETS = {
+    feature: "mesh:morph-targets",
     target: (targets: SpelledField): string => {
         const elements =
             targets.elements?.() ??
@@ -1205,7 +1221,7 @@ export const MORPH_TARGETS = {
         const first = (weights.elements?.() ??
             weights.fail("its weights are an array literal or null here."))[0];
         return first
-            ? `static_cast<float>(${first.number?.() ?? first.fail("a weight is a number here.")})`
+            ? `static_cast<float>(${spelledNumber(first, "a weight")})`
             : "0.0f";
     },
     attach: (engine: string, mesh: string, morph: string): string =>
@@ -1298,6 +1314,30 @@ export const SCENE_SKELETON = {
     attach: (engine: string, mesh: string, skeleton: string): string =>
         `bbl::attach_scene_skeleton(${engine}, ${mesh}, ${skeleton});`,
 } as const;
+
+/**
+ * A scene mesh's deformation stores (`mesh.morphTargets`, `mesh.skeleton`):
+ * the creation whose result each attaches, the deformation composition
+ * reads (`recordSceneMeshDeformation`), its feature and its attachment.
+ */
+export const MESH_DEFORMATIONS = [
+    {
+        property: "morphTargets",
+        value: "morph-targets",
+        creation: "createMorphTargets",
+        deformation: "morphTargets",
+        feature: MORPH_TARGETS.feature,
+        attach: MORPH_TARGETS.attach,
+    },
+    {
+        property: "skeleton",
+        value: "scene-skeleton",
+        creation: "createSkeleton",
+        deformation: "skinned",
+        feature: SCENE_SKELETON.feature,
+        attach: SCENE_SKELETON.attach,
+    },
+] as const;
 
 /**
  * A splat cloud's `updateData(buffer)`: its rows replaced by the buffer's,
@@ -1783,9 +1823,16 @@ export const SPHERE_OPTIONS: EngineOptions<[string, string, string, string]> = {
         diameterZ: "double",
     },
     fields: (option) => {
-        const diameter = option("diameter") ?? "1.0";
+        const pinned = (local: string): number =>
+            pinnedMeshOptionDefault(
+                "src/mesh/create-sphere.ts",
+                "createSphereData",
+                local,
+            );
+        const diameter =
+            option("diameter") ?? doubleLiteral(pinned("baseDiameter"));
         return [
-            option("segments") ?? "32u",
+            option("segments") ?? `${pinned("segments")}u`,
             option("diameterX") ?? diameter,
             option("diameterY") ?? diameter,
             option("diameterZ") ?? diameter,
@@ -1968,21 +2015,37 @@ const PLANE_OPTIONS: EngineOptions<[string, string]> = {
     names: ["size", "width", "height"],
     forms: { size: "float", width: "float", height: "float" },
     fields: (option) => {
-        const size = option("size") ?? "1.0f";
+        const size =
+            option("size") ??
+            floatLiteral(
+                pinnedMeshOptionDefault(
+                    "src/mesh/create-plane.ts",
+                    "createPlaneData",
+                    "size",
+                ),
+            );
         return [option("width") ?? size, option("height") ?? size];
     },
     initializer: joinedFields,
 };
 
-/** `TorusOptions`: diameter 1, thickness 0.5, 16 segments; lengths are doubles. */
+/** `TorusOptions`, lengths doubles; an omitted option is the pinned factory's own `??` default. */
 const TORUS_OPTIONS: EngineOptions<[string, string, string]> = {
     names: ["diameter", "thickness", "tessellation"],
     forms: { diameter: "double", thickness: "double", tessellation: "count" },
-    fields: (option) => [
-        option("diameter") ?? "1.0",
-        option("thickness") ?? "0.5",
-        option("tessellation") ?? "16u",
-    ],
+    fields: (option) => {
+        const pinned = (local: string): number =>
+            pinnedMeshOptionDefault(
+                "src/mesh/create-torus.ts",
+                "createTorusData",
+                local,
+            );
+        return [
+            option("diameter") ?? doubleLiteral(pinned("diameter")),
+            option("thickness") ?? doubleLiteral(pinned("thickness")),
+            option("tessellation") ?? `${pinned("tessellation")}u`,
+        ];
+    },
     initializer: joinedFields,
 };
 
@@ -2214,10 +2277,7 @@ function clusteredOptionsFromBag(
             const value = bag.field?.(field.name);
             if (!value) return undefined;
             if (field.kind === "number")
-                return (
-                    value.number?.() ??
-                    value.fail(`its ${field.name} is a number here.`)
-                );
+                return spelledNumber(value, `its ${field.name}`);
             const lanes =
                 value
                     .elements?.()
@@ -2769,7 +2829,6 @@ function sprite2DPropsStructCpp(props: Sprite2DPropsSpelling): string {
     );
 }
 
-/** The refusal of a depth-hosted layer created with depth "none", which the pinned host rejects. */
 /** A standalone sprite renderer's layer: depth "none", a depth-enabled one drawing in a scene's pass. */
 export const SPRITE_RENDERER_DEPTH_REFUSAL =
     'SpriteRenderer layers require depth: "none"; attach depth-enabled layers to a scene.';
@@ -3008,6 +3067,7 @@ function spriteFrameAnimationCpp(
     return `bbl::upstream::play_sprite_frame_animation(${engine}, ${manager}, ${target}, ${from}, ${to}, ${loop}, ${delay}, ${remove ?? "false"})`;
 }
 
+/** The refusal of a depth-hosted layer created with depth "none", which the pinned host rejects. */
 export const SPRITE_DEPTH_HOST_REFUSAL =
     'Depth-hosted sprites require depth != "none".';
 
@@ -3863,7 +3923,6 @@ function spelledBoolean(field: SpelledField, what: string): string {
     return field.boolean?.() ?? field.fail(`${what} is a boolean here.`);
 }
 
-/** A literal list of numeric lanes, as the native uniform writers read one. */
 /**
  * A colour's three lanes the run gives, each a float: an array literal's elements,
  * each converted from the form it is held in, or a value's own three
@@ -3882,6 +3941,7 @@ export function runtimeColor3Lanes(
     return lanes.map((lane) => `static_cast<float>(${lane})`);
 }
 
+/** A literal list of numeric lanes, as the native uniform writers read one. */
 function uniformLanesCpp(lanes: readonly string[]): string {
     return `std::array<double, ${lanes.length}>{${lanes.join(", ")}}`;
 }
@@ -3995,7 +4055,7 @@ export function proceduralSkyOptionsFromValueCpp(options: string): string {
     const scalars = PROCEDURAL_SKY_SCALARS.map(
         (name) => `result.${name} = bbl::ir::to_number(member("${name}"));`,
     );
-    return `[](const bbl::ir::Value& options) { const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(options, key, cache); }; bbl::ProceduralSkyOptions result; const bbl::ir::Value direction = member("sunDirection"); for (std::size_t lane = 0; lane < 3; ++lane) result.sunDirection[lane] = bbl::ir::tuple_number(direction, lane); ${scalars.join(" ")} return result; }(${options})`;
+    return `[](const bbl::ir::Value& options) { const auto member = [&](const char* key) { return bbl::ir::get(options, key); }; bbl::ProceduralSkyOptions result; const bbl::ir::Value direction = member("sunDirection"); for (std::size_t lane = 0; lane < 3; ++lane) result.sunDirection[lane] = bbl::ir::tuple_number(direction, lane); ${scalars.join(" ")} return result; }(${options})`;
 }
 
 /** Procedural sky options held as a value, spelled from an options bag. */
@@ -4937,18 +4997,11 @@ function renderTaskOptionsFromBag(options: SpelledField): string {
  * its lanes are not numbers spelled here.
  */
 function vec3dFromField(value: SpelledField, what: string): string {
-    const lane = (field: SpelledField | undefined): string =>
-        field?.number?.() ?? value.fail(`${what}'s lanes are numbers here.`);
     const elements = value.elements?.();
-    const lanes = elements
-        ? elements.length === 3
-            ? elements.map(lane)
-            : value.fail(`${what} has three lanes.`)
-        : value.field
-          ? ["x", "y", "z"].map((name) => lane(value.field?.(name)))
-          : (value.numberFields?.(["x", "y", "z"]) ??
-            value.fail(`${what} is a three-lane value here.`));
-    return `bbl::Vec3d{${lanes.join(", ")}}`;
+    if (!elements)
+        return namedLanesCpp(value, ["x", "y", "z"], "bbl::Vec3d", what);
+    if (elements.length !== 3) return value.fail(`${what} has three lanes.`);
+    return `bbl::Vec3d{${elements.map((element) => spelledNumber(element, `${what}'s lane`)).join(", ")}}`;
 }
 
 /**
@@ -4999,7 +5052,7 @@ function navMeshBuildParamsFromBag(options: SpelledField): string {
         if (!names.includes(name)) return [];
         const value = valueOf(name);
         return [
-            `parameters.${field} = ${value.number?.() ?? value.fail(`createNavMesh's ${name} is a number here.`)};`,
+            `parameters.${field} = ${spelledNumber(value, `createNavMesh's ${name}`)};`,
         ];
     });
     const connections = names.includes("offMeshConnections")
@@ -5025,11 +5078,7 @@ function agentParamsFromBag(options: SpelledField): string {
     }
     const number = (name: string): string | undefined => {
         const value = options.field?.(name);
-        return (
-            value &&
-            (value.number?.() ??
-                value.fail(`addAgent's ${name} is a number here.`))
-        );
+        return value && spelledNumber(value, `addAgent's ${name}`);
     };
     const stores = [
         ...AGENT_FLOAT_PARAMS.map(([name, field]) =>
@@ -5062,11 +5111,10 @@ function gizmoOptionsFromBag(
         return gizmoOptionCpp(
             option,
             value &&
-                (option.name === "color"
+                (option.kind === "color3"
                     ? vec3dFromField(value, what)
                     : option.kind === "number"
-                      ? (value.number?.() ??
-                        value.fail(`${what} is a number here.`))
+                      ? spelledNumber(value, what)
                       : (value.boolean?.() ??
                         value.fail(`${what} is a boolean here.`))),
         );
@@ -5244,6 +5292,11 @@ function compositeGizmoOperations(): Record<string, EngineOperation> {
 /** The native disposal of what an audio engine holds (`lowerEngineSoundsDisposal`), which engine emission defines. */
 export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
 
+/** `disposeSoundSource`: the source's nodes released. */
+function soundSourceDisposalCpp(source: string): string {
+    return `bbl::dispose_sound_source(${source})`;
+}
+
 /**
  * The Lite audio engine a realm program opens, a source over a node it
  * built, and the engine's unlock (`realmAudioEngineCpp`, `soundSourceCpp`,
@@ -5251,11 +5304,6 @@ export const AUDIO_ENGINE_DISPOSAL = "dispose_engine_sounds";
  * engine opened on the program's audio session, each promise boxed. Their
  * options are not spelled yet.
  */
-/** `disposeSoundSource`: the source's nodes released. */
-function soundSourceDisposalCpp(source: string): string {
-    return `bbl::dispose_sound_source(${source})`;
-}
-
 function audioEngineOperations(): Record<string, EngineOperation> {
     return {
         createAudioEngineAsync: {
@@ -5279,7 +5327,7 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             synchronous: false,
         },
         // What it holds disposed and its context closed
-        // (`audioEngineDisposalCpp`); engine emission defines the disposal.
+        // (`audioEngineDisposalCpp`), by the disposal it defines once.
         disposeAudioEngine: {
             features: [],
             parameters: [handle("audio-engine")],
@@ -5287,6 +5335,10 @@ function audioEngineOperations(): Record<string, EngineOperation> {
             spell: (_engine, [engine]) =>
                 audioEngineDisposalCpp(AUDIO_ENGINE_DISPOSAL, engine ?? ""),
             synchronous: true,
+            native: {
+                name: AUDIO_ENGINE_DISPOSAL,
+                lower: () => lowerEngineSoundsDisposal(AUDIO_ENGINE_DISPOSAL),
+            },
         },
         disposeSoundSource: {
             features: ["audio:pinned-engine"],
@@ -5982,7 +6034,7 @@ function parallaxOcclusionPropsCpp(props: SpelledField): string {
     return (
         `[](const bbl::ir::Value& props) -> std::optional<bbl::ParallaxOcclusionProps> { ` +
         "if (bbl::ir::is_nullish(props)) return std::nullopt; " +
-        "const auto member = [&](const char* key) { bbl::ir::PropertyCache cache; return bbl::ir::get(props, key, cache); }; " +
+        "const auto member = [&](const char* key) { return bbl::ir::get(props, key); }; " +
         "const auto number = [&](const char* key) { return bbl::ir::nullish_number(member(key)); }; " +
         "const auto text = [&](const char* key) { const bbl::ir::Value value = member(key); return bbl::ir::is_nullish(value) ? std::optional<std::string>{} : std::optional<std::string>{bbl::ir::to_string(value)}; }; " +
         `return std::optional<bbl::ParallaxOcclusionProps>{bbl::ParallaxOcclusionProps{.height_texture = bbl::stored_texture_data(bbl::ir::unbox_engine<bbl::StoredTexture>(member("heightTexture"), "a texture")), ${members.join(", ")}}}; }(${boxed})`
@@ -6511,7 +6563,6 @@ export const ENVIRONMENT_ROTATION = {
         "Loading a visible HDR environment skybox after setEnvironmentRotation requires native skybox rotation support.",
 } as const;
 
-/** The engine operations by pinned export name (`createSphere`). */
 /** The features a body's debug geometry shown as a mesh reaches (`showPhysicsBodyCpp`). */
 const PHYSICS_DEBUG_MESH_FEATURES: readonly Feature[] = [
     "physics:viewer",
@@ -6560,6 +6611,7 @@ function deformableShadowBounds(
     };
 }
 
+/** The engine operations by pinned export name (`createSphere`). */
 export const ENGINE_OPERATIONS = operations({
     /**
      * The engine the program opens is the window the entry creates
@@ -6601,17 +6653,7 @@ export const ENGINE_OPERATIONS = operations({
         result: "scene",
         synchronous: true,
     },
-    /**
-     * GPU task timing switched on or off: a promise of the next timing
-     * snapshot, which an application realm's loop settles. The engine reach
-     * takes only a program that never reads the snapshot: the promise
-     * fulfils with undefined.
-     */
-    /**
-     * The latest GPU task timing snapshot, the pin's plain object
-     * (`bbl::ir::render_task_gpu_timings`): one object per snapshot, as the
-     * pin hands its published one at every read.
-     */
+    /** Whether the engine's backend measures GPU task timing. */
     isRenderTaskGpuTimingSupported: {
         features: ["backend:sdl", "engine:gpu-task-timing"],
         parameters: [handle("engine")],
@@ -6621,6 +6663,11 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    /**
+     * The latest GPU task timing snapshot, the pin's plain object
+     * (`bbl::ir::render_task_gpu_timings`): one object per snapshot, as the
+     * pin hands its published one at every read.
+     */
     getRenderTaskGpuTimings: {
         features: ["backend:sdl", "engine:gpu-task-timing"],
         parameters: [handle("engine")],
@@ -6670,10 +6717,7 @@ export const ENGINE_OPERATIONS = operations({
                                     CSM_STATIC_CACHE.optionCpp(
                                         name,
                                         field &&
-                                            (field.number?.() ??
-                                                field.fail(
-                                                    `its ${name} is a number here.`,
-                                                )),
+                                            spelledNumber(field, `its ${name}`),
                                     ),
                                 ];
                             }),
@@ -6691,6 +6735,12 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: false,
     },
+    /**
+     * GPU task timing switched on or off: a promise of the next timing
+     * snapshot, which an application realm's loop settles. The engine reach
+     * takes only a program that never reads the snapshot: the promise
+     * fulfils with undefined.
+     */
     setRenderTaskGpuTimingEnabled: {
         features: ["backend:sdl", "engine:gpu-task-timing", "platform:workers"],
         parameters: [
@@ -7473,11 +7523,7 @@ export const ENGINE_OPERATIONS = operations({
                 spell: (orientation) => {
                     const number = (name: string): string | undefined => {
                         const field = orientation.field?.(name);
-                        return (
-                            field &&
-                            (field.number?.() ??
-                                field.fail(`${name} is a number here.`))
-                        );
+                        return field && spelledNumber(field, name);
                     };
                     const center = orientation.field?.("center");
                     const lanes =
@@ -7815,11 +7861,6 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
-    /**
-     * A line system: its polylines flattened by the generated flatten into a
-     * mesh made from data, drawn by the line variant its flags settle; the
-     * engine reach spells it whole (`lineSystemCreationCpp`).
-     */
     /** A Standard material's no-color view: a material slot of its own. */
     createStandardNoColorMaterialView: {
         features: ["material:no-color-view", "renderer:scene"],
@@ -7857,6 +7898,11 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
+    /**
+     * A line system: its polylines flattened by the generated flatten into a
+     * mesh made from data, drawn by the line variant its flags settle; the
+     * engine reach spells it whole (`lineSystemCreationCpp`).
+     */
     createLineSystem: {
         features: [
             "mesh:lines",
@@ -8811,11 +8857,9 @@ export const ENGINE_OPERATIONS = operations({
                         const field = bag.field?.(name);
                         if (!field) return undefined;
                         if (name === "fastMultiplier")
-                            return (
-                                field.number?.() ??
-                                field.fail(
-                                    "A configurable camera's fastMultiplier is a number here.",
-                                )
+                            return spelledNumber(
+                                field,
+                                "A configurable camera's fastMultiplier",
                             );
                         const keys =
                             field.elements?.() ??
@@ -9367,8 +9411,7 @@ export const ENGINE_OPERATIONS = operations({
                     const number = (name: "scale" | "rotation"): string => {
                         const field = options.field?.(name);
                         return field
-                            ? (field.number?.() ??
-                                  field.fail(`its ${name} is a number here.`))
+                            ? spelledNumber(field, `its ${name}`)
                             : EXTRUDE_SHAPE.defaultOf(name);
                     };
                     return [
@@ -9552,10 +9595,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * A glTF container whose cameras the program does not enable: the
-     * engine reach refuses the cameras' activation.
-     */
-    /**
      * The loader's glTF camera activation, which the asset registry records
      * (`enableGltfCameras`, its features its own); a later load takes the
      * document's cameras. The call spells nothing.
@@ -9609,11 +9648,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * `getContainerMeshes(container)` of a loaded container: its asset's
-     * mesh collection, which the loader filled in the walk's order, as the
-     * program's array.
-     */
-    /**
      * `getContainerMeshes({ entities })` (`foldNodeContainerMeshes`): a
      * container built in code over retained scene nodes, the pin's walk
      * native over their live children (`nodeContainerMeshesCpp`).
@@ -9650,6 +9684,11 @@ export const ENGINE_OPERATIONS = operations({
         value: true,
         synchronous: true,
     },
+    /**
+     * `getContainerMeshes(container)` of a loaded container: its asset's
+     * mesh collection, which the loader filled in the walk's order, as the
+     * program's array.
+     */
     getContainerMeshes: {
         features: [],
         parameters: [handle("asset")],
@@ -10147,11 +10186,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: false,
     },
     /**
-     * The snippet id is empty (the graph travels through `json`); the
-     * options' graph, registered at generation, is the variant index
-     * `nodeMaterialCreation` spells.
-     */
-    /**
      * The pin's per-mesh opacity, lowered whole (`lowering/mesh-opacity.ts`);
      * composition decorates the targets a call can reach
      * (`recordMeshOpacityTarget`).
@@ -10269,6 +10303,11 @@ export const ENGINE_OPERATIONS = operations({
     },
     /** Its selection the node material's emitters (`selectedBlockEmitters`). */
     createNodeMaterialBlockLoader: generationStep(1),
+    /**
+     * The snippet id is empty (the graph travels through `json`); the
+     * options' graph, registered at generation, is the variant index
+     * `nodeMaterialCreation` spells.
+     */
     parseNodeMaterialFromSnippet: {
         features: ["material:node", "renderer:scene"],
         parameters: [
@@ -10317,8 +10356,7 @@ export const ENGINE_OPERATIONS = operations({
         result: "sprite-atlas",
         synchronous: true,
     },
-    /** Its options, known at generation, as `sprite2DLayerOptionsCpp` spells them. */
-    /** Its options prepared at its site, the same wherever it runs. */
+    /** Its options prepared at its site (`sprite2DLayerOptionsCpp`), the same wherever it runs. */
     createSprite2DLayer: {
         features: ["sprite:2d"],
         parameters: [
@@ -10741,10 +10779,10 @@ export const ENGINE_OPERATIONS = operations({
                         const field = bag.field?.(name);
                         return (
                             field &&
-                            (field.number?.() ??
-                                field.fail(
-                                    `A character controller's ${name} is a number here.`,
-                                ))
+                            spelledNumber(
+                                field,
+                                `A character controller's ${name}`,
+                            )
                         );
                     });
                 },
@@ -10787,13 +10825,6 @@ export const ENGINE_OPERATIONS = operations({
         synchronous: true,
     },
     /**
-     * `renderer._beforeUpdate.push(hook)`: the pin keeps a renderer's
-     * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
-     * `spriteRendererUpdate` runs before it reads its layers. No export
-     * names it: the engine stage rewrites the push to this operation
-     * (`spriteRendererHookPushes`).
-     */
-    /**
      * A bounded browser texture producer's texture
      * (`browserTextureFunctionShape`): no export names it; the IR rewrites
      * each producer call to one call per texture it returns
@@ -10834,6 +10865,13 @@ export const ENGINE_OPERATIONS = operations({
         spell: () => "",
         synchronous: true,
     },
+    /**
+     * `renderer._beforeUpdate.push(hook)`: the pin keeps a renderer's
+     * per-frame hooks in an ordinary array (`sprite-renderer.ts`), which
+     * `spriteRendererUpdate` runs before it reads its layers. No export
+     * names it: the engine stage rewrites the push to this operation
+     * (`spriteRendererHookPushes`).
+     */
     spriteRendererBeforeUpdate: {
         features: [],
         parameters: [handle("sprite-renderer"), { kind: "frame-callback" }],
@@ -11213,8 +11251,7 @@ export const ENGINE_OPERATIONS = operations({
             `bbl::set_standard_lightmap_texture(${engine}, ${material}, ${texture})`,
         synchronous: true,
     },
-    /** The `params` vec4 a custom shader reads, as a `bbl::Vec4` (prepared by the engine reach). */
-    /** Its params' lanes, known or the run's, prepared wherever it runs. */
+    /** The `params` vec4 a custom shader reads, a `bbl::Vec4` of lanes known or the run's, prepared wherever it runs. */
     setSprite2DShaderParams: {
         features: [],
         parameters: [
@@ -12607,16 +12644,23 @@ const SCREEN_SPACE_TASK_OPERATION: EngineOperation = {
     synchronous: true,
 };
 
+/** Each name's operation beyond `operationsByName`, once looked up (`engineOperation`). */
+const derivedOperations = new Map<string, EngineOperation | undefined>();
+
 /** The operation a pinned export names, when the engine operations have it. */
 export function engineOperation(name: string): EngineOperation | undefined {
-    return (
-        operationsByName.get(name) ??
-        (postProcessEffect(name) || postProcessComposite(name)
-            ? POST_PROCESS_TASK
-            : isScreenSpaceIntrinsic(name)
-              ? SCREEN_SPACE_TASK_OPERATION
-              : loweredLibraryOperation(name))
-    );
+    const named = operationsByName.get(name);
+    if (named) return named;
+    if (!derivedOperations.has(name))
+        derivedOperations.set(
+            name,
+            postProcessEffect(name) || postProcessComposite(name)
+                ? POST_PROCESS_TASK
+                : isScreenSpaceIntrinsic(name)
+                  ? SCREEN_SPACE_TASK_OPERATION
+                  : loweredLibraryOperation(name),
+        );
+    return derivedOperations.get(name);
 }
 
 /** The scene records the operations' scene rules write. */

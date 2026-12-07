@@ -7,6 +7,7 @@ import {
     boundedTupleElements,
     inheritsFrom,
     callSignatures,
+    nullability,
     presentMembers,
     stringLiteralValues,
     unionMembers,
@@ -32,6 +33,16 @@ import {
     type IrStored,
 } from "./model.js";
 import { walker, walkFunction } from "./walk.js";
+// Read at call time only: intrinsics.ts reaches storage.ts through its imports.
+import {
+    NATIVE_ARRAY_INTRINSICS,
+    NATIVE_MAP_INTRINSICS,
+    NATIVE_SET_INTRINSICS,
+    NATIVE_SPREAD_INTRINSICS,
+    nativeArrayCallbackIndex,
+    nativeContainerProperty,
+    typedArrayMethod,
+} from "./intrinsics.js";
 import {
     pinnedHandleKind,
     pinnedResourceValueKind,
@@ -46,7 +57,7 @@ import {
 import {
     engineOperation,
     FRAME_GRAPH_CONTEXT,
-    TYPED_ARRAY_ELEMENTS,
+    typedArrayElementCpp,
 } from "../engine-operations.js";
 import { engineCallName, localInitializer, unview } from "./engine.js";
 import { typedArrayClassElementCpp } from "../compiler/data-types/typed-arrays.js";
@@ -148,45 +159,6 @@ const ELEMENT_CALLBACKS: readonly string[] = [
     "Array.prototype.flatMap",
 ];
 
-/**
- * The array methods native code spells over a native array, each with the
- * index of the callback it calls with each element, where it takes one.
- */
-const NATIVE_ARRAY_METHODS: ReadonlyMap<string, number | undefined> = new Map([
-    ["Array.prototype.push", undefined],
-    ["Array.prototype.pop", undefined],
-    ["Array.prototype.splice", undefined],
-    ["Array.prototype.fill", undefined],
-    ["Array.prototype.slice", undefined],
-    ["Array.prototype.indexOf", undefined],
-    ["Array.prototype.includes", undefined],
-    ["Array.prototype.join", undefined],
-    ["Array.prototype.forEach", 0],
-    ["Array.prototype.some", 0],
-    ["Array.prototype.every", 0],
-    ["Array.prototype.find", 0],
-    ["Array.prototype.findIndex", 0],
-    ["Array.prototype.filter", 0],
-    ["Array.prototype.map", 0],
-    ["Array.prototype.sort", 0],
-]);
-
-/** The `Map.prototype` methods native code spells over a native map. */
-const NATIVE_MAP_METHODS: ReadonlySet<string> = new Set([
-    "get",
-    "set",
-    "has",
-    "delete",
-    "clear",
-]);
-
-/** The `Set.prototype` methods native code spells over a native set. */
-const NATIVE_SET_METHODS: ReadonlySet<string> = new Set(
-    ["add", "has", "delete", "clear"].map(
-        (method) => `Set.prototype.${method}`,
-    ),
-);
-
 /** A call's `Map.prototype` method name and receiver, where it may be one. */
 function mapMethodCall(
     call: IrExpression & { kind: "call" },
@@ -233,12 +205,12 @@ export function mapIteration(
 
 /** Whether native code spells a `Map.prototype` method of this name over a native map. */
 export function nativeMapMethod(name: string): boolean {
-    return NATIVE_MAP_METHODS.has(name);
+    return NATIVE_MAP_INTRINSICS.has(`Map.prototype.${name}`);
 }
 
 /** Whether native code spells an intrinsic over a native array receiver. */
 export function nativeArrayMethod(name: string): boolean {
-    return NATIVE_ARRAY_METHODS.has(name);
+    return NATIVE_ARRAY_INTRINSICS.has(name);
 }
 
 /**
@@ -265,7 +237,7 @@ export function directCallback(
         lengthOnly(call.arguments[0]?.value)
             ? 1
             : callee.receiver
-              ? NATIVE_ARRAY_METHODS.get(callee.name)
+              ? nativeArrayCallbackIndex(callee.name)
               : undefined;
     const argument = index === undefined ? undefined : call.arguments[index];
     const read =
@@ -630,38 +602,24 @@ export function analyzeStorage(
     const pending: [FlowNode, Allocation][] = [];
 
     const node = (key: object): FlowNode => {
-        let found = nodes.get(key);
-        if (!found) nodes.set(key, (found = new FlowNode()));
-        return found;
+        return memo(nodes, key, () => new FlowNode());
     };
     const field = (layout: IrLayout, name: string): FlowNode => {
         const key = `${layout.id}.${name}`;
-        let found = fields.get(key);
-        if (!found) fields.set(key, (found = new FlowNode()));
-        return found;
+        return memo(fields, key, () => new FlowNode());
     };
     const returned = (fn: IrFunction): FlowNode => {
-        let found = returns.get(fn);
-        if (!found) returns.set(fn, (found = new FlowNode()));
-        return found;
+        return memo(returns, fn, () => new FlowNode());
     };
     const receiver = (fn: IrFunction): FlowNode => {
-        let found = receivers.get(fn);
-        if (!found) receivers.set(fn, (found = new FlowNode()));
-        return found;
+        return memo(receivers, fn, () => new FlowNode());
     };
     const arraySite = (at: ts.Node): ArraySite => {
-        let found = sites.get(at);
-        if (!found)
-            sites.set(
-                at,
-                (found = {
-                    kind: "array-site",
-                    node: at,
-                    element: new FlowNode(),
-                }),
-            );
-        return found;
+        return memo(sites, at, () => ({
+            kind: "array-site",
+            node: at,
+            element: new FlowNode(),
+        }));
     };
     /**
      * What each field slot is stored from: a value, or undefined for a
@@ -794,32 +752,20 @@ export function analyzeStorage(
               : `${isArraySite(value) ? "array" : isMapSite(value) ? "map" : isSetSite(value) ? "set" : isDictionarySite(value) ? "dictionary" : value.type === DATA_VIEW ? "DataView" : "typed array"} at ${site(value.node)}`;
     const typedSites = new Map<ts.Node, TypedSite>();
     const typedSite = (at: ts.Node, type: string): TypedSite => {
-        let found = typedSites.get(at);
-        if (!found)
-            typedSites.set(
-                at,
-                (found = {
-                    kind: "typed-site",
-                    node: at,
-                    type,
-                    element: new FlowNode(),
-                }),
-            );
-        return found;
+        return memo(typedSites, at, () => ({
+            kind: "typed-site",
+            node: at,
+            type,
+            element: new FlowNode(),
+        }));
     };
     const dictionarySites = new Map<ts.Node, DictionarySite>();
     const dictionarySite = (at: ts.Node): DictionarySite => {
-        let found = dictionarySites.get(at);
-        if (!found)
-            dictionarySites.set(
-                at,
-                (found = {
-                    kind: "dictionary-site",
-                    node: at,
-                    element: new FlowNode(),
-                }),
-            );
-        return found;
+        return memo(dictionarySites, at, () => ({
+            kind: "dictionary-site",
+            node: at,
+            element: new FlowNode(),
+        }));
     };
     const setSites = new Map<ts.Node, SetSite>();
     const setSite = (at: ts.Node): SetSite => {
@@ -829,17 +775,11 @@ export function analyzeStorage(
     };
     const mapSites = new Map<ts.Node, MapSite>();
     const mapSite = (at: ts.Node): MapSite => {
-        let found = mapSites.get(at);
-        if (!found)
-            mapSites.set(
-                at,
-                (found = {
-                    kind: "map-site",
-                    node: at,
-                    element: new FlowNode(),
-                }),
-            );
-        return found;
+        return memo(mapSites, at, () => ({
+            kind: "map-site",
+            node: at,
+            element: new FlowNode(),
+        }));
     };
 
     /**
@@ -1388,22 +1328,18 @@ export function analyzeStorage(
                     if (isMapSite(allocation)) each(allocation.element);
                 });
         };
-        // A typed array's fill returns the typed array.
-        if (
-            self &&
-            name.endsWith(".prototype.fill") &&
-            typedArrayClassElementCpp(name.slice(0, -".prototype.fill".length))
-        ) {
+        // A typed array's fill returns the typed array; its slice (a copy)
+        // and subarray (a view) are typed arrays of its elements.
+        const typed = self && typedArrayMethod(name);
+        if (self && typed?.method === "fill") {
             flow(self, result);
             return;
         }
-        // A typed array's slice (a copy) and subarray (a view) are typed
-        // arrays of its elements.
-        const typedRange = /^(\w+)\.prototype\.(?:slice|subarray)$/.exec(name);
-        const rangeElement =
-            typedRange && typedArrayClassElementCpp(typedRange[1]!);
-        if (self && rangeElement) {
-            add(result, typedSite(at.node, rangeElement));
+        if (
+            typed &&
+            (typed.method === "slice" || typed.method === "subarray")
+        ) {
+            add(result, typedSite(at.node, typed.element));
             return;
         }
         switch (name) {
@@ -1883,15 +1819,19 @@ export function analyzeStorage(
     ): NativeField | undefined => {
         const struct = representation(object);
         if (struct.kind !== "struct") return undefined;
-        const root = [...nativeState!.structFields.keys()].find(
-            (layout) => layout.id === struct.id,
-        );
-        return root
-            ? nativeState!.structFields
-                  .get(root)!
-                  .find((each) => each.name === name)
-            : undefined;
+        if (!structFieldsById) {
+            structFieldsById = new Map();
+            for (const [layout, fields] of nativeState!.structFields)
+                structFieldsById.set(
+                    layout.id,
+                    new Map(fields.map((each) => [each.name, each])),
+                );
+        }
+        return structFieldsById.get(struct.id)?.get(name);
     };
+    /** Each native struct's fields by name, by its id (`nativeField`), indexed once storage decided them. */
+    let structFieldsById:
+        Map<number, ReadonlyMap<string, NativeField>> | undefined;
     const representation = (value: IrStored): IrRepresentation => {
         if ("body" in value) {
             const result = representationOf(
@@ -2521,7 +2461,7 @@ export function analyzeStorage(
                       : isTypedSite(native)
                         ? `typed:${native.type}`
                         : isFunction(native)
-                          ? `closure:${program.functions.indexOf(native)}`
+                          ? `closure:${functionIndex(program, native)}`
                           : "array";
         const keys = (layout: IrLayout) =>
             layout.fields.map((field) => field.name).join("\0");
@@ -2902,7 +2842,7 @@ export function analyzeStorage(
                 const parameter = operation.parameters[index];
                 const element =
                     parameter?.kind === "typed-array"
-                        ? TYPED_ARRAY_ELEMENTS[parameter.element].cpp
+                        ? typedArrayElementCpp(parameter.element)
                         : parameter?.kind === "pixels"
                           ? "std::uint8_t"
                           : parameter?.kind === "absorbed"
@@ -2992,13 +2932,16 @@ export function analyzeStorage(
                               find(layout) === find(native) &&
                               fieldsOf(layout).includes(name),
                       )
-                : isMapSite(native) || isSetSite(native)
-                  ? name === "size"
-                  : isTypedSite(native)
-                    ? (native.type !== DATA_VIEW && name === "length") ||
-                      name === "byteLength" ||
-                      name === "byteOffset"
-                    : name === "length");
+                : nativeContainerProperty(
+                      isMapSite(native) || isSetSite(native)
+                          ? "collection"
+                          : isTypedSite(native)
+                            ? native.type === DATA_VIEW
+                                ? "dataview"
+                                : "typed"
+                            : "array",
+                      name,
+                  ) !== undefined);
         // A literal whose group's literals all hold the same fields from the
         // start: a spread or `Object.values` reads each.
         const fixedFields = (native: Native): boolean =>
@@ -3076,14 +3019,13 @@ export function analyzeStorage(
         const typedMethod = (
             callee: IrCallee,
             method: string,
-        ): string | undefined =>
-            callee.kind === "intrinsic" &&
-            callee.receiver &&
-            callee.name.endsWith(`.prototype.${method}`)
-                ? typedArrayClassElementCpp(
-                      callee.name.slice(0, -`.prototype.${method}`.length),
-                  )
-                : undefined;
+        ): string | undefined => {
+            const typed =
+                callee.kind === "intrinsic" &&
+                callee.receiver &&
+                typedArrayMethod(callee.name);
+            return typed && typed.method === method ? typed.element : undefined;
+        };
         // An array's or a typed array's elements, read and stored by index.
         const indexed = (native: Native) =>
             isArraySite(native) || isTypedSite(native);
@@ -3277,7 +3219,7 @@ export function analyzeStorage(
                             } else if (
                                 value.callee.kind === "intrinsic" &&
                                 nativeArrayMethod(value.callee.name) &&
-                                (NATIVE_ARRAY_METHODS.get(value.callee.name) ===
+                                (nativeArrayCallbackIndex(value.callee.name) ===
                                     undefined ||
                                     directCallback(value))
                             ) {
@@ -3431,8 +3373,9 @@ export function analyzeStorage(
                                     }
                             } else if (
                                 value.callee.kind === "intrinsic" &&
-                                (value.callee.name === "Math.min" ||
-                                    value.callee.name === "Math.max") &&
+                                NATIVE_SPREAD_INTRINSICS.has(
+                                    value.callee.name,
+                                ) &&
                                 value.arguments.length === 1 &&
                                 value.arguments[0]!.spread
                             ) {
@@ -3453,7 +3396,7 @@ export function analyzeStorage(
                                 );
                             else if (
                                 value.callee.kind === "intrinsic" &&
-                                NATIVE_SET_METHODS.has(value.callee.name)
+                                NATIVE_SET_INTRINSICS.has(value.callee.name)
                             )
                                 // A native set's members are primitives,
                                 // taken as its kind.
@@ -3967,8 +3910,20 @@ export function analyzeStorage(
             ...typedSites.values(),
             ...closureCandidates,
         ].filter(isCandidate);
-        const members = (root: Native) =>
-            all.filter((native) => find(native) === root);
+        // The groups are final here: each root's members, indexed once.
+        let memberLists: Map<Native, Native[]> | undefined;
+        const members = (root: Native): Native[] => {
+            if (!memberLists) {
+                memberLists = new Map();
+                for (const native of all) {
+                    const group = find(native);
+                    let list = memberLists.get(group);
+                    if (!list) memberLists.set(group, (list = []));
+                    list.push(native);
+                }
+            }
+            return memberLists.get(root) ?? [];
+        };
         // A closure's type is its cells', an array's or a map's its
         // elements': one whose type contains itself (a closure its own
         // cells hold) has none, and is dynamic. Globals are no cells.
@@ -4128,12 +4083,6 @@ export function analyzeStorage(
                 ? length
                 : undefined;
         };
-        // An escaped allocation's fields and elements are written by dynamic
-        // code: what they hold escapes too; an array whose elements are not
-        // of one native kind, or of an escaped group, escapes; to a fixed
-        // point.
-        // The arrays library operations create: native only where native
-        // code spells the operation, over a native receiver.
         // A typed array native code makes: of a length, of a native number
         // array's elements, or a view of an ArrayBuffer at number offsets.
         // A typed array or a set copying an array's or typed array's
@@ -4194,6 +4143,8 @@ export function analyzeStorage(
                 else if (!view && source && holds(source.value).length > 0)
                     copiedFrom.push([site, source.value]);
             });
+        // The arrays library operations create: native only where native
+        // code spells the operation, over a native receiver.
         const created: [ArraySite, IrExpression & { kind: "call" }][] = [];
         const callbackCalls: [IrExpression & { kind: "call" }, IrFunction][] =
             [];
@@ -4242,6 +4193,10 @@ export function analyzeStorage(
                 nativeReceiver(callee.receiver)
             );
         };
+        // An escaped allocation's fields and elements are written by dynamic
+        // code: what they hold escapes too; an array whose elements are not
+        // of one native kind, or of an escaped group, escapes; to a fixed
+        // point.
         for (let size = -1; size !== escaped.size;) {
             size = escaped.size;
             // An operation spelled generically creates a dynamic array, and
@@ -4833,7 +4788,7 @@ export function analyzeStorage(
                   absent: "none",
               }
             : isFunction(root)
-              ? { kind: "closure", function: program.functions.indexOf(root) }
+              ? { kind: "closure", function: functionIndex(program, root) }
               : isLayout(root)
                 ? {
                       kind: "struct",
@@ -5266,23 +5221,8 @@ export function representationOf(
                 : undefined;
         if (held?.kind === "handle") return held;
     }
-    let hasNull = false;
-    let hasUndefined = false;
-    const present: ts.Type[] = [];
-    for (const member of unionMembers(type)) {
-        const kind = valueKindOf(member);
-        if (kind === "null") hasNull = true;
-        else if (kind === "undefined" || kind === "void") hasUndefined = true;
-        else present.push(member);
-    }
-    const absent: Absent =
-        hasNull && hasUndefined
-            ? "both"
-            : hasNull
-              ? "null"
-              : hasUndefined
-                ? "undefined"
-                : "none";
+    const absent = absentOf(type);
+    const present = presentMembers(type);
     if (present.length === 0) return { kind: "dynamic" };
     // A resource value is its native value, whatever its members.
     const resources = new Set(
@@ -5405,11 +5345,6 @@ function nativeHandleKind(
 }
 
 /**
- * The engine object a type is: a pinned handle type, a pinned interface
- * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
- * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
- */
-/**
  * The one engine object kind a type's present members name, a native
  * handle's (`nativeHandleKind`, a DOM element's included) or a resource
  * value's (`SpriteRenderer | null`, `HTMLElement | null`), if one.
@@ -5428,6 +5363,11 @@ export function presentEngineHandleKind(
     return kinds.size === 1 ? kind : undefined;
 }
 
+/**
+ * The engine object a type is: a pinned handle type, a pinned interface
+ * extending one (`ArcRotateCamera` is a `Camera`), or an intersection one
+ * engine object type of which narrows (`Mesh & { morphTargets?: unknown }`).
+ */
 export function engineHandleKind(type: ts.Type): HandleKind | undefined {
     // A union of scene nodes (`Mesh | SceneNode`) is the scene node uniting
     // them (`SCENE_NODE_HANDLES`); a union with another member is none.
@@ -5499,15 +5439,32 @@ function heldKind(
     }
 }
 
-/** Whether a type may be null, undefined, both or neither. */
-function absentOf(type: ts.Type): "none" | "null" | "undefined" | "both" {
-    let hasNull = false;
-    let hasUndefined = false;
-    for (const member of unionMembers(type)) {
-        const kind = valueKindOf(member);
-        if (kind === "null") hasNull = true;
-        else if (kind === "undefined" || kind === "void") hasUndefined = true;
+/** Each program function's place in its program's list, by the list (`functionIndex`). */
+const functionIndexes = new WeakMap<
+    readonly IrFunction[],
+    ReadonlyMap<IrFunction, number>
+>();
+
+/** A program function's place in the program's list; -1 for another function. */
+function functionIndex(program: IrProgram, fn: IrFunction): number {
+    let index = functionIndexes.get(program.functions);
+    if (!index) {
+        index = new Map(program.functions.map((each, at) => [each, at]));
+        functionIndexes.set(program.functions, index);
     }
+    return index.get(fn) ?? -1;
+}
+
+/** The value `map` holds for `key`, made by `make` and kept the first time. */
+function memo<K, V>(map: Map<K, V>, key: K, make: () => V): V {
+    let found = map.get(key);
+    if (found === undefined) map.set(key, (found = make()));
+    return found;
+}
+
+/** Whether a type may be null, undefined, both or neither. */
+function absentOf(type: ts.Type): Absent {
+    const { null: hasNull, undefined: hasUndefined } = nullability(type);
     return hasNull && hasUndefined
         ? "both"
         : hasNull

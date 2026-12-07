@@ -4,6 +4,7 @@ import {
     type SceneNodeTransformDescriptor,
 } from "../scene-node-transform-descriptor.js";
 import { recordAt } from "../compiler/record-access.js";
+import { PARENT_WRITERS } from "../engine-operations.js";
 import type { LoweringContext } from "./context.js";
 
 function assetRead(descriptor: SceneNodeTransformDescriptor): string {
@@ -147,22 +148,16 @@ function ownParentLink(writers: {
     const arms: (readonly [child: string, parent: string, writer: string])[] = [
         ...(writers.transformNodes
             ? ([
-                  [
-                      "MeshHandle",
-                      "TransformNodeHandle",
-                      "set_mesh_transform_parent",
-                  ],
+                  ["MeshHandle", "TransformNodeHandle", PARENT_WRITERS.mesh],
                   [
                       "TransformNodeHandle",
                       "TransformNodeHandle",
-                      "set_transform_node_parent",
+                      PARENT_WRITERS["transform-node"],
                   ],
               ] as const)
             : []),
         ...(writers.parenting
-            ? ([
-                  ["MeshHandle", "MeshHandle", "set_mesh_transform_parent"],
-              ] as const)
+            ? ([["MeshHandle", "MeshHandle", PARENT_WRITERS.mesh]] as const)
             : []),
     ];
     const unsupported =

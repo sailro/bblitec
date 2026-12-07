@@ -45,6 +45,19 @@ export interface KnownPbrLayer {
     readonly switched: (name: string) => boolean;
 }
 
+/** The float options of `names` the call settled, each under its name. */
+function settledNumbers<N extends string>(
+    layer: KnownPbrLayer,
+    names: readonly N[],
+): Partial<Record<N, number>> {
+    const settled: Partial<Record<N, number>> = {};
+    for (const name of names) {
+        const value = layer.number(name);
+        if (value !== undefined) settled[name] = value;
+    }
+    return settled;
+}
+
 export interface PbrLayerSetter {
     /** The features a call reaches, in order. */
     readonly features: readonly Feature[];
@@ -118,22 +131,18 @@ export const PBR_LAYER_SETTERS: Readonly<
             { name: "bumpTextureScale", default: "clearcoatBumpTextureScale" },
         ],
         label: "clearcoat",
-        record: (manifest, index, layer) => {
-            const intensity = layer.number("intensity");
-            const roughness = layer.number("roughness");
-            const indexOfRefraction = layer.number("indexOfRefraction");
+        record: (manifest, index, layer) =>
             manifest.recordScenePbrClearCoat(
                 {
                     isEnabled: layer.isEnabled,
-                    ...(intensity !== undefined ? { intensity } : {}),
-                    ...(roughness !== undefined ? { roughness } : {}),
-                    ...(indexOfRefraction !== undefined
-                        ? { indexOfRefraction }
-                        : {}),
+                    ...settledNumbers(layer, [
+                        "intensity",
+                        "roughness",
+                        "indexOfRefraction",
+                    ]),
                 },
                 index,
-            );
-        },
+            ),
     },
     // A scene-code coat differs from the glTF one: the loader passes
     // `iridescenceFactor ?? 0` for the intensity, so an omitted intensity
@@ -156,28 +165,19 @@ export const PBR_LAYER_SETTERS: Readonly<
             },
         ],
         label: "iridescence",
-        record: (manifest, index, layer) => {
-            const intensity = layer.number("intensity");
-            const indexOfRefraction = layer.number("indexOfRefraction");
-            const minimumThickness = layer.number("minimumThickness");
-            const maximumThickness = layer.number("maximumThickness");
+        record: (manifest, index, layer) =>
             manifest.recordScenePbrIridescence(
                 {
                     isEnabled: layer.isEnabled,
-                    ...(intensity !== undefined ? { intensity } : {}),
-                    ...(indexOfRefraction !== undefined
-                        ? { indexOfRefraction }
-                        : {}),
-                    ...(minimumThickness !== undefined
-                        ? { minimumThickness }
-                        : {}),
-                    ...(maximumThickness !== undefined
-                        ? { maximumThickness }
-                        : {}),
+                    ...settledNumbers(layer, [
+                        "intensity",
+                        "indexOfRefraction",
+                        "minimumThickness",
+                        "maximumThickness",
+                    ]),
                 },
                 index,
-            );
-        },
+            ),
     },
     // `albedoScaling` selects which of the two pinned sheen models the
     // fragment composes. `roughnessTexture` is rejected.
@@ -204,14 +204,11 @@ export const PBR_LAYER_SETTERS: Readonly<
         label: "sheen",
         record: (manifest, index, layer) => {
             const color = layer.color("color");
-            const roughness = layer.number("roughness");
-            const intensity = layer.number("intensity");
             manifest.recordScenePbrSheen(
                 {
                     isEnabled: layer.isEnabled,
                     ...(color !== undefined ? { color } : {}),
-                    ...(roughness !== undefined ? { roughness } : {}),
-                    ...(intensity !== undefined ? { intensity } : {}),
+                    ...settledNumbers(layer, ["roughness", "intensity"]),
                     hasTexture: layer.hasTexture,
                     albedoScaling: layer.switched("albedoScaling"),
                 },
@@ -238,7 +235,6 @@ export const PBR_LAYER_SETTERS: Readonly<
         ],
         label: "anisotropy",
         record: (manifest, index, layer) => {
-            const intensity = layer.number("intensity");
             const direction = layer.vec2("direction");
             manifest.recordScenePbrAnisotropy(
                 {
@@ -247,7 +243,7 @@ export const PBR_LAYER_SETTERS: Readonly<
                     // then replays the pin's own `?? 1.0`, which is what the
                     // variant reads; nothing in the pinned `detect` selects
                     // on it.
-                    ...(intensity !== undefined ? { intensity } : {}),
+                    ...settledNumbers(layer, ["intensity"]),
                     direction:
                         direction ?? pinnedDefaultVec2("anisotropyDirection"),
                 },

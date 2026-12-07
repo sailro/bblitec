@@ -26,7 +26,7 @@ import {
     HEADLESS_REALM_FLAGS,
     runNativeFixtureCompiler,
 } from "./native-fixture.js";
-import { assertLines, lowered, staged } from "./ir-fixture.js";
+import { assertLines, engineProgram, lowered, staged } from "./ir-fixture.js";
 import { DEFAULT_UPSTREAM_EMIT_OPTIONS } from "../src/upstream-lower.js";
 import { readAssetBytesSync } from "../src/compiler/asset-bytes-sync.js";
 import { buildGlb } from "./glb-fixture.js";
@@ -154,23 +154,16 @@ main().catch(console.error);
 
 test("settles Promise.all over a then reaction that may run at once, its callback walked in run order", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    await Promise.all([
+        engineProgram(
+            `    await Promise.all([
         loadGltf(engine, "https://example.com/model.glb").then((asset) => {
             addToScene(scene, asset);
             addToScene(scene, createHemisphericLight([0, 1, 0], 1));
         }),
         loadGltf(engine, "https://example.com/other.glb"),
-    ]);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    ]);`,
+            { imports: ["addToScene", "createHemisphericLight", "loadGltf"] },
+        ),
         { fileName: "promise-all-then.ts" },
     );
     assert.ok(manifest.features.includes("light:hemispheric"));
@@ -468,7 +461,7 @@ main().catch(console.error);
         [
             "bbl::StoredEngine stored_engine;",
             // The function creating the engine owns it; the others reach it stored.
-            'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); bbl::ir::install_engine_object_reads(*stored_engine);',
+            'auto l2_engine = bbl::create_engine(bbl::EngineOptions{"Babylon Lite Native", 1280, 720}); stored_engine = bbl::StoredEngine(l2_engine); const auto l2_engine_reads = bbl::ir::install_engine_object_reads(*stored_engine);',
             "bbl::handle_at((*stored_engine).lights, l0_light).diffuse_color = bbl::Color3{1.0f, 0.0f, 0.0f};",
             "return bbl::create_sphere((*stored_engine), bbl::SphereOptions{32u, 1.0, 1.0, 1.0});",
             "static_cast<void>(bbl::start_engine(l2_engine));",
@@ -547,12 +540,8 @@ main().catch(console.error);
 });
 
 test("listens on the engine's surface canvas outside a realm, a pick an unobservable activation awaits settled where it starts", () => {
-    const source = `import { addToScene, createArcRotateCamera, createBox, createEngine, createGpuPicker, createSceneContext, pickAsync, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = engineProgram(
+        `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const box = createBox(engine, 1);
     addToScene(scene, box);
     const picker = createGpuPicker(scene);
@@ -563,12 +552,17 @@ async function main(): Promise<void> {
     };
     canvas.addEventListener("pointerup", (e) => {
         void punchAt(e.clientX, e.clientY);
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    });`,
+        {
+            imports: [
+                "addToScene",
+                "createArcRotateCamera",
+                "createBox",
+                "createGpuPicker",
+                "pickAsync",
+            ],
+        },
+    );
     const { cpp, manifest } = compileIrSource(source, {
         fileName: "surface-listener.ts",
     });
@@ -601,17 +595,10 @@ main().catch(console.error);
 
 test("reads the window's size as the engine's surface size outside a realm", () => {
     const { cpp } = compileIrSource(
-        `import { createEngine, createSceneContext, createArcRotateCamera, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, window.innerHeight / 720, innerWidth / 256, { x: 0, y: 0, z: 0 });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, window.innerHeight / 720, innerWidth / 256, { x: 0, y: 0, z: 0 });`,
+            { imports: ["createArcRotateCamera"] },
+        ),
         { fileName: "window-size.ts" },
     );
     assert.ok(
@@ -626,29 +613,24 @@ main().catch(console.error);
 
 test("spells a frame callback over on_before_render, keeping the locals only it writes", () => {
     const { cpp } = compileIrSource(
-        `import {
-    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
-    createDirectionalLight, onBeforeRender, registerScene,
-} from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const light = createDirectionalLight([0, -1, 0]);
     addToScene(scene, light);
     let elapsed = 0;
     onBeforeRender(scene, (deltaMs) => {
         elapsed += deltaMs;
         light.diffuse = [1, 0, 0];
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+    });`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createDirectionalLight",
+                    "onBeforeRender",
+                ],
+            },
+        ),
         { fileName: "frame-callback.ts" },
     );
     const lines = cpp.split("\n").map((line) => line.trim());
@@ -674,26 +656,14 @@ main().catch(console.error);
 
 test("writes a mesh transform component through its owner", () => {
     const { cpp } = compileIrSource(
-        `import {
-    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
-    createBox, registerScene,
-} from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const box = createBox(engine);
     box.position.x = 2;
     box.scaling.y += 0.5;
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            { imports: ["addToScene", "createArcRotateCamera", "createBox"] },
+        ),
         { fileName: "transform-component.ts" },
     );
     assertLines(
@@ -818,27 +788,22 @@ main().catch(console.error);
     assert.match(cpp, /\w+\.canvas_client_height/);
 });
 test("boxes an engine object into dynamic places by its handle, and refuses a dynamic access of one known statically", () => {
-    const source = (use: string) => `import {
-    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
-    createSphere, registerScene,
-} from "babylon-lite";
-import type { Mesh } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (use: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     const meshes: Mesh[] = [sphere];
     ${use}
-    addToScene(scene, sphere);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+    addToScene(scene, sphere);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                    "type Mesh",
+                ],
+            },
+        );
     const { cpp } = compileIrSource(source("meshes[0]!.position.x = 1;"), {
         fileName: "boxed-mesh.ts",
     });
@@ -867,7 +832,7 @@ main().catch(console.error);
             (error: unknown) =>
                 error instanceof CompileError &&
                 error.detail === detail &&
-                error.line === 14,
+                error.line === 10,
         );
 });
 
@@ -938,27 +903,24 @@ main().catch(console.error);
 });
 
 test("refuses a recorded store on an engine object the reach does not know, and leaves a program object's own", () => {
-    const source = (body: string) => `import {
-    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
-    createSphere, createStandardMaterial, registerScene,
-} from "babylon-lite";
-import type { Camera, Mesh } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (body: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const meshes: Mesh[] = [];
     meshes.push(createSphere(engine));
 ${body}
-    addToScene(scene, meshes[0]!);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+    addToScene(scene, meshes[0]!);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                    "createStandardMaterial",
+                    "type Camera",
+                    "type Mesh",
+                ],
+            },
+        );
     // A program object's `camera` is its own property, which records nothing.
     compileIrSource(
         source(`    const rig: { camera?: Camera } = {};
@@ -981,27 +943,24 @@ main().catch(console.error);
 });
 
 test("knows an array literal's elements only while every read leaves them as they are", () => {
-    const source = (mutation: string) => `import {
-    addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera,
-    createSphere, createStandardMaterial, createPbrMaterial, registerScene,
-} from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (mutation: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     const materials = [createStandardMaterial()];
     ${mutation}
     sphere.material = materials[0]!;
-    addToScene(scene, sphere);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+    addToScene(scene, sphere);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                    "createStandardMaterial",
+                    "createPbrMaterial",
+                ],
+            },
+        );
     // Read alone, the element is the Standard material the mesh records.
     const { manifest } = compileIrSource(source(""), {
         fileName: "array-elements.ts",
@@ -1491,12 +1450,8 @@ test("animates a camera through a property group beside a container's glTF group
         }),
     );
     const source = (groups: string) =>
-        `import { addToScene, createAnimationManager, createArcRotateCamera, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, loadGltf, onBeforeRender, registerScene, startEngine, stopAnimation, updateAnimationManager } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const cam = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    const cam = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     scene.camera = cam;
     const fish = await loadGltf(engine, "fish.glb");
     addToScene(scene, fish);
@@ -1504,12 +1459,21 @@ async function main(): Promise<void> {
     const manager = createAnimationManager({ engine });
     const clip = createPropertyAnimationClip("orbit", [{ path: "alpha", keys: [{ frame: 0, value: 0 }, { frame: 10, value: 1 }] }], { frameRate: 10 });
     createPropertyAnimationGroup(manager, cam, clip, { loop: true });
-    onBeforeRender(scene, (deltaMs) => updateAnimationManager(manager, deltaMs));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    onBeforeRender(scene, (deltaMs) => updateAnimationManager(manager, deltaMs));`,
+            {
+                imports: [
+                    "addToScene",
+                    "createAnimationManager",
+                    "createArcRotateCamera",
+                    "createPropertyAnimationClip",
+                    "createPropertyAnimationGroup",
+                    "loadGltf",
+                    "onBeforeRender",
+                    "stopAnimation",
+                    "updateAnimationManager",
+                ],
+            },
+        );
     const compile = (groups: string) =>
         compileIrSource(source(groups), {
             fileName: join(directory, "main.ts"),
@@ -1564,13 +1528,8 @@ test("runs a recursive material walk over a loaded hierarchy and its clone, stor
         }),
     );
     const source = (test: string) =>
-        `import { addToScene, cloneTransformNode, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
-import type { TransformNode } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const result = await loadGltf(engine, "ball.glb");
     addToScene(scene, result);
     const root = result.entities[0] as TransformNode;
@@ -1588,12 +1547,18 @@ async function main(): Promise<void> {
     setMaterial(root, red);
     const copy = cloneTransformNode(root);
     setMaterial(copy, blue);
-    addToScene(scene, copy);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, copy);`,
+            {
+                imports: [
+                    "addToScene",
+                    "cloneTransformNode",
+                    "createArcRotateCamera",
+                    "createPbrMaterial",
+                    "loadGltf",
+                    "type TransformNode",
+                ],
+            },
+        );
     const compile = (test: string) =>
         compileIrSource(source(test), {
             fileName: join(directory, "main.ts"),
@@ -2180,21 +2145,20 @@ main().catch(console.error);
 });
 
 test("packages a DDS environment and its BRDF table", () => {
-    const source = (
-        options: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadDdsEnvironment, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (options: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     await loadDdsEnvironment(scene, "https://playground.babylonjs.com/textures/environment.dds", ${options});
-    addToScene(scene, createSphere(engine));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, createSphere(engine));`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                    "loadDdsEnvironment",
+                ],
+            },
+        );
     const compile = (options: string) =>
         compileIrSource(source(options), {
             fileName: resolve(
@@ -2222,21 +2186,20 @@ main().catch(console.error);
 });
 
 test("packages an HDR environment, and refuses what it refuses", () => {
-    const source = (
-        options: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, loadHdrEnvironment, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (options: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     await loadHdrEnvironment(scene, "https://playground.babylonjs.com/textures/room.hdr", ${options});
-    addToScene(scene, createSphere(engine));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, createSphere(engine));`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                    "loadHdrEnvironment",
+                ],
+            },
+        );
     const compile = (options: string) =>
         compileIrSource(source(options), {
             fileName: resolve(
@@ -2621,12 +2584,8 @@ main().catch(console.error);
 
 test("takes the pin's geometry block loader whole, and stores a transform node's lanes as the scene node it is", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createTransformNode, loadNodeBlockEmitterWithGeometry, parseNodeMaterialFromSnippet, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 4, { x: 0, y: 0, z: 0 });
     const material = await parseNodeMaterialFromSnippet(engine, "", { json: ${JSON.stringify(JSON.stringify({ blocks: [] }))}, blockLoader: loadNodeBlockEmitterWithGeometry });
     const plane = createPlane(engine, { width: 2, height: 2 });
     plane.material = material;
@@ -2635,12 +2594,18 @@ async function main(): Promise<void> {
     holder.rotation.z = -0.2;
     holder.scaling.x += 0.5;
     plane.parent = holder;
-    addToScene(scene, plane);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, plane);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPlane",
+                    "createTransformNode",
+                    "loadNodeBlockEmitterWithGeometry",
+                    "parseNodeMaterialFromSnippet",
+                ],
+            },
+        ),
         { fileName: "node-pinned-loader.ts" },
     );
     // The pin's loader owns its registry fallback (`PINNED_GEOMETRY_BLOCK_LOADER`).
@@ -3447,7 +3412,7 @@ main().catch(console.error);
     // installed on it, lowered once at namespace scope.
     assert.match(
         cpp,
-        /auto l\d+_engine = \[&\]\(\) \{ const auto canvas = l\d+_canvas; auto engine = bbl::pal::create_realm_engine\(bbl::EngineOptions\{[^}]*\}, bbl::pal::window_canvas\(canvas\)\); bbl::ir::remember_engine_canvas\(\*engine, canvas\); bbl::install_surface_resize\(\*engine, &native_resize_surface, &native_resize_surface_auxiliary\); return engine; \}\(\);/,
+        /auto l\d+_engine = \[&\]\(\) \{ const auto& canvas = l\d+_canvas; auto engine = bbl::pal::create_realm_engine\(bbl::EngineOptions\{[^}]*\}, bbl::pal::window_canvas\(canvas\)\); bbl::ir::remember_engine_canvas\(\*engine, canvas\); bbl::install_surface_resize\(\*engine, &native_resize_surface, &native_resize_surface_auxiliary\); return engine; \}\(\);/,
     );
     assert.ok(!cpp.includes("unbox_engine<bbl::StoredEngine>"), cpp);
     assert.equal(
@@ -3469,22 +3434,19 @@ main().catch(console.error);
 
 test("reads a lane's component of a mesh where it is", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     addToScene(scene, sphere);
-    sphere.position.x = sphere.position.y + sphere.scaling.x;
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+    sphere.position.x = sphere.position.y + sphere.scaling.x;`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                ],
+            },
+        ),
         { fileName: "lane-read.ts" },
     );
     // The double lane and the float lane, each read off the mesh record.
@@ -3497,23 +3459,20 @@ main().catch(console.error);
 
 test("stores a mesh's name in its record, a string as it is held", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     addToScene(scene, sphere);
     sphere.name = "ball";
-    for (let i = 0; i < 2; i++) sphere.name = "ball" + i;
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+    for (let i = 0; i < 2; i++) sphere.name = "ball" + i;`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                ],
+            },
+        ),
         { fileName: "mesh-name.ts" },
     );
     assertLines(
@@ -3645,24 +3604,23 @@ main().catch(console.error);
 
 test("stores a PBR material's record field on a material its type view proves PBR, refusing another family's", () => {
     const source = (setup: string, store: string) =>
-        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createPbrMaterial, createSphere, createStandardMaterial, registerScene } from "babylon-lite";
-import type { PbrMaterialProps } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
 ${setup}
     addToScene(scene, sphere);
-${store}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+${store}`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPbrMaterial",
+                    "createSphere",
+                    "createStandardMaterial",
+                    "type PbrMaterialProps",
+                ],
+            },
+        );
     // A material read back off the scene's meshes: the reach does not know
     // it, its PBR view proves its family, and the field composes nothing.
     const { cpp } = compileIrSource(
@@ -3748,21 +3706,18 @@ main().catch(console.error);
 
 test("clears a scene's lights on a length store of zero, refusing another length", () => {
     const source = (store: string) =>
-        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createSphere, registerScene } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     addToScene(scene, createSphere(engine));
-${store}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+${store}`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createSphere",
+                ],
+            },
+        );
     const { cpp } = compileIrSource(source("    scene.lights.length = 0;"), {
         fileName: "scene-lights-clear.ts",
     });
@@ -3781,22 +3736,20 @@ main().catch(console.error);
 
 test("adds a light pushed to a scene's lights as addToScene does, refusing a push whose length is read", () => {
     const source = (push: string) =>
-        `import { addToScene, startEngine, createEngine, createSceneContext, createArcRotateCamera, createDirectionalLight, createSphere, registerScene } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const light = createDirectionalLight([-1, -2, -1], 1);
 ${push}
-    addToScene(scene, createSphere(engine));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+    addToScene(scene, createSphere(engine));`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createDirectionalLight",
+                    "createSphere",
+                ],
+            },
+        );
     const { cpp } = compileIrSource(source("    scene.lights.push(light);"), {
         fileName: "scene-light-push.ts",
     });
@@ -4032,36 +3985,23 @@ main().catch(console.error);
 
 test("walks a try block without a handler in run order, then its finalizer", () => {
     const { manifest } = compileIrSource(
-        `import { addToScene, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    try {
+        engineProgram(
+            `    try {
         addToScene(scene, createHemisphericLight([0, 1, 0], 1));
     } finally {
         addToScene(scene, createHemisphericLight([0, -1, 0], 0.5));
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    }`,
+            { imports: ["addToScene", "createHemisphericLight"] },
+        ),
         { fileName: "try-finally.ts" },
     );
     assert.ok(manifest.features.includes("light:hemispheric"));
 });
 
 test("splits a material helper per call site where a setter takes one call's result, and refuses one its record shares", () => {
-    const source = (
-        inHelper: string,
-        outside: string,
-    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, setPbrEmissive, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (inHelper: string, outside: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const material = (color: [number, number, number]) => {
         const result = createPbrMaterial({});
         result.baseColorFactor = [...color, 1];
@@ -4076,12 +4016,17 @@ async function main(): Promise<void> {
     addToScene(scene, plain);
     const lit = createBox(engine);
     lit.material = glow;
-    addToScene(scene, lit);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, lit);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPbrMaterial",
+                    "setPbrEmissive",
+                ],
+            },
+        );
     // One creation per call site, each call inlined:
     // the setter stamps the third material alone.
     const emissive = (inHelper: string, outside: string) =>
@@ -4181,13 +4126,8 @@ main().catch(console.error);
 
 test("splits a material helper per call site where a setter in it takes what each call passes", () => {
     const { manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, loadTexture2D, registerScene, setPbrMetallicReflectance, startEngine } from "babylon-lite";
-import type { Texture2D } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const metallic = await loadTexture2D(engine, "https://example.com/m.png");
     const reflectance = await loadTexture2D(engine, "https://example.com/r.png");
     function makeMat(opts: { texture?: Texture2D; reflectanceTexture?: Texture2D; useOnly?: boolean }) {
@@ -4209,12 +4149,19 @@ async function main(): Promise<void> {
         const box = createBox(engine);
         box.material = material;
         addToScene(scene, box);
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    }`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPbrMaterial",
+                    "loadTexture2D",
+                    "setPbrMetallicReflectance",
+                    "type Texture2D",
+                ],
+            },
+        ),
         { fileName: "per-call-setter.ts" },
     );
     // One record per call, each with the maps its call passed; an option
@@ -4726,21 +4673,14 @@ if (canvas) {
 });
 
 test("adds a glTF container's entities out of run order where they are its root alone", () => {
-    const source = `import { addToScene, createEngine, createSceneContext, createArcRotateCamera, loadGltf, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = engineProgram(
+        `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const container = await loadGltf(engine, "https://example.com/model.glb");
     for (const entity of container.entities) {
         addToScene(scene, entity);
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    }`,
+        { imports: ["addToScene", "createArcRotateCamera", "loadGltf"] },
+    );
     const document = (extensions: object) => () =>
         new TextEncoder().encode(
             JSON.stringify({ asset: { version: "2.0" }, extensions }),
@@ -4805,14 +4745,9 @@ main().catch(console.error);
 });
 
 test("walks a counted loop over an array literal's length once per element", () => {
-    const source = (
-        extra: string,
-    ) => `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const tiles = [
+    const source = (extra: string) =>
+        engineProgram(
+            `    const tiles = [
         { name: "ambient", light: createHemisphericLight([0, 1, 0], 0.5) },
         { name: "sun", light: createDirectionalLight([0, -1, 0], 1) },
     ];
@@ -4821,12 +4756,15 @@ async function main(): Promise<void> {
         const tile = tiles[i]!;
         console.log(\`light \${tile.name}\`);
         addToScene(scene, tile.light);
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    }`,
+            {
+                imports: [
+                    "addToScene",
+                    "createDirectionalLight",
+                    "createHemisphericLight",
+                ],
+            },
+        );
     const { manifest } = compileIrSource(source(""), {
         fileName: "counted-lights.ts",
     });
@@ -4846,23 +4784,23 @@ main().catch(console.error);
     // A helper called with each list walks its loop once per call, the
     // list passed to a parameter every read of which leaves it as it is.
     const helper = compileIrSource(
-        `import { addToScene, createDirectionalLight, createEngine, createHemisphericLight, createPointLight, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const low = [{ light: createHemisphericLight([0, 1, 0], 0.5) }];
+        engineProgram(
+            `    const low = [{ light: createHemisphericLight([0, 1, 0], 0.5) }];
     const high = [{ light: createDirectionalLight([0, -1, 0], 1) }, { light: createPointLight([0, 2, 0], 1) }];
     const place = (strip: { light: Parameters<typeof addToScene>[1] }[]) => {
         for (let i = 0; i < strip.length; i++) addToScene(scene, strip[i]!.light);
     };
     place(low);
-    place(high);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    place(high);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createDirectionalLight",
+                    "createHemisphericLight",
+                    "createPointLight",
+                ],
+            },
+        ),
         { fileName: "placed-lights.ts" },
     );
     for (const feature of [
@@ -4929,12 +4867,8 @@ main().catch(console.error);
 
 test("builds a ground from a height map, lit by rect area lights parented to a panel", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createGroundFromHeightMap, createPbrMaterial, createRectAreaLight, createSceneContext, enableRectAreaLights, registerScene, setPbrGammaAlbedo, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const ground = await createGroundFromHeightMap(engine, "https://example.com/height.png", { width: 10, height: 10, subdivisions: 8, maxHeight: 2 });
     const material = createPbrMaterial({ baseColorFactor: [1, 1, 1, 1] });
     setPbrGammaAlbedo(material);
@@ -4946,12 +4880,20 @@ async function main(): Promise<void> {
     light.name = "panel light";
     light.parent = panel;
     addToScene(scene, light);
-    enableRectAreaLights(scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    enableRectAreaLights(scene);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createGroundFromHeightMap",
+                    "createPbrMaterial",
+                    "createRectAreaLight",
+                    "enableRectAreaLights",
+                    "setPbrGammaAlbedo",
+                ],
+            },
+        ),
         { fileName: "area.ts" },
     );
     assert.match(
@@ -4973,12 +4915,8 @@ main().catch(console.error);
 
 test("runs the pinned Vec3 math: fresh records, numbers, and writes through out", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, addVec3, createBox, createEngine, createSceneContext, crossVec3, dotVec3, lerpVec3ToRef, lengthVec3, normalizeVec3, normalizeVec3ToRef, onBeforeRender, registerScene, scaleVec3, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const box = createBox(engine, 1);
+        engineProgram(
+            `    const box = createBox(engine, 1);
     addToScene(scene, box);
     const out = { x: 0, y: 0, z: 0 };
     let t = 0;
@@ -4990,12 +4928,23 @@ async function main(): Promise<void> {
         lerpVec3ToRef(a, b, 0.5, out);
         const s = addVec3(scaleVec3(normalizeVec3(a), dotVec3(a, b)), out);
         box.position.set(s.x, s.y + lengthVec3(b), s.z);
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    });`,
+            {
+                imports: [
+                    "addToScene",
+                    "addVec3",
+                    "createBox",
+                    "crossVec3",
+                    "dotVec3",
+                    "lerpVec3ToRef",
+                    "lengthVec3",
+                    "normalizeVec3",
+                    "normalizeVec3ToRef",
+                    "onBeforeRender",
+                    "scaleVec3",
+                ],
+            },
+        ),
         { fileName: "vec3-math.ts" },
     );
     for (const pattern of [
@@ -5012,18 +4961,11 @@ main().catch(console.error);
 
 test("reads a box's data, a fresh object of its streams and counts", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createBoxData, createEngine, createMeshFromData, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    for (const box of [createBoxData(2), createBoxData()])
-        addToScene(scene, createMeshFromData(engine, "box", box.positions, box.normals, box.indices));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+        engineProgram(
+            `    for (const box of [createBoxData(2), createBoxData()])
+        addToScene(scene, createMeshFromData(engine, "box", box.positions, box.normals, box.indices));`,
+            { imports: ["addToScene", "createBoxData", "createMeshFromData"] },
+        ),
         { fileName: "box-data.ts" },
     );
     assert.match(
@@ -5038,15 +4980,9 @@ main().catch(console.error);
 });
 
 test("attaches morph targets built from a sphere's data and drives their weights each frame", () => {
-    const source = (
-        attach: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createMorphTargets, createSceneContext, createSphere, createSphereData, createStandardMaterial, onBeforeRender, registerScene, setMorphTargetWeights, startEngine } from "babylon-lite";
-import type { Mesh } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (attach: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const data = createSphereData({ segments: 16 });
     const deltas = new Float32Array(data.vertexCount * 3);
     for (let i = 0; i < data.vertexCount; i++) deltas[i * 3 + 1] = data.positions[i * 3 + 1]!;
@@ -5059,12 +4995,21 @@ async function main(): Promise<void> {
     onBeforeRender(scene, () => {
         weights[0] = 1;
         setMorphTargetWeights(engine, morph, weights);
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    });`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createMorphTargets",
+                    "createSphere",
+                    "createSphereData",
+                    "createStandardMaterial",
+                    "onBeforeRender",
+                    "setMorphTargetWeights",
+                    "type Mesh",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(
         source("sphere.morphTargets = morph;"),
         { fileName: "morph.ts" },
@@ -5098,25 +5043,24 @@ main().catch(console.error);
 });
 
 test("parents meshes in chains over a run-time list, and refuses a parent of another kind", () => {
-    const source = (
-        parent: string,
-    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, registerScene, setParent, startEngine } from "babylon-lite";
-import type { Mesh } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (parent: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const meshes: Mesh[] = [];
     for (let i = 0; i < 6; i++) meshes.push(createBox(engine));
     for (let i = 1; i < meshes.length; i++) if (i % 3 !== 0) setParent(meshes[i]!, ${parent});
     setParent(meshes[0]!, null);
-    for (const mesh of meshes) addToScene(scene, mesh);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    for (const mesh of meshes) addToScene(scene, mesh);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "setParent",
+                    "type Mesh",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(source("meshes[i - 1]!"), {
         fileName: "parents.ts",
     });
@@ -5197,22 +5141,14 @@ test("loads a packaged fetch's bytes as raw glTF data, folding the response away
             buffers: [{ uri: "external.bin", byteLength: 4 }],
         }),
     );
-    const source = (
-        url: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (url: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const response = await fetch("${url}", { cache: "no-store" });
     if (!response.ok) throw new Error("The packaged glTF is missing.");
-    addToScene(scene, await loadGltf(engine, await response.arrayBuffer()));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, await loadGltf(engine, await response.arrayBuffer()));`,
+            { imports: ["addToScene", "createArcRotateCamera", "loadGltf"] },
+        );
     const { cpp, manifest } = compileIrSource(source("embedded.gltf"), {
         fileName: resolve(output, "input.ts"),
     });
@@ -5608,14 +5544,9 @@ main().catch(console.error);
 });
 
 test("builds a navmesh, queries it and drives a crowd agent, its answers the program's values", () => {
-    const source = (
-        build: string,
-    ) => `import { addAgent, addToScene, computePath, createBox, createDebugNavMeshGeometry, createEngine, createMeshFromData, createNavCrowd, createNavMesh, createNavigationPluginAsync, createSceneContext, createTube, getAgentPosition, getClosestPoint, onBeforeRender, raycast, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const ground = createBox(engine, 4);
+    const source = (build: string) =>
+        engineProgram(
+            `    const ground = createBox(engine, 4);
     addToScene(scene, ground);
     const nav = await createNavigationPluginAsync({ locateFile: () => "/recast-navigation.wasm" });
     createNavMesh(nav, [ground], ${build});
@@ -5631,12 +5562,26 @@ async function main(): Promise<void> {
     onBeforeRender(scene, () => {
         const p = getAgentPosition(crowd, agent);
         ground.position.set(p.x, p.y, p.z);
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    });`,
+            {
+                imports: [
+                    "addAgent",
+                    "addToScene",
+                    "computePath",
+                    "createBox",
+                    "createDebugNavMeshGeometry",
+                    "createMeshFromData",
+                    "createNavCrowd",
+                    "createNavMesh",
+                    "createNavigationPluginAsync",
+                    "createTube",
+                    "getAgentPosition",
+                    "getClosestPoint",
+                    "onBeforeRender",
+                    "raycast",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(
         source("{ cs: 0.2, ch: 0.2, maxObstacles: 0 }"),
         { fileName: "navigation.ts" },
@@ -5706,19 +5651,12 @@ main().catch(console.error);
 
 test("tests an engine object held as its handle for truthiness, a handle naming none falsy", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine, type Mesh } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    addToScene(scene, createBox(engine, 1));
+        engineProgram(
+            `    addToScene(scene, createBox(engine, 1));
     const first: Mesh | undefined = scene.meshes.find((mesh) => mesh.name === "box") ?? scene.meshes[0];
-    if (!first) throw new Error("no mesh");
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    if (!first) throw new Error("no mesh");`,
+            { imports: ["addToScene", "createBox", "type Mesh"] },
+        ),
         { fileName: "handle-truthy.ts" },
     );
     assert.match(
@@ -5729,12 +5667,8 @@ main().catch(console.error);
 
 test("runs a declared function calling a sibling that captures, the caller carrying the capture", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createBox, createEngine, createSceneContext, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const material = createStandardMaterial();
+        engineProgram(
+            `    const material = createStandardMaterial();
     function addCube(size: number) {
         const cube = createBox(engine, size);
         cube.material = material;
@@ -5743,12 +5677,9 @@ async function main(): Promise<void> {
     function addCubes(count: number) {
         for (let i = 0; i < count; i++) addCube(1 + i);
     }
-    addCubes(3);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addCubes(3);`,
+            { imports: ["addToScene", "createBox", "createStandardMaterial"] },
+        ),
         { fileName: "sibling-captures.ts" },
     );
     assert.match(cpp, /bbl::create_box\(/);
@@ -5892,23 +5823,24 @@ main().catch(console.error);
 
 test("reads a loaded container's meshes through getContainerMeshes as its asset's mesh collection", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const kitchen = await loadGltf(engine, "https://example.com/kitchen.gltf");
     const material = createPbrMaterial({ metallicFactor: 0 });
     for (const mesh of getContainerMeshes(kitchen)) {
         mesh.material = material;
     }
-    addToScene(scene, kitchen);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, kitchen);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPbrMaterial",
+                    "getContainerMeshes",
+                    "loadGltf",
+                ],
+            },
+        ),
         {
             fileName: "container-meshes.ts",
             readAssetBytes: () =>
@@ -6298,13 +6230,8 @@ main().catch(console.error);
 
 test("passes an engine object to a defaulted parameter of a local closure, or its default", (t) => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
-import type { PbrMaterialProps } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const material = (roughness: number): PbrMaterialProps => {
         const result = createPbrMaterial();
         result.roughnessFactor = roughness;
@@ -6319,12 +6246,17 @@ async function main(): Promise<void> {
         addToScene(scene, mesh);
     };
     box(-1);
-    box(1, blue);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    box(1, blue);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPbrMaterial",
+                    "type PbrMaterialProps",
+                ],
+            },
+        ),
         { fileName: "defaulted-material.ts" },
     );
     // The closure called directly: a missing argument takes the default.
@@ -6495,13 +6427,8 @@ main().catch(console.error);
     assert.equal(manifest.scenePbrMaterials.length, 1);
     const loaded = (own: string) =>
         compileIrSource(
-            `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, getContainerMeshes, loadGltf, registerScene, startEngine } from "babylon-lite";
-import type { Mesh } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+            engineProgram(
+                `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const container = await loadGltf(engine, "https://example.com/model.glb");
     const groups = new Map<string, Mesh[]>();
     for (const mesh of getContainerMeshes(container)) {
@@ -6512,12 +6439,19 @@ async function main(): Promise<void> {
     }
     const material = createStandardMaterial();
     for (const [, meshes] of groups) for (const mesh of meshes) mesh.material = material;
-    addToScene(scene, container);${own}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, container);${own}`,
+                {
+                    imports: [
+                        "addToScene",
+                        "createArcRotateCamera",
+                        "createBox",
+                        "createStandardMaterial",
+                        "getContainerMeshes",
+                        "loadGltf",
+                        "type Mesh",
+                    ],
+                },
+            ),
             { fileName: "loaded-material.ts" },
         );
     assert.match(loaded("").cpp, /bbl::set_mesh_material\(/);
@@ -6655,26 +6589,29 @@ main().catch(console.error);
 });
 
 test("stores a processed area-light image as a rect area light's emission", () => {
-    const source = (
-        stored: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createRectAreaLight, createSceneContext, createStandardMaterial, enableRectAreaLights, loadTexture2D, processAreaLightTexture, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (stored: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const light = createRectAreaLight([0, 0, 0], 2, 2);
     const texture = await loadTexture2D(engine, "https://example.com/panel.png", { srgb: false });
     ${stored}
     const material = createStandardMaterial();
     setStandardEmissiveTexture(material, texture);
     addToScene(scene, light);
-    enableRectAreaLights(scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    enableRectAreaLights(scene);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createRectAreaLight",
+                    "createStandardMaterial",
+                    "enableRectAreaLights",
+                    "loadTexture2D",
+                    "processAreaLightTexture",
+                    "setStandardEmissiveTexture",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(
         source(
             "light.emissionTexture = await processAreaLightTexture(engine, texture);",
@@ -6745,12 +6682,8 @@ main().catch(console.error);
 
 test("blends weighted property groups, seeks, pauses and cross-fades them", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createAnimationManager, createArcRotateCamera, createBox, createEngine, createPropertyAnimationClip, createPropertyAnimationGroup, createSceneContext, crossFadeAnimationGroups, enablePropertyAnimationBlending, pauseAnimation, registerScene, setAnimationWeight, startAnimationManager, startEngine, updateAnimationManager } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const box = createBox(engine);
     addToScene(scene, box);
     const manager = createAnimationManager();
@@ -6767,12 +6700,24 @@ async function main(): Promise<void> {
     setTimeout(() => {
         crossFadeAnimationGroups(manager, right, left, { durationMs: 500 });
     }, 1000);
-    startAnimationManager(manager);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    startAnimationManager(manager);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createAnimationManager",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPropertyAnimationClip",
+                    "createPropertyAnimationGroup",
+                    "crossFadeAnimationGroups",
+                    "enablePropertyAnimationBlending",
+                    "pauseAnimation",
+                    "setAnimationWeight",
+                    "startAnimationManager",
+                    "updateAnimationManager",
+                ],
+            },
+        ),
         { fileName: "property-blending.ts" },
     );
     assert.match(cpp, /bbl::enable_property_animation_blending\(/);
@@ -6851,7 +6796,7 @@ void main();
     assert.doesNotMatch(cpp, /AnimationGroupHandle/);
     assert.match(
         cpp,
-        /bbl::PropertyAnimationGroup \w+ = \[&\]\(\) -> bbl::PropertyAnimationGroup \{ const std::string key = self->f\d+_current; if \(key == "rest"\) return bbl::ir::present_optional\(self->f\d+_groups->f\d+_rest, /,
+        /bbl::PropertyAnimationGroup \w+ = \[&\]\(\) -> bbl::PropertyAnimationGroup \{ const std::string& key = self->f\d+_current; if \(key == "rest"\) return bbl::ir::present_optional\(self->f\d+_groups->f\d+_rest, /,
     );
     assert.match(
         cpp,
@@ -6999,12 +6944,8 @@ void main();
 
 test("reads a camera's world matrix and its target's lanes", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, onBeforeRender, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = createArcRotateCamera(0, 1, 5, { x: 1, y: 2, z: 3 });
+        engineProgram(
+            `    const camera = createArcRotateCamera(0, 1, 5, { x: 1, y: 2, z: 3 });
     scene.camera = camera;
     const box = createBox(engine, 1);
     box.position.x = camera.target.x;
@@ -7012,12 +6953,16 @@ async function main(): Promise<void> {
         const w = camera.worldMatrix;
         box.position.set(w[12]!, w[13]!, w[14]!);
     });
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "onBeforeRender",
+                ],
+            },
+        ),
         { fileName: "camera-reads.ts" },
     );
     assert.match(
@@ -7029,17 +6974,10 @@ main().catch(console.error);
 
 test("sizes a box by a dimension only the run knows", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createBox, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    addToScene(scene, createBox(engine, Math.random() + 1));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+        engineProgram(
+            `    addToScene(scene, createBox(engine, Math.random() + 1));`,
+            { imports: ["addToScene", "createBox"] },
+        ),
         { fileName: "runtime-box.ts" },
     );
     // The run's size, which runs code, bound once for the three extents.
@@ -7051,12 +6989,8 @@ main().catch(console.error);
 
 test("creates a PBR skybox material with its environment intensity and textures made in its props", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, setPbrSkybox, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const skybox = createBox(engine, 50);
+        engineProgram(
+            `    const skybox = createBox(engine, 50);
     skybox.material = createPbrMaterial({
         baseColorTexture: createSolidTexture2D(engine, 1, 1, 1),
         environmentIntensity: 1.5,
@@ -7064,12 +6998,17 @@ async function main(): Promise<void> {
         doubleSided: true,
     });
     setPbrSkybox(skybox.material);
-    addToScene(scene, skybox);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, skybox);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createBox",
+                    "createPbrMaterial",
+                    "createSolidTexture2D",
+                    "setPbrSkybox",
+                ],
+            },
+        ),
         { fileName: "pbr-skybox.ts" },
     );
     assert.match(cpp, /\.environment_intensity = 1\.5f/);
@@ -7079,19 +7018,12 @@ main().catch(console.error);
 
 test("creates a render target sized by its extents or by the engine's surface", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const samples = engine.msaaSamples as 1 | 4;
+        engineProgram(
+            `    const samples = engine.msaaSamples as 1 | 4;
     createRenderTarget({ lbl: "surface", format: engine.format, dFormat: "depth24plus-stencil8", samples, size: engine });
-    createRenderTarget({ lbl: "fixed", format: "rgba8unorm", samples: 1, size: { width: 64, height: 32 } });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    createRenderTarget({ lbl: "fixed", format: "rgba8unorm", samples: 1, size: { width: 64, height: 32 } });`,
+            { imports: ["createRenderTarget"] },
+        ),
         { fileName: "render-targets.ts" },
     );
     assert.equal(cpp.match(/bbl::create_render_target\(/g)?.length, 2, cpp);
@@ -7161,20 +7093,13 @@ main().catch(console.error);
 
 test("stores a scene's fixed delta and a camera's target through their shared owners", () => {
     const { cpp } = compileIrSource(
-        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.fixedDeltaMs = 16;
+        engineProgram(
+            `    scene.fixedDeltaMs = 16;
     const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     camera.target = { x: 1, y: 2, z: 3 };
-    scene.camera = camera;
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    scene.camera = camera;`,
+            { imports: ["createArcRotateCamera"] },
+        ),
         { fileName: "scene-stores.ts" },
     );
     const lines = cpp.split("\n").map((line) => line.trim());
@@ -7192,21 +7117,22 @@ main().catch(console.error);
 
 test("reaches an array literal's engine operations in run order, and its elements", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const [sphere, , box] = [createSphere(engine), 0, createBox(engine)];
     sphere.material = createStandardMaterial();
     addToScene(scene, sphere);
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createSphere",
+                    "createStandardMaterial",
+                ],
+            },
+        ),
         { fileName: "array-operations.ts" },
     );
     // Each construction is definite: walked once, in run order.
@@ -7214,19 +7140,11 @@ main().catch(console.error);
 });
 
 test("reaches loadBabylon and refuses an option it does not take", () => {
-    const program = (
-        options: string,
-    ) => `import { addToScene, createEngine, createSceneContext, loadBabylon, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    addToScene(scene, await loadBabylon(engine, "https://example.com/a.babylon"${options}));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    const program = (options: string) =>
+        engineProgram(
+            `    addToScene(scene, await loadBabylon(engine, "https://example.com/a.babylon"${options}));`,
+            { imports: ["addToScene", "loadBabylon"] },
+        );
     const lowered = lowerIrSource(program(", { loadCamera: false }"), {
         fileName: "load-babylon.ts",
     });
@@ -7244,20 +7162,13 @@ main().catch(console.error);
 
 test("writes an ArcRotate camera's limits through the shared native write", () => {
     const { cpp } = compileIrSource(
-        `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, setCameraLimits, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     scene.camera = camera;
     const span = 2;
-    setCameraLimits(camera, { upperBetaLimit: 1.5, lowerRadiusLimit: span * 2 }, scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    setCameraLimits(camera, { upperBetaLimit: 1.5, lowerRadiusLimit: span * 2 }, scene);`,
+            { imports: ["createArcRotateCamera", "setCameraLimits"] },
+        ),
         { fileName: "camera-limits.ts" },
     );
     // upperBetaLimit is bit 3, lowerRadiusLimit bit 4.
@@ -7608,21 +7519,20 @@ main().catch(console.error);
 });
 
 test("spells a right-handed program's container entities as scene nodes, its root edit the pin's unmirrored __root__", () => {
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, startEngine } from "babylon-lite";
-import type { SceneNode } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = engineProgram(
+        `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const container = await loadGltf(engine, "https://example.com/model.gltf");
     (container.entities[0] as SceneNode).position.x = 0.5;
-    addToScene(scene, container);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, container);`,
+        {
+            imports: [
+                "addToScene",
+                "createArcRotateCamera",
+                "loadGltf",
+                "type SceneNode",
+            ],
+        },
+    );
     const asset = JSON.stringify({
         asset: { version: "2.0" },
         scenes: [{ nodes: [0] }],
@@ -7735,14 +7645,9 @@ main().catch(console.error);
 });
 
 test("spells a light's vector component and a mesh's bound overrides", () => {
-    const source = (
-        extra: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createPointLight, createSceneContext, createSphere, onBeforeRender, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (extra: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine, { diameter: 0.1 });
     sphere.boundMin = [0, 0.02 - 0.0025, -0.2];
     sphere.boundMax = [0, 0.0225, -0.1975];
@@ -7753,12 +7658,17 @@ async function main(): Promise<void> {
     onBeforeRender(scene, () => {
         angle += 0.01;
         light.position.x = Math.sin(angle);${extra}
-    });
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    });`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPointLight",
+                    "createSphere",
+                    "onBeforeRender",
+                ],
+            },
+        );
     const compile = (extra = "") =>
         compileIrSource(source(extra), { fileName: "light-bounds.ts" });
     const { cpp, manifest } = compile();
@@ -7795,24 +7705,27 @@ main().catch(console.error);
 
 test("builds the pinned matrix factories' fresh Float32Arrays as program values", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, composeMat4, createArcRotateCamera, createBox, createEngine, createIdentityMat4, createSceneContext, createTranslationMat4, registerScene, setThinInstances, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const box = createBox(engine);
     const matrices = new Float32Array(16 * 3);
     matrices.set(createTranslationMat4(-2, 2, 0), 0);
     matrices.set(createIdentityMat4(), 16);
     matrices.set(composeMat4(2, 1, 0, 0, 0, 0, 1, -1, 1, 1), 32);
     setThinInstances(box, matrices, 3);
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "composeMat4",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createIdentityMat4",
+                    "createTranslationMat4",
+                    "setThinInstances",
+                ],
+            },
+        ),
         { fileName: "mat4-factories.ts" },
     );
     for (const pattern of [
@@ -9423,20 +9336,19 @@ test("records a mesh's receiveShadows store for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
             lowerIrSource(
-                `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+                engineProgram(
+                    `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     ${store}
-    addToScene(scene, sphere);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, sphere);`,
+                    {
+                        imports: [
+                            "addToScene",
+                            "createArcRotateCamera",
+                            "createSphere",
+                        ],
+                    },
+                ),
                 { fileName: "receive-shadows.ts" },
             ).parts.records([]),
         );
@@ -9458,22 +9370,22 @@ test("records a PBR alpha store's blending for composition", () => {
     const records = (store: string) =>
         JSON.stringify(
             lowerIrSource(
-                `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+                engineProgram(
+                    `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const sphere = createSphere(engine);
     const material = createPbrMaterial({ metallicFactor: 0.5 });
     ${store}
     sphere.material = material;
-    addToScene(scene, sphere);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, sphere);`,
+                    {
+                        imports: [
+                            "addToScene",
+                            "createArcRotateCamera",
+                            "createPbrMaterial",
+                            "createSphere",
+                        ],
+                    },
+                ),
                 { fileName: "pbr-alpha.ts" },
             ).parts.records([]),
         );
@@ -9487,12 +9399,8 @@ main().catch(console.error);
 
 test("creates a PBR material from props evaluated at run time, in source order, before the creation", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, createSolidTexture2D, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const channel = canvas.width > 0 ? 0.25 : 0.75;
     const box = createBox(engine);
     box.material = createPbrMaterial({
@@ -9500,12 +9408,17 @@ async function main(): Promise<void> {
         baseColorFactor: [channel, 0.4, 0.9, 1],
         environmentIntensity: 0.5,
     });
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPbrMaterial",
+                    "createSolidTexture2D",
+                ],
+            },
+        ),
         { fileName: "pbr-props.ts" },
     );
     const texture = cpp.indexOf(
@@ -9536,22 +9449,22 @@ test("refuses a PBR base colour factor the program keeps an array of", () => {
     assert.throws(
         () =>
             compileIrSource(
-                `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+                engineProgram(
+                    `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const color = [1, 0, 0, 1];
     const box = createBox(engine);
     box.material = createPbrMaterial({ baseColorFactor: color });
     color[1] = 1;
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+                    {
+                        imports: [
+                            "addToScene",
+                            "createArcRotateCamera",
+                            "createBox",
+                            "createPbrMaterial",
+                        ],
+                    },
+                ),
                 { fileName: "pbr-kept-factor.ts" },
             ),
         /baseColorFactor is an array literal of four channels here/,
@@ -9848,20 +9761,20 @@ main().catch(console.error);
 
 test("folds a grid material from its options through the grid factory", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createGridMaterial, createGround, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const ground = createGround(engine, { width: 4, height: 4 });
     ground.material = createGridMaterial({ gridRatio: 0.5, mainColor: [0, 0, 0], antialias: true });
-    addToScene(scene, ground);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, ground);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createGridMaterial",
+                    "createGround",
+                ],
+            },
+        ),
         { fileName: "grid.ts" },
     );
     assert.match(
@@ -9873,18 +9786,11 @@ main().catch(console.error);
 
 test("reaches an image skybox's faces and a glTF variant selection through their owners", () => {
     const skybox = compileIrSource(
-        `import { createArcRotateCamera, createEngine, createSceneContext, loadSkybox, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
-    await loadSkybox(scene, "textures/skybox", ".jpg");
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    await loadSkybox(scene, "textures/skybox", ".jpg");`,
+            { imports: ["createArcRotateCamera", "loadSkybox"] },
+        ),
         { fileName: "skybox.ts" },
     );
     assert.match(
@@ -9893,20 +9799,20 @@ main().catch(console.error);
     );
     assert.equal(skybox.manifest.assets.length, 6);
     const variant = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadGltf, registerScene, selectVariant, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const container = await loadGltf(engine, "shoe.glb");
     selectVariant(container, "beach");
-    addToScene(scene, container);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, container);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "loadGltf",
+                    "selectVariant",
+                ],
+            },
+        ),
         { fileName: "variant.ts" },
     );
     assert.ok(variant.manifest.features.includes("loader:gltf-variants"));
@@ -9916,19 +9822,19 @@ main().catch(console.error);
 
 test("reaches enableMirroredMeshes through the operations table", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableMirroredMeshes, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     addToScene(scene, createBox(engine));
-    await enableMirroredMeshes(scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    await enableMirroredMeshes(scene);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "enableMirroredMeshes",
+                ],
+            },
+        ),
         { fileName: "mirrored.ts" },
     );
     assert.match(cpp, /bbl::enable_mirrored_meshes\(\w+\)/);
@@ -9937,23 +9843,25 @@ main().catch(console.error);
 
 test("reaches a mesh's thin-instance pool and its colors through their records", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, enableThinInstanceGpuCulling, registerScene, setThinInstanceColors, setThinInstances, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const box = createBox(engine);
     const matrices = new Float32Array(32);
     setThinInstances(box, matrices, 2);
     setThinInstanceColors(box, new Float32Array(8));
     enableThinInstanceGpuCulling(box);
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "enableThinInstanceGpuCulling",
+                    "setThinInstanceColors",
+                    "setThinInstances",
+                ],
+            },
+        ),
         { fileName: "thin-instances.ts" },
     );
     for (const pattern of [
@@ -10006,20 +9914,12 @@ main().catch(console.error);
 });
 
 test("records a scene's tone-mapping enable write for composition", () => {
-    const program = (
-        store: string,
-    ) => `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
-    ${store}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    const program = (store: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    ${store}`,
+            { imports: ["createArcRotateCamera"] },
+        );
     const mutable = (store: string) =>
         JSON.stringify(
             lowerIrSource(program(store), {
@@ -10048,22 +9948,22 @@ main().catch(console.error);
 
 test("reads a scene's animation groups as an array of their handles", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createEngine, createSceneContext, goToFrame, loadGltf, pauseAnimation, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
+        engineProgram(
+            `    addToScene(scene, await loadGltf(engine, "https://example.com/model.glb"));
     const seek = 0 / 0;
     for (const g of scene.animationGroups) {
         goToFrame(g, seek * 60);
         pauseAnimation(g);
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    }`,
+            {
+                imports: [
+                    "addToScene",
+                    "goToFrame",
+                    "loadGltf",
+                    "pauseAnimation",
+                ],
+            },
+        ),
         { fileName: "animation-groups.ts" },
     );
     for (const pattern of [
@@ -10542,15 +10442,9 @@ main().catch(console.error);
 });
 
 test("writes a texture's UV transform before a material takes it, and marks the material's per-texture transform", (t) => {
-    const source = (
-        after: string,
-        invert = "true",
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createPlane, createSceneContext, createStandardMaterial, createTexture2DFromPixels, enableMaterialUvTransform, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (after: string, invert = "true") =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const texture = createTexture2DFromPixels(engine, new Uint8Array(16).fill(255), 2, 2);
     texture.uScale = 2;
     texture.uAng = 0.5;
@@ -10561,12 +10455,18 @@ async function main(): Promise<void> {
     enableMaterialUvTransform(material);
     const plane = createPlane(engine, { width: 1, height: 1 });
     plane.material = material;
-    addToScene(scene, plane);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, plane);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPlane",
+                    "createStandardMaterial",
+                    "createTexture2DFromPixels",
+                    "enableMaterialUvTransform",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(source(""), {
         fileName: "texture-uv.ts",
     });
@@ -10612,15 +10512,9 @@ test("stamps a PBR lightmap on a scene material and on each mesh a scene walk's 
             nodes: [{ name: "level" }],
         }),
     );
-    const source = (
-        enable: string,
-    ) => `import { addToScene, createArcRotateCamera, createBox, createEngine, createPbrMaterial, createSceneContext, enablePbrLightmap, loadGltf, loadTexture2D, registerScene, setPbrLightmap, startEngine } from "babylon-lite";
-import type { PbrMaterialProps } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (enable: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     ${enable}
     const lightmap = await loadTexture2D(engine, "lightmap.png");
     lightmap.uAng = Math.PI;
@@ -10634,12 +10528,21 @@ async function main(): Promise<void> {
     setPbrLightmap(material, lightmap, { coordIndex: 0, gamma: true });
     const other = createBox(engine, 1);
     other.material = material;
-    addToScene(scene, other);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, other);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createPbrMaterial",
+                    "enablePbrLightmap",
+                    "loadGltf",
+                    "loadTexture2D",
+                    "setPbrLightmap",
+                    "type PbrMaterialProps",
+                ],
+            },
+        );
     const compile = (enable: string) =>
         compileIrSource(source(enable), {
             fileName: join(directory, "main.ts"),
@@ -10678,15 +10581,9 @@ test("hides a loaded skeleton's bone by name after bone control, and composes a 
             nodes: [{ name: "bot" }],
         }),
     );
-    const source = (
-        before: string,
-        after: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createGround, createPbrMaterial, createSceneContext, enableBoneControl, getBoneByName, loadGltf, registerScene, setBoneVisible, setShadowOnly, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (before: string, after: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     ${before}
     const bot = await loadGltf(engine, "bot.glb");
     ${after}
@@ -10697,12 +10594,21 @@ async function main(): Promise<void> {
     const ground = createGround(engine, { width: 4, height: 4 });
     ground.material = createPbrMaterial({});
     setShadowOnly(ground.material, { color: [0, 0, 0], opacity: 0.5 });
-    addToScene(scene, ground);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, ground);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createGround",
+                    "createPbrMaterial",
+                    "enableBoneControl",
+                    "getBoneByName",
+                    "loadGltf",
+                    "setBoneVisible",
+                    "setShadowOnly",
+                ],
+            },
+        );
     const compile = (before: string, after: string) =>
         compileIrSource(source(before, after), {
             fileName: join(directory, "main.ts"),
@@ -10919,23 +10825,24 @@ main().catch(console.error);
 
 test("loads a glTF container's cameras after enableGltfCameras and renders through one", (t) => {
     const source = (enable: string) =>
-        `import { addToScene, attachFreeControl, createEngine, createSceneContext, enableGltfCameras, loadGltf, onBeforeRender, registerScene, startEngine } from "babylon-lite";
-import type { FreeCamera } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    ${enable}
+        engineProgram(
+            `    ${enable}
     const root = await loadGltf(engine, "https://example.com/city.gltf");
     addToScene(scene, root);
     const cam = root.cameras!.find((camera) => camera.name === "camera6") as FreeCamera;
     scene.camera = cam;
-    attachFreeControl(cam, canvas, scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    attachFreeControl(cam, canvas, scene);`,
+            {
+                imports: [
+                    "addToScene",
+                    "attachFreeControl",
+                    "enableGltfCameras",
+                    "loadGltf",
+                    "onBeforeRender",
+                    "type FreeCamera",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(source("enableGltfCameras();"), {
         fileName: "gltf-cameras.ts",
     });
@@ -11237,12 +11144,8 @@ main().catch(console.error);
 
 test("reaches what a helper called out of run order returns, through a local closure", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createCylinder, createEngine, createSceneContext, createSphere, createStandardMaterial, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const col = () => {
         const m = createStandardMaterial();
         m.diffuseColor = [1, 0, 0];
@@ -11256,12 +11159,18 @@ async function main(): Promise<void> {
     cylinder.material = col();
     addToScene(scene, sphere);
     addToScene(scene, box);
-    addToScene(scene, cylinder);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, cylinder);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createCylinder",
+                    "createSphere",
+                    "createStandardMaterial",
+                ],
+            },
+        ),
         { fileName: "helper-material.ts" },
     );
     assert.match(
@@ -11272,19 +11181,18 @@ main().catch(console.error);
 
 test("spells a capsule's options in the pin's order, an unnamed one zero", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createCapsule, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     addToScene(scene, createCapsule(engine, { height: 2, radius: 0.5, tessellation: 12 }));
-    addToScene(scene, createCapsule(engine));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, createCapsule(engine));`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createCapsule",
+                ],
+            },
+        ),
         { fileName: "capsule.ts" },
     );
     assert.ok(manifest.features.includes("mesh:capsule"));
@@ -12896,18 +12804,11 @@ void main();
 });
 test("sizes a render target at run time from the canvas (render_target_dimension)", () => {
     const { cpp } = compileIrSource(
-        `import { createEngine, createRenderTarget, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const target = createRenderTarget({ format: engine.format, samples: 1, size: { width: Math.max(1, Math.floor(canvas.width * 0.5)), height: canvas.height } });
-    console.log(target !== undefined);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+        engineProgram(
+            `    const target = createRenderTarget({ format: engine.format, samples: 1, size: { width: Math.max(1, Math.floor(canvas.width * 0.5)), height: canvas.height } });
+    console.log(target !== undefined);`,
+            { imports: ["createRenderTarget"] },
+        ),
         { fileName: "run-time-target.ts" },
     );
     assert.match(
@@ -13066,12 +12967,8 @@ main().catch(console.error);
 });
 test("stores the scene camera where its value is read and sets a text renderable's transform records", () => {
     const { cpp } = compileIrSource(
-        `import { addTextRenderableToScene, attachControl, createArcRotateCamera, createDefaultTextData, createEngine, createSceneContext, createTextRenderable, loadFont, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = (scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 }));
+        engineProgram(
+            `    const camera = (scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 }));
     attachControl(camera, canvas, scene);
     const font = await loadFont("/fonts/Roboto-Regular.ttf");
     const data = createDefaultTextData(font, 64, "Hi", [1, 1, 1, 1]);
@@ -13079,12 +12976,18 @@ async function main(): Promise<void> {
     const scale = 0.01;
     text.position.set(-data.width * scale * 0.5, 0, 0);
     text.scaling.set(scale, scale, scale);
-    addTextRenderableToScene(scene, text);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addTextRenderableToScene(scene, text);`,
+            {
+                imports: [
+                    "addTextRenderableToScene",
+                    "attachControl",
+                    "createArcRotateCamera",
+                    "createDefaultTextData",
+                    "createTextRenderable",
+                    "loadFont",
+                ],
+            },
+        ),
         {
             fileName: resolve(
                 "corpus/babylon-lite/lab/lite/src/lite",
@@ -13108,20 +13011,13 @@ main().catch(console.error);
     // A store read as a value: the field written, then the value stored.
     assert.match(
         compileIrSource(
-            `import { createArcRotateCamera, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+            engineProgram(
+                `    const camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     scene.camera = camera;
     const fov = (camera.fov = 0.8);
-    console.log(fov);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    console.log(fov);`,
+                { imports: ["createArcRotateCamera"] },
+            ),
             { fileName: "camera-fov-value.ts" },
         ).cpp,
         /double l\d+_fov = \[&\]\(\) \{ bbl::handle_at\(\w+\.cameras, \w+\)\.fov = 0\.8; return 0\.8; \}\(\);/,
@@ -13310,22 +13206,21 @@ function poseAlpha(pose: Pose): number { return pose.alpha; }`)
 });
 
 test("spells a mesh's visibility, and a scene disposal callback", () => {
-    const program = (
-        dispose: string,
-    ) => `import { createEngine, createSceneContext, createSphere, addToScene, setSubtreeVisible, onSceneDispose, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const sphere = createSphere(engine);
+    const program = (dispose: string) =>
+        engineProgram(
+            `    const sphere = createSphere(engine);
     addToScene(scene, sphere);
     for (let i = 0; i < 2; i++) setSubtreeVisible(sphere, i === 0);
-    ${dispose}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    ${dispose}`,
+            {
+                imports: [
+                    "createSphere",
+                    "addToScene",
+                    "setSubtreeVisible",
+                    "onSceneDispose",
+                ],
+            },
+        );
     const { cpp } = compileIrSource(program(""), {
         fileName: "subtree-visible.ts",
     });
@@ -13428,12 +13323,8 @@ main().catch(console.error);
 
 test("walks a for...of over materials once per element, each mesh its element's material", () => {
     const fileName = "material-elements.ts";
-    const source = `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createSceneContext, createSphere, registerScene, setPbrUnlit, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = engineProgram(
+        `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const flat = createPbrMaterial({ baseColorFactor: [0.5, 0.5, 0.5, 1] });
     setPbrUnlit(flat);
     const lit = createPbrMaterial({ baseColorFactor: [0.3, 0.9, 0.3, 1] });
@@ -13441,12 +13332,17 @@ async function main(): Promise<void> {
         const sphere = createSphere(engine);
         sphere.material = material;
         addToScene(scene, sphere);
-    }
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    }`,
+        {
+            imports: [
+                "addToScene",
+                "createArcRotateCamera",
+                "createPbrMaterial",
+                "createSphere",
+                "setPbrUnlit",
+            ],
+        },
+    );
     const { cpp, manifest } = compileIrSource(source, { fileName });
     // The loop is kept: one material store, run per element.
     assert.equal(cpp.split("bbl::set_mesh_material(").length, 2, cpp);
@@ -13466,22 +13362,22 @@ main().catch(console.error);
 
 test("unpacks a destructured Promise.all a slot of which nothing reads", () => {
     const { cpp } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createEngine, createSceneContext, loadEnvironment, loadGltf, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const [asset, ] = await Promise.all([
         loadGltf(engine, "https://example.com/model.glb"),
         loadEnvironment(scene, "https://example.com/room.env", { skipGround: true }),
     ]);
-    addToScene(scene, asset);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, asset);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "loadEnvironment",
+                    "loadGltf",
+                ],
+            },
+        ),
         { fileName: "promise-all-hole.ts" },
     );
     // The environment loads as a statement after the model, in order.
@@ -14327,20 +14223,10 @@ test("unboxes an engine operand under a type assertion by the asserted type, che
     // `scene.camera` is a union (`Camera | null`) set by no store of the
     // program: the assertion names the handle the native call takes.
     const { cpp } = compileIrSource(
-        `import { attachFreeControl, createEngine, createSceneContext, registerScene, startEngine } from "babylon-lite";
-import type { FreeCamera } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    attachFreeControl(scene.camera as FreeCamera, canvas, scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+        engineProgram(
+            `    attachFreeControl(scene.camera as FreeCamera, canvas, scene);`,
+            { imports: ["attachFreeControl", "type FreeCamera"] },
+        ),
         { fileName: "asserted-camera.ts" },
     );
     assert.ok(
@@ -14353,23 +14239,14 @@ main().catch(console.error);
 
 test("sets a free camera's position and target a component at a time, the arguments first", () => {
     const { cpp } = compileIrSource(
-        `import { attachFreeControl, createEngine, createFreeCamera, createSceneContext, registerScene, startEngine } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    const camera = createFreeCamera({ x: 0, y: 0, z: -5 }, { x: 0, y: 0, z: 0 });
     scene.camera = camera;
     camera.position.set(1, 2, Math.sqrt(9));
     camera.target.set(0, 1, 0);
-    attachFreeControl(camera, canvas, scene);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`,
+    attachFreeControl(camera, canvas, scene);`,
+            { imports: ["attachFreeControl", "createFreeCamera"] },
+        ),
         { fileName: "camera-set.ts" },
     );
     assert.match(
@@ -14383,21 +14260,8 @@ main().catch(console.error);
 });
 
 test("stores a scene's image processing", () => {
-    const source = (
-        store: string,
-    ) => `import { createEngine, createSceneContext, registerScene, startEngine, StandardToneMapping } from "babylon-lite";
-
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    ${store}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-
-main().catch(console.error);
-`;
+    const source = (store: string) =>
+        engineProgram(`    ${store}`, { imports: ["StandardToneMapping"] });
     const { cpp } = compileIrSource(
         source(`scene.imageProcessing.toneMappingEnabled = false;
     scene.imageProcessing.exposure = 0.85;
@@ -15896,7 +15760,7 @@ console.log(source !== window.parent);
     assert.doesNotMatch(cpp, /postMessage|framed/);
     assert.match(
         cpp,
-        /inline const bbl::ir::Value global_window\{bbl::ir::make_literal\(\)\};/,
+        /inline const bbl::ir::Value& global_window\(\) \{ static const bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; return value; \}/,
     );
     assert.throws(
         () =>
@@ -15928,11 +15792,11 @@ console.log(injected);
     );
     assert.match(
         cpp,
-        /inline const bbl::ir::Value global_window\{bbl::ir::make_literal\(\)\};/,
+        /inline const bbl::ir::Value& global_window\(\) \{ static const bbl::ir::Value value\{bbl::ir::make_literal\(\)\}; return value; \}/,
     );
     // A property nothing on the page sets is absent natively.
     assert.doesNotMatch(cpp, /__INJECTED_KB/);
-    assert.match(cpp, /g2_hooks\.init\(global_window\);/);
+    assert.match(cpp, /g2_hooks\.init\(global_window\(\)\);/);
     assert.match(cpp, /bbl::ir::set\(t2, "readCount", t3, cache_1\)/);
     // An alias reading a member the library declares is not the program's.
     assert.throws(
@@ -15953,22 +15817,21 @@ console.log(hooks.innerWidth);
 
 test("loads, updates and colours a procedural sky from options held at run time", () => {
     const { cpp, manifest } = compileIrSource(
-        `import { computeProceduralSkySunColor, createEngine, createSceneContext, loadProceduralSkyEnvironment, registerScene, startEngine, updateProceduralSkyEnvironment } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const settings = { luminance: 1, turbidity: 10, rayleigh: 2, mieCoefficient: 0.005, mieDirectionalG: 0.8 };
+        engineProgram(
+            `    const settings = { luminance: 1, turbidity: 10, rayleigh: 2, mieCoefficient: 0.005, mieDirectionalG: 0.8 };
     const options = () => ({ sunDirection: [0, 1, 0] as [number, number, number], ...settings });
     const sky = await loadProceduralSkyEnvironment(scene, { ...options(), brdfUrl: "https://example.com/brdf-lut.png" });
     console.log(computeProceduralSkySunColor(options())[0]);
     settings.turbidity = Math.random() * 10;
-    void updateProceduralSkyEnvironment(sky, options());
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    void updateProceduralSkyEnvironment(sky, options());`,
+            {
+                imports: [
+                    "computeProceduralSkySunColor",
+                    "loadProceduralSkyEnvironment",
+                    "updateProceduralSkyEnvironment",
+                ],
+            },
+        ),
         { fileName: "procedural-sky.ts" },
     );
     assert.match(
@@ -16317,15 +16180,9 @@ await startEngine(engine);
 });
 
 test("packs local cubemaps over the environments their loads hold; a rerun of the reach keeps generation's steps", (t) => {
-    const source = (
-        debug: string,
-        extra = "",
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrLocalEnvironmentProbeSet, createPbrMaterial, createSceneContext, createSphere, enablePbrLocalCubemap, loadEnvironment, registerScene, setPbrEnvironment, setPbrLocalEnvironment, setPbrLocalEnvironmentProbeDebug, setPbrLocalEnvironmentProbeSet, enablePbrLightmap, loadTexture2D, setPbrLightmap, startEngine, type PbrMaterialProps } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (debug: string, extra = "") =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     await enablePbrLocalCubemap({ maxCandidates: 2 });
     const options = { brdfUrl: "/brdf-lut.png", skipGround: true, skipSkybox: true };
     const left = await loadEnvironment(scene, "/textures/scene186/left.env", options);
@@ -16354,12 +16211,27 @@ async function main(): Promise<void> {
     const third = createSphere(engine, {});
     third.material = whole;
     addToScene(scene, third);
-    ${extra}
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    ${extra}`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPbrLocalEnvironmentProbeSet",
+                    "createPbrMaterial",
+                    "createSphere",
+                    "enablePbrLocalCubemap",
+                    "loadEnvironment",
+                    "setPbrEnvironment",
+                    "setPbrLocalEnvironment",
+                    "setPbrLocalEnvironmentProbeDebug",
+                    "setPbrLocalEnvironmentProbeSet",
+                    "enablePbrLightmap",
+                    "loadTexture2D",
+                    "setPbrLightmap",
+                    "type PbrMaterialProps",
+                ],
+            },
+        );
     const compile = (debug: string, extra?: string) =>
         compileIrSource(source(debug, extra), {
             fileName: "local-cubemap.ts",
@@ -16412,24 +16284,26 @@ main().catch(console.error);
 
 test("loads a .basis texture generation transcodes, its texture object's invertY set", (t) => {
     const { cpp, manifest } = compileIrSource(
-        `import { addToScene, createArcRotateCamera, createBox, createEngine, createSceneContext, createStandardMaterial, loadBasisTexture2D, registerScene, setStandardEmissiveTexture, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const texture = await loadBasisTexture2D(engine, "https://example.com/plane.basis");
     const material = createStandardMaterial();
     material.diffuseTexture = texture;
     setStandardEmissiveTexture(material, texture);
     const box = createBox(engine, 2);
     box.material = material;
-    addToScene(scene, box);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    addToScene(scene, box);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createStandardMaterial",
+                    "loadBasisTexture2D",
+                    "setStandardEmissiveTexture",
+                ],
+            },
+        ),
         { fileName: "basis.ts", readAssetBytes: readAssetBytesSync },
     );
     assert.match(
@@ -16521,23 +16395,23 @@ main().catch(console.error);
 });
 
 test("creates a line material, draws a line system through it and replaces its geometry", (t) => {
-    const source = (
-        extra: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createLineMaterial, createLineSystem, createSceneContext, registerScene, startEngine, updateLineSystem } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (extra: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const material = createLineMaterial({ useVertexAlpha: true });
     const mesh = createLineSystem(engine, { name: "lines", lines: [[{ x: 0, y: 0, z: 0 }, { x: 1, y: 1, z: 0 }]], material${extra} });
     updateLineSystem(engine, mesh, { lines: [[{ x: 0, y: 1, z: 0 }, { x: 1, y: 0, z: 0 }]] });
-    addToScene(scene, mesh);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, mesh);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createLineMaterial",
+                    "createLineSystem",
+                    "updateLineSystem",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(source(""), {
         fileName: "line-material.ts",
     });
@@ -16566,19 +16440,18 @@ main().catch(console.error);
 
 test("attaches a configurable free control whose detach function a scene's disposal takes", (t) => {
     const { cpp, manifest } = compileIrSource(
-        `import { attachConfigurableFreeControl, createEngine, createFreeCamera, createSceneContext, onSceneDispose, registerScene, startEngine } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    const camera = createFreeCamera({ x: 0, y: 2, z: -5 }, { x: 0, y: 0, z: 0 });
+        engineProgram(
+            `    const camera = createFreeCamera({ x: 0, y: 2, z: -5 }, { x: 0, y: 0, z: 0 });
     scene.camera = camera;
-    onSceneDispose(scene, attachConfigurableFreeControl(camera, canvas, scene, { upKeys: ["Space"], fastMultiplier: 5 }));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    onSceneDispose(scene, attachConfigurableFreeControl(camera, canvas, scene, { upKeys: ["Space"], fastMultiplier: 5 }));`,
+            {
+                imports: [
+                    "attachConfigurableFreeControl",
+                    "createFreeCamera",
+                    "onSceneDispose",
+                ],
+            },
+        ),
         { fileName: "configurable-free.ts" },
     );
     assert.match(
@@ -16595,14 +16468,9 @@ main().catch(console.error);
 });
 
 test("samples a colorless render target's depth through a no-color view and shows it as an emissive texture", (t) => {
-    const source = (
-        provider: string,
-    ) => `import { addToScene, createArcRotateCamera, createEngine, createPbrMaterial, createPbrNoColorMaterialView, createPlane, createRenderTargetTexture, createSceneContext, createStandardMaterial, createStandardNoColorMaterialView, createTorus, registerScene, setStandardEmissiveTexture, startEngine, withSampledDepthTexture } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
+    const source = (provider: string) =>
+        engineProgram(
+            `    scene.camera = createArcRotateCamera(0, 1, 5, { x: 0, y: 0, z: 0 });
     const { texture } = createRenderTargetTexture(engine, { lbl: "depth", dFormat: "depth24plus-stencil8", samples: 1, size: { width: 256, height: 256 } }${provider});
     const material = createStandardMaterial();
     const torus = createTorus(engine, {});
@@ -16614,12 +16482,23 @@ async function main(): Promise<void> {
     const shown = createStandardMaterial();
     setStandardEmissiveTexture(shown, texture);
     display.material = shown;
-    addToScene(scene, display);
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`;
+    addToScene(scene, display);`,
+            {
+                imports: [
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createPbrMaterial",
+                    "createPbrNoColorMaterialView",
+                    "createPlane",
+                    "createRenderTargetTexture",
+                    "createStandardMaterial",
+                    "createStandardNoColorMaterialView",
+                    "createTorus",
+                    "setStandardEmissiveTexture",
+                    "withSampledDepthTexture",
+                ],
+            },
+        );
     const { cpp, manifest } = compileIrSource(
         source(", withSampledDepthTexture"),
         { fileName: "sampled-depth.ts" },
@@ -16781,12 +16660,8 @@ test("refuses a frame-graph context option the pin does not declare", () => {
 
 test("draws the scene's meshes into a surface-sized sampled-depth target, each a shadow receiver", (t) => {
     const { cpp, manifest } = compileIrSource(
-        `import { addMeshToTask, addTask, addToScene, createArcRotateCamera, createBox, createEngine, createRenderTask, createSceneContext, createSphere, createSurfaceRenderTargetTexture, registerScene, startEngine, withSampledDepthTexture } from "babylon-lite";
-async function main(): Promise<void> {
-    const canvas = document.getElementById("renderCanvas") as HTMLCanvasElement;
-    const engine = await createEngine(canvas);
-    const scene = createSceneContext(engine);
-    addToScene(scene, createBox(engine));
+        engineProgram(
+            `    addToScene(scene, createBox(engine));
     addToScene(scene, createSphere(engine));
     scene.camera = createArcRotateCamera(1, 1, 5, { x: 0, y: 0, z: 0 });
     const depth = createSurfaceRenderTargetTexture(engine, { lbl: "depth", format: engine.format, dFormat: "depth32float", samples: 1, size: engine }, withSampledDepthTexture);
@@ -16797,12 +16672,21 @@ async function main(): Promise<void> {
     }
     addTask(scene, depthTask);
     // A surface-sized target is a realm program's: an await kept.
-    await new Promise<void>((resolve) => setTimeout(resolve, 1));
-    await registerScene(scene);
-    await startEngine(engine);
-}
-main().catch(console.error);
-`,
+    await new Promise<void>((resolve) => setTimeout(resolve, 1));`,
+            {
+                imports: [
+                    "addMeshToTask",
+                    "addTask",
+                    "addToScene",
+                    "createArcRotateCamera",
+                    "createBox",
+                    "createRenderTask",
+                    "createSphere",
+                    "createSurfaceRenderTargetTexture",
+                    "withSampledDepthTexture",
+                ],
+            },
+        ),
         {
             fileName: resolve(
                 "corpus/babylon-lite/lab/lite/src/lite",

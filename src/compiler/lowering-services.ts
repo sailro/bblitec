@@ -41,10 +41,8 @@ export interface LoweringServices {
     readonly assetOutputs: Map<string, CompileAsset>;
     readonly assetPayloads: Map<string, string>;
     readonly erasedBrowserExpressions: Set<number>;
-    readonly erasedBrowserInstrumentation: Set<number>;
     readonly unwrappedAwaitExpressions: Set<number>;
     hasMainEntry: boolean;
-    defaultRenderTaskAdapted: boolean;
     compileValue(expression: ts.Expression): Value;
     isRuntimeResourceConstruction(): boolean;
     isRuntimeCallback(): boolean;

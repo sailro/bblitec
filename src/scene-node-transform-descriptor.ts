@@ -138,14 +138,14 @@ export function sceneNodeThinInstancesInCpp(
  * A scene node's lane read whole (`const q = node.rotationQuaternion`,
  * `scene:node-transforms`): the program's object whose components read and
  * write the node's own lane, live, as the pin hands it out
- * (`bbl::ir::scene_node_lane`).
+ * (`bbl::ir::scene_node_known_lane`).
  */
 export function sceneNodeLaneCpp(
     transform: SceneNodeTransformDescriptor,
     engine: string,
     node: string,
 ): string {
-    return `bbl::ir::scene_node_lane(${engine}, ${node}, ${JSON.stringify(transform.sourceProperty)}).value()`;
+    return `bbl::ir::scene_node_known_lane(${engine}, ${node}, ${JSON.stringify(transform.sourceProperty)})`;
 }
 
 /**

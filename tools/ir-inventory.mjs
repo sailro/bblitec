@@ -17,7 +17,7 @@
 // the classes by the scenes they block (the first refusal of each). An entry
 // the stages crash on (anything but a refusal) is reported and makes the exit
 // code 1.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
     mkdirSync,
@@ -36,7 +36,6 @@ import {
     pinnedBuildConditions,
 } from "../dist/src/compiler-node-flags.js";
 import { compileIrSource, IrRefusals } from "../dist/src/ir/compile.js";
-import { pinnedLabPublicUrl } from "../dist/src/pinned-lab-public.js";
 import {
     registrySceneCompileOptions,
     scenes,
@@ -87,15 +86,8 @@ const targets = values.registry
           .map((scene) => ({
               entry: scene.id,
               file: resolve(scene.source),
-              // Root-relative assets resolve on the lab's public URL and the
-              // scene's public directory (a page's is its own), as `scene`
-              // compiles.
               options: () => ({
-                  publicUrl: pinnedLabPublicUrl(),
                   ...registrySceneCompileOptions(scene),
-                  ...(scene.publicDir === undefined
-                      ? {}
-                      : { publicDir: scene.publicDir }),
                   readAssetBytes: readAssetBytesSync,
               }),
               conditions: scene.conditions ?? [],
@@ -120,8 +112,8 @@ const started = performance.now();
 const own = targets.filter((target) =>
     isDeepStrictEqual([...target.conditions], [...pinnedBuildConditions()]),
 );
-for (const target of own) results.set(target.entry, compileTarget(target));
-// Each other set of conditions: its scenes in a child process built under them.
+// Each other set of conditions: its scenes in a child process built under
+// them, which runs while this process compiles its own.
 /** @type {Map<string, Target[]>} */
 const others = new Map();
 for (const target of targets)
@@ -129,10 +121,11 @@ for (const target of targets)
         const key = JSON.stringify(target.conditions);
         others.set(key, [...(others.get(key) ?? []), target]);
     }
-for (const [key, group] of others) {
+/** @type {Promise<Record<string, EntryResult>>[]} */
+const parts = [...others].map(([key, group]) => {
     const scratch = mkdtempSync(join(tmpdir(), "ir-inventory-"));
     const partOut = join(scratch, "part.json");
-    const child = spawnSync(
+    const child = spawn(
         process.execPath,
         [
             ...process.execArgv,
@@ -150,16 +143,28 @@ for (const [key, group] of others) {
             stdio: ["ignore", "inherit", "inherit"],
         },
     );
-    if (child.status !== 0 && child.status !== 1)
-        throw new Error(
-            `The inventory of the scenes built under ${key} exited ${child.status}.`,
-        );
-    /** @type {Record<string, EntryResult>} */
-    const written = JSON.parse(readFileSync(partOut, "utf8"));
-    rmSync(scratch, { recursive: true, force: true });
+    return new Promise((resolvePart, reject) => {
+        child.on("error", reject);
+        child.on("exit", (status) => {
+            if (status !== 0 && status !== 1) {
+                reject(
+                    new Error(
+                        `The inventory of the scenes built under ${key} exited ${status}.`,
+                    ),
+                );
+                return;
+            }
+            /** @type {Record<string, EntryResult>} */
+            const written = JSON.parse(readFileSync(partOut, "utf8"));
+            rmSync(scratch, { recursive: true, force: true });
+            resolvePart(written);
+        });
+    });
+});
+for (const target of own) results.set(target.entry, compileTarget(target));
+for (const written of await Promise.all(parts))
     for (const [entry, result] of Object.entries(written))
         results.set(entry, result);
-}
 if (values["part-out"] !== undefined) {
     writeFileSync(
         values["part-out"],

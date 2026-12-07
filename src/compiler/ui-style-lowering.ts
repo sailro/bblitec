@@ -365,25 +365,14 @@ export class UiStyleLowering {
         visit: (declaration: string) => void,
     ): void {
         const closingBrackets: string[] = [];
-        let quote = "";
         let start = 0;
-        for (let index = 0; index <= value.length; index++) {
-            const character = value[index];
-            if (
-                index === value.length ||
-                (!quote && closingBrackets.length === 0 && character === ";")
-            ) {
+        // Outside strings, escapes and comments (`uiCssSyntaxIndices`).
+        for (const index of uiCssSyntaxIndices(value)) {
+            const character = value[index]!;
+            if (closingBrackets.length === 0 && character === ";") {
                 visit(value.slice(start, index));
                 start = index + 1;
-            } else if (character === "\\") index++;
-            else if (quote) {
-                if (character === quote) quote = "";
-            } else if (character === "/" && value[index + 1] === "*") {
-                const end = value.indexOf("*/", index + 2);
-                index = end < 0 ? value.length - 1 : end + 1;
-            } else if (character === "'" || character === '"')
-                quote = character;
-            else if (
+            } else if (
                 character === "(" ||
                 character === "[" ||
                 character === "{"
@@ -394,6 +383,7 @@ export class UiStyleLowering {
             else if (character === closingBrackets.at(-1))
                 closingBrackets.pop();
         }
+        visit(value.slice(start));
     }
 
     /** Placeholder for a `;` inside parentheses while the projection's
@@ -446,14 +436,6 @@ export class UiStyleLowering {
     }
 
     /**
-     * Enforce the reviewed style surface over one static CSS declaration
-     * list (AP-3): a projected property lowers, a reached degraded property
-     * is accepted and recorded for the scene's `substituted-ui-runtime`
-     * adaptation, an inert hint passes through, and anything else refuses at
-     * generation naming the property. Values may be runtime substitutions;
-     * only the static property names are policed here.
-     */
-    /**
      * The runtime holes of the style template being lowered
      * that hold numbers (`compileUiStyleString`), by index: set for that one
      * lowering and restored when it ends.
@@ -489,6 +471,14 @@ export class UiStyleLowering {
         );
     }
 
+    /**
+     * Enforce the reviewed style surface over one static CSS declaration
+     * list (AP-3): a projected property lowers, a reached degraded property
+     * is accepted and recorded for the scene's `substituted-ui-runtime`
+     * adaptation, an inert hint passes through, and anything else refuses at
+     * generation naming the property. Values may be runtime substitutions;
+     * only the static property names are policed here.
+     */
     public auditUiStyleDeclarations(
         value: string,
         site: ts.Node | undefined,
