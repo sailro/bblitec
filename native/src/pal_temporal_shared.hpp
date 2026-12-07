@@ -18,11 +18,9 @@ inline void validate_temporal_source(const Engine& engine, const FrameTaskRecord
         throw std::runtime_error(
             "Temporal source requires an explicit color pass in its owning scene.");
     }
-    if (!camera ||
-        (camera->kind != CameraKind::arc_rotate && camera->kind != CameraKind::free) ||
+    if (!camera || (camera->kind != CameraKind::arc_rotate && camera->kind != CameraKind::free) ||
         camera->orthographic) {
-        throw std::runtime_error(
-            "Temporal source camera requires tracked perspective transport.");
+        throw std::runtime_error("Temporal source camera requires tracked perspective transport.");
     }
     if (task.source_scene->clustered_lights.value != invalid_handle ||
         task.source_scene->transmission_enabled) {
@@ -204,11 +202,11 @@ void apply_taa_geometry_projection(Engine& engine, const Scene& scene, TaskHandl
             handle_at(engine.frame_tasks, candidate.post_process.source_tasks[0]);
         if (color.source_scene != scene.state)
             continue;
-        const CameraRecord* color_camera =
-            color.render.has_camera ? &handle_at(engine.cameras, color.render.camera)
-                                    : (scene.camera.value < engine.cameras.size()
-                                           ? &handle_at(engine.cameras, scene.camera)
-                                           : nullptr);
+        const CameraRecord* color_camera = color.render.has_camera
+                                               ? &handle_at(engine.cameras, color.render.camera)
+                                               : (scene.camera.value < engine.cameras.size()
+                                                      ? &handle_at(engine.cameras, scene.camera)
+                                                      : nullptr);
         if (color_camera != &camera)
             continue;
         const auto [src_w, src_h] = resolve_target_size(color);
@@ -232,15 +230,14 @@ void apply_taa_geometry_projection(Engine& engine, const Scene& scene, TaskHandl
     if (before_geometry || !selected_taa || selected_width == 0 || selected_height == 0 ||
         selected_taa->halton.size() < 2u)
         return;
-    const double x =
-        static_cast<double>(selected_taa->halton[index]) / (static_cast<double>(selected_width) / 2.0);
+    const double x = static_cast<double>(selected_taa->halton[index]) /
+                     (static_cast<double>(selected_width) / 2.0);
     const double y = static_cast<double>(selected_taa->halton[index + 1u]) /
                      (static_cast<double>(selected_height) / 2.0);
     geometry.taa_sample = GeometryTaaSample{true, engine.frame_encoder_id, selected, x, y};
     for (std::size_t i = 0; i < 16; i += 4) {
-        view_projection[i] =
-            static_cast<float>(static_cast<double>(view_projection[i]) +
-                               x * static_cast<double>(view_projection[i + 3u]));
+        view_projection[i] = static_cast<float>(static_cast<double>(view_projection[i]) +
+                                                x * static_cast<double>(view_projection[i + 3u]));
         view_projection[i + 1u] =
             static_cast<float>(static_cast<double>(view_projection[i + 1u]) +
                                y * static_cast<double>(view_projection[i + 3u]));

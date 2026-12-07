@@ -9252,6 +9252,36 @@ export const ENGINE_OPERATIONS = operations({
     },
     createRenderTargetTexture: renderTargetTextureOperation(false),
     createSurfaceRenderTargetTexture: renderTargetTextureOperation(true),
+    /** Stamps a created PBR material's composition row with soft transparent shadow dithering (`recordScenePbrSoftTransparentShadow`). */
+    setPbrSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:pbr"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_pbr_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** Stamps a Standard material for soft transparent shadow dithering on caster views. */
+    setStandardSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:standard-soft-transparent-shadow"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_standard_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
+    /** Stamps a NodeMaterial for soft transparent shadow dithering on caster views. */
+    setNodeSoftTransparentShadow: {
+        ordered: true,
+        features: ["material:node"],
+        parameters: [handle("material")],
+        required: 1,
+        spell: (engine, [material]) =>
+            `bbl::set_node_soft_transparent_shadow(${engine}, ${material})`,
+        synchronous: true,
+    },
     /** Stamps a created PBR material's composition row with the gamma-decoded albedo (`recordScenePbrGammaAlbedo`). */
     setPbrGammaAlbedo: {
         ordered: true,
@@ -13150,8 +13180,7 @@ export const PBR_ALPHA_CUTOFF_ORDER_REFUSAL =
 /**
  * Records `setPbrAlphaCutoff` on scene-code PBR material `index`: the
  * alpha-test extension's `detect` turns a positive cutoff into
- * PBR_HAS_ALPHA_TEST. The record keeps one authored alpha mode, blend or
- * mask, so a blended material that also tests its alpha refuses.
+ * PBR_HAS_ALPHA_TEST. Both blended and opaque materials may carry a cutoff.
  */
 export function recordPbrAlphaCutoff(
     manifest: Pick<SceneManifestRecorder, "recordScenePbrAlphaCutoff">,
@@ -13161,11 +13190,7 @@ export function recordPbrAlphaCutoff(
 ): void {
     if (!Number.isFinite(cutoff))
         fail("setPbrAlphaCutoff's cutoff must be a finite number.", "cutoff");
-    if (manifest.recordScenePbrAlphaCutoff(index, cutoff).alphaBlend)
-        fail(
-            "setPbrAlphaCutoff on an alphaBlend material is not supported: the material record holds one authored alpha mode.",
-            "call",
-        );
+    manifest.recordScenePbrAlphaCutoff(index, cutoff);
 }
 
 /**

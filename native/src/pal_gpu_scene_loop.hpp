@@ -115,8 +115,8 @@ inline void prepare_scene_draw_pipeline(
 #endif
 #if BBLITE_NODE_VARIANTS > 0
     case upstream::RenderMaterialKind::node: {
-        const bool caster =
-            !ctx.geometry && ctx.material && (ctx.material->esm_shadow || ctx.material->no_color);
+        const pal::NodeCasterKind caster =
+            ctx.geometry ? pal::NodeCasterKind::none : pal::node_caster_kind(ctx.material);
         std::size_t geometry_variant = pal::no_node_geometry_variant;
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
         if (ctx.geometry)

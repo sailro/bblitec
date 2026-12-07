@@ -1022,13 +1022,50 @@ export function reachRenderOperation(
                 },
             };
         // A stamp on a created PBR material's composition row (the pin's
-        // skybox and gamma albedo setters).
+        // skybox, gamma albedo and soft-transparent-shadow setters).
         case "setPbrSkybox":
-        case "setPbrGammaAlbedo": {
+        case "setPbrGammaAlbedo":
+        case "setPbrSoftTransparentShadow": {
             const index = scenePbrMaterialOf(state, name, call, args);
             if (name === "setPbrSkybox")
                 state.sceneManifest.recordScenePbrSkybox(index);
-            else state.sceneManifest.recordScenePbrGammaAlbedo(index);
+            else if (name === "setPbrGammaAlbedo")
+                state.sceneManifest.recordScenePbrGammaAlbedo(index);
+            else state.sceneManifest.recordScenePbrSoftTransparentShadow(index);
+            return undefined;
+        }
+        case "setStandardSoftTransparentShadow": {
+            if (
+                (atRunTime && !runsInPlace(state, call)) ||
+                state.registered ||
+                state.started
+            )
+                return refuse(
+                    call.node,
+                    "setStandardSoftTransparentShadow must run before scene registration.",
+                );
+            return undefined;
+        }
+        case "setNodeSoftTransparentShadow": {
+            if (
+                (atRunTime && !runsInPlace(state, call)) ||
+                state.registered ||
+                state.started
+            )
+                return refuse(
+                    call.node,
+                    "setNodeSoftTransparentShadow must run before scene registration.",
+                );
+            const index =
+                args[0]?.kind === "material"
+                    ? args[0].value.nodeMaterialIndex
+                    : undefined;
+            if (index === undefined)
+                return refuse(
+                    call.node,
+                    "setNodeSoftTransparentShadow takes a node material built by parseNodeMaterialFromSnippet.",
+                );
+            state.sceneManifest.recordNodeMaterialSoftTransparentShadow(index);
             return undefined;
         }
         case "createRenderTarget": {

@@ -1236,6 +1236,7 @@ interface ScenePbrSetters {
     setPbrMetallicReflectance: PinnedLayerSetter<Record<string, unknown>>;
     /** The only one that takes the material alone: it stamps a boolean. */
     setPbrGammaAlbedo: (material: Record<string, unknown>) => void;
+    setPbrSoftTransparentShadow: (material: Record<string, unknown>) => void;
     setPbrAlphaCutoff: PinnedLayerSetter<number>;
     setShadowOnly: PinnedLayerSetter<Record<string, unknown>>;
 }
@@ -1255,6 +1256,7 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             emissive,
             reflectance,
             gammaAlbedo,
+            softTransparentShadow,
             alphaCutoff,
             lightmap,
             shadowOnly,
@@ -1289,6 +1291,9 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             importPinnedModule<Pick<ScenePbrSetters, "setPbrGammaAlbedo">>(
                 "material/pbr/set-gamma-albedo.js",
             ),
+            importPinnedModule<
+                Pick<ScenePbrSetters, "setPbrSoftTransparentShadow">
+            >("material/pbr/set-soft-transparent-shadow.js"),
             importPinnedModule<Pick<ScenePbrSetters, "setPbrAlphaCutoff">>(
                 "material/pbr/set-alpha-cutoff.js",
             ),
@@ -1313,6 +1318,8 @@ function scenePbrSetters(): Promise<ScenePbrSetters> {
             setPbrEmissive: emissive.setPbrEmissive,
             setPbrMetallicReflectance: reflectance.setPbrMetallicReflectance,
             setPbrGammaAlbedo: gammaAlbedo.setPbrGammaAlbedo,
+            setPbrSoftTransparentShadow:
+                softTransparentShadow.setPbrSoftTransparentShadow,
             setPbrAlphaCutoff: alphaCutoff.setPbrAlphaCutoff,
             setPbrLightmap: lightmap.setPbrLightmap,
             setShadowOnly: shadowOnly.setShadowOnly,
@@ -1576,6 +1583,9 @@ export async function composeScenePbrVariants(
         // the base template asks the ext for the decode block.
         if (material.gammaAlbedo) {
             setters.setPbrGammaAlbedo(input);
+        }
+        if (material.softTransparentShadow) {
+            setters.setPbrSoftTransparentShadow(input);
         }
         if (material.alphaCutOff !== undefined)
             setters.setPbrAlphaCutoff(input, material.alphaCutOff);

@@ -1027,7 +1027,8 @@ class DawnSceneRun {
 #endif
             },
             [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant,
-                [[maybe_unused]] bool caster, [[maybe_unused]] std::size_t geometry_variant) {
+                [[maybe_unused]] pal::NodeCasterKind caster,
+                [[maybe_unused]] std::size_t geometry_variant) {
 #if BBLITE_NODE_VARIANTS > 0
                 prepare([&state, variant, kind = ctx.kind, samples, has_depth,
                          shadow_pass = ctx.shadow_pass, caster, esm = ctx.esm,
@@ -2044,9 +2045,9 @@ public:
                                     return {static_cast<std::uint32_t>(graph_extent.width),
                                             static_cast<std::uint32_t>(graph_extent.height)};
                                 }
-                                const auto& color_target = pal::resolve_gpu_target(
-                                    engine, state.render_targets, color_task.render.target,
-                                    color_user);
+                                const auto& color_target =
+                                    pal::resolve_gpu_target(engine, state.render_targets,
+                                                            color_task.render.target, color_user);
                                 return {color_target.width, color_target.height};
                             });
 #endif
@@ -2464,10 +2465,16 @@ public:
                     }
                     const MaterialRecord* node_material =
                         handle_find(engine.materials, draw.item.material);
-                    // Which of the graph's two compiled views: an ESM caster
-                    // view carries the bit its own factory set.
-                    const bool node_caster =
-                        node_material && (node_material->esm_shadow || node_material->no_color);
+                    // Which of the graph's compiled views: a caster view
+                    // carries the bit its own factory set.
+                    const pal::NodeCasterKind node_caster = pal::node_caster_kind(node_material);
+                    if (node_caster != pal::NodeCasterKind::none && node_material &&
+                        upstream::node_variants[draw.item.shader_variant].soft_transparent_shadow !=
+                            node_material->soft_transparent_shadow) {
+                        dawn_error(
+                            "Mixed soft-transparent-shadow state on a shared NodeMaterial graph is "
+                            "not supported.");
+                    }
                     DawnDrawState& node_state = node_entry->second;
                     const std::size_t node_slot =
                         pal::node_variant_slot(draw.item.shader_variant, node_caster);
@@ -2956,8 +2963,7 @@ public:
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
                             task.kind != FrameTaskKind::geometry &&
-                            task.kind != FrameTaskKind::ssao &&
-                            task.kind != FrameTaskKind::copy) {
+                            task.kind != FrameTaskKind::ssao && task.kind != FrameTaskKind::copy) {
                             throw std::runtime_error(
                                 "Temporal submission requires an admitted frame-task execution adapter.");
                         }
@@ -3738,8 +3744,9 @@ public:
                                             state, draw, task_pass,
                                             node_variant_pipeline(
                                                 state, draw.item.shader_variant, draw.pipeline,
-                                                samples, true, false, false, invalid_handle, &task,
-                                                geometry_variant, geometry_target),
+                                                samples, true, false, pal::NodeCasterKind::none,
+                                                invalid_handle, &task, geometry_variant,
+                                                geometry_target),
                                             bound_pipeline, pinned_geometry_frame_group(state),
                                             draw_state_it->second.group,
                                             // A node graph reads the baked

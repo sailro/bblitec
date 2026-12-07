@@ -149,6 +149,8 @@ export interface PinnedStandardMaterialInput {
      *  list, which is the one the pin's Standard bridge baked and the one the
      *  material record carries. The bits come from that bake. */
     readonly pluginIndex?: number;
+    /** `setStandardSoftTransparentShadow(material)` marked this material for dithered caster passes. */
+    readonly _softTransparentShadow?: boolean;
     [key: string]: unknown;
 }
 
@@ -175,6 +177,8 @@ export interface PinnedStandardVariant {
 export interface PinnedStandardComposeOptions {
     /** The pin's explicit Standard skeleton registration. */
     skeleton?: boolean;
+    /** `setStandardSoftTransparentShadow`: register the caster dithering extension. */
+    softTransparentShadow?: boolean;
     /** The pin's `MSH_*` bits for the mesh this material is drawn on. */
     meshFeatures?: number;
     /** Bits a material view ORs in — `NO_COLOR_OUTPUT` is the reached one. */
@@ -358,19 +362,30 @@ async function registerStandardExtensions(): Promise<void> {
 /** Optional mesh factories remain local to this scene's composition. */
 async function standardExtensions(
     skeleton = false,
+    softTransparentShadow = false,
 ): Promise<readonly StdExtDescriptor[]> {
     await registerStandardExtensions();
     const flags = await importPinnedModule<{
         _getStdExtsSorted: () => readonly StdExtDescriptor[];
     }>("material/standard/standard-flags.js");
-    const extensions = flags._getStdExtsSorted();
-    if (!skeleton) return extensions;
-    const module = await importPinnedModule<{
-        stdSkeletonExt: StdExtDescriptor;
-    }>("material/standard/fragments/std-skeleton-fragment.js");
-    return [...extensions, module.stdSkeletonExt].sort((a, b) =>
-        a._id.localeCompare(b._id),
-    );
+    const extensions = [...flags._getStdExtsSorted()];
+    if (skeleton) {
+        const module = await importPinnedModule<{
+            stdSkeletonExt: StdExtDescriptor;
+        }>("material/standard/fragments/std-skeleton-fragment.js");
+        extensions.push(module.stdSkeletonExt);
+    }
+    if (softTransparentShadow) {
+        const module = await importPinnedModule<{
+            stdSoftTransparentShadowExt: StdExtDescriptor;
+        }>(
+            "material/standard/fragments/std-soft-transparent-shadow-fragment.js",
+        );
+        extensions.push(module.stdSoftTransparentShadowExt);
+    }
+    return skeleton || softTransparentShadow
+        ? extensions.sort((a, b) => a._id.localeCompare(b._id))
+        : extensions;
 }
 
 /**
@@ -664,7 +679,10 @@ export async function composePinnedStandardVariant(
     if (meshFeatures & meshBits.MSH_HAS_MORPH_TARGETS) {
         fragments.push(morph.createMorphFragment());
     }
-    for (const ext of await standardExtensions(options.skeleton)) {
+    for (const ext of await standardExtensions(
+        options.skeleton,
+        options.softTransparentShadow,
+    )) {
         // 1.23 hands the material to `_meshFeatures` as well: the UV
         // transform reads `material._hasUvTx` from it. Passing what the pin
         // passes keeps a hook that reads it from seeing `undefined`.
@@ -673,9 +691,10 @@ export async function composePinnedStandardVariant(
                 meshFeatures,
                 standardHookMaterial(material, features | passFeatures),
             ) ?? 0;
-        if (features & ext._feature) {
+        const activeFeatures = features | passFeatures;
+        if (activeFeatures & ext._feature) {
             const fragment = ext._frag(
-                features,
+                activeFeatures,
                 meshFeatures,
                 pinnedOptInSlots(material),
             );
@@ -890,6 +909,8 @@ export interface PinnedStandardSelector {
     /** The geometry-output task an MRT variant draws in; absent for the
      *  colour and depth-only passes. */
     geometryTask?: number;
+    /** `setStandardSoftTransparentShadow`: caster-only dithered shadow arm. */
+    softTransparentShadow?: boolean;
     /** Index into the emitted variant table. */
     variant: number;
 }
@@ -1541,6 +1562,9 @@ export interface StandardSceneCompositionInput {
     /** `material:parallax-occlusion` reached: scene code sets or clears a
      *  material's parallax occlusion. */
     parallaxOcclusion?: boolean;
+    /** `material:standard-soft-transparent-shadow` reached: scene code calls
+     *  `setStandardSoftTransparentShadow`. */
+    softTransparentShadow?: boolean;
     /** `material:standard-uv-transform` reached: scene code marked a
      *  hand-built material with `enableMaterialUvTransform`. */
     uvTransform: boolean;
@@ -1948,7 +1972,7 @@ export async function composeSceneStandardVariants(
     ): Promise<void> => {
         const key = `${selectorFeatures}:${material.pluginIndex ?? 0}:${meshFeatures}:${
             geometryTask ?? "-"
-        }`;
+        }:${material._softTransparentShadow ? 1 : 0}`;
         if (seenKeys.has(key)) return;
         seenKeys.add(key);
         const composed = await composePinnedStandardVariant(material, {
@@ -1985,6 +2009,9 @@ export async function composeSceneStandardVariants(
                 : {}),
             meshFeatures,
             ...(geometryTask !== undefined ? { geometryTask } : {}),
+            ...(material._softTransparentShadow
+                ? { softTransparentShadow: true }
+                : {}),
             variant: index,
         });
     };
@@ -2104,16 +2131,25 @@ export async function composeSceneStandardVariants(
                             input.skeleton,
                             view.set,
                         )) | sceneMaterialFeatures;
-                    await add(
-                        material,
-                        meshFeatures & ~meshBits.MSH_RECEIVE_SHADOWS,
-                        (viewFeatures & ~view.clear) | view.set,
-                        {
-                            ...baseOptions,
-                            fog: false,
-                            passFeatures: view.set,
-                        },
-                    );
+                    for (const softTransparentShadow of input.softTransparentShadow
+                        ? [false, true]
+                        : [false]) {
+                        await add(
+                            softTransparentShadow
+                                ? { ...material, _softTransparentShadow: true }
+                                : material,
+                            meshFeatures & ~meshBits.MSH_RECEIVE_SHADOWS,
+                            (viewFeatures & ~view.clear) | view.set,
+                            {
+                                ...baseOptions,
+                                fog: false,
+                                passFeatures: view.set,
+                                ...(softTransparentShadow
+                                    ? { softTransparentShadow: true }
+                                    : {}),
+                            },
+                        );
+                    }
                 }
                 for (const task of input.geometryTasks) {
                     for (const [selectorFeatures, vertexAlpha] of [
@@ -2555,7 +2591,9 @@ inline bool standard_variant_skeleton(const StandardVariantEntry& variant) {
             `${
                 selector.geometryTask ??
                 "std::numeric_limits<std::size_t>::max()"
-            }, ${selector.variant}, ${selector.pluginIndex ?? 0}u},`,
+            }, ${selector.variant}, ${selector.pluginIndex ?? 0}u, ${
+                selector.softTransparentShadow ? "true" : "false"
+            }},`,
     );
     const meshRows = options.renderableMeshFeatures.map(
         (bits) => `    ${bits},`,
@@ -2760,6 +2798,7 @@ struct StandardVariantSelector {
     std::size_t geometry_task;
     std::size_t variant;
     std::uint32_t plugin_index;
+    bool soft_transparent_shadow;
 };
 
 ${cpp.table("StandardVariantSelector", "standard_variant_selectors", selectorRows.length, `${selectorRows.join("\n")}`)}
@@ -2784,14 +2823,16 @@ inline std::size_t standard_variant_for(
     std::uint32_t features,
     std::uint32_t mesh_features,
     std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
-    std::uint32_t plugin_index = 0) {
+    std::uint32_t plugin_index = 0,
+    bool soft_transparent_shadow = false) {
     for (const StandardVariantSelector& selector :
          standard_variant_selectors) {
         if (
             selector.features == features &&
             selector.mesh_features == mesh_features &&
             selector.geometry_task == geometry_task &&
-            selector.plugin_index == plugin_index) {
+            selector.plugin_index == plugin_index &&
+            selector.soft_transparent_shadow == soft_transparent_shadow) {
             return selector.variant;
         }
     }

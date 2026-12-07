@@ -3293,15 +3293,15 @@ WGPURenderPipeline standard_variant_pipeline(
  * environment pair a graph reaching `ReflectionBlock` declares.
  */
 std::vector<WGPUBindGroupLayoutEntry>
-node_draw_layout_entries(std::size_t slot, [[maybe_unused]] bool caster,
+node_draw_layout_entries(std::size_t slot, [[maybe_unused]] pal::NodeCasterKind caster_kind,
                          [[maybe_unused]] std::size_t geometry_variant);
 
 WGPUBindGroupLayout
-node_draw_layout_for(DawnState& state, std::size_t variant, bool caster,
+node_draw_layout_for(DawnState& state, std::size_t variant, pal::NodeCasterKind caster_kind,
                      std::size_t geometry_variant = pal::no_node_geometry_variant);
 
 WGPUPipelineLayout
-node_pipeline_layout_for(DawnState& state, std::size_t variant, bool caster,
+node_pipeline_layout_for(DawnState& state, std::size_t variant, pal::NodeCasterKind caster_kind,
                          std::size_t geometry_variant = pal::no_node_geometry_variant);
 
 /**
@@ -3323,7 +3323,8 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
                       // Which of the graph's two compiled views this draws, and -- when it is
                       // the caster -- which ESM generator's map it writes, whose recorded row
                       // is the colour format.
-                      bool caster = false, std::uint32_t esm_shadow_index = invalid_handle,
+                      pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
+                      std::uint32_t esm_shadow_index = invalid_handle,
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in.
@@ -3352,16 +3353,18 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
                                                  std::size_t geometry_variant);
 #endif
 
-WGPUBindGroup build_node_draw_group(
-    DawnState& state, [[maybe_unused]] const Scene& scene, [[maybe_unused]] const Engine& engine,
-    DawnMesh& mesh, const DawnDrawState& draw_state, std::size_t variant,
-    // Which of the graph's two compiled views, and the material that says
-    // so -- an ESM caster view carries both the bit and its generator.
-    bool caster = false, [[maybe_unused]] const MaterialRecord* material = nullptr,
-    // The composed geometry view this draw is, when it is one; the task's
-    // gpUniforms comes with it because only the encode knows which task.
-    std::size_t geometry_variant = pal::no_node_geometry_variant,
-    [[maybe_unused]] WGPUBuffer geometry_params = nullptr);
+WGPUBindGroup
+build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
+                      [[maybe_unused]] const Engine& engine, DawnMesh& mesh,
+                      const DawnDrawState& draw_state, std::size_t variant,
+                      // Which of the graph's two compiled views, and the material that says
+                      // so -- an ESM caster view carries both the bit and its generator.
+                      pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
+                      [[maybe_unused]] const MaterialRecord* material = nullptr,
+                      // The composed geometry view this draw is, when it is one; the task's
+                      // gpUniforms comes with it because only the encode knows which task.
+                      std::size_t geometry_variant = pal::no_node_geometry_variant,
+                      [[maybe_unused]] WGPUBuffer geometry_params = nullptr);
 
 // The draw wrapper observes the same arguments passed to the shared encoder.
 // It never reselects the variant, attributes, buffers, or per-view group.

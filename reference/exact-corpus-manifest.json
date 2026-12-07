@@ -2159,6 +2159,14 @@
             "capturedAt": "2026-12-07T19:44:17.240Z"
         },
         {
+            "id": "scene366",
+            "sourceSha256": "1835b55417b1b407648d9ddcf34d955a448137b7b402f0f9ca20cafaf7bb2f83",
+            "reference": "reference/scene366/babylon-lite-golden.png",
+            "referenceSha256": "2da2b6efff689f1746217f471098c12402bdcdc5bf780342022e31bc865a87a3",
+            "moduleSha256": "f859756345b5cfcdf121579a269aaddd60bb855a5106ca9f22aca92e29a18e6d",
+            "capturedAt": "2026-12-07T21:00:13.435Z"
+        },
+        {
             "id": "scene367",
             "sourceSha256": "e3fa64301d4991e8a8ec0f7e4fe4d3aec586697777df8bc2ed4a2e1b80ad407d",
             "reference": "reference/scene367/babylon-lite-golden.png",
@@ -2167,6 +2175,14 @@
             "referenceHostPage": "corpus/babylon-lite/lab/lite/scene367.html",
             "referenceHostPageSha256": "cf38f314df315e9785b0f52963e332e0c1e1e6e01384f766a6d473c5588ab4c7",
             "capturedAt": "2026-12-07T20:16:54.815Z"
+        },
+        {
+            "id": "scene368",
+            "sourceSha256": "212458933b5b2070bdcb81dba55dfdd832d1e004306c867834fa75592eb67eda",
+            "reference": "reference/scene368/babylon-lite-golden.png",
+            "referenceSha256": "b668e437090af7e1976d433b2da5ed766926a4b26ec96348b36f7a9459a5bd69",
+            "moduleSha256": "9851ea61be8ab1f3c6a4d6bbef9d5d1349f8ea09cc0fe0082eae82282beaa031",
+            "capturedAt": "2026-12-07T21:01:08.198Z"
         },
         {
             "id": "scene372",

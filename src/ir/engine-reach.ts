@@ -361,11 +361,32 @@ function reachOnce(
                 !propertyReadLocals(state).has(local)
             )
                 continue;
-            const passed = passedKnown(state, local, (argument) =>
-                engineHandleKind(
+            const passedHandleKind = (
+                argument: IrExpression,
+            ): ReturnType<typeof engineHandleKind> => {
+                const direct = engineHandleKind(
                     state.checker.getNonNullableType(argument.type),
-                ),
-            );
+                );
+                if (direct) return direct;
+                const read = unview(argument);
+                if (read.kind !== "element") return undefined;
+                const elements = passedKnown(state, read.object, (list) => {
+                    const element = state.checker.getIndexTypeOfType(
+                        state.checker.getNonNullableType(list.type),
+                        ts.IndexKind.Number,
+                    );
+                    return element
+                        ? engineHandleKind(
+                              state.checker.getNonNullableType(element),
+                          )
+                        : undefined;
+                });
+                const [elementKind, ...otherElements] = new Set(elements);
+                return elementKind !== undefined && otherElements.length === 0
+                    ? elementKind
+                    : undefined;
+            };
+            const passed = passedKnown(state, local, passedHandleKind);
             if (passed.every((each) => each === undefined)) continue;
             const [kind, ...others] = new Set(passed);
             if (kind !== undefined && others.length === 0 && !local.reassigned)

@@ -1828,7 +1828,7 @@ WGPURenderPipeline standard_variant_pipeline(
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0
 std::vector<WGPUBindGroupLayoutEntry>
-node_draw_layout_entries(std::size_t slot, [[maybe_unused]] bool caster,
+node_draw_layout_entries(std::size_t slot, [[maybe_unused]] pal::NodeCasterKind caster_kind,
                          [[maybe_unused]] std::size_t geometry_variant) {
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
@@ -1907,13 +1907,13 @@ node_draw_layout_entries(std::size_t slot, [[maybe_unused]] bool caster,
         sampler(view.env.brdf_sampler);
     }
 #if BBLITE_NODE_SHADOWS
-    if (caster) {
+    if (caster_kind != pal::NodeCasterKind::none) {
 #if BBLITE_SHADOWS_ESM
-        if (view.caster.esm) {
+        if (caster_kind == pal::NodeCasterKind::esm) {
             // The ESM caster adds one row; the PCF no-colour compile adds
             // none and keeps only the graph's shared bindings above.
             WGPUBindGroupLayoutEntry params =
-                uniform_layout_entry(view.caster.params_binding, WGPUShaderStage_Fragment);
+                uniform_layout_entry(view.esm_caster.params_binding, WGPUShaderStage_Fragment);
             params.buffer.minBindingSize = upstream::shadow_params_block_bytes;
             entries.push_back(params);
         }
@@ -1931,20 +1931,22 @@ node_draw_layout_entries(std::size_t slot, [[maybe_unused]] bool caster,
     return entries;
 }
 
-WGPUBindGroupLayout node_draw_layout_for(DawnState& state, std::size_t variant, bool caster,
+WGPUBindGroupLayout node_draw_layout_for(DawnState& state, std::size_t variant,
+                                         pal::NodeCasterKind caster_kind,
                                          std::size_t geometry_variant) {
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     return state.layouts.group(
         state.device, {DawnLayoutFamily::node, slot},
-        [&] { return node_draw_layout_entries(slot, caster, geometry_variant); }, "node-mesh");
+        [&] { return node_draw_layout_entries(slot, caster_kind, geometry_variant); }, "node-mesh");
 }
 
-WGPUPipelineLayout node_pipeline_layout_for(DawnState& state, std::size_t variant, bool caster,
+WGPUPipelineLayout node_pipeline_layout_for(DawnState& state, std::size_t variant,
+                                            pal::NodeCasterKind caster_kind,
                                             std::size_t geometry_variant) {
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     return state.layouts.pipeline(state.device, {DawnLayoutFamily::node, slot}, [&] {
         return std::vector{pinned_frame_layout_for(state),
-                           node_draw_layout_for(state, variant, caster, geometry_variant)};
+                           node_draw_layout_for(state, variant, caster_kind, geometry_variant)};
     });
 }
 
@@ -1955,17 +1957,18 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
                       // material casts through its own ESM view exactly as the Standard
                       // family does.
                       bool shadow_pass,
-                      // Which of the graph's two compiled views this draws, and -- when it is
-                      // the caster -- which ESM generator's map it writes, whose recorded row
+                      // Which of the graph's compiled views this draws, and -- when it is
+                      // an ESM caster -- which generator's map it writes, whose recorded row
                       // is the colour format.
-                      bool caster, std::uint32_t esm_shadow_index,
+                      pal::NodeCasterKind caster_kind, std::uint32_t esm_shadow_index,
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in.
                       [[maybe_unused]] const FrameTaskRecord* geometry_task,
                       std::size_t geometry_variant, std::optional<DawnTaskTarget> target) {
+    const bool caster = caster_kind != pal::NodeCasterKind::none;
     const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     const auto variant_key = pal::variant_pipeline_key(
         pal::esm_keyed_variant(slot, pal::node_variant_slots(), esm_shadow_index), kind,
         {shadow_pass, has_depth});
@@ -2011,7 +2014,7 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
     std::array<WGPUVertexBufferLayout, vertex_streams.size()> vertex_layouts{};
     const std::uint32_t vertex_buffer_count = fill_variant_vertex_layouts(inputs, vertex_layouts);
     WGPURenderPipelineDescriptor descriptor = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    descriptor.layout = node_pipeline_layout_for(state, variant, caster, geometry_variant);
+    descriptor.layout = node_pipeline_layout_for(state, variant, caster_kind, geometry_variant);
     descriptor.vertex.module = state.node_vertex_modules[slot];
     descriptor.vertex.entryPoint = string_view("vs_main");
     descriptor.vertex.bufferCount = vertex_buffer_count;
@@ -2054,7 +2057,7 @@ node_variant_pipeline(DawnState& state, std::size_t variant, upstream::RenderPip
     WGPUFragmentState fragment = WGPU_FRAGMENT_STATE_INIT;
     fragment.module = state.node_fragment_modules[slot];
     fragment.entryPoint = string_view("fs_main");
-    const bool pcf_caster = caster && !view.caster.esm;
+    const bool pcf_caster = caster_kind == pal::NodeCasterKind::pcf;
     fragment.targetCount = pcf_caster ? 0 : 1;
     fragment.targets = pcf_caster ? nullptr : &color_target;
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -2177,18 +2180,17 @@ DawnDrawState& ensure_node_geometry_draw_buffers(DawnState& state, DawnMesh& mes
 #endif
 
 #if (BBLITE_HAS_DAWN && BBLITE_HAS_PBR_RENDERER) && BBLITE_NODE_VARIANTS > 0
-WGPUBindGroup
-build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
-                      [[maybe_unused]] const Engine& engine, DawnMesh& mesh,
-                      const DawnDrawState& draw_state, std::size_t variant,
-                      // Which of the graph's two compiled views, and the material that says
-                      // so -- an ESM caster view carries both the bit and its generator.
-                      bool caster, [[maybe_unused]] const MaterialRecord* material,
-                      // The composed geometry view this draw is, when it is one; the task's
-                      // gpUniforms comes with it because only the encode knows which task.
-                      std::size_t geometry_variant, [[maybe_unused]] WGPUBuffer geometry_params) {
+WGPUBindGroup build_node_draw_group(
+    DawnState& state, [[maybe_unused]] const Scene& scene, [[maybe_unused]] const Engine& engine,
+    DawnMesh& mesh, const DawnDrawState& draw_state, std::size_t variant,
+    // Which of the graph's two compiled views, and the material that says
+    // so -- an ESM caster view carries both the bit and its generator.
+    pal::NodeCasterKind caster_kind, [[maybe_unused]] const MaterialRecord* material,
+    // The composed geometry view this draw is, when it is one; the task's
+    // gpUniforms comes with it because only the encode knows which task.
+    std::size_t geometry_variant, [[maybe_unused]] WGPUBuffer geometry_params) {
     [[maybe_unused]] const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
     const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
@@ -2291,12 +2293,12 @@ build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
     }
 #endif
 #if BBLITE_NODE_SHADOWS
-    if (caster) {
+    if (caster_kind != pal::NodeCasterKind::none) {
 #if BBLITE_SHADOWS_ESM
-        if (view.caster.esm) {
+        if (caster_kind == pal::NodeCasterKind::esm) {
             // PCF's NODE_NO_COLOR_OUTPUT module adds no caster-only row.
             WGPUBindGroupEntry params = WGPU_BIND_GROUP_ENTRY_INIT;
-            params.binding = view.caster.params_binding;
+            params.binding = view.esm_caster.params_binding;
             params.buffer = esm_caster_params_buffer(state, material);
             if (!params.buffer) {
                 dawn_error("a node caster draw reached the encode before its "
@@ -2319,7 +2321,7 @@ build_node_draw_group(DawnState& state, [[maybe_unused]] const Scene& scene,
     }
 #endif
     WGPUBindGroupDescriptor descriptor = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    descriptor.layout = node_draw_layout_for(state, variant, caster, geometry_variant);
+    descriptor.layout = node_draw_layout_for(state, variant, caster_kind, geometry_variant);
     descriptor.entryCount = entries.size();
     descriptor.entries = entries.data();
     DawnBindGroup group{wgpuDeviceCreateBindGroup(state.device, &descriptor)};
@@ -2437,8 +2439,9 @@ void write_node_geometry_task(DawnState& state, NodeMeshBlockCache& mesh_blocks,
                 state, node_mesh_block_for(mesh_blocks, scene, engine, draw.item.mesh), draw_state);
             if (!draw_state.group) {
                 draw_state.group = build_node_draw_group(
-                    state, scene, engine, mesh, draw_state, draw.item.shader_variant, false,
-                    nullptr, geometry_variant, geometry.pinned_geometry_params);
+                    state, scene, engine, mesh, draw_state, draw.item.shader_variant,
+                    pal::NodeCasterKind::none, nullptr, geometry_variant,
+                    geometry.pinned_geometry_params);
             }
         }
     }

@@ -1823,7 +1823,8 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
                       // Which of the graph's two compiled views this draws, and -- when it is
                       // the caster -- which ESM generator's map it writes, whose recorded row
                       // is the colour format.
-                      bool caster = false, std::uint32_t esm_shadow_index = invalid_handle,
+                      pal::NodeCasterKind caster_kind = pal::NodeCasterKind::none,
+                      std::uint32_t esm_shadow_index = invalid_handle,
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in --

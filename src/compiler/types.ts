@@ -879,6 +879,11 @@ export interface ScenePbrMaterialManifest {
      */
     readonly gammaAlbedo?: boolean;
     /**
+     * Stamped by the pin's `setPbrSoftTransparentShadow`: `mat._softTransparentShadow = true`,
+     * which dithers shadow-map caster passes by `alpha * material.materialAlpha`.
+     */
+    readonly softTransparentShadow?: boolean;
+    /**
      * Stamped by the pin's `setPbrAlphaCutoff`: `mat._alphaCutOff`, whose
      * positive value the alpha-test extension's `detect` turns into
      * `PBR_HAS_ALPHA_TEST`.
@@ -1089,6 +1094,8 @@ export type CompiledNodeMaterial = {
     blockEmitters?: readonly NodeMaterialBlockEmitter[];
     /** Execute the pin's geometry-aware loader, including its registry delegation. */
     pinnedBlockLoader?: "geometry";
+    /** Stamped by the pin's `setNodeSoftTransparentShadow` on this graph's caster views. */
+    softTransparentShadow?: boolean;
 } & (
     | { kind: "literal"; graph: Record<string, unknown> }
     | {
@@ -2515,6 +2522,7 @@ export type Feature =
     | "material:standard-emissive-file-texture"
     | "material:standard-lightmap"
     | "material:standard-bump"
+    | "material:standard-soft-transparent-shadow"
     | "material:parallax-occlusion"
     | "material:runtime-rebuild"
     | "material:ubo-dirty"

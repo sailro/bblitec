@@ -4047,7 +4047,9 @@ struct MaterialRecord {
     // cutoff. The live alpha is not folded in: the renderer buckets PBR and
     // Standard draws from the pin's own `isTransparent` over it.
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::opaque;
+    bool has_alpha_cutoff = false;
     float alpha_cutoff = 0.5f;
+    bool soft_transparent_shadow = false;
     TextureData base_color_texture;
     /** PBR source slot presence; a factor-baked texture also fills the slot. */
     bool has_public_base_color_texture = false;
@@ -7622,18 +7624,29 @@ inline void set_material_base_color_factor(Engine& engine, MaterialHandle materi
 
 /**
  * A PBR material's `alphaBlend`: blending is the authored alpha mode the renderer buckets and
- * composes by. A material that alpha-tests (a glTF MASK cutoff) does not also blend natively.
+ * composes by. A material that alpha-tests (`has_alpha_cutoff`) may also blend (`alphaBlend`);
+ * disabling blending restores `mask` when a cutoff was stamped, else `opaque`.
  */
 inline void set_pbr_alpha_blend(Engine& engine, MaterialHandle material, bool blend) {
     auto& record = handle_at(engine.materials, material);
     if (blend) {
-        if (record.alpha_mode == MaterialAlphaMode::mask)
-            throw std::runtime_error(
-                "A PBR material that alpha-tests does not also blend natively.");
         record.alpha_mode = MaterialAlphaMode::blend;
     } else if (record.alpha_mode == MaterialAlphaMode::blend) {
-        record.alpha_mode = MaterialAlphaMode::opaque;
+        record.alpha_mode =
+            record.has_alpha_cutoff ? MaterialAlphaMode::mask : MaterialAlphaMode::opaque;
     }
+}
+
+inline void set_pbr_soft_transparent_shadow(Engine& engine, MaterialHandle material) {
+    handle_at(engine.materials, material).soft_transparent_shadow = true;
+}
+
+inline void set_standard_soft_transparent_shadow(Engine& engine, MaterialHandle material) {
+    handle_at(engine.materials, material).soft_transparent_shadow = true;
+}
+
+inline void set_node_soft_transparent_shadow(Engine& engine, MaterialHandle material) {
+    handle_at(engine.materials, material).soft_transparent_shadow = true;
 }
 
 template <typename Array>

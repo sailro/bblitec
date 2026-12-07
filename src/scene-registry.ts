@@ -4422,6 +4422,18 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene366",
+        name: "Scene 366 - PBR Soft Transparent Shadows",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene366.ts",
+        title: "Babylon Lite Native - PBR Soft Transparent Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [23, 28, 41],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene367",
         name: "Scene 367 - SSAO + TAA",
         ...labScene("scene367"),
@@ -4439,6 +4451,18 @@ const authoredInputs: readonly SceneInput[] = [
             maxForegroundMad: 0.35,
             canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
             backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene368",
+        name: "Scene 368 - Standard and Node Soft Transparent Shadows",
+        source: "corpus/babylon-lite/lab/lite/src/lite/scene368.ts",
+        title: "Babylon Lite Native - Standard and Node Soft Transparent Shadows",
+        parity: {
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            backgroundColor: [23, 28, 41],
             backgroundThreshold: 30,
         },
     },

@@ -782,6 +782,20 @@ export class SceneManifestRecorder {
         this.sceneMaterials.recordScenePbrGammaAlbedo(index);
     }
 
+    public recordScenePbrSoftTransparentShadow(index: number): void {
+        this.sceneMaterials.recordScenePbrSoftTransparentShadow(index);
+    }
+
+    public recordNodeMaterialSoftTransparentShadow(index: number): void {
+        const material = this.reachedNodeMaterials[index];
+        if (!material) {
+            throw new Error(
+                `setNodeSoftTransparentShadow targets unknown node material ${index}.`,
+            );
+        }
+        material.softTransparentShadow = true;
+    }
+
     public recordScenePbrAlphaCutoff(
         index: number,
         cutoff: number,

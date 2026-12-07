@@ -2140,14 +2140,19 @@ export function reachMemberFeature(
         engineHandleKind(value.callee.receiver.type) === "splat-mesh"
     )
         reachFeature(state, SPLAT_DATA_UPDATE.feature, value.node);
-    // A scene node's lane set whole (\`nodeTransformSetCpp\`).
+    // A scene node's lane set whole (`nodeTransformSetCpp`).
     else if (
         value.kind === "call" &&
         value.callee.kind === "method" &&
         value.callee.name === ENGINE_METHOD_DISPATCH.set &&
-        value.callee.receiver.kind === "property" &&
-        sceneNodeTransformDescriptor(value.callee.receiver.name) &&
-        engineHandleKind(value.callee.receiver.object.type) === "scene-node"
+        (() => {
+            const receiver = unview(value.callee.receiver);
+            return (
+                receiver.kind === "property" &&
+                sceneNodeTransformDescriptor(receiver.name) !== undefined &&
+                engineHandleKind(receiver.object.type) === "scene-node"
+            );
+        })()
     )
         reachFeature(state, "scene:node-transforms", value.node);
     // `"thinInstances" in node` on a scene node (`EngineEmission.inTest`).

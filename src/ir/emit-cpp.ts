@@ -2893,12 +2893,12 @@ class ProgramEmitter {
         if (
             value.kind !== "call" ||
             value.callee.kind !== "method" ||
-            value.callee.name !== "set" ||
-            value.callee.receiver.kind !== "property" ||
-            !this.engineTypeOf(value.callee.receiver.object)
+            value.callee.name !== "set"
         )
             return undefined;
-        const vector = value.callee.receiver;
+        const vector = unview(value.callee.receiver);
+        if (vector.kind !== "property" || !this.engineTypeOf(vector.object))
+            return undefined;
         // A receiver that runs code bound once before the writes (a mesh's
         // lane writes it, then marks it dirty); the operands follow it, in
         // order, in the vector's braced initializer.

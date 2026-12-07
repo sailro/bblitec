@@ -222,13 +222,11 @@ inline void enable_ssao_taa(Engine& engine, TaskHandle ao, TaskHandle geometry, 
     const int t = find_index(record.pbr_scene->tasks, taa);
     if (g < 0 || g >= a || a >= c || c >= t)
         throw std::runtime_error("#1450");
-    if (record.depth.source != RenderTextureSource::geometry_depth ||
-        record.depth.task != geometry)
+    if (record.depth.source != RenderTextureSource::geometry_depth || record.depth.task != geometry)
         throw std::runtime_error("#1451");
-    if (record.velocity &&
-        (record.velocity->source != RenderTextureSource::geometry ||
-         record.velocity->task != geometry ||
-         record.velocity->geometry_type != GeometryTextureType::linear_velocity))
+    if (record.velocity && (record.velocity->source != RenderTextureSource::geometry ||
+                            record.velocity->task != geometry ||
+                            record.velocity->geometry_type != GeometryTextureType::linear_velocity))
         throw std::runtime_error("#1451");
     record.taa_geometry = geometry;
     record.taa_task = taa;

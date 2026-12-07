@@ -4378,11 +4378,13 @@ ${wgsl}`,
                         },
                     ],
                 });
-                // A caster is a second module of the same graph, loaded
-                // the same way, so it deploys the same way: once, under
-                // its own fragment stem.
-                const caster = variant.composed.caster;
-                if (caster) {
+                // Each composed caster (PCF and/or ESM) is an additional
+                // module of the same graph, deployed under its own stem.
+                for (const caster of [
+                    variant.composed.pcfCaster,
+                    variant.composed.esmCaster,
+                ]) {
+                    if (!caster) continue;
                     const stems = nodeCasterStageStems(
                         variant.index,
                         caster.kind,

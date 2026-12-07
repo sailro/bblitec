@@ -884,8 +884,8 @@ const UiRenderFrame& record_ui_rml_frame(UiRmlRuntime& runtime, std::uint32_t wi
     runtime.render_interface.occlude_until_painted(runtime.engine_canvas_occluders(width, height));
 #if BBLITE_WORKERS
     std::unordered_set<std::uint32_t> nearest_canvases;
-    for (std::size_t index = 0; index < runtime.projected_elements.size() &&
-                                index < runtime.engine.ui_elements.size();
+    for (std::size_t index = 0;
+         index < runtime.projected_elements.size() && index < runtime.engine.ui_elements.size();
          ++index) {
         if (!runtime.engine.ui_elements[index].external_gpu_canvas)
             continue;

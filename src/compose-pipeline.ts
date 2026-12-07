@@ -1212,6 +1212,9 @@ export async function composeScenePipeline({
             parallaxOcclusion: result.manifest.features.includes(
                 "material:parallax-occlusion",
             ),
+            softTransparentShadow: result.manifest.features.includes(
+                "material:standard-soft-transparent-shadow",
+            ),
             uvTransform: result.manifest.features.includes(
                 "material:standard-uv-transform",
             ),
@@ -1386,6 +1389,7 @@ export async function composeScenePipeline({
             blockEmitters: material.blockEmitters,
             pinnedBlockLoader: material.pinnedBlockLoader,
             castsPcfShadow,
+            softTransparentShadow: material.softTransparentShadow === true,
             // A geometry-output task draws every mesh the scene admits,
             // so a graph in a scene carrying one is drawn by it and
             // composes a view per task -- the same reason the PBR family

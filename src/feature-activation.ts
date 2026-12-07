@@ -1291,6 +1291,11 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/material/standard/set-std-bump.ts + fragments/normal-map-fragment.ts",
         consumers: CMAKE,
     },
+    "material:standard-soft-transparent-shadow": {
+        provenance:
+            "src/material/standard/set-std-soft-transparent-shadow.ts + fragments/std-soft-transparent-shadow-fragment.ts",
+        consumers: ["variant table"],
+    },
     "material:ubo-dirty": {
         provenance: "src/material/material-dirty.ts markMaterialUboDirty",
         consumers: CMAKE,

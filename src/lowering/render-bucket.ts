@@ -118,7 +118,7 @@ export function pbrAlphaBlendFeatures(context: LoweringContext): string {
             "mat._alphaCutOff",
             {
                 cpp:
-                    "(material.alpha_mode == MaterialAlphaMode::mask ? " +
+                    "((material.has_alpha_cutoff || material.alpha_mode == MaterialAlphaMode::mask) ? " +
                     "static_cast<double>(material.alpha_cutoff) : " +
                     `${context.doubleLiteral(absentCutoff)})`,
                 type: "scalar",

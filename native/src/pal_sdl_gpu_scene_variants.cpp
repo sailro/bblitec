@@ -852,7 +852,8 @@ void append_prepared_sdl_draw(std::vector<PreparedSdlDraw>& deferred,
                               const char* fragment_storage_label, const char* vertex_storage_label,
                               const GpuMesh& mesh, bool instanced_draw,
                               SDL_GPUBuffer* instance_colors, VertexUniforms&& vertex_uniforms,
-                              FragmentUniforms&& fragment_uniforms, VertexTextures&& vertex_textures,
+                              FragmentUniforms&& fragment_uniforms,
+                              VertexTextures&& vertex_textures,
                               FragmentTextures&& fragment_textures,
                               FragmentStorage&& fragment_storage, VertexStorage&& vertex_storage) {
     PreparedSdlDraw prepared;
@@ -861,8 +862,7 @@ void append_prepared_sdl_draw(std::vector<PreparedSdlDraw>& deferred,
         prepare_sdl_gpu_uniforms(vertex_slots.uniforms, vertex_uniforms, deferred_scene);
     prepared.fragment_uniforms =
         prepare_sdl_gpu_uniforms(fragment_slots.uniforms, fragment_uniforms, deferred_scene);
-    prepared.vertex_textures =
-        resolve_stage_textures(vertex_slots, family_label, vertex_textures);
+    prepared.vertex_textures = resolve_stage_textures(vertex_slots, family_label, vertex_textures);
     prepared.fragment_textures =
         resolve_stage_textures(fragment_slots, family_label, fragment_textures);
     resolve_stage_storage(fragment_slots, fragment_storage_label, prepared.fragment_storage,
@@ -1053,8 +1053,8 @@ void draw_pinned_variant(
     const PinnedStageSlots& pinned_vertex = state.pinned_vertex_slots[pinned_variant];
     const PinnedStageSlots& pinned_fragment = state.pinned_fragment_slots[pinned_variant];
     const auto fragment_textures = [&](const std::string& name, std::size_t slot) {
-        const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, true, slot, material, pass_matrices);
+        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant, true,
+                                                            slot, material, pass_matrices);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1127,8 +1127,8 @@ void draw_pinned_variant(
         if (const auto velocity = velocity_texture_for(state, geometry_state, item.mesh, name))
             return *velocity;
 #endif
-        const PinnedResource resource = pinned_resource_for(
-            state, mesh, name, pinned_variant, false, slot, material, pass_matrices);
+        const PinnedResource resource = pinned_resource_for(state, mesh, name, pinned_variant,
+                                                            false, slot, material, pass_matrices);
         return SDL_GPUTextureSamplerBinding{
             resource.texture,
             resource.sampler,
@@ -1221,7 +1221,7 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
                       // Which of the graph's two compiled views this draws, and -- when it is
                       // the caster -- which ESM generator's map it writes, whose recorded row
                       // is the colour format.
-                      bool caster, std::uint32_t esm_shadow_index,
+                      pal::NodeCasterKind caster_kind, std::uint32_t esm_shadow_index,
                       // The geometry-output task an MRT view draws in, with the composed view
                       // it resolved. A geometry module is composed for exactly ONE task, so
                       // the slot-keyed cache stays valid with that task's targets baked in --
@@ -1229,8 +1229,9 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
                       [[maybe_unused]] const FrameTaskRecord* geometry_task,
                       std::size_t geometry_variant, std::optional<ShaderTaskTarget> target) {
     const std::optional<SDL_GPUSampleCount> task_samples;
+    const bool caster = caster_kind != pal::NodeCasterKind::none;
     const bool geometry_view = geometry_variant != pal::no_node_geometry_variant;
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     const std::size_t variant_key = pal::variant_pipeline_key(
         pal::esm_keyed_variant(slot, pal::node_variant_slots(), esm_shadow_index), kind,
         {shadow_pass});
@@ -1246,7 +1247,6 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
         return existing->second.get();
     }
     ensure_node_slots(state, slot);
-    const upstream::NodeVariantEntry& entry = upstream::node_variants[variant];
     // The compiled view this slot draws: the graph's own row for a colour
     // or caster slot, the geometry emit's row for a geometry one.
     const upstream::NodeVariantEntry& view = pal::node_slot_view(slot);
@@ -1310,7 +1310,7 @@ node_variant_pipeline(GpuState& state, std::size_t variant, upstream::RenderPipe
     apply_pass_depth_state(info, state, shadow_pass, task_samples, target);
     info.depth_stencil_state.enable_depth_write = !transparent;
     info.depth_stencil_state.enable_depth_write &= info.target_info.has_depth_stencil_target;
-    const bool pcf_caster = caster && !entry.caster.esm;
+    const bool pcf_caster = caster_kind == pal::NodeCasterKind::pcf;
     info.target_info.color_target_descriptions = pcf_caster ? nullptr : &color_target;
     info.target_info.num_color_targets = pcf_caster ? 0 : 1;
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
@@ -1392,11 +1392,13 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
                        [[maybe_unused]] const PinnedGeometryParams* geometry_params,
                        [[maybe_unused]] SDL_GPUBuffer* geometry_params_buffer,
                        std::optional<ShaderTaskTarget> target) {
-#if BBLITE_NODE_SHADOWS
-    const bool caster = material && (material->esm_shadow || material->no_color);
-#else
-    const bool caster = false;
-#endif
+    const pal::NodeCasterKind caster_kind = pal::node_caster_kind(material);
+    if (caster_kind != pal::NodeCasterKind::none && material &&
+        upstream::node_variants[variant].soft_transparent_shadow !=
+            material->soft_transparent_shadow) {
+        gpu_error("Mixed soft-transparent-shadow state on a shared NodeMaterial graph is not "
+                  "supported.");
+    }
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
     // The composed view for this (graph, task), or the shared refusal.
     const std::size_t geometry_variant =
@@ -1410,10 +1412,10 @@ void draw_node_variant(GpuState& state, SDL_GPUCommandBuffer* command, SDL_GPURe
     }
     const std::size_t geometry_variant = pal::no_node_geometry_variant;
 #endif
-    const std::size_t slot = pal::node_draw_slot(variant, caster, geometry_variant);
+    const std::size_t slot = pal::node_draw_slot(variant, caster_kind, geometry_variant);
     SDL_GPUGraphicsPipeline* variant_pipeline =
-        node_variant_pipeline(state, variant, draw.pipeline, shadow_pass, caster, esm_shadow_index,
-                              geometry_task, geometry_variant, target);
+        node_variant_pipeline(state, variant, draw.pipeline, shadow_pass, caster_kind,
+                              esm_shadow_index, geometry_task, geometry_variant, target);
     if (variant_pipeline != bound_pipeline) {
         SDL_BindGPUGraphicsPipeline(pass, variant_pipeline);
         bound_pipeline = variant_pipeline;

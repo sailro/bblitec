@@ -378,6 +378,13 @@ export class SceneMaterialRecorder {
             true;
     }
 
+    public recordScenePbrSoftTransparentShadow(index: number): void {
+        this.sceneMaterialForSetter(
+            "setPbrSoftTransparentShadow",
+            index,
+        ).softTransparentShadow = true;
+    }
+
     public recordScenePbrAlphaCutoff(
         index: number,
         cutoff: number,

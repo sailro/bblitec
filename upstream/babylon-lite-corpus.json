@@ -1773,10 +1773,22 @@
       "sha256": "ca40f459f56ce51b799f2ed58616fa4c8cc07b7c84d5bb45cff11d7b9ffce5e0"
     },
     {
+      "id": "scene366",
+      "upstreamPath": "lab/lite/src/lite/scene366.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene366.ts",
+      "sha256": "1835b55417b1b407648d9ddcf34d955a448137b7b402f0f9ca20cafaf7bb2f83"
+    },
+    {
       "id": "scene367",
       "upstreamPath": "lab/lite/src/lite/scene367.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene367.ts",
       "sha256": "e3fa64301d4991e8a8ec0f7e4fe4d3aec586697777df8bc2ed4a2e1b80ad407d"
+    },
+    {
+      "id": "scene368",
+      "upstreamPath": "lab/lite/src/lite/scene368.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/lite/scene368.ts",
+      "sha256": "212458933b5b2070bdcb81dba55dfdd832d1e004306c867834fa75592eb67eda"
     },
     {
       "id": "scene372",
@@ -2147,6 +2159,11 @@
       "sha256": "c7422151b848b9df729bc797f7177a332f6790aa642c00a4337e3c447b73c183"
     },
     {
+      "upstreamPath": "lab/lite/src/shared/scene366-transparent-shadows.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene366-transparent-shadows.ts",
+      "sha256": "0cec8aa4b43db3fbd88e6abf8a3fdd86e1ab169aee6ae2e03051c96044f93b54"
+    },
+    {
       "upstreamPath": "lab/lite/scene367.html",
       "source": "corpus/babylon-lite/lab/lite/scene367.html",
       "sha256": "cf38f314df315e9785b0f52963e332e0c1e1e6e01384f766a6d473c5588ab4c7"
@@ -2160,6 +2177,21 @@
       "upstreamPath": "lab/lite/src/shared/scene367-ssao-taa.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/scene367-ssao-taa.ts",
       "sha256": "2f04daa26861cb2971046bbfa7ac009b1ef21ca9e1645553ef0f2f8f07e0f91a"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-block-loader.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-block-loader.ts",
+      "sha256": "c9b754cf4fa87123810fa97fa26870bbcac0b08e85ff1f98ce2d6f3e0d135427"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-nme.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-nme.ts",
+      "sha256": "c39fd270b8c51780d8041328f39869149a00958e842d1593413d31a744241178"
+    },
+    {
+      "upstreamPath": "lab/lite/src/shared/scene368-transparent-shadows.ts",
+      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-transparent-shadows.ts",
+      "sha256": "7a40c5e90f4ddac0d8cd34f6ac0e5248fce7761fd059783e8d110c6dea38aa25"
     },
     {
       "upstreamPath": "lab/lite/src/shared/scene372-lifecycle-npe.ts",
@@ -2364,16 +2396,6 @@
       "sha256": "acdbb2f4be5a3172ddd8be6bdf0379eace2f572affa56bf5449a061e773343d8"
     },
     {
-      "upstreamPath": "lab/lite/src/lite/scene366.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene366.ts",
-      "sha256": "1835b55417b1b407648d9ddcf34d955a448137b7b402f0f9ca20cafaf7bb2f83"
-    },
-    {
-      "upstreamPath": "lab/lite/src/lite/scene368.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/lite/scene368.ts",
-      "sha256": "212458933b5b2070bdcb81dba55dfdd832d1e004306c867834fa75592eb67eda"
-    },
-    {
       "upstreamPath": "lab/lite/src/lite/scene369.ts",
       "source": "corpus/babylon-lite/lab/lite/src/lite/scene369.ts",
       "sha256": "7aef88591fec9c36646f583bcf0cd8b52c81f5bc1f3eda410541095644161157"
@@ -2397,26 +2419,6 @@
       "upstreamPath": "lab/lite/src/shared/pine-forest-ground.ts",
       "source": "corpus/babylon-lite/lab/lite/src/shared/pine-forest-ground.ts",
       "sha256": "a24f93033da1057cb61fa35de808adf9886036df9e5be4a6adc648e25c5cce3c"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene366-transparent-shadows.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene366-transparent-shadows.ts",
-      "sha256": "0cec8aa4b43db3fbd88e6abf8a3fdd86e1ab169aee6ae2e03051c96044f93b54"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene368-block-loader.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-block-loader.ts",
-      "sha256": "c9b754cf4fa87123810fa97fa26870bbcac0b08e85ff1f98ce2d6f3e0d135427"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene368-nme.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-nme.ts",
-      "sha256": "c39fd270b8c51780d8041328f39869149a00958e842d1593413d31a744241178"
-    },
-    {
-      "upstreamPath": "lab/lite/src/shared/scene368-transparent-shadows.ts",
-      "source": "corpus/babylon-lite/lab/lite/src/shared/scene368-transparent-shadows.ts",
-      "sha256": "7a40c5e90f4ddac0d8cd34f6ac0e5248fce7761fd059783e8d110c6dea38aa25"
     },
     {
       "upstreamPath": "lab/lite/src/shared/scene371-cloud-density.ts",

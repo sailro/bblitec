@@ -390,11 +390,19 @@ function pageElementId(expression: IrExpression): string | undefined {
     if (
         found.kind !== "call" ||
         found.callee.kind !== "intrinsic" ||
-        (found.callee.name !== "document.getElementById" &&
-            found.callee.name !== "Document.prototype.getElementById") ||
         found.arguments.length !== 1
     )
         return undefined;
+    const byId =
+        found.callee.name === "document.getElementById" ||
+        found.callee.name === "Document.prototype.getElementById";
+    const byQuery =
+        found.callee.name === "document.querySelector" ||
+        found.callee.name === "Document.prototype.querySelector" ||
+        (found.callee.name === "ParentNode.prototype.querySelector" &&
+            found.callee.receiver !== undefined &&
+            libraryName(found.callee.receiver.type) === "Document");
+    if (!byId && !byQuery) return undefined;
     const argument = unview(found.arguments[0]!.value);
     const parameter =
         helper && argument.kind === "local"
@@ -402,12 +410,11 @@ function pageElementId(expression: IrExpression): string | undefined {
                   (each) => each.local === argument.local && !each.rest,
               )
             : -1;
-    const id = generationValue(
+    const raw = generationValue(
         helper ? (lookup.arguments[parameter]?.value ?? argument) : argument,
     );
-    return typeof id === "string" && (!helper || parameter >= 0)
-        ? id
-        : undefined;
+    if (typeof raw !== "string" || (helper && parameter < 0)) return undefined;
+    return byId ? raw : uiSelectorId(raw);
 }
 
 /**

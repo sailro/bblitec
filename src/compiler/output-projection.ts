@@ -166,6 +166,7 @@ export const featureSources: Record<Feature, string[]> = {
     "material:standard-emissive-file-texture": [],
     "material:standard-lightmap": [],
     "material:standard-bump": [],
+    "material:standard-soft-transparent-shadow": [],
     "material:parallax-occlusion": [],
     "material:runtime-rebuild": [],
     "material:ubo-dirty": [],

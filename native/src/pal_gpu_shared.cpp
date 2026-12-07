@@ -907,7 +907,7 @@ std::size_t node_graph_count() {
 #endif
 }
 
-std::size_t node_draw_slot(std::size_t variant, bool caster,
+std::size_t node_draw_slot(std::size_t variant, NodeCasterKind caster,
                            [[maybe_unused]] std::size_t geometry_variant) {
 #if BBLITE_NODE_GEOMETRY_VARIANTS > 0
     if (geometry_variant != no_node_geometry_variant) {
@@ -920,10 +920,16 @@ std::size_t node_draw_slot(std::size_t variant, bool caster,
 upstream::NodeVariantStems node_variant_stems(std::size_t slot) {
     const upstream::NodeVariantEntry& entry = node_slot_view(slot);
 #if BBLITE_NODE_SHADOWS
-    if (node_slot_is_caster(slot)) {
-        if (!entry.caster.present)
-            throw std::runtime_error("A node material caster has no composed shader view.");
-        return {entry.caster.vertex_stem, entry.caster.fragment_stem};
+    const NodeCasterKind caster = node_slot_caster(slot);
+    if (caster == NodeCasterKind::pcf) {
+        if (!entry.pcf_caster.present)
+            throw std::runtime_error("A node material PCF caster has no composed shader view.");
+        return {entry.pcf_caster.vertex_stem, entry.pcf_caster.fragment_stem};
+    }
+    if (caster == NodeCasterKind::esm) {
+        if (!entry.esm_caster.present)
+            throw std::runtime_error("A node material ESM caster has no composed shader view.");
+        return {entry.esm_caster.vertex_stem, entry.esm_caster.fragment_stem};
     }
 #endif
     return {entry.vertex_stem, entry.fragment_stem};
@@ -1321,6 +1327,8 @@ StandardVariantKey standard_variant_key(const Scene& scene, const Engine& engine
     key.features |= upstream::standard_mesh_opacity_features(
         static_cast<std::uint32_t>(key.mesh_features), key.features);
 #endif
+    key.soft_transparent_shadow =
+        (material.no_color || material.esm_shadow) && material.soft_transparent_shadow;
     key.resolved = true;
     return key;
 }
@@ -1355,9 +1363,9 @@ standard_variant_for_draw(const Scene& scene, const Engine& engine,
     if (!key.resolved) {
         return npos;
     }
-    return upstream::standard_variant_for(key.features,
-                                          static_cast<std::uint32_t>(key.mesh_features),
-                                          geometry_task, key.plugin_index);
+    return upstream::standard_variant_for(
+        key.features, static_cast<std::uint32_t>(key.mesh_features), geometry_task,
+        key.plugin_index, key.soft_transparent_shadow);
 }
 
 upstream::StandardMaterialUniforms standard_material_block(const MaterialRecord* material,

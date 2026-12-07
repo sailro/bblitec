@@ -640,7 +640,8 @@ class SdlSceneRun {
 #endif
             },
             [&]([[maybe_unused]] auto&& prepare, [[maybe_unused]] std::size_t variant,
-                [[maybe_unused]] bool caster, [[maybe_unused]] std::size_t geometry_variant) {
+                [[maybe_unused]] pal::NodeCasterKind caster,
+                [[maybe_unused]] std::size_t geometry_variant) {
 #if BBLITE_NODE_VARIANTS > 0
                 prepare([&state, variant, kind = ctx.kind, shadow_pass = ctx.shadow_pass,
 #if BBLITE_NODE_SHADOWS
@@ -648,7 +649,7 @@ class SdlSceneRun {
 #endif
                          esm = ctx.esm, geometry = ctx.geometry, geometry_variant, target] {
 #if !BBLITE_NODE_SHADOWS
-                    constexpr bool caster = false;
+                    constexpr pal::NodeCasterKind caster = pal::NodeCasterKind::none;
 #endif
                     static_cast<void>(node_variant_pipeline(state, variant, kind, shadow_pass,
                                                             caster, esm, geometry, geometry_variant,
@@ -2845,8 +2846,7 @@ public:
                         if (temporal && task.kind != FrameTaskKind::render &&
                             task.kind != FrameTaskKind::post_process &&
                             task.kind != FrameTaskKind::geometry &&
-                            task.kind != FrameTaskKind::ssao &&
-                            task.kind != FrameTaskKind::copy) {
+                            task.kind != FrameTaskKind::ssao && task.kind != FrameTaskKind::copy) {
                             throw std::runtime_error(
                                 "Temporal submission requires a prepared frame-task encoding adapter.");
                         }
