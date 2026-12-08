@@ -150,30 +150,6 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_RENDERER_VOLUMETRIC_FOG",
         anyOf: ["renderer:volumetric-fog"],
     },
-    {
-        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG_SELF_SHADOW",
-        anyOf: ["renderer:volumetric-fog-self-shadow"],
-    },
-    {
-        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG_VOLUMES",
-        anyOf: ["renderer:volumetric-fog-volumes"],
-    },
-    {
-        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG_LIGHTS",
-        anyOf: ["renderer:volumetric-fog-lights"],
-    },
-    {
-        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG_CLUSTERED",
-        anyOf: ["renderer:volumetric-fog-clustered"],
-    },
-    {
-        macro: "BBLITE_RENDERER_VOLUMETRIC_FOG_TRANSPARENCY",
-        anyOf: ["renderer:volumetric-fog-transparency"],
-    },
-    {
-        macro: "BBLITE_MATERIAL_STANDARD_LINEAR",
-        anyOf: ["material:standard-linear"],
-    },
     // A canvas resize rebuilds each registered scene's task targets.
     {
         macro: "BBLITE_COLOR_TEXTURE_IDENTITY",
@@ -292,8 +268,6 @@ export const featureMacros: readonly FeatureMacro[] = [
         macro: "BBLITE_GEOMETRY_VELOCITY",
         anyOf: ["renderer:geometry-velocity"],
     },
-    { macro: "BBLITE_EXPORT_GLTF", anyOf: ["export:gltf"] },
-    { macro: "BBLITE_LOADER_GLTF_RUNTIME", anyOf: ["loader:gltf-runtime"] },
 ];
 
 /** Where a macro's header is included from: `bblite/features/has_ui.hpp`. */

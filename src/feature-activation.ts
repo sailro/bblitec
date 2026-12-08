@@ -1759,27 +1759,27 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "renderer:volumetric-fog-self-shadow": {
         provenance:
             "src/volumetric-fog/volumetric-fog-self-shadow.ts enableVolumetricFogSelfShadowing",
-        consumers: ["features.cmake", "variant table"],
+        consumers: INVENTORY,
     },
     "renderer:volumetric-fog-volumes": {
         provenance:
             "src/volumetric-fog/volumetric-fog-volumes.ts enableVolumetricFogVolumes",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: INVENTORY,
     },
     "renderer:volumetric-fog-lights": {
         provenance:
             "src/volumetric-fog/volumetric-fog-lights.ts enableVolumetricFogLights",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: INVENTORY,
     },
     "renderer:volumetric-fog-clustered": {
         provenance:
             "src/volumetric-fog/volumetric-fog-clustered.ts enableVolumetricFogClusteredLights",
-        consumers: ["features.cmake", "render_capabilities.hpp"],
+        consumers: INVENTORY,
     },
     "renderer:volumetric-fog-transparency": {
         provenance:
             "src/volumetric-fog/volumetric-fog-transparent.ts enableVolumetricFogTransparency",
-        consumers: ["features.cmake", "variant table"],
+        consumers: INVENTORY,
     },
     "shadow:pcf-receiver-plane-bias": {
         provenance:
@@ -1789,7 +1789,7 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
     "material:standard-linear": {
         provenance:
             "src/material/standard/std-linear-output.ts enableLinearStandardMaterials",
-        consumers: ["features.cmake", "variant table"],
+        consumers: ["variant table"],
     },
     "frame-graph:color-texture-identity": {
         provenance:

@@ -870,7 +870,9 @@ test("the native-support block flows from the pin's own declarations", async () 
         ),
     );
     // Selector rows and tables land as given.
-    assert.ok(block.includes(`{${flags.DISABLE_LIGHTING}u, 0u, 1, 1, 0u},`));
+    assert.ok(
+        block.includes(`{${flags.DISABLE_LIGHTING}u, 0u, 1, 1, 0u, false},`),
+    );
     assert.ok(block.includes("standard_renderable_mesh_features"));
     // Deterministic emission.
     assert.equal(

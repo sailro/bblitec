@@ -3,6 +3,10 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 #include <bblite/features/thin_instances.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
+#include <bblite/features/has_prefilter_cube.hpp>
+#include <bblite/features/has_ssr.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 // The SDL_GPU scene renderer's driver: the pass helpers, the state's
 // release and the frame run. The feature families it draws through are
 // their own files (pal_sdl_gpu_scene_<family>.cpp), compiled as separate

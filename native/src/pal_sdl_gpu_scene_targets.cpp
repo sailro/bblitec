@@ -10,6 +10,7 @@
 #include <bblite/features/has_effect_task.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/has_post_process.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/offscreen_surfaces.hpp>
 #include <bblite/features/live_task_add.hpp>
 #include <bblite/features/render_target_disposal.hpp>

@@ -2,6 +2,7 @@
 // reprojection, optical integration, and HDR scene-color composite.
 // SDL_GPU's twin is pal_sdl_gpu_scene_volumetric_fog.cpp; backend-neutral
 // math and uniform packing live in pal_gpu_volumetric_fog.hpp.
+#include <bblite/features/has_clustered_lights.hpp>
 #include <bblite/features/has_pbr_renderer.hpp>
 #include <bblite/features/renderer_volumetric_fog.hpp>
 

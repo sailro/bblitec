@@ -2,6 +2,9 @@
 #include <bblite/features/render_task_transmission.hpp>
 #include <bblite/features/depth_resolve_task.hpp>
 #include <bblite/features/thin_instances.hpp>
+#include <bblite/features/has_depth_pyramid.hpp>
+#include <bblite/features/has_ssr.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 // The Dawn scene renderer's driver: the pass helpers, the pipelines the
 // frame run builds and the frame run itself. The feature families it draws
 // through are their own files (pal_dawn_scene_<family>.cpp), compiled as
