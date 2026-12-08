@@ -1954,6 +1954,7 @@ public:
             const auto length = static_cast<std::size_t>(match.length());
             output.append(units, consumed, position - consumed);
             output += match_substitution(units, position, length, pattern, &match);
+            // NOLINTNEXTLINE(clang-analyzer-deadcode.DeadStores): read by subsequent matches and trailing append.
             consumed = position + length;
         });
         output.append(units, consumed);

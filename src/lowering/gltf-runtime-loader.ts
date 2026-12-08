@@ -384,7 +384,7 @@ AssetHandle load_gltf_bytes(Engine& engine, std::span<const std::uint8_t> bytes)
             if (!img_obj.contains("bufferView"))
                 throw std::runtime_error("Runtime glTF load requires embedded bufferView images.");
             const BufferViewInfo& bv = views.at(img_obj["bufferView"].get<std::size_t>());
-            if (bv.offset + bv.length > bin_len)
+            if (!bin || bv.offset + bv.length > bin_len)
                 throw std::runtime_error("glTF image bufferView out of BIN chunk bounds.");
             decoded_images[img_idx] =
                 pal::decode_image(std::span<const std::uint8_t>{bin + bv.offset, bv.length});

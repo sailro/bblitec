@@ -2821,7 +2821,7 @@ class ProgramEmitter {
                 (store) =>
                     `if (${SSAO_COMPUTED_KEY_STORE.armTest(key, store.target.name)}) { ${this.engineStore(store, scope)!} }`,
             );
-            return `{ const std::string ${key} = ${this.stringOf(this.unconverted(value.target.index, scope), value.node)}; ${arms.join(" ")} }`;
+            return `{ const auto& ${key} = ${this.stringOf(this.unconverted(value.target.index, scope), value.node)}; ${arms.join(" ")} }`;
         }
         if (
             value.kind !== "assign" ||

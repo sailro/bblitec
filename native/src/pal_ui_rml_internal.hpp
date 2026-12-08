@@ -1094,9 +1094,9 @@ private:
         float sigma = 0;
     };
     struct Layer {
-        std::uint32_t id;
+        std::uint32_t id = 0;
         std::optional<BackdropLayer> backdrop;
-        UiFrameCheckpoint checkpoint;
+        UiFrameCheckpoint checkpoint{};
     };
     std::vector<Layer> layers;
     std::vector<UiClipTriangle> clip_mask;

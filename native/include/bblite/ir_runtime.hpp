@@ -817,7 +817,7 @@ struct Collection {
         return found == index.end() ? std::nullopt : std::optional<std::size_t>(found->second);
     }
     [[nodiscard]] Value get(const Value& key) const {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key)) {
                 const auto found = weak_entries->get(*identity);
                 return found ? *found : Value();
@@ -829,7 +829,7 @@ struct Collection {
         return at ? entries[*at].second : Value();
     }
     [[nodiscard]] bool has(const Value& key) const {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key))
                 return weak_entries->has(*identity);
             if (!key.is<EngineObject>())
@@ -838,9 +838,9 @@ struct Collection {
         return find(key).has_value();
     }
     void put(const Value& key, Value value) {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key)) {
-                weak_entries->set(*identity, std::move(value));
+                weak_entries->set(*identity, value);
                 return;
             }
             // An engine object is an object too; its handle, its identity, has no
@@ -861,7 +861,7 @@ struct Collection {
         entries.emplace_back(stored, std::move(value));
     }
     bool remove(const Value& key) {
-        if (weak()) {
+        if (weak_entries) {
             if (const auto identity = weak_identity_of(key))
                 return weak_entries->erase(*identity);
             if (!key.is<EngineObject>())
