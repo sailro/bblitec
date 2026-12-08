@@ -651,7 +651,7 @@ export const SET_PARENT = {
     assetRoot: (engine: string, child: string, parent: string): string =>
         `bbl::set_asset_root_parent(${engine}, ${child}, ${parent})`,
     sceneNode: (engine: string, child: string, parent: string): string =>
-        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else ${SET_PARENT.transformNode(engine, "node", parent)}; }, ${child})`,
+        `std::visit([&](const auto& node) { using Node = std::decay_t<decltype(node)>; if constexpr (std::is_same_v<Node, bbl::AssetHandle>) ${SET_PARENT.assetRoot(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::MeshHandle>) ${SET_PARENT.mesh(engine, "node", parent)}; else if constexpr (std::is_same_v<Node, bbl::TransformNodeHandle>) ${SET_PARENT.transformNode(engine, "node", parent)}; else throw std::logic_error("Setting a light's parent through a SceneNode is not supported."); }, ${child})`,
     /** The IR's call, by the operands' engine objects. */
     operands: (
         engine: string,
@@ -1223,7 +1223,7 @@ export const CHILD_PUSH = {
         // transform node: another alternative throws.
         return node === "mesh"
             ? `bbl::push_mesh_child(${engine}, ${nodeCpp}, std::get<bbl::MeshHandle>(${childCpp}));`
-            : `std::visit([&](const auto& pushed) { if constexpr (std::is_same_v<std::decay_t<decltype(pushed)>, bbl::AssetHandle>) throw std::runtime_error("A transform node's children take meshes and transform nodes."); else bbl::push_transform_node_child(${engine}, ${nodeCpp}, pushed); }, ${childCpp});`;
+            : `std::visit([&](const auto& pushed) { using Node = std::decay_t<decltype(pushed)>; if constexpr (std::is_same_v<Node, bbl::MeshHandle> || std::is_same_v<Node, bbl::TransformNodeHandle>) bbl::push_transform_node_child(${engine}, ${nodeCpp}, pushed); else throw std::runtime_error("A transform node's children take meshes and transform nodes."); }, ${childCpp});`;
     },
 } as const;
 
@@ -3782,7 +3782,7 @@ export function thinInstanceGpuCullingDefault(): boolean {
  */
 function physicsNodeCpp(node: string, sceneNode = false): string {
     return sceneNode
-        ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { if constexpr (std::is_same_v<std::decay_t<decltype(held)>, bbl::AssetHandle>) throw std::logic_error("A physics node is a mesh or a transform node."); else return bbl::upstream::physics_node(held); }, ${node})`
+        ? `std::visit([](const auto& held) -> bbl::upstream::PhysicsNodeRef { using Node = std::decay_t<decltype(held)>; if constexpr (std::is_same_v<Node, bbl::MeshHandle> || std::is_same_v<Node, bbl::TransformNodeHandle>) return bbl::upstream::physics_node(held); else throw std::logic_error("A physics node is a mesh or a transform node."); }, ${node})`
         : `bbl::upstream::physics_node(${node})`;
 }
 
