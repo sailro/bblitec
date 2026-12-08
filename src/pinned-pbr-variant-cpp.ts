@@ -702,6 +702,7 @@ interface VariantBinding {
         | "texture2dUint"
         | "textureCube"
         | "textureCubeArray"
+        | "texture3d"
         // A layered float texture sampled through a filtering sampler: the
         // rect-area emission array.
         | "texture2dArray"
@@ -827,6 +828,8 @@ function textureBindingKind(
             return "textureCube";
         case "texture_cube_array<f32>":
             return "textureCubeArray";
+        case "texture_3d<f32>":
+            return "texture3d";
         // A cascaded receiver's map: the same depth sample type as
         // `texture_depth_2d`, bound through a layered view whose layer the
         // fragment selects per cascade.
@@ -1488,7 +1491,8 @@ enum class PinnedBindingKind {
     // sample type WebGPU names Uint rather than UnfilterableFloat.
     texture2dUint,
     textureCube,
-    textureCubeArray,${
+    textureCubeArray,
+    texture3d,${
         textureArrays
             ? `
     // A layered float texture sampled through a filtering sampler: the
@@ -1636,6 +1640,11 @@ export function pinnedPbrVariantsHeader(
         ),
     );
     const areaKeyed = rectAreaLightings !== undefined;
+    const shadowFilterKeyed = variants.some((variant) =>
+        variant.selectors.some(
+            (selector) => selector.shadowFilter !== undefined,
+        ),
+    );
     const areaRefusals: string[] = [];
     const pbrShadowRows: string[] = [];
     const bindingRows: string[] = [];
@@ -1935,8 +1944,7 @@ export function pinnedPbrVariantsHeader(
                 `struct ${name}MaterialUniforms {\n${members}\n};\n` +
                 `static_assert(\n` +
                 `    sizeof(${name}MaterialUniforms) == ${totalBytes},\n` +
-                `    "${variant.fragmentKey} material UBO must be the pin's ` +
-                `${totalBytes} bytes.");\n` +
+                `    ${JSON.stringify(`${variant.fragmentKey} material UBO must be the pin's ${totalBytes} bytes.`)});\n` +
                 mirroredVariant.asserts +
                 writer +
                 (lowered.length > 0 ? `\n\n${lowered.join("\n\n")}` : ""),
@@ -1957,6 +1965,9 @@ export function pinnedPbrVariantsHeader(
                         ? `${selector.environment ? "true" : "false"}, `
                         : "") +
                     (areaKeyed ? `${areaLightingKey(selector)}u, ` : "") +
+                    (shadowFilterKeyed
+                        ? `${selector.shadowFilter ?? 0}u, `
+                        : "") +
                     `${
                         selector.geometryTask ??
                         "std::numeric_limits<std::size_t>::max()"
@@ -2038,7 +2049,7 @@ export function pinnedPbrVariantsHeader(
             variant.fragmentWgsl,
         );
         table.push(
-            `    {"${variant.fragmentKey}", "${variant.vertex}", ` +
+            `    {${JSON.stringify(variant.fragmentKey)}, "${variant.vertex}", ` +
                 `"${variant.fragment}", ${totalBytes}, ` +
                 `${variantBindings(variant.vertexWgsl, variant.fragmentWgsl, 1, true).some((binding) => binding.binding === 1 && binding.vertex) ? "true" : "false"}, ` +
                 `${bindingRows.length}, ${bindings.length}, ` +
@@ -2237,6 +2248,12 @@ struct PbrVariantSelector {
     /** The scene's area lighting (\`scene_rect_area_lighting\`). */
     std::uint32_t area_lighting;`
             : ""
+    }${
+        shadowFilterKeyed
+            ? `
+    /** Active receiver shadow-filter signature across \`scene.lights\`. */
+    std::uint32_t shadow_filter;`
+            : ""
     }
     /** The geometry-output task an MRT variant draws in, npos for the
      *  colour passes -- part of the key so a geometry draw never resolves
@@ -2391,7 +2408,8 @@ inline std::size_t pbr_variant_for(
     std::string_view single_light_type,
     bool tone_mapping,
     bool has_environment,${areaKeyed ? "\n    std::uint32_t area_lighting," : ""}
-    std::size_t geometry_task = std::numeric_limits<std::size_t>::max()) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}
+    std::size_t geometry_task = std::numeric_limits<std::size_t>::max(),
+    std::uint32_t shadow_filter = 0u) {${environmentKeyed ? "" : "\n    static_cast<void>(has_environment);"}${shadowFilterKeyed ? "" : "\n    static_cast<void>(shadow_filter);"}
     for (const PbrVariantSelector& selector : pbr_variant_selectors) {
         if (
             selector.material_index == material_index &&
@@ -2399,7 +2417,7 @@ inline std::size_t pbr_variant_for(
             selector.mesh_features == mesh_features &&
             selector.light_mode == light_mode &&
             selector.single_light_type == single_light_type &&
-            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}
+            selector.tone_mapping == tone_mapping &&${environmentKeyed ? "\n            selector.environment == has_environment &&" : ""}${areaKeyed ? "\n            selector.area_lighting == area_lighting &&" : ""}${shadowFilterKeyed ? "\n            selector.shadow_filter == shadow_filter &&" : ""}
             selector.geometry_task == geometry_task) {
             return selector.variant;
         }
@@ -2833,6 +2851,17 @@ const GEOMETRY_VELOCITY_TEXTURES: ReadonlySet<string> = new Set([
     "previousBoneSampler",
 ]);
 
+/**
+ * Volumetric fog PBR task-extension bindings served directly by each backend's
+ * volumetric fog driver (`pal_*_scene_volumetric_fog.cpp`).
+ */
+const VOLUMETRIC_FOG_SURFACE_TEXTURES: ReadonlySet<string> = new Set([
+    "fogSelfShadowVolume",
+    "fogSelfShadowSampler",
+    "integrated",
+    "integratedSampler",
+]);
+
 export function materialTextureSlotsHeader(
     features: MaterialTextureSlotFeatures,
     variants: readonly {
@@ -2873,7 +2902,8 @@ export function materialTextureSlotsHeader(
             if (
                 !served.has(binding.name) &&
                 !pluginBindings.has(binding.name) &&
-                !GEOMETRY_VELOCITY_TEXTURES.has(binding.name)
+                !GEOMETRY_VELOCITY_TEXTURES.has(binding.name) &&
+                !VOLUMETRIC_FOG_SURFACE_TEXTURES.has(binding.name)
             )
                 unserved.add(binding.name);
         }
@@ -3424,7 +3454,7 @@ export function pinnedStandardVariantsHeader(
             variant.fragmentWgsl,
         );
         table.push(
-            `    {"${variant.fragmentKey}", "${variant.vertex}", ` +
+            `    {${JSON.stringify(variant.fragmentKey)}, "${variant.vertex}", ` +
                 // Unsigned: bit 31 is negative in JavaScript.
                 `"${variant.fragment}", ${variant.features >>> 0}u, ` +
                 `${variant.meshFeatures}, ` +

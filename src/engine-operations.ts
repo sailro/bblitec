@@ -1052,7 +1052,7 @@ function physicsShapeQueryRow(name: PhysicsShapeQueryName): EngineOperation {
 export type ParentStoreChildKind = "mesh" | "transform-node" | "scene-node";
 
 /** The parents a mesh's `parent` store takes natively (`PARENT_STORE`), null aside. */
-type ParentStoreKind = "mesh" | "transform-node" | "light";
+type ParentStoreKind = "mesh" | "transform-node" | "light" | "camera";
 
 /** One `(child, parents, writer, features)` row of `PARENT_STORE`. */
 export interface ParentStoreRow {
@@ -1085,6 +1085,12 @@ const PARENT_STORE_ROWS = [
         parents: ["light"],
         writer: "set_mesh_light_parent",
         features: ["light:hierarchy", "mesh:parenting"],
+    },
+    {
+        child: "mesh",
+        parents: ["camera"],
+        writer: "upstream::set_mesh_camera_parent",
+        features: ["mesh:parenting", "mesh:world-matrix-provider"],
     },
     {
         child: "mesh",
@@ -1623,12 +1629,14 @@ export type EngineArgument =
           readonly kind: "predicate-bag";
           readonly members: readonly string[];
           readonly eventMembers: readonly string[];
+          readonly booleanMembers?: readonly string[];
           /** An options bag naming another member refuses with this. */
           readonly refusal: string;
           readonly spell: (
               predicates: readonly (
                   { readonly cpp: string; readonly event: boolean } | undefined
               )[],
+              booleans: readonly (string | undefined)[],
           ) => string;
       }
     /**
@@ -2645,8 +2653,10 @@ const CAMERA_DEFERRAL_REFUSAL = "Unsupported camera-deferral option.";
 /** The camera control options `attachControl` passes: each deferral in `CAMERA_DEFERRALS` order, an absent one unset. */
 function cameraControlOptionsCpp(
     deferrals: readonly (string | undefined)[] = [],
+    keyboard?: string,
 ): string {
-    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}}`;
+    const tail = keyboard !== undefined ? `, ${keyboard}` : "";
+    return `bbl::CameraControlOptions{${CAMERA_DEFERRALS.map((_, index) => deferrals[index] ?? "{}").join(", ")}${tail}}`;
 }
 
 /** `attachControl(camera, canvas, scene)`: the camera's pointer and keyboard controls. */
@@ -7007,8 +7017,9 @@ export const ENGINE_OPERATIONS = operations({
                 eventMembers: CAMERA_DEFERRALS.filter(
                     ({ takesEvent }) => takesEvent,
                 ).map(({ name }) => name),
+                booleanMembers: ["keyboard"],
                 refusal: CAMERA_DEFERRAL_REFUSAL,
-                spell: (predicates) =>
+                spell: (predicates, booleans) =>
                     cameraControlOptionsCpp(
                         CAMERA_DEFERRALS.map(({ takesEvent }, index) => {
                             const predicate = predicates[index];
@@ -7016,6 +7027,7 @@ export const ENGINE_OPERATIONS = operations({
                                 ? pointerPredicateCpp(predicate.cpp)
                                 : predicate?.cpp;
                         }),
+                        booleans[0],
                     ),
             },
         ],
@@ -9391,6 +9403,22 @@ export const ENGINE_OPERATIONS = operations({
     },
     addTask: sceneTaskAdd(false),
     addTaskAtStart: sceneTaskAdd(true),
+    addTaskAfter: {
+        features: ["frame-graph:resources"],
+        parameters: [handle("scene"), handle("task"), handle("task")],
+        required: 3,
+        spell: (_engine, [scene, task, after]) =>
+            `bbl::add_task_after(${scene ?? ""}, ${task ?? ""}, ${after ?? ""})`,
+        synchronous: true,
+    },
+    addTaskBefore: {
+        features: ["frame-graph:resources"],
+        parameters: [handle("scene"), handle("task"), handle("task")],
+        required: 3,
+        spell: (_engine, [scene, task, before]) =>
+            `bbl::add_task_before(${scene ?? ""}, ${task ?? ""}, ${before ?? ""})`,
+        synchronous: true,
+    },
     /** Records the material it draws the mesh with (the engine reach's `addMeshToTask`). */
     addMeshToTask: {
         ordered: true,
@@ -9410,6 +9438,14 @@ export const ENGINE_OPERATIONS = operations({
         required: 2,
         spell: (engine, [task, mesh, material]) =>
             renderTaskMeshAddCpp(engine, task ?? "", mesh ?? "", material),
+        synchronous: true,
+    },
+    removeMeshFromTask: {
+        features: ["frame-graph:task-mesh-removal"],
+        parameters: [handle("task"), handle("mesh")],
+        required: 2,
+        spell: (engine, [task, mesh]) =>
+            `bbl::remove_render_task_mesh(${engine}, ${task ?? ""}, ${mesh ?? ""})`,
         synchronous: true,
     },
     /** The decoder files beside the URL become packaging inputs (`configureDecoderBase`): nothing is spelled. */
@@ -10077,6 +10113,236 @@ export const ENGINE_OPERATIONS = operations({
         spell: (engine, [task]) =>
             `bbl::enable_ssr_reduced_resolution(${engine}, ${task ?? ""})`,
         result: "ssr-reduced-resolution",
+        synchronous: true,
+    },
+    enableVolumetricFog: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "material:pbr-linear-image-processing",
+        ],
+        parameters: [handle("scene"), handle("engine"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "volumetric-fog",
+        synchronous: true,
+    },
+    disposeVolumetricFog: {
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog")],
+        required: 1,
+        spell: (engine, [fog]) =>
+            `bbl::dispose_volumetric_fog(${engine}, ${fog ?? ""})`,
+        synchronous: true,
+    },
+    enableVolumetricFogColorField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogEmissionField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogEnvironmentAmbient: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-environment-ambient",
+        synchronous: true,
+    },
+    enableVolumetricFogFarField: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-far-field",
+        synchronous: true,
+    },
+    enableVolumetricFogSelfShadowing: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-self-shadow",
+        ],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-self-shadow",
+        synchronous: true,
+    },
+    enableVolumetricFogShadowControls: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "volumetric-fog-shadow-controls",
+        synchronous: true,
+    },
+    enableLinearStandardMaterials: {
+        features: ["material:standard-linear"],
+        parameters: [handle("scene")],
+        required: 1,
+        spell: (_engine, [scene]) =>
+            `bbl::enable_linear_standard_materials(${scene ?? ""})`,
+        synchronous: true,
+    },
+    splitLinearSceneTasks: {
+        ordered: true,
+        features: ["frame-graph:resources", "renderer:volumetric-fog"],
+        parameters: [handle("scene"), handle("engine")],
+        required: 2,
+        spell: (_engine, [scene, engineArg]) =>
+            `bbl::split_linear_scene_tasks(${scene ?? ""}, ${engineArg ?? ""})`,
+        result: "linear-scene-tasks",
+        synchronous: true,
+    },
+    createMsaaResolveTask: {
+        ordered: true,
+        features: ["frame-graph:resources"],
+        parameters: [{ kind: "prepared" }, handle("engine"), handle("scene")],
+        required: 2,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    createVolumetricFogDustTask: {
+        ordered: true,
+        features: ["renderer:volumetric-fog"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "task",
+        synchronous: true,
+    },
+    enableLightCookie: {
+        ordered: true,
+        features: [],
+        parameters: [handle("scene"), handle("light"), { kind: "prepared" }],
+        required: 3,
+        spell: () => "",
+        result: "light-cookie",
+        synchronous: true,
+    },
+    disableLightCookie: {
+        features: [],
+        parameters: [handle("scene"), handle("light-cookie")],
+        required: 2,
+        spell: (engine, [scene, cookie]) =>
+            `bbl::disable_light_cookie(${engine}, ${scene ?? ""}, ${cookie ?? ""})`,
+        synchronous: true,
+    },
+    enableSceneTransmission: {
+        features: [
+            "renderer:transmission",
+            "material:pbr-linear-image-processing",
+        ],
+        parameters: [handle("scene"), handle("engine")],
+        required: 2,
+        spell: (_engine, [scene]) =>
+            `bbl::enable_scene_transmission(${scene ?? ""})`,
+        synchronous: true,
+    },
+    createFogVolumeNoiseData: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        value: true,
+        synchronous: true,
+    },
+    createFogVolumeDensityTexture: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [handle("engine"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        result: "texture",
+        synchronous: true,
+    },
+    createFogVolume: {
+        ordered: true,
+        features: ["renderer:volumetric-fog-volumes"],
+        parameters: [{ kind: "prepared" }],
+        required: 1,
+        spell: () => "",
+        result: "fog-volume",
+        synchronous: true,
+    },
+    enableVolumetricFogVolumes: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-volumes",
+        ],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogLights: {
+        ordered: true,
+        features: ["renderer:volumetric-fog", "renderer:volumetric-fog-lights"],
+        parameters: [handle("volumetric-fog"), { kind: "prepared" }],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogClusteredLights: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-clustered",
+            "light:clustered",
+        ],
+        parameters: [
+            handle("volumetric-fog"),
+            handle("clustered-light-container"),
+            { kind: "prepared" },
+        ],
+        required: 2,
+        spell: () => "",
+        synchronous: true,
+    },
+    enableVolumetricFogTransparency: {
+        ordered: true,
+        features: [
+            "renderer:volumetric-fog",
+            "renderer:volumetric-fog-transparency",
+        ],
+        parameters: [handle("volumetric-fog")],
+        required: 1,
+        spell: (engine, [fog]) =>
+            `bbl::enable_volumetric_fog_transparency(${engine}, ${fog ?? ""})`,
+        synchronous: true,
+    },
+    enablePcfReceiverPlaneBias: {
+        ordered: true,
+        features: ["shadow:pcf", "shadow:pcf-receiver-plane-bias"],
+        parameters: [handle("shadow-generator")],
+        required: 1,
+        spell: (engine, [generator]) =>
+            `bbl::enable_pcf_receiver_plane_bias(${engine}, ${generator ?? ""})`,
+        synchronous: true,
+    },
+    renderFrame: {
+        features: ["core"],
+        parameters: [handle("engine"), { kind: "number", precision: "double" }],
+        required: 2,
+        spell: (_engine, [engine, delta]) =>
+            `bbl::render_frame_step(${engine ?? ""}, ${delta ?? "0.0"})`,
         synchronous: true,
     },
     /** The task's half-resolution settings, installed once (`SSAO_CALLS.enabler`). */
@@ -12236,7 +12502,11 @@ export const ENGINE_OPERATIONS = operations({
         features: ["mesh:visible"],
         parameters: [
             handle("mesh"),
-            { kind: "bag", spell: (visible) => visible.cpp },
+            {
+                kind: "bag",
+                spell: (visible) =>
+                    visible.boolean?.() ?? `bbl::ir::truthy(${visible.cpp})`,
+            },
         ],
         required: 2,
         spell: (engine, [node, visible]) =>
@@ -12981,12 +13251,14 @@ export const SCREEN_SPACE_TASK = {
     ): { readonly field: string; readonly value: "boolean" | "number" } =>
         setting === "enabled"
             ? { field: "enabled", value: "boolean" }
-            : SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) &&
-                screenSpaceDeclaresOption(intrinsic, setting)
-              ? { field: nativeSettingName(setting), value: "number" }
-              : fail(
-                    `Screen-space task '${intrinsic}' has no settable scalar '${setting}'.`,
-                ),
+            : setting === "resetVersion"
+              ? { field: "reset_version", value: "number" }
+              : SCREEN_SPACE_SCALAR_SETTINGS.includes(setting) &&
+                  screenSpaceDeclaresOption(intrinsic, setting)
+                ? { field: nativeSettingName(setting), value: "number" }
+                : fail(
+                      `Screen-space task '${intrinsic}' has no settable scalar '${setting}'.`,
+                  ),
     settingCpp: (
         engine: string,
         task: string,

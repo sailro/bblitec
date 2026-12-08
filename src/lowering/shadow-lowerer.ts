@@ -2591,6 +2591,16 @@ ${esmShadows ? "        if (esm) return material;\n" : ""}\
 
 void refresh_shadow_task_meshes(Engine& engine, ShadowGeneratorHandle handle, bool membership_dirty) {
     ShadowGeneratorRecord& generator = ${recordAt("engine.shadow_generators", "handle")};
+    if (generator.caster_meshes_reader) {
+        std::vector<MeshHandle> live = generator.caster_meshes_reader();
+        if (live != generator.caster_meshes) {
+            generator.caster_names = name_meshes(engine, live);
+            generator.caster_meshes = std::move(live);
+            ++generator.caster_list_version;
+${esmShadows ? "            if (generator.filter == ShadowFilter::esm_directional) ++generator.caster_packet_version;\n" : ""}\
+            membership_dirty = true;
+        }
+    }
     ${esmShadows ? "const bool rebuild_all = generator.filter == ShadowFilter::esm_directional;" : "constexpr bool rebuild_all = false;"}
     if (generator.caster_tasks.empty() || (rebuild_all && !membership_dirty)) return;
     // A task entry owns its shader packet and thin binding. Keep the entry,
@@ -2675,12 +2685,32 @@ void set_shadow_task_caster_meshes(
         throw std::runtime_error("Invalid shadow generator handle.");
     }
     ShadowGeneratorRecord& record = ${recordAt("engine.shadow_generators", "generator")};
+    record.caster_meshes_reader = {};
     // The existing leases already name an identical sequence of handles (including generations).
     if (record.caster_meshes != caster_meshes) {
         record.caster_names = name_meshes(engine, caster_meshes);
         record.caster_meshes = std::move(caster_meshes);
     }
     // ESM and the cached CSM refit gate read the supplied array's identity.
+    ++record.caster_list_version;
+${esmShadows ? "    if (record.filter == ShadowFilter::esm_directional) ++record.caster_packet_version;\n" : ""}\
+${shadowTasks ? "    refresh_shadow_task_meshes(engine, generator);\n" : ""}\
+}
+
+void set_shadow_task_caster_meshes(
+    Engine& engine,
+    ShadowGeneratorHandle generator,
+    std::function<std::vector<MeshHandle>()> caster_reader) {
+    if (generator.value >= engine.shadow_generators.size()) {
+        throw std::runtime_error("Invalid shadow generator handle.");
+    }
+    ShadowGeneratorRecord& record = ${recordAt("engine.shadow_generators", "generator")};
+    std::vector<MeshHandle> caster_meshes = caster_reader ? caster_reader() : std::vector<MeshHandle>{};
+    record.caster_meshes_reader = std::move(caster_reader);
+    if (record.caster_meshes != caster_meshes) {
+        record.caster_names = name_meshes(engine, caster_meshes);
+        record.caster_meshes = std::move(caster_meshes);
+    }
     ++record.caster_list_version;
 ${esmShadows ? "    if (record.filter == ShadowFilter::esm_directional) ++record.caster_packet_version;\n" : ""}\
 ${shadowTasks ? "    refresh_shadow_task_meshes(engine, generator);\n" : ""}\
@@ -2798,6 +2828,7 @@ void build_shadow_task(Scene& scene, ShadowGeneratorHandle handle) {
             : layers > 1u ? "csm" + std::to_string(layer) : "pcf";
         task.target = rt;
         task.clear = true;
+        task.auto_mirror = false;
         task.shadow_generator = handle;
         task.depth_layer = layer;${
             csmCache

@@ -475,6 +475,8 @@ struct PinnedVariantKey {
     std::string_view single_light_type;
     bool tone_mapping = false;
     bool has_environment = false;
+    /** Active receiver shadow-filter signature across `scene.lights` (0 when non-receiving). */
+    std::uint32_t shadow_filter = 0;
 #if BBLITE_RECT_AREA_LIGHTS
     /** `scene_rect_area_lighting`: the area arm the scene draws under. */
     std::uint32_t area_lighting = 0;

@@ -24,6 +24,7 @@ import {
     type SpelledField,
     type TypedArrayElement,
 } from "../engine-operations.js";
+import type { AuthoredSpelling } from "./emit-dom.js";
 import type { MarkupQuerySpelling, StoreSpelling } from "./engine-dispatch.js";
 import type {
     IrEngineCreation,
@@ -181,6 +182,9 @@ export interface EngineEmission {
     styleAttribute(call: IrExpression): string | undefined;
     /** The elements of known markup the query `call` finds (the reach's); undefined for another call. */
     markupQuery(call: IrExpression): MarkupQuerySpelling | undefined;
+    /** The authored-markup alternatives for `insertAdjacentHTML`; undefined for another call. */
+    authoredMarkup(call: IrExpression): AuthoredSpelling | undefined;
+    selectorAlternatives(call: IrExpression): readonly string[] | undefined;
     /** The `fetch` call over the packaged files the reach registered, by the URL it selects with; undefined for another call. */
     packagedFetch(
         call: IrExpression,
@@ -568,7 +572,7 @@ export function gpuErrorListenerCpp(
 ): string {
     const [event, listener] = args;
     if (
-        args.length !== 2 ||
+        (args.length !== 2 && args.length !== 3) ||
         !event ||
         !listener ||
         generationValue(event.expression) !== GPU_ERROR_LISTENER.event
@@ -703,6 +707,34 @@ export function spellArgument(
                 : number;
         }
         case "color4": {
+            if (operand.arms) {
+                const spellColor4Arm = (
+                    arm: EngineOperand,
+                ): string | undefined => {
+                    if (arm.arms) {
+                        const thenCpp = spellColor4Arm(arm.arms.then);
+                        const elseCpp = spellColor4Arm(arm.arms.otherwise);
+                        if (thenCpp && elseCpp)
+                            return `(${arm.arms.condition.asBoolean?.() ?? arm.arms.condition.cpp} ? ${thenCpp} : ${elseCpp})`;
+                        return undefined;
+                    }
+                    const armLanes = colorLanes(
+                        generationValue(arm.expression),
+                    );
+                    if (armLanes)
+                        return `bbl::Color4{${armLanes.map(floatLiteral).join(", ")}}`;
+                    if (arm.record && arm.record.names.join() === "r,g,b,a") {
+                        const fs = arm.record.names.map((n) =>
+                            arm.record!.field(n),
+                        );
+                        if (fs.every((f) => f !== undefined))
+                            return `bbl::Color4{${fs.map((f) => `static_cast<float>(${f.asNumber?.() ?? f.cpp})`).join(", ")}}`;
+                    }
+                    return undefined;
+                };
+                const armResult = spellColor4Arm(operand);
+                if (armResult) return armResult;
+            }
             const lanes = colorLanes(generationValue(operand.expression));
             if (lanes)
                 return `bbl::Color4{${lanes.map(floatLiteral).join(", ")}}`;

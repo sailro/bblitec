@@ -70,6 +70,7 @@ import ts from "typescript";
 import { jsToUint32Call } from "./lowering/pinned-operators.js";
 import {
     reachCsmReceiverFactories,
+    reachPcfReceiverPlaneBias,
     type ShadowLightSlot,
 } from "./pinned-shadow-slots.js";
 import { LoweringContext, sharedPinnedContext } from "./lowering/context.js";
@@ -186,6 +187,8 @@ export interface PinnedStandardComposeOptions {
     passFeatures?: number;
     /** `scene.fog`: composes the pin's std-fog fragment as the scene shader. */
     fog?: boolean;
+    /** `enableLinearStandardMaterials`: composes the pin's `std-linear-output` fragment. */
+    linearOutput?: boolean;
     /**
      * `enableRectAreaLights(scene)` installed the scene's Standard hooks:
      * `standard-group-builder.ts` then takes the scene shader context from
@@ -667,8 +670,34 @@ export async function composePinnedStandardVariant(
     // The caster views reach the fog-only context with `fog: false`; the
     // area context keeps its material bit on the word above and drops the
     // shader context here, exactly where the pin drops it.
-    const composedSceneShader =
-        areaContext && shadowOutput ? null : sceneShader;
+    let composedSceneShader: {
+        _features?: number;
+        _fragments?: readonly unknown[];
+        _materialFeatures?: number;
+    } | null = areaContext && shadowOutput ? null : sceneShader;
+    if (options.linearOutput && !shadowOutput) {
+        const linearMod = await importPinnedModule<{
+            enableLinearStandardMaterials: (
+                scene: Record<string, unknown>,
+            ) => void;
+        }>("material/standard/std-linear-output.js");
+        const linearStub: Record<string, unknown> = { _built: false };
+        linearMod.enableLinearStandardMaterials(linearStub);
+        const linearFrag = linearStub._stdLinearOutput;
+        if (!linearFrag) {
+            throw new Error(
+                "Pinned enableLinearStandardMaterials did not install _stdLinearOutput.",
+            );
+        }
+        composedSceneShader = {
+            ...(composedSceneShader ?? {}),
+            _features: (composedSceneShader?._features ?? 0) | 8,
+            _fragments: [
+                ...(composedSceneShader?._fragments ?? []),
+                linearFrag,
+            ],
+        };
+    }
     const colorAlpha = (await pinnedStandardMeshAlpha())(
         shadowOutput,
         options.vertexAlpha ?? options.vertexColors?.vertexAlpha ?? false,
@@ -727,7 +756,11 @@ export async function composePinnedStandardVariant(
         // is non-null; the trigger and why it is the pin's own are stated
         // once, at `reachCsmReceiverFactories`.
         await reachCsmReceiverFactories(shadowLights);
-        const builder = shadowLights.some((slot) => slot.shadowType === "csm")
+        const preparedShadowLights =
+            await reachPcfReceiverPlaneBias(shadowLights);
+        const builder = preparedShadowLights.some(
+            (slot) => slot.shadowType === "csm",
+        )
             ? undefined
             : await importPinnedModule<{
                   loadShadowFragmentFactory(
@@ -738,8 +771,8 @@ export async function composePinnedStandardVariant(
               }>("shader/fragments/shadow-fragment-builder.js");
         fragments.push(
             shadow.createStdShadowFragment(
-                shadowLights,
-                await builder?.loadShadowFragmentFactory(shadowLights),
+                preparedShadowLights,
+                await builder?.loadShadowFragmentFactory(preparedShadowLights),
             ),
         );
     }
@@ -1518,6 +1551,8 @@ export interface StandardSceneCompositionInput {
     /** Packaged `.babylon` material inputs, in load order. */
     babylonAssets: readonly BabylonCompositionAsset[];
     fog: boolean;
+    /** `material:standard-linear` reached (`enableLinearStandardMaterials`). */
+    linearOutput?: boolean;
     /** The area lightings a scene can draw under
      *  (`reachedRectAreaLightings`); an installed one's scene shader context
      *  is the pin's solid or textured area context. */
@@ -2092,6 +2127,7 @@ export async function composeSceneStandardVariants(
                         : {};
                 const baseOptions = {
                     fog: input.fog,
+                    linearOutput: input.linearOutput ?? false,
                     skeleton: input.skeleton ?? false,
                     ...(lighting ? { rectAreaLighting: lighting } : {}),
                     ...vertexColors,
@@ -2155,6 +2191,7 @@ export async function composeSceneStandardVariants(
                             {
                                 ...baseOptions,
                                 fog: false,
+                                linearOutput: false,
                                 passFeatures: view.set,
                                 ...(softTransparentShadow
                                     ? { softTransparentShadow: true }

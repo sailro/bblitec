@@ -40,6 +40,11 @@ void create_depth(GpuState& state, std::uint32_t width, std::uint32_t height) {
     info.type = SDL_GPU_TEXTURETYPE_2D;
     info.format = state.depth_format;
     info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    info.usage |= state.sample_count == SDL_GPU_SAMPLECOUNT_1
+                      ? SDL_GPU_TEXTUREUSAGE_SAMPLER
+                      : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ;
+#endif
     info.width = width;
     info.height = height;
     info.layer_count_or_depth = 1;
@@ -94,7 +99,7 @@ void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t wi
 }
 #endif
 
-#if BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_TRANSMISSION
+#if BBLITE_HAS_PBR_RENDERER && (BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG)
 void create_processed_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
                             std::uint32_t height) {
     if (state.processed_color && state.processed_color_width == width &&
@@ -109,7 +114,9 @@ void create_processed_color(GpuState& state, SDL_GPUTextureFormat format, std::u
     state.processed_color_width = width;
     state.processed_color_height = height;
 }
+#endif
 
+#if BBLITE_HAS_PBR_RENDERER && BBLITE_RENDERER_TRANSMISSION
 void create_transmission_color(GpuState& state) {
     // The pin's refraction grab: the shared fixed-extent, shortened-chain
     // contract (shared GPU helpers), whatever the surface size
@@ -398,8 +405,11 @@ void create_frame_graph_textures(GpuState& state, const Engine& engine,
             target.depth = create_frame_texture(
                 state.device, target.depth_format, samples, target.width, target.height,
                 SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
-                    (record.sampled_depth || record.depth_binding ? SDL_GPU_TEXTUREUSAGE_SAMPLER
-                                                                  : 0),
+                    (record.sampled_depth || record.depth_binding
+                         ? (samples == SDL_GPU_SAMPLECOUNT_1
+                                ? SDL_GPU_TEXTUREUSAGE_SAMPLER
+                                : SDL_GPU_TEXTUREUSAGE_GRAPHICS_STORAGE_READ)
+                         : 0),
                 // One layer per cascade for a cascaded shadow map, one for
                 // every other attachment. `create_render_target` normalises
                 // it, so the record's own invariant is at least one.
@@ -642,7 +652,8 @@ void save_geometry_id_buffer_png(GpuState& state, std::uint32_t width, std::uint
 }
 #endif
 
-#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION || BBLITE_DEPTH_RESOLVE_TASK
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
+    BBLITE_DEPTH_RESOLVE_TASK || BBLITE_RENDERER_VOLUMETRIC_FOG
 SDL_GPUGraphicsPipeline* create_fullscreen_pipeline(SDL_GPUDevice* device,
                                                     const PinnedStage& vertex,
                                                     const PinnedStage& fragment,

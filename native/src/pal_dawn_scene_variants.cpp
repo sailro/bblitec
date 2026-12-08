@@ -106,7 +106,8 @@ WGPUBindGroupLayoutEntry variant_layout_entry(const upstream::PinnedVariantBindi
             binding.kind == upstream::PinnedBindingKind::textureCube ? WGPUTextureViewDimension_Cube
             : binding.kind == upstream::PinnedBindingKind::textureCubeArray
                 ? WGPUTextureViewDimension_CubeArray
-                : WGPUTextureViewDimension_2D;
+            : binding.kind == upstream::PinnedBindingKind::texture3d ? WGPUTextureViewDimension_3D
+                                                                     : WGPUTextureViewDimension_2D;
 #if BBLITE_RECT_AREA_EMISSION
         // The rect-area emission array: filterable float, one layer per
         // processed image.
@@ -430,6 +431,16 @@ PinnedResource pinned_resource_for(DawnState& state, const DawnMesh& mesh, std::
         }
     }
 #endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    if (name == "fogSelfShadowVolume" || name == "fogSelfShadowSampler") {
+        const auto [view, sampler] = volumetric_fog_active_self_shadow_texture(state);
+        return PinnedResource{view, sampler};
+    }
+    if (name == "integrated" || name == "integratedSampler") {
+        const auto [view, sampler] = volumetric_fog_active_integrated_texture(state);
+        return PinnedResource{view, sampler};
+    }
+#endif
     const upstream::MaterialTextureSlot* slot = material_slot_for_binding(name);
     if (slot != nullptr) {
 #if BBLITE_LOCAL_CUBEMAP
@@ -665,6 +676,26 @@ build_pinned_draw_group(DawnState& state, DawnMesh& mesh, std::size_t variant,
         }
 #endif
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+            if (binding.name == "fogSelfShadowSpace") {
+                group_entry.buffer = volumetric_fog_active_self_shadow_space(state);
+                group_entry.size = 64;
+                entries.push_back(group_entry);
+                continue;
+            }
+            if (binding.name == "fogParams") {
+                group_entry.buffer = volumetric_fog_active_params_buffer(state);
+                group_entry.size = 272;
+                entries.push_back(group_entry);
+                continue;
+            }
+            if (binding.name == "fogControl") {
+                group_entry.buffer = volumetric_fog_active_transfer_control(state);
+                group_entry.size = 16;
+                entries.push_back(group_entry);
+                continue;
+            }
+#endif
 #if BBLITE_SHADOWS_ESM
             // The ESM caster's own block, from the generator its view was
             // built for -- the Standard family's arm, for the family that
@@ -1120,6 +1151,26 @@ WGPUBindGroup build_standard_draw_group(
         }
 #endif
         if (binding.kind == upstream::PinnedBindingKind::uniformBuffer) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+            if (binding.name == "fogSelfShadowSpace") {
+                group_entry.buffer = volumetric_fog_active_self_shadow_space(state);
+                group_entry.size = 64;
+                entries.push_back(group_entry);
+                continue;
+            }
+            if (binding.name == "fogParams") {
+                group_entry.buffer = volumetric_fog_active_params_buffer(state);
+                group_entry.size = 272;
+                entries.push_back(group_entry);
+                continue;
+            }
+            if (binding.name == "fogControl") {
+                group_entry.buffer = volumetric_fog_active_transfer_control(state);
+                group_entry.size = 16;
+                entries.push_back(group_entry);
+                continue;
+            }
+#endif
             if (binding.name == "up") {
                 group_entry.buffer = uv_uniforms;
                 group_entry.size = sizeof(upstream::StandardUvTransformUniforms);

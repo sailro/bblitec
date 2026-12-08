@@ -342,6 +342,30 @@ export function readsOnlyAnsweredSceneNodes(
             const key = keyOf(consumer.access);
             if (key === "children") return listUse(consumer.access);
             if (key === "name") return true;
+            if (
+                !lights &&
+                (key === "position" ||
+                    key === "rotation" ||
+                    key === "rotationQuaternion" ||
+                    key === "scaling")
+            ) {
+                let castAway = false;
+                for (
+                    let cur: ts.Node | undefined = expression;
+                    cur && cur !== site.parent;
+                    cur = cur.parent
+                ) {
+                    if (
+                        ts.isAsExpression(cur) &&
+                        pinnedHandleKind(checker.getTypeAtLocation(cur)) ===
+                            undefined
+                    ) {
+                        castAway = true;
+                        break;
+                    }
+                }
+                if (!castAway) return true;
+            }
             return (
                 key !== undefined &&
                 READ_KEYS.has(key) &&

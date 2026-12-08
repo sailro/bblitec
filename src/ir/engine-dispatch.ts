@@ -36,6 +36,7 @@ export type StoreSpelling =
           readonly kind: "pbr-texture";
           readonly slot: PbrTextureSlot;
           readonly view?: true;
+          readonly clear?: true;
       }
     /** A plain post-process effect's settable option, its parameter slot. */
     | { readonly kind: "post-process-param"; readonly slot: number }
@@ -116,6 +117,24 @@ export type StoreSpelling =
           readonly kind: "ssr-setting";
           readonly field: string;
           readonly value: "boolean" | "number";
+      }
+    /** A volumetric fog or fog-extension setting, read or stored. */
+    | {
+          readonly kind: "volumetric-fog-setting";
+          readonly field: string;
+          readonly value: "boolean" | "number" | "color3";
+      }
+    /** A fog volume property, read or stored. */
+    | {
+          readonly kind: "fog-volume-setting";
+          readonly field: string;
+          readonly value:
+              | "boolean"
+              | "number"
+              | "string"
+              | "color3"
+              | "vec3"
+              | "distance-fade";
       }
     /**
      * An SSAO task's normal input: read, or stored as none, an attachment,
@@ -213,6 +232,11 @@ export type StoreSpelling =
           /** The engine's link navigation, run before the first link (`linkNavigationInstallCpp`). */
           readonly linkNavigation: (engine: string) => string;
       }
+    /** Dynamic querySelector selector alternatives (`stringAlternatives`). */
+    | {
+          readonly kind: "selector-alternatives";
+          readonly alternatives: readonly string[];
+      }
     /**
      * A query of an element's known markup: the lowered elements it finds,
      * in document order; where a run chooses the markup, every element of
@@ -274,6 +298,8 @@ export const STORE_SPELLING_KIND = {
     screenSpaceSetting: "screen-space-setting",
     ssaoSetting: "ssao-setting",
     ssrSetting: "ssr-setting",
+    volumetricFogSetting: "volumetric-fog-setting",
+    fogVolumeSetting: "fog-volume-setting",
     ssaoNormal: "ssao-normal",
     auditedStyle: "audited-style",
     animationGroupMask: "animation-group-mask",
@@ -294,6 +320,7 @@ export const STORE_SPELLING_KIND = {
     loweredFlat: "lowered-flat",
     authoredAlternatives: "authored-alternatives",
     markupQuery: "markup-query",
+    selectorAlternatives: "selector-alternatives",
     packagedFetch: "packaged-fetch",
     engineMsaaSamples: "engine-msaa-samples",
 } as const satisfies Record<string, StoreSpelling["kind"]>;

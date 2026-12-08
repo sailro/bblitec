@@ -562,6 +562,148 @@ struct DepthPyramidHandle {
     [[nodiscard]] bool operator==(const DepthPyramidHandle&) const = default;
 };
 
+struct VolumetricFogHandle {
+    std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const VolumetricFogHandle&) const = default;
+};
+
+struct LightCookieHandle {
+    std::uint32_t value = invalid_handle;
+    [[nodiscard]] bool operator==(const LightCookieHandle&) const = default;
+};
+
+enum class VolumetricFogDepthMappingKind : std::uint8_t {
+    linear = 0,
+    log = 1,
+    power = 2,
+};
+
+struct VolumetricFogOptions {
+    std::uint32_t program_id = 0;
+    double density = 0.0;
+    double height = 0.0;
+    double height_falloff = 0.0;
+    double max_density = 1.0;
+    Color3 albedo{1.0f, 1.0f, 1.0f};
+    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    std::optional<LightHandle> sun{};
+    double sun_radiance_scale = 1.0;
+    bool shadows_enabled = true;
+    double anisotropy = 0.0;
+    double max_distance = 100.0;
+    double tile_size = 16.0;
+    double depth_slices = 64.0;
+    VolumetricFogDepthMappingKind depth_mapping_kind = VolumetricFogDepthMappingKind::power;
+    double depth_mapping_exponent = 2.0;
+    double depth_mapping_offset = 0.0;
+    bool ray_distance_sampling = false;
+    bool temporal_reprojection = false;
+    double temporal_history_weight = 0.9;
+    std::uint32_t density_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> density_write_uniforms{};
+};
+
+struct FogVolumeHandle {
+    std::uint32_t value = invalid_handle;
+};
+
+struct VolumetricFogLightEntry {
+    LightHandle light{};
+    double radiance_scale = 1.0;
+    bool has_explicit_shadows = false;
+    bool shadows = false;
+    bool falloff_physical = false;
+};
+
+enum class VolumetricFogMediumTermKind {
+    color_field,
+    environment_ambient,
+    emission_field,
+};
+
+struct VolumetricFogRecord {
+    std::uint32_t program_id = 0;
+    bool enabled = true;
+    bool disposed = false;
+    double density = 0.0;
+    double height = 0.0;
+    double height_falloff = 0.0;
+    double max_density = 1.0;
+    Color3 albedo{1.0f, 1.0f, 1.0f};
+    Color3 ambient_radiance{0.1f, 0.1f, 0.1f};
+    std::optional<LightHandle> sun{};
+    double sun_radiance_scale = 1.0;
+    bool shadows_enabled = true;
+    double anisotropy = 0.0;
+    double max_distance = 100.0;
+    double tile_size = 16.0;
+    double depth_slices = 64.0;
+    VolumetricFogDepthMappingKind depth_mapping_kind = VolumetricFogDepthMappingKind::power;
+    double depth_mapping_exponent = 2.0;
+    double depth_mapping_offset = 0.0;
+    bool ray_distance_sampling = false;
+    bool temporal_reprojection = false;
+    double temporal_history_weight = 0.9;
+    std::uint32_t density_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    bool color_field_enabled = false;
+    std::uint32_t color_field_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> color_field_write_uniforms{};
+    bool emission_field_enabled = false;
+    std::uint32_t emission_field_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> emission_field_write_uniforms{};
+    bool shadow_controls_enabled = false;
+    double shadow_darkening = 0.0;
+    double shadow_hardness = 0.0;
+    double shadowed_ray_intensity = 1.0;
+    bool environment_ambient_enabled = false;
+    double environment_ambient_intensity = 1.0;
+    bool far_field_enabled = false;
+    double far_field_max_opacity = 1.0;
+    double far_field_sky_distance = std::numeric_limits<double>::infinity();
+    bool self_shadow_enabled = false;
+    std::uint32_t self_shadow_resolution = 64;
+    double self_shadow_extent = 40.0;
+    double self_shadow_strength = 1.0;
+    bool self_shadow_surfaces = false;
+    bool volumes_enabled = false;
+    std::vector<FogVolumeHandle> volumes;
+    std::uint32_t volume_uniform_vectors = 0;
+    std::uint32_t volume_mask_count = 0;
+    bool selected_lights_enabled = false;
+    std::vector<VolumetricFogLightEntry> selected_lights;
+    bool clustered_lights_enabled = false;
+    double clustered_radiance_scale = 1.0;
+    bool clustered_falloff_standard = false;
+    bool transparency_enabled = false;
+    std::uint32_t pre_render_frames = 0;
+    std::vector<VolumetricFogMediumTermKind> medium_term_order;
+
+    void record_medium_term(VolumetricFogMediumTermKind kind) {
+        if (std::find(medium_term_order.begin(), medium_term_order.end(), kind) ==
+            medium_term_order.end()) {
+            medium_term_order.push_back(kind);
+        }
+    }
+
+    [[nodiscard]] bool has_medium_terms() const noexcept {
+        return color_field_enabled || emission_field_enabled || environment_ambient_enabled;
+    }
+
+    [[nodiscard]] bool uses_selected_lights() const noexcept {
+        return has_medium_terms() || volumes_enabled || selected_lights_enabled ||
+               clustered_lights_enabled || shadow_controls_enabled;
+    }
+
+    [[nodiscard]] bool phase_free() const noexcept {
+        if (volumes_enabled || clustered_lights_enabled || selected_lights_enabled)
+            return false;
+        if (shadow_controls_enabled)
+            return true;
+        return has_medium_terms() ? true : temporal_reprojection;
+    }
+};
+
 struct SpriteAtlasHandle {
     std::uint32_t value = invalid_handle;
 };
@@ -1970,6 +2112,42 @@ enum class FrameTaskKind {
     ssr,
     ssr_composite,
     generate_mipmaps,
+    msaa_resolve,
+    volumetric_fog_dust,
+    linear_after_opaque,
+    linear_transparent,
+    linear_image_processing,
+};
+
+struct MsaaResolveTaskOptions {
+    std::string name = "msaa-resolve";
+    RenderTargetHandle source_texture{};
+    bool resolve_depth = false;
+    RenderTargetHandle output_target{};
+    RenderTargetHandle depth_target{};
+};
+
+struct VolumetricFogDustTaskOptions {
+    std::string name = "volumetric-fog-dust";
+    VolumetricFogHandle fog{};
+    double count = 4096.0;
+    double radius = 12.0;
+    double size = 0.008;
+    double intensity = 4.0;
+    Vec3d drift{0.0, 0.0, 0.0};
+    double turbulence = 0.2;
+    double twinkle = 0.3;
+    double time_scale = 1.0;
+    double time = 0.0;
+};
+
+struct LinearSceneTasks {
+    RenderTargetHandle scene_texture{};
+    TaskHandle opaque_task{};
+    TaskHandle after_opaque_task{};
+    TaskHandle transparent_task{};
+    TaskHandle image_processing_task{};
+    RenderTargetHandle source{};
 };
 
 struct CubeTextureRecord {
@@ -2253,6 +2431,8 @@ struct FrameTaskRecord {
     SsrTaskOptions ssr;
     SsrCompositeTaskOptions ssr_composite;
     GenerateMipMapsTaskOptions generate_mipmaps;
+    MsaaResolveTaskOptions msaa_resolve;
+    VolumetricFogDustTaskOptions volumetric_fog_dust;
     /** The task retains the scene passed to its factory, independent of registration. */
     std::shared_ptr<SceneState> source_scene{};
     /** Allocated only for a source whose retained UBO is reached by TAA. */
@@ -2783,6 +2963,8 @@ struct PixelsTexture {
     /** `Texture3D.depth` (`createTexture3DFromPixels`): present exactly when the texture is
      *  `dimension: "3d"`, its texels x fastest, then y, then z. */
     std::optional<std::uint32_t> depth;
+    /** True when `rgba` holds single-channel `r8unorm` texels (`createFogVolumeDensityTexture`). */
+    bool single_channel = false;
 };
 
 /** The texels, sampler, transform and encoding a `PixelsTexture` uploads, of either dimension. */
@@ -2902,6 +3084,91 @@ inline bool operator==(const SpriteRenderTexture& left, const SpriteRenderTextur
 // changing the source type.
 using StoredTexture =
     std::variant<FileTexture, PixelsTexture, SolidTexture, RenderTexture, SpriteRenderTexture>;
+
+struct LightCookieOptions {
+    StoredTexture texture{};
+    Vec3d position{0.0, 0.0, 0.0};
+    Vec3d right{1.0, 0.0, 0.0};
+    Vec3d up{0.0, 1.0, 0.0};
+    std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
+    Color3 color{1.0f, 1.0f, 1.0f};
+    bool gamma_space = true;
+};
+
+struct LightCookieRecord {
+    LightHandle light{};
+    StoredTexture texture{};
+    Vec3d position{0.0, 0.0, 0.0};
+    Vec3d right{1.0, 0.0, 0.0};
+    Vec3d up{0.0, 1.0, 0.0};
+    std::array<double, 4> uv_rect{0.0, 0.0, 1.0, 1.0};
+    Color3 color{1.0f, 1.0f, 1.0f};
+    bool gamma_space = true;
+    bool active = true;
+};
+
+struct FogVolumeOptions {
+    std::string name = "fog-volume";
+    std::string shape = "box";
+    Vec3 size{1.0f, 1.0f, 1.0f};
+    bool has_bounds = false;
+    Vec3 bounds_min{};
+    Vec3 bounds_max{};
+    std::string space = "world";
+    bool enabled = true;
+    double density = 0.0;
+    double max_density = 0.0;
+    Color3 albedo{1.0f, 1.0f, 1.0f};
+    double height = 0.0;
+    double height_falloff = 0.0;
+    double edge_fade = 0.0;
+    std::string blend_mode = "additive";
+    bool has_distance_fade = false;
+    std::array<double, 2> distance_fade{0.0, 0.0};
+    std::optional<StoredTexture> density_mask_texture{};
+    Vec3 density_mask_tiling{1.0f, 1.0f, 1.0f};
+    Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
+    std::string density_source_name;
+    std::uint32_t density_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> density_write_uniforms{};
+};
+
+struct FogVolumeRecord {
+    std::string name = "fog-volume";
+    std::string shape = "box";
+    Vec3 size{1.0f, 1.0f, 1.0f};
+    bool has_bounds = false;
+    Vec3 bounds_min{};
+    Vec3 bounds_max{};
+    std::string space = "world";
+    bool enabled = true;
+    bool visible = true;
+    double density = 0.0;
+    double max_density = 0.0;
+    Color3 albedo{1.0f, 1.0f, 1.0f};
+    double height = 0.0;
+    double height_falloff = 0.0;
+    double edge_fade = 0.0;
+    std::string blend_mode = "additive";
+    bool has_distance_fade = false;
+    std::array<double, 2> distance_fade{0.0, 0.0};
+    std::optional<PixelsTexture> density_mask_texture{};
+    Vec3 density_mask_tiling{1.0f, 1.0f, 1.0f};
+    Vec3 density_mask_offset{0.0f, 0.0f, 0.0f};
+    std::string density_source_name;
+    std::uint32_t density_source_id = 0;
+    std::uint32_t density_uniform_offset = 0;
+    std::uint32_t density_uniform_float_count = 0;
+    std::function<void(float*, std::size_t)> density_write_uniforms{};
+    std::uint32_t mask_slot = 0;
+    // SceneNode TRS lanes
+    Vec3d position{0.0, 0.0, 0.0};
+    Vec3 rotation{0.0f, 0.0f, 0.0f};
+    Vec3 scaling{1.0f, 1.0f, 1.0f};
+    bool has_rotation_quaternion = false;
+    Vec4 rotation_quaternion{0.0f, 0.0f, 0.0f, 1.0f};
+    std::uint64_t world_matrix_version = 1;
+};
 
 /**
  * A render target's texture in plain data: the reference its facade
@@ -4404,6 +4671,7 @@ struct CameraControlOptions {
     std::function<bool(const PlatformMouseEvent&)> should_handle_pointer_down;
     std::function<bool()> external_drag_active;
     std::function<bool()> external_pick_pending;
+    bool keyboard = true;
 };
 struct CameraRecord {
     double world_matrix_version = 0.0;
@@ -5950,6 +6218,9 @@ struct Engine {
     std::vector<FrameTaskRecord> frame_tasks;
     std::vector<CubeTextureRecord> cube_textures;
     std::vector<DepthPyramidRecord> depth_pyramids;
+    std::vector<VolumetricFogRecord> volumetric_fogs;
+    std::vector<FogVolumeRecord> fog_volumes;
+    std::vector<LightCookieRecord> light_cookies;
     /** Retired frame-task slots `append_frame_task` reuses. */
     std::vector<std::uint32_t> free_frame_task_slots;
     std::shared_ptr<pal::ComputeCommandEncoder> current_compute_encoder;
@@ -8025,6 +8296,8 @@ struct SceneState {
     bool default_render_task = true;
     TaskHandle default_render_task_handle{};
     std::uint32_t default_render_task_samples = 4;
+    /** Optional `scene._resize` callback wrapped by application code before frame-graph rebuild. */
+    js::Callback<void()> on_resize;
     /** Canvas identity when this scene belongs to an auxiliary surface. */
     std::optional<UiElementHandle> surface_canvas;
     /**
@@ -8171,6 +8444,10 @@ struct SceneState {
     bool topology_rebuild_pending = false;
     std::uint32_t material_family_mask = 0;
     bool transmission_enabled = false;
+    bool linear_standard_materials_enabled = false;
+    std::optional<VolumetricFogHandle> volumetric_fog{};
+    std::shared_ptr<LinearSceneTasks> linear_scene_tasks{};
+    std::vector<LightCookieHandle> light_cookies{};
     js::Callback<bool(PbrTransmissionTransaction)> pbr_transmission_transaction;
     float fog_mode = 0.0f;
     float fog_density = 0.0f;
@@ -8286,12 +8563,18 @@ struct Scene {
     bool& topology_rebuild_pending;
     std::uint32_t& material_family_mask;
     bool& transmission_enabled;
+    bool& linear_standard_materials_enabled;
+    std::optional<VolumetricFogHandle>& volumetric_fog;
     float& fog_mode;
     float& fog_density;
     float& fog_start;
     float& fog_end;
     Color3& fog_color;
     Vec4& clip_plane;
+
+    [[nodiscard]] bool linear_scene_color_enabled() const noexcept {
+        return transmission_enabled || volumetric_fog.has_value();
+    }
 
     Scene() : Scene(js::make_gc_shared<SceneState>()) {}
 
@@ -8359,7 +8642,9 @@ private:
           render_topology_version(state->render_topology_version),
           topology_rebuild_pending(state->topology_rebuild_pending),
           material_family_mask(state->material_family_mask),
-          transmission_enabled(state->transmission_enabled), fog_mode(state->fog_mode),
+          transmission_enabled(state->transmission_enabled),
+          linear_standard_materials_enabled(state->linear_standard_materials_enabled),
+          volumetric_fog(state->volumetric_fog), fog_mode(state->fog_mode),
           fog_density(state->fog_density), fog_start(state->fog_start), fog_end(state->fog_end),
           fog_color(state->fog_color), clip_plane(state->clip_plane) {}
 };
@@ -8483,6 +8768,8 @@ inline void rebuild_canvas_task_targets(Engine& engine) {
     for (const std::shared_ptr<Scene>& scene : engine.scenes()) {
         if (!scene || !scene_on_surface(*scene, std::nullopt))
             continue;
+        if (scene->state && scene->state->on_resize)
+            scene->state->on_resize();
         for (const TaskHandle handle : scene->frame_passes()) {
             if (handle_at(engine.frame_tasks, handle).record_state ==
                 FrameTaskRecordState::pending_build)
@@ -9955,6 +10242,547 @@ inline TaskHandle enable_ssr_reduced_resolution(Engine& engine, TaskHandle task)
     }
     return task;
 }
+
+inline VolumetricFogHandle enable_volumetric_fog(Engine& engine, Scene& scene,
+                                                 const VolumetricFogOptions& options) {
+    VolumetricFogRecord record{};
+    record.program_id = options.program_id;
+    record.enabled = true;
+    record.disposed = false;
+    record.density = options.density;
+    record.height = options.height;
+    record.height_falloff = options.height_falloff;
+    record.max_density = options.max_density;
+    record.albedo = options.albedo;
+    record.ambient_radiance = options.ambient_radiance;
+    record.sun = options.sun;
+    record.sun_radiance_scale = options.sun_radiance_scale;
+    record.shadows_enabled = options.shadows_enabled;
+    record.anisotropy = options.anisotropy;
+    record.max_distance = options.max_distance;
+    record.tile_size = options.tile_size;
+    record.depth_slices = options.depth_slices;
+    record.depth_mapping_kind = options.depth_mapping_kind;
+    record.depth_mapping_exponent = options.depth_mapping_exponent;
+    record.depth_mapping_offset = options.depth_mapping_offset;
+    record.ray_distance_sampling = options.ray_distance_sampling;
+    record.temporal_reprojection = options.temporal_reprojection;
+    record.temporal_history_weight = options.temporal_history_weight;
+    record.density_uniform_float_count = options.density_uniform_float_count;
+    record.density_write_uniforms = options.density_write_uniforms;
+    const VolumetricFogHandle handle{static_cast<std::uint32_t>(engine.volumetric_fogs.size())};
+    engine.volumetric_fogs.push_back(std::move(record));
+    scene.volumetric_fog = handle;
+    return handle;
+}
+
+inline void dispose_volumetric_fog(Engine& engine, VolumetricFogHandle fog) {
+    handle_at(engine.volumetric_fogs, fog).disposed = true;
+}
+
+inline void
+enable_volumetric_fog_color_field(Engine& engine, VolumetricFogHandle fog,
+                                  std::uint32_t uniform_float_count,
+                                  std::function<void(float*, std::size_t)> write_uniforms = {}) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.color_field_enabled = true;
+    record.color_field_uniform_float_count = uniform_float_count;
+    record.color_field_write_uniforms = std::move(write_uniforms);
+    record.record_medium_term(VolumetricFogMediumTermKind::color_field);
+}
+
+inline void
+enable_volumetric_fog_emission_field(Engine& engine, VolumetricFogHandle fog,
+                                     std::uint32_t uniform_float_count,
+                                     std::function<void(float*, std::size_t)> write_uniforms = {}) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.emission_field_enabled = true;
+    record.emission_field_uniform_float_count = uniform_float_count;
+    record.emission_field_write_uniforms = std::move(write_uniforms);
+    record.record_medium_term(VolumetricFogMediumTermKind::emission_field);
+}
+
+inline VolumetricFogHandle enable_volumetric_fog_shadow_controls(Engine& engine,
+                                                                 VolumetricFogHandle fog,
+                                                                 double shadow_darkening,
+                                                                 double shadow_hardness,
+                                                                 double shadowed_ray_intensity) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.shadow_controls_enabled = true;
+    record.shadow_darkening = shadow_darkening;
+    record.shadow_hardness = shadow_hardness;
+    record.shadowed_ray_intensity = shadowed_ray_intensity;
+    return fog;
+}
+
+inline VolumetricFogHandle enable_volumetric_fog_environment_ambient(Engine& engine,
+                                                                     VolumetricFogHandle fog,
+                                                                     double intensity) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.environment_ambient_enabled = true;
+    record.environment_ambient_intensity = intensity;
+    record.record_medium_term(VolumetricFogMediumTermKind::environment_ambient);
+    return fog;
+}
+
+inline VolumetricFogHandle enable_volumetric_fog_far_field(Engine& engine, VolumetricFogHandle fog,
+                                                           double max_opacity,
+                                                           double sky_distance) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.far_field_enabled = true;
+    record.far_field_max_opacity = max_opacity;
+    record.far_field_sky_distance = sky_distance;
+    return fog;
+}
+
+inline VolumetricFogHandle enable_volumetric_fog_self_shadowing(Engine& engine,
+                                                                VolumetricFogHandle fog,
+                                                                std::uint32_t resolution,
+                                                                double extent, double strength,
+                                                                bool surfaces) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.self_shadow_enabled = true;
+    record.self_shadow_resolution = resolution;
+    record.self_shadow_extent = extent;
+    record.self_shadow_strength = strength;
+    record.self_shadow_surfaces = surfaces;
+    return fog;
+}
+
+inline void enable_linear_standard_materials(Scene& scene) {
+    scene.linear_standard_materials_enabled = true;
+}
+
+inline TaskHandle create_msaa_resolve_task(Engine& engine, Scene&, MsaaResolveTaskOptions options) {
+    const RenderTargetRecord& src = handle_at(engine.render_targets, options.source_texture);
+    RenderTargetOptions color_desc;
+    color_desc.samples = 1;
+    color_desc.has_color = true;
+    color_desc.has_depth = false;
+    color_desc.format = src.has_format ? src.format : TextureFormatClass::rgba16_float;
+    color_desc.has_format = true;
+    color_desc.scale_source = options.source_texture;
+    color_desc.width_ratio = 1.0;
+    color_desc.height_ratio = 1.0;
+    options.output_target = create_render_target(engine, color_desc);
+    if (options.resolve_depth) {
+        RenderTargetOptions depth_desc;
+        depth_desc.samples = 1;
+        depth_desc.has_color = false;
+        depth_desc.has_depth = true;
+        depth_desc.depth_format = DepthTextureFormat::depth32_float;
+        depth_desc.scale_source = options.source_texture;
+        depth_desc.width_ratio = 1.0;
+        depth_desc.height_ratio = 1.0;
+        options.depth_target = create_render_target(engine, depth_desc);
+    }
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::msaa_resolve;
+    task.msaa_resolve = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+inline TaskHandle create_volumetric_fog_dust_task(Engine& engine,
+                                                  VolumetricFogDustTaskOptions options) {
+    (void)handle_at(engine.volumetric_fogs, options.fog);
+    FrameTaskRecord task;
+    task.kind = FrameTaskKind::volumetric_fog_dust;
+    task.volumetric_fog_dust = std::move(options);
+    return append_frame_task(engine, std::move(task));
+}
+
+TaskHandle create_render_task(Engine& engine, Scene& scene, RenderTaskOptions options);
+
+inline std::shared_ptr<LinearSceneTasks> split_linear_scene_tasks(Scene& scene, Engine& engine) {
+    RenderTargetOptions scene_desc;
+    scene_desc.samples = scene.state->default_render_task_samples;
+    scene_desc.has_color = true;
+    scene_desc.has_depth = true;
+    scene_desc.format = TextureFormatClass::rgba16_float;
+    scene_desc.has_format = true;
+    scene_desc.scale_source = engine.swapchain_target;
+    scene_desc.width_ratio = 1.0;
+    scene_desc.height_ratio = 1.0;
+    RenderTargetHandle scene_rt = create_render_target(engine, scene_desc);
+    TaskHandle opaque_task{};
+    for (const TaskHandle t : scene.tasks) {
+        const FrameTaskRecord& rec = handle_at(engine.frame_tasks, t);
+        if (rec.kind == FrameTaskKind::render) {
+            opaque_task = t;
+            break;
+        }
+    }
+    if (opaque_task.value == invalid_handle) {
+        RenderTaskOptions ro{};
+        ro.name = "scene";
+        ro.target = scene_rt;
+        ro.auto_mirror = true;
+        ro.clear = true;
+        opaque_task = create_render_task(engine, scene, std::move(ro));
+        scene.tasks.push_back(opaque_task);
+    }
+    FrameTaskRecord after_rec;
+    after_rec.kind = FrameTaskKind::linear_after_opaque;
+    const TaskHandle after_task = append_frame_task(engine, std::move(after_rec));
+    FrameTaskRecord trans_rec;
+    trans_rec.kind = FrameTaskKind::linear_transparent;
+    const TaskHandle trans_task = append_frame_task(engine, std::move(trans_rec));
+    FrameTaskRecord present_rec;
+    present_rec.kind = FrameTaskKind::linear_image_processing;
+    const TaskHandle present_task = append_frame_task(engine, std::move(present_rec));
+    scene.tasks.push_back(after_task);
+    scene.tasks.push_back(trans_task);
+    scene.tasks.push_back(present_task);
+    auto stages = std::make_shared<LinearSceneTasks>();
+    stages->scene_texture = scene_rt;
+    stages->opaque_task = opaque_task;
+    stages->after_opaque_task = after_task;
+    stages->transparent_task = trans_task;
+    stages->image_processing_task = present_task;
+    stages->source = scene_rt;
+    scene.state->linear_scene_tasks = stages;
+    return stages;
+}
+
+inline LightCookieHandle enable_light_cookie(Engine& engine, Scene& scene, LightHandle light,
+                                             LightCookieOptions options) {
+    (void)handle_at(engine.lights, light);
+    LightCookieRecord record;
+    record.light = light;
+    record.texture = std::move(options.texture);
+    record.position = options.position;
+    record.right = options.right;
+    record.up = options.up;
+    record.uv_rect = options.uv_rect;
+    record.color = options.color;
+    record.gamma_space = options.gamma_space;
+    record.active = true;
+    engine.light_cookies.push_back(std::move(record));
+    const LightCookieHandle handle{static_cast<std::uint32_t>(engine.light_cookies.size() - 1)};
+    scene.state->light_cookies.push_back(handle);
+    return handle;
+}
+
+inline void disable_light_cookie(Engine& engine, Scene& scene, LightCookieHandle cookie) {
+    handle_at(engine.light_cookies, cookie).active = false;
+    auto& list = scene.state->light_cookies;
+    list.erase(std::remove(list.begin(), list.end(), cookie), list.end());
+}
+
+inline js::TypedArray<std::uint8_t>
+create_fog_volume_noise_data(std::uint32_t size, std::uint32_t frequency, std::uint32_t octaves,
+                             double contrast, std::uint32_t seed) {
+    if (size == 0 || frequency == 0 || octaves == 0) {
+        throw std::runtime_error(
+            "Fog noise requires a positive integer size, frequency and octave count.");
+    }
+    const auto hash = [seed](std::int32_t x, std::int32_t y, std::int32_t z,
+                             std::int32_t period) -> double {
+        const auto mod = [period](std::int32_t v) -> std::uint32_t {
+            const std::int32_t r = ((v % period) + period) % period;
+            return static_cast<std::uint32_t>(r);
+        };
+        std::uint32_t h = (mod(x) * 374761393u) ^ (mod(y) * 668265263u);
+        h ^= (mod(z) * 2147483647u) ^ seed;
+        h = (h ^ (h >> 13u)) * 1274126177u;
+        return static_cast<double>(h ^ (h >> 16u)) / 4294967296.0;
+    };
+    const auto smooth = [](double t) -> double { return t * t * (3.0 - 2.0 * t); };
+    const auto lerp = [](double a, double b, double t) -> double { return a + (b - a) * t; };
+    const std::size_t total_voxels = static_cast<std::size_t>(size) *
+                                     static_cast<std::size_t>(size) *
+                                     static_cast<std::size_t>(size);
+    js::TypedArray<std::uint8_t> out(total_voxels);
+    std::size_t idx = 0;
+    const double inv_size = 1.0 / static_cast<double>(size);
+    for (std::uint32_t z = 0; z < size; ++z) {
+        for (std::uint32_t y = 0; y < size; ++y) {
+            for (std::uint32_t x = 0; x < size; ++x) {
+                double value = 0.0;
+                double amplitude = 0.5;
+                double total = 0.0;
+                for (std::uint32_t octave = 0; octave < octaves; ++octave) {
+                    const std::int32_t period = static_cast<std::int32_t>(frequency << octave);
+                    const double fx = static_cast<double>(x) * inv_size * period;
+                    const double fy = static_cast<double>(y) * inv_size * period;
+                    const double fz = static_cast<double>(z) * inv_size * period;
+                    const std::int32_t ix = static_cast<std::int32_t>(std::floor(fx));
+                    const std::int32_t iy = static_cast<std::int32_t>(std::floor(fy));
+                    const std::int32_t iz = static_cast<std::int32_t>(std::floor(fz));
+                    const double tx = smooth(fx - ix);
+                    const double ty = smooth(fy - iy);
+                    const double tz = smooth(fz - iz);
+                    const auto corner = [&](std::int32_t dx, std::int32_t dy,
+                                            std::int32_t dz) -> double {
+                        return hash(ix + dx, iy + dy, iz + dz, period);
+                    };
+                    const double n = lerp(lerp(lerp(corner(0, 0, 0), corner(1, 0, 0), tx),
+                                               lerp(corner(0, 1, 0), corner(1, 1, 0), tx), ty),
+                                          lerp(lerp(corner(0, 0, 1), corner(1, 0, 1), tx),
+                                               lerp(corner(0, 1, 1), corner(1, 1, 1), tx), ty),
+                                          tz);
+                    value += n * amplitude;
+                    total += amplitude;
+                    amplitude *= 0.5;
+                }
+                const double shaped =
+                    (std::min)(1.0, (std::max)(0.0, (value / total - 0.5) * contrast + 0.5));
+                out.store(idx++, static_cast<std::uint8_t>(std::floor(shaped * 255.0 + 0.5)));
+            }
+        }
+    }
+    return out;
+}
+
+inline PixelsTexture create_fog_volume_density_texture(Engine& engine, std::uint32_t width,
+                                                       std::uint32_t height, std::uint32_t depth,
+                                                       const js::U8Array& data) {
+    const std::size_t expected = static_cast<std::size_t>(width) * height * depth;
+    if (width == 0 || height == 0 || depth == 0 || data.size() != expected) {
+        throw std::runtime_error(
+            "Fog density texture data must hold width * height * depth bytes.");
+    }
+    std::vector<std::uint8_t> bytes(expected);
+    for (std::size_t i = 0; i < expected; ++i) {
+        bytes[i] = data[i];
+    }
+    PixelsTexture tex{};
+    tex.rgba = std::move(bytes);
+    tex.width = width;
+    tex.height = height;
+    tex.depth = depth;
+    tex.single_channel = true;
+    tex.identity = engine.next_pixels_texture_identity++;
+    tex.sampler.address_u = TextureAddressMode::repeat;
+    tex.sampler.address_v = TextureAddressMode::repeat;
+    tex.sampler.min_filter = TextureFilter::linear;
+    tex.sampler.mag_filter = TextureFilter::linear;
+    return tex;
+}
+
+inline FogVolumeHandle create_fog_volume(Engine& engine, const FogVolumeOptions& options) {
+    FogVolumeRecord rec{};
+    rec.name = options.name;
+    rec.shape = options.shape;
+    rec.size = options.size;
+    rec.has_bounds = options.has_bounds;
+    rec.bounds_min = options.bounds_min;
+    rec.bounds_max = options.bounds_max;
+    rec.space = options.space;
+    rec.enabled = options.enabled;
+    rec.visible = true;
+    rec.density = options.density;
+    rec.max_density = options.max_density;
+    rec.albedo = options.albedo;
+    rec.height = options.height;
+    rec.height_falloff = options.height_falloff;
+    rec.edge_fade = options.edge_fade;
+    rec.blend_mode = options.blend_mode;
+    rec.has_distance_fade = options.has_distance_fade;
+    rec.distance_fade = options.distance_fade;
+    if (options.density_mask_texture) {
+        if (const auto* px = std::get_if<PixelsTexture>(&*options.density_mask_texture)) {
+            rec.density_mask_texture = *px;
+        }
+    }
+    rec.density_mask_tiling = options.density_mask_tiling;
+    rec.density_mask_offset = options.density_mask_offset;
+    rec.density_source_name = options.density_source_name;
+    rec.density_uniform_float_count = options.density_uniform_float_count;
+    rec.density_write_uniforms = options.density_write_uniforms;
+    const FogVolumeHandle handle{static_cast<std::uint32_t>(engine.fog_volumes.size())};
+    engine.fog_volumes.push_back(std::move(rec));
+    return handle;
+}
+
+inline void enable_volumetric_fog_volumes(Engine& engine, VolumetricFogHandle fog,
+                                          const std::vector<FogVolumeHandle>& volumes) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.volumes_enabled = true;
+    record.volumes = volumes;
+    std::vector<std::uint64_t> mask_ids;
+    std::vector<std::string> source_names;
+    std::uint32_t vectors = 1u + static_cast<std::uint32_t>(volumes.size()) * 12u;
+    for (const FogVolumeHandle vh : volumes) {
+        FogVolumeRecord& v = handle_at(engine.fog_volumes, vh);
+        if (!v.density_source_name.empty()) {
+            auto it = std::find(source_names.begin(), source_names.end(), v.density_source_name);
+            if (it == source_names.end()) {
+                source_names.push_back(v.density_source_name);
+                v.density_source_id = static_cast<std::uint32_t>(source_names.size());
+            } else {
+                v.density_source_id =
+                    static_cast<std::uint32_t>(std::distance(source_names.begin(), it) + 1);
+            }
+        } else {
+            v.density_source_id = 0;
+        }
+        v.density_uniform_offset = vectors;
+        vectors += v.density_uniform_float_count / 4u;
+        if (v.density_mask_texture) {
+            const std::uint64_t id = v.density_mask_texture->identity;
+            auto it = std::find(mask_ids.begin(), mask_ids.end(), id);
+            if (it == mask_ids.end()) {
+                mask_ids.push_back(id);
+                v.mask_slot = static_cast<std::uint32_t>(mask_ids.size());
+            } else {
+                v.mask_slot = static_cast<std::uint32_t>(std::distance(mask_ids.begin(), it) + 1);
+            }
+        } else {
+            v.mask_slot = 0;
+        }
+    }
+    record.volume_uniform_vectors = vectors;
+    record.volume_mask_count = static_cast<std::uint32_t>(mask_ids.size());
+}
+
+inline void enable_volumetric_fog_lights(Engine& engine, VolumetricFogHandle fog,
+                                         std::vector<VolumetricFogLightEntry> entries) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    for (auto& entry : entries) {
+        if (!entry.has_explicit_shadows && entry.light.value < engine.lights.size()) {
+            entry.shadows =
+                engine.lights[entry.light.value].shadow_generator.value != invalid_handle;
+        }
+    }
+    record.selected_lights_enabled = true;
+    record.selected_lights = std::move(entries);
+    if (record.selected_lights.size() == 1 &&
+        record.selected_lights[0].light.value < engine.lights.size() &&
+        engine.lights[record.selected_lights[0].light.value].kind == LightKind::directional) {
+        record.sun = record.selected_lights[0].light;
+    }
+}
+
+inline void enable_volumetric_fog_clustered_lights(Engine& engine, VolumetricFogHandle fog,
+                                                   ClusteredLightContainerHandle /*container*/,
+                                                   double radiance_scale, bool falloff_standard) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.clustered_lights_enabled = true;
+    record.clustered_radiance_scale = radiance_scale;
+    record.clustered_falloff_standard = falloff_standard;
+}
+
+inline void enable_volumetric_fog_transparency(Engine& engine, VolumetricFogHandle fog) {
+    VolumetricFogRecord& record = handle_at(engine.volumetric_fogs, fog);
+    record.transparency_enabled = true;
+}
+
+inline void enable_pcf_receiver_plane_bias(Engine& engine, ShadowGeneratorHandle generator) {
+    handle_at(engine.shadow_generators, generator).receiver_plane_bias = true;
+}
+
+inline void set_volumetric_fog_program_id(Engine& engine, VolumetricFogHandle fog,
+                                          std::uint32_t program_id) {
+    handle_at(engine.volumetric_fogs, fog).program_id = program_id;
+}
+
+/** 0 = none, 1 = esm, 2 = pcf, 3 = csm. */
+[[nodiscard]] inline std::uint32_t
+light_shadow_filter_index(const Engine& engine, const std::optional<LightHandle>& light) {
+    if (!light || light->value >= engine.lights.size())
+        return 0u;
+    const ShadowGeneratorHandle sg = engine.lights[light->value].shadow_generator;
+    if (sg.value == invalid_handle || sg.value >= engine.shadow_generators.size())
+        return 0u;
+    switch (engine.shadow_generators[sg.value].filter) {
+    case ShadowFilter::esm_directional:
+        return 1u;
+    case ShadowFilter::pcf_directional:
+    case ShadowFilter::pcf_spot:
+        return 2u;
+    case ShadowFilter::csm_directional:
+        return 3u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] inline std::string light_type_name(const Engine& engine, LightHandle light) {
+    switch (handle_at(engine.lights, light).kind) {
+    case LightKind::directional:
+        return "directional";
+    case LightKind::hemispheric:
+        return "hemispheric";
+    case LightKind::point:
+        return "point";
+    case LightKind::spot:
+        return "spot";
+    case LightKind::rect_area:
+        return "rectArea";
+    }
+    return "directional";
+}
+
+inline void set_fog_volume_position(Engine& engine, FogVolumeHandle volume, Vec3d position) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    v.position = position;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_position_component(Engine& engine, FogVolumeHandle volume,
+                                              std::uint32_t axis, double value) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    if (axis == 0)
+        v.position.x = value;
+    else if (axis == 1)
+        v.position.y = value;
+    else if (axis == 2)
+        v.position.z = value;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_rotation(Engine& engine, FogVolumeHandle volume, Vec3 rotation) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    v.rotation = rotation;
+    v.has_rotation_quaternion = false;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_rotation_component(Engine& engine, FogVolumeHandle volume,
+                                              std::uint32_t axis, float value) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    if (axis == 0)
+        v.rotation.x = value;
+    else if (axis == 1)
+        v.rotation.y = value;
+    else if (axis == 2)
+        v.rotation.z = value;
+    v.has_rotation_quaternion = false;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_rotation_quaternion(Engine& engine, FogVolumeHandle volume, Vec4 q) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    v.rotation_quaternion = q;
+    v.has_rotation_quaternion = true;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_rotation_quaternion_component(Engine& engine, FogVolumeHandle volume,
+                                                         std::uint32_t axis, float value) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    if (axis == 0)
+        v.rotation_quaternion.x = value;
+    else if (axis == 1)
+        v.rotation_quaternion.y = value;
+    else if (axis == 2)
+        v.rotation_quaternion.z = value;
+    else if (axis == 3)
+        v.rotation_quaternion.w = value;
+    v.has_rotation_quaternion = true;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_scaling(Engine& engine, FogVolumeHandle volume, Vec3 scaling) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    v.scaling = scaling;
+    ++v.world_matrix_version;
+}
+inline void set_fog_volume_scaling_component(Engine& engine, FogVolumeHandle volume,
+                                             std::uint32_t axis, float value) {
+    FogVolumeRecord& v = handle_at(engine.fog_volumes, volume);
+    if (axis == 0)
+        v.scaling.x = value;
+    else if (axis == 1)
+        v.scaling.y = value;
+    else if (axis == 2)
+        v.scaling.z = value;
+    ++v.world_matrix_version;
+}
 RenderTargetTexture create_render_target_texture(Engine& engine, RenderTargetOptions options,
                                                  bool surface_sized = false);
 std::uint32_t render_target_dimension(double value);
@@ -10005,6 +10833,7 @@ RenderTextureRef geometry_task_depth_texture(TaskHandle task);
 void add_task(Scene& scene, TaskHandle task);
 void add_task_at_start(Scene& scene, TaskHandle task);
 void add_task_after(Scene& scene, TaskHandle task, TaskHandle after);
+void add_task_before(Scene& scene, TaskHandle task, TaskHandle before);
 /** `buildFrameGraphTask(getFrameGraph(scene), task)`: record a task added to a live scene. */
 void build_frame_graph_task(Scene& scene, TaskHandle task);
 /** `addTask`/`addTaskAtStart` where the scene may already be registered. */
@@ -10016,6 +10845,7 @@ void require_executable_task(const FrameTaskRecord& task);
 void add_task(FrameGraphContext& context, TaskHandle task);
 void add_task_at_start(FrameGraphContext& context, TaskHandle task);
 void add_task_after(FrameGraphContext& context, TaskHandle task, TaskHandle after);
+void add_task_before(FrameGraphContext& context, TaskHandle task, TaskHandle before);
 bool remove_task(FrameGraphContext& context, TaskHandle task);
 
 /**
@@ -10161,6 +10991,8 @@ void refresh_shadow_task_meshes(Engine& engine, ShadowGeneratorHandle generator,
                                 bool membership_dirty = true);
 void set_shadow_task_caster_meshes(Engine& engine, ShadowGeneratorHandle generator,
                                    std::vector<MeshHandle> caster_meshes);
+void set_shadow_task_caster_meshes(Engine& engine, ShadowGeneratorHandle generator,
+                                   std::function<std::vector<MeshHandle>()> caster_reader);
 void enable_morph_target_shadows(Engine& engine, ShadowGeneratorHandle generator);
 void enable_skeleton_shadows(Engine& engine, ShadowGeneratorHandle generator);
 void add_render_task_mesh(Engine& engine, TaskHandle task, MeshHandle mesh, MaterialHandle material,
@@ -10301,7 +11133,27 @@ void dispose_mesh_gpu(Engine& engine, MeshHandle mesh);
 void remove_from_scene(Scene& scene, const SceneNodeHandle& node);
 void on_before_render(Scene& scene, js::Callback<void(double)> callback);
 void run_scene_before_render(Scene& scene, double delta_ms);
+inline void render_frame_step(Engine& engine, double delta_ms) {
+    for (const std::shared_ptr<Scene>& scene : engine.scenes()) {
+        if (!scene)
+            continue;
+        run_scene_before_render(*scene, delta_ms);
+        if (scene->volumetric_fog && scene->volumetric_fog->value < engine.volumetric_fogs.size()) {
+            auto& fog = engine.volumetric_fogs[scene->volumetric_fog->value];
+            if (fog.enabled && !fog.disposed && fog.temporal_reprojection) {
+                ++fog.pre_render_frames;
+            }
+        }
+    }
+}
 void on_scene_dispose(Scene& scene, js::Callback<void()> callback);
+inline js::Callback<void()> scene_resize_callback(const Scene& scene) {
+    return scene.state ? scene.state->on_resize : js::Callback<void()>{};
+}
+inline void set_scene_resize_callback(Scene& scene, js::Callback<void()> callback) {
+    if (scene.state)
+        scene.state->on_resize = std::move(callback);
+}
 
 // The scene's own lists the pin reaches as arrays (`scene._beforeRender`,
 // `_disposables`, `_renderables`: SceneState::before_render, disposables,

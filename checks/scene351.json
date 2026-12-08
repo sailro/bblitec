@@ -1,0 +1,13 @@
+{
+  "scene": "scene351",
+  "notes": "Volumetric fog atmosphere: verifies golden parity, temporal stability, and backend agreement across SDL_GPU and Dawn.",
+  "capture": false,
+  "phases": [
+    { "id": "baseline", "frame": 48 },
+    { "id": "later", "frame": 72 }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "baseline", "max": 0.001, "foregroundMax": 0.001 },
+    { "kind": "backends-agree", "phase": "*", "imageMad": 0.001 }
+  ]
+}

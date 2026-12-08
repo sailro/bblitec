@@ -2866,6 +2866,15 @@ template <typename T, typename F> T native_find(js::Array<T> values, F&& callbac
     }
     return T();
 }
+template <typename T, typename F> Value native_find_value(js::Array<T> values, F&& callback) {
+    const auto size = values.size();
+    for (std::size_t index = 0; index < size && index < values.size(); ++index) {
+        T element = values[index];
+        if (callback(element, static_cast<double>(index)))
+            return box(std::move(element));
+    }
+    return Value();
+}
 template <typename T, typename F> js::Array<T> native_filter(js::Array<T> values, F&& callback) {
     js::Array<T> kept;
     const auto size = values.size();
@@ -7243,7 +7252,13 @@ inline void call_event_method(const Value& event, std::string_view name) {
     static_cast<void>(call(method, event, Array<Value>{}));
 }
 
+inline std::string& document_title() {
+    static std::string title;
+    return title;
+}
+
 } // namespace bbl::ir
+
 namespace bbl::js::gc {
 /** A binding owns an edge exactly when its value can. */
 template <typename T> struct Traceable<ir::Binding<T>> : Traceable<T> {};

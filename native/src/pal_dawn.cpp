@@ -1194,8 +1194,9 @@ public:
         // rgba16float for transmission frames whose multisampled texture
         // feeds the grab and the per-sample image processing) and the
         // browser's depth24plus-stencil8 depth buffer.
-        state.frame_color_format =
-            scene.transmission_enabled ? WGPUTextureFormat_RGBA16Float : state.surface_format;
+        state.frame_color_format = scene.linear_scene_color_enabled()
+                                       ? WGPUTextureFormat_RGBA16Float
+                                       : state.surface_format;
         recreate_dawn_scene_targets(state, scene, width, height);
         if (scene.transmission_enabled) {
             // The pinned refraction target: the shared fixed-extent,
@@ -1443,6 +1444,11 @@ public:
             while (preparation.advance())
                 co_yield false;
         }
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        if (scene.volumetric_fog) {
+            prepare_volumetric_fog_surfaces_before_opaque(state, engine, scene);
+        }
+#endif
         // Each draw's per-material blocks and group, which the first frame
         // would otherwise create before writing their contents. They read
         // realm records, so they are made here between yields.
@@ -2567,11 +2573,17 @@ public:
             write_material_uniforms(render_plan.draw_lists.transparent,
                                     current_frame().frame_pass_matrices);
             const bool transmission = scene.transmission_enabled;
+            const bool linear_scene = scene.linear_scene_color_enabled();
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+            if (scene.volumetric_fog) {
+                prepare_volumetric_fog_surfaces_before_opaque(state, engine, scene);
+            }
+#endif
             // The scene's own pass configures no clear colour.
             const Color4 clear_color = scene_pass_clear_color(scene);
             WGPURenderPassColorAttachment color_attachment = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
             color_attachment.view = state.msaa_color_view;
-            if (transmission) {
+            if (linear_scene) {
                 // The linear frame keeps its multisampled texture for the
                 // grab and the per-sample image processing; the clear
                 // color inverts the image processing exactly like the
@@ -2617,7 +2629,7 @@ public:
             WGPURenderPassDepthStencilAttachment depth_attachment{};
             depth_attachment.view = state.depth_view;
             depth_attachment.depthLoadOp = WGPULoadOp_Clear;
-            depth_attachment.depthStoreOp = transmission ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
+            depth_attachment.depthStoreOp = linear_scene ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
             depth_attachment.depthClearValue = upstream::pinned_depth_clear;
             depth_attachment.stencilLoadOp = WGPULoadOp_Clear;
             depth_attachment.stencilStoreOp = WGPUStoreOp_Discard;
@@ -2780,30 +2792,39 @@ public:
 #endif
                     break;
                 case upstream::RenderStage::transparent:
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                    if (scene.volumetric_fog && camera) {
+                        restart_scene_pass([&] {
+                            record_volumetric_fog_phase(state, engine, scene, *camera, encoder,
+                                                        state.msaa_color_view,
+                                                        state.depth_only_view, width, height);
+                        });
+                    }
+#endif
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
-                {
-                    TransparentOrder order(camera, current_frame().frame_camera.view);
-                    order.add_meshes(render_plan.draw_lists.transparent, engine);
+                    {
+                        TransparentOrder order(camera, current_frame().frame_camera.view);
+                        order.add_meshes(render_plan.draw_lists.transparent, engine);
 #if BBLITE_HAS_BILLBOARDS
-                    order.add_billboards(engine, state.billboard_passes);
+                        order.add_billboards(engine, state.billboard_passes);
 #endif
 #if BBLITE_EXTERNAL_RENDERABLES
-                    if (externals)
-                        order.add_externals(*externals, scene);
+                        if (externals)
+                            order.add_externals(*externals, scene);
 #endif
-                    draw_transparent_bucket(
-                        order, render_plan.draw_lists.transparent, draw_render_list,
-                        [&]([[maybe_unused]] std::size_t index) {
+                        draw_transparent_bucket(
+                            order, render_plan.draw_lists.transparent, draw_render_list,
+                            [&]([[maybe_unused]] std::size_t index) {
 #if BBLITE_HAS_BILLBOARDS
-                            const auto& billboard = state.billboard_passes[index];
-                            record_dawn_billboard_pass(pass, engine, billboard,
-                                                       billboard.frame_scene);
-                            pass_drawn = true;
-                            bound_pipeline = nullptr;
+                                const auto& billboard = state.billboard_passes[index];
+                                record_dawn_billboard_pass(pass, engine, billboard,
+                                                           billboard.frame_scene);
+                                pass_drawn = true;
+                                bound_pipeline = nullptr;
 #endif
-                        },
-                        draw_external);
-                }
+                            },
+                            draw_external);
+                    }
 #else
                     draw_render_list(render_plan.draw_lists.transparent);
 #endif
@@ -2842,7 +2863,7 @@ public:
             }
             wgpuRenderPassEncoderEnd(pass);
             pass.reset();
-            if (transmission) {
+            if (linear_scene) {
                 encode_image_processing(state, encoder, surface_view, scene);
             }
         }
@@ -3259,12 +3280,31 @@ public:
                                 task.render.clear ? WGPULoadOp_Clear : WGPULoadOp_Load;
                             color_attachment.storeOp = WGPUStoreOp_Store;
                             const Color4 task_clear_color = task_pass_clear_color(task);
-                            color_attachment.clearValue = WGPUColor{
-                                task_clear_color.r,
-                                task_clear_color.g,
-                                task_clear_color.b,
-                                task_clear_color.a,
-                            };
+                            if (task.render.scene_stages &&
+                                graph_scene.linear_scene_color_enabled()) {
+                                color_attachment.clearValue = WGPUColor{
+                                    upstream::inverse_image_processed_channel(
+                                        task_clear_color.r, graph_scene.environment.exposure,
+                                        graph_scene.environment.contrast,
+                                        graph_scene.environment.tone_mapping_enabled),
+                                    upstream::inverse_image_processed_channel(
+                                        task_clear_color.g, graph_scene.environment.exposure,
+                                        graph_scene.environment.contrast,
+                                        graph_scene.environment.tone_mapping_enabled),
+                                    upstream::inverse_image_processed_channel(
+                                        task_clear_color.b, graph_scene.environment.exposure,
+                                        graph_scene.environment.contrast,
+                                        graph_scene.environment.tone_mapping_enabled),
+                                    task_clear_color.a,
+                                };
+                            } else {
+                                color_attachment.clearValue = WGPUColor{
+                                    task_clear_color.r,
+                                    task_clear_color.g,
+                                    task_clear_color.b,
+                                    task_clear_color.a,
+                                };
+                            }
                             // The pin resolves into `rst` at end-of-pass, and ignores it
                             // outright when the task's own target is single-sample. That
                             // is the count the target was *allocated* at, not the one it
@@ -3355,6 +3395,12 @@ public:
 #else
                         const ExternalRenderablePass* const task_externals = nullptr;
 #endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                            if (task.render.scene_stages && graph_scene.volumetric_fog) {
+                                prepare_volumetric_fog_surfaces_before_opaque(state, engine,
+                                                                              graph_scene);
+                            }
+#endif
                             const DawnPassTimestamps color_timestamps{timing_sequence.pass()};
                             pass_descriptor.timestampWrites = color_timestamps.get();
                             DawnRenderPass task_pass{
@@ -3439,6 +3485,29 @@ public:
 #if BBLITE_HAS_BILLBOARDS
                             if (task.render.scene_stages) {
                                 draw_task_billboards(BillboardDepthMode::cutout);
+                            }
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+                            if (task.render.scene_stages && graph_scene.volumetric_fog &&
+                                pass_camera && target.color_view && pass_depth.depth_sampled_view) {
+                                wgpuRenderPassEncoderEnd(task_pass);
+                                task_pass.reset();
+                                record_volumetric_fog_phase(
+                                    state, engine, graph_scene, *pass_camera, encoder,
+                                    target.color_view, pass_depth.depth_sampled_view, target.width,
+                                    target.height);
+                                color_attachment.loadOp = WGPULoadOp_Load;
+                                if (pass_descriptor.depthStencilAttachment) {
+                                    depth_attachment.depthLoadOp = WGPULoadOp_Load;
+                                    if (depth_attachment.stencilLoadOp != WGPULoadOp_Undefined)
+                                        depth_attachment.stencilLoadOp = WGPULoadOp_Load;
+                                }
+                                pass_descriptor.timestampWrites = nullptr;
+                                task_pass =
+                                    wgpuCommandEncoderBeginRenderPass(encoder, &pass_descriptor);
+                                set_task_camera_viewport(task_pass, pass_camera, target.width,
+                                                         target.height);
+                                bound_pipeline = nullptr;
                             }
 #endif
 #if BBLITE_HAS_BILLBOARDS || BBLITE_EXTERNAL_RENDERABLES
@@ -4034,6 +4103,27 @@ public:
                             timing_sequence.passless();
                             continue;
                         }
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+                        if (graph_scene.linear_scene_color_enabled() &&
+                            copy.name == "default-resolve") {
+                            timing_sequence.passless();
+                            continue;
+                        }
+                        if (graph_scene.linear_scene_color_enabled() &&
+                            copy.name == "default-present" &&
+                            graph_scene.state->default_render_task_handle.value != invalid_handle) {
+                            const FrameTaskRecord& default_task = handle_at(
+                                engine.frame_tasks, graph_scene.state->default_render_task_handle);
+                            const DawnRenderTarget& linear_source =
+                                pal::resolve_gpu_target(engine, state.render_targets,
+                                                        default_task.render.target, target_user);
+                            encode_image_processing(state, encoder, surface_view, graph_scene,
+                                                    linear_source.color_view);
+                            capture_source = surface_texture.texture;
+                            frame_graph_presented = true;
+                            continue;
+                        }
+#endif
                         const bool force_full_viewport = frame_options.full_copy_viewport(copy);
                         if (copy.resolve_target.value != invalid_handle &&
                             copy.target.value == invalid_handle) {

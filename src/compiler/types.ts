@@ -301,6 +301,12 @@ export interface CompileManifest {
     /** True when `environment:ibl` is reached conditionally or in a multi-mode
      *  program so scenes can draw both with and without an environment. */
     optionalEnvironment?: boolean;
+    /** Volumetric fog shader programs reached by `enableVolumetricFog`. */
+    volumetricFogPrograms?: VolumetricFogProgramManifest[];
+    /** True when `enableVolumetricFogSelfShadowing(..., { surfaces: true })` is reached. */
+    volumetricFogSelfShadowSurfaces?: boolean;
+    /** True when `enableVolumetricFogTransparency` is reached. */
+    volumetricFogTransparency?: boolean;
     /** Every shadow generator a scene built, in reach order. */
     shadowGenerators: ShadowGeneratorManifest[];
     /** The `sceneMeshes` entries `mesh.receiveShadows = true` marked. */
@@ -373,6 +379,70 @@ interface ShadowCasterManifest extends ShadowCasterMeshManifest {
     nodeMaterial: number | null;
 }
 
+export interface VolumetricFogDepthMapping {
+    readonly kind: "linear" | "log" | "power";
+    readonly exponent?: number;
+    readonly offset?: number;
+}
+
+export interface VolumetricFogMediumTermManifest {
+    readonly key: string;
+    readonly label: string;
+    readonly uniformName: string;
+    readonly uniformFloatCount: number;
+    readonly shader: string;
+    readonly tint?: string;
+    readonly ambient?: string;
+    readonly emission?: string;
+}
+
+export interface VolumetricFogSelectedLightManifest {
+    readonly kind: "directional" | "point" | "spot" | "hemispheric";
+    readonly falloff: "standard" | "physical";
+    readonly shadowType: "none" | "esm" | "pcf" | "csm";
+}
+
+export interface VolumetricFogVolumeSourceManifest {
+    readonly shader: string;
+    readonly functionName: string;
+    readonly includes?: readonly string[];
+    readonly uniformFloatCount: number;
+}
+
+export interface VolumetricFogVolumesManifest {
+    readonly count: number;
+    readonly maskCount: number;
+    readonly sources: readonly VolumetricFogVolumeSourceManifest[];
+}
+
+export interface VolumetricFogClusteredManifest {
+    readonly hasSpots: boolean;
+    readonly falloff: "gltf" | "standard";
+}
+
+export interface VolumetricFogProgramManifest {
+    readonly id: number;
+    readonly key: string;
+    readonly depthMapping: VolumetricFogDepthMapping;
+    readonly rayDistanceSampling: boolean;
+    readonly temporalReprojection: boolean;
+    readonly densityShader: string | null;
+    readonly densityUniformFloatCount: number;
+    readonly densitySampleExpression: string | null;
+    readonly densityMaskCount: number;
+    readonly sunShadowType: "none" | "esm" | "pcf" | "csm";
+    readonly selfShadow: boolean;
+    readonly farField: boolean;
+    readonly shadowControls?: boolean;
+    readonly mediumTerms: readonly VolumetricFogMediumTermManifest[];
+    readonly selectedLights:
+        readonly VolumetricFogSelectedLightManifest[] | null;
+    readonly volumes?: VolumetricFogVolumesManifest | null;
+    readonly clusteredLights?: VolumetricFogClusteredManifest | null;
+    readonly phaseFree: boolean;
+    readonly samples: number;
+}
+
 export interface ShadowGeneratorManifest {
     /**
      * The pinned filter. Composition maps it onto the receiver fragment's
@@ -402,6 +472,8 @@ export interface ShadowGeneratorManifest {
         blurKernel?: number;
         blurScale?: number;
     };
+    /** True when `enablePcfReceiverPlaneBias` was called on this PCF generator. */
+    receiverPlaneBias?: true;
     /**
      * One entry per mesh `setShadowTaskCasterMeshes` named, in the order it
      * named them.
@@ -1777,6 +1849,14 @@ export type ValueKind =
     | "cube-texture"
     | "depth-pyramid"
     | "ssr-reduced-resolution"
+    | "volumetric-fog"
+    | "volumetric-fog-self-shadow"
+    | "volumetric-fog-environment-ambient"
+    | "volumetric-fog-far-field"
+    | "volumetric-fog-shadow-controls"
+    | "fog-volume"
+    | "linear-scene-tasks"
+    | "light-cookie"
     | "gpu-environment"
     | "procedural-sky-environment"
     | "gaussian-splat-stream"
@@ -2610,6 +2690,14 @@ export type Feature =
     | "renderer:depth-pyramid"
     | "texture:prefilter-cube"
     | "renderer:ssr"
+    | "renderer:volumetric-fog"
+    | "renderer:volumetric-fog-self-shadow"
+    | "renderer:volumetric-fog-volumes"
+    | "renderer:volumetric-fog-lights"
+    | "renderer:volumetric-fog-clustered"
+    | "renderer:volumetric-fog-transparency"
+    | "shadow:pcf-receiver-plane-bias"
+    | "material:standard-linear"
     /**
      * `enableGeometryVelocity`: per-mesh previous-world and previous-pose
      * velocity in a geometry task's PBR views.

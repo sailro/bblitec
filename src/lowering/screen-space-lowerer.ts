@@ -1491,7 +1491,10 @@ TaskHandle create_screen_space_task(
                 "composition must be a string.",
             );
         }
-        if ((composition === "none") !== (composed.composite === null)) {
+        if (
+            (composition === "none" || composition === "accumulate") !==
+            (composed.composite === null)
+        ) {
             throw new Error(
                 `Pinned ${composed.intrinsic} composed ${
                     composed.composite ? "a" : "no"

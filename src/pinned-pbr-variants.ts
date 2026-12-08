@@ -21,6 +21,7 @@ import {
 } from "./pinned-shader-composer.js";
 import {
     reachCsmReceiverFactories,
+    reachPcfReceiverPlaneBias,
     type ShadowLightSlot,
 } from "./pinned-shadow-slots.js";
 import { pinnedReceiveShadowsBit } from "./pinned-mesh-features.js";
@@ -369,6 +370,12 @@ export interface PinnedComposeOptions {
      * a fragment whose bindings name no light.
      */
     shadowLights?: readonly ShadowLightSlot[];
+    /** Optional task-owned PBR fragment extension for opaque variants
+     *  (volumetric fog self-shadow, light cookies). */
+    taskExtension?: unknown;
+    /** Optional task-owned PBR fragment extension for alpha-blended variants
+     *  (transparent fog transfer + opaque contributors). */
+    alphaTaskExtension?: unknown;
 }
 
 interface PinnedComposeFn {
@@ -384,6 +391,7 @@ interface PinnedComposeFn {
         vbKey?: string,
         uv2Mask?: number,
         pluginIndex?: number,
+        taskExtension?: unknown,
     ): {
         _vertexWGSL: string;
         _fragmentWGSL: string;
@@ -464,6 +472,9 @@ export async function composePinnedPbrVariant(
     // non-null; the trigger and why it is the pin's own are stated once, at
     // `reachCsmReceiverFactories`.
     if (receivesShadows) await reachCsmReceiverFactories(shadowLights);
+    const preparedShadowLights = receivesShadows
+        ? await reachPcfReceiverPlaneBias(shadowLights)
+        : shadowLights;
     const pbrShadow = receivesShadows
         ? await importPinnedModule<{
               preparePbrShadowFragment: (
@@ -539,9 +550,9 @@ export async function composePinnedPbrVariant(
         _cotangentNormal: cotangentNormal,
         _specGloss: specGloss,
         _createPbrShadowFragment: pbrShadow
-            ? await pbrShadow.preparePbrShadowFragment(shadowLights)
+            ? await pbrShadow.preparePbrShadowFragment(preparedShadowLights)
             : null,
-        _shadowLights: shadowLights,
+        _shadowLights: preparedShadowLights,
         _createThinInstanceFragment: thinInstance.createThinInstanceFragment,
     };
     sharedPinnedContext().assertSuppliedOptions(
@@ -640,9 +651,21 @@ export async function composePinnedPbrVariant(
         features2 | (options.passFeatures2 ?? 0),
         options.meshFeatures ?? 0,
     );
+    const combinedFeatures = renderableFeatures | (options.passFeatures ?? 0);
+    const combinedFeatures2 = features2 | (options.passFeatures2 ?? 0);
+    // Task extensions skip depth-only and ESM shadow caster views
+    // (`PBR2_NO_COLOR_OUTPUT | PBR2_ESM_SHADOW_OUTPUT` = 98304), matching
+    // `pbr-task-extensions.ts`; alpha-blended variants (`PBR_ALPHA_BLEND` = 64)
+    // take `alphaTaskExtension` when present.
+    const taskExtension =
+        (combinedFeatures2 & 98304) === 0
+            ? (combinedFeatures & 64) !== 0
+                ? (options.alphaTaskExtension ?? options.taskExtension)
+                : options.taskExtension
+            : undefined;
     const composed = composer(
-        renderableFeatures | (options.passFeatures ?? 0),
-        features2 | (options.passFeatures2 ?? 0),
+        combinedFeatures,
+        combinedFeatures2,
         options.meshFeatures ?? 0,
         options.sceneFeatures ?? 0,
         options.lightMode ?? 0,
@@ -652,6 +675,7 @@ export async function composePinnedPbrVariant(
         "",
         options.uv2Mask ?? 0,
         pluginIndex,
+        taskExtension,
     );
     return {
         fragmentKey: composed._fragmentKey,

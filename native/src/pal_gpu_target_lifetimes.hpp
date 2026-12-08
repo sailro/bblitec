@@ -63,6 +63,14 @@ inline TargetUser task_target_user(const FrameTaskRecord& task) {
         return {"SSR composite task", task.ssr_composite.name};
     case FrameTaskKind::generate_mipmaps:
         return {"Generate-mipmaps task", task.generate_mipmaps.name};
+    case FrameTaskKind::msaa_resolve:
+        return {"MSAA-resolve task", task.msaa_resolve.name};
+    case FrameTaskKind::volumetric_fog_dust:
+        return {"Volumetric-fog-dust task", task.volumetric_fog_dust.name};
+    case FrameTaskKind::linear_after_opaque:
+    case FrameTaskKind::linear_transparent:
+    case FrameTaskKind::linear_image_processing:
+        return {"Linear-scene task", task.render.name};
     case FrameTaskKind::compute:
         break;
     }
@@ -218,6 +226,11 @@ void visit_task_textures(const FrameTaskRecord& task, Sampled&& sampled, Attache
     case FrameTaskKind::effect:
     case FrameTaskKind::depth_resolve:
     case FrameTaskKind::generate_mipmaps:
+    case FrameTaskKind::msaa_resolve:
+    case FrameTaskKind::volumetric_fog_dust:
+    case FrameTaskKind::linear_after_opaque:
+    case FrameTaskKind::linear_transparent:
+    case FrameTaskKind::linear_image_processing:
     case FrameTaskKind::compute:
         return;
     }
@@ -283,6 +296,11 @@ template <class Visit> void visit_task_targets(const FrameTaskRecord& task, Visi
         return;
     case FrameTaskKind::depth_pyramid:
     case FrameTaskKind::ssao:
+    case FrameTaskKind::msaa_resolve:
+    case FrameTaskKind::volumetric_fog_dust:
+    case FrameTaskKind::linear_after_opaque:
+    case FrameTaskKind::linear_transparent:
+    case FrameTaskKind::linear_image_processing:
     case FrameTaskKind::compute:
         return;
     }

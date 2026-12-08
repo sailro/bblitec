@@ -1169,6 +1169,30 @@ PinnedVariantKey pinned_variant_key(const Scene& scene, const Engine& engine,
         key.single_light_type = "";
     key.tone_mapping = scene.environment.tone_mapping_enabled;
     key.has_environment = scene.environment.has_irradiance;
+#if BBLITE_SHADOW_RECEIVERS
+    if ((key.mesh_features & static_cast<std::size_t>(upstream::pinned_msh_receive_shadows)) != 0) {
+        for_each_shadow_generator(scene, engine,
+                                  [&](ShadowGeneratorHandle handle, LightHandle, std::size_t slot) {
+                                      if (slot >= 10)
+                                          return;
+                                      const auto& gen = handle_at(engine.shadow_generators, handle);
+                                      std::uint32_t code = 0u;
+                                      switch (gen.filter) {
+                                      case ShadowFilter::esm_directional:
+                                          code = 1u;
+                                          break;
+                                      case ShadowFilter::pcf_directional:
+                                      case ShadowFilter::pcf_spot:
+                                          code = gen.receiver_plane_bias ? 4u : 2u;
+                                          break;
+                                      case ShadowFilter::csm_directional:
+                                          code = 3u;
+                                          break;
+                                      }
+                                      key.shadow_filter |= (code << (slot * 3u));
+                                  });
+    }
+#endif
 #if BBLITE_RECT_AREA_LIGHTS
     key.area_lighting = upstream::scene_rect_area_lighting(scene);
 #endif
@@ -1188,6 +1212,8 @@ std::string pinned_variant_request(const PinnedVariantKey& key, std::size_t geom
 #if BBLITE_RECT_AREA_LIGHTS
            ", area lighting " + std::to_string(key.area_lighting) +
 #endif
+           (key.shadow_filter != 0u ? ", shadow filter " + std::to_string(key.shadow_filter)
+                                    : std::string()) +
            ", geometry task " +
            (geometry_task == npos ? std::string("none") : std::to_string(geometry_task));
 }
@@ -1233,7 +1259,7 @@ pinned_variant_for_draw(const Scene& scene, const Engine& engine,
 #if BBLITE_RECT_AREA_LIGHTS
         key.area_lighting,
 #endif
-        geometry_task);
+        geometry_task, geometry_task == npos ? key.shadow_filter : 0u);
     if (variant == npos) {
         return npos;
     }
@@ -1676,7 +1702,10 @@ upstream::SceneUniforms pinned_scene_block(const Scene& scene, const Engine& eng
         // its processing tail (`if(scene.vImageInfos.w>=0.0)`) and the
         // trailing image-processing pass applies it once. The captured
         // browser block carries the same -1 (scene30 buffer#1).
-        scene.transmission_enabled               ? upstream::pinned_linear_tone_mapping
+        scene.linear_scene_color_enabled()
+            ? ((scene.linear_standard_materials_enabled && scene.environment.tone_mapping_enabled)
+                   ? -2.0f
+                   : upstream::pinned_linear_tone_mapping)
         : scene.environment.tone_mapping_enabled ? 1.0f
                                                  : 0.0f,
     };

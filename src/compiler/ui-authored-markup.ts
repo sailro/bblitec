@@ -52,7 +52,14 @@ const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
 
 const FORM_CONTROLS = new Set(["input", "select", "option", "textarea"]);
 
-const GLOBAL_ATTRIBUTES = new Set(["class", "id", "style", "role", "hidden"]);
+const GLOBAL_ATTRIBUTES = new Set([
+    "class",
+    "id",
+    "style",
+    "role",
+    "hidden",
+    "title",
+]);
 
 const TAG_ATTRIBUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
     Object.entries({
@@ -61,13 +68,37 @@ const TAG_ATTRIBUTES: ReadonlyMap<string, ReadonlySet<string>> = new Map(
         p: [],
         h1: [],
         h2: [],
+        h3: [],
         b: [],
         strong: [],
+        em: [],
+        small: [],
+        code: [],
+        br: [],
+        hr: [],
         // A label activates the control its `for` names, as `htmlFor` does.
         label: ["for"],
         nav: [],
+        aside: [],
+        header: [],
+        footer: [],
+        section: [],
+        details: ["open"],
+        summary: [],
+        table: [],
+        thead: [],
+        tbody: [],
+        tr: [],
+        th: ["scope", "colspan", "rowspan"],
+        td: ["colspan", "rowspan"],
+        dl: [],
+        dt: [],
+        dd: [],
+        ul: [],
+        ol: [],
+        li: [],
         // A link's activation navigates this browsing context only.
-        a: ["href", "target"],
+        a: ["href", "target", "rel"],
         form: [],
         output: ["name", "for"],
         button: ["type", "disabled"],
@@ -196,6 +227,7 @@ export function parseAuthoredMarkup(
                 if (
                     tag === "a" &&
                     name === "target" &&
+                    value.toLowerCase() !== "_blank" &&
                     !linksThisContext({ target: value })
                 )
                     fail(
@@ -306,6 +338,8 @@ export interface AuthoredMarkupSpelling<
     statement(code: string): void;
     /** `child` (a text node where undefined) appended to `parent`. */
     appended?(parent: Element, child: Element | undefined): void;
+    /** When true, insert top-level elements as siblings after `receiver` instead of replacing `receiver`'s children. */
+    readonly insertAfter?: true;
 }
 
 /**
@@ -321,9 +355,16 @@ export function spellAuthoredMarkup<Element extends { readonly cpp: string }>(
 ): void {
     const { engine } = spelling;
     let linkNavigation = false;
-    spelling.statement(uiSetInnerRmlCpp(engine, receiver.cpp, '""'));
-    const build = (parent: Element, node: UiAuthoredMarkupNode): void => {
+    if (!spelling.insertAfter) {
+        spelling.statement(uiSetInnerRmlCpp(engine, receiver.cpp, '""'));
+    }
+    const topElements: string[] = [];
+    const build = (
+        parent: Element | undefined,
+        node: UiAuthoredMarkupNode,
+    ): void => {
         if (node.kind === "text") {
+            if (!parent) return;
             spelling.appended?.(parent, undefined);
             spelling.statement(
                 uiAppendTextCpp(engine, parent.cpp, spelling.text(node.text)),
@@ -370,10 +411,20 @@ export function spellAuthoredMarkup<Element extends { readonly cpp: string }>(
                 uiSetTextCpp(engine, element.cpp, spelling.text(text.text)),
             );
         else for (const child of node.children) build(element, child);
-        spelling.statement(
-            `static_cast<void>(${uiAppendChildCpp(engine, parent.cpp, element.cpp)})`,
-        );
-        spelling.appended?.(parent, element);
+        if (parent) {
+            spelling.statement(
+                `static_cast<void>(${uiAppendChildCpp(engine, parent.cpp, element.cpp)})`,
+            );
+            spelling.appended?.(parent, element);
+        } else {
+            topElements.push(element.cpp);
+        }
     };
-    for (const node of nodes) build(receiver, node);
+    for (const node of nodes)
+        build(spelling.insertAfter ? undefined : receiver, node);
+    if (spelling.insertAfter && topElements.length > 0) {
+        spelling.statement(
+            `bbl::ui_insert_siblings(${engine}, ${receiver.cpp}, {${topElements.join(", ")}}, true)`,
+        );
+    }
 }

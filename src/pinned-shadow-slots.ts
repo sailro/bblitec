@@ -18,6 +18,10 @@ import { unwrapExpression } from "./lowering/context.js";
 export interface ShadowLightSlot {
     lightIndex: number;
     shadowType: "esm" | "pcf" | "csm";
+    receiverPlaneBias?: boolean;
+    /** Pinned stub generator carrying `_receiverAlgorithm` when
+     *  `enablePcfReceiverPlaneBias` is active on this slot. */
+    gen?: { _shadowType: string; _receiverAlgorithm?: unknown };
 }
 
 /**
@@ -136,4 +140,77 @@ export function reachCsmReceiverFactories(
         );
     })();
     return csmReceiverFactories;
+}
+
+let pcfReceiverPlaneAlgorithmPromise: Promise<unknown> | undefined;
+
+/**
+ * Reach `enablePcfReceiverPlaneBias` on the pinned shadow receiver seams and
+ * attach the pinned generator stubs onto slots that opted in.
+ *
+ * Calling `enablePcfReceiverPlaneBias` installs global receiver seams on
+ * `shadow-fragment-builder` / `std-shadow-fragment` / `pbr-renderable` whose
+ * key helper reads `slot.gen._receiverAlgorithm` unconditionally, so every slot
+ * receives a stub `gen` object once any slot opts in.
+ */
+export async function reachPcfReceiverPlaneBias(
+    slots: readonly ShadowLightSlot[],
+): Promise<readonly ShadowLightSlot[]> {
+    const needsBias = slots.some((slot) => slot.receiverPlaneBias === true);
+    if (!needsBias && !pcfReceiverPlaneAlgorithmPromise) {
+        return slots;
+    }
+    if (needsBias) {
+        pcfReceiverPlaneAlgorithmPromise ??= (async () => {
+            const mod = await importPinnedModule<{
+                enablePcfReceiverPlaneBias: (
+                    generator: Record<string, unknown>,
+                ) => void;
+            }>("shadow/pcf-receiver-plane-bias.js");
+            const stub: Record<string, unknown> = { _shadowType: "pcf" };
+            mod.enablePcfReceiverPlaneBias(stub);
+            return stub._receiverAlgorithm;
+        })();
+    }
+    const algorithm = pcfReceiverPlaneAlgorithmPromise
+        ? await pcfReceiverPlaneAlgorithmPromise
+        : undefined;
+    return slots.map((slot) => ({
+        ...slot,
+        gen: {
+            _shadowType: slot.shadowType,
+            ...(slot.receiverPlaneBias && algorithm !== undefined
+                ? { _receiverAlgorithm: algorithm }
+                : {}),
+        },
+    }));
+}
+
+/**
+ * Compact 3-bit-per-slot signature identifying the active shadow filter
+ * (and PCF receiver-plane-bias opt-in) at each scene light slot.
+ * Mirrors `pal_gpu_shared.cpp`'s `pinned_variant_key` encoding:
+ *   0 = none, 1 = esm, 2 = pcf, 3 = csm, 4 = pcf + receiverPlaneBias.
+ */
+export function shadowFilterSignature(
+    slots: readonly ShadowLightSlot[],
+): number {
+    let signature = 0;
+    for (const slot of slots) {
+        if (slot.lightIndex < 0 || slot.lightIndex >= 10) {
+            throw new Error(
+                `Shadow light slot ${slot.lightIndex} exceeds the 10-slot filter signature width.`,
+            );
+        }
+        const code =
+            slot.shadowType === "esm"
+                ? 1
+                : slot.shadowType === "csm"
+                  ? 3
+                  : slot.receiverPlaneBias
+                    ? 4
+                    : 2;
+        signature |= code << (slot.lightIndex * 3);
+    }
+    return signature >>> 0;
 }

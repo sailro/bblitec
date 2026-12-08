@@ -23,6 +23,7 @@
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_ssao.hpp>
 #include <bblite/features/has_ssr.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -249,6 +250,10 @@ struct DawnSsaoState;
 #endif
 #if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 struct DawnSsrState;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+struct DawnVolumetricFogState;
+void release_dawn_volumetric_fog_state(DawnVolumetricFogState* ptr) noexcept;
 #endif
 struct DawnAreaLightEmission;
 
@@ -1148,6 +1153,7 @@ struct DawnState : DawnDevice {
     WGPUBindGroup image_processing_group = nullptr;
     WGPUTexture depth = nullptr;
     WGPUTextureView depth_view = nullptr;
+    WGPUTextureView depth_only_view = nullptr;
     WGPUShaderModule vertex_module = nullptr;
     WGPUShaderModule pbr_module = nullptr;
     // Lazily loaded per generated shader variant, indexed by variant id.
@@ -1254,6 +1260,10 @@ struct DawnState : DawnDevice {
 #if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
     /** Depth-pyramid, prefiltered cube, and SSR GPU state (pal_dawn_scene_ssr.cpp). */
     std::shared_ptr<DawnSsrState> ssr;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    std::unique_ptr<DawnVolumetricFogState, void (*)(DawnVolumetricFogState*)> volumetric_fog{
+        nullptr, &release_dawn_volumetric_fog_state};
 #endif
 #if BBLITE_HAS_POST_PROCESS
     // The pin's own `getBilinearSampler`: linear magnification and
@@ -2186,6 +2196,8 @@ struct DawnState : DawnDevice {
             wgpuShaderModuleRelease(pbr_module);
         if (vertex_module)
             wgpuShaderModuleRelease(vertex_module);
+        if (depth_only_view)
+            wgpuTextureViewRelease(depth_only_view);
         if (depth_view)
             wgpuTextureViewRelease(depth_view);
         if (depth)
@@ -3490,7 +3502,8 @@ void encode_depth_resolve(DawnState& state, const Engine& engine, WGPUCommandEnc
 // The pinned final pass: per-sample image processing of the linear
 // multisampled frame straight into the surface.
 void encode_image_processing(DawnState& state, WGPUCommandEncoder encoder,
-                             WGPUTextureView surface_view, const Scene& scene);
+                             WGPUTextureView surface_view, const Scene& scene,
+                             WGPUTextureView source_color_view = nullptr);
 
 // Copies a sampled depth attachment into an r32float color texture so
 // material texture slots can read it exactly like the SDL backend's
@@ -3843,6 +3856,20 @@ struct DawnTaskOutputOwner {
                                        const ShaderPassMatrices*) = nullptr;
 };
 using DawnTaskOutputOwners = TaskOutputOwners<DawnTaskOutputOwner>;
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+void prepare_volumetric_fog_surfaces_before_opaque(DawnState& state, const Engine& engine,
+                                                   const Scene& scene);
+std::pair<WGPUTextureView, WGPUSampler> volumetric_fog_active_self_shadow_texture(DawnState& state);
+WGPUBuffer volumetric_fog_active_self_shadow_space(DawnState& state);
+std::pair<WGPUTextureView, WGPUSampler> volumetric_fog_active_integrated_texture(DawnState& state);
+WGPUBuffer volumetric_fog_active_params_buffer(DawnState& state);
+WGPUBuffer volumetric_fog_active_transfer_control(DawnState& state);
+void record_volumetric_fog_phase(DawnState& state, const Engine& engine, const Scene& scene,
+                                 const CameraRecord& camera, WGPUCommandEncoder encoder,
+                                 WGPUTextureView color_view, WGPUTextureView depth_view,
+                                 std::uint32_t width, std::uint32_t height);
+#endif
 
 } // namespace dawn_scene
 

@@ -11,6 +11,7 @@ export interface HdrEnvironmentLoadOptions {
 export const HDR_ENVIRONMENT_OPTION_NAMES: readonly string[] = [
     "faceSize",
     "useCubemapSkybox",
+    "skipSkybox",
     "skipGround",
     "skyboxSize",
     "skyboxPosition",

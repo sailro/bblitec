@@ -1752,6 +1752,45 @@ const runtimeFeatureTable: Record<Feature, RuntimeFeatureEntry> = {
             "src/post-process/screen-space-reflections.ts createScreenSpaceReflectionTask",
         consumers: CMAKE,
     },
+    "renderer:volumetric-fog": {
+        provenance: "src/volumetric-fog/volumetric-fog.ts enableVolumetricFog",
+        consumers: ["features.cmake", "render_capabilities.hpp"],
+    },
+    "renderer:volumetric-fog-self-shadow": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-self-shadow.ts enableVolumetricFogSelfShadowing",
+        consumers: ["features.cmake", "variant table"],
+    },
+    "renderer:volumetric-fog-volumes": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-volumes.ts enableVolumetricFogVolumes",
+        consumers: ["features.cmake", "render_capabilities.hpp"],
+    },
+    "renderer:volumetric-fog-lights": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-lights.ts enableVolumetricFogLights",
+        consumers: ["features.cmake", "render_capabilities.hpp"],
+    },
+    "renderer:volumetric-fog-clustered": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-clustered.ts enableVolumetricFogClusteredLights",
+        consumers: ["features.cmake", "render_capabilities.hpp"],
+    },
+    "renderer:volumetric-fog-transparency": {
+        provenance:
+            "src/volumetric-fog/volumetric-fog-transparent.ts enableVolumetricFogTransparency",
+        consumers: ["features.cmake", "variant table"],
+    },
+    "shadow:pcf-receiver-plane-bias": {
+        provenance:
+            "src/shadow/pcf-receiver-plane-bias.ts enablePcfReceiverPlaneBias",
+        consumers: INVENTORY,
+    },
+    "material:standard-linear": {
+        provenance:
+            "src/material/standard/std-linear-output.ts enableLinearStandardMaterials",
+        consumers: ["features.cmake", "variant table"],
+    },
     "frame-graph:color-texture-identity": {
         provenance:
             "src/engine/render-target.ts buildRenderTarget/disposeRenderTarget " +

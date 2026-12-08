@@ -229,9 +229,9 @@ type SuiteAnimationPoseProtocol = "applied-group-pose-v1";
 const entryReadyMarks =
     'document.documentElement.setAttribute("data-fixed-engine-starting", "true");' +
     'document.documentElement.setAttribute("data-capture-ready", "true");';
-const fixedEngineStartMarker = `document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.setAttribute("data-fixed-engine-starting", "true");\n    await startEngine(engine);`;
-const documentEngineStartMarker =
-    'document.documentElement.setAttribute("data-fixed-engine-starting", "true");\n    await startEngine(engine);';
+const fixedEngineStartPrefix = `document.getElementById(${JSON.stringify(HOST_PRIMARY_CANVAS_ID)})?.setAttribute("data-fixed-engine-starting", "true");\n    `;
+const documentEngineStartPrefix =
+    'document.documentElement.setAttribute("data-fixed-engine-starting", "true");\n    ';
 
 /**
  * Arm the deterministic RAF clock in whichever module actually starts the
@@ -240,10 +240,18 @@ const documentEngineStartMarker =
  * TypeScript module the suite server transpiles on demand.
  */
 function markFixedEngineStart(source: string, documentMarkers = false): string {
-    return source.replaceAll(
-        "await startEngine(engine);",
-        documentMarkers ? documentEngineStartMarker : fixedEngineStartMarker,
-    );
+    const markerPrefix = documentMarkers
+        ? documentEngineStartPrefix
+        : fixedEngineStartPrefix;
+    return source
+        .replaceAll(
+            "await startEngine(engine);",
+            `${markerPrefix}await startEngine(engine);`,
+        )
+        .replaceAll(
+            "void startEngine(engine);",
+            `${markerPrefix}void startEngine(engine);`,
+        );
 }
 
 /**

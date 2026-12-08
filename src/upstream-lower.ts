@@ -18,6 +18,7 @@ import type {
     PinnedPrefilterCubeShaders,
     PinnedSsrShaders,
 } from "./pinned-ssr.js";
+import type { ComposedVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import { lowerLocalCubemap } from "./lowering/local-cubemap-lowerer.js";
 import { lowerShaderExternalTextures } from "./lowering/shader-external-texture.js";
 import type { ShaderModuleDeclaration } from "./shader-composition.js";
@@ -421,6 +422,7 @@ import type {
 } from "./compiler/types.js";
 import { blitVertexWgsl } from "./shader-builtins-utility.js";
 import {
+    pinnedImageProcessingModules,
     pinnedMipBlitModule,
     pinnedMultisampledTaskTransmissionModules,
     pinnedTaskTransmissionModules,
@@ -613,6 +615,7 @@ export interface UpstreamEmitOptions {
     depthPyramidShaders?: PinnedDepthPyramidShaders;
     prefilterCubeShader?: PinnedPrefilterCubeShaders;
     ssrShaders?: PinnedSsrShaders;
+    volumetricFogPrograms?: readonly ComposedVolumetricFogProgram[];
     /**
      * Whether a layer or system draws with the stock program. A scene whose
      * every one opts into a custom shader never loads it, so it is not
@@ -1741,6 +1744,69 @@ ${lowerThinInstanceSync(context)}
                     ],
                 },
             );
+        }
+        if (
+            features.includes("renderer:volumetric-fog") &&
+            options.volumetricFogPrograms
+        ) {
+            const fogProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogInjectWgsl",
+            );
+            const temporalProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-temporal.ts",
+                "temporalWgsl",
+            );
+            const integrateProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogIntegrateWgsl",
+            );
+            const compositeProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-wgsl.ts",
+                "fogCompositeWgsl",
+            );
+            const selfShadowProv = context.provenance(
+                "src/volumetric-fog/volumetric-fog-self-shadow.ts",
+                "marchWgsl",
+            );
+            for (const program of options.volumetricFogPrograms) {
+                const prefix = `volumetric-fog-${program.id}`;
+                composedShaders.push(
+                    {
+                        output: `upstream/shaders/${prefix}-inject.comp.native.wgsl`,
+                        data: `// ${fogProv}\n${program.injectWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    },
+                    {
+                        output: `upstream/shaders/${prefix}-integrate.comp.native.wgsl`,
+                        data: `// ${integrateProv}\n${program.integrateWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    },
+                    wholeModuleShader(
+                        `${prefix}-composite`,
+                        program.compositeWgsl,
+                        compositeProv,
+                    ),
+                );
+                if (program.temporalWgsl) {
+                    composedShaders.push({
+                        output: `upstream/shaders/${prefix}-temporal.comp.native.wgsl`,
+                        data: `// ${temporalProv}\n${program.temporalWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    });
+                }
+                if (program.selfShadowWgsl) {
+                    composedShaders.push({
+                        output: `upstream/shaders/${prefix}-self-shadow.comp.native.wgsl`,
+                        data: `// ${selfShadowProv}\n${program.selfShadowWgsl}`,
+                        entryPoint: "main",
+                        family: "compute",
+                    });
+                }
+            }
         }
         if (features.includes("ui:rml")) {
             composedShaders.push(
@@ -3510,6 +3576,9 @@ ${wgsl}`,
             deployMipBlit();
             if (transmission) {
                 for (const module of pinnedTransmissionModules())
+                    deployUtility(module);
+            } else if (features.includes("renderer:volumetric-fog")) {
+                for (const module of pinnedImageProcessingModules())
                     deployUtility(module);
             }
             if (features.includes("frame-graph:render-task-transmission"))

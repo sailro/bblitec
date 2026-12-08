@@ -72,6 +72,10 @@ export function stringAlternatives(
         const known = writes.has(local) ? writes.get(local) : [];
         writes.set(local, value && known ? [...known, value] : undefined);
     };
+    for (const fn of program.functions)
+        for (const parameter of fn.parameters)
+            if (parameter.initializer)
+                write(parameter.local, parameter.initializer);
     // The array a callback's element parameter walks
     // (`list.map((each) => ...)`), by the parameter.
     const callbackLists = new Map<IrLocal, IrExpression>();
@@ -241,6 +245,7 @@ export function stringAlternatives(
                 each &&
                 union(
                     each.map((record) => {
+                        if (record.kind !== "object") return undefined;
                         const index = record.layout.fields.findIndex(
                             (field) => field.name === value.name,
                         );
@@ -332,6 +337,46 @@ export function stringAlternatives(
                             : [[text]];
                     }),
                 );
+            case "logical": {
+                if (value.operator !== "??") return undefined;
+                const rawLeft = unview(value.left);
+                const left =
+                    rawLeft.kind === "optional-chain"
+                        ? unview(rawLeft.value)
+                        : rawLeft;
+                const leftNonNull =
+                    left.kind === "conditional" &&
+                    unview(left.then).kind === "constant" &&
+                    ((unview(left.then) as { kind: "constant"; value: unknown })
+                        .value === undefined ||
+                        (
+                            unview(left.then) as {
+                                kind: "constant";
+                                value: unknown;
+                            }
+                        ).value === null)
+                        ? left.otherwise
+                        : left.kind === "conditional" &&
+                            unview(left.otherwise).kind === "constant" &&
+                            ((
+                                unview(left.otherwise) as {
+                                    kind: "constant";
+                                    value: unknown;
+                                }
+                            ).value === undefined ||
+                                (
+                                    unview(left.otherwise) as {
+                                        kind: "constant";
+                                        value: unknown;
+                                    }
+                                ).value === null)
+                          ? left.then
+                          : left;
+                return union([
+                    strings(leftNonNull, bound),
+                    strings(value.right, bound),
+                ]);
+            }
             case "conditional":
                 return union([
                     strings(value.then, bound),
@@ -375,17 +420,68 @@ export function stringAlternatives(
                     bound,
                     unwrittenField(program, value.name),
                 );
-                return (
-                    each &&
-                    union(
-                        each.map((record) => {
-                            const index = record.layout.fields.findIndex(
-                                (field) => field.name === value.name,
-                            );
-                            const field = record.fields[index];
-                            return field && strings(field, bound);
-                        }),
-                    )
+                if (!each) {
+                    const objs = closedObjects(value.object, bound);
+                    if (objs) {
+                        const vals = objs.map((obj) => obj[value.name]);
+                        if (
+                            vals.every(
+                                (v): v is string => typeof v === "string",
+                            )
+                        )
+                            return vals;
+                    }
+                    return undefined;
+                }
+                return union(
+                    each.map((record) => {
+                        if (record.kind === "object-members") {
+                            for (
+                                let i = record.members.length - 1;
+                                i >= 0;
+                                i--
+                            ) {
+                                const member = record.members[i]!;
+                                if (member.kind === "field") {
+                                    if (
+                                        record.layout.fields[member.field]
+                                            ?.name === value.name
+                                    ) {
+                                        return strings(member.value, bound);
+                                    }
+                                } else if (member.kind === "spread") {
+                                    const spreadRecords = records(
+                                        member.value,
+                                        bound,
+                                        unwrittenField(program, value.name),
+                                    );
+                                    if (!spreadRecords) return undefined;
+                                    const fromSpread = union(
+                                        spreadRecords.map((sr) => {
+                                            if (sr.kind !== "object")
+                                                return undefined;
+                                            const idx =
+                                                sr.layout.fields.findIndex(
+                                                    (f) =>
+                                                        f.name === value.name,
+                                                );
+                                            const fld = sr.fields[idx];
+                                            return fld && strings(fld, bound);
+                                        }),
+                                    );
+                                    if (fromSpread) return fromSpread;
+                                } else {
+                                    return undefined;
+                                }
+                            }
+                            return undefined;
+                        }
+                        const index = record.layout.fields.findIndex(
+                            (field) => field.name === value.name,
+                        );
+                        const field = record.fields[index];
+                        return field && strings(field, bound);
+                    }),
                 );
             }
             case "call": {
@@ -402,11 +498,32 @@ export function stringAlternatives(
                         ? generationValue(separator.value)
                         : ",";
                     if (
-                        list.kind !== "array" ||
-                        list.elements.some((element) => element.spread) ||
                         separator?.spread ||
                         extra.length > 0 ||
                         typeof between !== "string"
+                    )
+                        return undefined;
+                    if (list.kind === "property") {
+                        const objs = closedObjects(list.object, bound);
+                        if (objs) {
+                            const joined = objs.map((obj) => {
+                                const arr = obj[list.name];
+                                return Array.isArray(arr) &&
+                                    arr.every((s) => typeof s === "string")
+                                    ? arr.join(between)
+                                    : undefined;
+                            });
+                            if (
+                                joined.every(
+                                    (s): s is string => typeof s === "string",
+                                )
+                            )
+                                return joined;
+                        }
+                    }
+                    if (
+                        list.kind !== "array" ||
+                        list.elements.some((element) => element.spread)
                     )
                         return undefined;
                     return product(
@@ -519,6 +636,43 @@ export function stringAlternatives(
      * (`TABLE[key]`), those it may name, every entry where generation does
      * not know it.
      */
+    const closedObjects = (
+        expression: IrExpression,
+        bound: ReadonlyMap<IrLocal, readonly string[]>,
+    ): readonly Record<string, unknown>[] | undefined => {
+        if (!closed) return undefined;
+        let target = unview(expression);
+        if (target.kind === "local" && !target.local.reassigned) {
+            const init = localInitializer(target.local);
+            if (init) target = unview(init);
+        }
+        if (
+            target.kind !== "call" ||
+            target.callee.kind !== "function" ||
+            target.arguments.some((a) => a.spread)
+        )
+            return undefined;
+        const passed = target.arguments.map((argument) => {
+            const known = generationValue(argument.value);
+            return known !== UNKNOWN_AT_GENERATION &&
+                known !== undefined &&
+                typeof known !== "object"
+                ? [known]
+                : strings(argument.value, bound);
+        });
+        if (passed.some((each) => each === undefined)) return undefined;
+        const runs = combinations(
+            passed as readonly (readonly GenerationValue[])[],
+        );
+        if (!runs || runs.length === 0) return undefined;
+        const results = runs.map((args) => built(target, args));
+        return results.every(
+            (r): r is Record<string, unknown> =>
+                typeof r === "object" && r !== null && !Array.isArray(r),
+        )
+            ? results
+            : undefined;
+    };
     const records = (
         expression: IrExpression,
         bound: ReadonlyMap<IrLocal, readonly string[]>,
@@ -527,13 +681,50 @@ export function stringAlternatives(
         const literal = literalOf(expression);
         if (literal) return literal.kind === "object" ? [literal] : undefined;
         const value = unview(expression);
+        if (value.kind === "object-members") return [value];
+        if (value.kind === "element") {
+            const walked = literalOf(value.object);
+            const idx = generationValue(value.index);
+            if (
+                walked?.kind === "array" &&
+                !walked.elements.some((element) => element.spread) &&
+                typeof idx === "number" &&
+                Number.isInteger(idx) &&
+                idx >= 0 &&
+                idx < walked.elements.length
+            ) {
+                const elem = literalOf(walked.elements[idx]!.value);
+                if (elem?.kind === "object") return [elem];
+            }
+        }
+        if (
+            value.kind === "call" &&
+            value.callee.kind === "intrinsic" &&
+            value.callee.name === "Array.prototype.find" &&
+            value.callee.receiver
+        ) {
+            const walked = literalOf(value.callee.receiver);
+            const each =
+                walked?.kind === "array" &&
+                !walked.elements.some((element) => element.spread)
+                    ? walked.elements.map((element) => literalOf(element.value))
+                    : [];
+            if (
+                each.length > 0 &&
+                each.every(
+                    (record): record is IrExpression & { kind: "object" } =>
+                        record?.kind === "object",
+                )
+            )
+                return each;
+        }
         // A loop's local: each record literal of the literal it walks.
         const elements = value.kind === "local" && loopElements(value.local);
         if (elements) {
             const each = elements
                 .map((element) => literalOf(element))
                 .filter(
-                    (record): record is RecordLiteral =>
+                    (record): record is IrExpression & { kind: "object" } =>
                         record?.kind === "object",
                 );
             return each.length === elements.length ? each : undefined;
@@ -553,7 +744,10 @@ export function stringAlternatives(
                           )
                         : [];
                 return each.length > 0 &&
-                    each.every((record) => record?.kind === "object")
+                    each.every(
+                        (record): record is IrExpression & { kind: "object" } =>
+                            record?.kind === "object",
+                    )
                     ? each
                     : undefined;
             }
@@ -611,7 +805,8 @@ export function stringAlternatives(
     return (expression) => strings(expression, new Map());
 }
 
-type RecordLiteral = IrExpression & { kind: "object" };
+type RecordLiteral = IrExpression &
+    ({ kind: "object" } | { kind: "object-members" });
 
 /** Every string of the sets, each once; undefined where one is unknown or past the bound. */
 function union(

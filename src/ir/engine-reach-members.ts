@@ -155,6 +155,8 @@ import {
     soleReturn,
     ssaoReachedRecord,
     ssrSettingField,
+    volumetricFogSettingField,
+    fogVolumeSettingField,
     storedThrough,
 } from "./engine-reach-state.js";
 import { joinedStoreKind } from "./engine-reach-ui.js";
@@ -177,6 +179,7 @@ import {
 } from "./engine.js";
 import {
     appendedMaterialPlugins,
+    foldMaterialPluginElements,
     foldMaterialPluginList,
     MATERIAL_PLUGIN_FAMILY_REFUSAL,
     materialPluginFamily,
@@ -191,7 +194,7 @@ import type {
     IrLocal,
     IrPlace,
 } from "./model.js";
-import { refuse } from "./refusal.js";
+import { IrRefusal, refuse } from "./refusal.js";
 import { readsOnlyAnsweredSceneNodes } from "./scene-node-reads.js";
 import {
     engineHandleKind,
@@ -432,8 +435,22 @@ export function keyedStore(
         },
         (message) => refuse(index.node, message),
     );
-    if (!store) return undefined;
-    const stores = store.names.map((name): KeyedStore => ({
+    let names = store?.names;
+    if (!names) {
+        const owner = state.walk.runtimeValue(object);
+        if (owner?.kind === "post-process-task" && owner.composite) {
+            const members = index.type.isUnion()
+                ? index.type.types
+                : [index.type];
+            if (
+                members.length > 0 &&
+                members.every((member) => member.isStringLiteral())
+            )
+                names = members.map((member) => member.value);
+        }
+    }
+    if (!names) return undefined;
+    const stores = names.map((name): KeyedStore => ({
         ...value,
         target: { kind: "property", object, name },
     }));
@@ -581,6 +598,30 @@ export function ssrRead(
             kind: STORE_SPELLING_KIND.ssrSetting,
             field: field.field,
             value: field.value,
+        });
+}
+
+export function volumetricFogRead(
+    state: ReachState,
+    owner: Reached | undefined,
+    read: IrExpression & { kind: "property" },
+    name: string,
+): void {
+    const field = volumetricFogSettingField(owner, read.object.type, name);
+    if (field) {
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.volumetricFogSetting,
+            field: field.field,
+            value: field.value,
+        });
+        return;
+    }
+    const volField = fogVolumeSettingField(owner, read.object.type, name);
+    if (volField)
+        state.storeSpellings.set(read, {
+            kind: STORE_SPELLING_KIND.fogVolumeSetting,
+            field: volField.field,
+            value: volField.value,
         });
 }
 
@@ -805,11 +846,19 @@ export function store(
                     node,
                     "A composite post-process option takes a plain store.",
                 );
-            if (!compositeScalar(state, owner.composite, name, site))
+            if (!compositeScalar(state, owner.composite, name, site)) {
+                if (
+                    state.facts.realm &&
+                    owner.composite.intrinsic ===
+                        "createBloomPostProcessTask" &&
+                    name === "kernel"
+                )
+                    return;
                 refuse(
                     node,
                     `'${name}' is a setter on a composite post-process task with no represented live accessor.`,
                 );
+            }
             return;
         }
         const slot =
@@ -828,7 +877,9 @@ export function store(
     // A screen-space task's enabled gate or scalar setting, a field of
     // its record the generated frame function reads.
     if (owner?.kind === "screen-space-task") {
-        if (!plain) refuse(node, "A screen-space setting takes a plain store.");
+        if (name === "executionEnabled") return;
+        if (!plain && name !== "resetVersion")
+            refuse(node, "A screen-space setting takes a plain store.");
         state.storeSpellings.set(site, {
             kind: STORE_SPELLING_KIND.screenSpaceSetting,
             ...SCREEN_SPACE_TASK.setting(
@@ -849,6 +900,33 @@ export function store(
             kind: STORE_SPELLING_KIND.ssrSetting,
             field: ssrField.field,
             value: ssrField.value,
+        });
+        return;
+    }
+    const fogField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? volumetricFogSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (fogField) {
+        if (!plain)
+            refuse(node, "A volumetric fog setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.volumetricFogSetting,
+            field: fogField.field,
+            value: fogField.value,
+        });
+        return;
+    }
+    const volField =
+        site.kind === "assign" && site.target.kind === "property"
+            ? fogVolumeSettingField(owner, site.target.object.type, name)
+            : undefined;
+    if (volField) {
+        if (!plain) refuse(node, "A fog volume setting takes a plain store.");
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.fogVolumeSetting,
+            field: volField.field,
+            value: volField.value,
         });
         return;
     }
@@ -1009,6 +1087,22 @@ export function store(
     // binds it when the material is first built); a bent normal
     // texture's presence is composition input (`recordPbrTextureSlotWrite`).
     const slotProp = pbrTextureSlotProp(name);
+    if (
+        slotProp &&
+        plain &&
+        generationValue(stored) === undefined &&
+        (owner === undefined ||
+            (owner.kind === "material" &&
+                materialValueFamily(owner.value) === "pbr"))
+    ) {
+        reachFeature(state, "material:pbr", node);
+        state.storeSpellings.set(site, {
+            kind: STORE_SPELLING_KIND.pbrTexture,
+            slot: slotProp.slot,
+            clear: true,
+        });
+        return;
+    }
     // A PBR texture prop the pin binds at the next rebuildMaterial
     // (`rebuilt`), stored past the first build (`pastFirstBuild`), on the
     // material it names, else on every scene-code PBR material it can
@@ -1675,7 +1769,7 @@ export function recordedStore(
             : undefined) ??
         ((name === "material" &&
             (engineHandleKind(object) === "mesh" || walked) &&
-            !makesOwnMeshes(state)) ||
+            (!makesOwnMeshes(state) || state.facts.realm)) ||
         (name === "receiveShadows" && engineHandleKind(object) === "mesh")
             ? loadedMesh
             : undefined);
@@ -1708,6 +1802,12 @@ export function recordedStore(
             name === "backFaceCulling" &&
             (targetType.aliasSymbol?.name === "StandardMaterialProps" ||
                 targetType.getSymbol()?.name === "StandardMaterialProps")
+        )
+            return;
+        if (
+            name === "alpha" &&
+            materialTypeFamily(targetType) === "pbr" &&
+            generationValue(stored.value) === 1
         )
             return;
         // A material's diffuse slot, on one only the run knows.
@@ -2019,18 +2119,59 @@ export function materialPluginsStore(
     const family = materialPluginFamily(owner.value);
     if (!family) return refuse(node, MATERIAL_PLUGIN_FAMILY_REFUSAL);
     const fold = materialPluginFold(state.checker, state.compilerProgram);
-    if (appendedMaterialPlugins(fold, node.right, node.left.expression))
+    const appended = appendedMaterialPlugins(
+        fold,
+        node.right,
+        node.left.expression,
+    );
+    if (appended && !state.facts.realm)
         return refuse(
             node,
             "A plugin list grown from the material's own is not reached yet.",
         );
-    const plugins = foldMaterialPluginList(fold, node.right, family);
+    let plugins: ReturnType<typeof foldMaterialPluginList>;
+    let members: ReturnType<typeof runTimePluginMembers>;
+    if (appended) {
+        try {
+            const foldedAppended = foldMaterialPluginElements(
+                fold,
+                appended,
+                family,
+            );
+            const existing =
+                owner.value.scenePbrMaterialIndex !== undefined
+                    ? (state.sceneManifest.scenePbrMaterials[
+                          owner.value.scenePbrMaterialIndex
+                      ]?.plugins ?? [])
+                    : [];
+            plugins = {
+                manifests: [...existing, ...foldedAppended.manifests],
+                writesUniforms: [
+                    ...existing.map(() => false),
+                    ...foldedAppended.writesUniforms,
+                ],
+            };
+            members = runTimePluginMembers(foldedAppended);
+        } catch (error) {
+            if (error instanceof IrRefusal) {
+                state.storeSpellings.set(value, {
+                    kind: STORE_SPELLING_KIND.materialPlugins,
+                    signature: -1,
+                    members: [],
+                });
+                return;
+            }
+            throw error;
+        }
+    } else {
+        plugins = foldMaterialPluginList(fold, node.right, family);
+        members = runTimePluginMembers(plugins);
+    }
     reachFeature(state, "material:plugin-index", node);
     // The plugins whose members the run calls take the list as it
     // runs; else generation read the list whole: it, and a constant
     // holding it or one of its plugins (which only plugin stores read,
     // `materialPluginFold`), are erased with what they reach.
-    const members = runTimePluginMembers(plugins);
     if (members.some((member) => member.samplers.length > 0))
         reachFeature(state, "material:plugin-textures", node);
     if (members.length === 0) {

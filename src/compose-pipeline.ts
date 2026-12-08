@@ -73,6 +73,7 @@ import { composeNodeMaterial } from "./pinned-node-material.js";
 import type { PinnedVariantManifestEntry } from "./pinned-pbr-variant-output.js";
 import { writePinnedPbrVariants } from "./pinned-pbr-variant-output.js";
 import { pinnedSceneArms } from "./pinned-scene-arms.js";
+import { pinnedVolumetricFogPbrTaskExtensions } from "./pinned-volumetric-fog.js";
 import { reachedRectAreaLightings } from "./pinned-rect-area-lights.js";
 import { reachedLightKinds, type LightKind } from "./compiler/types.js";
 import {
@@ -99,35 +100,59 @@ interface ComposePipelineContext {
 }
 
 /**
- * Collapse successive generators that occupy the same receiver slot.
+ * Collect the distinct receiver shadow-filter configurations across
+ * `scene.lights` slots.
  *
- * Runtime topology replacement keeps historical generator records alive for
- * their task resources and caster-view handle order, but the material
- * receiver has one binding row per current `scene.lights` slot. Reusing that
- * slot is valid only while its statically composed filter contract agrees.
+ * Most scenes install one filter per light slot, returning a single slot list
+ * (and leaving PBR variant selectors unkeyed on shadow filter). Scenes that
+ * dynamically swap a light's shadow filter at runtime (e.g. ESM / PCF / CSM)
+ * yield the Cartesian product of reached per-slot configurations so each
+ * receiver variant is composed and keyed by its live filter signature.
  */
-function receiverShadowLightSlots(
-    generators: readonly Pick<ShadowGeneratorManifest, "kind" | "lightIndex">[],
-): ShadowLightSlot[] {
-    const byIndex = new Map<number, ShadowLightSlot["shadowType"]>();
+function receiverShadowLightSlotSets(
+    generators: readonly Pick<
+        ShadowGeneratorManifest,
+        "kind" | "lightIndex" | "receiverPlaneBias"
+    >[],
+): ShadowLightSlot[][] {
+    const byIndex = new Map<
+        number,
+        {
+            shadowType: ShadowLightSlot["shadowType"];
+            receiverPlaneBias: boolean;
+        }[]
+    >();
     for (const generator of generators) {
         const shadowType = pinnedShadowFilter(generator.kind);
-        const previous = byIndex.get(generator.lightIndex);
-        if (previous !== undefined && previous !== shadowType) {
-            refuseGeneration(
-                `shadow:${shadowType}`,
-                "A live shadow-light replacement changes receiver filter " +
-                    `at scene light slot ${generator.lightIndex} from ` +
-                    `${previous} to ${shadowType}; dynamic shadow-filter ` +
-                    "variants are not lowered.",
-            );
+        const receiverPlaneBias = generator.receiverPlaneBias === true;
+        const options = byIndex.get(generator.lightIndex) ?? [];
+        if (
+            !options.some(
+                (existing) =>
+                    existing.shadowType === shadowType &&
+                    existing.receiverPlaneBias === receiverPlaneBias,
+            )
+        ) {
+            options.push({ shadowType, receiverPlaneBias });
+            byIndex.set(generator.lightIndex, options);
         }
-        byIndex.set(generator.lightIndex, shadowType);
     }
-    return [...byIndex].map(([lightIndex, shadowType]) => ({
-        lightIndex,
-        shadowType,
-    }));
+    if (byIndex.size === 0) return [[]];
+    const entries = [...byIndex.entries()].sort(([a], [b]) => a - b);
+    let sets: ShadowLightSlot[][] = [[]];
+    for (const [lightIndex, options] of entries) {
+        sets = sets.flatMap((prefix) =>
+            options.map(({ shadowType, receiverPlaneBias }) => [
+                ...prefix,
+                {
+                    lightIndex,
+                    shadowType,
+                    ...(receiverPlaneBias ? { receiverPlaneBias: true } : {}),
+                },
+            ]),
+        );
+    }
+    return sets;
 }
 
 function standardPluginMeshFeatureValues(
@@ -489,6 +514,28 @@ export async function composeScenePipeline({
                   noLight: all.noLight || arms.noLight,
               }))
         : undefined;
+    const fogPrograms = result.manifest.volumetricFogPrograms ?? [];
+    const primaryFog = fogPrograms[0];
+    const pbrTaskExtensions =
+        result.manifest.volumetricFogSelfShadowSurfaces ||
+        result.manifest.volumetricFogTransparency
+            ? await pinnedVolumetricFogPbrTaskExtensions({
+                  selfShadowSurfaces:
+                      result.manifest.volumetricFogSelfShadowSurfaces === true,
+                  ...(result.manifest.volumetricFogTransparency && primaryFog
+                      ? {
+                            transparency: {
+                                depthMapping: primaryFog.depthMapping,
+                                rayDistanceSampling:
+                                    primaryFog.rayDistanceSampling,
+                                temporalReprojection:
+                                    primaryFog.temporalReprojection,
+                                farField: primaryFog.farField,
+                            },
+                        }
+                      : {}),
+              })
+            : undefined;
     const sceneArms = await pinnedSceneArms({
         lightKinds: staticArms?.lightKinds ?? lightKinds,
         multiLight: staticArms?.multiLight ?? lightKinds.length > 0,
@@ -503,6 +550,12 @@ export async function composeScenePipeline({
                 : hasEnvironment,
         fog: result.manifest.features.includes("renderer:fog"),
         ...(rectAreaLightings ? { rectAreaLightings } : {}),
+        ...(pbrTaskExtensions?.opaque !== undefined
+            ? { taskExtension: pbrTaskExtensions.opaque }
+            : {}),
+        ...(pbrTaskExtensions?.alpha !== undefined
+            ? { alphaTaskExtension: pbrTaskExtensions.alpha }
+            : {}),
     });
     // The pin's enableSceneTransmission marks every material in the scene
     // `_linearImageProcessing` in its transaction, so each composed
@@ -583,7 +636,8 @@ export async function composeScenePipeline({
     const generatorsByLight = [...result.manifest.shadowGenerators].sort(
         (left, right) => left.lightIndex - right.lightIndex,
     );
-    const shadowLights = receiverShadowLightSlots(generatorsByLight);
+    const shadowLightSets = receiverShadowLightSlotSets(generatorsByLight);
+    const shadowLights = shadowLightSets[0]!;
     // `rebuildSingle` computes `receiveShadows` as `mesh.receiveShadows &&
     // hasSomeShadows`, so a scene with no generator composes no receiver
     // even where a mesh asked for one.
@@ -882,7 +936,7 @@ export async function composeScenePipeline({
         // The light lists ride along with every row the receiver bits widen.
         const receiverOptions =
             dynamicReceiverBits.length > 0
-                ? { shadowLights, perMeshLightLists }
+                ? { shadowLights, shadowLightSets, perMeshLightLists }
                 : {};
         const assetVariantOptions = {
             ...assetComposeOptions,
@@ -1075,12 +1129,15 @@ export async function composeScenePipeline({
         for (const meshIndex of material.sceneMeshIndices) {
             const row = result.manifest.sceneMeshes[meshIndex];
             const base = renderableMeshFeatures[sceneMeshRows[meshIndex]!] ?? 0;
-            const sets = scenePbrMeshFeatureSets(
-                base,
-                row?.thinInstances,
-                row?.thinInstanceColors === true,
-                thinInstancesBit,
-                instanceColorBit,
+            const sets = expandRuntimeMeshFeatureSets(
+                scenePbrMeshFeatureSets(
+                    base,
+                    row?.thinInstances,
+                    row?.thinInstanceColors === true,
+                    thinInstancesBit,
+                    instanceColorBit,
+                ),
+                dynamicReceiverBits,
             );
             featureSets.push(...sets);
             if (meshOpacity.reaches(meshIndex)) reached.push(...sets);
@@ -1294,6 +1351,7 @@ export async function composeScenePipeline({
                     ...(shadowLights.length > 0
                         ? {
                               shadowLights,
+                              shadowLightSets,
                               perMeshLightLists,
                           }
                         : {}),
@@ -1347,6 +1405,9 @@ export async function composeScenePipeline({
         standardComposition = await composeSceneStandardVariants({
             babylonAssets: [...babylonAssets.values()],
             fog: result.manifest.features.includes("renderer:fog"),
+            linearOutput: result.manifest.features.includes(
+                "material:standard-linear",
+            ),
             ...(rectAreaLightings ? { rectAreaLightings } : {}),
             vertexColors: result.manifest.features.includes(
                 "material:standard-vertex-colors",

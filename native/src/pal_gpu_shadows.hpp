@@ -281,6 +281,9 @@ inline void refresh_shadow_generators(const Scene& scene, Engine& engine,
     for_each_shadow_generator(
         scene, engine, [&](ShadowGeneratorHandle handle, LightHandle light, std::size_t slot) {
             ShadowGeneratorRecord& generator = handle_at(engine.shadow_generators, handle);
+            if (generator.caster_meshes_reader) {
+                refresh_shadow_task_meshes(engine, handle, false);
+            }
             const LightRecord& light_record = handle_at(engine.lights, light);
             upstream::ShadowRefreshGate& gate = handle_at(refresh.gates, handle);
             const auto notify_receivers = [&](const upstream::ShadowReceiverBlock& block) {

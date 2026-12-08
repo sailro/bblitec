@@ -45,6 +45,7 @@ import {
     composePrefilterCubeShader,
     composeSsrShaders,
 } from "./pinned-ssr.js";
+import { composeVolumetricFogProgram } from "./pinned-volumetric-fog.js";
 import {
     hostPageCompileOptions,
     isHostPagePath,
@@ -419,21 +420,23 @@ async function materializeAsset(
     const bytes = await assetBytes(source, inputPath);
     writeFileSync(
         destination,
-        asset.kind === "texture" && isKtx1(bytes)
-            ? await packageKtx1(bytes)
-            : await packageGltfLoadPlan(
-                  bytes,
-                  source,
-                  {
-                      cameras: asset.gltfCameras === true,
-                      nodeTransforms: nodes.nodeTransforms,
-                      nodeHierarchy: nodes.nodeHierarchy,
-                      boneControl,
-                      cpuGeometry,
-                      cpuTangents,
-                  },
-                  decoders,
-              ),
+        asset.kind === "binary"
+            ? bytes
+            : asset.kind === "texture" && isKtx1(bytes)
+              ? await packageKtx1(bytes)
+              : await packageGltfLoadPlan(
+                    bytes,
+                    source,
+                    {
+                        cameras: asset.gltfCameras === true,
+                        nodeTransforms: nodes.nodeTransforms,
+                        nodeHierarchy: nodes.nodeHierarchy,
+                        boneControl,
+                        cpuGeometry,
+                        cpuTangents,
+                    },
+                    decoders,
+                ),
     );
 }
 
@@ -1569,6 +1572,16 @@ async function main(): Promise<void> {
             : {}),
         ...(result.manifest.features.includes("renderer:ssr")
             ? { ssrShaders: await composeSsrShaders() }
+            : {}),
+        ...(result.manifest.features.includes("renderer:volumetric-fog") &&
+        result.manifest.volumetricFogPrograms?.length
+            ? {
+                  volumetricFogPrograms: await Promise.all(
+                      result.manifest.volumetricFogPrograms.map((spec) =>
+                          composeVolumetricFogProgram(spec),
+                      ),
+                  ),
+              }
             : {}),
         ...(splatShaderModule !== undefined ? { splatShaderModule } : {}),
         ...(splatSh !== undefined ? { splatSh } : {}),

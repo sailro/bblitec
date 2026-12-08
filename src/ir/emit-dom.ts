@@ -76,7 +76,7 @@ import type {
 } from "./engine-reach.js";
 
 /** An `innerHTML` store of form controls, as the reach spelled it. */
-type AuthoredSpelling = Extract<
+export type AuthoredSpelling = Extract<
     StoreSpelling,
     { kind: typeof STORE_SPELLING_KIND.authoredAlternatives }
 >;
@@ -415,6 +415,11 @@ export function uiElementRead(
             primitive: "string",
         };
     }
+    if (name === "valueAsNumber" && declaresTags(object, ["input"]))
+        return {
+            cpp: `[](const std::string& s) { return s.empty() ? std::numeric_limits<double>::quiet_NaN() : bbl::ir::to_number(bbl::ir::Value(s)); }(${uiFormValueCpp(engine, object.cpp)})`,
+            primitive: "number",
+        };
     if (name === "selectedIndex" && declaresTags(object, ["select"]))
         return {
             cpp: `bbl::ui_get_selected_index(${engine}, ${object.cpp})`,
@@ -451,6 +456,16 @@ export function uiElementRead(
                       )
                     : uiLayoutExtentCpp(engine, object.cpp, extent),
             primitive: "number",
+        };
+    if (name === "textContent")
+        return {
+            cpp: `bbl::ui_text_content(${engine}, ${object.cpp})`,
+            primitive: "string",
+        };
+    if (name === "type")
+        return {
+            cpp: `[&](const std::string& t) { return t.empty() ? std::string("text") : t; }(${uiGetAttributeCpp(engine, object.cpp, stringLiteral("type"))})`,
+            primitive: "string",
         };
     // A canvas's tabIndex is its own.
     if (name === "tabIndex")
@@ -520,11 +535,12 @@ export interface UiElementStore {
  * An `innerHTML` store of markup creating form controls: the elements of
  * the markup the run stores built (`spellAuthoredMarkup`).
  */
-function authoredMarkupCpp(
+export function authoredMarkupCpp(
     engine: string,
     element: string,
     { alternatives, linkNavigation }: AuthoredSpelling,
     text: () => string,
+    insertAfter = false,
 ): string {
     let next = 0;
     const build = (nodes: AuthoredAlternative["nodes"]): string => {
@@ -540,6 +556,7 @@ function authoredMarkupCpp(
             },
             linkNavigation: () => linkNavigation(engine),
             statement: (code) => statements.push(`${code};`),
+            ...(insertAfter ? { insertAfter: true as const } : {}),
         });
         return statements.join(" ");
     };

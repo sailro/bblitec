@@ -120,7 +120,7 @@ export function sceneNodeVectorCpp(
             : `${recordAt(`${engine}.assets`, owner)}.root_${transform.nativeField}`
         : kind === "scene-node"
           ? `bbl::scene_node_${transform.nativeField}(${engine}, ${owner})`
-          : `${recordAt(`${engine}.${kind === "mesh" ? "meshes" : kind === "splat-mesh" ? "splat_meshes" : "transform_nodes"}`, owner)}.${transform.nativeField}`;
+          : `${recordAt(`${engine}.${kind === "mesh" ? "meshes" : kind === "splat-mesh" ? "splat_meshes" : kind === "fog-volume" ? "fog_volumes" : "transform_nodes"}`, owner)}.${transform.nativeField}`;
 }
 
 /**
@@ -174,11 +174,14 @@ export function sceneNodeComponentCpp(
  */
 export function nodeTransformSetCpp(
     transform: SceneNodeTransformDescriptor,
-    kind: "transform-node" | "scene-node" | "light",
+    kind: "transform-node" | "scene-node" | "light" | "fog-volume",
     engine: string,
     node: string,
     components: readonly string[],
 ): string | undefined {
+    if (kind === "fog-volume") {
+        return `bbl::set_fog_volume_${transform.nativeField}(${engine}, ${node}, ${transform.cppType}{${components.join(", ")}});`;
+    }
     const setter =
         kind === "light"
             ? transform.lightSetter

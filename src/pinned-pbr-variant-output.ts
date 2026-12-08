@@ -54,6 +54,9 @@ interface PinnedVariantSelector {
     /** The scene's area lighting (`rectAreaLightingModes` index); absent in a
      *  program that never enables area lighting. */
     areaLighting?: number;
+    /** Active shadow-filter signature (`shadowFilterSignature`) when a scene
+     *  swaps receiver filters at runtime; absent for single-filter scenes. */
+    shadowFilter?: number;
     /** The geometry-output task the MRT variant draws in; absent for the
      *  colour passes. */
     geometryTask?: number;
@@ -130,6 +133,9 @@ export function writePinnedPbrVariants(
                 : {}),
             ...(variant.areaLighting !== undefined
                 ? { areaLighting: variant.areaLighting }
+                : {}),
+            ...(variant.shadowFilter !== undefined
+                ? { shadowFilter: variant.shadowFilter }
                 : {}),
             ...(variant.geometryTask !== undefined
                 ? { geometryTask: variant.geometryTask }

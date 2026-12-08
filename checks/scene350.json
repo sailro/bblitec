@@ -1,0 +1,12 @@
+{
+  "scene": "scene350",
+  "notes": "Sponza volumetric clustered lights: verifies golden parity at seekTime=0 and backend agreement across SDL_GPU and Dawn.",
+  "capture": false,
+  "phases": [
+    { "id": "baseline", "frame": 48 }
+  ],
+  "expect": [
+    { "kind": "golden-mad", "phase": "baseline", "max": 0.01, "foregroundMax": 0.01 },
+    { "kind": "backends-agree", "phase": "*", "imageMad": 0.01 }
+  ]
+}

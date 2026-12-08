@@ -1716,7 +1716,12 @@ export function operation(
             return undefined;
         case "loadGltf": {
             const sourceArg = argument(call, 1);
-            if (isRuntimeGltfSource(state.checker, sourceArg)) {
+            const fetchedGltfUrl =
+                args[1]?.kind === "fetched-url" ? args[1].url : undefined;
+            if (
+                fetchedGltfUrl === undefined &&
+                isRuntimeGltfSource(state.checker, sourceArg)
+            ) {
                 reachFeature(state, "loader:gltf-runtime", call.node);
                 reachFeature(state, "platform:web-objects", call.node);
                 reachFeature(state, "material:pbr", call.node);
@@ -1740,7 +1745,13 @@ export function operation(
                 return undefined;
             }
             reachFeature(state, "loader:gltf", call.node);
-            const { value, url } = knownString(state, call, 1, name);
+            if (state.unorderedDepth > 0) {
+                state.sceneManifest.recordProfiledGltfLoads();
+            }
+            const { value, url } =
+                fetchedGltfUrl !== undefined && sourceArg
+                    ? { value: sourceArg, url: fetchedGltfUrl }
+                    : knownString(state, call, 1, name);
             const { asset, assetContainer } = readingAsset(call.node, () => {
                 // A document a producer built at generation, self-
                 // contained.
@@ -2852,6 +2863,23 @@ export function operation(
                     state.sceneManifest.recordThinInstanceColorMesh(undefined);
                 return undefined;
             }
+            if (
+                (mesh === undefined || mesh.kind === "runtime-mesh") &&
+                name === "enableThinInstanceGpuCulling" &&
+                (state.features.has("loader:gltf") || state.facts.realm)
+            ) {
+                const flag = argument(call, 1);
+                const known = flag
+                    ? generationValue(flag)
+                    : thinInstanceGpuCullingDefault();
+                if (known !== false)
+                    reachFeature(
+                        state,
+                        "mesh:thin-instance-gpu-culling",
+                        call.node,
+                    );
+                return undefined;
+            }
             if (mesh?.kind !== "mesh")
                 return refuse(
                     call.node,
@@ -3811,6 +3839,13 @@ export function operation(
                 (resource === undefined && lightTyped)
             ) {
                 state.sceneManifest.addDynamicSceneLight();
+                if (scene?.kind === "scene" && resource?.kind === "light") {
+                    recordSceneLight(
+                        state.sceneManifest,
+                        scene.value,
+                        resource.value,
+                    );
+                }
                 return undefined;
             }
             if (resource?.kind !== "light") return undefined;

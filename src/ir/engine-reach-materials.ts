@@ -13,6 +13,7 @@ import {
 import { storedDiffuseOperand } from "../compiler/assignments.js";
 import { blendStateOf } from "../compiler/blend-state.js";
 import { bakedTextureCreation } from "../compiler/browser-texture-function.js";
+import { recordAt } from "../compiler/record-access.js";
 import { pinnedHandleKind } from "../compiler/data-types/pinned-handles.js";
 import {
     DDS_ENVIRONMENT_OPTION_NAMES,
@@ -161,6 +162,7 @@ import {
     shaderStoredTextureCpp,
     shaderUniformSlotWriteCpp,
     type SpelledField,
+    spelledNumber,
     spriteCustomShaderOptionRefusal,
     ssrCompositeOutputTargetCpp,
     ssrOutputTargetCpp,
@@ -169,7 +171,10 @@ import {
 import { pixelsAssetSource } from "../executed-module-assets.js";
 import { sharedPinnedContext } from "../lowering/context.js";
 import { pinnedDepthClearValue } from "../lowering/pinned-depth-state.js";
-import { compositeScalarAccessors } from "../lowering/post-process-accessors.js";
+import {
+    compositeScalarAccessors,
+    compositeScalarCpp,
+} from "../lowering/post-process-accessors.js";
 import {
     loadTexture2DOptionFields,
     pinnedAddressMode,
@@ -181,7 +186,10 @@ import type {
     LocalCubemapJson,
     LocalCubemapPlan,
 } from "../pinned-local-cubemap.js";
-import { screenSpaceFacts } from "../pinned-screen-space.js";
+import {
+    SCREEN_SPACE_SCALAR_SETTINGS,
+    screenSpaceFacts,
+} from "../pinned-screen-space.js";
 import { isSplatFragmentExport } from "../pinned-splat-fragments.js";
 import {
     postProcessComposite,
@@ -1016,6 +1024,7 @@ function postProcessTextures(name: string): readonly string[] {
 export function reachedTaskDescriptor(
     options: IrExpression,
     enumMember: PinnedEnumMember,
+    skipStaticNames?: ReadonlySet<string>,
 ): TaskDescriptor {
     const object = unview(options);
     if (object.kind !== "object")
@@ -1037,7 +1046,9 @@ export function reachedTaskDescriptor(
     return {
         fail: refuse,
         site: options.node,
-        names: object.layout.fields.map((field) => field.name),
+        names: object.layout.fields
+            .map((field) => field.name)
+            .filter((n) => !skipStaticNames?.has(n)),
         property: (name) => objectField(options, name)?.node,
         knownString: (name) => {
             const { value, known: text } = known(name);
@@ -1504,11 +1515,11 @@ function pbrBaseColorFactor(
     if (!factor) return undefined;
     const fresh = (expression: IrExpression): boolean => {
         const literal = unview(expression);
-        return (
-            literal.kind === "array" &&
-            literal.elements.length === 4 &&
-            !literal.elements.some((element) => element.spread)
-        );
+        if (literal.kind !== "array") return false;
+        if (!literal.elements.some((element) => element.spread)) {
+            return literal.elements.length === 4;
+        }
+        return literal.elements.length > 0;
     };
     const chosen = unview(factor);
     // A local never reassigned declared with one, which no read changes
@@ -1689,9 +1700,10 @@ export function hdrEnvironmentOptions(
             site,
             "loadHdrEnvironment's skyboxPosition takes three numbers.",
         );
+    const skipSkybox = flag("skipSkybox");
     return {
         faceSize: number("faceSize") ?? NO_HDR_ENVIRONMENT_OPTIONS.faceSize,
-        useCubemapSkybox: flag("useCubemapSkybox"),
+        useCubemapSkybox: skipSkybox ? false : flag("useCubemapSkybox"),
         skipGround: flag("skipGround"),
         ...(size === undefined ? {} : { skyboxSize: doubleLiteral(size) }),
         ...(lanes
@@ -2048,6 +2060,18 @@ export function taskTargetRead(
         state.taskTargets.set(read, ssrOutputTargetCpp);
     if (owner?.kind === "ssr-composite-task" && read.name === "outputTexture")
         state.taskTargets.set(read, ssrCompositeOutputTargetCpp);
+    if (owner?.kind === "msaa-resolve-task" && read.name === "outputTexture")
+        state.taskTargets.set(
+            read,
+            (engine, task) =>
+                `${recordAt(`${engine}.frame_tasks`, task)}.msaa_resolve.output_target`,
+        );
+    if (owner?.kind === "msaa-resolve-task" && read.name === "depthTexture")
+        state.taskTargets.set(
+            read,
+            (engine, task) =>
+                `${recordAt(`${engine}.frame_tasks`, task)}.msaa_resolve.depth_target`,
+        );
     // A screen-space task's output or stable target (`SCREEN_SPACE_TASK`).
     const intrinsic =
         owner?.kind === "screen-space-task"
@@ -2294,8 +2318,10 @@ export function renderTargetDescriptor(
     // The engine itself sizes a target to its surface: no extents of
     // its own.
     const surfaceSized =
-        sized?.kind === "local" &&
-        state.values.get(sized.local)?.kind === "engine";
+        sized !== undefined &&
+        ((sized.kind === "local" &&
+            state.values.get(sized.local)?.kind === "engine") ||
+            pinnedHandleKind(sized.type) === "engine");
     let runTimeSized = false;
     const extent = (name: "width" | "height"): string => {
         if (surfaceSized) return "0u";
@@ -2329,8 +2355,10 @@ export function renderTargetDescriptor(
             ? unview(read.object)
             : undefined;
     const surfaceFormat =
-        owner?.kind === "local" &&
-        state.values.get(owner.local)?.kind === "engine";
+        owner !== undefined &&
+        ((owner.kind === "local" &&
+            state.values.get(owner.local)?.kind === "engine") ||
+            pinnedHandleKind(owner.type) === "engine");
     const color = format && !surfaceFormat ? text("format") : undefined;
     const depth = text("dFormat");
     return {
@@ -2398,8 +2426,19 @@ export function postProcessCall(
         argument(call, 2) !== undefined,
     ))
         reachFeature(state, feature, call.node);
-    const descriptor = reachedTaskDescriptor(options, (value, name) =>
-        pinnedEnumArgument(state, value, name),
+    const runtimeCompositeScalars = new Set<string>();
+    if (state.facts.realm && postProcessComposite(name)) {
+        for (const key of ["threshold", "weight", "kernel"]) {
+            const f = objectField(options, key);
+            if (f && generationValue(f) === UNKNOWN_AT_GENERATION) {
+                runtimeCompositeScalars.add(key);
+            }
+        }
+    }
+    const descriptor = reachedTaskDescriptor(
+        options,
+        (value, name) => pinnedEnumArgument(state, value, name),
+        runtimeCompositeScalars.size > 0 ? runtimeCompositeScalars : undefined,
     );
     for (const texture of ["sourceTexture", ...postProcessTextures(name)]) {
         const value = objectField(options, texture);
@@ -2442,16 +2481,45 @@ export function postProcessCall(
         state.sceneManifest.postProcessComposites.length,
     );
     state.sceneManifest.recordPostProcessComposite(decided.manifest, call.node);
+    const runtimeAccessors =
+        runtimeCompositeScalars.size > 0
+            ? compositeScalarAccessors(name, [...runtimeCompositeScalars])
+            : [];
+    for (const accessor of runtimeAccessors) {
+        state.sceneManifest.recordCompositeScalarAccess(
+            decided.manifest,
+            accessor.property,
+        );
+    }
     state.preparedCalls.set(
         call,
         preparedCall(
-            preparedKey(name, decided.manifest.compositeIndex, [...targets]),
-            (engine, operands) =>
-                postProcessCompositeCpp(
+            preparedKey(
+                name,
+                decided.manifest.compositeIndex,
+                [...targets],
+                [...runtimeCompositeScalars],
+            ),
+            (engine, operands) => {
+                const createCpp = postProcessCompositeCpp(
                     engine,
                     decided.manifest.compositeIndex,
                     decided.cpp(spellings(operands)),
-                ),
+                );
+                if (runtimeAccessors.length === 0) return createCpp;
+                const bag = spelledOperand(call, name, operands)(0);
+                const sets: string[] = [];
+                for (const accessor of runtimeAccessors) {
+                    const f = bag.field?.(accessor.property);
+                    if (f) {
+                        sets.push(
+                            `${compositeScalarCpp(decided.manifest.compositeIndex, accessor.property, engine, "t", spelledNumber(f, accessor.property))};`,
+                        );
+                    }
+                }
+                if (sets.length === 0) return createCpp;
+                return `[&]() { const auto t = ${createCpp}; ${sets.join(" ")} return t; }()`;
+            },
         ),
     );
     return {
@@ -2657,8 +2725,24 @@ export function screenSpaceCall(
         const value = objectField(options, texture);
         if (value) renderTargetSlot(state, value, `${name}'s ${texture}`);
     }
-    const descriptor = reachedTaskDescriptor(options, (value, name) =>
-        pinnedEnumArgument(state, value, name),
+    const albedoValue = objectField(options, "albedoTexture");
+    if (albedoValue)
+        renderTextureSlot(state, albedoValue, `${name}'s albedoTexture`, {
+            sampling: "color",
+        });
+    const runtimeScalars: string[] = [];
+    if (state.facts.realm) {
+        for (const key of SCREEN_SPACE_SCALAR_SETTINGS) {
+            const f = objectField(options, key);
+            if (f && generationValue(f) === UNKNOWN_AT_GENERATION) {
+                runtimeScalars.push(key);
+            }
+        }
+    }
+    const descriptor = reachedTaskDescriptor(
+        options,
+        (value, name) => pinnedEnumArgument(state, value, name),
+        runtimeScalars.length > 0 ? new Set(runtimeScalars) : undefined,
     );
     const targets = namedTargets(state, options, descriptor);
     const decided = decideScreenSpaceTask(
@@ -2670,18 +2754,40 @@ export function screenSpaceCall(
     state.preparedCalls.set(
         call,
         preparedCall(
-            preparedKey(name, decided.manifest.taskIndex, [...targets]),
-            (engine, operands) =>
-                SCREEN_SPACE_TASK.cpp(
+            preparedKey(
+                name,
+                decided.manifest.taskIndex,
+                [...targets],
+                runtimeScalars,
+            ),
+            (engine, operands) => {
+                const bag = spelledOperand(call, name, operands)(0);
+                const createCpp = SCREEN_SPACE_TASK.cpp(
                     engine,
                     decided.manifest.taskIndex,
-                    decided.cpp(
-                        spelledTaskDescriptor(
-                            spelledOperand(call, name, operands)(0),
-                            targets,
-                        ),
-                    ),
-                ),
+                    decided.cpp(spelledTaskDescriptor(bag, targets)),
+                );
+                if (runtimeScalars.length === 0) return createCpp;
+                const sets = runtimeScalars
+                    .map((key) => {
+                        const f = bag.field?.(key);
+                        if (!f) return "";
+                        const setting = SCREEN_SPACE_TASK.setting(
+                            name,
+                            key,
+                            (m) => refuse(call.node, m),
+                        );
+                        return SCREEN_SPACE_TASK.settingCpp(
+                            engine,
+                            "t",
+                            setting.field,
+                            spelledNumber(f, key),
+                        );
+                    })
+                    .filter(Boolean);
+                if (sets.length === 0) return createCpp;
+                return `[&]() { const auto t = ${createCpp}; ${sets.join(" ")} return t; }()`;
+            },
             { features: [SCREEN_SPACE_TASK.feature] },
         ),
     );

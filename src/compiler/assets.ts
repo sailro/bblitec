@@ -410,7 +410,9 @@ export function assetRecord(
     const output =
         kind === "babylon"
             ? `${hash(source)}-${basenameWithoutExtension(safeName)}/${safeName}`
-            : `${hash(source)}-${safeName}`;
+            : kind === "binary" && /\.(?:gltf|glb)$/i.test(safeName)
+              ? `${hash(source)}-bin-${safeName}`
+              : `${hash(source)}-${safeName}`;
     if (inline) {
         source =
             "generated:data-url:" +

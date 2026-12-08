@@ -82,6 +82,12 @@ interface PinnedSceneArmRequest {
      *  helper and block are lifted from the pin unconditionally, and this bit
      *  is what makes the composer insert them. */
     fog: boolean;
+    /** Optional task-owned PBR fragment extension for opaque variants
+     *  (volumetric fog self-shadow, light cookies). */
+    taskExtension?: unknown;
+    /** Optional task-owned PBR fragment extension for alpha-blended variants
+     *  (transparent fog transfer + opaque contributors). */
+    alphaTaskExtension?: unknown;
 }
 
 /**
@@ -211,6 +217,15 @@ export async function pinnedSceneArms(
                             ...(singleLightType ? { singleLightType } : {}),
                             ...lightOptions,
                             ...toneOptions,
+                            ...(request.taskExtension !== undefined
+                                ? { taskExtension: request.taskExtension }
+                                : {}),
+                            ...(request.alphaTaskExtension !== undefined
+                                ? {
+                                      alphaTaskExtension:
+                                          request.alphaTaskExtension,
+                                  }
+                                : {}),
                         },
                     });
                 };

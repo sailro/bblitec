@@ -404,6 +404,26 @@ using CameraMatrixScalar = ${highPrecisionMatrix ? "double" : "float"};
 std::array<CameraMatrixScalar, 16> camera_world_matrix(
     const CameraRecord& camera);
 Vec3d camera_position(const CameraRecord& camera);
+inline void set_mesh_camera_parent(Engine& engine, MeshHandle mesh, CameraHandle camera) {
+    const void* identity =
+        reinterpret_cast<const void*>(static_cast<std::uintptr_t>(camera.value + 1u));
+    Engine* eng = &engine;
+    set_mesh_world_matrix_provider(
+        engine, mesh, identity,
+        [eng, camera]() -> std::array<float, 16> {
+            const auto world = camera_world_matrix(handle_at(eng->cameras, camera));
+            std::array<float, 16> out{};
+            for (std::size_t i = 0; i < 16; ++i) out[i] = static_cast<float>(world[i]);
+            return out;
+        },
+        [eng, camera]() -> double {
+            const CameraRecord& c = handle_at(eng->cameras, camera);
+            return c.world_matrix_version +
+                   c.alpha * 1e-3 + c.beta * 1e-4 + c.radius * 1e-5 +
+                   c.position.x * 1e-6 + c.position.y * 1e-7 + c.position.z * 1e-8 +
+                   c.target.x * 1e-9 + c.target.y * 1e-10 + c.target.z * 1e-11;
+        });
+}
 `,
             ),
             source: `// ${this.context.provenance(modulePath, symbolName)}

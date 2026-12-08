@@ -19,6 +19,7 @@
 #include <bblite/features/has_screen_space.hpp>
 #include <bblite/features/has_ssao.hpp>
 #include <bblite/features/has_ssr.hpp>
+#include <bblite/features/renderer_volumetric_fog.hpp>
 #include <bblite/features/external_renderables.hpp>
 #include <bblite/features/has_splats.hpp>
 #include <bblite/features/has_sprite_renderer.hpp>
@@ -405,6 +406,10 @@ struct GpuSsaoState;
 #endif
 #if BBLITE_HAS_DEPTH_PYRAMID || BBLITE_HAS_PREFILTER_CUBE || BBLITE_HAS_SSR
 struct GpuSsrState;
+#endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+struct GpuVolumetricFogState;
+void release_sdl_volumetric_fog_state(GpuVolumetricFogState* ptr) noexcept;
 #endif
 void release_gpu_mesh_resources(GpuState*, GpuMeshResources&) noexcept;
 using GpuMesh =
@@ -887,17 +892,18 @@ struct GpuState : SdlGpuDevice {
     std::array<SDL_GPUGraphicsPipeline*, diagnostic_pipeline_count> cluster_pipelines{};
     SDL_GPUGraphicsPipeline* blit_pipeline = nullptr;
     SDL_GPUGraphicsPipeline* blit_msaa_pipeline = nullptr;
-#if BBLITE_RENDERER_TRANSMISSION
-    // The pin's transmission grab and its image-processing resolve, the
-    // same gate the Dawn backend compiles them behind.
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+    // The pin's image-processing resolve, shared by transmission and volumetric fog.
     SDL_GPUGraphicsPipeline* image_processing_pipeline = nullptr;
+    bool per_sample_image_processing = false;
+    // Where the compaction left the pin's parameter block `p`.
+    int image_processing_params_slot = -1;
+#endif
+#if BBLITE_RENDERER_TRANSMISSION
     // The grab's pinned pipeline (transmission.ts getBlitPipeline); its
     // single-sample arm reads the colour through `ground_sampler`, the
     // bilinear sampler.
     SDL_GPUGraphicsPipeline* transmission_grab_pipeline = nullptr;
-    bool per_sample_image_processing = false;
-    // Where the compaction left the pin's parameter block `p`.
-    int image_processing_params_slot = -1;
     SDL_GPUTexture* transmission_color = nullptr;
     std::uint32_t transmission_width = 0;
     std::uint32_t transmission_height = 0;
@@ -981,7 +987,7 @@ struct GpuState : SdlGpuDevice {
     SDL_GPUTexture* reflection_fallback = nullptr;
     std::vector<SDL_GPUTexture*> reflection_cubes;
     SDL_GPUTexture* color = nullptr;
-#if BBLITE_RENDERER_TRANSMISSION
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
     SDL_GPUTexture* processed_color = nullptr;
     std::uint32_t processed_color_width = 0;
     std::uint32_t processed_color_height = 0;
@@ -1279,6 +1285,10 @@ struct GpuState : SdlGpuDevice {
     /** Depth-pyramid, prefiltered cube, and SSR GPU state (pal_sdl_gpu_scene_ssr.cpp). */
     std::shared_ptr<GpuSsrState> ssr;
 #endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    std::unique_ptr<GpuVolumetricFogState, void (*)(GpuVolumetricFogState*)> volumetric_fog{
+        nullptr, &release_sdl_volumetric_fog_state};
+#endif
 #if BBLITE_PINNED_BACKGROUNDS
     // The arms this run draws (`select_pinned_backgrounds`), one each.
     pal::PinnedBackgroundDraws background_draws;
@@ -1305,7 +1315,8 @@ inline SDL_GPUGraphicsPipeline* shader_task_pipeline(GpuState& state, std::uint3
         state.shader_pipelines.at(slot), state.shader_a2c_pipelines.at(slot));
 }
 
-#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION || BBLITE_DEPTH_RESOLVE_TASK
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDER_TASK_TRANSMISSION ||                             \
+    BBLITE_DEPTH_RESOLVE_TASK || BBLITE_RENDERER_VOLUMETRIC_FOG
 /**
  * A single-sample fullscreen triangle, the pin's utility passes: into one colour target of
  * `format`, or with `depth` into a depth target of `format` alone, written under `always`.
@@ -2106,11 +2117,12 @@ void create_msaa_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32
 void create_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
                   std::uint32_t height, bool canvas);
 
-#if BBLITE_RENDERER_TRANSMISSION
-/** The image-processing resolve's target: the transmission frame's output. */
+#if BBLITE_RENDERER_TRANSMISSION || BBLITE_RENDERER_VOLUMETRIC_FOG
+/** The image-processing resolve's target: the linear scene frame's output. */
 void create_processed_color(GpuState& state, SDL_GPUTextureFormat format, std::uint32_t width,
                             std::uint32_t height);
-
+#endif
+#if BBLITE_RENDERER_TRANSMISSION
 void create_transmission_color(GpuState& state);
 #endif
 
@@ -2532,6 +2544,26 @@ struct SdlTaskOutputOwner {
                                       const ShaderPassMatrices*) = nullptr;
 };
 using SdlTaskOutputOwners = TaskOutputOwners<SdlTaskOutputOwner>;
+
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+void prepare_volumetric_fog_surfaces_before_opaque(GpuState& state, const Engine& engine,
+                                                   const Scene& scene,
+                                                   SDL_GPUCommandBuffer* command);
+std::pair<SDL_GPUTexture*, SDL_GPUSampler*>
+volumetric_fog_active_self_shadow_texture(GpuState& state);
+SDL_GPUBuffer* volumetric_fog_active_self_shadow_space_buffer(GpuState& state);
+std::span<const std::byte> volumetric_fog_active_self_shadow_space_bytes(GpuState& state);
+std::pair<SDL_GPUTexture*, SDL_GPUSampler*>
+volumetric_fog_active_integrated_texture(GpuState& state);
+SDL_GPUBuffer* volumetric_fog_active_params_buffer(GpuState& state);
+std::span<const std::byte> volumetric_fog_active_params_bytes(GpuState& state);
+SDL_GPUBuffer* volumetric_fog_active_transfer_control_buffer(GpuState& state);
+std::span<const std::byte> volumetric_fog_active_transfer_control_bytes(GpuState& state);
+void record_volumetric_fog_phase(GpuState& state, const Engine& engine, const Scene& scene,
+                                 const CameraRecord& camera, SDL_GPUCommandBuffer* command,
+                                 SDL_GPUTexture* color_texture, SDL_GPUTexture* depth_texture,
+                                 std::uint32_t width, std::uint32_t height);
+#endif
 
 } // namespace sdl_scene
 

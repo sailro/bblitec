@@ -675,13 +675,74 @@ class Frontend {
     }
 
     /**
+     * Whether `expression` is a closed dynamic import's `await import("./mod.js")`
+     * whose target module evaluates with the program (`moduleOrder`).
+     */
+    private closedDynamicImport(expression: ts.Expression): boolean {
+        const awaited = unwrapExpression(expression);
+        if (!ts.isAwaitExpression(awaited)) return false;
+        const call = unwrapExpression(awaited.expression);
+        if (
+            !ts.isCallExpression(call) ||
+            call.expression.kind !== ts.SyntaxKind.ImportKeyword
+        )
+            return false;
+        const specifier = dynamicImportSpecifier(call);
+        const symbol = specifier && declaredSymbol(this.checker, specifier);
+        const module = symbol?.valueDeclaration;
+        return (
+            module !== undefined &&
+            ts.isSourceFile(module) &&
+            loweredSourceFile(module) &&
+            this.program.getSourceFile(module.fileName) !== undefined
+        );
+    }
+
+    /**
+     * Whether `declaration` is `const ns = await import("./mod.js")` whose
+     * references are all property accesses (`ns.member`), so every member
+     * lowers directly to its target binding without building a namespace object.
+     */
+    private isDirectDynamicNamespaceBinding(
+        declaration: ts.VariableDeclaration,
+    ): boolean {
+        if (
+            !ts.isIdentifier(declaration.name) ||
+            !declaration.initializer ||
+            (ts.getCombinedNodeFlags(declaration) & ts.NodeFlags.Const) === 0 ||
+            !this.closedDynamicImport(declaration.initializer)
+        )
+            return false;
+        const symbol = declaredSymbol(this.checker, declaration.name);
+        if (!symbol) return false;
+        const refs = bindingReferences(this.program, this.checker, symbol);
+        return (
+            refs.length > 0 &&
+            refs.every(
+                (ref) =>
+                    ts.isPropertyAccessExpression(ref.parent) &&
+                    ref.parent.expression === ref,
+            )
+        );
+    }
+
+    /**
      * Whether an expression names a program module's namespace: a namespace
-     * import (`import * as vec3`), or a binding a re-export of one names
-     * (`import { vec3 } from "mathcat"`).
+     * import (`import * as vec3`), a binding a re-export of one names
+     * (`import { vec3 } from "mathcat"`), an awaited closed dynamic import
+     * (`(await import("./mod.js"))`), or a `const` local holding one whose
+     * reads are all property accesses.
      */
     private namespaceImport(expression: ts.Expression): boolean {
+        if (this.closedDynamicImport(expression)) return true;
         if (!ts.isIdentifier(expression)) return false;
         const symbol = this.checker.getSymbolAtLocation(expression);
+        if (
+            symbol?.valueDeclaration &&
+            ts.isVariableDeclaration(symbol.valueDeclaration) &&
+            this.isDirectDynamicNamespaceBinding(symbol.valueDeclaration)
+        )
+            return true;
         // A module namespace is an import alias of a source file.
         const module =
             symbol && aliasTarget(this.checker, symbol).valueDeclaration;
@@ -3186,6 +3247,16 @@ class Frontend {
         // root (`nativeModuleUrl`).
         if (isImportMetaUrlSyntax(node))
             return this.constant(node, nativeModuleUrl);
+        // `import.meta.hot`: Vite dev-server HMR handle, absent in a compiled
+        // native build so `import.meta.hot?.dispose(...)` short-circuits cleanly.
+        if (
+            ts.isPropertyAccessExpression(node) &&
+            node.name.text === "hot" &&
+            ts.isMetaProperty(node.expression) &&
+            node.expression.keywordToken === ts.SyntaxKind.ImportKeyword &&
+            node.expression.name.text === "meta"
+        )
+            return this.constant(node, undefined);
         const math = mathConstantAccess(node, globals, members);
         if (math) return this.constant(node, math.value);
         const number = numberConstant(node, globals);
@@ -3400,6 +3471,35 @@ class Frontend {
             const [specifier, ...options] = node.arguments;
             if (!specifier || options.length > 0)
                 this.fail(node, "a dynamic import with import options");
+            // A `const ns = await import("./mod.js")` whose uses are all direct
+            // member accesses (`ns.foo`) needs only a microtask tick, not a
+            // materialized namespace object that would reference every export.
+            let parent: ts.Node = node.parent;
+            while (ts.isParenthesizedExpression(parent)) parent = parent.parent;
+            if (ts.isAwaitExpression(parent)) {
+                let outer: ts.Node = parent.parent;
+                while (ts.isParenthesizedExpression(outer))
+                    outer = outer.parent;
+                if (
+                    ts.isVariableDeclaration(outer) &&
+                    this.isDirectDynamicNamespaceBinding(outer)
+                )
+                    return this.at(node, {
+                        kind: "call",
+                        callee: {
+                            kind: "intrinsic",
+                            name: "Promise.resolve",
+                            optional: false,
+                        },
+                        arguments: [
+                            {
+                                value: this.constant(node, undefined),
+                                spread: false,
+                            },
+                        ],
+                        optional: false,
+                    });
+            }
             const namespace = this.namespace(node);
             if (namespace)
                 return this.at(node, {

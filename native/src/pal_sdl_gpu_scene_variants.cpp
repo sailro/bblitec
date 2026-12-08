@@ -330,6 +330,16 @@ pinned_resource_for(GpuState& state, const GpuMesh& mesh, const std::string& nam
                     [[maybe_unused]] bool fragment, [[maybe_unused]] std::size_t stage_slot,
                     [[maybe_unused]] const MaterialRecord* material,
                     [[maybe_unused]] const ShaderPassMatrices* pass) {
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+    if (name == "fogSelfShadowVolume" || name == "fogSelfShadowSampler") {
+        const auto [tex, samp] = volumetric_fog_active_self_shadow_texture(state);
+        return {tex, samp};
+    }
+    if (name == "integrated" || name == "integratedSampler") {
+        const auto [tex, samp] = volumetric_fog_active_integrated_texture(state);
+        return {tex, samp};
+    }
+#endif
 #if BBLITE_HAS_MATERIAL_PLUGIN_TEXTURES
     if (material && mesh.shared_plugin_textures) {
         for (std::size_t index = 0; index < material->plugin_textures.size(); ++index) {
@@ -1004,6 +1014,20 @@ void draw_pinned_variant(
             }
         }
 #endif
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        if (block == "fogSelfShadowSpace") {
+            const auto bytes = volumetric_fog_active_self_shadow_space_bytes(state);
+            return {bytes.data(), bytes.size()};
+        }
+        if (block == "fogParams") {
+            const auto bytes = volumetric_fog_active_params_bytes(state);
+            return {bytes.data(), bytes.size()};
+        }
+        if (block == "fogControl") {
+            const auto bytes = volumetric_fog_active_transfer_control_bytes(state);
+            return {bytes.data(), bytes.size()};
+        }
+#endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         // The clustered field's params block. It belongs to the container
         // the scene was given rather than to this material, which is why it
@@ -1078,6 +1102,14 @@ void draw_pinned_variant(
                                       [[maybe_unused]] std::size_t slot) -> SDL_GPUBuffer* {
         if (name == "gp")
             return geometry_params_buffer;
+#if BBLITE_RENDERER_VOLUMETRIC_FOG
+        if (name == "fogSelfShadowSpace")
+            return volumetric_fog_active_self_shadow_space_buffer(state);
+        if (name == "fogParams")
+            return volumetric_fog_active_params_buffer(state);
+        if (name == "fogControl")
+            return volumetric_fog_active_transfer_control_buffer(state);
+#endif
 #if BBLITE_HAS_CLUSTERED_LIGHTS
         if (name == "clusteredLightParams")
             return state.clustered.params;

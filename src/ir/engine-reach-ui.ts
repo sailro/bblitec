@@ -460,6 +460,7 @@ function reachInnerMarkup(
     },
 ): void {
     const stores: (IrExpression & { kind: "assign" })[] = [];
+    const adjacentCalls: (IrExpression & { kind: "call" })[] = [];
     /** A navigation of the window: in a window application, whose page then reads its location at run time. */
     const navigates = (site: ts.Node): void => {
         if (!location.realm)
@@ -482,6 +483,15 @@ function reachInnerMarkup(
                     kind: STORE_SPELLING_KIND.linkHref,
                 });
             if (
+                expression.kind === "call" &&
+                expression.callee.kind === "intrinsic" &&
+                expression.callee.name ===
+                    "Element.prototype.insertAdjacentHTML" &&
+                expression.callee.receiver &&
+                isUiElement(checker, expression.callee.receiver.type)
+            )
+                adjacentCalls.push(expression);
+            if (
                 expression.kind !== "assign" ||
                 expression.target.kind !== "property"
             )
@@ -492,12 +502,14 @@ function reachInnerMarkup(
             )
                 stores.push(expression);
         });
-    if (stores.length === 0) return;
+    if (stores.length === 0 && adjacentCalls.length === 0) return;
     // A flat markup a store builds.
     const flatMarkup = (value: IrExpression) => flatString(value, uiMarkupHole);
     // Each store's markup: the one generation knows, else every markup it
     // may store (`stringAlternatives`).
-    const alternativesOf = stringAlternatives(program);
+    const alternativesOf = stringAlternatives(program, (call, values) =>
+        closedCallValue(call, checker, values),
+    );
     const markups = new Map(
         stores.map((store) => {
             const markup = generationValue(store.value);
@@ -520,9 +532,27 @@ function reachInnerMarkup(
             return flat ? [[store, flat] as const] : [];
         }),
     );
+    const adjacentMarkups = new Map(
+        adjacentCalls.map((call) => {
+            const htmlArg = call.arguments[1];
+            const markup =
+                htmlArg && !htmlArg.spread
+                    ? generationValue(htmlArg.value)
+                    : undefined;
+            return [
+                call,
+                !htmlArg || htmlArg.spread
+                    ? undefined
+                    : typeof markup === "string"
+                      ? [markup]
+                      : alternativesOf(htmlArg.value),
+            ] as const;
+        }),
+    );
     // One browser session parses every known markup.
     parseHtmlFragments([
         ...[...markups.values()].flatMap((each) => each ?? []),
+        ...[...adjacentMarkups.values()].flatMap((each) => each ?? []),
         ...[...flats.values()].map((flat) => flat.source),
     ]);
     const ownerOf = (object: IrExpression): IrLocal | undefined => {
@@ -626,6 +656,70 @@ function reachInnerMarkup(
             },
             () => undefined,
         );
+    for (const call of adjacentCalls)
+        refusalUnit(
+            call.node,
+            () => {
+                const posArg = call.arguments[0];
+                const pos =
+                    posArg && !posArg.spread
+                        ? generationValue(posArg.value)
+                        : undefined;
+                if (pos !== "afterend")
+                    refuse(
+                        call.node,
+                        "insertAdjacentHTML currently supports position 'afterend' with known markup.",
+                    );
+                const markup =
+                    adjacentMarkups.get(call) ??
+                    refuse(
+                        call.node,
+                        `An insertAdjacentHTML of markup generation does not know, or of more than ${STRING_ALTERNATIVE_LIMIT} markups it knows, is not reached yet.`,
+                    );
+                storeSpellings.set(call, {
+                    kind: STORE_SPELLING_KIND.authoredAlternatives,
+                    linkNavigation: location.linkNavigation,
+                    alternatives: markup.map((html) => ({
+                        source: html,
+                        nodes: authoredMarkupNodes(
+                            html,
+                            lowering(call, 0),
+                            location,
+                        ),
+                    })),
+                });
+            },
+            () => undefined,
+        );
+    for (const fn of program.functions)
+        walkFunction(fn, (expression) => {
+            if (
+                expression.kind !== "call" ||
+                expression.callee.kind !== "intrinsic" ||
+                (!ELEMENT_QUERIES.has(expression.callee.name) &&
+                    expression.callee.name !== "document.querySelector" &&
+                    expression.callee.name !== "document.querySelectorAll" &&
+                    expression.callee.name !==
+                        "Document.prototype.querySelector" &&
+                    expression.callee.name !==
+                        "Document.prototype.querySelectorAll" &&
+                    expression.callee.name !== "Element.prototype.closest" &&
+                    expression.callee.name !== "Element.prototype.matches")
+            )
+                return;
+            const [arg] = expression.arguments;
+            if (!arg || arg.spread) return;
+            const known = generationValue(arg.value);
+            if (typeof known === "string") return;
+            const alts = alternativesOf(arg.value);
+            if (alts && alts.length > 0) {
+                storeSpellings.set(expression, {
+                    kind: STORE_SPELLING_KIND.selectorAlternatives,
+                    alternatives: alts,
+                });
+            }
+        });
+    if (loweredHolders.length === 0) return;
     // Where each owner is given other content, or held where it may be
     // given some.
     const changed = new Map<IrLocal, { fn: IrFunction; node: ts.Node }[]>();

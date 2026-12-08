@@ -1732,6 +1732,11 @@ function buildPropertyRules(): readonly PropertyRule[] {
             property: "ortho",
             value: "camera-ortho",
             retag: true,
+            engineRead: {
+                cpp: (camera, engine) =>
+                    `(${recordAt(`${engine}.cameras`, camera)}.orthographic ? bbl::ir::box_engine<bbl::CameraHandle>(${camera}) : bbl::ir::Value())`,
+                value: true,
+            },
         },
         {
             // `set.systems` is the pin's own array, and the element access that
@@ -2916,6 +2921,16 @@ function buildPropertyRules(): readonly PropertyRule[] {
                 primitive: "number",
             },
         })),
+        {
+            owner: "texture",
+            property: "invertY",
+            value: "boolean",
+            engineRead: {
+                cpp: (texture) =>
+                    `std::visit([](const auto& t) -> bool { using T = std::decay_t<decltype(t)>; if constexpr (std::is_same_v<T, bbl::FileTexture>) return t.data.uv_invert_y; else if constexpr (std::is_same_v<T, bbl::PixelsTexture> || std::is_same_v<T, bbl::SolidTexture> || std::is_same_v<T, bbl::RenderTexture>) return t.uv_invert_y; else return false; }, ${texture})`,
+                primitive: "boolean",
+            },
+        },
         // A scene node's transform lane read whole (`SCENE_NODE_TRANSFORMS`).
         ...SCENE_NODE_TRANSFORMS.map((transform): PropertyRead => ({
             owner: "scene-node",

@@ -20,6 +20,8 @@ import {
     emitEngineValueMethod,
 } from "./emit-engine-calls.js";
 import {
+    emitEngineAuthoredMarkup,
+    emitEngineSelectorAlternatives,
     emitEngineColorField,
     emitEngineInTest,
     emitEngineMarkupQuery,
@@ -88,6 +90,9 @@ export function engineEmission(options: EngineEmissionOptions): EngineEmission {
         heldTexture: renderTextureValueCpp,
         styleAttribute: (call) => emitEngineStyleAttribute(options, call),
         markupQuery: (call) => emitEngineMarkupQuery(options, call),
+        authoredMarkup: (call) => emitEngineAuthoredMarkup(options, call),
+        selectorAlternatives: (call) =>
+            emitEngineSelectorAlternatives(options, call),
         packagedFetch: (call) => emitEnginePackagedFetch(options, call),
         particleColumnWrite: (site, value) =>
             emitEngineParticleColumnWrite(options, site, value),

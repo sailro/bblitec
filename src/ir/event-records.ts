@@ -23,6 +23,7 @@ import {
     type IrClass,
     type IrExpression,
     type IrFunction,
+    type IrLocal,
     type IrProgram,
 } from "./model.js";
 import { walkFunction } from "./walk.js";
@@ -151,15 +152,39 @@ function parameterUse(
         return undefined;
     const indices = visiting.get(fn) ?? new Set<number>();
     visiting.set(fn, indices.add(index));
-    const local = parameter.local;
+    const aliases = new Set<IrLocal>([parameter.local]);
     const isParameter = (expression: IrExpression): boolean => {
         const read = unview(expression);
-        return read.kind === "local" && read.local === local;
+        return read.kind === "local" && aliases.has(read.local);
     };
     const members = new Set<string>();
     const methods = new Set<string>();
     const methodCalls = new Set<ts.Node>();
     const accounted = new Set<IrExpression>();
+    // Non-reassigned locals bound to the event (such as destructuring temps
+    // `const { code, type } = event as KeyboardEvent`) alias it.
+    let grew = true;
+    while (grew) {
+        grew = false;
+        for (const each of program.functions)
+            walkFunction(
+                each,
+                () => {},
+                (statement) => {
+                    if (
+                        statement.kind === "declare" &&
+                        !statement.local.reassigned &&
+                        !aliases.has(statement.local) &&
+                        statement.initializer &&
+                        isParameter(statement.initializer)
+                    ) {
+                        aliases.add(statement.local);
+                        accounted.add(statement.initializer);
+                        grew = true;
+                    }
+                },
+            );
+    }
     let other = false;
     for (const each of program.functions)
         walkFunction(each, (expression) => {

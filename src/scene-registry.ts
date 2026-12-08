@@ -4396,6 +4396,55 @@ const authoredInputs: readonly SceneInput[] = [
         },
     },
     {
+        id: "scene350",
+        name: "Scene 350 - Sponza Volumetric Lights",
+        ...labScene("scene350"),
+        title: "Babylon Lite Native - Sponza Volumetric Lights",
+        parity: {
+            referenceSearch: "?seekTime=0",
+            referenceFrame: 48,
+            // MEASURED 0.003/0.003 (UI footer text residual) and 0.001/0.001 canvas-only on both SDL_GPU and Dawn.
+            maxFullMad: 0.01,
+            maxForegroundMad: 0.01,
+            canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
+            // The scene clears to (0, 0, 0).
+            backgroundColor: [0, 0, 0],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene351",
+        name: "Scene 351 - Volumetric Fog Atmosphere",
+        ...labScene("scene351"),
+        title: "Babylon Lite Native - Volumetric Fog Atmosphere",
+        parity: {
+            referenceFrame: 48,
+            // MEASURED 0.000/0.000 (100.00% exact, max=1) on both SDL_GPU and Dawn.
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            // The scene clears to (0.12, 0.16, 0.24): 31, 41, 61 in 8-bit.
+            backgroundColor: [31, 41, 61],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene352",
+        name: "Scene 352 - Fog Volumes",
+        ...labScene("scene352"),
+        title: "Babylon Lite Native - Fog Volumes",
+        parity: {
+            referenceFrame: 48,
+            // MEASURED 0.000/0.000 on both backends, max 1; canvas-only 0.000/0.000.
+            maxFullMad: 0.001,
+            maxForegroundMad: 0.001,
+            canvasThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
+            // The scene clears to (0.14, 0.19, 0.28): 36, 48, 71 in 8-bit.
+            backgroundColor: [36, 48, 71],
+            backgroundThreshold: 30,
+        },
+    },
+    {
         id: "scene354",
         name: "Scene 354 - Mesh Opacity",
         source: "corpus/babylon-lite/lab/lite/src/lite/scene354.ts",
@@ -4540,6 +4589,22 @@ const authoredInputs: readonly SceneInput[] = [
             maxForegroundMad: 0.01,
             dawnThresholds: { maxFullMad: 0.001, maxForegroundMad: 0.001 },
             backgroundColor: [51, 51, 77],
+            backgroundThreshold: 30,
+        },
+    },
+    {
+        id: "scene371",
+        name: "Scene 371 - Volumetric Fog Matrix",
+        ...labScene("scene371"),
+        title: "Babylon Lite Native - Volumetric Fog Matrix",
+        parity: {
+            referenceSearch: "?seekTime=0",
+            referenceFrame: 48,
+            maxFullMad: 3.0,
+            maxForegroundMad: 2.7,
+            canvasThresholds: { maxFullMad: 0.01, maxForegroundMad: 0.01 },
+            // The scene clears to (0.006, 0.007, 0.008).
+            backgroundColor: [2, 2, 2],
             backgroundThreshold: 30,
         },
     },
@@ -6152,6 +6217,27 @@ const authoredInputs: readonly SceneInput[] = [
             canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
             backgroundColor: [3, 4, 7],
             backgroundThreshold: 12,
+            nativeEnvironment: fixedCaptureEnvironment(),
+        },
+    },
+    {
+        id: "volumetric-fog",
+        name: "Volumetric Fog",
+        ...labDemo("volumetric-fog"),
+        sourceOrigin: "babylon-lite-application",
+        title: "Babylon Lite Native - Volumetric Fog",
+        parity: {
+            // MEASURED 2.347/2.267 on SDL_GPU for the full page (tall scrollable
+            // sidebar with 5 <details> sections, 6 range sliders, 10 color swatches,
+            // select, buttons, footer, and GPU timings toggle); the canvas-only lane
+            // is 0.001/0.001.
+            referenceScrollbars: true,
+            referenceFrame: 180,
+            maxFullMad: 2.6,
+            maxForegroundMad: 2.5,
+            canvasThresholds: { maxFullMad: 0.005, maxForegroundMad: 0.005 },
+            backgroundColor: [16, 21, 34],
+            backgroundThreshold: 20,
             nativeEnvironment: fixedCaptureEnvironment(),
         },
     },

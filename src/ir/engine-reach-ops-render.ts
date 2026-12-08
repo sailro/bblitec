@@ -266,6 +266,7 @@ import {
     sceneValue,
     spelledOperand,
     type StorageDataKind,
+    type VolumetricFogReachBuilder,
 } from "./engine-reach-state.js";
 import {
     awaitedCalls,
@@ -284,6 +285,7 @@ import {
     generationDocument,
     generationValue,
     type GenerationValue,
+    heldValue,
     isGenerationList,
     isGenerationRecord,
     moduleRelativeAssetUrls,
@@ -292,15 +294,630 @@ import {
     objectFields,
     possibleExpressions,
     possibleObjectFields,
+    programCallee,
     recordLanes,
     UNKNOWN_AT_GENERATION,
     unview,
 } from "./engine.js";
-import type { IrExpression } from "./model.js";
+import type { IrExpression, IrLocal } from "./model.js";
 import { refuse } from "./refusal.js";
 import { engineHandleKind } from "./storage.js";
 
-/** Comparable key for a shadow generator's static and conditional options. */
+/**
+ * Extract a named field from a plain object literal or an `object-members`
+ * expression (ignoring unrelated spreads; use `collectSpreadFieldArms` for
+ * fields inside conditional spreads).
+ */
+function fogOptionField(
+    opts: IrExpression,
+    name: string,
+): IrExpression | undefined {
+    const direct = finalObjectField(opts, name);
+    if (direct) return direct;
+    const u = unview(opts);
+    if (u.kind !== "object-members") return undefined;
+    for (let i = u.members.length - 1; i >= 0; --i) {
+        const m = u.members[i]!;
+        if (m.kind === "field" && u.layout.fields[m.field]?.name === name) {
+            return m.value;
+        }
+    }
+    return undefined;
+}
+
+/**
+ * Collect all static densitySource arms (plus whether the field may be absent)
+ * from `enableVolumetricFog` options, supporting plain fields, conditionals,
+ * and conditional spreads like `...(cond ? {} : { densitySource: cond2 ? a : b })`.
+ */
+function collectFogDensityChoices(opts: IrExpression): {
+    readonly hasSpreadOrConditional: boolean;
+    readonly choices: readonly {
+        readonly shader: string | null;
+        readonly uniformFloatCount: number;
+    }[];
+} {
+    const out: { shader: string | null; uniformFloatCount: number }[] = [];
+    const seen = new Set<string>();
+    const addSpec = (shader: string | null, uniformFloatCount: number) => {
+        const k = `${uniformFloatCount}:${shader ?? ""}`;
+        if (seen.has(k)) return;
+        seen.add(k);
+        out.push({ shader, uniformFloatCount });
+    };
+    const collectExpr = (expr: IrExpression): boolean => {
+        const u = unview(expr);
+        if (u.kind === "conditional") {
+            collectExpr(u.then);
+            collectExpr(u.otherwise);
+            return true;
+        }
+        if (
+            u.kind === "constant" &&
+            (u.value === undefined || u.value === null)
+        ) {
+            addSpec(null, 0);
+            return false;
+        }
+        const resolved = resolveFogDensitySourceSpec(u, false);
+        addSpec(resolved.shader, resolved.uniformFloatCount);
+        return false;
+    };
+    const direct = fogOptionField(opts, "densitySource");
+    if (direct) {
+        const isCond = collectExpr(direct);
+        return { hasSpreadOrConditional: isCond, choices: out };
+    }
+    const u = unview(opts);
+    if (u.kind === "object-members") {
+        let foundInSpread = false;
+        const visitSpreadObj = (expr: IrExpression) => {
+            const s = unview(expr);
+            if (s.kind === "conditional") {
+                visitSpreadObj(s.then);
+                visitSpreadObj(s.otherwise);
+                return;
+            }
+            const field = fogOptionField(s, "densitySource");
+            if (field) {
+                foundInSpread = true;
+                collectExpr(field);
+            } else {
+                addSpec(null, 0);
+            }
+        };
+        for (const m of u.members) {
+            if (m.kind === "spread") {
+                visitSpreadObj(m.value);
+            }
+        }
+        if (foundInSpread) {
+            return { hasSpreadOrConditional: true, choices: out };
+        }
+    }
+    return {
+        hasSpreadOrConditional: false,
+        choices: [{ shader: null, uniformFloatCount: 0 }],
+    };
+}
+
+function shadowFilterIndex(filter: "none" | "esm" | "pcf" | "csm"): number {
+    return filter === "esm"
+        ? 1
+        : filter === "pcf"
+          ? 2
+          : filter === "csm"
+            ? 3
+            : 0;
+}
+
+function fogVariantSelectorCpp(
+    variants: NonNullable<VolumetricFogReachBuilder["variantPrograms"]>,
+    rayCpp: string,
+    temporalCpp: string,
+    shadowIdxCpp: string,
+    densityIdxCpp: string,
+    hasVolumesCpp: string,
+): string {
+    const cases = variants
+        .map(
+            (v) =>
+                `if (r == ${v.ray ? "true" : "false"} && t == ${v.temporal ? "true" : "false"} && s == ${shadowFilterIndex(v.shadow)}u && d == ${v.densityIndex} && hv == ${v.hasVolumes ? "true" : "false"}) return ${v.programId}u;`,
+        )
+        .join(" ");
+    const fallback = variants[0]?.programId ?? 0;
+    return `[&](bool r, bool t, std::uint32_t s, int d, bool hv) -> std::uint32_t { ${cases} return ${fallback}u; }(${rayCpp}, ${temporalCpp}, ${shadowIdxCpp}, ${densityIdxCpp}, ${hasVolumesCpp})`;
+}
+
+type FogConstBinding =
+    | { readonly kind: "value"; readonly value: unknown }
+    | {
+          readonly kind: "expr";
+          readonly expr: IrExpression;
+          readonly env: FogConstEnv;
+      };
+type FogConstEnv = ReadonlyMap<IrLocal, FogConstBinding>;
+
+const FOG_CONST_UNKNOWN = Symbol("fog-const-unknown");
+
+function callSiteFogEnv(state: ReachState): FogConstEnv {
+    const env = new Map<IrLocal, FogConstBinding>();
+    for (const [local, expr] of state.callSiteArgExprs) {
+        env.set(local, { kind: "expr", expr, env: new Map() });
+    }
+    return env;
+}
+
+function isDefinitelyTruthyFogExpr(
+    expr: IrExpression,
+    env: FogConstEnv,
+    depth = 0,
+): boolean {
+    if (depth > 16) return false;
+    const u = unview(expr);
+    if (
+        u.kind === "object" ||
+        u.kind === "object-members" ||
+        u.kind === "array" ||
+        u.kind === "new" ||
+        u.kind === "new-intrinsic"
+    ) {
+        return true;
+    }
+    if (u.kind === "local") {
+        const bound = env.get(u.local);
+        if (bound?.kind === "expr") {
+            return isDefinitelyTruthyFogExpr(bound.expr, bound.env, depth + 1);
+        }
+        const held = heldValue(u);
+        if (held !== u) return isDefinitelyTruthyFogExpr(held, env, depth + 1);
+        return false;
+    }
+    if (u.kind === "property") {
+        const owner = resolveReturnedObjectWithEnv(u.object, env, depth + 1);
+        const field = objectField(owner.expr, u.name);
+        if (field)
+            return isDefinitelyTruthyFogExpr(field, owner.env, depth + 1);
+        return false;
+    }
+    if (u.kind === "conditional") {
+        const t = evalFogConst(u.test, env, depth + 1);
+        if (t !== FOG_CONST_UNKNOWN) {
+            return isDefinitelyTruthyFogExpr(
+                t ? u.then : u.otherwise,
+                env,
+                depth + 1,
+            );
+        }
+        if (isDefinitelyTruthyFogExpr(u.test, env, depth + 1)) {
+            return isDefinitelyTruthyFogExpr(u.then, env, depth + 1);
+        }
+        return false;
+    }
+    if (u.kind === "call") {
+        const callee = programCallee(u);
+        if (callee) {
+            const childEnv = new Map<IrLocal, FogConstBinding>(env);
+            for (let i = 0; i < callee.parameters.length; i++) {
+                const param = callee.parameters[i]!;
+                const arg = u.arguments[i];
+                if (arg && !arg.spread) {
+                    childEnv.set(param.local, {
+                        kind: "expr",
+                        expr: arg.value,
+                        env,
+                    });
+                }
+            }
+            for (const stmt of callee.body.statements) {
+                if (stmt.kind === "declare" && stmt.initializer) {
+                    childEnv.set(stmt.local, {
+                        kind: "expr",
+                        expr: stmt.initializer,
+                        env: new Map(childEnv),
+                    });
+                } else if (stmt.kind === "return" && stmt.value) {
+                    return isDefinitelyTruthyFogExpr(
+                        stmt.value,
+                        childEnv,
+                        depth + 1,
+                    );
+                }
+            }
+        }
+    }
+    return false;
+}
+
+function evalFogConst(
+    expr: IrExpression,
+    env: FogConstEnv = new Map(),
+    depth = 0,
+): unknown {
+    if (depth > 24) return FOG_CONST_UNKNOWN;
+    const u = unview(expr);
+    if (u.kind === "constant") return u.value;
+    if (u.kind === "local") {
+        const bound = env.get(u.local);
+        if (bound) {
+            return bound.kind === "value"
+                ? bound.value
+                : evalFogConst(bound.expr, bound.env, depth + 1);
+        }
+        const gv = generationValue(u);
+        if (gv !== UNKNOWN_AT_GENERATION) return gv;
+        const held = heldValue(u);
+        if (held !== u) return evalFogConst(held, env, depth + 1);
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "unary") {
+        const operand = evalFogConst(u.operand, env, depth + 1);
+        if (operand === FOG_CONST_UNKNOWN) {
+            if (
+                u.operator === "!" &&
+                isDefinitelyTruthyFogExpr(u.operand, env, depth + 1)
+            ) {
+                return false;
+            }
+            return FOG_CONST_UNKNOWN;
+        }
+        if (u.operator === "!") return !operand;
+        if (u.operator === "-") return -Number(operand);
+        if (u.operator === "+") return +Number(operand);
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "binary") {
+        const left = evalFogConst(u.left, env, depth + 1);
+        const right = evalFogConst(u.right, env, depth + 1);
+        if (left === FOG_CONST_UNKNOWN || right === FOG_CONST_UNKNOWN) {
+            return FOG_CONST_UNKNOWN;
+        }
+        switch (u.operator) {
+            case "+":
+                return typeof left === "string" || typeof right === "string"
+                    ? `${String(left)}${String(right)}`
+                    : Number(left) + Number(right);
+            case "-":
+                return Number(left) - Number(right);
+            case "*":
+                return Number(left) * Number(right);
+            case "/":
+                return Number(left) / Number(right);
+            case "===":
+                return left === right;
+            case "!==":
+                return left !== right;
+            case "==":
+                return left == right;
+            case "!=":
+                return left != right;
+            case "<":
+                return Number(left) < Number(right);
+            case "<=":
+                return Number(left) <= Number(right);
+            case ">":
+                return Number(left) > Number(right);
+            case ">=":
+                return Number(left) >= Number(right);
+            default:
+                return FOG_CONST_UNKNOWN;
+        }
+    }
+    if (u.kind === "logical") {
+        const left = evalFogConst(u.left, env, depth + 1);
+        if (left === FOG_CONST_UNKNOWN) return FOG_CONST_UNKNOWN;
+        if (u.operator === "&&")
+            return left ? evalFogConst(u.right, env, depth + 1) : left;
+        if (u.operator === "||")
+            return left ? left : evalFogConst(u.right, env, depth + 1);
+        if (u.operator === "??")
+            return left !== null && left !== undefined
+                ? left
+                : evalFogConst(u.right, env, depth + 1);
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "conditional") {
+        const test = evalFogConst(u.test, env, depth + 1);
+        if (test !== FOG_CONST_UNKNOWN) {
+            return evalFogConst(test ? u.then : u.otherwise, env, depth + 1);
+        }
+        if (isDefinitelyTruthyFogExpr(u.test, env, depth + 1)) {
+            return evalFogConst(u.then, env, depth + 1);
+        }
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "template") {
+        let out = u.strings[0] ?? "";
+        for (let i = 0; i < u.values.length; i++) {
+            const v = evalFogConst(u.values[i]!, env, depth + 1);
+            if (v === FOG_CONST_UNKNOWN) return FOG_CONST_UNKNOWN;
+            out += String(v) + (u.strings[i + 1] ?? "");
+        }
+        return out;
+    }
+    if (u.kind === "property") {
+        const gv = generationValue(u);
+        if (gv !== UNKNOWN_AT_GENERATION) return gv;
+        const resolvedOwner = resolveReturnedObjectWithEnv(
+            u.object,
+            env,
+            depth + 1,
+        );
+        const ownerU = unview(resolvedOwner.expr);
+        if (
+            u.name === "length" &&
+            ownerU.kind === "new-intrinsic" &&
+            (ownerU.name === "Float32Array" ||
+                ownerU.name === "Uint32Array" ||
+                ownerU.name === "Int32Array" ||
+                ownerU.name === "Uint8Array") &&
+            ownerU.arguments[0] &&
+            !ownerU.arguments[0].spread
+        ) {
+            return evalFogConst(
+                ownerU.arguments[0].value,
+                resolvedOwner.env,
+                depth + 1,
+            );
+        }
+        const field = objectField(ownerU, u.name);
+        if (field) {
+            return evalFogConst(field, resolvedOwner.env, depth + 1);
+        }
+        if (ownerU.kind === "object") {
+            return undefined;
+        }
+        const ownerVal = evalFogConst(u.object, env, depth + 1);
+        if (
+            ownerVal !== FOG_CONST_UNKNOWN &&
+            ownerVal !== null &&
+            typeof ownerVal === "object"
+        ) {
+            return (ownerVal as Record<string, unknown>)[u.name];
+        }
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "call") {
+        if (
+            ((u.callee.kind === "method" && u.callee.name === "toFixed") ||
+                (u.callee.kind === "intrinsic" &&
+                    u.callee.name === "Number.prototype.toFixed")) &&
+            u.callee.receiver &&
+            u.arguments[0] &&
+            !u.arguments[0].spread
+        ) {
+            const receiver = evalFogConst(u.callee.receiver, env, depth + 1);
+            const digits = evalFogConst(u.arguments[0].value, env, depth + 1);
+            if (typeof receiver === "number" && typeof digits === "number") {
+                return receiver.toFixed(digits);
+            }
+        }
+        const callee = programCallee(u);
+        if (callee) {
+            const childEnv = new Map<IrLocal, FogConstBinding>(env);
+            for (let i = 0; i < callee.parameters.length; i++) {
+                const param = callee.parameters[i]!;
+                const arg = u.arguments[i];
+                if (arg && !arg.spread) {
+                    childEnv.set(param.local, {
+                        kind: "expr",
+                        expr: arg.value,
+                        env,
+                    });
+                } else {
+                    childEnv.set(param.local, {
+                        kind: "value",
+                        value: undefined,
+                    });
+                }
+            }
+            for (const stmt of callee.body.statements) {
+                if (stmt.kind === "declare" && stmt.initializer) {
+                    childEnv.set(stmt.local, {
+                        kind: "expr",
+                        expr: stmt.initializer,
+                        env: new Map(childEnv),
+                    });
+                } else if (stmt.kind === "return" && stmt.value) {
+                    return evalFogConst(stmt.value, childEnv, depth + 1);
+                }
+            }
+        }
+        return FOG_CONST_UNKNOWN;
+    }
+    if (u.kind === "object" || u.kind === "object-members") {
+        return {};
+    }
+    const gv = generationValue(u);
+    return gv !== UNKNOWN_AT_GENERATION ? gv : FOG_CONST_UNKNOWN;
+}
+
+/** Unwrap locals, property chains on static object literals, or helper calls returning an object literal, preserving call-site parameter bindings. */
+function resolveReturnedObjectWithEnv(
+    expr: IrExpression,
+    env: FogConstEnv = new Map(),
+    depth = 0,
+): { readonly expr: IrExpression; readonly env: FogConstEnv } {
+    let cur = expr;
+    let curEnv = env;
+    const seen = new Set<IrExpression>();
+    while (!seen.has(cur) && depth < 24) {
+        seen.add(cur);
+        depth++;
+        const unwrapped = unview(cur);
+        if (unwrapped.kind === "local") {
+            const bound = curEnv.get(unwrapped.local);
+            if (bound?.kind === "expr") {
+                cur = bound.expr;
+                curEnv = bound.env;
+                continue;
+            }
+        }
+        const u = heldValue(cur);
+        if (u !== cur) {
+            cur = u;
+            continue;
+        }
+        if (u.kind === "property") {
+            const owner = resolveReturnedObjectWithEnv(u.object, curEnv, depth);
+            const field = objectField(owner.expr, u.name);
+            if (field) {
+                cur = field;
+                curEnv = owner.env;
+                continue;
+            }
+            return { expr: u, env: curEnv };
+        }
+        if (u.kind === "call") {
+            const callee = programCallee(u);
+            if (callee) {
+                const childEnv = new Map<IrLocal, FogConstBinding>(curEnv);
+                for (let i = 0; i < callee.parameters.length; i++) {
+                    const param = callee.parameters[i]!;
+                    const arg = u.arguments[i];
+                    if (arg && !arg.spread) {
+                        childEnv.set(param.local, {
+                            kind: "expr",
+                            expr: arg.value,
+                            env: curEnv,
+                        });
+                    } else {
+                        childEnv.set(param.local, {
+                            kind: "value",
+                            value: undefined,
+                        });
+                    }
+                }
+                for (const stmt of callee.body.statements) {
+                    if (stmt.kind === "declare" && stmt.initializer) {
+                        childEnv.set(stmt.local, {
+                            kind: "expr",
+                            expr: stmt.initializer,
+                            env: new Map(childEnv),
+                        });
+                    } else if (stmt.kind === "return" && stmt.value) {
+                        cur = stmt.value;
+                        curEnv = childEnv;
+                        break;
+                    }
+                }
+                if (cur !== u) continue;
+            }
+        }
+        return { expr: u, env: curEnv };
+    }
+    return { expr: cur, env: curEnv };
+}
+
+/** Unwrap locals, property chains on static object literals, or helper calls returning an object literal. */
+function resolveReturnedObject(
+    expr: IrExpression,
+    _seen = new Set<IrExpression>(),
+): IrExpression {
+    return resolveReturnedObjectWithEnv(expr).expr;
+}
+
+function resolveFogDensitySourceSpec(
+    dsField: IrExpression,
+    requireFunctionName: boolean,
+): {
+    readonly shader: string;
+    readonly functionName?: string;
+    readonly includes?: readonly string[];
+    readonly uniformFloatCount: number;
+} {
+    const knownDs = generationValue(dsField);
+    if (
+        isGenerationRecord(knownDs) &&
+        typeof knownDs.shader === "string" &&
+        (!requireFunctionName || typeof knownDs.functionName === "string")
+    ) {
+        const includes = Array.isArray(knownDs.includes)
+            ? knownDs.includes.filter((x): x is string => typeof x === "string")
+            : undefined;
+        return {
+            shader: knownDs.shader,
+            ...(typeof knownDs.functionName === "string"
+                ? { functionName: knownDs.functionName }
+                : {}),
+            ...(includes && includes.length > 0 ? { includes } : {}),
+            uniformFloatCount:
+                typeof knownDs.uniformFloatCount === "number"
+                    ? knownDs.uniformFloatCount
+                    : 0,
+        };
+    }
+    const { expr: obj, env } = resolveReturnedObjectWithEnv(dsField);
+    const shF = objectField(obj, "shader");
+    const fnF = objectField(obj, "functionName");
+    const incF = objectField(obj, "includes");
+    const ufcF = objectField(obj, "uniformFloatCount");
+    const shRaw = shF && generationValue(shF);
+    const shV =
+        typeof shRaw === "string"
+            ? shRaw
+            : shF
+              ? evalFogConst(shF, env)
+              : undefined;
+    const fnRaw = fnF && generationValue(fnF);
+    const fnV =
+        typeof fnRaw === "string"
+            ? fnRaw
+            : fnF
+              ? evalFogConst(fnF, env)
+              : undefined;
+    if (
+        typeof shV !== "string" ||
+        (requireFunctionName && typeof fnV !== "string")
+    ) {
+        refuse(
+            dsField.node,
+            requireFunctionName
+                ? "createFogVolume densitySource requires constant shader and functionName."
+                : "enableVolumetricFog densitySource.shader must fold to a constant WGSL string.",
+        );
+    }
+    const incV = incF && generationValue(incF);
+    const includes = Array.isArray(incV)
+        ? incV.filter((x): x is string => typeof x === "string")
+        : undefined;
+    const ufcRaw = ufcF && generationValue(ufcF);
+    const ufcV =
+        typeof ufcRaw === "number"
+            ? ufcRaw
+            : ufcF
+              ? evalFogConst(ufcF, env)
+              : undefined;
+    return {
+        shader: shV,
+        ...(typeof fnV === "string" ? { functionName: fnV } : {}),
+        ...(includes && includes.length > 0 ? { includes } : {}),
+        uniformFloatCount: typeof ufcV === "number" ? ufcV : 0,
+    };
+}
+
+function densityWriteUniformsCpp(
+    dsField: SpelledField | undefined,
+    uniformFloatCount: number,
+): string {
+    if (!dsField || uniformFloatCount <= 0) return "";
+    const boxed =
+        dsField.boxed?.() ??
+        dsField.fail(
+            "densitySource with writeUniforms must be held as a value.",
+        );
+    return (
+        `{ const bbl::ir::Value ds_val = ${boxed}; ` +
+        `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
+        `if (wu_fn.is<bbl::ir::Function>()) { ` +
+        `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
+        `bbl::js::TypedArray<float> arr(count); ` +
+        `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
+        `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
+        `}; } } `
+    );
+}
+
 function sceneMaterialPreparedKey(
     name: string,
     slot: number,
@@ -919,18 +1536,24 @@ export function reachRenderOperation(
                     "getRenderTaskGpuTimings outside an application realm is not reached.",
                 );
             return undefined;
-        case "setRenderTaskGpuTimingEnabled":
+        case "setRenderTaskGpuTimingEnabled": {
             if (!state.facts.realm)
                 refuse(
                     call.node,
                     "setRenderTaskGpuTimingEnabled outside an application realm is not reached.",
                 );
-            if (!state.discardedCalls.has(call))
+            const caughtOnly =
+                ts.isPropertyAccessExpression(call.node.parent) &&
+                call.node.parent.expression === call.node &&
+                call.node.parent.name.text === "catch" &&
+                ts.isCallExpression(call.node.parent.parent);
+            if (!state.discardedCalls.has(call) && !caughtOnly)
                 refuse(
                     call.node,
                     "The GPU timing snapshot setRenderTaskGpuTimingEnabled resolves to, read, is not reached yet.",
                 );
             return undefined;
+        }
         case "createArcRotateCamera":
         case "createFreeCamera":
         case "createDefaultCamera":
@@ -1435,14 +2058,33 @@ export function reachRenderOperation(
                 material?.kind === "material"
                     ? knownPbrMaterial(material.value)
                     : undefined;
-            if (isPbr === undefined)
+            if (isPbr !== undefined) {
+                state.preparedCalls.set(
+                    call,
+                    preparedCall(
+                        preparedKey(name, isPbr),
+                        (_engine, [operand]) =>
+                            `(static_cast<void>(${operand?.cpp ?? ""}), bbl::ir::Value(${isPbr}))`,
+                    ),
+                );
+                return undefined;
+            }
+            if (!state.facts.realm && !state.features.has("loader:gltf"))
                 return refuse(call.node, UNKNOWN_MATERIAL_FAMILY);
             state.preparedCalls.set(
                 call,
                 preparedCall(
-                    preparedKey(name, isPbr),
-                    (_engine, [operand]) =>
-                        `(static_cast<void>(${operand?.cpp ?? ""}), bbl::ir::Value(${isPbr}))`,
+                    preparedKey(name, "runtime"),
+                    (engine, [operand]) => {
+                        if (operand?.handle === "material") {
+                            return `[&](const bbl::MaterialHandle h) -> bbl::ir::Value { if (h.value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h.value]; return bbl::ir::Value(!m.standard_material && !m.shader_material && !m.node_material); }(${operand.cpp})`;
+                        }
+                        const boxed =
+                            operand?.boxed?.() ??
+                            operand?.cpp ??
+                            "bbl::ir::Value()";
+                        return `[&](const bbl::ir::Value& v) -> bbl::ir::Value { const auto h = bbl::ir::engine_handle_if<bbl::MaterialHandle>(v); if (!h || h->value >= ${engine}.materials.size()) return bbl::ir::Value(false); const auto& m = ${engine}.materials[h->value]; return bbl::ir::Value(!m.standard_material && !m.shader_material && !m.node_material); }(${boxed})`;
+                    },
                 ),
             );
             return undefined;
@@ -2006,6 +2648,15 @@ export function reachRenderOperation(
         // The emissive channels generation knows, on the scene-code PBR
         // material the reach knows.
         case "setPbrEmissive": {
+            const target = args[0];
+            if (
+                (target?.kind !== "material" ||
+                    target.value.scenePbrMaterialIndex === undefined) &&
+                (state.facts.realm || state.features.has("loader:gltf"))
+            ) {
+                reachFeature(state, "material:pbr", call.node);
+                return undefined;
+            }
             const index = scenePbrMaterialOf(state, name, call, args);
             const color = argument(call, 1);
             state.sceneManifest.recordScenePbrEmissive(
@@ -2852,7 +3503,7 @@ export function reachRenderOperation(
                                   .elements()
                                   .map((mesh) => mesh.cpp)
                                   .join(", ")}}`
-                            : `bbl::ir::engine_handles<bbl::MeshHandle>(${meshes.cpp}, "a mesh")`,
+                            : `std::function<std::vector<bbl::MeshHandle>()>([casters_list = (${meshes.cpp})]() { return bbl::ir::engine_handles<bbl::MeshHandle>(casters_list, "a mesh"); })`,
                     ]);
                 }),
             );
@@ -3326,7 +3977,7 @@ export function reachRenderOperation(
         // application: the chain generation transcoded from the same
         // bytes in a packaged file (`demandContentImages`).
         case "loadKtx2Texture2D": {
-            if (!objectUrlArgument(argument(call, 1)))
+            if (!objectUrlArgument(argument(call, 1)) && !state.facts.realm)
                 return refuse(
                     call.node,
                     "loadKtx2Texture2D of a URL other than an object URL is not reached yet.",
@@ -4451,6 +5102,1363 @@ export function reachRenderOperation(
             );
             return { kind: "ssr-composite-task" };
         }
+        case "enableVolumetricFog": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(
+                state,
+                "material:pbr-linear-image-processing",
+                call.node,
+            );
+            const engineArg = args[1];
+            const samples =
+                engineArg?.kind === "engine" ? (engineArg.samples ?? 4) : 4;
+            const opts =
+                argument(call, 2) ??
+                refuse(call.node, "enableVolumetricFog takes its options.");
+            const densityCollected = collectFogDensityChoices(opts);
+            const densityChoices = densityCollected.choices;
+            const singleDensity =
+                densityChoices.length === 1 ? densityChoices[0]! : undefined;
+            const densitySourceField = fogOptionField(opts, "densitySource");
+            const densityShader: string | null = singleDensity?.shader ?? null;
+            const densityUniformFloatCount =
+                singleDensity?.uniformFloatCount ?? 0;
+            if (
+                densitySourceField &&
+                singleDensity &&
+                densityUniformFloatCount === 0
+            ) {
+                state.consumedOptions.add(densitySourceField);
+            }
+            const depthMapField = fogOptionField(opts, "depthMapping");
+            let depthMapping: VolumetricFogReachBuilder["depthMapping"] = {
+                kind: "power",
+                exponent: 2,
+            };
+            if (depthMapField) {
+                const knownDm = generationValue(depthMapField);
+                if (
+                    isGenerationRecord(knownDm) &&
+                    (knownDm.kind === "linear" ||
+                        knownDm.kind === "log" ||
+                        knownDm.kind === "power")
+                ) {
+                    depthMapping = {
+                        kind: knownDm.kind,
+                        ...(typeof knownDm.exponent === "number"
+                            ? { exponent: knownDm.exponent }
+                            : {}),
+                        ...(typeof knownDm.offset === "number"
+                            ? { offset: knownDm.offset }
+                            : {}),
+                    };
+                } else {
+                    const obj = resolveReturnedObject(depthMapField);
+                    const kindF = objectField(obj, "kind");
+                    const expF = objectField(obj, "exponent");
+                    const offF = objectField(obj, "offset");
+                    const kindV = kindF && generationValue(kindF);
+                    if (
+                        kindV !== "linear" &&
+                        kindV !== "log" &&
+                        kindV !== "power"
+                    ) {
+                        refuse(
+                            depthMapField.node,
+                            "enableVolumetricFog depthMapping must fold to a constant { kind: 'linear' | 'log' | 'power' }.",
+                        );
+                    }
+                    const expV = expF && generationValue(expF);
+                    const offV = offF && generationValue(offF);
+                    depthMapping = {
+                        kind: kindV,
+                        ...(typeof expV === "number" ? { exponent: expV } : {}),
+                        ...(typeof offV === "number" ? { offset: offV } : {}),
+                    };
+                }
+                state.consumedOptions.add(depthMapField);
+            }
+            const rayDistField = fogOptionField(opts, "rayDistanceSampling");
+            const rayDistKnown =
+                rayDistField !== undefined
+                    ? generationValue(rayDistField)
+                    : false;
+            const rayDistanceChoices: readonly boolean[] =
+                typeof rayDistKnown === "boolean"
+                    ? [rayDistKnown]
+                    : [false, true];
+            const rayDistanceSampling = rayDistKnown === true;
+
+            const temporalField = fogOptionField(opts, "temporalReprojection");
+            const temporalKnown =
+                temporalField !== undefined
+                    ? generationValue(temporalField)
+                    : false;
+            const temporalChoices: readonly boolean[] =
+                typeof temporalKnown === "boolean"
+                    ? [temporalKnown]
+                    : [false, true];
+            const temporalReprojection = temporalKnown === true;
+
+            const sunField = fogOptionField(opts, "sun");
+            const sunReached = sunField
+                ? state.walk.runtimeValue(sunField)
+                : undefined;
+            let sunShadowType: "none" | "esm" | "pcf" | "csm" = "none";
+            let sunShadowChoices: readonly ("none" | "esm" | "pcf" | "csm")[] =
+                ["none"];
+            if (sunReached?.kind === "light") {
+                const identity = sunReached.value.lightIdentity;
+                const recorded = identity
+                    ? state.sceneManifest.shadowFiltersForLight(identity)
+                    : [];
+                if (recorded.length > 1) {
+                    sunShadowType = recorded[0]!;
+                    sunShadowChoices = ["none", ...recorded];
+                } else if (recorded.length === 1) {
+                    sunShadowType = recorded[0]!;
+                    sunShadowChoices =
+                        identity?.shadowGeneratorIndex !== undefined
+                            ? [recorded[0]!]
+                            : ["none", recorded[0]!];
+                } else if (identity?.shadowGeneratorIndex !== undefined) {
+                    sunShadowType = state.sceneManifest.shadowGeneratorFilter(
+                        identity.shadowGeneratorIndex,
+                    );
+                    sunShadowChoices = [sunShadowType];
+                }
+            }
+            const builder: VolumetricFogReachBuilder = {
+                programId: -1,
+                depthMapping,
+                rayDistanceSampling,
+                temporalReprojection,
+                densityShader,
+                densityUniformFloatCount,
+                densitySampleExpression: null,
+                densityMaskCount: 0,
+                sunShadowType,
+                ...(sunReached?.kind === "light" &&
+                sunReached.value.lightIdentity
+                    ? { sunIdentity: sunReached.value.lightIdentity }
+                    : {}),
+                selfShadow: false,
+                farField: false,
+                shadowControls: false,
+                mediumTerms: [],
+                volumes: null,
+                selectedLights: null,
+                clusteredLights: null,
+                samples,
+                ...(rayDistanceChoices.length > 1
+                    ? { rayDistanceChoices }
+                    : {}),
+                ...(temporalChoices.length > 1 ? { temporalChoices } : {}),
+                ...(sunShadowChoices.length > 1 ? { sunShadowChoices } : {}),
+                ...(densityChoices.length > 1 ? { densityChoices } : {}),
+            };
+            state.volumetricFogs.push(builder);
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(
+                        name,
+                        state.volumetricFogs.length - 1,
+                        rayDistanceChoices.join(","),
+                        temporalChoices.join(","),
+                        sunShadowChoices.join(","),
+                        densityChoices.length,
+                        samples,
+                    ),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const scene = at(0).cpp;
+                        const rootBag = at(2);
+                        const dmKindCpp =
+                            builder.depthMapping.kind === "linear"
+                                ? "bbl::VolumetricFogDepthMappingKind::linear"
+                                : builder.depthMapping.kind === "log"
+                                  ? "bbl::VolumetricFogDepthMappingKind::log"
+                                  : "bbl::VolumetricFogDepthMappingKind::power";
+                        const dmExpCpp = floatLiteral(
+                            builder.depthMapping.exponent ?? 2,
+                        );
+                        const dmOffsetCpp = floatLiteral(
+                            builder.depthMapping.offset ?? 0,
+                        );
+
+                        const spellArm = (bag: SpelledField): string => {
+                            if (bag.arms) {
+                                const cond =
+                                    bag.arms.condition.boolean?.() ??
+                                    `bbl::ir::truthy(${bag.arms.condition.boxed?.() ?? bag.arms.condition.cpp})`;
+                                return `(${cond} ? ${spellArm(bag.arms.then)} : ${spellArm(bag.arms.otherwise)})`;
+                            }
+                            const getField = (field: string) =>
+                                bag.field?.(field);
+                            const optNum = (
+                                field: string,
+                                fallback: string,
+                            ) => {
+                                const f = getField(field);
+                                return f ? spelledNumber(f, field) : fallback;
+                            };
+                            const optBool = (
+                                field: string,
+                                fallback: string,
+                            ) => {
+                                const f = getField(field);
+                                return f
+                                    ? (f.boolean?.() ??
+                                          f.fail(
+                                              `enableVolumetricFog ${field} must be boolean.`,
+                                          ))
+                                    : fallback;
+                            };
+                            const optColor3 = (
+                                field: string,
+                                fallback: string,
+                            ) => {
+                                const f = getField(field);
+                                if (!f) return fallback;
+                                const expr = fogOptionField(opts, field);
+                                const known = expr && knownColor3(expr);
+                                if (known) {
+                                    return `bbl::Color3{${known.map(floatLiteral).join(", ")}}`;
+                                }
+                                return `bbl::Color3{${runtimeColor3Lanes(
+                                    f,
+                                    () =>
+                                        f.fail(
+                                            `enableVolumetricFog ${field} must be a 3-component color.`,
+                                        ),
+                                ).join(", ")}}`;
+                            };
+                            const sunOpt = getField("sun");
+                            const sunCpp = sunOpt
+                                ? (sunOpt.optionalHandle?.("light") ??
+                                  (sunOpt.handle === "light"
+                                      ? `std::optional<bbl::LightHandle>{${sunOpt.cpp}}`
+                                      : `std::optional<bbl::LightHandle>{${sunOpt.asHandle?.("light") ?? sunOpt.fail("enableVolumetricFog sun must be a light handle.")}}`))
+                                : "std::nullopt";
+                            const rayCpp =
+                                rayDistanceChoices.length > 1
+                                    ? optBool("rayDistanceSampling", "false")
+                                    : builder.rayDistanceSampling
+                                      ? "true"
+                                      : "false";
+                            const tempCpp =
+                                temporalChoices.length > 1
+                                    ? optBool("temporalReprojection", "false")
+                                    : builder.temporalReprojection
+                                      ? "true"
+                                      : "false";
+
+                            if (!builder.variantPrograms) {
+                                return (
+                                    `[&]() { ` +
+                                    `bbl::VolumetricFogOptions o; ` +
+                                    `o.program_id = ${builder.programId}u; ` +
+                                    `o.density = ${optNum("density", "0.0")}; ` +
+                                    `o.height = ${optNum("height", "0.0")}; ` +
+                                    `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
+                                    `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
+                                    `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
+                                    `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
+                                    `o.sun = ${sunCpp}; ` +
+                                    `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
+                                    `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
+                                    `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
+                                    `o.max_distance = ${optNum("maxDistance", "100.0")}; ` +
+                                    `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
+                                    `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
+                                    `o.depth_mapping_kind = ${dmKindCpp}; ` +
+                                    `o.depth_mapping_exponent = ${dmExpCpp}; ` +
+                                    `o.depth_mapping_offset = ${dmOffsetCpp}; ` +
+                                    `o.ray_distance_sampling = ${rayCpp}; ` +
+                                    `o.temporal_reprojection = ${tempCpp}; ` +
+                                    `o.temporal_history_weight = ${optNum("temporalHistoryWeight", "0.9")}; ` +
+                                    `o.density_uniform_float_count = ${builder.densityUniformFloatCount}u; ` +
+                                    densityWriteUniformsCpp(
+                                        getField("densitySource"),
+                                        builder.densityUniformFloatCount,
+                                    ) +
+                                    `return o; }()`
+                                );
+                            }
+
+                            const dsField = getField("densitySource");
+                            const dsMatchCases = densityChoices
+                                .map((c, idx) =>
+                                    c.shader === null
+                                        ? ""
+                                        : `if (ds_shader == ${stringLiteral(c.shader)}) { density_idx = ${idx}; o.density_uniform_float_count = ${c.uniformFloatCount}u; }`,
+                                )
+                                .filter(Boolean)
+                                .join(" else ");
+                            const dsDispatchCpp = dsField
+                                ? `int density_idx = -1; ` +
+                                  `o.density_uniform_float_count = 0u; ` +
+                                  `{ const bbl::ir::Value ds_val = ${dsField.boxed?.() ?? dsField.cpp}; ` +
+                                  `if (!bbl::ir::is_nullish(ds_val)) { ` +
+                                  `const std::string ds_shader = bbl::ir::to_string(bbl::ir::get(ds_val, "shader")); ` +
+                                  `${dsMatchCases} ` +
+                                  `if (o.density_uniform_float_count > 0u) { ` +
+                                  `const bbl::ir::Value wu_fn = bbl::ir::get(ds_val, "writeUniforms"); ` +
+                                  `if (wu_fn.is<bbl::ir::Function>()) { ` +
+                                  `o.density_write_uniforms = [ds_val, wu_fn](float* out, std::size_t count) { ` +
+                                  `bbl::js::TypedArray<float> arr(count); ` +
+                                  `static_cast<void>(bbl::ir::call(wu_fn, ds_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
+                                  `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
+                                  `}; } } } } `
+                                : `int density_idx = -1; o.density_uniform_float_count = 0u; `;
+                            const programSelectCpp = fogVariantSelectorCpp(
+                                builder.variantPrograms,
+                                "o.ray_distance_sampling",
+                                "o.temporal_reprojection",
+                                `bbl::light_shadow_filter_index(${engine}, o.sun)`,
+                                "density_idx",
+                                "false",
+                            );
+                            return (
+                                `[&]() { ` +
+                                `bbl::VolumetricFogOptions o; ` +
+                                `o.density = ${optNum("density", "0.0")}; ` +
+                                `o.height = ${optNum("height", "0.0")}; ` +
+                                `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
+                                `o.max_density = ${optNum("maxDensity", "1.0")}; ` +
+                                `o.albedo = ${optColor3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}")}; ` +
+                                `o.ambient_radiance = ${optColor3("ambientRadiance", "bbl::Color3{0.1f, 0.1f, 0.1f}")}; ` +
+                                `o.sun = ${sunCpp}; ` +
+                                `o.sun_radiance_scale = ${optNum("sunRadianceScale", "1.0")}; ` +
+                                `o.shadows_enabled = ${optBool("shadowsEnabled", "true")}; ` +
+                                `o.anisotropy = ${optNum("anisotropy", "0.0")}; ` +
+                                `o.max_distance = ${optNum("maxDistance", "100.0")}; ` +
+                                `o.tile_size = ${optNum("tileSize", "16.0")}; ` +
+                                `o.depth_slices = ${optNum("depthSlices", "64.0")}; ` +
+                                `o.depth_mapping_kind = ${dmKindCpp}; ` +
+                                `o.depth_mapping_exponent = ${dmExpCpp}; ` +
+                                `o.depth_mapping_offset = ${dmOffsetCpp}; ` +
+                                `o.ray_distance_sampling = ${rayCpp}; ` +
+                                `o.temporal_reprojection = ${tempCpp}; ` +
+                                `o.temporal_history_weight = ${optNum("temporalHistoryWeight", "0.9")}; ` +
+                                dsDispatchCpp +
+                                `o.program_id = ${programSelectCpp}; ` +
+                                `return o; }()`
+                            );
+                        };
+                        return `bbl::enable_volumetric_fog(${engine}, ${scene}, ${spellArm(rootBag)})`;
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "material:pbr-linear-image-processing",
+                        ],
+                    },
+                ),
+            );
+            return { kind: "volumetric-fog", builder };
+        }
+        case "enableVolumetricFogColorField":
+        case "enableVolumetricFogEmissionField": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    `${name} requires a VolumetricFog handle from enableVolumetricFog.`,
+                );
+            }
+            const fieldArg =
+                argument(call, 1) ??
+                refuse(call.node, `${name} takes its field options.`);
+            const isColor = name === "enableVolumetricFogColorField";
+            let shader: string | undefined;
+            let uniformFloatCount = 0;
+            const knownField = generationValue(fieldArg);
+            if (isGenerationRecord(knownField)) {
+                if (typeof knownField.shader === "string")
+                    shader = knownField.shader;
+                if (typeof knownField.uniformFloatCount === "number")
+                    uniformFloatCount = knownField.uniformFloatCount;
+            } else {
+                const { expr: obj, env } = resolveReturnedObjectWithEnv(
+                    fieldArg,
+                    callSiteFogEnv(state),
+                );
+                const shF = objectField(obj, "shader");
+                const shRaw = shF && generationValue(shF);
+                const shV =
+                    typeof shRaw === "string"
+                        ? shRaw
+                        : shF
+                          ? evalFogConst(shF, env)
+                          : undefined;
+                if (typeof shV === "string") shader = shV;
+                const ufcF = objectField(obj, "uniformFloatCount");
+                const ufcRaw = ufcF && generationValue(ufcF);
+                const ufcV =
+                    typeof ufcRaw === "number"
+                        ? ufcRaw
+                        : ufcF
+                          ? evalFogConst(ufcF, env)
+                          : undefined;
+                if (typeof ufcV === "number") uniformFloatCount = ufcV;
+            }
+            if (!shader) {
+                refuse(
+                    fieldArg.node,
+                    `${name} field.shader must fold to a constant WGSL string.`,
+                );
+            }
+            if (uniformFloatCount === 0) {
+                state.consumedOptions.add(fieldArg);
+            }
+            const key = isColor ? "fog-color-field" : "fog-emission-field";
+            if (!fogArg.builder.mediumTerms.some((t) => t.key === key)) {
+                fogArg.builder.mediumTerms.push(
+                    isColor
+                        ? {
+                              key,
+                              label: "colour field",
+                              uniformName: "fogColorUniforms",
+                              uniformFloatCount,
+                              shader,
+                              tint: "fogColorAt(mediumPosition)",
+                          }
+                        : {
+                              key,
+                              label: "emission field",
+                              uniformName: "fogEmissionUniforms",
+                              uniformFloatCount,
+                              shader,
+                              emission: "fogEmissionAt(mediumPosition,cell.a)",
+                          },
+                );
+            }
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, key),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const fieldOperand = operands[1];
+                        let writeCbCpp = "{}";
+                        if (uniformFloatCount > 0 && fieldOperand) {
+                            const wuField =
+                                fieldOperand.field?.("writeUniforms");
+                            const boxed =
+                                wuField?.boxed?.() ?? fieldOperand.boxed?.();
+                            if (wuField && wuField.boxed) {
+                                writeCbCpp =
+                                    `[&]() -> std::function<void(float*, std::size_t)> { ` +
+                                    `const bbl::ir::Value wu_fn = ${wuField.boxed()}; ` +
+                                    `if (wu_fn.is<bbl::ir::Function>()) { ` +
+                                    `return [wu_fn](float* out, std::size_t count) { ` +
+                                    `bbl::js::TypedArray<float> arr(count); ` +
+                                    `static_cast<void>(bbl::ir::call(wu_fn, bbl::ir::Value(), bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
+                                    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
+                                    `}; } return {}; }()`;
+                            } else if (boxed) {
+                                writeCbCpp =
+                                    `[&]() -> std::function<void(float*, std::size_t)> { ` +
+                                    `const bbl::ir::Value f_val = ${boxed}; ` +
+                                    `const bbl::ir::Value wu_fn = bbl::ir::get(f_val, "writeUniforms"); ` +
+                                    `if (wu_fn.is<bbl::ir::Function>()) { ` +
+                                    `return [f_val, wu_fn](float* out, std::size_t count) { ` +
+                                    `bbl::js::TypedArray<float> arr(count); ` +
+                                    `static_cast<void>(bbl::ir::call(wu_fn, f_val, bbl::ir::Array<bbl::ir::Value>{bbl::ir::typed_value(arr)})); ` +
+                                    `if (arr.data() && count > 0) std::memcpy(out, arr.data(), count * sizeof(float)); ` +
+                                    `}; } return {}; }()`;
+                            }
+                        }
+                        const ufcField =
+                            fieldOperand?.field?.("uniformFloatCount");
+                        const ufcCpp = ufcField
+                            ? `static_cast<std::size_t>(${spelledNumber(ufcField, "uniformFloatCount")})`
+                            : `${uniformFloatCount}u`;
+                        return isColor
+                            ? `bbl::enable_volumetric_fog_color_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`
+                            : `bbl::enable_volumetric_fog_emission_field(${engine}, ${fogCpp}, ${ufcCpp}, ${writeCbCpp})`;
+                    },
+                    { features: ["renderer:volumetric-fog"] },
+                ),
+            );
+            return undefined;
+        }
+        case "enableVolumetricFogShadowControls": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogShadowControls requires a VolumetricFog handle.",
+                );
+            }
+            fogArg.builder.shadowControls = true;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const bag = operands[1];
+                        const darkF = bag?.field?.("shadowDarkening");
+                        const hardF = bag?.field?.("shadowHardness");
+                        const intF = bag?.field?.("shadowedRayIntensity");
+                        const darkCpp = darkF
+                            ? spelledNumber(darkF, "shadowDarkening")
+                            : "0.0";
+                        const hardCpp = hardF
+                            ? spelledNumber(hardF, "shadowHardness")
+                            : "0.0";
+                        const intCpp = intF
+                            ? spelledNumber(intF, "shadowedRayIntensity")
+                            : "1.0";
+                        return `bbl::enable_volumetric_fog_shadow_controls(${engine}, ${fogCpp}, ${darkCpp}, ${hardCpp}, ${intCpp})`;
+                    },
+                    { features: ["renderer:volumetric-fog"] },
+                ),
+            );
+            return { kind: "volumetric-fog-shadow-controls" };
+        }
+        case "enableVolumetricFogEnvironmentAmbient": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogEnvironmentAmbient requires a VolumetricFog handle.",
+                );
+            }
+            if (
+                !fogArg.builder.mediumTerms.some(
+                    (t) => t.key === "fog-environment-ambient",
+                )
+            ) {
+                fogArg.builder.mediumTerms.push({
+                    key: "fog-environment-ambient",
+                    label: "environment ambient",
+                    uniformName: "fogEnvironmentSh",
+                    uniformFloatCount: 36,
+                    shader: "",
+                    ambient: "fogEnvironmentAmbient(mediumRay)",
+                });
+            }
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const bag = operands[1];
+                        const intensityField = bag?.field?.("intensity");
+                        const intensityCpp = intensityField
+                            ? spelledNumber(intensityField, "intensity")
+                            : "1.0";
+                        return `bbl::enable_volumetric_fog_environment_ambient(${engine}, ${fogCpp}, ${intensityCpp})`;
+                    },
+                    { features: ["renderer:volumetric-fog"] },
+                ),
+            );
+            return { kind: "volumetric-fog-environment-ambient" };
+        }
+        case "enableVolumetricFogFarField": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogFarField requires a VolumetricFog handle.",
+                );
+            }
+            fogArg.builder.farField = true;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const bag = operands[1];
+                        const maxOpField = bag?.field?.("maxOpacity");
+                        const skyDistField = bag?.field?.("skyDistance");
+                        const maxOpCpp = maxOpField
+                            ? spelledNumber(maxOpField, "maxOpacity")
+                            : "1.0";
+                        const skyDistCpp = skyDistField
+                            ? spelledNumber(skyDistField, "skyDistance")
+                            : "std::numeric_limits<double>::infinity()";
+                        return `bbl::enable_volumetric_fog_far_field(${engine}, ${fogCpp}, ${maxOpCpp}, ${skyDistCpp})`;
+                    },
+                    { features: ["renderer:volumetric-fog"] },
+                ),
+            );
+            return { kind: "volumetric-fog-far-field" };
+        }
+        case "enableVolumetricFogSelfShadowing": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(
+                state,
+                "renderer:volumetric-fog-self-shadow",
+                call.node,
+            );
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogSelfShadowing requires a VolumetricFog handle.",
+                );
+            }
+            fogArg.builder.selfShadow = true;
+            const opts = argument(call, 1);
+            const surfacesField = opts && objectField(opts, "surfaces");
+            const surfacesRaw =
+                surfacesField !== undefined
+                    ? generationValue(surfacesField)
+                    : undefined;
+            const surfacesVal =
+                typeof surfacesRaw === "boolean"
+                    ? surfacesRaw
+                    : surfacesField !== undefined
+                      ? evalFogConst(surfacesField, callSiteFogEnv(state))
+                      : false;
+            const surfaces = surfacesVal === true;
+            if (surfaces) {
+                state.sceneManifest.recordVolumetricFogSelfShadowSurfaces();
+            }
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const bag = operands[1];
+                        const resField = bag?.field?.("resolution");
+                        const extField = bag?.field?.("extent");
+                        const strField = bag?.field?.("strength");
+                        const surfField = bag?.field?.("surfaces");
+                        const resCpp = resField
+                            ? `static_cast<std::uint32_t>(${spelledNumber(resField, "resolution")})`
+                            : "64u";
+                        const extCpp = extField
+                            ? spelledNumber(extField, "extent")
+                            : "40.0";
+                        const strCpp = strField
+                            ? spelledNumber(strField, "strength")
+                            : "1.0";
+                        const surfCpp = surfField
+                            ? (surfField.boolean?.() ??
+                              (surfField.boxed
+                                  ? `bbl::ir::truthy(${surfField.boxed()})`
+                                  : surfField.cpp))
+                            : "false";
+                        return `bbl::enable_volumetric_fog_self_shadowing(${engine}, ${fogCpp}, ${resCpp}, ${extCpp}, ${strCpp}, ${surfCpp})`;
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "renderer:volumetric-fog-self-shadow",
+                        ],
+                    },
+                ),
+            );
+            return { kind: "volumetric-fog-self-shadow" };
+        }
+        case "createFogVolumeNoiseData": {
+            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (_engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const optNum = (field: string, fallback: string) => {
+                            const f = bag.field?.(field);
+                            return f ? spelledNumber(f, field) : fallback;
+                        };
+                        return (
+                            `bbl::ir::typed_value(bbl::create_fog_volume_noise_data(` +
+                            `static_cast<std::uint32_t>(${optNum("size", "32.0")}), ` +
+                            `static_cast<std::uint32_t>(${optNum("frequency", "4.0")}), ` +
+                            `static_cast<std::uint32_t>(${optNum("octaves", "3.0")}), ` +
+                            `${optNum("contrast", "1.5")}, ` +
+                            `static_cast<std::uint32_t>(${optNum("seed", "1.0")})))`
+                        );
+                    },
+                    { features: ["renderer:volumetric-fog-volumes"] },
+                ),
+            );
+            return undefined;
+        }
+        case "createFogVolumeDensityTexture": {
+            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (_engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const engCpp = at(0).cpp;
+                        const bag = at(1);
+                        const w = bag.field?.("width");
+                        const h = bag.field?.("height");
+                        const d = bag.field?.("depth");
+                        const data = bag.field?.("data");
+                        if (!w || !h || !d || !data) {
+                            refuse(
+                                call.node,
+                                "createFogVolumeDensityTexture requires width, height, depth, and data.",
+                            );
+                        }
+                        return (
+                            `bbl::StoredTexture(bbl::create_fog_volume_density_texture(${engCpp}, ` +
+                            `static_cast<std::uint32_t>(${spelledNumber(w, "width")}), ` +
+                            `static_cast<std::uint32_t>(${spelledNumber(h, "height")}), ` +
+                            `static_cast<std::uint32_t>(${spelledNumber(d, "depth")}), ` +
+                            `bbl::ir::u8_array(${data.cpp}, "fog volume density data")))`
+                        );
+                    },
+                    { features: ["renderer:volumetric-fog-volumes"] },
+                ),
+            );
+            return { kind: "texture", storage: "pixels" };
+        }
+        case "createFogVolume": {
+            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
+            const opts =
+                argument(call, 0) ??
+                refuse(call.node, "createFogVolume takes its options.");
+            const maskField = objectField(opts, "densityMask");
+            let maskKey: Reached | string | undefined;
+            if (maskField) {
+                const texField = objectField(maskField, "texture");
+                const texRead = texField && unview(texField);
+                if (texRead?.kind === "local") {
+                    maskKey =
+                        state.values.get(texRead.local) ?? texRead.local.name;
+                } else if (texField) {
+                    maskKey = `mask@${texField.node.pos}`;
+                }
+            }
+            const dsField = objectField(opts, "densitySource");
+            let densitySource:
+                | {
+                      readonly shader: string;
+                      readonly functionName: string;
+                      readonly includes?: readonly string[];
+                      readonly uniformFloatCount: number;
+                  }
+                | undefined;
+            if (dsField) {
+                const resolved = resolveFogDensitySourceSpec(dsField, true);
+                densitySource = {
+                    shader: resolved.shader,
+                    functionName: resolved.functionName!,
+                    ...(resolved.includes
+                        ? { includes: resolved.includes }
+                        : {}),
+                    uniformFloatCount: resolved.uniformFloatCount,
+                };
+                if (densitySource.uniformFloatCount === 0) {
+                    state.consumedOptions.add(dsField);
+                }
+            }
+            const hasMask = maskField !== undefined;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(
+                        name,
+                        hasMask,
+                        densitySource?.functionName ?? "",
+                        densitySource?.uniformFloatCount ?? 0,
+                    ),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const optStr = (field: string, fallback: string) => {
+                            const f = bag.field?.(field);
+                            return f
+                                ? (f.text?.() ??
+                                      f.fail(
+                                          `createFogVolume ${field} must be a string.`,
+                                      ))
+                                : fallback;
+                        };
+                        const optNum = (field: string, fallback: string) => {
+                            const f = bag.field?.(field);
+                            return f ? spelledNumber(f, field) : fallback;
+                        };
+                        const optBool = (field: string, fallback: string) => {
+                            const f = bag.field?.(field);
+                            return f
+                                ? (f.boolean?.() ??
+                                      f.fail(
+                                          `createFogVolume ${field} must be boolean.`,
+                                      ))
+                                : fallback;
+                        };
+                        const optVec3 = (
+                            field: string,
+                            fallback: string,
+                            typeName: "bbl::Vec3" | "bbl::Color3",
+                        ) => {
+                            const f = bag.field?.(field);
+                            if (!f) return fallback;
+                            const expr = objectField(opts, field);
+                            const known = expr && knownColor3(expr);
+                            if (known) {
+                                return `${typeName}{${known.map(floatLiteral).join(", ")}}`;
+                            }
+                            return `${typeName}{${runtimeColor3Lanes(f, () =>
+                                f.fail(
+                                    `createFogVolume ${field} must be a 3-tuple.`,
+                                ),
+                            ).join(", ")}}`;
+                        };
+                        const maxD = bag.field?.("maxDensity");
+                        const densityCpp = optNum("density", "0.0");
+                        const maxDensityCpp = maxD
+                            ? spelledNumber(maxD, "maxDensity")
+                            : densityCpp;
+                        const fadeField = bag.field?.("distanceFade");
+                        const fadeCpp = fadeField
+                            ? `bbl::set_fog_volume_options_distance_fade(o, ${fadeField.cpp});`
+                            : "";
+                        const boundsField = bag.field?.("bounds");
+                        let boundsCpp = "";
+                        if (boundsField) {
+                            const minF = boundsField.field?.("min");
+                            const maxF = boundsField.field?.("max");
+                            if (minF && maxF) {
+                                boundsCpp =
+                                    `o.has_bounds = true; ` +
+                                    `o.bounds_min = bbl::Vec3{${runtimeColor3Lanes(minF, () => minF.fail("FogVolume bounds.min must be a 3-tuple.")).join(", ")}}; ` +
+                                    `o.bounds_max = bbl::Vec3{${runtimeColor3Lanes(maxF, () => maxF.fail("FogVolume bounds.max must be a 3-tuple.")).join(", ")}};`;
+                            }
+                        }
+                        const maskBag = bag.field?.("densityMask");
+                        let maskCpp = "";
+                        if (maskBag) {
+                            const texF = maskBag.field?.("texture");
+                            if (!texF) {
+                                return maskBag.fail(
+                                    "createFogVolume densityMask requires texture.",
+                                );
+                            }
+                            const tilF = maskBag.field?.("tiling");
+                            const offF = maskBag.field?.("offset");
+                            const tilCpp = tilF
+                                ? `bbl::Vec3{${runtimeColor3Lanes(tilF, () => tilF.fail("densityMask.tiling must be a 3-tuple.")).join(", ")}}`
+                                : "bbl::Vec3{1.0f, 1.0f, 1.0f}";
+                            const offCpp = offF
+                                ? `bbl::Vec3{${runtimeColor3Lanes(offF, () => offF.fail("densityMask.offset must be a 3-tuple.")).join(", ")}}`
+                                : "bbl::Vec3{0.0f, 0.0f, 0.0f}";
+                            const texCpp =
+                                texF.handle === "texture"
+                                    ? texF.cpp
+                                    : (texF.asHandle?.("texture") ??
+                                      texF.fail(
+                                          "densityMask.texture must be a Texture3D.",
+                                      ));
+                            maskCpp =
+                                `o.density_mask_texture = ${texCpp}; ` +
+                                `o.density_mask_tiling = ${tilCpp}; ` +
+                                `o.density_mask_offset = ${offCpp};`;
+                        }
+                        return (
+                            `bbl::create_fog_volume(${engine}, [&]() { ` +
+                            `bbl::FogVolumeOptions o; ` +
+                            `o.name = ${optStr("name", 'std::string("fog-volume")')}; ` +
+                            `o.shape = ${optStr("shape", 'std::string("box")')}; ` +
+                            `o.size = ${optVec3("size", "bbl::Vec3{1.0f, 1.0f, 1.0f}", "bbl::Vec3")}; ` +
+                            `o.space = ${optStr("space", 'std::string("world")')}; ` +
+                            `o.enabled = ${optBool("enabled", "true")}; ` +
+                            `o.density = ${densityCpp}; ` +
+                            `o.max_density = ${maxDensityCpp}; ` +
+                            `o.albedo = ${optVec3("albedo", "bbl::Color3{1.0f, 1.0f, 1.0f}", "bbl::Color3")}; ` +
+                            `o.height = ${optNum("height", "0.0")}; ` +
+                            `o.height_falloff = ${optNum("heightFalloff", "0.0")}; ` +
+                            `o.edge_fade = ${optNum("edgeFade", "0.0")}; ` +
+                            `o.blend_mode = ${optStr("blendMode", 'std::string("additive")')}; ` +
+                            `${boundsCpp} ${fadeCpp} ${maskCpp} ` +
+                            `o.density_source_name = ${JSON.stringify(densitySource?.functionName ?? "")}; ` +
+                            `o.density_uniform_float_count = ${densitySource?.uniformFloatCount ?? 0}u; ` +
+                            densityWriteUniformsCpp(
+                                bag.field?.("densitySource"),
+                                densitySource?.uniformFloatCount ?? 0,
+                            ) +
+                            `return o; }())`
+                        );
+                    },
+                    { features: ["renderer:volumetric-fog-volumes"] },
+                ),
+            );
+            return {
+                kind: "fog-volume",
+                ...(maskKey !== undefined ? { maskKey } : {}),
+                ...(densitySource !== undefined ? { densitySource } : {}),
+            };
+        }
+        case "enableVolumetricFogVolumes": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(state, "renderer:volumetric-fog-volumes", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogVolumes requires a VolumetricFog handle.",
+                );
+            }
+            const volsArg =
+                argument(call, 1) ??
+                refuse(
+                    call.node,
+                    "enableVolumetricFogVolumes takes a volumes array.",
+                );
+            const volsExpr = unview(volsArg);
+            const reachedVols: Extract<Reached, { kind: "fog-volume" }>[] = [];
+            if (volsExpr.kind === "array") {
+                for (const el of volsExpr.elements) {
+                    if (el.spread) {
+                        refuse(
+                            volsArg.node,
+                            "enableVolumetricFogVolumes does not support spread elements yet.",
+                        );
+                    }
+                    const r = state.walk.runtimeValue(el.value);
+                    if (r?.kind === "fog-volume") reachedVols.push(r);
+                    else
+                        refuse(
+                            el.value.node,
+                            "enableVolumetricFogVolumes elements must be known FogVolume handles.",
+                        );
+                }
+            } else {
+                refuse(
+                    volsArg.node,
+                    "enableVolumetricFogVolumes requires an array literal of known FogVolume handles.",
+                );
+            }
+            const masks = new Set<Reached | string>();
+            const sources: {
+                shader: string;
+                functionName: string;
+                includes?: readonly string[];
+                uniformFloatCount: number;
+            }[] = [];
+            for (const v of reachedVols) {
+                if (v.maskKey !== undefined) masks.add(v.maskKey);
+                if (v.densitySource) sources.push(v.densitySource);
+            }
+            fogArg.builder.volumes = {
+                count: reachedVols.length,
+                maskCount: masks.size,
+                sources,
+            };
+            fogArg.builder.densityMaskCount = masks.size;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, reachedVols.length, masks.size),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const volsCpp = at(1).cpp;
+                        const enableCall = `bbl::enable_volumetric_fog_volumes(${engine}, ${fogCpp}, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume"))`;
+                        if (!fogArg.builder.variantPrograms) {
+                            return enableCall;
+                        }
+                        const selectVolsCpp = fogVariantSelectorCpp(
+                            fogArg.builder.variantPrograms,
+                            "fog_rec.ray_distance_sampling",
+                            "fog_rec.temporal_reprojection",
+                            `bbl::light_shadow_filter_index(${engine}, fog_rec.sun)`,
+                            "-1",
+                            "true",
+                        );
+                        return `[&]() { const auto fog_h = ${fogCpp}; bbl::enable_volumetric_fog_volumes(${engine}, fog_h, bbl::ir::engine_handles<bbl::FogVolumeHandle>(${volsCpp}, "a fog volume")); const auto& fog_rec = bbl::handle_at(${engine}.volumetric_fogs, fog_h); bbl::set_volumetric_fog_program_id(${engine}, fog_h, ${selectVolsCpp}); }()`;
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "renderer:volumetric-fog-volumes",
+                        ],
+                    },
+                ),
+            );
+            return undefined;
+        }
+        case "enableVolumetricFogLights": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(state, "renderer:volumetric-fog-lights", call.node);
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogLights requires a VolumetricFog handle.",
+                );
+            }
+            const lightsArg =
+                argument(call, 1) ??
+                refuse(
+                    call.node,
+                    "enableVolumetricFogLights takes a lights array.",
+                );
+            const lightsExpr = unview(lightsArg);
+            const selectedLights: Array<{
+                readonly kind: "directional" | "point" | "spot" | "hemispheric";
+                readonly falloff: "standard" | "physical";
+                readonly shadowType: "none" | "esm" | "pcf" | "csm";
+            }> = [];
+            if (lightsExpr.kind !== "array") {
+                refuse(
+                    lightsArg.node,
+                    "enableVolumetricFogLights requires an array literal of light entries.",
+                );
+            }
+            for (const el of lightsExpr.elements) {
+                if (el.spread) {
+                    refuse(
+                        lightsArg.node,
+                        "enableVolumetricFogLights does not support spread elements yet.",
+                    );
+                }
+                const lightField = objectField(el.value, "light");
+                const lightReached = lightField
+                    ? state.walk.runtimeValue(lightField)
+                    : undefined;
+                if (lightReached?.kind !== "light") {
+                    refuse(
+                        el.value.node,
+                        "enableVolumetricFogLights entry.light must be a known light handle.",
+                    );
+                }
+                const kind = lightReached.value.lightKind;
+                if (
+                    kind !== "directional" &&
+                    kind !== "point" &&
+                    kind !== "spot" &&
+                    kind !== "hemispheric"
+                ) {
+                    refuse(
+                        el.value.node,
+                        `enableVolumetricFogLights does not support light kind '${kind ?? "unknown"}'.`,
+                    );
+                }
+                const falloffField = objectField(el.value, "falloff");
+                const falloffVal =
+                    falloffField && generationValue(falloffField);
+                const falloff =
+                    falloffVal === "physical" ? "physical" : "standard";
+                const sgIndex =
+                    lightReached.value.lightIdentity?.shadowGeneratorIndex;
+                const shadowsField = objectField(el.value, "shadows");
+                const shadowsVal = shadowsField
+                    ? generationValue(shadowsField)
+                    : undefined;
+                const shadowsEnabled =
+                    typeof shadowsVal === "boolean"
+                        ? shadowsVal
+                        : sgIndex !== undefined;
+                const shadowType: "none" | "esm" | "pcf" | "csm" =
+                    shadowsEnabled && sgIndex !== undefined
+                        ? state.sceneManifest.shadowGeneratorFilter(sgIndex)
+                        : "none";
+                selectedLights.push({ kind, falloff, shadowType });
+            }
+            fogArg.builder.selectedLights = selectedLights;
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(
+                        name,
+                        selectedLights
+                            .map(
+                                (s) => `${s.kind}:${s.falloff}:${s.shadowType}`,
+                            )
+                            .join(","),
+                    ),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const lightsCpp = at(1).cpp;
+                        return (
+                            `bbl::enable_volumetric_fog_lights(${engine}, ${fogCpp}, ` +
+                            `[&](const bbl::ir::Value& arr) { ` +
+                            `const auto* list = arr.get_if<bbl::ir::Array<bbl::ir::Value>>(); ` +
+                            `std::vector<bbl::VolumetricFogLightEntry> entries; ` +
+                            `if (list) { ` +
+                            `entries.reserve(list->size()); ` +
+                            `for (const auto& item : *list) { ` +
+                            `bbl::VolumetricFogLightEntry e{}; ` +
+                            `e.light = bbl::ir::unbox_engine<bbl::LightHandle>(bbl::ir::get(item, "light"), "a volumetric fog light"); ` +
+                            `const auto rs = bbl::ir::get(item, "radianceScale"); ` +
+                            `e.radiance_scale = bbl::ir::is_nullish(rs) ? 1.0 : bbl::ir::to_number(rs); ` +
+                            `const auto sh = bbl::ir::get(item, "shadows"); ` +
+                            `e.has_explicit_shadows = !bbl::ir::is_nullish(sh); ` +
+                            `e.shadows = e.has_explicit_shadows ? bbl::ir::truthy(sh) : false; ` +
+                            `const auto fo = bbl::ir::get(item, "falloff"); ` +
+                            `e.falloff_physical = !bbl::ir::is_nullish(fo) && bbl::ir::to_string(fo) == "physical"; ` +
+                            `entries.push_back(e); ` +
+                            `} } return entries; }(${lightsCpp}))`
+                        );
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "renderer:volumetric-fog-lights",
+                        ],
+                    },
+                ),
+            );
+            return undefined;
+        }
+        case "enableVolumetricFogClusteredLights": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(state, "renderer:volumetric-fog-clustered", call.node);
+            reachFeature(state, "light:clustered", call.node);
+            const fogArg = args[0];
+            const containerArg = args[1];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogClusteredLights requires a VolumetricFog handle.",
+                );
+            }
+            if (containerArg?.kind !== "clustered-light-container") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogClusteredLights requires a clustered light container.",
+                );
+            }
+            const optsArg = argument(call, 2);
+            const falloffField = optsArg && objectField(optsArg, "falloff");
+            const falloffVal = falloffField && generationValue(falloffField);
+            const falloff: "gltf" | "standard" =
+                falloffVal === "standard" ? "standard" : "gltf";
+            fogArg.builder.clusteredLights = {
+                hasSpots: containerArg.state.hasSpots,
+                falloff,
+            };
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, containerArg.state.hasSpots, falloff),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const containerCpp = at(1).cpp;
+                        const optsOp = operands[2];
+                        const rsField = optsOp?.field?.("radianceScale");
+                        const rsCpp = rsField
+                            ? spelledNumber(rsField, "radianceScale")
+                            : "1.0";
+                        return `bbl::enable_volumetric_fog_clustered_lights(${engine}, ${fogCpp}, ${containerCpp}, ${rsCpp}, ${falloff === "standard" ? "true" : "false"})`;
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "renderer:volumetric-fog-clustered",
+                            "light:clustered",
+                        ],
+                    },
+                ),
+            );
+            return undefined;
+        }
+        case "enableVolumetricFogTransparency": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(
+                state,
+                "renderer:volumetric-fog-transparency",
+                call.node,
+            );
+            const fogArg = args[0];
+            if (fogArg?.kind !== "volumetric-fog") {
+                refuse(
+                    call.node,
+                    "enableVolumetricFogTransparency requires a VolumetricFog handle.",
+                );
+            }
+            state.sceneManifest.recordVolumetricFogTransparency();
+            return undefined;
+        }
+        case "enablePcfReceiverPlaneBias": {
+            reachFeature(state, "shadow:pcf", call.node);
+            reachFeature(state, "shadow:pcf-receiver-plane-bias", call.node);
+            const genArg = args[0];
+            if (genArg?.kind !== "shadow-generator") {
+                refuse(
+                    call.node,
+                    "enablePcfReceiverPlaneBias requires a PCF shadow generator handle.",
+                );
+            }
+            state.sceneManifest.recordShadowGeneratorReceiverPlaneBias(
+                genArg.index,
+            );
+            return undefined;
+        }
+        case "splitLinearSceneTasks": {
+            reachFeature(state, "frame-graph:resources", call.node);
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            return { kind: "linear-scene-tasks" };
+        }
+        case "createMsaaResolveTask": {
+            for (const feature of frameGraphTaskFeatures(true))
+                reachFeature(state, feature, call.node);
+            const opts =
+                argument(call, 0) ??
+                refuse(call.node, "createMsaaResolveTask takes its config.");
+            const srcField = objectField(opts, "sourceTexture");
+            if (srcField)
+                renderTargetSlot(
+                    state,
+                    srcField,
+                    "createMsaaResolveTask sourceTexture",
+                );
+            const nameField = objectField(opts, "name");
+            const taskName =
+                nameField && typeof generationValue(nameField) === "string"
+                    ? (generationValue(nameField) as string)
+                    : "msaa-resolve";
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name, taskName),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const bag = at(0);
+                        const scene = operands[2]?.cpp ?? "bbl::Scene{}";
+                        const srcF = bag.field?.("sourceTexture");
+                        const srcCpp =
+                            srcF?.handle === "render-target"
+                                ? srcF.cpp
+                                : (srcF?.asHandle?.("render-target") ??
+                                  bag.fail(
+                                      "createMsaaResolveTask requires sourceTexture.",
+                                  ));
+                        const nameF = bag.field?.("name");
+                        const nameCpp = nameF
+                            ? (nameF.text?.() ??
+                              (nameF.boxed
+                                  ? `bbl::ir::to_string(${nameF.boxed()})`
+                                  : stringLiteral(taskName)))
+                            : stringLiteral(taskName);
+                        const depthF = bag.field?.("depth");
+                        const depthCpp = depthF
+                            ? (depthF.boolean?.() ??
+                              (depthF.boxed
+                                  ? `bbl::ir::truthy(${depthF.boxed()})`
+                                  : depthF.cpp))
+                            : "false";
+                        return (
+                            `bbl::create_msaa_resolve_task(${engine}, ${scene}, [&]() { ` +
+                            `bbl::MsaaResolveTaskOptions o; ` +
+                            `o.name = ${nameCpp}; ` +
+                            `o.source_texture = ${srcCpp}; ` +
+                            `o.resolve_depth = ${depthCpp}; ` +
+                            `return o; }())`
+                        );
+                    },
+                    { features: ["frame-graph:resources"] },
+                ),
+            );
+            return { kind: "msaa-resolve-task" };
+        }
+        case "createVolumetricFogDustTask": {
+            reachFeature(state, "renderer:volumetric-fog", call.node);
+            reachFeature(state, "frame-graph:resources", call.node);
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const fogCpp = at(0).cpp;
+                        const bag = operands[1];
+                        const nameF = bag?.field?.("name");
+                        const nameCpp = nameF
+                            ? (nameF.text?.() ??
+                              (nameF.boxed
+                                  ? `bbl::ir::to_string(${nameF.boxed()})`
+                                  : stringLiteral("volumetric-fog-dust")))
+                            : stringLiteral("volumetric-fog-dust");
+                        const optNum = (field: string, fallback: string) => {
+                            const f = bag?.field?.(field);
+                            return f ? spelledNumber(f, field) : fallback;
+                        };
+                        return (
+                            `bbl::create_volumetric_fog_dust_task(${engine}, [&]() { ` +
+                            `bbl::VolumetricFogDustTaskOptions o; ` +
+                            `o.name = ${nameCpp}; ` +
+                            `o.fog = ${fogCpp}; ` +
+                            `o.count = ${optNum("count", "4096.0")}; ` +
+                            `o.radius = ${optNum("radius", "12.0")}; ` +
+                            `o.size = ${optNum("size", "0.008")}; ` +
+                            `o.intensity = ${optNum("intensity", "4.0")}; ` +
+                            `o.turbulence = ${optNum("turbulence", "0.2")}; ` +
+                            `o.twinkle = ${optNum("twinkle", "0.3")}; ` +
+                            `o.time_scale = ${optNum("timeScale", "1.0")}; ` +
+                            `o.time = ${optNum("time", "0.0")}; ` +
+                            `return o; }())`
+                        );
+                    },
+                    {
+                        features: [
+                            "renderer:volumetric-fog",
+                            "frame-graph:resources",
+                        ],
+                    },
+                ),
+            );
+            return { kind: "volumetric-fog-dust-task" };
+        }
+        case "enableLightCookie": {
+            state.preparedCalls.set(
+                call,
+                preparedCall(
+                    preparedKey(name),
+                    (engine, operands) => {
+                        const at = spelledOperand(call, name, operands);
+                        const sceneCpp = at(0).cpp;
+                        const lightCpp = at(1).cpp;
+                        const bag = at(2);
+                        const boxed = bag.boxed?.() ?? bag.cpp;
+                        return (
+                            `bbl::enable_light_cookie(${engine}, ${sceneCpp}, ${lightCpp}, [&]() { ` +
+                            `bbl::LightCookieOptions o; ` +
+                            `const bbl::ir::Value b = ${boxed}; ` +
+                            `const auto read_v3 = [](const bbl::ir::Value& v, bbl::Vec3d fb) -> bbl::Vec3d { ` +
+                            `if (bbl::ir::is_nullish(v)) return fb; ` +
+                            `return bbl::Vec3d{bbl::ir::to_number(bbl::ir::get(v, "0")), bbl::ir::to_number(bbl::ir::get(v, "1")), bbl::ir::to_number(bbl::ir::get(v, "2"))}; }; ` +
+                            `const auto tex = bbl::ir::get(b, "texture"); ` +
+                            `if (const auto th = bbl::ir::engine_handle_if<bbl::StoredTexture>(tex)) o.texture = *th; ` +
+                            `o.position = read_v3(bbl::ir::get(b, "position"), o.position); ` +
+                            `o.right = read_v3(bbl::ir::get(b, "right"), o.right); ` +
+                            `o.up = read_v3(bbl::ir::get(b, "up"), o.up); ` +
+                            `const auto uv = bbl::ir::get(b, "uvRect"); ` +
+                            `if (!bbl::ir::is_nullish(uv)) { ` +
+                            `o.uv_rect = {bbl::ir::to_number(bbl::ir::get(uv, "0")), bbl::ir::to_number(bbl::ir::get(uv, "1")), bbl::ir::to_number(bbl::ir::get(uv, "2")), bbl::ir::to_number(bbl::ir::get(uv, "3"))}; } ` +
+                            `const auto col = bbl::ir::get(b, "color"); ` +
+                            `if (!bbl::ir::is_nullish(col)) { ` +
+                            `o.color = bbl::Color3{static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "0"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "1"))), static_cast<float>(bbl::ir::to_number(bbl::ir::get(col, "2")))}; } ` +
+                            `const auto gs = bbl::ir::get(b, "gammaSpace"); ` +
+                            `if (!gs.is<bbl::ir::Undefined>()) o.gamma_space = bbl::ir::truthy(gs); ` +
+                            `return o; }())`
+                        );
+                    },
+                    {},
+                ),
+            );
+            return { kind: "light-cookie" };
+        }
         // Its options, each a value generation knows; its skybox
         // refuses after a rotation.
         case "addDdsEnvironmentBackground": {
@@ -4527,7 +6535,11 @@ export function reachRenderOperation(
             return undefined;
         }
         case "loadHdrEnvironment": {
-            const { value, url } = knownString(state, call, 1, name);
+            const urlArg = argument(call, 1);
+            const { value, url } =
+                args[1]?.kind === "fetched-url" && urlArg
+                    ? { value: urlArg, url: args[1].url }
+                    : knownString(state, call, 1, name);
             const options = argument(call, 2);
             const known = hdrEnvironmentOptions(options, call.node);
             const refusal = hdrEnvironmentRefusal(known);

@@ -146,6 +146,8 @@ struct ShadowGeneratorRecord {
     std::array<float, 16> caster_view_projection{};
     /** The `ShadowTask` inputs `setShadowTaskCasterMeshes` registered. */
     std::vector<MeshHandle> caster_meshes;
+    /** Live reader for a JS array passed to `setShadowTaskCasterMeshes` so later pushes are observed. */
+    std::function<std::vector<MeshHandle>()> caster_meshes_reader;
     /**
      * The fit reads every caster the array names, a removed one included,
      * so the array names each (`name_mesh`) and none gives up its slot.
@@ -166,6 +168,8 @@ struct ShadowGeneratorRecord {
      * `renderCsmShadowMap` each test it first).
      */
     bool force_refresh_every_frame = false;
+    /** `enablePcfReceiverPlaneBias` opted this PCF generator into receiver-plane bias. */
+    bool receiver_plane_bias = false;
     /**
      * The render target this generator's map lives in, which is what every
      * receiver lookup resolves through. A cascaded generator's cascades are

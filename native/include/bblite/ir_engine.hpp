@@ -289,6 +289,18 @@ template <auto Read, auto Write>
                                       static_cast<Component>(to_number(argument(arguments, 0))));
                                 return Value();
                             }))));
+    detail::add_property(
+        **lane.get_if<ObjectRef>(), "set",
+        Value(Function(js::make_closure(
+            std::tuple<WeakEngine, SceneNodeHandle>{weak_engine, node},
+            [](auto& environment, Value self, Array<Value> arguments) -> Value {
+                const auto& [owner, at] = environment;
+                for (std::size_t axis = 0; axis < count; ++axis)
+                    Write(*owner, at, axis,
+                          static_cast<Component>(to_number(argument(arguments, axis))));
+                return self;
+            }))),
+        false, nullptr);
     return lane;
 }
 } // namespace detail
@@ -872,3 +884,49 @@ registered_pointer_dispatcher(Engine& engine, const Value& canvas, UtilityLayerH
 #endif
 
 } // namespace bbl::ir
+
+namespace bbl {
+
+inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const ir::Value& v) {
+    if (ir::is_nullish(v)) {
+        o.has_distance_fade = false;
+        o.distance_fade = {0.0, 0.0};
+        return;
+    }
+    o.has_distance_fade = true;
+    o.distance_fade[0] = ir::unbox<double>(ir::get(v, "0"));
+    o.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
+}
+
+inline void set_fog_volume_options_distance_fade(FogVolumeOptions& o, const js::Array<double>& v) {
+    o.has_distance_fade = v.size() >= 2;
+    if (o.has_distance_fade) {
+        o.distance_fade[0] = v[0];
+        o.distance_fade[1] = v[1];
+    }
+}
+
+inline void set_fog_volume_distance_fade(Engine& engine, FogVolumeHandle volume,
+                                         const ir::Value& v) {
+    FogVolumeRecord& rec = handle_at(engine.fog_volumes, volume);
+    if (ir::is_nullish(v)) {
+        rec.has_distance_fade = false;
+        rec.distance_fade = {0.0, 0.0};
+        return;
+    }
+    rec.has_distance_fade = true;
+    rec.distance_fade[0] = ir::unbox<double>(ir::get(v, "0"));
+    rec.distance_fade[1] = ir::unbox<double>(ir::get(v, "1"));
+}
+
+inline void set_fog_volume_distance_fade(Engine& engine, FogVolumeHandle volume,
+                                         const js::Array<double>& v) {
+    FogVolumeRecord& rec = handle_at(engine.fog_volumes, volume);
+    rec.has_distance_fade = v.size() >= 2;
+    if (rec.has_distance_fade) {
+        rec.distance_fade[0] = v[0];
+        rec.distance_fade[1] = v[1];
+    }
+}
+
+} // namespace bbl

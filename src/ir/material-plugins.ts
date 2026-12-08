@@ -385,7 +385,17 @@ export function materialPluginFold(
                 ...factory.fn.parameters.map((each) => each.local),
                 ...factory.fn.locals,
             ].find((each) => each.declaration === declaration);
-        if (!current || !local) return undefined;
+        if (!current || !local) {
+            if (
+                declaration &&
+                isConstDeclaration(declaration) &&
+                declaration.initializer
+            ) {
+                const lit = literalValue(declaration.initializer);
+                if (lit !== undefined) return jsonArgument(lit)?.argument;
+            }
+            return undefined;
+        }
         const value = atSite(current.site, () =>
             generationValue({
                 kind: "local",
@@ -410,7 +420,8 @@ export function materialPluginFold(
         const statement = declaration.parent.parent;
         if (
             !ts.isVariableStatement(statement) ||
-            !ts.isSourceFile(statement.parent) ||
+            (!ts.isSourceFile(statement.parent) &&
+                !ts.isBlock(statement.parent)) ||
             ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Export
         )
             return false;
@@ -728,6 +739,21 @@ function foldStaticString(
  * Folds `material.plugins = [...]`'s right-hand side or a creation's `plugins`
  * array directly from IR + TypeChecker.
  */
+export function foldMaterialPluginElements(
+    fold: MaterialPluginFold,
+    elements: readonly ts.Expression[],
+    family: MaterialPluginFamily,
+): FoldedMaterialPlugins {
+    const declared = new Map<string, string>();
+    const folded = elements.map((element) =>
+        foldMaterialPlugin(fold, element, family, declared),
+    );
+    return {
+        manifests: folded.map((plugin) => plugin.manifest),
+        writesUniforms: folded.map((plugin) => plugin.writesUniforms),
+    };
+}
+
 export function foldMaterialPluginList(
     fold: MaterialPluginFold,
     expression: ts.Expression,
@@ -749,14 +775,7 @@ export function foldMaterialPluginList(
                 "takes a signature index upstream; drop the assignment.",
         );
     }
-    const declared = new Map<string, string>();
-    const folded = array.elements.map((element) =>
-        foldMaterialPlugin(fold, element, family, declared),
-    );
-    return {
-        manifests: folded.map((plugin) => plugin.manifest),
-        writesUniforms: folded.map((plugin) => plugin.writesUniforms),
-    };
+    return foldMaterialPluginElements(fold, array.elements, family);
 }
 
 interface FoldedMaterialPlugin {

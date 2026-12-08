@@ -692,7 +692,12 @@ export function createRepresentationResolver(
                     expression.callee.function.parameters.forEach(
                         (parameter, index) => {
                             const arg = expression.arguments[index];
-                            if (arg && !arg.spread)
+                            if (
+                                arg &&
+                                !arg.spread &&
+                                handleOf(parameter.local.type) ===
+                                    "render-target"
+                            )
                                 stores.push([parameter.local, arg.value]);
                         },
                     );
