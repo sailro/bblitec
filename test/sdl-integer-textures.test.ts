@@ -47,6 +47,7 @@ test("SDL integer texture allocations, shader counts and draw bindings preserve 
 #include <stdexcept>
 #include <string>
 #define BBLITE_GPU_SHADER_DIR "shaders"
+#define BBLITE_RENDERER_VOLUMETRIC_FOG 0
 using namespace bbl::pal;
 struct Texture { SDL_GPUTextureCreateInfo info; std::vector<std::uint8_t> bytes; };
 static std::map<SDL_GPUTexture*, Texture> allocations;

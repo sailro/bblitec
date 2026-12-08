@@ -77,6 +77,7 @@ test(
         writeFileSync(
             file,
             `#define BBLITE_SHADOWS_ESM 1
+#define BBLITE_SHADOW_RECEIVERS 0
 #define BBLITE_STANDARD_SKELETON 0
 #define BBLITE_STANDARD_VERTEX_ALPHA 0
 #define BBLITE_RECT_AREA_LIGHTS 0
@@ -106,6 +107,9 @@ constexpr std::size_t pinned_msh_has_skeleton = ${bits.MSH_HAS_SKELETON};
 constexpr std::size_t pinned_msh_vat = ${bits.MSH_VAT};
 constexpr std::size_t pinned_msh_has_thin_instances = ${bits.MSH_HAS_THIN_INSTANCES};
 constexpr std::size_t pinned_msh_has_instance_color = ${bits.MSH_HAS_INSTANCE_COLOR};
+struct RuntimeGltfPbrProfile { bool base_color_factor; bool uv_transform; bool normal_texture; bool occlusion_texture; bool emissive_texture; bool alpha_blend; bool alpha_cutoff; bool double_sided; bool unlit; std::uint32_t row; };
+constexpr std::array<RuntimeGltfPbrProfile, 0> pbr_runtime_gltf_profiles{};
+constexpr std::size_t pinned_msh_has_morph_targets = ${bits.MSH_HAS_MORPH_TARGETS};
 constexpr std::size_t std_msh_has_morph_targets = ${bits.MSH_HAS_MORPH_TARGETS};
 constexpr std::size_t base = 1u << 20;
 std::array<std::size_t, 1> pbr_renderable_mesh_features{base | pinned_msh_receive_shadows};

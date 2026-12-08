@@ -158,14 +158,16 @@ test("notices follow the reached features, the trimmed SDL and the codecs the bu
     // JSON links only where the native build links nlohmann-json.
     const cmake = readFileSync("native/CMakeLists.txt", "utf8");
     const linked =
-        /\nif\(\s*"loader:gltf" IN_LIST[\s\S]*?find_package\(nlohmann_json/.exec(
+        /\nif\(\s*"export:gltf" IN_LIST[\s\S]*?find_package\(nlohmann_json/.exec(
             cmake,
         )?.[0] ?? "";
     const jsonFeatures = [
         ...linked.matchAll(/"([a-z]+:[a-z-]+)" IN_LIST/g),
     ].map((match) => match[1]!);
     assert.deepEqual(jsonFeatures, [
+        "export:gltf",
         "loader:gltf",
+        "loader:gltf-runtime",
         "loader:babylon",
         "environment:env",
         "data:json",

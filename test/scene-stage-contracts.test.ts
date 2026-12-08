@@ -78,7 +78,10 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
                 "if (task.render.scene_stages)",
                 skybox,
             );
-            const graphEnd = encode.indexOf("task_pass.end();", skybox);
+            const graphEnd = encode.indexOf(
+                "task_pass.end();",
+                encode.indexOf("draw_scene(", skybox),
+            );
             assert.ok(
                 meshStart >= 0 &&
                     meshEnd > meshStart &&
@@ -87,7 +90,7 @@ test("scene attachments preserve MSAA and sprite contexts retain target, load an
             );
             writeFileSync(
                 join(output, `${backend}GraphStages.hpp`),
-                `void graph_mesh_stages(bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<int()>> resume_pass, const void* externals) {
+                `void graph_mesh_stages(bool draw_scene_billboard_stages, FixturePassBreaks* pass_breaks, std::optional<std::function<SDL_GPURenderPass*()>> resume_pass, const void* externals) {
                 ${encode.slice(meshStart, meshEnd)}
             } void graph_stages() { ${encode.slice(graphStart, graphEnd)} }`,
             );

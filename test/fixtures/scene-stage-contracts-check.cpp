@@ -232,7 +232,8 @@ struct SdlStages : Stages {
     }
     SDL_GPUTexture* swapchain = nullptr;
     SDL_GPUTexture* visible_color = nullptr;
-    bool capture_frame = false, transmission_enabled = false, has_scene_sprite_pass = true;
+    bool capture_frame = false, transmission_enabled = false, linear_scene_enabled = false,
+         has_scene_sprite_pass = true;
     int scene_sprite_pass = 0;
     std::vector<int> sprite_passes{10, 20, 30};
     std::vector<SDL_GPUTexture*> sprite_render_textures;
@@ -293,7 +294,8 @@ struct SdlGraph : Graph {
         SDL_GPUSampleCount samples;
         std::optional<DepthCompare> depth_compare;
     };
-    int task_pass = 0, graph_scene = 0, graph_meshes = 0;
+    SDL_GPURenderPass* task_pass = nullptr;
+    int graph_scene = 0, graph_meshes = 0;
     SDL_GPUCommandBuffer* command = nullptr;
     bool scene_matrix_bound = false;
     struct {
@@ -318,7 +320,8 @@ struct SdlGraph : Graph {
     }
     std::vector<int> task_draw_lists{1};
     MeshHandle handle{0};
-    static void draw_task_background(int, MeshHandle, int, const int*, BackgroundKind kind) {
+    static void draw_task_background(SDL_GPURenderPass*, MeshHandle, int, const int*,
+                                     BackgroundKind kind) {
         record_background(kind);
     }
     // The pass's retained scene block a billboard program binds, written
@@ -339,23 +342,23 @@ struct SdlGraph : Graph {
         static const int block = 0;
         return block;
     }
-    static void draw_task_billboards(int, BillboardDepthMode mode, int) {
+    static void draw_task_billboards(SDL_GPURenderPass*, BillboardDepthMode mode, int) {
         Graph::draw_task_billboards(mode);
     }
     FixturePassBreaks pass_breaks;
-    std::function<int()> resume_pass = [] { return 0; };
+    std::function<SDL_GPURenderPass*()> resume_pass = [] { return nullptr; };
     // The task's external renderables, which this build lowers none of.
     const void* task_externals = nullptr;
     template <class... Args> void draw_scene(Args... args) {
         const auto parameters = std::tuple{args...};
         constexpr std::size_t last = sizeof...(Args) - 1;
-        const auto profile = std::get<last - 3>(parameters);
+        const auto profile = std::get<last - 4>(parameters);
         assert(profile.color == target.color_format);
         assert(profile.depth ==
                (task_depth_pointer ? state.depth_format : SDL_GPU_TEXTUREFORMAT_INVALID));
         assert(profile.samples == target_record.samples);
-        graph_mesh_stages(std::get<last - 4>(parameters), std::get<last - 2>(parameters),
-                          std::get<last - 1>(parameters), std::get<last>(parameters));
+        graph_mesh_stages(std::get<last - 5>(parameters), std::get<last - 3>(parameters),
+                          std::get<last - 2>(parameters), std::get<last - 1>(parameters));
     }
 #include "SdlGraphStages.hpp"
     // The pipelines the pass draws through, which `encode` reads off the
@@ -439,6 +442,7 @@ int main() {
             for (bool captured : {false, true}) {
                 sdl.state.sample_count = sampled ? SDL_GPU_SAMPLECOUNT_4 : SDL_GPU_SAMPLECOUNT_1;
                 sdl.transmission_enabled = transmission;
+                sdl.linear_scene_enabled = transmission;
                 sdl.capture_frame = captured;
                 const auto target = sdl.color_target();
                 assert(target.load_op == SDL_GPU_LOADOP_CLEAR);

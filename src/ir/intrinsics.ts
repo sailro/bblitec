@@ -2874,6 +2874,10 @@ function knownListenerOptions(
                 );
             const val = generationValue(obj.fields[i]!);
             if (typeof val === "boolean") flags[name] = String(val);
+            else if (val === UNKNOWN_AT_GENERATION)
+                refuse(
+                    "A DOM listener's options other than a boolean or an options literal generation knows are not spelled yet.",
+                );
             else if (val !== undefined)
                 refuse(`A DOM listener's ${name} option is a boolean.`);
         }
