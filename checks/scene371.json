@@ -7,7 +7,7 @@
     { "id": "baseline", "frame": 48 }
   ],
   "expect": [
-    { "kind": "golden-mad", "phase": "baseline", "max": 3.0, "foregroundMax": 2.7 },
+    { "kind": "golden-mad", "phase": "baseline", "max": 0.25, "foregroundMax": 0.25 },
     { "kind": "backends-agree", "phase": "*", "imageMad": 0.01 }
   ]
 }

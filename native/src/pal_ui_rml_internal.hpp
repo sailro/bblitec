@@ -1556,6 +1556,7 @@ struct UiRmlRuntime {
     UiSchemeDecoratorInstancer<UiSearchCancelDecorator> search_cancel_decorator{
         control_scheme_properties};
     Rml::ElementInstancerGeneric<UiButtonElement> button_instancer;
+    Rml::ElementInstancerGeneric<UiSummaryElement> summary_instancer;
     Rml::ElementInstancerGeneric<UiCanvasElement> canvas_instancer;
     Rml::ElementInstancerGeneric<UiSelectElement> select_instancer;
 #if BBLITE_UI_INLINE_SVG

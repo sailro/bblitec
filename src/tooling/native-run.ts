@@ -8,8 +8,15 @@
  * `runMeasured`, and verifies the build stamp the run reports. One
  * composition, so a checker's pose cannot silently differ from parity's.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+    existsSync,
+    mkdirSync,
+    mkdtempSync,
+    readFileSync,
+    rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { compiledBuildDirectory } from "../build-options.js";
 import {
@@ -404,25 +411,46 @@ export function runMeasured(
         mkdirSync(resolve(path, ".."), { recursive: true });
         rmSync(resolve(path), { force: true });
     }
+    const baseEnvironment = measuredRunEnvironment(options, stampPath);
+    // Isolate localStorage/IndexedDB so interactive runs never pollute measured captures.
+    const isolatedStorageRoot =
+        baseEnvironment.BBLITE_LOCAL_STORAGE_ROOT === undefined
+            ? mkdtempSync(join(tmpdir(), "bblite-storage-"))
+            : undefined;
     const environment = {
-        ...measuredRunEnvironment(options, stampPath),
+        ...baseEnvironment,
+        ...(isolatedStorageRoot !== undefined
+            ? { BBLITE_LOCAL_STORAGE_ROOT: isolatedStorageRoot }
+            : {}),
         // SDL reads its hints from the environment: a desktop run's windows
         // show without taking the user's focus.
         SDL_WINDOW_ACTIVATE_WHEN_SHOWN: "0",
     };
     const timeoutMs = measuredRunTimeout(options);
-    const log = spawnNativeMeasured(executable, environment, {
-        dropVariables: [
-            "BBLITE_LOCATION_SEARCH",
-            ...(options.backend !== undefined ? ["BBLITE_GPU_BACKEND"] : []),
-            ...(options.dropVariables ?? []),
-        ],
-        captureStderr: options.captureLog ?? false,
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        ...(options.arguments !== undefined
-            ? { arguments: options.arguments }
-            : {}),
-    });
+    let log: string;
+    try {
+        log = spawnNativeMeasured(executable, environment, {
+            dropVariables: [
+                "BBLITE_LOCATION_SEARCH",
+                ...(isolatedStorageRoot !== undefined
+                    ? ["BBLITE_LOCAL_STORAGE_ROOT"]
+                    : []),
+                ...(options.backend !== undefined
+                    ? ["BBLITE_GPU_BACKEND"]
+                    : []),
+                ...(options.dropVariables ?? []),
+            ],
+            captureStderr: options.captureLog ?? false,
+            ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+            ...(options.arguments !== undefined
+                ? { arguments: options.arguments }
+                : {}),
+        });
+    } finally {
+        if (isolatedStorageRoot !== undefined) {
+            rmSync(isolatedStorageRoot, { recursive: true, force: true });
+        }
+    }
     if (options.generatedDirectory !== undefined && stampPath !== undefined) {
         verifyBuildIdentity(executable, options.generatedDirectory, stampPath);
     }

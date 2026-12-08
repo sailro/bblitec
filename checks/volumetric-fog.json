@@ -10,7 +10,7 @@
     { "id": "shadows-off", "frame": 180, "tape": ["-*120", "UiClick@100:238"] }
   ],
   "expect": [
-    { "kind": "golden-mad", "phase": "baseline", "max": 2.6, "foregroundMax": 2.5 },
+    { "kind": "golden-mad", "phase": "baseline", "max": 0.2, "foregroundMax": 0.2 },
     { "kind": "image-mad", "phase": "fog-off", "vs": "baseline", "changedPixelsMin": 100000, "notes": "disabling volumetric fog removes the golden sun shafts and haze across the cloister" },
     { "kind": "image-mad", "phase": "shadows-off", "vs": "baseline", "changedPixelsMin": 100000, "notes": "disabling fog shadows removes the shadow occlusion carving the light shafts" },
     { "kind": "backends-agree", "phase": "*", "imageMad": 0.01 }

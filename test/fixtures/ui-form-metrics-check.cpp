@@ -82,6 +82,17 @@ int main() try {
         const auto summary = ui_create_element(engine, "summary");
         ui_set_text(engine, summary, "Camera pose");
         ui_append_child(engine, details, summary);
+        const auto padded_details = add("details", "font:12px 'Segoe UI';");
+        const auto padded_summary = ui_create_element(engine, "summary");
+        ui_set_attribute(engine, padded_summary, "style", "padding:6px 8px;");
+        ui_set_text(engine, padded_summary, "Padded");
+        ui_append_child(engine, padded_details, padded_summary);
+        const auto pre_two = add("pre", "white-space:pre-wrap;margin:0;font:12px monospace;");
+        ui_set_text(engine, pre_two, "a\nb");
+        const auto pre_blank = add("pre", "white-space:pre-wrap;margin:0;font:12px monospace;");
+        ui_set_text(engine, pre_blank, "a\n\nb");
+        const auto pre_trailing = add("pre", "white-space:pre-wrap;margin:0;font:12px monospace;");
+        ui_set_text(engine, pre_trailing, "a\n");
         // A select in a grid area stretches like Chromium's non-replaced
         // menulist; a canvas, replaced content, keeps its size at the start.
         const auto grid =
@@ -156,9 +167,23 @@ int main() try {
             std::fprintf(stderr, "chevron %.4f disclosure %.4f\n", chevron, disclosure);
             throw std::runtime_error("control mark coverage differs from Chromium");
         }
-        // Chromium places the summary text 0.66em + 0.4em after the marker's edge.
-        const auto text = element(summary)->GetBox().GetPosition(Rml::BoxArea::Content);
-        require(std::abs(text.x - 12.72f) < 1e-3f, "summary text inset");
+        // Chromium places the summary text 0.66em + 0.4em after the marker's edge,
+        // inside the content box so authored summary padding pads around both.
+        const auto summary_text_x = [](Rml::Element* el) {
+            for (int index = 0; index < el->GetNumChildren(); ++index)
+                if (auto* child = el->GetChild(index); child->GetTagName() == "#text")
+                    return child->GetRelativeOffset(Rml::BoxArea::Border).x;
+            throw std::runtime_error("Missing summary text child");
+        };
+        require(std::abs(summary_text_x(element(summary)) - 12.72f) < 1e-3f, "summary text inset");
+        require(std::abs(summary_text_x(element(padded_summary)) - 20.72f) < 1e-3f,
+                "padded summary text inset");
+        const float one_line = element(pre_trailing)->GetBox().GetSize(Rml::BoxArea::Content).y;
+        const float two_lines = element(pre_two)->GetBox().GetSize(Rml::BoxArea::Content).y;
+        const float three_lines = element(pre_blank)->GetBox().GetSize(Rml::BoxArea::Content).y;
+        require(one_line > 0.f && std::abs(two_lines - 2.f * one_line) < 1e-3f &&
+                    std::abs(three_lines - 3.f * one_line) < 1e-3f,
+                "pre-wrap preserves blank lines");
         require(element(stretched)->GetBox().GetSize(Rml::BoxArea::Border).x == 217.f,
                 "a select stretches across its grid area");
         require(element(canvas)->GetBox().GetSize(Rml::BoxArea::Border).x == 20.f,

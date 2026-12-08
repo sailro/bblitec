@@ -4600,8 +4600,8 @@ const authoredInputs: readonly SceneInput[] = [
         parity: {
             referenceSearch: "?seekTime=0",
             referenceFrame: 48,
-            maxFullMad: 3.0,
-            maxForegroundMad: 2.7,
+            maxFullMad: 0.25,
+            maxForegroundMad: 0.25,
             canvasThresholds: { maxFullMad: 0.01, maxForegroundMad: 0.01 },
             // The scene clears to (0.006, 0.007, 0.008).
             backgroundColor: [2, 2, 2],
@@ -6207,13 +6207,13 @@ const authoredInputs: readonly SceneInput[] = [
                     },
                 ],
             },
-            // MEASURED 1.045/1.135 on SDL_GPU and 1.046/1.136 on Dawn for the
+            // MEASURED 0.751/0.816 on SDL_GPU and 0.733/0.797 on Dawn for the
             // full page (control panel sliders/checkboxes/selects, status bar,
             // and live GPU timings panel); the canvas-only lane is 0.000/0.000
             // on both backends.
             referenceFrame: 180,
-            maxFullMad: 1.2,
-            maxForegroundMad: 1.3,
+            maxFullMad: 0.9,
+            maxForegroundMad: 0.95,
             canvasThresholds: { maxFullMad: 0.002, maxForegroundMad: 0.002 },
             backgroundColor: [3, 4, 7],
             backgroundThreshold: 12,
@@ -6227,14 +6227,14 @@ const authoredInputs: readonly SceneInput[] = [
         sourceOrigin: "babylon-lite-application",
         title: "Babylon Lite Native - Volumetric Fog",
         parity: {
-            // MEASURED 2.347/2.267 on SDL_GPU for the full page (tall scrollable
-            // sidebar with 5 <details> sections, 6 range sliders, 10 color swatches,
-            // select, buttons, footer, and GPU timings toggle); the canvas-only lane
-            // is 0.001/0.001.
+            // MEASURED 0.106/0.094 on SDL_GPU and Dawn for the full page (tall
+            // scrollable sidebar with 5 <details> sections, 6 range sliders, 10
+            // color swatches, select, buttons, footer, and GPU timings toggle);
+            // the canvas-only lane is 0.001/0.001.
             referenceScrollbars: true,
             referenceFrame: 180,
-            maxFullMad: 2.6,
-            maxForegroundMad: 2.5,
+            maxFullMad: 0.2,
+            maxForegroundMad: 0.2,
             canvasThresholds: { maxFullMad: 0.005, maxForegroundMad: 0.005 },
             backgroundColor: [16, 21, 34],
             backgroundThreshold: 20,
